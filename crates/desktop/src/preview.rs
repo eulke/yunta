@@ -1354,6 +1354,7 @@ nodes:
         work_items,
         runs: vec![waiting_run, running_run],
         workflows: vec![WorkflowSummaryView {
+            has_agents: true,
             inputs: Vec::new(),
             name: "fragua".to_string(),
             place: WorkflowPlace::Project,

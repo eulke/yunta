@@ -2829,6 +2829,36 @@ async fn the_stops_of_a_run_move_as_it_goes() {
     );
 }
 
+/// A run works on a branch named after itself, which tells a person nothing about what it holds,
+/// so the project offers no run to start from it. One the project's own template names does say
+/// it, and stays.
+///
+/// Reached by: `crates/domain/src/naming.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_project_leaves_out_the_branches_that_only_name_their_run() {
+    let config = "version: 1\nrunners:\n  builder: { provider: claude, model: sonnet }\n";
+    let named = "workspace:\n  branch: \"run/${workflow.name}-${run.short_id}\"\n";
+    for (more, offered) in [("", 0), (named, 1)] {
+        let fx = LaunchRepo::with(&format!("{config}{more}"), "");
+        let engine = fx.engine();
+        let run = fx.start(&engine).await;
+        pass_gate(&engine, &run).await.unwrap();
+        let branch = engine.get_run(&run).unwrap().branch.unwrap();
+        let project = engine.project_view("repo".into(), None);
+        assert_eq!(
+            project
+                .branches
+                .iter()
+                .filter(|own| **own == branch)
+                .count(),
+            offered,
+            "{branch} in {:?}",
+            project.branches
+        );
+        assert!(project.branches.contains(&project.base));
+    }
+}
+
 /// A protected entry that is a symbolic link the sandbox would refuse to keep read-only is the
 /// launch value's issue, named as the person writes it: the launch is refused by the value before
 /// any sandbox is built.

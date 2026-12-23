@@ -2944,6 +2944,7 @@ impl DesktopStore {
             }
             let parsed = yunta_domain::workflow::parse_workflow(&ed.draft_source).ok();
             items.push(WorkflowSummaryView {
+                has_agents: true,
                 inputs: Vec::new(),
                 name: name.clone(),
                 place: ed.place.clone(),

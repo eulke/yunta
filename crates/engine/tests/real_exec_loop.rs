@@ -8638,6 +8638,18 @@ async fn the_preflight_says_what_the_run_will_do_with_the_answers_the_request_gi
     );
     assert_eq!(answered.decisions, asked.decisions);
 
+    let on = |outline: &RunOutline| {
+        let first = outline.stops.first().unwrap();
+        (first.label.clone(), first.runners.clone())
+    };
+    let runner = |name: &str| RunnerName::parse(name).unwrap();
+    assert_eq!(on(&asked), ("fix".into(), vec![runner("builder")]));
+    let picked = outline(&RunRequest {
+        runners: BTreeMap::from([("fix".into(), runner("reviewer"))]),
+        ..fix.clone()
+    });
+    assert_eq!(on(&picked), ("fix".into(), vec![runner("reviewer")]));
+
     let every_gate = outline(&RunRequest {
         ask_always: true,
         ..fix

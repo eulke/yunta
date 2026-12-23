@@ -2,7 +2,7 @@
 //! notice and of the pickers, a correction, the recent runs, and answers that arrive out of
 //! step. The project, models and workflows are the script's, changed where a test says so.
 
-use yunta_protocol::views::LaunchIssueView;
+use yunta_protocol::views::{LaunchIssueView, RunTargetView};
 use yunta_testkit::new_run::{NewRunScript, ScriptWorkflow, Verdict};
 
 use super::*;
@@ -437,6 +437,22 @@ fn an_issue_with_no_remedy_here_says_the_engines_words_and_where_to_settle_it() 
     }
 }
 
+/// The engine opens some sentences with a name of the code, whose case is part of the name.
+#[test]
+fn a_sentence_keeps_the_case_of_the_name_it_opens_with() {
+    for (message, said) in [
+        ("parallel_runs cap reached", "parallel_runs cap reached."),
+        ("commands.test is missing", "commands.test is missing."),
+        ("workflow: not a name", "Workflow: not a name."),
+    ] {
+        let mut screen = Screen::on("tidy");
+        let mut cap = issue(PreflightIssueKind::BaseRefInvalid);
+        cap.message = message.into();
+        screen.report(vec![cap], &[]);
+        assert_eq!(screen.notice().0, [pair(said, "Do that.")]);
+    }
+}
+
 #[test]
 fn a_provider_that_did_not_run_says_why_in_the_engines_words() {
     let mut screen = Screen::on("tidy");
@@ -581,6 +597,18 @@ fn a_start_that_failed_says_so_and_can_be_sent_again() {
     assert_eq!(screen.model.notice(), None);
 }
 
+/// What failed the start may be over: checking again asks, and the old words go.
+#[test]
+fn checking_again_drops_what_the_last_start_failed_with() {
+    let mut screen = Screen::on("check");
+    screen.act(Action::Start);
+    let maintenance = ProtocolError::internal("the daemon is in maintenance");
+    let _ = screen.model.start_failed(maintenance);
+    assert!(screen.model.notice().is_some());
+    screen.act(Action::Take(Remedy::CheckAgain));
+    assert_eq!(screen.model.notice(), None);
+}
+
 #[test]
 fn a_project_with_no_workflow_says_so_and_sends_nothing() {
     let mut script = script();
@@ -685,6 +713,7 @@ fn the_text_says_what_the_workflow_uses_it_for() {
         ),
     ] {
         screen.act(Action::PickWorkflow(workflow.into()));
+        assert_eq!(shown(&screen), (offer, String::new()), "before a report");
         screen.report(vec![], &[]);
         assert_eq!(shown(&screen), (offer, String::new()));
         screen.act(Action::OpenText);
@@ -979,6 +1008,54 @@ fn the_title_marks_what_differs_from_the_project() {
     assert!(changed(&screen));
 }
 
+/// The daemon calls the directory it was started in `default`: a name for a program.
+#[test]
+fn the_project_of_the_daemon_goes_by_its_directory() {
+    let mut screen = Screen::on("tidy");
+    let mut project = screen.script.project.clone();
+    let mut titled = |name: &str, path: Option<&str>| {
+        project.name = name.into();
+        project.path = path.map(Into::into);
+        screen.model.project_read(project.clone());
+        screen.model.title().project.unwrap()
+    };
+    assert_eq!(
+        titled("default", Some("/code/payments-api/")),
+        "payments-api"
+    );
+    assert_eq!(titled("payments", Some("/code/payments-api")), "payments");
+    assert_eq!(titled("default", None), "default project");
+}
+
+#[test]
+fn a_directory_is_offered_once() {
+    let [own, api, web] = ["default=/code/api", "api=/code/api", "web=/code/web"];
+    let offered = |entries: &[&str], in_use: &str| -> Vec<(String, String)> {
+        let listed = entries.iter().map(|entry| ListedProject::parse(entry));
+        let projects = projects_to_pick(listed.collect(), in_use);
+        let read = |project: &ListedProject| pair(&project.name, project.label());
+        projects.iter().map(read).collect()
+    };
+    let (mine, other) = (pair("default", "api"), pair("web", "web"));
+    for (entries, in_use, first) in [
+        (vec![own, api, web], "default", mine.clone()),
+        (vec![own, api, web], "api", pair("api", "api")),
+        (vec![own, api, web], "web", pair("api", "api")),
+        (vec![own, web], "web", mine),
+    ] {
+        assert_eq!(
+            offered(&entries, in_use),
+            [first, other.clone()],
+            "{in_use}"
+        );
+    }
+    assert_eq!(
+        offered(&["default=", "api=", "web="], "web").len(),
+        3,
+        "a reader who learns no path is offered them all"
+    );
+}
+
 // A correction.
 
 #[test]
@@ -1048,6 +1125,58 @@ fn a_correction_of_another_commit_starts_at_once() {
         screen.act(Action::Start);
         assert!(screen.start.is_some());
     }
+}
+
+/// The daemon corrects a run in whatever repository its project is registered for, so the screen
+/// is the one that says it is another.
+#[test]
+fn a_correction_in_another_repository_does_not_start() {
+    let repository = |origin: &str| RunTargetView {
+        project_id: "payments-api".into(),
+        repository_id: ProjectId::from_origin(origin),
+        repository: None,
+        workspace: None,
+        work_item: None,
+        read_mode: None,
+        read_paths: vec![],
+        knowledge_sources: vec![],
+        writable_paths: vec![],
+        dynamic_scope: false,
+        protected_paths: vec![],
+        delivery_conditions: vec![],
+        changed_paths: vec![],
+        rejected_paths: vec![],
+    };
+    let stopped = RunView {
+        target: Some(repository("github.com/shop/payments")),
+        ..stopped_run()
+    };
+    let model = NewRun::correcting(Target::default(), &stopped, "one-correction".into());
+    let mut screen = Screen::of(script(), model);
+    let answer = |screen: &mut Screen, origin: &str| {
+        let (question, run) = screen.asked.clone().expect("a question was asked");
+        let mode = PreflightMode::Readiness;
+        let mut report = screen.script.report(&run, mode, Verdict::default());
+        report.base_sha = "fed9876".into();
+        report.target = Some(repository(origin));
+        screen.model.checked(question, report);
+    };
+    answer(&mut screen, "github.com/shop/storefront");
+    let differs = pair(
+        "This project is not the repository of the stopped run.",
+        "Register that repository again, then check again.",
+    );
+    let ways_out = vec!["Check again".to_string()];
+    assert_eq!(screen.notice(), (vec![differs], ways_out));
+    screen.act(Action::Start);
+    assert_eq!(screen.start, None);
+    let again = WayOut::Here(Remedy::CheckAgain);
+    assert_eq!(screen.focus, Some(Focus::WayOut(again)));
+    screen.act(Action::Take(Remedy::CheckAgain));
+    answer(&mut screen, "github.com/shop/payments");
+    assert_eq!(screen.model.notice(), None);
+    screen.act(Action::Start);
+    assert!(screen.start.is_some());
 }
 
 // The recent runs.
@@ -1165,6 +1294,23 @@ fn coming_back_to_the_screen_asks_again() {
     screen.act(Action::Open);
     let (after, same) = screen.asked.clone().expect("a question was asked");
     assert!(after != before && same == run);
+}
+
+/// A refusal that lands with nobody on the screen judged what may be settled by the time they
+/// come back.
+#[test]
+fn coming_back_after_a_refusal_asks_again() {
+    let mut screen = Screen::on("check");
+    screen.act(Action::Start);
+    let run = screen.start.take().expect("the start is sent").run;
+    screen.act(Action::Leave);
+    let base = issue(PreflightIssueKind::BaseRefInvalid);
+    let refusal = screen.script.refusal(&run, verdict(vec![base], &[]));
+    let _ = screen.model.start_failed(refusal.expect("it is refused"));
+    let (before, _) = screen.asked.clone().expect("a question was asked");
+    screen.act(Action::Open);
+    let (after, _) = screen.asked.clone().expect("a question was asked");
+    assert_ne!(after, before);
 }
 
 #[test]

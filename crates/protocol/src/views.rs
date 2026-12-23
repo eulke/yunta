@@ -152,6 +152,34 @@ pub struct RouteView {
     pub stops: Vec<RouteStop>,
 }
 
+impl RouteView {
+    /// The stops as a run on its way shows them. Where the run is stands out, so a gate it has
+    /// yet to reach reads like every other stop ahead.
+    #[must_use]
+    pub fn rail(&self) -> Vec<RouteStop> {
+        let mut stops = self.stops.clone();
+        for stop in &mut stops {
+            if matches!(stop.mark, RouteStopMark::Asks | RouteStopMark::Answered) {
+                stop.mark = RouteStopMark::Ahead;
+            }
+        }
+        stops
+    }
+
+    /// The stop whose agent is at work, or the first whose agent is to come. The workflow a call
+    /// runs may have its own.
+    #[must_use]
+    pub fn next_agent(&self) -> Option<&RouteStop> {
+        let at = |mark| {
+            let mut stops = self.stops.iter();
+            stops.find(move |stop| {
+                stop.mark == mark && matches!(stop.kind, RouteStopKind::Agent | RouteStopKind::Call)
+            })
+        };
+        at(RouteStopMark::Running).or_else(|| at(RouteStopMark::Ahead))
+    }
+}
+
 /// Status of one node in the run's route.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NodeRouteView {
@@ -800,6 +828,28 @@ pub struct WorkflowSummaryView {
     /// screen knows what a workflow asks for before a person picks it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<WorkflowInputView>,
+    /// Whether an agent may read what a person writes to its runs. A workflow it calls counts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_agents: bool,
+}
+
+impl WorkflowSummaryView {
+    /// The summary of `workflow`, which `place` holds under `name`.
+    #[must_use]
+    pub fn of(
+        name: String,
+        place: WorkflowPlace,
+        workflow: &yunta_domain::workflow::Workflow,
+    ) -> Self {
+        Self {
+            name,
+            place,
+            description: workflow.description.clone().unwrap_or_default(),
+            node_count: workflow.nodes.len(),
+            inputs: WorkflowInputView::declared(workflow),
+            has_agents: workflow.has_agents(),
+        }
+    }
 }
 
 /// Detailed workflow inspection including exact source text and revision hash.
@@ -1365,7 +1415,8 @@ pub struct ProjectView {
     /// The branch checked out in the project; `None` on a detached commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_out: Option<String>,
-    /// The local branches, the one with the newest commit first.
+    /// The local branches, the one with the newest commit first. Those that only say which run
+    /// made them are left out; a request may still name one.
     pub branches: Vec<String>,
     /// How many files of the checkout hold changes no commit has, which a run leaves out unless
     /// its request asks for them.
@@ -1415,7 +1466,7 @@ impl WorkflowInputView {
         self.required && self.default.is_none()
     }
 
-    /// The text a start form holds for this input once a person leaves it as `text`: the
+    /// The text a screen holds for this input once a person leaves it as `text`: the
     /// trimmed text, or `None` when that is empty or the declared default, which the engine
     /// applies itself.
     #[must_use]
@@ -1728,11 +1779,11 @@ mod tests {
         }
     }
 
-    /// A start form holds a text only when it says something the workflow does not already
+    /// A screen holds a text only when it says something the workflow does not already
     /// say: blank space around it is dropped, and an empty text or the declared default holds
     /// nothing, so the three screens send the same request for the same steps.
     #[test]
-    fn a_form_holds_a_text_only_when_it_differs_from_the_default() {
+    fn a_screen_holds_a_text_only_when_it_differs_from_the_default() {
         let input = |default: Option<&str>| WorkflowInputView {
             name: "branch".to_string(),
             kind: WorkflowInputKind::Text,

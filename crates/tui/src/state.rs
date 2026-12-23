@@ -7863,6 +7863,7 @@ pub fn seeded_app() -> TuiApp {
     app.selected_run_id = Some(run_waiting_id.clone());
     app.active_run = Some(run_waiting);
     app.workflows = vec![WorkflowSummaryView {
+        has_agents: true,
         inputs: Vec::new(),
         name: "fragua".into(),
         description: "Plan, implement, and verify changes".into(),

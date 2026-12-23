@@ -1223,6 +1223,7 @@ fn draw_doc_emits_ansi_on_tty_and_plain_when_piped() {
         place: WorkflowPlace::Project,
         description: "Fix with proof".into(),
         node_count: 4,
+        has_agents: true,
     }]);
     let auto_flags = GlobalFlags {
         json: false,

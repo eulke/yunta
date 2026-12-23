@@ -5062,6 +5062,7 @@ impl DaemonConnection {
                     if !s.workflows.iter().any(|wf| wf.name == name) {
                         if let Ok(wf) = yunta_domain::workflow::parse_workflow(&ed.saved_source) {
                             s.workflows.push(WorkflowSummaryView {
+                                has_agents: true,
                                 inputs: Vec::new(),
                                 name: name.clone(),
                                 place: ed.place.clone(),

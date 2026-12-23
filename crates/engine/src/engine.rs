@@ -3892,9 +3892,22 @@ impl Engine {
             path,
             base,
             checked_out,
-            branches: self.workspace.local_branches().unwrap_or_default(),
+            branches: self.branches_to_start_from(),
             uncommitted_files: u32::try_from(uncommitted_files).unwrap_or(u32::MAX),
         }
+    }
+
+    /// The local branches a person may know: every one but those named after the run that made
+    /// them alone. A run whose project names its branches leaves one that says what it holds.
+    fn branches_to_start_from(&self) -> Vec<String> {
+        let runs = self.store.list_runs().unwrap_or_default();
+        let of_runs: BTreeSet<String> = runs
+            .iter()
+            .map(|run| yunta_domain::naming::default_run_branch(run.run.as_str()))
+            .collect();
+        let mut branches = self.workspace.local_branches().unwrap_or_default();
+        branches.retain(|branch| !of_runs.contains(branch));
+        branches
     }
 
     /// Whether a run can take the changes of this checkout no commit has: only from the root of

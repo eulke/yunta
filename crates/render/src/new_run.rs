@@ -22,8 +22,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::Path;
 
-use yunta_domain::id::{GateId, OptionId, RunId, RunnerName};
+use yunta_domain::id::{GateId, OptionId, ProjectId, RunId, RunnerName};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{PreflightMode, RunPreflightParams, RunRequest, RunStartParams};
 use yunta_protocol::views::{
@@ -48,6 +49,9 @@ pub const DECIDE_EARLY: &str = "Decide now, if you already know";
 pub const INCLUDE_UNCOMMITTED: &str = "Include uncommitted changes";
 
 const ASK_ME: &str = "Ask me";
+
+/// What the daemon calls the directory it was started in.
+const DAEMON_PROJECT: &str = "default";
 
 /// An answer names itself on the pill only under this many characters: a longer one makes the
 /// pill wrap on a phone.
@@ -247,6 +251,8 @@ struct Correction {
     run: RunId,
     workflow: String,
     base_sha: String,
+    /// The repository the stopped run worked in, when its record says so.
+    repository: Option<ProjectId>,
     idempotency_key: String,
     /// Whether the person chose to start from the stopped run's own commit.
     repeats_commit: bool,
@@ -312,6 +318,7 @@ impl NewRun {
             run: stopped.id.clone(),
             workflow: stopped.workflow.clone(),
             base_sha: stopped.base_sha.clone(),
+            repository: (stopped.target.as_ref()).map(|target| target.repository_id.clone()),
             idempotency_key,
             repeats_commit: false,
         };
@@ -531,10 +538,14 @@ impl NewRun {
         match remedy {
             Remedy::TryAgain => return self.send_start(),
             Remedy::CheckAgain => {
+                // What changed outside may be what failed the last start too.
+                if matches!(self.start, Start::Failed { .. }) {
+                    self.start = Start::Ready;
+                }
                 return Reaction {
                     send: self.request().map(|run| self.question(run, true)),
                     focus: None,
-                }
+                };
             }
             Remedy::UseModel { runner, .. } => {
                 let blocked: Vec<String> = self
@@ -578,6 +589,9 @@ impl NewRun {
             Some(field) => {
                 self.start = Start::Unfilled(field.clone());
                 Some(Focus::Field(field))
+            }
+            None if self.corrects_elsewhere() => {
+                Some(Focus::WayOut(WayOut::Here(Remedy::CheckAgain)))
             }
             None => self
                 .repeats_the_stopped_commit()
@@ -716,8 +730,10 @@ impl NewRun {
             };
         };
         // A check still in flight judged less than this refusal: its answer is not waited for.
-        self.asked = Some(Asked {
-            question: self.next_question(),
+        // A screen nobody is on takes it as unasked, so coming back asks again.
+        let question = self.next_question();
+        self.asked = self.open.then(|| Asked {
+            question,
             run: run.clone(),
             again: false,
         });
@@ -847,13 +863,14 @@ impl NewRun {
             .report()
             .map(|report| report.inputs.as_slice())
             .filter(|inputs| !inputs.is_empty());
-        reported.or_else(|| {
-            let workflow = self.workflow()?;
-            let mut offered = self.workflows.iter().flatten();
-            offered
-                .find(|summary| summary.name == workflow)
-                .map(|summary| summary.inputs.as_slice())
-        })
+        reported.or_else(|| self.listed().map(|workflow| workflow.inputs.as_slice()))
+    }
+
+    /// The workflow as the list gives it.
+    fn listed(&self) -> Option<&WorkflowSummaryView> {
+        let workflow = self.workflow()?;
+        let mut offered = self.workflows.iter().flatten();
+        offered.find(|summary| summary.name == workflow)
     }
 
     fn input(&self, name: &str) -> Option<&WorkflowInputView> {
@@ -971,6 +988,20 @@ impl NewRun {
             })
     }
 
+    /// Whether the project holds another repository than the one the stopped run worked in: its
+    /// name can be registered for a different one meanwhile, and the daemon starts a correction
+    /// there all the same.
+    fn corrects_elsewhere(&self) -> bool {
+        let Subject::Correction(correction) = &self.subject else {
+            return false;
+        };
+        let target = self.report().and_then(|report| report.target.as_ref());
+        match (&correction.repository, target) {
+            (Some(stopped), Some(target)) => target.repository_id != *stopped,
+            _ => false,
+        }
+    }
+
     // The steps and their models.
 
     fn plan(&self) -> Option<&ExecutionPlan> {
@@ -1058,7 +1089,7 @@ impl NewRun {
         Title {
             lead,
             project: project
-                .map(|project| project.name.clone())
+                .map(|project| project_label(&project.name, project.path.as_deref()).to_string())
                 .or_else(|| self.target.project.clone()),
             from: project.map(|project| {
                 let branch = self.branch.as_ref().unwrap_or(&project.base);
@@ -1077,8 +1108,12 @@ impl NewRun {
     /// The text, in the role the workflow gives it.
     #[must_use]
     pub fn text_box(&self) -> BoxText {
-        // Most workflows have agents, so a screen with no report yet reads as one of those.
-        let has_agents = self.plan().is_none_or(|plan| !plan.steps.is_empty());
+        // Most workflows have agents, so one nothing speaks of yet reads as one of those.
+        let has_agents = match (self.plan(), self.listed()) {
+            (Some(plan), _) => !plan.steps.is_empty(),
+            (None, Some(workflow)) => workflow.has_agents,
+            (None, None) => true,
+        };
         let (label, placeholder, offer) = if self.takes_request() {
             let described = self.inputs().unwrap_or_default().iter().find_map(|input| {
                 let text = input.description.as_deref().unwrap_or_default().trim();
@@ -1300,7 +1335,7 @@ impl NewRun {
     }
 
     /// What stops the start, for the box to paint: every issue no field paints, and a correction
-    /// that starts from the commit the stopped run started from.
+    /// that starts in another repository, or from the commit the stopped run started from.
     #[must_use]
     pub fn notice(&self) -> Option<Notice> {
         let mut notice = Notice {
@@ -1349,7 +1384,13 @@ impl NewRun {
         if stopped_provider {
             notice.offer(WayOut::Here(Remedy::CheckAgain));
         }
-        if self.repeats_the_stopped_commit() {
+        if self.corrects_elsewhere() {
+            notice.say(
+                "This project is not the repository of the stopped run.",
+                "Register that repository again, then check again.",
+            );
+            notice.offer(WayOut::Here(Remedy::CheckAgain));
+        } else if self.repeats_the_stopped_commit() {
             notice.say(
                 "The commit has not changed.",
                 "Commit your fix first or explicitly repeat this commit.",
@@ -1935,6 +1976,59 @@ pub struct Uncommitted {
     pub detail: String,
 }
 
+/// A project `project.list` gives: its name and, for a reader who may see it, where it lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedProject {
+    pub name: String,
+    pub path: Option<String>,
+}
+
+impl ListedProject {
+    /// Reads `name=path`, as the daemon writes it, with nothing after the sign for a path kept
+    /// from the reader.
+    #[must_use]
+    pub fn parse(entry: &str) -> Self {
+        let (name, path) = entry.split_once('=').unwrap_or((entry, ""));
+        Self {
+            name: name.to_string(),
+            path: (!path.is_empty()).then(|| path.to_string()),
+        }
+    }
+
+    #[must_use]
+    pub fn label(&self) -> &str {
+        project_label(&self.name, self.path.as_deref())
+    }
+}
+
+/// What a person calls the project `name`, which lives at `path`. The daemon's own name for the
+/// directory it was started in says nothing, so that one goes by its directory.
+fn project_label<'a>(name: &'a str, path: Option<&'a str>) -> &'a str {
+    if name != DAEMON_PROJECT {
+        return name;
+    }
+    path.and_then(|path| Path::new(path).file_name()?.to_str())
+        .unwrap_or("default project")
+}
+
+/// The projects to pick from, each directory once. The daemon lists the one it was started in as
+/// its own, and again by name once somebody registers it: the one `in_use` stays, else the one
+/// with a name.
+#[must_use]
+pub fn projects_to_pick(mut listed: Vec<ListedProject>, in_use: &str) -> Vec<ListedProject> {
+    let own = |project: &ListedProject| project.name == DAEMON_PROJECT;
+    let Some(path) = listed.iter().find(|p| own(p)).and_then(|p| p.path.clone()) else {
+        return listed;
+    };
+    let named = |project: &ListedProject| !own(project) && project.path.as_ref() == Some(&path);
+    if in_use == DAEMON_PROJECT {
+        listed.retain(|project| !named(project));
+    } else if listed.iter().any(named) {
+        listed.retain(|project| !own(project));
+    }
+    listed
+}
+
 /// The runners the workflow gives `step`, whatever the request the report answers picked.
 fn own_runners(step: &ExecutionStep) -> &[String] {
     if step.replaces.is_empty() {
@@ -2023,7 +2117,16 @@ fn counted(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
+/// `text` with a capital first. One that opens with a name of the code keeps its case, which is
+/// part of the name.
 fn capital(text: &str) -> String {
+    let first = text.split_whitespace().next().unwrap_or_default();
+    if first
+        .trim_end_matches([':', '.'])
+        .contains(['_', '.', '/', ':'])
+    {
+        return text.to_string();
+    }
     let mut chars = text.chars();
     let first = chars.next();
     first

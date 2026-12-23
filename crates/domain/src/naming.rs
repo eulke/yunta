@@ -335,6 +335,14 @@ fn base_env(ctx: &NamingContext) -> BTreeMap<String, String> {
     env
 }
 
+/// The branch of the run `run_id` while its project names branches no other way, which says
+/// nothing of what the run did: the default of [`BranchNamingConfig::template`].
+/// Not [`crate::id::RunId::short_id`], the shorter tail a person reads and types.
+#[must_use]
+pub fn default_run_branch(run_id: &str) -> String {
+    short_ulid(run_id)
+}
+
 fn short_ulid(raw: &str) -> String {
     let clean: String = raw
         .chars()
@@ -660,6 +668,10 @@ mod tests {
             work_item_title: Some("Fix ../weird.lock payment retry!".into()),
             work_item_issue_type: Some("Bug".into()),
         };
+
+        let unnamed = WorkspaceNamingConfig::default();
+        let own = resolve_workspace_names(&unnamed, &ctx, &BTreeSet::new(), &BTreeSet::new());
+        assert_eq!(own.unwrap().branch_name, default_run_branch(&ctx.run_id));
 
         let first =
             resolve_workspace_names(&cfg, &ctx, &BTreeSet::new(), &BTreeSet::new()).unwrap();

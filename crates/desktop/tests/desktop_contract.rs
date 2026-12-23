@@ -487,6 +487,7 @@ async fn target_transport_streams_live_unix_push_and_epoch_fences_daemon_switche
                             }
                             "workflow.list" => json!({
                                 "items": [WorkflowSummaryView {
+                                    has_agents: true,
                                     inputs: Vec::new(),
                                     name: wf.clone(),
                                     place: WorkflowPlace::Project,
@@ -3855,6 +3856,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                     Method::WorkflowList => {
                         let items = if is_init {
                             vec![WorkflowSummaryView {
+                                has_agents: true,
                                 inputs: Vec::new(),
                                 name: "yunta/fix".to_string(),
                                 place: WorkflowPlace::Project,
@@ -4212,6 +4214,7 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
                     .unwrap()),
                     Method::WorkflowList => Ok(json!({
                         "items": [WorkflowSummaryView {
+                            has_agents: true,
                             inputs: Vec::new(),
                             name: "fragua".to_string(),
                             place: WorkflowPlace::Project,
@@ -5078,6 +5081,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                     .unwrap()),
                     Method::WorkflowList => Ok(json!({
                         "items": [WorkflowSummaryView {
+                            has_agents: true,
                             inputs: Vec::new(),
                             name: "yunta/fix".to_string(),
                             place: WorkflowPlace::Project,
@@ -5465,6 +5469,7 @@ async fn gpui_maintenance_recovery_checks_start_run_again_and_hydrates_backgroun
                     }
                     Method::WorkflowList => Ok(json!({
                         "items": [WorkflowSummaryView {
+                            has_agents: true,
                             inputs: Vec::new(),
                             name: "yunta/fix".to_string(),
                             place: WorkflowPlace::Project,

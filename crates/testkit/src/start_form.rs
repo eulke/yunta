@@ -162,6 +162,7 @@ impl StartFormScript {
         self.workflows
             .iter()
             .map(|workflow| WorkflowSummaryView {
+                has_agents: true,
                 inputs: Vec::new(),
                 name: workflow.name.clone(),
                 place: WorkflowPlace::Project,

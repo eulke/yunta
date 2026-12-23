@@ -250,6 +250,7 @@ mod tests {
         app.workflows = ["ticket", "other"]
             .into_iter()
             .map(|name| WorkflowSummaryView {
+                has_agents: true,
                 inputs: Vec::new(),
                 name: name.into(),
                 description: String::new(),
@@ -1974,6 +1975,7 @@ nodes:
         let mut app = seeded_app();
         app.workflows
             .push(yunta_protocol::views::WorkflowSummaryView {
+                has_agents: true,
                 inputs: Vec::new(),
                 name: "second-wf".into(),
                 description: "Second".into(),
@@ -3886,6 +3888,7 @@ nodes:
         app.workflows = ["yunta/fix", "yunta/merge-repair", "yunta/fragua-guided"]
             .into_iter()
             .map(|name| WorkflowSummaryView {
+                has_agents: true,
                 inputs: Vec::new(),
                 name: name.into(),
                 place: WorkflowPlace::Project,

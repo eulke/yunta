@@ -2767,6 +2767,7 @@ export type RouteStop = {
   kind: RouteStopKind;
   label: string;
   mark: RouteStopMark;
+  runners?: Array<RunnerName> | undefined;
 };
 
 export type RouteStopKind = "agent" | "command" | "gate" | "pull_request" | "call" | "undecided";
@@ -3882,6 +3883,7 @@ export type WorkflowSourceView = {
 
 export type WorkflowSummaryView = {
   description: string;
+  has_agents?: boolean | undefined;
   inputs?: Array<WorkflowInputView> | undefined;
   name: string;
   node_count: number;

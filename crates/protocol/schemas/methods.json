@@ -624,7 +624,7 @@
             "type": "string"
           },
           "branches": {
-            "description": "The local branches, the one with the newest commit first.",
+            "description": "The local branches, the one with the newest commit first. Those that only say which run\nmade them are left out; a request may still name one.",
             "items": {
               "type": "string"
             },
@@ -1394,6 +1394,10 @@
             "properties": {
               "description": {
                 "type": "string"
+              },
+              "has_agents": {
+                "description": "Whether an agent may read what a person writes to its runs. A workflow it calls counts.",
+                "type": "boolean"
               },
               "inputs": {
                 "description": "The inputs the workflow declares, as [`WorkflowInputView::declared`] gives them, so a\nscreen knows what a workflow asks for before a person picks it.",
@@ -3036,6 +3040,13 @@
               },
               "mark": {
                 "$ref": "#/$defs/RouteStopMark"
+              },
+              "runners": {
+                "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
               }
             },
             "required": [
@@ -3228,6 +3239,10 @@
               "changed_paths"
             ],
             "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
           },
           "WorkflowInputKind": {
             "description": "Machine-readable input type exposed in [`WorkflowInputView`] for interactive launch forms.",
@@ -4417,6 +4432,13 @@
               },
               "mark": {
                 "$ref": "#/$defs/RouteStopMark"
+              },
+              "runners": {
+                "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
               }
             },
             "required": [
@@ -4627,6 +4649,10 @@
               "changed_paths"
             ],
             "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
           },
           "SandboxBackend": {
             "description": "The sandbox that confines a launched process.",
@@ -6061,6 +6087,13 @@
               },
               "mark": {
                 "$ref": "#/$defs/RouteStopMark"
+              },
+              "runners": {
+                "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
               }
             },
             "required": [
@@ -6271,6 +6304,10 @@
               "changed_paths"
             ],
             "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
           },
           "SandboxBackend": {
             "description": "The sandbox that confines a launched process.",
@@ -7719,6 +7756,13 @@
               },
               "mark": {
                 "$ref": "#/$defs/RouteStopMark"
+              },
+              "runners": {
+                "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
               }
             },
             "required": [
@@ -8116,6 +8160,10 @@
               "delivery"
             ],
             "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
           },
           "SandboxBackend": {
             "description": "The sandbox that confines a launched process.",
@@ -9414,6 +9462,13 @@
               },
               "mark": {
                 "$ref": "#/$defs/RouteStopMark"
+              },
+              "runners": {
+                "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
               }
             },
             "required": [
@@ -9624,6 +9679,10 @@
               "changed_paths"
             ],
             "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
           },
           "SandboxBackend": {
             "description": "The sandbox that confines a launched process.",
@@ -11112,6 +11171,13 @@
               },
               "mark": {
                 "$ref": "#/$defs/RouteStopMark"
+              },
+              "runners": {
+                "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
               }
             },
             "required": [
@@ -11322,6 +11388,10 @@
               "changed_paths"
             ],
             "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
           },
           "SandboxBackend": {
             "description": "The sandbox that confines a launched process.",
@@ -12786,6 +12856,13 @@
               },
               "mark": {
                 "$ref": "#/$defs/RouteStopMark"
+              },
+              "runners": {
+                "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
               }
             },
             "required": [
@@ -12996,6 +13073,10 @@
               "changed_paths"
             ],
             "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
           },
           "SandboxBackend": {
             "description": "The sandbox that confines a launched process.",
@@ -14703,6 +14784,13 @@
               },
               "mark": {
                 "$ref": "#/$defs/RouteStopMark"
+              },
+              "runners": {
+                "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
               }
             },
             "required": [
@@ -15100,6 +15188,10 @@
               "delivery"
             ],
             "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
           },
           "SandboxBackend": {
             "description": "The sandbox that confines a launched process.",
@@ -16364,6 +16456,13 @@
               },
               "mark": {
                 "$ref": "#/$defs/RouteStopMark"
+              },
+              "runners": {
+                "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
               }
             },
             "required": [
@@ -16574,6 +16673,10 @@
               "changed_paths"
             ],
             "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
           },
           "SandboxBackend": {
             "description": "The sandbox that confines a launched process.",
@@ -29673,6 +29776,13 @@
               },
               "mark": {
                 "$ref": "#/$defs/RouteStopMark"
+              },
+              "runners": {
+                "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
               }
             },
             "required": [
@@ -55676,6 +55786,13 @@
               },
               "mark": {
                 "$ref": "#/$defs/RouteStopMark"
+              },
+              "runners": {
+                "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
               }
             },
             "required": [
@@ -56095,6 +56212,10 @@
               "delivery"
             ],
             "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
           },
           "SandboxBackend": {
             "description": "The sandbox that confines a launched process.",

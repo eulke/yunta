@@ -19,7 +19,7 @@ use crate::check::CheckedWorkflow;
 use crate::document::DocumentKind;
 use crate::expr::{collect_refs, ValueEnv};
 use crate::fold::RunState;
-use crate::id::{GateId, NodeId, NodePath};
+use crate::id::{GateId, NodeId, NodePath, RunnerName};
 use crate::scheduler::{
     asks_always, foreseen_walk, nodes_inputs_rule_out, standing_given_answer, walk_progress, Visit,
     Walk,
@@ -56,6 +56,22 @@ pub struct RouteStop {
     /// The words at the stop: `fix`, `depth: Thorough`, `steps depend on depth`.
     pub label: String,
     pub mark: RouteStopMark,
+    /// The runners the sessions of an agent start on, before their fallbacks: one for each of
+    /// its reviewers. Empty for every other kind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runners: Vec<RunnerName>,
+}
+
+impl RouteStop {
+    /// Whom a person talks to at the stop, known before anybody is there: its one runner. Which
+    /// of several reviewers answers is known once one of them is at work.
+    #[must_use]
+    pub fn only_runner(&self) -> Option<&RunnerName> {
+        match self.runners.as_slice() {
+            [runner] => Some(runner),
+            _ => None,
+        }
+    }
 }
 
 /// What a stop is, for the sign a screen draws beside its label.
@@ -181,6 +197,7 @@ struct RouteStep<'a> {
     answer: Option<&'a GateOption>,
     /// The step this one waits on to know whether it runs.
     decided_by: Option<&'a NodeId>,
+    runners: Vec<RunnerName>,
 }
 
 impl RouteStep<'_> {
@@ -198,6 +215,7 @@ impl RouteStep<'_> {
                 None => self.id.to_string(),
             },
             mark: self.mark,
+            runners: self.runners.clone(),
         }
     }
 }
@@ -246,6 +264,7 @@ impl<'a> Route<'a> {
                         _ => None,
                     },
                     decided_by: deciders.get(id).copied().filter(|_| !on_the_way),
+                    runners: node.session_runners(&plan.workflow.defaults),
                 })
             })
             .collect();
@@ -344,6 +363,7 @@ impl<'a> Route<'a> {
                     kind: RouteStopKind::Undecided,
                     label: format!("steps depend on {decider}"),
                     mark: RouteStopMark::Ahead,
+                    runners: Vec::new(),
                 }],
                 _ => steps.iter().map(RouteStep::stop).collect(),
             })
@@ -1518,6 +1538,38 @@ nodes:
         assert_eq!(
             kinds,
             [Agent, Gate, Gate, Agent, Command, Gate, PullRequest]
+        );
+    }
+
+    #[test]
+    fn each_agent_says_whom_a_person_talks_to_there() {
+        let nodes = "  own: {kind: agent, runner: triage, prompt: Sort it.}
+  default: {kind: agent, prompt: Do it.}
+  both: {kind: agent, runners: [reviewer, reviewer-alt], prompt: Read it.}
+  tests: {kind: command, run: test}
+  called: {kind: call, workflow: audit}
+";
+        let settled = gate("accept", ", after: [own, default, both], shows: [findings]");
+        let runners = |source: &str| -> Vec<String> {
+            let (state, plan) = request(source, "");
+            let stops = stops(&state, &plan).into_iter();
+            stops
+                .map(|stop| {
+                    let runners: Vec<_> = stop.runners.iter().map(RunnerName::as_str).collect();
+                    format!("{}: {}", stop.label, runners.join(", "))
+                })
+                .collect()
+        };
+        assert_eq!(
+            runners(&of(&format!("{nodes}{settled}"))),
+            [
+                "own: triage",
+                "default: builder",
+                "both: reviewer, reviewer-alt",
+                "tests: ",
+                "called: ",
+                "accept: "
+            ]
         );
     }
 }

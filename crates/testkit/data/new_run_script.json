@@ -207,6 +207,7 @@
         "place": { "kind": "project" },
         "description": "Builds a change across quick, direct and thorough depths, with proof",
         "node_count": 9,
+        "has_agents": true,
         "inputs": [
           {
             "name": "request",
@@ -229,11 +230,16 @@
       "outline": {
         "summary": "Edits in its own worktree, runs tests and asks you before opening a PR to main.",
         "stops": [
-          { "kind": "agent", "label": "plan", "mark": "ahead" },
+          { "kind": "agent", "label": "plan", "mark": "ahead", "runners": ["reviewer"] },
           { "kind": "gate", "label": "depth", "mark": "ahead" },
           { "kind": "undecided", "label": "steps depend on depth", "mark": "ahead" },
-          { "kind": "agent", "label": "implement", "mark": "ahead" },
-          { "kind": "agent", "label": "review", "mark": "ahead" },
+          { "kind": "agent", "label": "implement", "mark": "ahead", "runners": ["builder"] },
+          {
+            "kind": "agent",
+            "label": "review",
+            "mark": "ahead",
+            "runners": ["reviewer", "reviewer-alt"]
+          },
           { "kind": "command", "label": "tests", "mark": "ahead" },
           { "kind": "gate", "label": "ship", "mark": "asks" },
           { "kind": "pull_request", "label": "pr", "mark": "ahead" }
@@ -267,6 +273,7 @@
         "place": { "kind": "project" },
         "description": "Ships one change",
         "node_count": 2,
+        "has_agents": true,
         "inputs": [
           {
             "name": "ticket",
@@ -291,7 +298,7 @@
       "outline": {
         "summary": "Edits in its own worktree and opens a PR to main.",
         "stops": [
-          { "kind": "agent", "label": "change", "mark": "ahead" },
+          { "kind": "agent", "label": "change", "mark": "ahead", "runners": ["builder"] },
           { "kind": "pull_request", "label": "pr", "mark": "ahead" }
         ]
       }
@@ -302,6 +309,7 @@
         "place": { "kind": "project" },
         "description": "Tidies one area",
         "node_count": 1,
+        "has_agents": true,
         "inputs": [
           {
             "name": "request",
@@ -323,7 +331,9 @@
       "steps": [{ "path": "tidy", "runners": ["reviewer"] }],
       "outline": {
         "summary": "Edits in its own worktree.",
-        "stops": [{ "kind": "agent", "label": "tidy", "mark": "ahead" }]
+        "stops": [
+          { "kind": "agent", "label": "tidy", "mark": "ahead", "runners": ["reviewer"] }
+        ]
       }
     },
     {
@@ -1095,14 +1105,15 @@
     },
     {
       "name": "a_workflow_that_needs_nothing_starts_at_once",
-      "rule": "A workflow with no inputs says it needs nothing, only offers to name the run, and starts with nothing written.",
+      "rule": "A workflow with no inputs says it needs nothing and only offers to name the run, before any answer too, and starts with nothing written.",
       "steps": [
         { "step": "open" },
         { "step": "preflight_sent", "workflow": "acme/build" },
         { "step": "pick_workflow", "workflow": "check" },
         { "step": "preflight_sent", "workflow": "check" },
-        { "step": "report" },
         { "step": "box_says", "words": "check needs nothing from you." },
+        { "step": "box_says", "words": "Name this run" },
+        { "step": "report" },
         { "step": "box_says", "words": "Name this run" },
         { "step": "text_reads_as", "label": null },
         {
@@ -1445,6 +1456,29 @@
           "words": "Repository is not initialized (missing `.yunta/config.yaml` and no configured runners). Run `yunta init` to configure runners and commands for this repository."
         },
         { "step": "ways_out", "labels": ["Initialize project config"] }
+      ]
+    },
+    {
+      "name": "a_problem_that_opens_with_a_name_of_the_code_keeps_its_case",
+      "rule": "The engine's words read as sentences, and one that opens with a name of the code keeps the name as it is.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        {
+          "step": "report",
+          "issues": [
+            {
+              "kind": { "code": "parallel_runs_cap", "active": 2, "limit": 2 },
+              "message": "parallel_runs cap reached (2 active running runs; waiting runs do not count)",
+              "fix": "wait for an active run to pause or finish, or raise `limits.parallel_runs`"
+            }
+          ]
+        },
+        {
+          "step": "notice_says",
+          "words": "parallel_runs cap reached (2 active running runs; waiting runs do not count). Wait for an active run to pause or finish, or raise `limits.parallel_runs`."
+        },
+        { "step": "ways_out", "labels": [] }
       ]
     }
   ]
