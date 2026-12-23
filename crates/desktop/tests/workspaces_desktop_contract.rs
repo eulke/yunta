@@ -79,6 +79,16 @@ fn start_drafts_follow_the_workspace_and_project_even_for_the_same_workflow() {
         assert!(store.select_workspace(Some(workspace.into()), Some(project.into())));
         assert!(store.start_draft().request.is_empty());
         assert!(store.start_draft().inputs.is_empty());
+        assert!(store.start_draft().runners.is_empty());
+        store
+            .start_draft_mut()
+            .runners
+            .entry("ship".into())
+            .or_default()
+            .insert(
+                "review".into(),
+                yunta_domain::id::RunnerName::parse("backup").unwrap(),
+            );
         store.start_draft_mut().workflow = "ship".into();
         store.type_start_text("ship", &StartField::Request, format!("Ship {ticket}"));
         store.type_start_text("ship", &StartField::Input("ticket".into()), ticket.into());
@@ -91,6 +101,54 @@ fn start_drafts_follow_the_workspace_and_project_even_for_the_same_workflow() {
     assert_eq!(run.project.as_deref(), Some("api"));
     assert_eq!(run.request.as_deref(), Some("Ship PAY-1"));
     assert_eq!(run.inputs["ticket"], "PAY-1");
+    assert_eq!(run.runners["review"].as_str(), "backup");
+    assert!(store.start_run_request_for("another").runners.is_empty());
+}
+
+/// Changing project preserves a dirty layer and prevents an old read from
+/// overwriting the editor, even if the user returns to the same project.
+/// Reached by: `crates/desktop/src/workspace.rs`, `crates/desktop/src/connection.rs`
+#[test]
+fn settings_follow_the_selected_project_and_keep_its_unsaved_source() {
+    use yunta_desktop::workspace::{ConfigScope, ConfigScopeEditorState};
+    use yunta_protocol::views::ConfigSourceView;
+    let daemon = DaemonOption {
+        id: "local:settings".into(),
+        label: "settings".into(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let mut s = DesktopStore::new(daemon.clone(), vec![daemon], Default::default(), None);
+    s.workspace_picker.items.push(Workspace {
+        id: "team".into(),
+        projects: vec!["api".into(), "docs".into()],
+        ..Default::default()
+    });
+    let scope = ConfigScope::Project;
+    assert!(s.select_workspace(Some("team".into()), Some("api".into())));
+    s.config_editors.insert(
+        scope,
+        ConfigScopeEditorState::from_source_view(
+            scope,
+            ConfigSourceView {
+                scope: "project".into(),
+                source: "version: 1\n".into(),
+                revision: Some("revision".into()),
+            },
+        ),
+    );
+    let text = "version: 1\n# api draft\n".to_owned();
+    assert!(s.edit_config_draft(scope, text.clone()));
+    let seq = s.config_scope_seq(scope);
+    assert!(s.select_workspace(Some("team".into()), Some("docs".into())));
+    assert!(!s.config_editors.contains_key(&scope));
+    assert!(s.select_workspace(Some("team".into()), Some("api".into())));
+    assert!(s.config_scope_seq(scope) > seq);
+    assert_eq!(s.config_editors[&scope].draft_source, text);
+    assert_eq!(
+        s.config_editors[&scope].revision.as_deref(),
+        Some("revision")
+    );
 }
 
 fn test_daemon_status() -> Value {
@@ -1520,6 +1578,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
                         Ok(serde_json::to_value(item).unwrap())
                     }
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        execution: Default::default(),
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: Some(RunTargetView {
                             project_id: params["run"]["project"]
@@ -2933,6 +2992,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                         }
                     }
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        execution: Default::default(),
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: Some(RunTargetView {
                             project_id: "vault".into(),

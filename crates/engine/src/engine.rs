@@ -1703,6 +1703,7 @@ pub struct Engine {
     builtin_gateway_info_hook: Arc<Mutex<Option<BuiltinGatewayInfoHook>>>,
     cached_resolved_secrets: Arc<Mutex<VecDeque<String>>>,
     extra_redaction_secrets: Arc<Mutex<Option<ExtraSecretsHook>>>,
+    pub(crate) quota_notices: Arc<crate::execution::QuotaNotices>,
     run_prs: Arc<Mutex<BTreeMap<RunId, u64>>>,
     run_pushed_shas: Arc<Mutex<BTreeMap<(RunId, String), String>>>,
     worker_control_signals: Arc<Mutex<BTreeMap<RunId, PendingWorkerSignals>>>,
@@ -1907,6 +1908,7 @@ impl Engine {
             builtin_gateway_info_hook: Arc::new(Mutex::new(None)),
             cached_resolved_secrets: Arc::new(Mutex::new(VecDeque::new())),
             extra_redaction_secrets: Arc::new(Mutex::new(None)),
+            quota_notices: Arc::default(),
             run_prs: Arc::new(Mutex::new(BTreeMap::new())),
             run_pushed_shas: Arc::new(Mutex::new(BTreeMap::new())),
             worker_control_signals: Arc::new(Mutex::new(BTreeMap::new())),
@@ -2014,6 +2016,7 @@ impl Engine {
             builtin_gateway_info_hook: Arc::clone(&self.builtin_gateway_info_hook),
             cached_resolved_secrets: Arc::new(Mutex::new(VecDeque::new())),
             extra_redaction_secrets: Arc::clone(&self.extra_redaction_secrets),
+            quota_notices: Arc::clone(&self.quota_notices),
             run_prs: Arc::clone(&self.run_prs),
             run_pushed_shas: Arc::clone(&self.run_pushed_shas),
             worker_control_signals: Arc::clone(&self.worker_control_signals),
@@ -5436,6 +5439,28 @@ impl Engine {
         })
     }
 
+    /// Previews one layer over the layers it inherits from. A broken parent leaves
+    /// the editable draft available without claiming an effective value.
+    pub fn preview_config(
+        &self,
+        scope: ConfigScope,
+        source: &str,
+        edits: &[yunta_domain::settings::ConfigEdit],
+        allow_person: bool,
+    ) -> Result<yunta_domain::settings::ConfigForm, String> {
+        let include_person =
+            allow_person && !self.is_remote_mode() && scope == ConfigScope::Project;
+        let parents = read_trusted_host_layers(
+            &self.data_dir,
+            include_person.then_some(self.person_root.as_path()),
+        );
+        yunta_domain::settings::layered_form(source, scope, edits, parents.ok(), |resolved| {
+            if let Some(policy) = self.active_policy() {
+                apply_policy_to_config(resolved, &policy);
+            }
+        })
+    }
+
     /// Returns the loaded project config clamped by any active organization policy ceilings.
     pub fn load_config(&self) -> Config {
         (*self.load_config_arc()).clone()
@@ -6575,6 +6600,7 @@ impl Engine {
             }
         }
 
+        let mut execution = yunta_protocol::views::ExecutionPlan::default();
         let mut launches: Vec<(
             yunta_domain::id::ProviderId,
             yunta_domain::config::LoadsPolicy,
@@ -6713,7 +6739,8 @@ impl Engine {
                 // applying hierarchical runner overrides where present and deduplicating identical
                 // `(target, depth)` states when no path-specific override targets the subtree.
                 // The root is walked without the nodes `left_out` names, which call nothing.
-                let reachable = |left_out: &BTreeSet<NodeId>| -> Vec<Workflow> {
+                let reachable = |left_out: &BTreeSet<NodeId>| {
+                    let mut calls = Vec::new();
                     let mut reachable_wfs: Vec<Workflow> = Vec::new();
                     let mut root = wf.clone();
                     root.nodes.retain(|id, _| !left_out.contains(id));
@@ -6728,9 +6755,10 @@ impl Engine {
                     };
                     let mut q: VecDeque<(Option<NodePath>, Workflow, Vec<String>, u32)> =
                         VecDeque::from([(None, root, vec![req.workflow.clone()], 0)]);
-                    let mut seen_states: BTreeSet<(Option<NodePath>, String, u32)> =
-                        BTreeSet::from([(None, req.workflow.clone(), 0)]);
+                    let mut seen_states =
+                        BTreeMap::from([((None, req.workflow.clone(), 0), 0usize)]);
                     while let Some((cur_prefix, cur, stack, cur_depth)) = q.pop_front() {
+                        let mut children = Vec::new();
                         for (nid, node) in &cur.nodes {
                             if let NodeKind::Call(c) = &node.kind {
                                 let target = c.workflow.as_str().to_string();
@@ -6750,49 +6778,57 @@ impl Engine {
                                 } else {
                                     (None, target.clone(), next_depth)
                                 };
-                                if seen_states.insert(state_key) {
-                                    if let Ok((_, mut sub_wf)) =
-                                        self.workflows.get_scoped(&target, None, allow_person)
-                                    {
-                                        let mut dummy_gates = BTreeMap::new();
-                                        // best-effort: apply valid hierarchical overrides so preflight checks effective runners.
-                                        let _ = apply_call_overrides_raw(
-                                            &mut sub_wf,
-                                            &mut dummy_gates,
-                                            &child_path,
-                                            req.ask_always,
-                                            &req.runners,
-                                            &cfg.run,
-                                        );
-                                        let mut next_stack = stack.clone();
-                                        next_stack.push(target);
-                                        q.push_back((
-                                            Some(child_path),
-                                            sub_wf,
-                                            next_stack,
-                                            next_depth,
-                                        ));
-                                    }
+                                if let Some(&index) = seen_states.get(&state_key) {
+                                    children.push((nid.clone(), index));
+                                } else if let Ok((_, mut sub_wf)) =
+                                    self.workflows.get_scoped(&target, None, allow_person)
+                                {
+                                    let index = seen_states.len();
+                                    seen_states.insert(state_key, index);
+                                    children.push((nid.clone(), index));
+                                    let mut dummy_gates = BTreeMap::new();
+                                    // best-effort: apply valid hierarchical overrides so preflight checks effective runners.
+                                    let _ = apply_call_overrides_raw(
+                                        &mut sub_wf,
+                                        &mut dummy_gates,
+                                        &child_path,
+                                        req.ask_always,
+                                        &req.runners,
+                                        &cfg.run,
+                                    );
+                                    let mut next_stack = stack.clone();
+                                    next_stack.push(target);
+                                    q.push_back((Some(child_path), sub_wf, next_stack, next_depth));
                                 }
                             }
                         }
+                        calls.push(children);
                         reachable_wfs.push(cur);
                     }
-                    reachable_wfs
+                    (reachable_wfs, calls)
                 };
-                let reachable_wfs = reachable(&BTreeSet::new());
+                let reachable_graph = reachable(&BTreeSet::new());
+                let reachable_wfs = &reachable_graph.0;
                 target = Some(self.run_target(
                     &cfg,
                     spend_project,
                     req.workspace.as_deref(),
                     req.work_item.as_deref(),
-                    &reachable_wfs,
+                    reachable_wfs,
                     level,
                 ));
                 // What the request can launch: a node its inputs rule out starts no session and
                 // no command, so the launch report asks nothing of this machine for it.
-                let launchable_wfs = (!ruled_out.is_empty()).then(|| reachable(&ruled_out));
-                let launchable_wfs = launchable_wfs.as_deref().unwrap_or(&reachable_wfs);
+                let filtered = (!ruled_out.is_empty()).then(|| reachable(&ruled_out));
+                let (launchable_wfs, calls) = filtered.as_ref().unwrap_or(&reachable_graph);
+                execution = crate::execution::plan(
+                    self,
+                    launchable_wfs,
+                    calls,
+                    &cfg,
+                    active_policy.as_ref(),
+                    is_remote,
+                );
                 let workflow_uses_providers = reachable_wfs.iter().any(|w| {
                     w.nodes
                         .values()
@@ -6910,7 +6946,7 @@ impl Engine {
                 // sub-workflows so preflight matches what `check_workflow` and execution require.
                 let mut missing_runners: BTreeSet<String> = BTreeSet::new();
                 let mut missing_commands: BTreeSet<String> = BTreeSet::new();
-                for cur_wf in &reachable_wfs {
+                for cur_wf in reachable_wfs {
                     for node in cur_wf.nodes.values() {
                         match &node.kind {
                             NodeKind::Agent(a) => {
@@ -7168,6 +7204,7 @@ impl Engine {
         }
 
         let report = PreflightReport {
+            execution,
             mode,
             target,
             workflow: req.workflow.clone(),
@@ -20205,7 +20242,7 @@ pub(crate) fn builtin_hosts(cli: Option<KnownCli>) -> BTreeSet<String> {
     .unwrap_or_default()
 }
 
-fn validate_runner_override_against_policy(
+pub(crate) fn validate_runner_override_against_policy(
     runner_name: &str,
     cfg: &Config,
     policy: &OrgPolicy,

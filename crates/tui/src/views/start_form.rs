@@ -97,6 +97,18 @@ pub(crate) fn render_start_form(
         header_area,
     );
 
+    if app.start_form.runner_picker.is_some() {
+        render_runner_picker(frame, body_area, app, theme);
+        render_status_bar(
+            frame,
+            status_area,
+            "RUNNERS",
+            "One run",
+            "Enter apply  Esc cancel  x defaults",
+            theme,
+        );
+        return;
+    }
     if body_area.width >= START_PREVIEW_MIN_COLS {
         let split = Layout::default()
             .direction(Direction::Horizontal)
@@ -530,6 +542,66 @@ fn append_preflight_lines(
             ),
             theme.tone(tone),
         )));
+        let plan = &report.execution;
+        if !plan.steps.is_empty() {
+            let mut names = std::collections::BTreeSet::new();
+            for step in &plan.steps {
+                names.extend(step.runners.iter().map(String::as_str));
+            }
+            let label = if app.start_form.runners.is_empty() {
+                "Workflow defaults".to_string()
+            } else {
+                match app.start_form.runners.len() {
+                    1 => "1 step override".into(),
+                    n => format!("{n} step overrides"),
+                }
+            };
+            lines.push(Line::styled(
+                format!("[p] Runners · {label}"),
+                theme.tone(Tone::Accent),
+            ));
+            for name in names.iter().take(3) {
+                let Some(runner) = plan.choices.iter().find(|r| r.name == *name) else {
+                    lines.push(Line::styled(
+                        format!("{name} · unresolved"),
+                        theme.tone(Tone::Warning),
+                    ));
+                    continue;
+                };
+                let mut text = format!(
+                    "{} · {} / {}",
+                    name,
+                    runner.provider,
+                    runner.model.as_deref().unwrap_or("Automatic")
+                );
+                if !runner.fallback.is_empty() {
+                    text.push_str(&format!(" · fallback {}", runner.fallback.join(" → ")));
+                }
+                for chunk in hard_wrap_tokens(&text, inner_w) {
+                    lines.push(Line::styled(chunk, theme.body()));
+                }
+                for reason in runner.blocked.iter().chain(&runner.warning) {
+                    for chunk in hard_wrap_tokens(reason, inner_w) {
+                        lines.push(Line::styled(chunk, theme.tone(Tone::Warning)));
+                    }
+                }
+            }
+            if names.len() > 3 || plan.truncated {
+                lines.push(Line::styled(
+                    "Partial list · p to inspect steps",
+                    theme.tone(Tone::Warning),
+                ));
+            }
+            lines.push(Line::styled(
+                "Credits unknown · P providers · C settings",
+                theme.muted(),
+            ));
+        } else if !app.start_form.runners.is_empty() {
+            lines.push(Line::styled(
+                "X restore workflow runners",
+                theme.tone(Tone::Accent),
+            ));
+        }
         if report.ok() {
             for warn in &report.warnings {
                 for chunk in hard_wrap_tokens(&format!("Warning: {warn}"), inner_w) {
@@ -793,6 +865,114 @@ fn render_workflow_preview(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, them
 }
 
 // The script's kit, `yunta-testkit`, pulls in the sandbox, which the Windows client never builds.
+fn render_runner_picker(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+    let (Some(picker), Some(report)) = (
+        &app.start_form.runner_picker,
+        app.start_form.settled_report(),
+    ) else {
+        return;
+    };
+    let plan = &report.execution;
+    let width = usize::from(area.width.saturating_sub(2)).max(1);
+    let height = usize::from(area.height.saturating_sub(2));
+    let mut lines = vec![
+        Line::styled(
+            "↑ ↓ step   ← → runner   Enter apply   Esc cancel",
+            theme.muted(),
+        ),
+        Line::styled("This run only · Credits unknown", theme.tone(Tone::Info)),
+    ];
+    let step = picker.target.checked_sub(1).and_then(|i| plan.steps.get(i));
+    let choice = picker
+        .choice
+        .checked_sub(1)
+        .and_then(|i| plan.choices.get(i));
+    let title = match step {
+        Some(step) => format!("{} · currently {}", step.path, step.runners.join(" + ")),
+        None => format!(
+            "All editable steps ({}) · fixed steps stay as written",
+            plan.steps.iter().filter(|s| s.locked.is_none()).count()
+        ),
+    };
+    for line in hard_wrap_tokens(&title, width) {
+        lines.push(Line::styled(line, theme.primary()));
+    }
+    let details = if let Some(runner) = choice {
+        let mut summary = format!(
+            "{} · {} / {}",
+            runner.name,
+            runner.provider,
+            runner.model.as_deref().unwrap_or("Automatic")
+        );
+        if let Some(effort) = &runner.effort {
+            summary.push_str(&format!(" · {effort} effort"));
+        }
+        if !runner.fallback.is_empty() {
+            summary.push_str(&format!(" · fallback {}", runner.fallback.join(" → ")));
+        }
+        summary
+    } else {
+        "Workflow defaults · remove overrides".to_owned()
+    };
+    for line in hard_wrap_tokens(
+        &format!(
+            "‹ {} ›  {}/{}",
+            details,
+            picker.choice + 1,
+            plan.choices.len() + 1
+        ),
+        width,
+    ) {
+        lines.push(Line::styled(line, theme.tone(Tone::Accent)));
+    }
+    if let Some(reason) = picker.unavailable(plan) {
+        for line in hard_wrap_tokens(&format!("Unavailable · {reason}"), width) {
+            lines.push(Line::styled(line, theme.tone(Tone::Danger)));
+        }
+    }
+    if let Some(warning) = choice.and_then(|r| r.warning.as_deref()) {
+        for line in hard_wrap_tokens(&format!("Recent warning · {warning}"), width) {
+            lines.push(Line::styled(line, theme.tone(Tone::Warning)));
+        }
+    }
+    lines.push(Line::default());
+    let visible = height.saturating_sub(lines.len());
+    let from = picker.target.saturating_sub(visible.saturating_sub(1));
+    for index in (from..=plan.steps.len()).take(visible) {
+        let text = if index == 0 {
+            "All editable steps".to_owned()
+        } else {
+            let Some(step) = plan.steps.get(index - 1) else {
+                continue;
+            };
+            let tag = if step.locked.is_some() {
+                " · fixed"
+            } else if app.start_form.runners.contains_key(&step.path) {
+                " · override"
+            } else {
+                ""
+            };
+            format!("{}   {}{tag}", step.path, step.runners.join(" + "))
+        };
+        let (prefix, style) = if index == picker.target {
+            ("› ", theme.tone(Tone::Accent))
+        } else {
+            ("  ", theme.body())
+        };
+        lines.push(Line::styled(
+            truncate_to_width(&format!("{prefix}{text}"), width, theme.ellipsis()),
+            style,
+        ));
+    }
+    let block = Block::default()
+        .title(" Providers and models ")
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.border(true))
+        .style(theme.surface());
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
 #[cfg(unix)]
 #[cfg(test)]
 mod tests;

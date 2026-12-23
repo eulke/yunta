@@ -539,6 +539,7 @@ pub const fn is_read_only_method(method: Method) -> bool {
             | Method::ProviderModels
             | Method::ProviderStatus
             | Method::ConfigGet
+            | Method::ConfigEdit
             | Method::ConfigCheck
             | Method::DaemonStatus
             | Method::DaemonDiagnose

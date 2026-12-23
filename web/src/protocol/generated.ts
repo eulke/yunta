@@ -340,6 +340,38 @@ export type ConfigDriftView = {
   runners?: Array<RunnerChangeView> | undefined;
 };
 
+export type ConfigEdit = {
+  op: "set";
+  path: Array<string>;
+  value: unknown;
+} | {
+  op: "unset";
+  path: Array<string>;
+};
+
+export type ConfigEditParams = {
+  edits?: Array<ConfigEdit> | undefined;
+  project?: string | null | undefined;
+  scope: string;
+  source: string;
+};
+
+export type ConfigField = {
+  description: string;
+  effective?: string | null | undefined;
+  kind: string;
+  label: string;
+  options: Array<string>;
+  path: Array<string>;
+  section: string;
+};
+
+export type ConfigForm = {
+  fields: Array<ConfigField>;
+  source: string;
+  values: unknown;
+};
+
 export type ConfigGatewayViolation = {
   message: string;
   project_scoped?: boolean | undefined;
@@ -1088,6 +1120,28 @@ export type EventsSinceParams = {
 };
 
 export type ExecutionMode = "local" | "remote_only";
+
+export type ExecutionPlan = {
+  choices: Array<ExecutionRunner>;
+  steps: Array<ExecutionStep>;
+  truncated: boolean;
+};
+
+export type ExecutionRunner = {
+  blocked?: string | null | undefined;
+  effort?: string | null | undefined;
+  fallback: Array<string>;
+  model?: string | null | undefined;
+  name: string;
+  provider: string;
+  warning?: string | null | undefined;
+};
+
+export type ExecutionStep = {
+  locked?: string | null | undefined;
+  path: string;
+  runners: Array<string>;
+};
 
 export type ExpectedRevision = {
   kind: "absent";
@@ -2235,6 +2289,7 @@ export type PreflightMode = "launch" | "readiness";
 
 export type PreflightReport = {
   base_sha: string;
+  execution?: ExecutionPlan | undefined;
   inputs?: Array<WorkflowInputView> | undefined;
   issues: Array<PreflightIssue>;
   mode: PreflightMode;
@@ -3894,6 +3949,7 @@ export const PROTOCOL_METHODS = [
   "provider.status",
   "provider.probe",
   "config.get",
+  "config.edit",
   "config.check",
   "config.save",
   "daemon.status",
@@ -4310,6 +4366,12 @@ export interface MethodMap {
   "config.get": {
     params: ConfigGetParams;
     result: ConfigGetResult;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "config.edit": {
+    params: ConfigEditParams;
+    result: ConfigForm;
     minRole: "viewer";
     errors: ProtocolErrorCode;
   };

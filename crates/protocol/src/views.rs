@@ -1391,11 +1391,50 @@ impl WorkflowInputView {
     }
 }
 
+/// Roles reachable with this request. Paths distinguish calls to the same workflow.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExecutionPlan {
+    pub steps: Vec<ExecutionStep>,
+    pub choices: Vec<ExecutionRunner>,
+    pub truncated: bool,
+}
+
+impl ExecutionPlan {
+    fn is_empty(&self) -> bool {
+        self.steps.is_empty() && !self.truncated
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExecutionStep {
+    pub path: String,
+    pub runners: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked: Option<String>,
+}
+
+/// One configured binding. An omitted model leaves selection to the provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExecutionRunner {
+    pub name: String,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    pub fallback: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
 /// Whether a run request can start, as `run.preflight` answers it and as `run.start` is
 /// refused by it: every blocker is one issue, and the report is `ok` when it has none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(into = "PreflightReportJson", from = "PreflightReportJson")]
 pub struct PreflightReport {
+    pub execution: ExecutionPlan,
     pub mode: PreflightMode,
     pub target: Option<RunTargetView>,
     pub workflow: String,
@@ -1411,6 +1450,8 @@ pub struct PreflightReport {
 /// issues decide. Its schema is the report's, under the report's name and description.
 #[derive(Serialize, Deserialize, JsonSchema)]
 struct PreflightReportJson {
+    #[serde(default, skip_serializing_if = "ExecutionPlan::is_empty")]
+    execution: ExecutionPlan,
     /// The question this report answers: whether the request can launch, or whether a person
     /// can start filling it in.
     mode: PreflightMode,
@@ -1431,6 +1472,7 @@ impl From<PreflightReport> for PreflightReportJson {
     fn from(report: PreflightReport) -> Self {
         Self {
             ok: report.ok(),
+            execution: report.execution,
             mode: report.mode,
             target: report.target,
             workflow: report.workflow,
@@ -1446,6 +1488,7 @@ impl From<PreflightReport> for PreflightReportJson {
 impl From<PreflightReportJson> for PreflightReport {
     fn from(json: PreflightReportJson) -> Self {
         Self {
+            execution: json.execution,
             mode: json.mode,
             target: json.target,
             workflow: json.workflow,
@@ -1616,6 +1659,7 @@ mod tests {
             })
             .collect();
         PreflightReport {
+            execution: Default::default(),
             mode,
             target: None,
             workflow: "fix".into(),

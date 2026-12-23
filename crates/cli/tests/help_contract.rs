@@ -192,6 +192,7 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
         (Method::ProviderModels, "provider.models", Role::Viewer),
         (Method::RunPreflight, "run.preflight", Role::Runner),
         (Method::ConfigCheck, "config.check", Role::Viewer),
+        (Method::ConfigEdit, "config.edit", Role::Viewer),
         (Method::ConfigSave, "config.save", Role::Admin),
     ];
     for (method, name, role) in expected_methods {
@@ -363,6 +364,7 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
     }])
     .unwrap();
     let preflight_val = serde_json::to_value(PreflightReport {
+        execution: Default::default(),
         target: None,
         mode: yunta_protocol::methods::PreflightMode::Launch,
         workflow: "demo".into(),

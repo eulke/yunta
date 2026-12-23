@@ -1557,6 +1557,22 @@ impl OpenTaskSession {
                 }
             }
 
+            match (&terminal_fail, &turn_stop) {
+                (Some(SessionFailureCause::QuotaExhausted { .. }), _) => {
+                    engine.quota_notices.exhausted(
+                        engine.project_root(),
+                        &self.provider_id,
+                        engine.now(),
+                    );
+                }
+                (None, Some(ProviderStopReason::EndTurn)) => {
+                    engine
+                        .quota_notices
+                        .succeeded(engine.project_root(), &self.provider_id);
+                }
+                _ => {}
+            }
+
             let refused = matches!(
                 terminal_fail,
                 Some(

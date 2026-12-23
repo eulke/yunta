@@ -4,6 +4,9 @@
 //! Reads only `yunta-protocol` views and emits protocol-only [`Effect`] values.
 //! Never references internal engine run-state types or folds raw events.
 
+mod execution;
+pub(crate) mod settings;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseKind};
@@ -257,6 +260,11 @@ pub struct StartFormState {
     pub editing: Option<TextEditBuffer>,
     pub request: String,
     pub selected_gates: BTreeMap<String, Option<String>>,
+    /// Overrides for this form and workflow only, keyed by exact step path.
+    pub runners: BTreeMap<String, RunnerName>,
+    pub(crate) runner_picker: Option<execution::RunnerPicker>,
+    /// Esc from a setup screen resumes the same checked launch instead of opening a new one.
+    pub(crate) return_from_setup: bool,
     /// The text of each input the person set, by workflow and then by input: only texts
     /// [`WorkflowInputView::held`] gave.
     pub inputs: BTreeMap<String, BTreeMap<String, String>>,
@@ -387,6 +395,15 @@ impl StartFormState {
             workflow: workflow.to_string(),
             request: Some(self.request.clone()).filter(|request| !request.is_empty()),
             inputs: self.inputs.get(workflow).cloned().unwrap_or_default(),
+            runners: if self
+                .selected_workflow
+                .as_deref()
+                .is_none_or(|name| name == workflow)
+            {
+                self.runners.clone()
+            } else {
+                BTreeMap::new()
+            },
             gates: self
                 .selected_gates
                 .iter()
@@ -486,6 +503,7 @@ impl StartFormState {
 /// Scoped CAS configuration buffer inside `ScreenId::Settings`.
 #[derive(Debug, Clone, Default)]
 pub struct ScopeConfigState {
+    pub(crate) fields: settings::Fields,
     pub loaded: bool,
     pub dirty: bool,
     /// True while a `config.check` / `config.save` sequence is in flight for this scope,
@@ -698,6 +716,7 @@ pub struct TuiApp {
     pub org_config: ScopeConfigState,
     pub settings_edit_line: TextEditBuffer,
     pub editing_settings: bool,
+    pub(crate) editing_field: Option<settings::Edit>,
     pub settings_scroll: usize,
 
     pub lifecycle_confirm: Option<LifecycleConfirm>,
@@ -829,6 +848,7 @@ impl TuiApp {
             org_config: ScopeConfigState::default(),
             settings_edit_line: TextEditBuffer::new(),
             editing_settings: false,
+            editing_field: None,
             settings_scroll: 0,
             lifecycle_confirm: None,
             last_prune_preview: None,
@@ -1217,7 +1237,13 @@ impl TuiApp {
 
     /// Handles one decoded terminal key event with explicit `is_repeat` flag.
     pub fn handle_key(&mut self, key: KeyEvent, is_repeat: bool) -> UpdateOutcome {
+        let from_start = self.screen == ScreenId::StartForm;
         let outcome = self.handle_key_on_screen(key, is_repeat);
+        if matches!(self.screen, ScreenId::Settings | ScreenId::Providers) {
+            self.start_form.return_from_setup |= from_start;
+        } else if self.screen != ScreenId::EditorDiagnostics {
+            self.start_form.return_from_setup = false;
+        }
         self.forget_run_message_left_behind();
         outcome
     }
@@ -1545,7 +1571,12 @@ impl TuiApp {
             return true;
         }
         if self.editing_settings {
+            self.editing_field = None;
+            self.settings_edit_line.clear();
             self.editing_settings = false;
+            return true;
+        }
+        if self.screen == ScreenId::StartForm && self.start_form.runner_picker.take().is_some() {
             return true;
         }
         if self.screen == ScreenId::StartForm && self.start_form.typing() {
@@ -2043,6 +2074,16 @@ impl TuiApp {
             return UpdateOutcome::handled(Vec::new());
         }
 
+        if self.start_form.runner_picker.is_none()
+            && key.code == KeyCode::Char('X')
+            && !self.start_form.runners.is_empty()
+        {
+            self.start_form.runners.clear();
+            return UpdateOutcome::handled(self.ask_if_changed());
+        }
+        if self.start_form.runner_picker.is_some() || key.code == KeyCode::Char('p') {
+            return self.handle_runner_key(key);
+        }
         let fields = self.start_form_fields();
         let cur_idx = fields
             .iter()
@@ -3333,6 +3374,9 @@ impl TuiApp {
     }
 
     fn handle_settings_key(&mut self, key: KeyEvent) -> UpdateOutcome {
+        if let Some(outcome) = self.settings_field_key(key) {
+            return outcome;
+        }
         if self.editing_settings {
             return match key.code {
                 KeyCode::Esc => {
@@ -3352,7 +3396,7 @@ impl TuiApp {
                     cfg.source.push_str(&line);
                     cfg.source.push('\n');
                     cfg.dirty = true;
-                    UpdateOutcome::handled(Vec::new())
+                    UpdateOutcome::handled(cfg.rebuild_fields(scope).into_iter().collect())
                 }
                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.settings_edit_line.clear();
@@ -3383,6 +3427,19 @@ impl TuiApp {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.pending_workflow_edit = None;
                 self.pending_config_edit = None;
+                if self.start_form.return_from_setup {
+                    if self.project_config.saving || self.person_config.saving {
+                        self.notice = Some(
+                            "Wait for the save to finish before rechecking this launch.".into(),
+                        );
+                        return UpdateOutcome::handled(Vec::new());
+                    }
+                    if self.project_config.dirty || self.person_config.dirty {
+                        self.notice =
+                            Some("Draft preserved. The check uses saved settings.".into());
+                    }
+                    return self.prepare_start_form();
+                }
                 self.screen = ScreenId::Runs;
                 UpdateOutcome::handled(Vec::new())
             }
@@ -3480,6 +3537,7 @@ impl TuiApp {
                     ));
                     return UpdateOutcome::handled(Vec::new());
                 }
+                self.config_state_mut(scope).fields.advanced = true;
                 self.editing_settings = true;
                 UpdateOutcome::handled(Vec::new())
             }
@@ -4028,6 +4086,8 @@ impl TuiApp {
             }
             News::RunStarted(run) => {
                 if let Some(workflow) = self.start_form.starting.take() {
+                    self.start_form.runners.clear();
+                    self.start_form.runner_picker = None;
                     self.start_form.request.clear();
                     self.start_form.inputs.remove(&workflow);
                 }
@@ -4673,6 +4733,20 @@ impl TuiApp {
             News::InitiativesChanged => {
                 effects.push(Effect::ListInitiatives);
             }
+            News::SettingsPreviewed {
+                scope,
+                generation,
+                result,
+            } => {
+                let cfg = self.config_state_mut(scope);
+                if cfg.fields.generation == generation {
+                    match result {
+                        Ok(preview) if preview.source == cfg.source => cfg.fields.resolve(preview),
+                        Err(err) => cfg.fields.preview_error = Some(err.fix),
+                        _ => {}
+                    }
+                }
+            }
             News::ConfigLoaded {
                 scope,
                 source,
@@ -4680,6 +4754,9 @@ impl TuiApp {
                 req_id,
             } => {
                 let target_scope = scope.unwrap_or(self.settings_scope);
+                if self.editing_settings && target_scope == self.settings_scope {
+                    return effects;
+                }
                 {
                     let cfg = self.config_state_mut(target_scope);
                     if req_id < cfg.latest_req_id {
@@ -4705,6 +4782,7 @@ impl TuiApp {
                         cfg.revision = revision.clone();
                         cfg.source = source.clone();
                     }
+                    effects.extend(cfg.rebuild_fields(target_scope));
                 }
                 if let Some(recovery) = &mut self.editor_recovery {
                     if matches!(recovery.target, EditorTarget::Config { scope: s } if s == target_scope)
@@ -5529,6 +5607,8 @@ impl TuiApp {
     /// goes.
     fn move_start_form_to(&mut self, workflow: Option<String>) {
         self.keep_start_edit();
+        self.start_form.runners.clear();
+        self.start_form.runner_picker = None;
         self.start_form.selected_workflow = workflow;
         self.start_form.workflow_detail = None;
         self.start_form.selected_gates.clear();
@@ -5558,6 +5638,7 @@ impl TuiApp {
         }
         let run = self.form_request();
         self.start_form.preflight_seq = self.start_form.preflight_seq.wrapping_add(1);
+        self.start_form.runner_picker = None;
         self.start_form.preflight_loading = true;
         self.start_form.preflight_error = None;
         self.start_form.asked = Some(run.clone());
@@ -5586,6 +5667,7 @@ impl TuiApp {
         let form = &self.start_form;
         !self.is_in_maintenance()
             && !form.typing()
+            && form.runner_picker.is_none()
             && !form.preflight_loading
             && form.starting.is_none()
             && form.preflight_error.is_none()
@@ -5984,6 +6066,10 @@ impl TuiApp {
             ScreenId::Runs
         };
         self.restore_start_form();
+        if self.start_form.starting.is_none() {
+            self.start_form.runners.clear();
+            self.start_form.runner_picker = None;
+        }
         self.prepare_start_form()
     }
 
@@ -6047,7 +6133,9 @@ impl TuiApp {
             (None, _) => 0,
         };
         let name = self.workflows.get(next).map(|wf| wf.name.clone());
-        self.move_start_form_to(name.clone());
+        if name.as_deref() != self.start_workflow() {
+            self.move_start_form_to(name.clone());
+        }
         let mut effects = Vec::new();
         if let Some(name) = name {
             effects.push(Effect::GetWorkflow { name: name.clone() });
@@ -7001,6 +7089,9 @@ impl TuiApp {
         let total = self.provider_ids().len();
         let half_page = usize::from((self.viewport.1 / 2).max(4));
         match key.code {
+            KeyCode::Esc | KeyCode::Char('q') if self.start_form.return_from_setup => {
+                self.prepare_start_form()
+            }
             KeyCode::Esc | KeyCode::Char('q') => self.jump_cockpit_screen('1'),
             KeyCode::Char(c @ ('1'..='8' | 'S' | 'M')) => self.jump_cockpit_screen(c),
             KeyCode::Char('t') => {

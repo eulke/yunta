@@ -249,6 +249,33 @@ impl<'a> LaunchCheck<'a> {
     }
 }
 
+pub(crate) fn node_launch<'a>(
+    kind: &'a NodeKind,
+    workflow: &'a Workflow,
+    config: &Config,
+) -> Option<(Vec<Option<&'a RunnerName>>, LoadsPolicy)> {
+    let (runners, loads): (Vec<Option<&RunnerName>>, _) = match kind {
+        NodeKind::Agent(agent) => {
+            let mut runners: Vec<Option<&RunnerName>> = agent.runners.iter().map(Some).collect();
+            if runners.is_empty() {
+                runners.push(agent.runner.as_ref().or(workflow.defaults.runner.as_ref()));
+            }
+            (runners, agent.loads)
+        }
+        NodeKind::Tasks(tasks) => (
+            vec![tasks.runner.as_ref().or(workflow.defaults.runner.as_ref())],
+            tasks.loads,
+        ),
+        NodeKind::Call(_) | NodeKind::Command(_) | NodeKind::Gate(_) | NodeKind::PullRequest(_) => {
+            return None
+        }
+    };
+    let loads = loads
+        .or(workflow.defaults.loads)
+        .unwrap_or(config.run.default_loads);
+    Some((runners, loads))
+}
+
 /// The provider and `loads:` of every session the `launchable` workflows may start, each pair
 /// once: each agent and tasks node's runners and their fallbacks, resolved to providers as a
 /// session resolves them, under the node's `loads:`, else its workflow's, else the run's default.
@@ -263,27 +290,9 @@ pub fn workflow_launches(
     let mut out = Vec::new();
     for workflow in launchable {
         for node in workflow.nodes.values() {
-            let (runners, loads): (Vec<Option<&RunnerName>>, _) = match &node.kind {
-                NodeKind::Agent(agent) => {
-                    let mut runners: Vec<Option<&RunnerName>> =
-                        agent.runners.iter().map(Some).collect();
-                    if runners.is_empty() {
-                        runners.push(agent.runner.as_ref().or(workflow.defaults.runner.as_ref()));
-                    }
-                    (runners, agent.loads)
-                }
-                NodeKind::Tasks(tasks) => (
-                    vec![tasks.runner.as_ref().or(workflow.defaults.runner.as_ref())],
-                    tasks.loads,
-                ),
-                NodeKind::Call(_)
-                | NodeKind::Command(_)
-                | NodeKind::Gate(_)
-                | NodeKind::PullRequest(_) => continue,
+            let Some((runners, loads)) = node_launch(&node.kind, workflow, config) else {
+                continue;
             };
-            let loads = loads
-                .or(workflow.defaults.loads)
-                .unwrap_or(config.run.default_loads);
             for runner in runners {
                 for provider in runner_providers(config, runner) {
                     if !out.contains(&(provider.clone(), loads)) {
@@ -366,6 +375,13 @@ fn command_secrets<'w>(declared: &'w RunConfig, name: &CommandName) -> &'w [Secr
         .map_or(&[], |command| command.secrets.as_slice())
 }
 
+pub(crate) fn seed_runner(config: &Config, runner: Option<&RunnerName>) -> Option<RunnerName> {
+    runner
+        .cloned()
+        .or_else(|| config.run.runners.keys().next().cloned())
+        .or_else(|| RunnerName::parse(KnownCli::DEFAULT.profile().id).ok())
+}
+
 /// The providers a session of `runner` would try, in order: the runner's and its fallbacks',
 /// with no runner the first configured runner or, with none, the default CLI, as a session seeds
 /// it. A name that is not a configured runner counts when the host resolves it as a provider, or
@@ -374,10 +390,7 @@ fn command_secrets<'w>(declared: &'w RunConfig, name: &CommandName) -> &'w [Secr
 /// nothing else says a fallback names nothing, and a start is refused for it.
 #[must_use]
 fn runner_providers(config: &Config, runner: Option<&RunnerName>) -> Vec<ProviderId> {
-    let seed = runner
-        .cloned()
-        .or_else(|| config.run.runners.keys().next().cloned())
-        .or_else(|| RunnerName::parse(KnownCli::DEFAULT.profile().id).ok());
+    let seed = seed_runner(config, runner);
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     let mut queue: VecDeque<(RunnerName, bool)> =

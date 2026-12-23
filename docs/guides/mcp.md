@@ -32,6 +32,20 @@ For a new project, ask the assistant to preview `project_init` with `dry_run` se
 
 For a workspace, use `workspace_workflows` and `work_diagnose` to inspect routing. Check the intended project, workspace, inputs and write scope with `run_preflight` in launch mode. Ask the assistant to show any blockers and warnings before it calls `run_start`.
 
+## Choose runners before launch
+
+Ask the assistant to show the provider, model and fallbacks for each step in `run_preflight`. Choose the workflow defaults or a configured runner from `execution.choices`. For one run, pass a `runners` map keyed by exact editable step paths, for example `{"fix/work":"spare"}`. Keep fixed reviews intact. Repeat `run_preflight` with that selection, then use the same launch arguments for `run_start`.
+
+Recent failures can warn about quota or credentials. Check actual credits in the provider account. A `provider_probe` without `turn` checks setup. A probe with `turn=true` spends tokens and requires separate approval.
+
+## Preview and save settings
+
+1. Read `config_get` with `scope` set to `project` or local `person`. Keep the source and revision. Use the same project on every call.
+2. Pass the scoped source to `config_edit` with typed edits such as `[{"op":"set","path":["limits","parallel_runs"],"value":2}]`. Use `op=unset` without a value to inherit. Inspect the preview privately. Share only the relevant settings and mask secrets.
+3. An Admin calls `config_save` with the preview source and the original `expected` revision. Use `{"kind":"absent"}` for a missing file or `{"kind":"revision","sha256":"…"}` for an existing file.
+
+A save or paid probe first returns `-32002`. Review the target and consequences. After explicit approval the assistant repeats the identical arguments with the single-use `confirmation_token`. A change requires another preview. On a file conflict, reread the layer and reapply the edits before asking again.
+
 ## Try the retry backoff fix
 
 In a [configured project](configure.md#check-readiness), ask your assistant to inspect the workflow first.

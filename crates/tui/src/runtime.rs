@@ -1067,6 +1067,16 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
     match transport.invoke(method, params).await {
         Ok(val) => effect.decode_response(val),
         Err(err) => match (&effect, err.code) {
+            (
+                Effect::PreviewSettings {
+                    scope, generation, ..
+                },
+                _,
+            ) => News::SettingsPreviewed {
+                scope: *scope,
+                generation: *generation,
+                result: Err(err),
+            },
             (Effect::RunPreflight { request_id, .. }, _) => News::PreflightFailed {
                 request_id: *request_id,
                 error: err,

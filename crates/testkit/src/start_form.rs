@@ -194,6 +194,7 @@ impl StartFormScript {
         issues: Vec<PreflightIssue>,
     ) -> PreflightReport {
         PreflightReport {
+            execution: Default::default(),
             mode,
             target: None,
             workflow: workflow.to_string(),

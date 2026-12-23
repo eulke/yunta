@@ -13,6 +13,7 @@ use yunta_protocol::views::{
     daemon_notices, DaemonStatusView, ExpectedRevision, ProviderStatusView, WorkflowCheckView,
 };
 
+use super::config::{handle_field, FieldAction};
 use super::{CliOutput, CommandCtx};
 use crate::cli::{
     AuditAction, ConfigAction, DaemonAction, PackAction, PolicyAction, ScheduleAction, TokenAction,
@@ -80,6 +81,23 @@ pub(super) async fn handle_pack(ctx: &CommandCtx<'_>, action: PackAction) -> Cli
 pub(super) async fn handle_config(ctx: &CommandCtx<'_>, action: Option<ConfigAction>) -> CliOutput {
     match action.unwrap_or(ConfigAction::Show) {
         ConfigAction::Show => ctx.exec(Method::ConfigGet, json!({})).await,
+        ConfigAction::Get(field) => handle_field(ctx, field, FieldAction::Get).await,
+        ConfigAction::Set {
+            field,
+            value,
+            literal,
+            dry_run,
+        } => {
+            let value = if literal {
+                Value::String(value)
+            } else {
+                serde_json::from_str(&value).unwrap_or(Value::String(value))
+            };
+            handle_field(ctx, field, FieldAction::Set { value, dry_run }).await
+        }
+        ConfigAction::Unset { field, dry_run } => {
+            handle_field(ctx, field, FieldAction::Unset { dry_run }).await
+        }
         ConfigAction::Save {
             file,
             scope,

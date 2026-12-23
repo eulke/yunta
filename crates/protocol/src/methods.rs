@@ -289,6 +289,8 @@ pub enum Method {
     ProviderProbe,
     #[serde(rename = "config.get")]
     ConfigGet,
+    #[serde(rename = "config.edit")]
+    ConfigEdit,
     #[serde(rename = "config.check")]
     ConfigCheck,
     #[serde(rename = "config.save")]
@@ -527,6 +529,7 @@ impl Method {
         Self::ProviderStatus,
         Self::ProviderProbe,
         Self::ConfigGet,
+        Self::ConfigEdit,
         Self::ConfigCheck,
         Self::ConfigSave,
         Self::DaemonStatus,
@@ -669,6 +672,7 @@ impl Method {
             Self::ProviderStatus => "provider.status",
             Self::ProviderProbe => "provider.probe",
             Self::ConfigGet => "config.get",
+            Self::ConfigEdit => "config.edit",
             Self::ConfigCheck => "config.check",
             Self::ConfigSave => "config.save",
             Self::DaemonStatus => "daemon.status",
@@ -809,6 +813,7 @@ impl Method {
             | Self::ProviderModels
             | Self::ProviderStatus
             | Self::ConfigGet
+            | Self::ConfigEdit
             | Self::ConfigCheck
             | Self::DaemonStatus
             | Self::MigrationPlan
@@ -992,6 +997,7 @@ impl Method {
             | Self::ProviderModels
             | Self::ProviderStatus
             | Self::ConfigGet
+            | Self::ConfigEdit
             | Self::ConfigCheck
             | Self::ConfigSave
             | Self::DaemonStatus
@@ -1576,6 +1582,17 @@ pub struct PackParams {
 pub struct ConfigGetParams {
     #[serde(default)]
     pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+/// Preview changes against the supplied draft. Persistence requires a separate checked save.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigEditParams {
+    pub scope: String,
+    pub source: String,
+    #[serde(default)]
+    pub edits: Vec<yunta_domain::settings::ConfigEdit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
 }
@@ -2197,6 +2214,10 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         Method::ConfigGet => (
             schema_val::<ConfigGetParams>(),
             schema_val::<ConfigGetResult>(),
+        ),
+        Method::ConfigEdit => (
+            schema_val::<ConfigEditParams>(),
+            schema_val::<yunta_domain::settings::ConfigForm>(),
         ),
         Method::ConfigCheck => (
             schema_val::<ConfigCheckParams>(),

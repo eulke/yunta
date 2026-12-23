@@ -46,7 +46,20 @@ The start form holds the request and one text for each input you set to somethin
 - A `bool` input shows `true` and `false` side by side. With a default, that one starts chosen; with none, neither is, and one key answers either.
 - What you set stays while the TUI runs: closing the form or switching workflow and back shows it again. The request is one text across workflows, and each workflow keeps its own inputs. A started run clears the request and the inputs of the workflow it started. When the daemon lists the workflows again, the form stays on its workflow; if that workflow is gone, the form moves to the first one and checks again.
 
+When the workflow uses providers, press `p` to inspect the steps and configured runners before starting. A runner binds a provider to a model or leaves the choice automatic. Check fallback runners, restrictions and recent failures. Available credits remain unknown until you check the provider account.
+
+Use `↑` and `↓` to choose one step or all editable steps. Use `←` and `→` to select a runner. `Enter` applies the choice to this run and checks it again. `Esc` cancels. Choose workflow defaults to undo an override, or press `X` on the form to reset all choices. Fixed reviews stay intact. A partial plan only allows individual changes. From the start form, press `C` for Settings or `P` for Providers, then `Esc` to recheck the same draft against saved settings. Opening a new form or switching workflows clears runner overrides.
+
 For a blocked start (including an unreachable provider gateway, which offers `[P] Check Providers`), check providers with `7` (showing each profile's gateway origin, access class, and static state), the daemon with `8`, migrations with `M` or settings with `S`. A launch the organization's policy refuses shows the policy's fix and offers no provider check.
+
+## Edit settings with the keyboard
+
+Press `S` from Inbox or Runs, or `C` on the start form. Use `Tab` to switch layers. Project and personal drafts stay separate. Organization policy is read-only. Personal settings require a local connection.
+
+- Use `j` and `k` to select a field. Its detail shows the effective value when available. `Enter` toggles a switch or opens a field. Choose with `←` and `→` or type a value, then press `Enter` to keep it in the draft. `Ctrl+U` clears text and `Esc` cancels the edit.
+- Press `+` to name a runner and enter its provider. Select the model, effort and fallback fields under that runner to customize it. Press `c` for a named command. Use `a` to add a dotted key and a JSON value. For list fields, type comma-separated entries or a JSON array of strings.
+- Use `x` to remove a local value. On a runner's provider or a command's command line, confirm removal of the whole entry with `Enter`.
+- Use `y` to inspect Advanced YAML and `e` for the external editor. Invalid YAML opens in the source view for repair. An Admin saves the current draft with `w`. Yunta checks the source and the file revision before writing.
 
 ## Command palette, keymap overlay, and external editor
 

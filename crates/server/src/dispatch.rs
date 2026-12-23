@@ -3989,6 +3989,53 @@ impl Dispatcher {
                     to_val(redacted)
                 }
             }
+            "config.edit" => {
+                use yunta_domain::config::ConfigScope;
+                let p: yunta_protocol::methods::ConfigEditParams = parse_params(params)?;
+                let (scope, (_, engine)) = match p.scope.as_str() {
+                    "person" if auth.remote => {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            Some("remote_person_config_forbidden"),
+                            "remote servers do not expose personal host configuration",
+                        ));
+                    }
+                    "person" => (
+                        ConfigScope::Person,
+                        self.resolve_request_project_or_default_engine(auth, local_ctx)?,
+                    ),
+                    "project" => (
+                        ConfigScope::Project,
+                        self.resolve_project_override_engine(
+                            auth,
+                            local_ctx,
+                            p.project.as_deref(),
+                            false,
+                            "preview configuration for project",
+                        )?,
+                    ),
+                    _ => {
+                        return Err(ProtocolError::invalid(
+                            "config_scope",
+                            "choose project or person",
+                        ))
+                    }
+                };
+                let allow_person = !auth.remote;
+                let draft = tokio::task::spawn_blocking(move || {
+                    engine.preview_config(scope, &p.source, &p.edits, allow_person)
+                })
+                .await
+                .map_err(|_| {
+                    ProtocolError::new(
+                        ErrorCode::Internal,
+                        Some("config_edit"),
+                        "cannot preview configuration",
+                    )
+                })?
+                .map_err(|e| ProtocolError::invalid("config_edit", e))?;
+                to_val(draft)
+            }
             "config.check" => {
                 let p: ConfigCheckParams = parse_params(params)?;
                 if auth.remote {

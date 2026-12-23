@@ -31,6 +31,24 @@ The preflight shows the base and destination, access to files, delivery conditio
 
 In your own repository, preview setup with `yunta init --dry-run`. Choose a workflow with `yunta list`, inspect its inputs with `yunta show <workflow>` and include the request and inputs in the preflight. For a registered project, pass the same `--project` and `--workspace` on both commands. Check the target before approving work. A read-only decision needs an authorized approver.
 
+## Choose a provider for one run
+
+For a workflow with provider steps, `--preflight` lists the runner at each path and its configured provider, model, effort and fallbacks. Automatic means the provider chooses the model. A quota warning describes an earlier attempt. A sign-in blocker needs attention before launch. Check remaining credits in the provider account. `yunta provider probe <id>` checks setup without sending a turn. Adding `--turn` spends tokens.
+
+Keep the workflow defaults by omitting `--runner`. To change inherited steps only, add `--runner default=spare`. For an explicitly assigned step, use its exact path, for example `--runner fix/implement=spare`. Substitute a configured runner from the report. Repeat the flag for more editable steps. Keep fixed reviews intact. Recheck the same request with `--preflight` before launching. These choices leave the workflow and settings unchanged.
+
+## Edit one setting
+
+Check a field in the project layer, preview a change and save it.
+
+```sh
+yunta config get limits.parallel_runs
+yunta config set limits.parallel_runs 2 --dry-run
+yunta config set limits.parallel_runs 2
+```
+
+Use `yunta config unset limits.parallel_runs` to inherit again. Add `--scope person` to edit personal settings locally. If another writer changes the file, review it again before retrying. Use `yunta config show` to inspect the merged configuration.
+
 ## Recover from a failed step
 
 Use `yunta practice --failure` for an example that checks for a missing file. Inspect the failed attempt and exit status with `yunta status <run-id> --no-tui`, then read the options with `yunta decide <run-id> --no-tui`. Retry uses the same commit. Stop keeps the history. Use `yunta events <run-id>` for the timeline.

@@ -72,8 +72,9 @@ pub struct RunArgs {
     /// Include uncommitted working tree changes.
     #[arg(long)]
     pub with_changes: bool,
-    /// Override a runner mapping as `ROLE=RUNNER`.
-    #[arg(long = "runner", value_name = "ROLE=RUNNER", value_parser = parse_key_value)]
+    /// Use a configured runner for one step (`PATH=RUNNER`) or inherited steps
+    /// (`default=RUNNER`). Repeat for more steps. See --preflight for paths.
+    #[arg(long = "runner", value_name = "PATH=RUNNER", value_parser = parse_key_value)]
     pub runners: Vec<KeyValue>,
     /// Check the exact launch request, target, and blockers without starting a run.
     #[arg(long, conflicts_with = "detach")]

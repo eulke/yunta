@@ -259,6 +259,11 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static
             rows.extend([
                 ("Tab / S-Tab", "Cycle workflow, request, gates, inputs"),
                 ("i", "Type request or input value"),
+                ("p / X", "Select runners for this run / reset all"),
+                (
+                    "↑ ↓ / ← →",
+                    "Pick step / runner, Enter applies and rechecks",
+                ),
                 ("I / v", "Initialize project config (Admin) / Toggle YAML"),
                 ("C / M / P", "Open Settings / Migrations / Providers"),
                 ("J / K / PgUp/Dn", "Scroll preflight and form viewport"),
@@ -286,7 +291,11 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static
         ScreenId::Settings => {
             rows.extend([
                 ("Tab", "Cycle Person / Project / Organization"),
-                ("j / k / PgUp/Dn", "Scroll configuration and diff preview"),
+                ("j / k / PgUp/Dn", "Move between fields or scroll YAML"),
+                ("Enter / x", "Edit a setting / remove the local override"),
+                ("← → / Enter", "Choose a value / keep it in this draft"),
+                ("+ / c", "Add a runner / add a command"),
+                ("y / e", "Toggle Advanced YAML / open $EDITOR"),
                 ("I", "Initialize starter project config (Admin)"),
                 ("M", "Open Migrations for advisory config diffs"),
                 ("e", "Edit config YAML in $EDITOR (Admin, CAS save)"),

@@ -4,6 +4,7 @@
 //! [`crate::cli`] so CLI and MCP share the exact same daemon protocol and event
 //! semantics.
 
+mod config;
 mod ops;
 mod organizations;
 mod platform;
@@ -461,6 +462,7 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::ProviderStatus => Some("provider status"),
         Method::ProviderProbe => Some("provider probe"),
         Method::ConfigGet => Some("config show"),
+        Method::ConfigEdit => Some("config set --dry-run"),
         Method::ConfigCheck => Some("check --config"),
         Method::ConfigSave => Some("config save"),
         Method::DaemonStatus => Some("daemon status"),

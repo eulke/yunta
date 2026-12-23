@@ -65,6 +65,312 @@ mod tests {
     use crate::geometry::display_width;
     use crate::views::{buffer_to_plain_lines, render_app_to_buffer, render_app_to_text};
 
+    fn press_code(app: &mut TuiApp, code: KeyCode) -> Vec<Effect> {
+        app.handle_key(KeyEvent::plain(code), false).effects
+    }
+
+    fn typed(app: &mut TuiApp, value: &str) {
+        for c in value.chars() {
+            assert!(press_code(app, KeyCode::Char(c)).is_empty());
+        }
+    }
+
+    /// The keyboard edits only one layer while the effective preview may
+    /// arrive out of order. The write follows the same checked save as YAML.
+    /// Reached by: `crates/domain/src/settings.rs`, `crates/tui/src/state.rs`
+    #[test]
+    fn settings_field_drafts_survive_scope_changes_and_stale_effective_previews() {
+        use yunta_domain::config::{Config, ConfigScope};
+        use yunta_domain::settings::form;
+        use yunta_protocol::methods::Role;
+        let mut app = seeded_app();
+        app.connected_role = Some(Role::Admin);
+        app.screen = ScreenId::Settings;
+        app.settings_scope = SettingsScope::Project;
+        let src = "# private\nversion: 1\nmetrics:\n  enabled: true\n";
+        let effects = app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: src.into(),
+            revision: Some("rev".into()),
+            req_id: 0,
+        });
+        let effect = effects
+            .iter()
+            .find(|e| matches!(e, Effect::PreviewSettings { .. }))
+            .unwrap();
+        let initial = form(src, ConfigScope::Project, &[], Some(&Config::default())).unwrap();
+        let preview = effect.decode_response(serde_json::json!(initial));
+        for width in [60, 80, 120] {
+            let screen =
+                assert_exact_grid_geometry(&mut app, width, 24, &TuiTheme::plain_unicode());
+            for word in ["Base branch", "Inherited", "Collect metrics", "Enter edit"] {
+                assert!(screen.contains(word), "{word}\n{screen}");
+            }
+            assert!(!screen.contains("# private"));
+        }
+        press_code(&mut app, KeyCode::Enter);
+        typed(&mut app, "trunk");
+        let effects = press_code(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::PreviewSettings {
+                scope: SettingsScope::Project,
+                ..
+            }]
+        ));
+        app.apply_news(preview);
+        let local = |a: &TuiApp| a.project_config.fields.form.clone().unwrap().values;
+        assert_eq!(local(&app)["project"]["base"], "trunk");
+        assert!(app
+            .project_config
+            .fields
+            .selected()
+            .unwrap()
+            .effective
+            .is_none());
+        press_code(&mut app, KeyCode::Down);
+        press_code(&mut app, KeyCode::Enter);
+        press_code(&mut app, KeyCode::Right);
+        press_code(&mut app, KeyCode::Enter);
+        assert_eq!(local(&app)["defaults"]["ask"], "always");
+        press_code(&mut app, KeyCode::Char('x'));
+        assert!(local(&app).get("defaults").is_none());
+        press_code(&mut app, KeyCode::Down);
+        press_code(&mut app, KeyCode::Down);
+        press_code(&mut app, KeyCode::Enter);
+        assert_eq!(local(&app)["metrics"]["enabled"], false);
+        press_code(&mut app, KeyCode::Down);
+        press_code(&mut app, KeyCode::Enter);
+        typed(&mut app, "bad");
+        assert!(press_code(&mut app, KeyCode::Enter).is_empty());
+        assert!(app.editing_settings);
+        assert!(app.project_config.fields.error.is_some());
+        assert!(local(&app).get("limits").is_none());
+        press_code(&mut app, KeyCode::Esc);
+        press_code(&mut app, KeyCode::Char('y'));
+        assert!(
+            assert_exact_grid_geometry(&mut app, 60, 24, &TuiTheme::plain_unicode())
+                .contains("# private")
+        );
+        press_code(&mut app, KeyCode::Char('y'));
+        press_code(&mut app, KeyCode::Tab);
+        assert_eq!(app.settings_scope, SettingsScope::Organization);
+        assert!(press_code(&mut app, KeyCode::Enter).is_empty());
+        assert!(!app.editing_settings);
+        press_code(&mut app, KeyCode::Tab);
+        assert_eq!(app.settings_scope, SettingsScope::Person);
+        assert!(!app.person_config.dirty);
+        press_code(&mut app, KeyCode::Tab);
+        let effects = press_code(&mut app, KeyCode::Char('w'));
+        let [Effect::CheckConfig {
+            scope,
+            source,
+            expected_revision,
+        }] = &effects[..]
+        else {
+            panic!("{effects:?}")
+        };
+        assert_eq!(*scope, SettingsScope::Project);
+        assert_eq!(expected_revision.as_deref(), Some("rev"));
+        assert!(source.contains("# private") && source.contains("trunk"));
+    }
+
+    #[test]
+    fn settings_create_runner_command_and_extend_command_shorthand() {
+        let mut app = seeded_app();
+        app.connected_role = Some(yunta_protocol::methods::Role::Admin);
+        app.screen = ScreenId::Settings;
+        app.settings_scope = SettingsScope::Project;
+        app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\ncommands:\n  test: cargo test\n".into(),
+            revision: Some("rev".into()),
+            req_id: 0,
+        });
+        for (shortcut, name, value) in [('+', "writer", "codex"), ('c', "lint", "cargo clippy")] {
+            press_code(&mut app, KeyCode::Char(shortcut));
+            typed(&mut app, name);
+            press_code(&mut app, KeyCode::Enter);
+            typed(&mut app, value);
+            let effects = press_code(&mut app, KeyCode::Enter);
+            assert!(
+                matches!(effects.as_slice(), [Effect::PreviewSettings { .. }]),
+                "{:?}",
+                app.project_config.fields.error
+            );
+        }
+        press_code(&mut app, KeyCode::Home);
+        let named = assert_exact_grid_geometry(&mut app, 60, 24, &TuiTheme::plain_unicode());
+        assert!(
+            named
+                .lines()
+                .any(|line| line.contains("Model") && line.contains("Automatic")),
+            "{named}"
+        );
+        let path = ["commands", "test", "repeatable"];
+        for _ in 0..30 {
+            if app.project_config.fields.selected().unwrap().path == path {
+                break;
+            }
+            press_code(&mut app, KeyCode::Down);
+        }
+        assert_eq!(app.project_config.fields.selected().unwrap().path, path);
+        press_code(&mut app, KeyCode::Enter);
+        press_code(&mut app, KeyCode::Right);
+        press_code(&mut app, KeyCode::Enter);
+        let values = &app.project_config.fields.form.as_ref().unwrap().values;
+        assert_eq!(values["runners"]["writer"]["provider"], "codex");
+        assert_eq!(values["commands"]["lint"]["cmd"], "cargo clippy");
+        assert_eq!(values["commands"]["test"]["cmd"], "cargo test");
+        assert_eq!(values["commands"]["test"]["repeatable"], true);
+        let draft = app.project_config.source.clone();
+        app.connected_role = Some(yunta_protocol::methods::Role::Viewer);
+        for c in ['+', 'a', 'c', 'x', 'w'] {
+            assert!(press_code(&mut app, KeyCode::Char(c)).is_empty());
+        }
+        assert_eq!(app.project_config.source, draft);
+        assert!(!app.editing_settings);
+    }
+
+    /// Bulk and per-step choices bind exact editable paths. The launch cannot
+    /// race the new check and preserves the other request fields.
+    /// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/intent.rs`
+    #[test]
+    fn one_run_picker_maps_eligible_paths_only_and_rechecks_before_launch() {
+        use yunta_protocol::methods::{PreflightMode, Role};
+        use yunta_protocol::views::{
+            ExecutionPlan, ExecutionRunner, ExecutionStep, PreflightReport, WorkflowPlace,
+            WorkflowSummaryView,
+        };
+        let mut app = seeded_app();
+        app.connected_role = Some(Role::Admin);
+        app.workflows = ["ticket", "other"]
+            .into_iter()
+            .map(|name| WorkflowSummaryView {
+                name: name.into(),
+                description: String::new(),
+                place: WorkflowPlace::Project,
+                node_count: 3,
+            })
+            .collect();
+        app.start_form.request = "fix this".into();
+        press_code(&mut app, KeyCode::Char('s'));
+        let mut report = PreflightReport {
+            workflow: "ticket".into(),
+            mode: PreflightMode::Readiness,
+            base_sha: "abcd".into(),
+            target: None,
+            warnings: vec![],
+            issues: vec![],
+            inputs: vec![],
+            project_initialized: true,
+            execution: ExecutionPlan {
+                steps: ["fix/work", "fix/test", "review"]
+                    .into_iter()
+                    .map(|p| ExecutionStep {
+                        path: p.into(),
+                        runners: vec!["writer".into()],
+                        locked: (p == "review").then(|| "Fixed reviewers".into()),
+                    })
+                    .collect(),
+                choices: ["spare", "denied", "writer"]
+                    .into_iter()
+                    .map(|name| ExecutionRunner {
+                        name: name.into(),
+                        provider: "codex".into(),
+                        model: Some("fast".into()),
+                        effort: None,
+                        fallback: vec!["other".into()],
+                        blocked: (name == "denied").then(|| "Policy restriction".into()),
+                        warning: None,
+                    })
+                    .collect(),
+                truncated: true,
+            },
+        };
+        let load = |a: &mut TuiApp, r: PreflightReport| {
+            a.apply_news(News::PreflightLoaded {
+                request_id: a.start_form.preflight_seq,
+                report: r,
+            });
+        };
+        load(&mut app, report.clone());
+        let screen = assert_exact_grid_geometry(&mut app, 60, 24, &TuiTheme::plain_unicode());
+        assert!(screen.contains("[p] Runners"), "{screen}");
+        press_code(&mut app, KeyCode::Char('p'));
+        press_code(&mut app, KeyCode::Right);
+        for width in [60, 80, 120] {
+            let screen =
+                assert_exact_grid_geometry(&mut app, width, 24, &TuiTheme::plain_unicode());
+            for needle in [
+                "Partial plan",
+                "Credits unknown",
+                "spare",
+                "fast",
+                "fallback",
+                "fixed",
+            ] {
+                assert!(screen.contains(needle), "{needle}\n{screen}");
+            }
+        }
+        assert!(press_code(&mut app, KeyCode::Enter).is_empty());
+        press_code(&mut app, KeyCode::Down);
+        press_code(&mut app, KeyCode::Right);
+        assert!(press_code(&mut app, KeyCode::Enter).is_empty());
+        press_code(&mut app, KeyCode::End);
+        press_code(&mut app, KeyCode::Left);
+        assert!(press_code(&mut app, KeyCode::Enter).is_empty());
+        assert!(app.start_form.runners.is_empty());
+        press_code(&mut app, KeyCode::Esc);
+        report.execution.truncated = false;
+        load(&mut app, report.clone());
+        press_code(&mut app, KeyCode::Char('p'));
+        press_code(&mut app, KeyCode::Right);
+        let effects = press_code(&mut app, KeyCode::Enter);
+        let [Effect::RunPreflight { run, .. }] = &effects[..] else {
+            panic!("{effects:?}")
+        };
+        assert_eq!(
+            serde_json::json!(run.runners),
+            serde_json::json!({"fix/work":"spare","fix/test":"spare"})
+        );
+        assert!(!app.start_offered());
+        assert!(press_code(&mut app, KeyCode::Enter)
+            .iter()
+            .all(|e| !matches!(e, Effect::StartRun { .. })));
+        load(&mut app, report.clone());
+        press_code(&mut app, KeyCode::Char('p'));
+        press_code(&mut app, KeyCode::Down);
+        let effects = press_code(&mut app, KeyCode::Enter);
+        let [Effect::RunPreflight { run, .. }] = &effects[..] else {
+            panic!("{effects:?}")
+        };
+        assert_eq!(
+            serde_json::json!(run.runners),
+            serde_json::json!({"fix/test":"spare"})
+        );
+        assert_eq!(run.request.as_deref(), Some("fix this"));
+        load(&mut app, report.clone());
+        for key in ['C', 'P'] {
+            press_code(&mut app, KeyCode::Char(key));
+            let returned = press_code(&mut app, KeyCode::Esc);
+            assert_eq!(app.screen, ScreenId::StartForm);
+            assert!(returned
+                .iter()
+                .any(|e| matches!(e,Effect::RunPreflight{run:checked,..} if checked==run)));
+            assert!(!app.start_offered());
+            load(&mut app, report.clone());
+        }
+        let mut other = app.clone();
+        press_code(&mut other, KeyCode::Down);
+        assert!(other.start_form.runners.is_empty());
+        let start = press_code(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(&start[..],[Effect::StartRun{run:submitted,..}] if submitted==run),
+            "{start:?}"
+        );
+    }
+
     fn assert_exact_grid_geometry(
         app: &mut TuiApp,
         cols: u16,
@@ -619,6 +925,7 @@ mod tests {
             app.apply_news(News::PreflightLoaded {
                 request_id,
                 report: PreflightReport {
+                    execution: Default::default(),
                     mode: yunta_protocol::methods::PreflightMode::Readiness,
                     target: Some(target),
                     workflow: stopped.workflow.clone(),
@@ -2131,6 +2438,7 @@ nodes:
             let pre_follow = app.apply_news(News::PreflightLoaded {
                 request_id: open_req_id,
                 report: PreflightReport {
+                    execution: Default::default(),
                     target: None,
                     workflow: "fragua".into(),
                     base_sha: "abc1234".into(),
@@ -2229,6 +2537,7 @@ nodes:
             let _ = app.apply_news(News::PreflightLoaded {
                 request_id: asked_again,
                 report: PreflightReport {
+                    execution: Default::default(),
                     target: None,
                     workflow: "fragua".into(),
                     base_sha: "abc1234".into(),
@@ -2284,6 +2593,7 @@ nodes:
             let _ = app.apply_news(News::PreflightLoaded {
                 request_id: open_req_id,
                 report: PreflightReport {
+                    execution: Default::default(),
                     target: None,
                     workflow: "fragua".into(),
                     base_sha: "abc1234".into(),
@@ -2303,6 +2613,7 @@ nodes:
             let _ = app.apply_news(News::PreflightLoaded {
                 request_id: post_init_req_id,
                 report: PreflightReport {
+                    execution: Default::default(),
                     target: None,
                     workflow: "fragua".into(),
                     base_sha: "abc1234".into(),
@@ -2363,6 +2674,7 @@ nodes:
             let follow = app.apply_news(News::PreflightLoaded {
                 request_id: req_id,
                 report: PreflightReport {
+                    execution: Default::default(),
                     target: None,
                     workflow: "fragua".into(),
                     base_sha: "abc".into(),
@@ -2522,6 +2834,7 @@ nodes:
         let _ = admin_app.apply_news(News::PreflightLoaded {
             request_id: seq_redacted,
             report: PreflightReport {
+                execution: Default::default(),
                 target: None,
                 workflow: "fragua".into(),
                 base_sha: "abc".into(),
@@ -2576,6 +2889,7 @@ nodes:
         let _ = admin_app.apply_news(News::PreflightLoaded {
             request_id: seq_person,
             report: PreflightReport {
+                execution: Default::default(),
                 target: None,
                 workflow: "fragua".into(),
                 base_sha: "abc".into(),
@@ -3311,6 +3625,7 @@ nodes:
         let _ = app.apply_news(News::PreflightLoaded {
             request_id: seq,
             report: PreflightReport {
+                execution: Default::default(),
                 target: None,
                 workflow: "fragua".into(),
                 base_sha: String::new(),
@@ -3533,6 +3848,7 @@ nodes:
             is_request: name == "request",
         };
         let ready = |workflow: &str, inputs: Vec<WorkflowInputView>| PreflightReport {
+            execution: Default::default(),
             target: None,
             workflow: workflow.into(),
             base_sha: "abc1234".into(),
@@ -3657,6 +3973,7 @@ nodes:
         let _ = app.apply_news(News::PreflightLoaded {
             request_id: app.start_form.preflight_seq,
             report: PreflightReport {
+                execution: Default::default(),
                 issues: vec![PreflightIssue {
                     kind: PreflightIssueKind::InputInvalid {
                         input: "proof".into(),
@@ -3729,6 +4046,7 @@ nodes:
         let _ = gw_app.apply_news(News::PreflightLoaded {
             request_id: gw_app.start_form.preflight_seq,
             report: PreflightReport {
+                execution: Default::default(),
                 target: None,
                 workflow: "ship".into(),
                 base_sha: "abc1234".into(),

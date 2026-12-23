@@ -2,7 +2,9 @@
 //! execution filters. Delivery groups work items, the merge queue and initiatives.
 //! Each view uses the connected actor’s permissions and operational state.
 
+mod execution;
 mod initiatives;
+mod settings;
 mod work_items;
 mod workspace_admin;
 mod workspaces;
@@ -101,6 +103,10 @@ pub struct FactoryWorkspaceView {
     naming_workflow: bool,
     knowledge_search_input: Entity<TextInput>,
     settings_input: Entity<TextInput>,
+    settings: settings::Panel,
+    last_settings_project: Option<String>,
+    execution: execution::LaunchOptions,
+    launch_scroll: gpui::ScrollHandle,
     work_workflow_input: Entity<TextInput>,
     work_request_input: Entity<TextInput>,
     work_op_inputs: BTreeMap<String, Entity<TextInput>>,
@@ -295,6 +301,12 @@ impl FactoryWorkspaceView {
                 if !can_edit {
                     return;
                 }
+                if this.last_settings_scope != scope
+                    || this.last_settings_project != store_s.read(cx).config_target(scope)
+                {
+                    return;
+                }
+                this.disarm_destructive();
                 this.last_settings_yaml = text.clone();
                 store_s.update(cx, |s, cx| {
                     if s.edit_config_draft(scope, text.clone()) {
@@ -347,6 +359,8 @@ impl FactoryWorkspaceView {
                 this.start_choice_focus.clear();
                 this.last_start_inputs.clear();
                 this.last_settings_yaml.clear();
+                this.settings = settings::Panel::new(theme, cx);
+                this.last_settings_project = None;
                 this.last_work_workflow.clear();
                 this.last_work_request.clear();
                 this.work_op_inputs.clear();
@@ -385,6 +399,7 @@ impl FactoryWorkspaceView {
             this.settings_input.update(cx, |i, _| i.set_theme(theme));
             this.sync_settings_input(cx);
             this.sync_start_run_inputs(cx);
+            this.execution.sync(store.read(cx));
             this.sync_workspace_admin_inputs(cx);
             this.sync_work_inbox_inputs(cx);
             this.sync_initiative_inputs(cx);
@@ -421,6 +436,10 @@ impl FactoryWorkspaceView {
             naming_workflow: false,
             knowledge_search_input,
             settings_input,
+            settings: settings::Panel::new(theme, cx),
+            last_settings_project: None,
+            execution: execution::LaunchOptions::default(),
+            launch_scroll: gpui::ScrollHandle::new(),
             work_workflow_input,
             work_request_input,
             work_op_inputs: BTreeMap::new(),
@@ -453,6 +472,7 @@ impl FactoryWorkspaceView {
     pub fn bind_section(&mut self, section: FactorySection, cx: &mut Context<Self>) {
         if self.active_section != section {
             self.disarm_destructive();
+            self.execution = execution::LaunchOptions::default();
         }
         self.active_section = section;
         if section == FactorySection::Settings {
@@ -680,6 +700,7 @@ impl FactoryWorkspaceView {
                 self.active_section == FactorySection::Settings
                     && s.active_settings_scope == *scope
                     && s.can_edit_config(*scope)
+                    && !self.settings.editing(s)
                     && s.config_editors
                         .get(scope)
                         .is_some_and(|e| !e.read_only && e.conflict_notice.is_some())
@@ -863,7 +884,19 @@ impl FactoryWorkspaceView {
         } else {
             "YAML configuration..."
         };
-        let scope_changed = scope != self.last_settings_scope;
+        let project = self.store.read(cx).config_target(scope);
+        let scope_changed =
+            scope != self.last_settings_scope || project != self.last_settings_project;
+        if scope_changed {
+            self.last_settings_project = project;
+            self.disarm_destructive();
+        }
+        self.settings.sync(
+            (scope, self.last_settings_project.clone()),
+            self.store.read(cx).theme,
+            disabled,
+            cx,
+        );
         if scope_changed || text != self.last_settings_yaml {
             self.last_settings_scope = scope;
             self.last_settings_yaml = text.clone();
@@ -1088,6 +1121,7 @@ impl FactoryWorkspaceView {
 
         let mut col = div()
             .id("factory-start-run-scroll")
+            .track_scroll(&self.launch_scroll)
             .flex_1()
             .overflow_y_scroll()
             .p(theme.space(Space::Lg))
@@ -1209,7 +1243,7 @@ impl FactoryWorkspaceView {
             .gap(theme.space(Space::Sm))
             .child(super::components::heading("Workflow", 15., theme));
 
-        if !workflows.is_empty() {
+        if workflows.len() > 1 || workflows.first().is_some_and(|wf| wf.name != active_wf) {
             wf_card = wf_card.child(
                 div()
                     .flex()
@@ -1336,6 +1370,9 @@ impl FactoryWorkspaceView {
             wf_card = wf_card.child(opt_section);
         }
 
+        if let Some(options) = self.render_execution(theme, cx) {
+            wf_card = wf_card.child(options);
+        }
         let caption = lines
             .iter()
             .find(|line| line.kind == StartLineKind::Caption)
@@ -1348,36 +1385,57 @@ impl FactoryWorkspaceView {
                 _ => None,
             })
             .unwrap_or_default();
-        wf_card = wf_card.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .pt(theme.space(Space::Xs))
-                .child(
-                    div()
-                        .text_size(theme.type_px(TypeRole::Caption))
-                        .text_color(theme.ink_muted())
-                        .child(SharedString::from(caption)),
-                )
-                .child(
-                    primary_btn(
-                        "start-run-submit-btn",
-                        &start_label,
-                        offered,
+        let issues_anchor = gpui::ScrollAnchor::for_handle(self.launch_scroll.clone());
+        let issue_link = issues_anchor.clone();
+        let submit = div()
+            .flex()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(theme.space(Space::Sm))
+            .border_t_1()
+            .border_color(theme.border_subtle())
+            .px(theme.space(Space::Lg))
+            .py(theme.space(Space::Sm))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(theme.type_px(TypeRole::Caption))
+                    .text_color(theme.ink_muted())
+                    .child(SharedString::from(caption)),
+            )
+            .when(
+                lines
+                    .iter()
+                    .any(|line| line.kind == StartLineKind::BlockerHeading),
+                |row| {
+                    row.child(small_btn(
+                        "start-issues",
+                        "Show blockers",
+                        true,
                         theme,
-                        cx.listener(move |this, _, _, cx| {
-                            this.trigger_start_run(cx);
-                        }),
-                    )
-                    .px(theme.scaled(15.))
-                    .py(theme.scaled(7.))
-                    .rounded(theme.scaled(6.))
-                    .text_size(theme.scaled(13.))
-                    .debug_selector(|| "start-run-submit-btn".to_string()),
-                ),
-        );
+                        cx.listener(move |_, _, window, cx| issue_link.scroll_to(window, cx)),
+                    ))
+                },
+            )
+            .child(
+                primary_btn(
+                    "start-run-submit-btn",
+                    &start_label,
+                    offered,
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        this.trigger_start_run(cx);
+                    }),
+                )
+                .px(theme.scaled(15.))
+                .py(theme.scaled(7.))
+                .rounded(theme.scaled(6.))
+                .text_size(theme.scaled(13.))
+                .flex_none()
+                .debug_selector(|| "start-run-submit-btn".to_string()),
+            );
         col = col.child(wf_card);
 
         if let Some(err) = start_err {
@@ -1406,6 +1464,8 @@ impl FactoryWorkspaceView {
         }
         if !cards.is_empty() {
             let mut issues_col = div()
+                .id("start-issues-list")
+                .anchor_scroll(Some(issues_anchor))
                 .flex()
                 .flex_col()
                 .gap(theme.space(Space::Sm))
@@ -1428,7 +1488,15 @@ impl FactoryWorkspaceView {
             col = col.child(issues_col);
         }
 
-        col.into_any_element()
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(col.min_h_0())
+            .child(submit)
+            .into_any_element()
     }
 
     fn render_start_custom_input(
@@ -1968,11 +2036,17 @@ impl FactoryWorkspaceView {
         let (in_maintenance, should_load_scope) = {
             let s = self.store.read(cx);
             let maint = s.maintenance_reason.is_some();
-            let load = !maint && s.config_editors.get(&scope).is_none_or(|ed| !ed.is_dirty());
+            let load = !maint
+                && s.config_editors
+                    .get(&scope)
+                    .is_none_or(|ed| !ed.is_dirty() && ed.conflict_notice.is_none() && !ed.saving);
             (maint, load)
         };
         self.store.update(cx, |s, cx| {
             s.active_settings_scope = scope;
+            if let Some(editor) = s.config_editors.get_mut(&scope) {
+                editor.show_diff_preview = false;
+            }
             s.open_factory_tab(FactorySection::Settings);
             cx.notify();
         });
@@ -3419,8 +3493,13 @@ impl FactoryWorkspaceView {
             )
         };
 
+        let editing = self.settings.editing(self.store.read(cx));
+        let target = self.store.read(cx).config_target(scope);
         let scope_bar = div()
             .flex()
+            .flex_none()
+            .flex_wrap()
+            .gap(theme.space(Space::Sm))
             .flex_row()
             .items_center()
             .justify_between()
@@ -3432,11 +3511,20 @@ impl FactoryWorkspaceView {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .gap(theme.space(surco_tokens::Space::Sm))
                     .children(ConfigScope::ALL.into_iter().map(|sc| {
                         let active = sc == scope;
                         let suffix = if sc == ConfigScope::Organization {
-                            " (Read-only ceiling)"
+                            " · read only"
+                        } else if self
+                            .store
+                            .read(cx)
+                            .config_editors
+                            .get(&sc)
+                            .is_some_and(|ed| ed.is_dirty())
+                        {
+                            " •"
                         } else {
                             ""
                         };
@@ -3465,6 +3553,7 @@ impl FactoryWorkspaceView {
                             .child(SharedString::from(format!("{}{suffix}", sc.label())))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.disarm_destructive();
+                                this.settings.switch_scope(cx);
                                 let needs_load =
                                     !this.store.read(cx).config_editors.contains_key(&sc);
                                 this.store.update(cx, |s, cx| {
@@ -3494,7 +3583,19 @@ impl FactoryWorkspaceView {
             )
             .when(maintenance_reason.is_none(), |row| {
                 row.when_some(ed_opt.as_ref(), |row, ed| {
-                    let can_save = !ed.read_only && can_edit && ed.is_dirty();
+                    if editing {
+                        return row.child(self.settings_edit_actions(
+                            can_edit && !ed.saving && !ed.read_only,
+                            theme,
+                            cx,
+                        ));
+                    }
+                    let can_save = !ed.read_only
+                        && can_edit
+                        && ed.is_dirty()
+                        && ed.fields.is_ok()
+                        && !ed.saving
+                        && ed.conflict_notice.is_none();
                     let show_diff = ed.show_diff_preview;
                     let draft_for_save = ed.draft_source.clone();
                     let rev_for_save = ed.revision.clone();
@@ -3503,14 +3604,18 @@ impl FactoryWorkspaceView {
                             .flex()
                             .flex_row()
                             .gap(theme.space(surco_tokens::Space::Sm))
+                            .flex_wrap()
+                            .when(!show_diff, |bar| {
+                                bar.child(self.settings_mode_button(scope, theme, cx))
+                            })
                             .child(small_btn(
                                 "settings-diff-toggle",
                                 if show_diff {
-                                    "Hide Diff"
+                                    "Back to draft"
                                 } else {
-                                    "Preview Diff"
+                                    "Review changes"
                                 },
-                                true,
+                                !editing && (ed.is_dirty() || show_diff),
                                 theme,
                                 cx.listener(move |this, _, _, cx| {
                                     this.store.update(cx, |s, cx| {
@@ -3522,26 +3627,32 @@ impl FactoryWorkspaceView {
                                 }),
                             ))
                             .when(can_edit, |actions| {
-                                actions.child(small_btn(
-                                    "settings-save-btn",
-                                    "Save",
-                                    can_save,
-                                    theme,
-                                    cx.listener(move |this, _, _, cx| {
-                                        let expected = match rev_for_save.clone() {
-                                            Some(r) => ExpectedRevision::Revision { sha256: r },
-                                            None => ExpectedRevision::Absent,
-                                        };
-                                        this.connection.update(cx, |c, cx| {
-                                            c.save_config_scope(
-                                                scope,
-                                                draft_for_save.clone(),
-                                                expected,
-                                                cx,
-                                            )
-                                        });
-                                    }),
-                                ))
+                                actions.child(
+                                    primary_btn(
+                                        "settings-save-btn",
+                                        if ed.saving { "Saving…" } else { "Save" },
+                                        can_save,
+                                        theme,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if target != this.store.read(cx).config_target(scope) {
+                                                return;
+                                            }
+                                            let expected = match rev_for_save.clone() {
+                                                Some(r) => ExpectedRevision::Revision { sha256: r },
+                                                None => ExpectedRevision::Absent,
+                                            };
+                                            this.connection.update(cx, |c, cx| {
+                                                c.save_config_scope(
+                                                    scope,
+                                                    draft_for_save.clone(),
+                                                    expected,
+                                                    cx,
+                                                )
+                                            });
+                                        }),
+                                    )
+                                    .debug_selector(|| "settings-save-btn".into()),
+                                )
                             }),
                     )
                 })
@@ -3615,10 +3726,27 @@ impl FactoryWorkspaceView {
                         .justify_center()
                         .text_size(theme.scaled(12.5))
                         .text_color(theme.ink_muted())
-                        .child(SharedString::from(format!(
-                            "Loading {} configuration...",
-                            scope.label()
-                        ))),
+                        .flex_col()
+                        .gap(theme.space(Space::Sm))
+                        .child(
+                            if scope == ConfigScope::Project
+                                && !self.store.read(cx).config_project_available()
+                            {
+                                "Choose a project in New run to view its settings.".to_owned()
+                            } else {
+                                format!("Waiting for {} settings", scope.label())
+                            },
+                        )
+                        .child(small_btn(
+                            "settings-reload",
+                            "Reload",
+                            true,
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.connection
+                                    .update(cx, |c, cx| c.load_config_scope(scope, cx));
+                            }),
+                        )),
                 )
                 .into_any_element();
         };
@@ -3658,7 +3786,7 @@ impl FactoryWorkspaceView {
                             .text_color(theme.ink_primary())
                             .child("Project configuration (.yunta/config.yaml) is not initialized"),
                     );
-                if is_admin {
+                if is_admin && !ed.is_dirty() && !editing {
                     callout = callout.child(self.render_inline_init_preview_box(
                         "settings-init",
                         "Initialize Starter Config",
@@ -3669,7 +3797,7 @@ impl FactoryWorkspaceView {
                         theme,
                         cx,
                     ));
-                } else {
+                } else if !is_admin {
                     callout = callout.child(
                         div()
                             .text_size(theme.type_px(TypeRole::Caption))
@@ -3766,7 +3894,12 @@ impl FactoryWorkspaceView {
         });
 
         let conflict_banner = ed.conflict_notice.as_ref().map(|msg| {
-            let can_overwrite = !ed.read_only && can_edit;
+            let can_overwrite = !ed.read_only
+                && can_edit
+                && !editing
+                && !ed.saving
+                && ed.conflict_found_revision.is_some()
+                && ed.fields.is_ok();
             let overwrite_action = PendingDestructiveAction::OverwriteConfig(scope);
             let overwrite_armed = self.armed_state_for(&overwrite_action);
             div()
@@ -3793,8 +3926,8 @@ impl FactoryWorkspaceView {
                         .gap(theme.space(Space::Xs))
                         .child(small_btn(
                             "settings-conflict-reload",
-                            "Reload",
-                            true,
+                            "Discard draft and reload",
+                            !editing && !ed.saving,
                             theme,
                             cx.listener(move |this, _, _, cx| {
                                 this.disarm_destructive();
@@ -3847,6 +3980,26 @@ impl FactoryWorkspaceView {
                 )
         });
 
+        let shell = div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .overflow_hidden()
+            .child(scope_bar);
+        let notices = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .children(role_readonly_banner)
+            .children(empty_project_banner)
+            .children(advisory_migration_banner)
+            .children(conflict_banner);
+        if !ed.show_diff_preview && !self.settings.advanced {
+            return shell
+                .child(self.render_settings_fields(&ed, notices, theme, cx))
+                .into_any_element();
+        }
         let looks_json = ed.draft_source.trim_start().starts_with('{');
         let right_preview: gpui::AnyElement = if ed.show_diff_preview {
             let diff_name = if looks_json {
@@ -3934,31 +4087,37 @@ impl FactoryWorkspaceView {
             prev_col.into_any_element()
         };
 
-        div()
+        let raw = div()
+            .id("settings-raw-editor")
             .flex_1()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(scope_bar)
-            .children(role_readonly_banner)
-            .children(empty_project_banner)
-            .children(advisory_migration_banner)
-            .children(conflict_banner)
+            .min_w_0()
+            .h_full()
+            .overflow_scroll()
+            .p(theme.space(Space::Md))
+            .child(self.settings_input.clone());
+        shell
+            .child(
+                div()
+                    .id("settings-advanced-notices")
+                    .max_h(theme.scaled(165.))
+                    .overflow_y_scroll()
+                    .child(notices)
+                    .when_some(ed.fields.as_ref().err(), |el, error| {
+                        el.child(
+                            div()
+                                .px(theme.space(Space::Md))
+                                .text_color(theme.tone_danger_fg())
+                                .child(error.clone()),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .flex_1()
+                    .min_h_0()
                     .flex()
-                    .flex_row()
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .id("settings-raw-editor")
-                            .flex_1()
-                            .h_full()
-                            .overflow_y_scroll()
-                            .p(theme.space(surco_tokens::Space::Md))
-                            .child(self.settings_input.clone()),
-                    )
+                    .when(!ed.show_diff_preview, |row| row.child(raw))
                     .child(right_preview),
             )
             .into_any_element()
@@ -5086,8 +5245,8 @@ fn start_caption(s: &DesktopStore, workflow: &str) -> String {
     if s.start_run_asked.as_ref() != Some(&s.start_run_request_for(workflow)) {
         return "Leave the field you changed to check its new value.".to_string();
     }
-    if !report.ok() {
-        return "Resolve the issues shown before starting.".to_string();
+    if let Some(issue) = report.issues.first() {
+        return issue_heading(&issue.kind);
     }
     if !s.start_target_matches(report) {
         return "The repository or target differs. Check its registration and run preflight again."
@@ -5096,8 +5255,7 @@ fn start_caption(s: &DesktopStore, workflow: &str) -> String {
     if s.start_correction.is_some() {
         return "Start a linked run on the current base.".into();
     }
-    "Start Run sends what the form holds; the engine checks it again before the run starts."
-        .to_string()
+    "The engine checks these settings again before the run starts.".to_string()
 }
 
 /// The values a choice input offers side by side: `true` and `false` for a `bool`, the values

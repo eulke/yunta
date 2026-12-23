@@ -3,9 +3,7 @@
 
 use std::path::PathBuf;
 
-#[cfg(unix)]
-use clap::Args;
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 
 use super::args::{
     ConfigScopeArg, RoleArg, ScheduleCatchupArg, ScheduleOverlapArg, TokenPurposeArg,
@@ -126,11 +124,47 @@ pub enum ProviderAction {
     },
 }
 
+/// A field in one writable configuration layer.
+#[derive(Debug, Clone, Args)]
+pub struct ConfigKey {
+    /// Dotted setting path, for example `runners.builder.model`.
+    pub key: String,
+    /// Layer to read or change. Unset fields inherit from the other layers.
+    #[arg(long, value_enum, default_value_t = ConfigScopeArg::Project)]
+    pub scope: ConfigScopeArg,
+    /// Registered project name for the project layer.
+    #[arg(long, value_name = "NAME")]
+    pub project: Option<String>,
+}
+
 /// Subcommands under `yunta config`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum ConfigAction {
     /// Show resolved effective configuration.
     Show,
+    /// Show one local value and its effective value when available.
+    Get(ConfigKey),
+    /// Set one field while keeping the other entries in this layer.
+    Set {
+        #[command(flatten)]
+        field: ConfigKey,
+        /// JSON value or plain text. Quote arrays and objects for your shell.
+        value: String,
+        /// Treat the value literally even if it parses as JSON.
+        #[arg(long)]
+        literal: bool,
+        /// Preview the field without writing the configuration.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove one local value so the setting inherits again.
+    Unset {
+        #[command(flatten)]
+        field: ConfigKey,
+        /// Preview the reset without writing the configuration.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Validate and save a configuration YAML file.
     Save {
         /// Path to the configuration YAML file.

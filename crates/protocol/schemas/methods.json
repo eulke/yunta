@@ -2286,6 +2286,103 @@
             ],
             "type": "string"
           },
+          "ExecutionPlan": {
+            "description": "Roles reachable with this request. Paths distinguish calls to the same workflow.",
+            "properties": {
+              "choices": {
+                "items": {
+                  "$ref": "#/$defs/ExecutionRunner"
+                },
+                "type": "array"
+              },
+              "steps": {
+                "items": {
+                  "$ref": "#/$defs/ExecutionStep"
+                },
+                "type": "array"
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "steps",
+              "choices",
+              "truncated"
+            ],
+            "type": "object"
+          },
+          "ExecutionRunner": {
+            "description": "One configured binding. An omitted model leaves selection to the provider.",
+            "properties": {
+              "blocked": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "effort": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "fallback": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "warning": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "provider",
+              "fallback"
+            ],
+            "type": "object"
+          },
+          "ExecutionStep": {
+            "properties": {
+              "locked": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "path": {
+                "type": "string"
+              },
+              "runners": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "path",
+              "runners"
+            ],
+            "type": "object"
+          },
           "PreflightIssue": {
             "description": "One structured preflight blocker surfaced by `run.preflight`.",
             "properties": {
@@ -2901,6 +2998,9 @@
         "properties": {
           "base_sha": {
             "type": "string"
+          },
+          "execution": {
+            "$ref": "#/$defs/ExecutionPlan"
           },
           "inputs": {
             "items": {
@@ -32822,6 +32922,170 @@
         ],
         "description": "Typed result of `config.get`: raw layer source when `scope` is passed, or the\nmerged resolved [`yunta_domain::config::Config`] when unscoped.",
         "title": "ConfigGetResult"
+      }
+    },
+    {
+      "method": "config.edit",
+      "mcp_tool": "config_edit",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "ConfigEdit": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "op": {
+                    "const": "set",
+                    "type": "string"
+                  },
+                  "path": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "value": true
+                },
+                "required": [
+                  "op",
+                  "path",
+                  "value"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "op": {
+                    "const": "unset",
+                    "type": "string"
+                  },
+                  "path": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "op",
+                  "path"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Preview changes against the supplied draft. Persistence requires a separate checked save.",
+        "properties": {
+          "edits": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/ConfigEdit"
+            },
+            "type": "array"
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope",
+          "source"
+        ],
+        "title": "ConfigEditParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "ConfigField": {
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "effective": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "options": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "path": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "section": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "label",
+              "section",
+              "description",
+              "kind",
+              "options"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Only keys present in the edited layer occur in `values`. The client can remove\nany override without copying values inherited from another layer.",
+        "properties": {
+          "fields": {
+            "items": {
+              "$ref": "#/$defs/ConfigField"
+            },
+            "type": "array"
+          },
+          "source": {
+            "type": "string"
+          },
+          "values": true
+        },
+        "required": [
+          "source",
+          "values",
+          "fields"
+        ],
+        "title": "ConfigForm",
+        "type": "object"
       }
     },
     {

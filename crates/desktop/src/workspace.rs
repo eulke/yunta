@@ -557,6 +557,33 @@ pub struct ConfigScopeEditorState {
     pub conflict_notice: Option<String>,
     pub conflict_found_revision: Option<Option<String>>,
     pub show_diff_preview: bool,
+    pub(crate) saving: bool,
+    pub(crate) fields: Result<yunta_domain::settings::ConfigForm, String>,
+    pub(crate) preview_error: Option<String>,
+}
+
+impl ConfigScope {
+    pub(crate) fn form(
+        self,
+        source: &str,
+        edits: &[yunta_domain::settings::ConfigEdit],
+    ) -> Result<yunta_domain::settings::ConfigForm, String> {
+        use yunta_domain::config::ConfigScope as Scope;
+        let layer = match self {
+            Self::Project => Scope::Project,
+            Self::Person => Scope::Person,
+            Self::Organization => {
+                return serde_json::from_str(source)
+                    .map(|values| yunta_domain::settings::ConfigForm {
+                        source: source.into(),
+                        values,
+                        fields: Vec::new(),
+                    })
+                    .map_err(|e| e.to_string());
+            }
+        };
+        yunta_domain::settings::form(source, layer, edits, None)
+    }
 }
 
 impl ConfigScopeEditorState {
@@ -565,6 +592,9 @@ impl ConfigScopeEditorState {
     pub fn from_source_view(scope: ConfigScope, view: ConfigSourceView) -> Self {
         Self {
             scope,
+            saving: false,
+            fields: scope.form(&view.source, &[]),
+            preview_error: None,
             saved_source: view.source.clone(),
             draft_source: view.source,
             revision: view.revision,
@@ -1361,12 +1391,15 @@ pub struct StartDraft {
     /// field, and once they leave it what [`WorkflowInputView::held`] makes of it, so an input
     /// emptied or set to its default holds nothing and shows its default.
     pub inputs: BTreeMap<String, BTreeMap<String, String>>,
+    /// Only explicit step bindings, isolated by workflow within this destination.
+    pub runners: BTreeMap<String, BTreeMap<String, yunta_domain::id::RunnerName>>,
 }
 
 static EMPTY_START_DRAFT: StartDraft = StartDraft {
     workflow: String::new(),
     request: String::new(),
     inputs: BTreeMap::new(),
+    runners: BTreeMap::new(),
 };
 
 /// Subtle transient banner shown inside the status strip without stealing focus.
@@ -1575,6 +1608,9 @@ pub struct DesktopStore {
     /// Recent names only affect ordering inside this daemon's current catalog.
     pub(crate) recent_workflows: Vec<String>,
     pub config_editors: BTreeMap<ConfigScope, ConfigScopeEditorState>,
+    /// The active project layer and drafts kept when the launch target changes.
+    pub(crate) config_project: Option<String>,
+    project_drafts: BTreeMap<Option<String>, ConfigScopeEditorState>,
     pub config_scope_seq: BTreeMap<ConfigScope, u64>,
     pub active_settings_scope: ConfigScope,
     pub metrics_summary: Option<MetricsSummaryView>,
@@ -1593,6 +1629,8 @@ pub struct DesktopStore {
     pub provider_models: Vec<ProviderModelCatalogView>,
     /// The last probe asked for each provider, painted on its card in the Providers view.
     pub provider_probes: BTreeMap<String, ProviderProbe>,
+    /// A probe of the chosen run project disappears with its readiness report.
+    pub(crate) start_probe: Option<(String, ProviderProbe)>,
     pub work_subtab: WorkSubtab,
     pub work_status_filter: Option<RunStatus>,
 }
@@ -1718,6 +1756,8 @@ impl DesktopStore {
             workflow_editors: BTreeMap::new(),
             recent_workflows: Vec::new(),
             config_editors: BTreeMap::new(),
+            config_project: None,
+            project_drafts: BTreeMap::new(),
             config_scope_seq: BTreeMap::new(),
             active_settings_scope: ConfigScope::Project,
             metrics_summary: None,
@@ -1735,6 +1775,7 @@ impl DesktopStore {
             providers: Vec::new(),
             provider_models: Vec::new(),
             provider_probes: BTreeMap::new(),
+            start_probe: None,
             work_subtab: WorkSubtab::MergeQueue,
             work_status_filter: None,
         };
@@ -1861,14 +1902,52 @@ impl DesktopStore {
         self.config_scope_seq.get(&scope).copied().unwrap_or(0)
     }
 
+    /// Project settings follow the current launch target. Personal settings are host-wide.
+    pub(crate) fn config_target(&self, scope: ConfigScope) -> Option<String> {
+        (scope == ConfigScope::Project)
+            .then(|| self.config_project.clone())
+            .flatten()
+    }
+
+    pub(crate) fn sync_config_project(&mut self) {
+        let project = self.start_destination().project;
+        if project == self.config_project || self.active_daemon.is_preview {
+            return;
+        }
+        self.bump_config_scope_seq(ConfigScope::Project);
+        if let Some(editor) = self.config_editors.remove(&ConfigScope::Project) {
+            if editor.is_dirty() || editor.saving || editor.conflict_notice.is_some() {
+                self.project_drafts
+                    .insert(self.config_project.take(), editor);
+            }
+        }
+        if let Some(editor) = self.project_drafts.remove(&project) {
+            self.config_editors.insert(ConfigScope::Project, editor);
+        }
+        self.config_project = project;
+    }
+
+    /// A completed save still belongs to its own project after a workspace switch.
+    pub(crate) fn saving_editor(
+        &mut self,
+        scope: ConfigScope,
+        project: &Option<String>,
+    ) -> Option<&mut ConfigScopeEditorState> {
+        if scope == ConfigScope::Project && &self.config_project != project {
+            self.project_drafts.get_mut(project)
+        } else {
+            self.config_editors.get_mut(&scope)
+        }
+    }
+
     /// Applies an interactive draft edit to `scope`, advancing its per-scope sequence so
     /// any in-flight `config.get` refresh cannot overwrite edits started after dispatch.
     pub fn edit_config_draft(&mut self, scope: ConfigScope, text: String) -> bool {
         let updated = if let Some(ed) = self.config_editors.get_mut(&scope) {
             if !ed.read_only {
+                ed.fields = scope.form(&text, &[]);
+                ed.preview_error = None;
                 ed.draft_source = text;
-                ed.conflict_notice = None;
-                ed.conflict_found_revision = None;
                 true
             } else {
                 false
@@ -1961,9 +2040,19 @@ impl DesktopStore {
     #[must_use]
     pub fn can_edit_config(&self, scope: ConfigScope) -> bool {
         scope != ConfigScope::Organization
+            && (scope != ConfigScope::Project
+                || self.active_daemon.is_preview
+                || self.config_project_available())
             && !(scope == ConfigScope::Person && self.active_daemon.is_remote)
             && self.maintenance_reason.is_none()
             && self.is_admin()
+    }
+
+    pub(crate) fn config_project_available(&self) -> bool {
+        let target = self.start_destination();
+        target.project == self.config_project
+            && (target.workspace.is_none() || target.project.is_some())
+            && (self.start_correction.is_none() || self.correction_source().is_some())
     }
 
     /// A project-specific launch does not change the source open in the workflow editor.
@@ -2198,6 +2287,7 @@ impl DesktopStore {
                 };
                 if texts.is_empty() {
                     draft.inputs.remove(workflow);
+                    draft.runners.remove(workflow);
                 }
             }
         }
@@ -2257,6 +2347,7 @@ impl DesktopStore {
             request: self
                 .start_held_text(workflow, &StartField::Request, &draft.request)
                 .map(str::to_string),
+            runners: draft.runners.get(workflow).cloned().unwrap_or_default(),
             inputs: draft
                 .inputs
                 .get(workflow)
@@ -2270,6 +2361,70 @@ impl DesktopStore {
                 .collect(),
             ..RunRequest::default()
         }
+    }
+
+    /// A checked choice applies only to the eligible paths visible in that plan.
+    /// Reset still works when the workflow loses a step or a provider.
+    pub(crate) fn choose_start_runner(
+        &mut self,
+        asked: &RunRequest,
+        path: Option<&str>,
+        runner: Option<&str>,
+    ) -> bool {
+        if !self.start_form_takes_edits()
+            || self.start_run_preflight_loading
+            || self.effective_start_workflow() != asked.workflow
+            || self.start_run_request_for(&asked.workflow) != *asked
+        {
+            return false;
+        }
+        let mut next = asked.runners.clone();
+        if let Some(name) = runner {
+            let Some(report) = self
+                .start_settled_report()
+                .filter(|r| self.start_target_matches(r))
+            else {
+                return false;
+            };
+            if self.start_run_asked.as_ref() != Some(asked)
+                || !report
+                    .execution
+                    .choices
+                    .iter()
+                    .any(|r| r.name == name && r.blocked.is_none())
+                || (path.is_none() && report.execution.truncated)
+            {
+                return false;
+            }
+            let Ok(name) = yunta_domain::id::RunnerName::parse(name) else {
+                return false;
+            };
+            for step in &report.execution.steps {
+                if step.locked.is_none()
+                    && step.path != "*"
+                    && step.path != "default"
+                    && !step.path.is_empty()
+                    && path.is_none_or(|p| p == step.path)
+                {
+                    next.insert(step.path.clone(), name.clone());
+                }
+            }
+        } else if let Some(path) = path {
+            next.remove(path);
+        } else {
+            next.clear();
+        }
+        if next == asked.runners {
+            return false;
+        }
+        let overrides = &mut self.start_draft_mut().runners;
+        if next.is_empty() {
+            overrides.remove(&asked.workflow);
+        } else {
+            overrides.insert(asked.workflow.clone(), next);
+        }
+        self.start_run_asked = None;
+        true
     }
 
     /// The report the form paints: its last one, while no `run.preflight` is in flight, for the
@@ -3952,6 +4107,8 @@ impl DesktopStore {
         self.workflow_editors.clear();
         self.recent_workflows.clear();
         self.config_editors.clear();
+        self.config_project = None;
+        self.project_drafts.clear();
         self.config_scope_seq.clear();
         self.stale_decisions.clear();
         self.decision_invalidation_seq.clear();
@@ -3974,6 +4131,7 @@ impl DesktopStore {
         self.providers.clear();
         self.provider_models.clear();
         self.provider_probes.clear();
+        self.start_probe = None;
         self.work_status_filter = None;
         self.needs_project_picker = false;
         self.focused_pane = FocusedPane::Center;
@@ -4000,6 +4158,8 @@ impl DesktopStore {
     }
 
     pub(crate) fn reset_start_readiness(&mut self) {
+        self.sync_config_project();
+        self.start_probe = None;
         self.start_preflight = None;
         self.start_run_asked = None;
         self.start_run_error = None;

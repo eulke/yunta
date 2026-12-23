@@ -386,9 +386,22 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
     });
 
     if args.preflight {
-        let mut out = ctx.exec(Method::RunPreflight, req).await;
-        if !ctx.flags.json && !ctx.flags.tsv && out.exit_code == 0 {
-            out.stdout.push_str("No run started. Review the target and warnings, then repeat without --preflight to launch.\n");
+        let result = match ctx.invoke(Method::RunPreflight, req).await {
+            Ok(value) => value,
+            Err(err) => return ctx.render_error(&err),
+        };
+        let mut out = ctx.format_output(Method::RunPreflight, &result, None);
+        if !ctx.flags.json && !ctx.flags.tsv {
+            if result
+                .pointer("/execution/steps")
+                .and_then(Value::as_array)
+                .is_some_and(|steps| !steps.is_empty())
+            {
+                out.stdout.push_str("For this run only, repeat --runner PATH=RUNNER per editable step or use --runner default=RUNNER for inherited steps. Recheck with --preflight. Configure runners with yunta config set.\n");
+            }
+            if out.exit_code == 0 {
+                out.stdout.push_str("No run started. Review the target and warnings, then repeat without --preflight to launch.\n");
+            }
         }
         return out;
     }
@@ -397,14 +410,23 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
             Err(err) if yunta_client::reached_no_daemon(&err) => return ctx.render_error(&err),
             Err(_) => {}
             Ok(val) => {
-                if let Some(preflight) = serde_json::from_value::<PreflightReport>(val)
-                    .ok()
-                    .filter(|preflight| preflight.ok() && !preflight.warnings.is_empty())
+                if let Some(preflight) =
+                    serde_json::from_value::<PreflightReport>(val)
+                        .ok()
+                        .filter(|p| {
+                            p.ok()
+                                && (!p.warnings.is_empty()
+                                    || (ctx.human_terminal()
+                                        && (!p.execution.steps.is_empty()
+                                            || p.execution.truncated)))
+                        })
                 {
-                    let report = ctx.draw(
-                        &yunta_render::views::render_preflight_warnings(&preflight),
-                        true,
-                    );
+                    let doc = if ctx.human_terminal() {
+                        yunta_render::views::render_launch_plan(&preflight)
+                    } else {
+                        yunta_render::views::render_preflight_warnings(&preflight)
+                    };
+                    let report = ctx.draw(&doc, true);
                     // best-effort: a closed diagnostics stream does not prevent startup.
                     let _ = io::stderr().write_all(report.as_bytes());
                 }

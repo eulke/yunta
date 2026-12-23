@@ -3780,6 +3780,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                         let wf = params["workflow"].as_str().unwrap_or("").to_string();
                         if !is_init {
                             Ok(serde_json::to_value(PreflightReport {
+                                execution: Default::default(),
                                 mode: yunta_protocol::methods::PreflightMode::Readiness,
                                 target: None,
                                 workflow: wf,
@@ -3809,6 +3810,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                             .unwrap())
                         } else {
                             Ok(serde_json::to_value(PreflightReport {
+                                execution: Default::default(),
                                 mode: yunta_protocol::methods::PreflightMode::Readiness,
                                 target: None,
                                 workflow: wf,
@@ -4225,6 +4227,7 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
                         }
                         if fail_not_init.load(Ordering::Acquire) {
                             return Ok(serde_json::to_value(PreflightReport {
+                                execution: Default::default(),
                                 mode: yunta_protocol::methods::PreflightMode::Readiness,
                                 target: None,
                                 workflow: wf,
@@ -4242,6 +4245,7 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
                             .unwrap());
                         }
                         Ok(serde_json::to_value(PreflightReport {
+                            execution: Default::default(),
                             mode: yunta_protocol::methods::PreflightMode::Readiness,
                             target: None,
                             workflow: wf,
@@ -5081,6 +5085,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                     })
                     .unwrap()),
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        execution: Default::default(),
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: None,
                         workflow: params["workflow"]
@@ -5459,6 +5464,7 @@ async fn gpui_maintenance_recovery_checks_start_run_again_and_hydrates_backgroun
                         "next_cursor": null
                     })),
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        execution: Default::default(),
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: None,
                         workflow: params["workflow"]
@@ -7338,6 +7344,7 @@ fn a_refusal_after_a_daemon_switch_asks_for_the_focus_again() {
     let refused = |store: &mut DesktopStore| {
         store.start_draft_mut().workflow = "ship".to_string();
         store.take_start_report(PreflightReport {
+            execution: Default::default(),
             mode: yunta_protocol::methods::PreflightMode::Launch,
             target: None,
             workflow: "ship".to_string(),
@@ -7472,6 +7479,7 @@ fn providers_view_renders_gateway_metadata_and_gateway_unavailable_preflight(
                         Ok(serde_json::to_value(Vec::<ProviderModelCatalogView>::new()).unwrap())
                     }
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        execution: Default::default(),
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: None,
                         workflow: "ship".to_string(),
@@ -7953,6 +7961,88 @@ fn navigation_keeps_workflows_and_delivery_distinct(cx: &mut TestAppContext) {
         assert!(session.open_tabs.iter().any(|t| t.title == "Runs"));
         assert!(session.open_tabs.iter().any(|t| t.title == "fragua.yaml"));
     });
+}
+
+/// Native fields and Advanced YAML share one draft. A pending edit cannot be saved,
+/// and reset removes the override while preserving surrounding comments and keys.
+/// Reached by: `crates/desktop/src/workspace.rs`, `crates/desktop/src/connection.rs`, `crates/desktop/src/views/factory_views/settings.rs`, `crates/desktop/src/views/factory_views.rs`
+#[gpui::test]
+fn native_settings_patch_the_selected_layer_and_keep_pending_text(cx: &mut TestAppContext) {
+    use yunta_desktop::workspace::ConfigScope;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (store, connection) = cx.update(|cx| {
+        cx.bind_keys(build_keybindings());
+        let preview = DaemonTarget::OfflinePreview.to_option();
+        let mut s = DesktopStore::new(preview.clone(), vec![preview], Default::default(), None);
+        s.open_inbox();
+        let store = cx.new(|_| s);
+        let connection = cx.new(|cx| {
+            DaemonConnection::new(
+                Arc::new(StubTransport),
+                rt.handle().clone(),
+                store.clone(),
+                cx,
+            )
+        });
+        (store, connection)
+    });
+    let main =
+        cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
+    let mut ui = VisualTestContext::from_window(main.into(), cx);
+    ui.run_until_parked();
+    let click = |ui: &mut VisualTestContext, selector: &'static str| {
+        let bounds = ui
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("Missing {selector}"));
+        ui.simulate_click(bounds.center(), gpui::Modifiers::none());
+        ui.run_until_parked();
+    };
+    let layer = ConfigScope::Project;
+    let editor =
+        |ui: &VisualTestContext| store.read_with(ui, |s, _| s.config_editors[&layer].clone());
+    click(&mut ui, "nav-settings");
+    let original = editor(&ui);
+    click(&mut ui, "settings-set-defaults.ask-always");
+    let changed = editor(&ui);
+    assert!(changed.is_dirty());
+    assert!(changed.draft_source.contains("always"));
+    assert_eq!(original.saved_source, changed.saved_source);
+    click(&mut ui, "settings-reset-defaults.ask");
+    assert!(!editor(&ui).draft_source.contains("always"));
+    click(&mut ui, "settings-section-Limits");
+    click(&mut ui, "settings-edit-limits.weighted_tokens_per_run");
+    ui.simulate_input("invalid");
+    ui.run_until_parked();
+    click(&mut ui, "settings-apply");
+    assert!(ui.debug_bounds("settings-cancel").is_some());
+    assert!(ui.debug_bounds("settings-save-btn").is_none());
+    assert_eq!(editor(&ui).saved_source, original.saved_source);
+    click(&mut ui, "settings-cancel");
+    click(&mut ui, "settings-section-Runners");
+    click(&mut ui, "settings-add-runners");
+    ui.simulate_input("backup");
+    ui.run_until_parked();
+    click(&mut ui, "settings-field-provider");
+    ui.simulate_input("codex");
+    ui.run_until_parked();
+    click(&mut ui, "settings-field-model");
+    ui.simulate_input("local-model");
+    ui.run_until_parked();
+    click(&mut ui, "settings-apply");
+    let draft = editor(&ui).draft_source;
+    assert!(draft.contains("local-model"), "{draft}");
+    assert!(draft.contains("# Project repository policy") && draft.contains("cargo test"));
+    assert!(ui.debug_bounds("settings-edit-runners-backup").is_some());
+    click(&mut ui, "settings-mode");
+    assert!(ui.debug_bounds("settings-search").is_none());
+    click(&mut ui, "settings-mode");
+    assert_eq!(editor(&ui).draft_source, draft);
+    click(&mut ui, "settings-save-btn");
+    assert_eq!(editor(&ui).saved_source, draft);
+    assert!(!editor(&ui).is_dirty());
 }
 
 /// Reading the Inbox never acknowledges evidence. A link opens only its own review,
@@ -9974,6 +10064,7 @@ mod start_form_script {
     struct ScriptDaemon {
         script: StartFormScript,
         sent: Mutex<VecDeque<Sent>>,
+        probes: Mutex<Vec<yunta_protocol::methods::ProviderProbeParams>>,
         preflights: Mutex<Asked>,
         starts: Mutex<Asked>,
         /// What the daemon tells its subscribers.
@@ -10137,6 +10228,16 @@ mod start_form_script {
                     }
                     Method::DaemonStatus => Ok(json!(Self::status())),
                     Method::MigrationPlan => Ok(json!(Self::plan())),
+                    Method::ProviderProbe => {
+                        self.probes
+                            .lock()
+                            .unwrap()
+                            .push(serde_json::from_value(params).unwrap());
+                        Err(ProtocolError::invalid(
+                            "fixture",
+                            "No providers in this test.",
+                        ))
+                    }
                     Method::WorkflowList => Ok(json!({
                         "items": self.script.summaries(),
                         "next_cursor": null
@@ -10176,6 +10277,7 @@ mod start_form_script {
             let daemon = Arc::new(ScriptDaemon {
                 script: script.clone(),
                 sent: Mutex::new(VecDeque::new()),
+                probes: Mutex::default(),
                 preflights: Mutex::new(Asked::default()),
                 starts: Mutex::new(Asked::default()),
                 pushes: tokio::sync::broadcast::channel(8).0,
@@ -10827,6 +10929,85 @@ mod start_form_script {
             "request": request,
             "inputs": inputs
         })
+    }
+
+    /// The launch picker cannot bypass a fresh check or change every role through
+    /// a wildcard. The last checked request is exactly what Start sends.
+    ///
+    /// Reached by: `crates/desktop/src/connection.rs`, `crates/desktop/src/workspace.rs`, `crates/desktop/src/views/factory_views.rs`, `crates/desktop/src/views/factory_views/execution.rs`
+    #[gpui::test]
+    fn choosing_a_provider_rechecks_only_eligible_steps_before_launch(cx: &mut TestAppContext) {
+        let script = StartFormScript::load().unwrap();
+        let mut desk = Desk::open(cx, &script);
+        let answer = |desk: &mut Desk| {
+            let daemon = Arc::clone(&desk.daemon);
+            daemon.answer(&daemon.preflights,0,"run.preflight",|workflow|{
+                let mut report=daemon.script.report(workflow,PreflightMode::Readiness,Vec::new());
+                report.execution=serde_json::from_value(json!({
+                    "steps":[{"path":"check","runners":["builder"]},{"path":"review","runners":["builder"],"locked":"Review uses multiple roles."}],
+                    "choices":[{"name":"alternative","provider":"claude","model":"sonnet","fallback":[]},
+                        {"name":"builder","provider":"codex","fallback":["alternative"]},
+                        {"name":"restricted","provider":"codex","fallback":[],"blocked":"Disabled by policy."}],
+                    "truncated":false
+                })).unwrap();
+                Ok(json!(report))
+            });
+            desk.settle();
+        };
+        desk.steps(&steps(json!([
+            {"step":"open","workflow":"ship"},
+            ship_asked(json!(null),json!({}))
+        ])));
+        answer(&mut desk);
+        desk.click("start-test-codex");
+        desk.click("start-cancel-turn");
+        assert!(desk.daemon.probes.lock().unwrap().is_empty());
+        desk.click("start-check-codex");
+        assert!(!desk.daemon.probes.lock().unwrap()[0].turn);
+        desk.click("start-test-codex");
+        assert_eq!(desk.daemon.probes.lock().unwrap().len(), 1);
+        desk.click("start-confirm-turn");
+        assert!(desk.daemon.probes.lock().unwrap()[1].turn);
+        desk.click("start-choose-*");
+        desk.click("start-runner-*-restricted");
+        assert!(desk.store.read_with(&desk.cx, |s, _| s
+            .start_run_request_for("ship")
+            .runners
+            .is_empty()));
+        desk.done();
+        desk.click("start-runner-*-alternative");
+        let Some(Sent::Preflight(first)) = desk.daemon.sent.lock().unwrap().pop_front() else {
+            panic!("missing edited check")
+        };
+        assert_eq!(json!(first.run.runners), json!({"check":"alternative"}));
+        assert!(!desk.store.read_with(&desk.cx, |s, _| s.start_offered()));
+        answer(&mut desk);
+        desk.click("start-runner-*-*");
+        let Some(Sent::Preflight(reset)) = desk.daemon.sent.lock().unwrap().pop_front() else {
+            panic!("missing default check")
+        };
+        assert!(reset.run.runners.is_empty());
+        answer(&mut desk);
+        desk.click("start-steps");
+        assert!(desk.painted("start-choose-review").is_none());
+        desk.click("start-choose-check");
+        desk.click("start-runner-check-alternative");
+        let Some(Sent::Preflight(last)) = desk.daemon.sent.lock().unwrap().pop_front() else {
+            panic!("missing per-step check")
+        };
+        assert_eq!(first.run, last.run);
+        answer(&mut desk);
+        desk.click("start-steps");
+        desk.click("start-run-submit-btn");
+        let Some(Sent::Start(start)) = desk.daemon.sent.lock().unwrap().pop_front() else {
+            panic!("missing launch")
+        };
+        assert_eq!(last.run, start.run);
+        desk.fail_start(ProtocolError::invalid(
+            "fixture",
+            "Stop after checking the request",
+        ));
+        desk.done();
     }
 
     /// A draft is kept per daemon, as each daemon is a project of its own: what the person typed
@@ -11487,6 +11668,7 @@ fn workspace_creation_view_syncs_server_enabled_state_and_renders_all_notice_mod
                         Ok(ws)
                     }
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        execution: Default::default(),
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: None,
                         workflow: "yunta/fix".into(),
@@ -11729,6 +11911,7 @@ fn start_run_workspace_selection_targets_preflight_launch_and_daemon_switch(
                             "Desktop run.preflight must send mode=readiness"
                         );
                         Ok(serde_json::to_value(PreflightReport {
+                            execution: Default::default(),
                             mode: PreflightMode::Readiness,
                             target: (parsed.run.project.as_deref() == Some("docs"))
                                 .then(|| docs_target(None)),

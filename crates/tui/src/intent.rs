@@ -232,6 +232,11 @@ pub enum Effect {
         scope: Option<String>,
         req_id: u64,
     },
+    PreviewSettings {
+        scope: SettingsScope,
+        source: String,
+        generation: u64,
+    },
     GetPolicyStatus,
     CheckConfig {
         scope: SettingsScope,
@@ -316,6 +321,7 @@ impl Effect {
             Self::InitiativePause { .. } => Method::InitiativePause,
             Self::InitiativeResume { .. } => Method::InitiativeResume,
             Self::GetConfig { .. } => Method::ConfigGet,
+            Self::PreviewSettings { .. } => Method::ConfigEdit,
             Self::GetPolicyStatus => Method::PolicyStatus,
             Self::CheckConfig { .. } => Method::ConfigCheck,
             Self::SaveConfig { .. } => Method::ConfigSave,
@@ -558,6 +564,9 @@ impl Effect {
                 to_json(InitiativeIdParams { id: id.clone() })
             }
             Self::GetConfig { scope, .. } => json!({ "scope": scope }),
+            Self::PreviewSettings { scope, source, .. } => {
+                json!({"scope":scope.as_str(),"source":source,"edits":[]})
+            }
             Self::CheckConfig { scope, source, .. } => to_json(ConfigCheckParams {
                 path: None,
                 source: Some(source.clone()),
@@ -751,33 +760,35 @@ impl Effect {
                 decode_or_err::<InitiativeView>(val, News::InitiativeUpdated)
             }
             Self::GetConfig { scope, req_id } => {
-                let req_id = *req_id;
-                if let Ok(src) = serde_json::from_value::<ConfigSourceView>(val.clone()) {
-                    let parsed_scope = match src.scope.as_str() {
-                        "project" => Some(SettingsScope::Project),
-                        "organization" | "org" => Some(SettingsScope::Organization),
-                        _ => Some(SettingsScope::Person),
-                    };
-                    News::ConfigLoaded {
-                        scope: parsed_scope,
-                        source: src.source,
-                        revision: src.revision,
-                        req_id,
+                match serde_json::from_value::<ConfigSourceView>(val) {
+                    Ok(src)
+                        if scope.as_deref() == Some(&src.scope)
+                            && matches!(src.scope.as_str(), "project" | "person") =>
+                    {
+                        News::ConfigLoaded {
+                            scope: Some(if src.scope == "project" {
+                                SettingsScope::Project
+                            } else {
+                                SettingsScope::Person
+                            }),
+                            source: src.source,
+                            revision: src.revision,
+                            req_id: *req_id,
+                        }
                     }
-                } else {
-                    let fallback_scope = scope.as_deref().map(|s| match s {
-                        "project" => SettingsScope::Project,
-                        "organization" | "org" => SettingsScope::Organization,
-                        _ => SettingsScope::Person,
-                    });
-                    News::ConfigLoaded {
-                        scope: fallback_scope,
-                        source: serde_json::to_string_pretty(&val).unwrap_or_default(),
-                        revision: None,
-                        req_id,
-                    }
+                    _ => News::Error(ProtocolError::internal(
+                        "Cannot identify this settings layer. Reload before editing.",
+                    )),
                 }
             }
+            Self::PreviewSettings {
+                scope, generation, ..
+            } => News::SettingsPreviewed {
+                scope: *scope,
+                generation: *generation,
+                result: serde_json::from_value(val)
+                    .map_err(|_| ProtocolError::internal("Cannot read effective settings.")),
+            },
             Self::GetPolicyStatus => {
                 decode_or_err::<PolicyStatusView>(val, |p| News::PolicyStatusLoaded(Box::new(p)))
             }
@@ -1030,6 +1041,11 @@ pub enum News {
         source: String,
         revision: Option<String>,
         req_id: u64,
+    },
+    SettingsPreviewed {
+        scope: SettingsScope,
+        generation: u64,
+        result: Result<yunta_domain::settings::ConfigForm, ProtocolError>,
     },
     PolicyStatusLoaded(Box<PolicyStatusView>),
     ConfigChecked {
@@ -1483,6 +1499,11 @@ mod tests {
             Effect::GetConfig {
                 scope: None,
                 req_id: 0,
+            },
+            Effect::PreviewSettings {
+                scope: SettingsScope::Person,
+                source: "version: 1\n".into(),
+                generation: 1,
             },
             Effect::GetPolicyStatus,
             Effect::CheckConfig {

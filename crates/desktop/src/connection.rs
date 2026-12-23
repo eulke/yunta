@@ -3575,7 +3575,7 @@ impl DaemonConnection {
                 s.start_run_preflight_loading = false;
                 s.start_run_error = None;
                 s.start_run_asked = Some(s.start_run_request_for(&target_workflow));
-                s.take_start_report(preview_readiness_report(target_workflow));
+                s.take_start_report(preview_readiness_report(s, target_workflow));
                 cx.notify();
             });
             return;
@@ -3616,6 +3616,7 @@ impl DaemonConnection {
         let run = self.store.update(cx, |s, cx| {
             s.start_draft_mut().workflow = target_workflow.clone();
             s.start_run_preflight_loading = true;
+            s.start_probe = None;
             let run = s.start_run_request_for(&target_workflow);
             s.start_run_asked = Some(run.clone());
             cx.notify();
@@ -3830,7 +3831,7 @@ impl DaemonConnection {
                     ),
                 );
                 s.start_run_asked = Some(s.start_run_request_for(&wf));
-                s.take_start_report(preview_readiness_report(wf));
+                s.take_start_report(preview_readiness_report(s, wf));
                 s.status_notice = Some(StatusNotice {
                     message: "Initialized preview .yunta/config.yaml".to_string(),
                     is_error: false,
@@ -3947,8 +3948,10 @@ impl DaemonConnection {
                                 s.apply_projects_list(projs);
                             }
                             if let Some(cfg) = project_cfg_opt.filter(|_| {
-                                s.start_correction.is_none()
-                                    && s.workspace_picker.selected.is_none()
+                                s.config_project_available()
+                                    && s.config_editors
+                                        .get(&ConfigScope::Project)
+                                        .is_none_or(|ed| !ed.is_dirty() && !ed.saving)
                             }) {
                                 s.bump_config_scope_seq(ConfigScope::Project);
                                 s.config_editors.insert(
@@ -5154,6 +5157,79 @@ impl DaemonConnection {
         .detach();
     }
 
+    /// Resolve a draft for display only. Even a daemon with a newer parser
+    /// cannot replace the source, revision or unsaved values in the editor.
+    pub(crate) fn preview_settings(&self, scope: ConfigScope, cx: &mut Context<Self>) {
+        use yunta_protocol::methods::ConfigEditParams;
+        let s = self.store.read(cx);
+        let Some(editor) = s.config_editors.get(&scope) else {
+            return;
+        };
+        if editor.read_only
+            || s.active_daemon.is_preview
+            || s.maintenance_reason.is_some()
+            || editor.fields.is_err()
+            || scope == ConfigScope::Organization
+            || !s
+                .connected_role
+                .is_some_and(|role| role.can_invoke(Method::ConfigEdit))
+        {
+            return;
+        }
+        let seq = s.config_scope_seq(scope);
+        let params = ConfigEditParams {
+            scope: scope.api_scope().into(),
+            project: s.config_target(scope),
+            source: editor.draft_source.clone(),
+            edits: Vec::new(),
+        };
+        let store = self.store.clone();
+        let epoch = self.epoch.clone();
+        let at = epoch.load(Ordering::Acquire);
+        let transport = self.transport.clone();
+        let generation = transport.current_generation();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |_, cx| {
+            let reply = runtime
+                .spawn(async move {
+                    transport
+                        .invoke_for_generation(generation, Method::ConfigEdit, json!(params))
+                        .await
+                })
+                .await;
+            if epoch.load(Ordering::Acquire) != at {
+                return;
+            }
+            cx.update(|cx| {
+                store.update(cx, |s, cx| {
+                    if s.config_scope_seq(scope) != seq {
+                        return;
+                    }
+                    let Some(editor) = s.config_editors.get_mut(&scope) else {
+                        return;
+                    };
+                    match reply {
+                        Ok(Ok(value)) => {
+                            if let (Ok(local), Ok(remote)) = (
+                                &mut editor.fields,
+                                serde_json::from_value::<yunta_domain::settings::ConfigForm>(value),
+                            ) {
+                                if local.source == remote.source && local.values == remote.values {
+                                    local.fields = remote.fields;
+                                    editor.preview_error = None;
+                                }
+                            }
+                        }
+                        Ok(Err(err)) => editor.preview_error = Some(err.fix),
+                        Err(err) => editor.preview_error = Some(err.to_string()),
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+
     /// Loads one configuration layer (`Person`, `Project`, or `Organization`).
     ///
     /// `Organization` fetches authoritative signed policy status via `policy.status`
@@ -5182,6 +5258,14 @@ impl DaemonConnection {
             });
             return;
         }
+        self.store.update(cx, |s, _| s.sync_config_project());
+        let s = self.store.read(cx);
+        if (scope == ConfigScope::Project && !s.config_project_available())
+            || s.config_editors.get(&scope).is_some_and(|ed| ed.saving)
+        {
+            return;
+        }
+        let project = s.config_target(scope);
         let req_seq = self.store.update(cx, |s, _| s.bump_config_scope_seq(scope));
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
@@ -5205,23 +5289,14 @@ impl DaemonConnection {
                     }
                     let params = json!(ConfigGetParams {
                         scope: Some(scope.api_scope().to_string()),
-                        project: None,
+                        project,
                     });
                     let val = transport.invoke(Method::ConfigGet, params).await?;
-                    let view = match serde_json::from_value::<ConfigGetResult>(val.clone()) {
-                        Ok(ConfigGetResult::Source(src)) => src,
-                        Ok(ConfigGetResult::Resolved(cfg)) => ConfigSourceView {
-                            scope: scope.api_scope().to_string(),
-                            source: serde_json::to_string_pretty(&cfg).unwrap_or_default(),
-                            revision: None,
-                        },
-                        Err(_) => ConfigSourceView {
-                            scope: scope.api_scope().to_string(),
-                            source: serde_json::to_string_pretty(&val).unwrap_or_default(),
-                            revision: None,
-                        },
-                    };
-                    Ok::<ConfigSourceView, ProtocolError>(view)
+                    match serde_json::from_value::<ConfigGetResult>(val) {
+                        Ok(ConfigGetResult::Source(src)) if src.scope == scope.api_scope() => Ok(src),
+                        _ => Err(ProtocolError::new(ErrorCode::Internal, Some("decode"),
+                            "The daemon did not return the requested configuration layer. Reload settings.")),
+                    }
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
@@ -5229,6 +5304,7 @@ impl DaemonConnection {
             }
             cx.update(|cx: &mut App| {
                 let mut should_preview_init = false;
+                let mut loaded = false;
                 store.update(cx, |s, cx| {
                     // Drop stale or superseded config refreshes so edits started after dispatch
                     // (or newer saves/reloads) are never overwritten.
@@ -5237,6 +5313,7 @@ impl DaemonConnection {
                     }
                     match res {
                         Ok(Ok(view)) => {
+                            loaded = true;
                             if scope == ConfigScope::Project
                                 && view.revision.is_none()
                                 && s.is_admin()
@@ -5260,9 +5337,15 @@ impl DaemonConnection {
                     }
                     cx.notify();
                 });
-                if should_preview_init {
-                    // best-effort: populate empty-project init preview in Settings for Admins.
-                    let _ = entity.update(cx, |conn, cx| conn.preview_project_init(cx));
+                if loaded {
+                    if let Some(connection) = entity.upgrade() {
+                        connection.update(cx, |conn, cx| {
+                            conn.preview_settings(scope, cx);
+                            if should_preview_init {
+                                conn.preview_project_init(cx);
+                            }
+                        });
+                    }
                 }
             });
         })
@@ -5303,6 +5386,16 @@ impl DaemonConnection {
             });
             return;
         }
+        let s = self.store.read(cx);
+        if !s.can_edit_config(scope)
+            || s.config_editors.get(&scope).is_none_or(|ed| {
+                ed.read_only || ed.saving || ed.draft_source != source || ed.fields.is_err()
+            })
+        {
+            return;
+        }
+        let project = s.config_target(scope);
+        let saved_project = project.clone();
         if self.store.read(cx).active_daemon.is_preview {
             self.store.update(cx, |s, cx| {
                 s.bump_config_scope_seq(scope);
@@ -5320,8 +5413,12 @@ impl DaemonConnection {
             });
             return;
         }
-        self.store.update(cx, |s, _| {
+        self.store.update(cx, |s, cx| {
             s.bump_config_scope_seq(scope);
+            if let Some(ed) = s.config_editors.get_mut(&scope) {
+                ed.saving = true;
+            }
+            cx.notify();
         });
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
@@ -5333,37 +5430,17 @@ impl DaemonConnection {
         cx.spawn(async move |entity, cx| {
             let res: Result<Result<Option<String>, ProtocolError>, _> = runtime
                 .spawn(async move {
-                    transport
-                        .invoke_for_generation(
-                            expected_gen,
-                            Method::ConfigSave,
-                            json!(ConfigSaveParams {
-                                scope: scope.api_scope().to_string(),
-                                source,
-                                expected,
-                                project: None,
-                            }),
-                        )
-                        .await?;
-                    // `config.save` returns `AckResult` without a revision hash; immediately
-                    // read back the authoritative revision via `config.get` so consecutive saves
-                    // never hit stale CAS revisions.
-                    let refreshed_rev = transport
-                        .invoke(
-                            Method::ConfigGet,
-                            json!(ConfigGetParams {
-                                scope: Some(scope.api_scope().to_string()),
-                                project: None,
-                            }),
-                        )
-                        .await
-                        .ok()
-                        .and_then(|v| serde_json::from_value::<ConfigGetResult>(v).ok())
-                        .and_then(|r| match r {
-                            ConfigGetResult::Source(s) => s.revision,
-                            ConfigGetResult::Resolved(_) => None,
-                        });
-                    Ok(refreshed_rev)
+                    save_checked_layer(
+                        transport.as_ref(),
+                        expected_gen,
+                        ConfigSaveParams {
+                            scope: scope.api_scope().into(),
+                            source,
+                            expected,
+                            project,
+                        },
+                    )
+                    .await
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
@@ -5373,23 +5450,38 @@ impl DaemonConnection {
                 let mut saved_ok = false;
                 let mut preflight_wf: Option<String> = None;
                 store.update(cx, |s, cx| {
+                    if let Some(ed) = s.saving_editor(scope, &saved_project) {
+                        ed.saving = false;
+                    }
                     match res {
                         Ok(Ok(new_rev)) => {
-                            if let Some(ed) = s.config_editors.get_mut(&scope) {
-                                ed.saved_source = saved_copy;
-                                if new_rev.is_some() {
-                                    ed.revision = new_rev;
+                            let verified = new_rev.is_some();
+                            if let Some(ed) = s.saving_editor(scope, &saved_project) {
+                                if let Some(rev) = new_rev {
+                                    ed.saved_source = saved_copy;
+                                    ed.revision = Some(rev);
+                                    ed.conflict_notice = None;
+                                } else {
+                                    ed.conflict_notice = Some(
+                                        "Check the revision on disk before saving again.".into(),
+                                    );
                                 }
-                                ed.conflict_notice = None;
                                 ed.conflict_found_revision = None;
                             }
-                            if s.start_preflight.is_some() {
+                            if s.start_preflight.is_some()
+                                && (scope == ConfigScope::Person
+                                    || s.config_target(scope) == saved_project)
+                            {
                                 preflight_wf = Some(s.effective_start_workflow());
                             }
                             saved_ok = true;
                             s.status_notice = Some(StatusNotice {
-                                message: format!("Saved {} settings", scope.label()),
-                                is_error: false,
+                                message: if verified {
+                                    format!("Saved {} settings", scope.label())
+                                } else {
+                                    "Save accepted. Unable to confirm the revision on disk.".into()
+                                },
+                                is_error: !verified,
                             });
                         }
                         Ok(Err(err)) => {
@@ -5400,7 +5492,7 @@ impl DaemonConnection {
                                     .get("found")
                                     .and_then(Value::as_str)
                                     .map(str::to_string);
-                                if let Some(ed) = s.config_editors.get_mut(&scope) {
+                                if let Some(ed) = s.saving_editor(scope, &saved_project) {
                                     ed.conflict_notice = Some(msg.clone());
                                     ed.conflict_found_revision = Some(found);
                                 }
@@ -5410,7 +5502,12 @@ impl DaemonConnection {
                                 is_error: true,
                             });
                         }
-                        Err(_) => {}
+                        Err(err) => {
+                            s.status_notice = Some(StatusNotice {
+                                message: err.to_string(),
+                                is_error: true,
+                            })
+                        }
                     }
                     cx.notify();
                 });
@@ -5418,6 +5515,9 @@ impl DaemonConnection {
                     // best-effort: refresh advisory config migration plan and any active preflight.
                     let _ = entity.update(cx, |conn, cx| {
                         conn.load_migration_plan(cx);
+                        if conn.store.read(cx).config_target(scope) == saved_project {
+                            conn.preview_settings(scope, cx);
+                        }
                         if let Some(wf) = preflight_wf {
                             conn.run_preflight(wf, cx);
                         }
@@ -6138,27 +6238,74 @@ impl DaemonConnection {
     /// Probes how `provider` would launch on the daemon's machine (`provider.probe`) and keeps the
     /// typed answer for the provider's card; no turn is sent.
     pub fn probe_provider(&self, provider: String, cx: &mut Context<Self>) {
+        self.launch_probe(provider, None, false, cx);
+    }
+
+    /// A paid turn only follows the explicit second action in the launch sheet.
+    pub(crate) fn probe_start_provider(
+        &self,
+        provider: String,
+        turn: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let s = self.store.read(cx);
+        let Some(report) = s.start_settled_report() else {
+            return;
+        };
+        if s.active_daemon.is_preview
+            || !s
+                .connected_role
+                .is_some_and(|r| r.can_invoke(Method::ProviderProbe))
+            || !s.start_form_takes_edits()
+            || !s.start_target_matches(report)
+            || s.start_run_asked.as_ref() != Some(&s.start_run_request_for(&report.workflow))
+            || matches!(s.start_probe, Some((_, ProviderProbe::Running)))
+            || !report
+                .execution
+                .choices
+                .iter()
+                .any(|r| r.provider == provider && r.blocked.is_none())
+        {
+            return;
+        }
+        self.launch_probe(provider, Some(s.start_destination()), turn, cx);
+    }
+
+    fn launch_probe(
+        &self,
+        provider: String,
+        destination: Option<crate::workspace::StartDestination>,
+        turn: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let preflight = self.preflight_seq.clone();
+        let seq = preflight.load(Ordering::Acquire);
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
         let store = self.store.clone();
         store.update(cx, |s, cx| {
-            s.provider_probes
-                .insert(provider.clone(), ProviderProbe::Running);
+            if destination.is_some() {
+                s.start_probe = Some((provider.clone(), ProviderProbe::Running));
+            } else {
+                s.provider_probes
+                    .insert(provider.clone(), ProviderProbe::Running);
+            }
             cx.notify();
         });
         let params = json!(ProviderProbeParams {
             provider: provider.clone(),
-            project: None,
+            project: destination.as_ref().and_then(|d| d.project.clone()),
             loads: None,
-            turn: false,
+            turn,
         });
+        let generation = transport.current_generation();
         cx.spawn(async move |_entity, cx| {
             let res = runtime
                 .spawn(async move {
                     transport
-                        .invoke(Method::ProviderProbe, params)
+                        .invoke_for_generation(generation, Method::ProviderProbe, params)
                         .await
                         .and_then(|val| {
                             serde_json::from_value::<ProviderProbeResult>(val).map_err(|e| {
@@ -6181,7 +6328,16 @@ impl DaemonConnection {
             };
             cx.update(|cx: &mut App| {
                 store.update(cx, |s, cx| {
-                    s.provider_probes.insert(provider, probe);
+                    if let Some(destination) = destination {
+                        if preflight.load(Ordering::Acquire) != seq
+                            || destination != s.start_destination()
+                        {
+                            return;
+                        }
+                        s.start_probe = Some((provider, probe));
+                    } else {
+                        s.provider_probes.insert(provider, probe);
+                    }
                     cx.notify();
                 });
             });
@@ -6262,10 +6418,79 @@ impl DaemonConnection {
     }
 }
 
+/// A save acknowledges the write without a revision. Only adopt the revision
+/// from a read of the exact same source, since a second writer can race that read.
+async fn save_checked_layer(
+    transport: &dyn DesktopTransport,
+    generation: u64,
+    layer: ConfigSaveParams,
+) -> Result<Option<String>, ProtocolError> {
+    let check = transport
+        .invoke_for_generation(
+            generation,
+            Method::ConfigCheck,
+            json!(yunta_protocol::methods::ConfigCheckParams {
+                path: None,
+                source: Some(layer.source.clone()),
+                scope: Some(layer.scope.clone()),
+                project: layer.project.clone()
+            }),
+        )
+        .await?;
+    let check = serde_json::from_value::<WorkflowCheckView>(check)
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string()))?;
+    if !check.ok {
+        let message = check
+            .diagnostics
+            .first()
+            .map(|d| {
+                format!(
+                    "{}{}  {}",
+                    d.line.map(|n| format!("Line {n} · ")).unwrap_or_default(),
+                    d.message,
+                    d.fix
+                )
+            })
+            .unwrap_or_else(|| "Check this configuration layer and try again.".to_string());
+        return Err(ProtocolError::invalid("config_check", message));
+    }
+    transport
+        .invoke_for_generation(generation, Method::ConfigSave, json!(layer))
+        .await?;
+    let read = transport
+        .invoke_for_generation(
+            generation,
+            Method::ConfigGet,
+            json!(ConfigGetParams {
+                scope: Some(layer.scope.clone()),
+                project: layer.project
+            }),
+        )
+        .await;
+    Ok(
+        match read
+            .ok()
+            .and_then(|v| serde_json::from_value::<ConfigGetResult>(v).ok())
+        {
+            Some(ConfigGetResult::Source(s))
+                if s.scope == layer.scope && s.source == layer.source =>
+            {
+                s.revision
+            }
+            _ => None,
+        },
+    )
+}
+
 /// The report the offline preview answers every Start Run check with: a readiness report with
 /// no issue, since no engine runs to judge the form.
-fn preview_readiness_report(workflow: String) -> PreflightReport {
+fn preview_readiness_report(s: &DesktopStore, workflow: String) -> PreflightReport {
     PreflightReport {
+        execution: s
+            .config_editors
+            .get(&ConfigScope::Project)
+            .map(|editor| crate::preview::execution(&editor.saved_source, &workflow))
+            .unwrap_or_default(),
         mode: PreflightMode::Readiness,
         target: None,
         workflow,

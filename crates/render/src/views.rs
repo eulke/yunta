@@ -1035,6 +1035,77 @@ fn preflight_header(report: &PreflightReport) -> Document {
     titled_doc(format!("Preflight: {}", report.workflow)).with(kv_block(rows))
 }
 
+/// Attach the resolved run plan. A launch summary only lists selected runners
+/// while a deliberate preview also shows other configured choices.
+fn with_execution(mut doc: Document, report: &PreflightReport, preview: bool) -> Document {
+    let plan = &report.execution;
+    if plan.steps.is_empty() && !plan.truncated {
+        return doc;
+    }
+    let mut selected = BTreeSet::new();
+    let steps: Vec<_> = plan
+        .steps
+        .iter()
+        .map(|step| {
+            selected.extend(&step.runners);
+            let mut line = if step.runners.is_empty() {
+                "unresolved".to_owned()
+            } else {
+                step.runners.join(" + ")
+            };
+            if let Some(reason) = &step.locked {
+                line.push_str(&format!(" · fixed ({reason})"));
+            }
+            kv(&step.path, line)
+        })
+        .collect();
+    if !steps.is_empty() {
+        doc = doc.with(section("Runners for this run", vec![kv_block(steps)]));
+    }
+    let choices: Vec<_> = plan
+        .choices
+        .iter()
+        .filter(|r| preview || selected.contains(&r.name))
+        .map(|r| {
+            let mut line = format!(
+                "{} · {}",
+                r.provider,
+                r.model.as_deref().unwrap_or("Automatic")
+            );
+            if let Some(effort) = &r.effort {
+                line.push_str(&format!(" · effort {effort}"));
+            }
+            if !r.fallback.is_empty() {
+                line.push_str(&format!(" · fallback {}", r.fallback.join(" → ")));
+            }
+            if let Some(reason) = &r.blocked {
+                line.push_str(&format!(" · blocked: {reason}"));
+            }
+            if let Some(warning) = &r.warning {
+                line.push_str(&format!(" · recent warning: {warning}"));
+            }
+            kv(&r.name, line)
+        })
+        .collect();
+    if !choices.is_empty() {
+        doc = doc.with(section("Providers and models", vec![kv_block(choices)]));
+    }
+    if plan.truncated {
+        doc = doc.with(note(
+            "Only part of the workflow is visible. Review the remaining steps before launch.",
+        ));
+    }
+    doc.with(note(
+        "Available credits are unknown. Check the provider account before launch.",
+    ))
+}
+
+/// Summarize the current launch in an interactive terminal.
+#[must_use]
+pub fn render_launch_plan(report: &PreflightReport) -> Document {
+    with_execution(render_preflight_warnings(report), report, false)
+}
+
 /// Renders a preflight report.
 #[must_use]
 pub fn render_preflight(report: &PreflightReport) -> Document {
@@ -1053,7 +1124,7 @@ pub fn render_preflight(report: &PreflightReport) -> Document {
             .collect();
         doc = doc.with(section("Inputs", vec![list_block(false, items)]));
     }
-    doc
+    with_execution(doc, report, true)
 }
 
 /// Renders only preflight status and warnings for advisory stderr output when preflight passes.

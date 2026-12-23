@@ -1839,6 +1839,7 @@ impl DaemonConnection {
                     }]
                 };
                 s.work_inbox.review_preflight = Some(PreflightReport {
+                    execution: Default::default(),
                     mode: PreflightMode::Readiness,
                     target: item.project.as_ref().map(|proj| {
                         yunta_protocol::views::RunTargetView {

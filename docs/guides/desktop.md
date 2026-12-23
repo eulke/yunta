@@ -109,7 +109,13 @@ On a local macOS or Linux worktree, open a login shell with **Ctrl+backtick** or
 
 ## Start or edit work
 
-Choose **New run** or press **Cmd+N** or **Ctrl+N**. If you use workspaces, choose the workspace and target project first. The form loads that project's workflows and checks readiness there. Choose a workflow chip or type its name. Required inputs show directly below **Request**, and optional ones group under **Workflow Inputs**, which you can show or hide.
+Choose **New run** or press **Cmd+N** or **Ctrl+N**. If you use workspaces, choose the workspace and target project first. The form loads that project's workflows and checks readiness there. Choose a workflow or type its name. Required inputs show directly below **Request**, and optional ones group under **Workflow Inputs**, which you can show or hide.
+
+For workflows with agent steps, **Provider** shows which configured runner each step uses. A runner pairs a provider with a model. **Automatic** leaves the model choice to the provider. Check the fallback order and any recent trouble before launching.
+
+- Use **Choose provider** for one step. For several steps, use **Change eligible steps** to select a runner for the group or **Review steps** to change individual steps. Locked steps explain why their runners stay fixed.
+- Changes apply to this run only. **Use workflow defaults** removes the selection. Each change runs a fresh readiness check. When an administrator adds a missing runner through **Configure runners**, **Back to New run** restores the request and checks the saved configuration.
+- The setup check shows how the provider launches on the daemon. **Test with tokens** asks for confirmation before sending one turn, which may cost money. Neither check guarantees remaining credits or model quota.
 
 The form holds the request and one text for each input you set to something other than its default. When you leave a field or pick a choice, its text is trimmed. A text that is then empty, or equal to the input's default, holds nothing: the field shows the default again and no request carries it, so the workflow applies its default as written. Closing the form or switching daemon leaves the field you are in the same way. Leaving a field whose text changed, or picking a choice, runs the readiness check again with what the form holds; typing alone does not. When a report shows that the form holds something other than what it asked with, such as a text that turns out to be the input's default, the check runs again by itself, unless you are typing in a field.
 
@@ -119,9 +125,20 @@ The form holds the request and one text for each input you set to something othe
 - **Start Run** is enabled only when the last check found nothing to fix in what the form holds and nothing is in flight; the line beside it says why it waits.
 - The form pauses while the daemon checks and records the start. You can close the form or switch daemons. If you stay on the same destination, a successful start opens the run as soon as it exists. If the daemon refuses the start, the form shows the reason and focuses the first field that needs attention.
 - A `bool` input shows `true` and `false` side by side. With a default, that one starts chosen; with none, neither is, and one click answers either. With a choice focused, the Left and Right arrows pick the value before or after.
-- While the app runs, each daemon, workspace and project has a separate draft. Switching destinations and back restores the request and each workflow's inputs, then checks readiness again. A successful start clears the request and that workflow's inputs only at the destination you submitted.
+- While the app runs, each daemon, workspace and project has a separate draft. Switching destinations and back restores the request and each workflow's inputs, then checks readiness again. A successful start clears the request, inputs and runner selections for the submitted workflow at that destination.
 
-Choose **Check readiness** before launch and **Check again** after resolving a reported problem. Open Settings with **Cmd+,** or **Ctrl+,** to inspect scopes and preview project edits. Saving project configuration requires administrator access.
+Choose **Check readiness** before launch and **Check again** after resolving a reported problem.
+
+### Change settings
+
+Open **Settings** with **Cmd+,** or **Ctrl+,**. **Project** follows the project in New run. **Person** applies to the local host. A remote server keeps personal configuration private. **Organization** shows the policy in read-only mode. Editing requires administrator access.
+
+1. Find a setting by name or choose a section. Inherited values come from outside the selected layer. Use **Reset** to remove an override.
+2. Pick a value or choose **Edit**. Under **Runners**, choose **Add runner**, give it a name and select a provider. Type a model or leave it blank for automatic selection. Enter fallback runner names one per line, in order.
+3. **Apply to draft** keeps the change in the editor. **Other** shows additional properties in the file. **Advanced YAML** opens the same draft for direct edits or repairs. Return to **Fields** to see the result.
+4. **Review changes** compares the draft with the saved layer. **Save** validates the source and checks its revision. If another writer changes the file, the draft stays available. Copy any edits you need before discarding the draft and reloading.
+
+### Edit workflows
 
 Choose **Workflows** to search by name or description. **Recent** keeps the most recently opened definitions at the top of the catalog for this daemon. Choose **New workflow** to name a project draft if you have access. Choose **Open in Studio** to review the starting node and the save destination. A draft stays out of the launch list until the daemon lists the saved workflow.
 

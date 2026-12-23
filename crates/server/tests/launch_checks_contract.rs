@@ -204,6 +204,147 @@ async fn rpc(disp: &Dispatcher, method: &str, params: Value) -> Result<Value, Pr
     }
 }
 
+/// A draft inherits the personal ceiling. It cannot replace concurrent changes.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/domain/src/settings.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn preview_settings_preserves_the_saved_revision_and_effective_limits() {
+    let fx = launchable_fixture();
+    write(&fx,"person/config.yaml","version: 1\nlimits: { parallel_runs: 2 }\nnetwork: { upstream_proxy: 'http://private:token@example.org:8000' }\n");
+    let get = || call_rpc(&fx.disp, "config.get", json!({"scope":"project"}));
+    let current = get().await;
+    let draft = call_rpc(
+        &fx.disp,
+        "config.edit",
+        json!({
+            "scope":"project","source":current["source"],
+            "edits":[{"op":"set","path":["limits","parallel_runs"],"value":8}]
+        }),
+    )
+    .await;
+    assert_eq!(draft["values"]["limits"]["parallel_runs"], 8);
+    let fields = draft["fields"].as_array().unwrap();
+    let field = fields
+        .iter()
+        .find(|f| f["path"] == json!(["limits", "parallel_runs"]))
+        .unwrap();
+    assert!(field["description"].as_str().unwrap().contains("Personal"));
+    assert_eq!(field["effective"], "2");
+    assert!(!draft.to_string().contains("private:token"));
+    assert_eq!(get().await, current);
+
+    let save = json!({"scope":"project","source":draft["source"],
+        "expected":{"kind":"revision","sha256":current["revision"]}});
+    call_rpc(&fx.disp, "config.save", save.clone()).await;
+    assert_eq!(get().await["source"], draft["source"]);
+    assert_eq!(
+        rpc(&fx.disp, "config.save", save)
+            .await
+            .unwrap_err()
+            .rule
+            .as_deref(),
+        Some("stale_revision")
+    );
+    assert!(rpc(
+        &fx.disp,
+        "config.edit",
+        json!({"scope":"machine","source":""})
+    )
+    .await
+    .is_err());
+}
+
+/// Even when a provider cannot start, the person can see both calls and change only one.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/execution.rs`, `crates/protocol/src/views.rs`
+#[tokio::test]
+async fn preview_execution_distinguishes_two_calls_to_the_same_workflow() {
+    let fx = fixture();
+    write(
+        &fx,
+        PROJECT_CONFIG_PATH,
+        &format!("{PROJECT_CONFIG}  alternate:\n    provider: codex\n    fallback: [builder]\n"),
+    );
+    write(&fx,"repo/.yunta/workflows/pair.yaml","version: 1\nnodes:\n  left: { kind: call, workflow: launch }\n  right: { kind: call, workflow: launch }\n");
+    let report = preflight(&fx, &named("pair"), PreflightMode::Readiness).await;
+    assert!(!report.ok());
+    let plan = report.execution;
+    let paths: Vec<_> = plan.steps.iter().map(|s| s.path.as_str()).collect();
+    assert_eq!(paths, ["left/work", "right/work"]);
+    assert!(plan
+        .steps
+        .iter()
+        .all(|s| s.runners == ["builder"] && s.locked.is_none()));
+    let alt = plan.choices.iter().find(|r| r.name == "alternate").unwrap();
+    assert_eq!(alt.provider, "codex");
+    assert!(alt.model.is_none());
+    assert_eq!(alt.fallback, ["builder"]);
+    let changed = RunRequest {
+        runners: BTreeMap::from([("left/work".into(), RunnerName::parse("alternate").unwrap())]),
+        ..named("pair")
+    };
+    let plan = preflight(&fx, &changed, PreflightMode::Launch)
+        .await
+        .execution;
+    assert_eq!(plan.steps[0].runners, ["alternate"]);
+    assert_eq!(plan.steps[1].runners, ["builder"]);
+    assert_eq!(
+        preflight(&fx, &named("pair"), PreflightMode::Launch)
+            .await
+            .execution
+            .steps[0]
+            .runners,
+        ["builder"]
+    );
+}
+
+/// A one-run selection can recover from a missing CLI. The session uses the previewed
+/// provider and model, and the original workflow keeps the missing default.
+/// Reached by: `crates/engine/src/execution.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn preview_replaces_an_unavailable_default_for_exactly_one_run() {
+    let fx = fixture();
+    let config = format!("{PROJECT_CONFIG}  other: {{ provider: codex, model: gpt-5.3-codex }}\n");
+    write(&fx, PROJECT_CONFIG_PATH, &config);
+    let default = named("launch");
+    let blocked = preflight(&fx, &default, PreflightMode::Launch).await;
+    assert!(!blocked.ok());
+    assert_eq!(blocked.execution.steps[0].runners, ["builder"]);
+    let req = RunRequest {
+        gates: BTreeMap::from([(
+            GateId::parse("entry").unwrap(),
+            OptionId::parse("go").unwrap(),
+        )]),
+        runners: BTreeMap::from([("work".into(), RunnerName::parse("other").unwrap())]),
+        ..default.clone()
+    };
+    let selected = preflight(&fx, &req, PreflightMode::Launch).await;
+    assert!(selected.ok(), "{selected:#?}");
+    assert_eq!(selected.execution.steps[0].runners, ["other"]);
+    let run: RunView =
+        serde_json::from_value(call_rpc(&fx.disp, "run.start", json!(req)).await).unwrap();
+    let events = fx.engine.events_for_run(&run.id).unwrap();
+    assert!(events.iter().any(|e| matches!(&e.body,
+        EventBody::RunCreated {runner_overrides,..} if runner_overrides == &req.runners)));
+    let launched: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::SessionOpened {
+                provider,
+                requested_model,
+                ..
+            } => Some((provider.as_str(), requested_model.as_deref())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(launched, [("codex", Some("gpt-5.3-codex"))]);
+    assert_eq!(
+        std::fs::read_to_string(fx.tmp.path().join(PROJECT_CONFIG_PATH)).unwrap(),
+        config
+    );
+    let next = preflight(&fx, &default, PreflightMode::Launch).await;
+    assert_eq!(next.execution.steps, blocked.execution.steps);
+    assert!(!next.ok());
+}
+
 /// Starts `launch` anyway, passes its gate, and returns the issues its launch is refused with,
 /// as the failure decision shows them.
 async fn launch_refusal(engine: &Engine) -> Vec<Said> {

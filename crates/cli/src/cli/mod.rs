@@ -20,7 +20,7 @@ pub use self::args::{
     ScheduleOverlapArg, TokenPurposeArg, WorkflowShape,
 };
 pub use self::ops::{
-    AuditAction, ConfigAction, DaemonAction, PackAction, PolicyAction, ProjectAction,
+    AuditAction, ConfigAction, ConfigKey, DaemonAction, PackAction, PolicyAction, ProjectAction,
     ProviderAction, ScheduleAction, TokenAction, WebhookAction,
 };
 #[cfg(unix)]

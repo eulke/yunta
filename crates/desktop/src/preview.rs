@@ -701,7 +701,8 @@ nodes:
         ConfigScope::Person,
         ConfigSourceView {
             scope: "person".to_string(),
-            source: "# Personal workstation defaults\ndefault_runner: claude\n".to_string(),
+            source: "# Personal workstation defaults\nversion: 1\ndefaults:\n  ask: when_needed\n"
+                .to_string(),
             revision: Some("rev-person-preview".to_string()),
         },
     );
@@ -709,7 +710,7 @@ nodes:
         ConfigScope::Project,
         ConfigSourceView {
             scope: "project".to_string(),
-            source: "# Project repository policy\nlimits:\n  max_tokens_per_run: 1000000\n  session_idle: 15m\n".to_string(),
+            source: "# Project repository policy\nversion: 1\nproject:\n  base: main\nlimits:\n  weighted_tokens_per_run: 1000000\nrunners:\n  builder:\n    provider: codex\n  reviewer:\n    provider: claude\ncommands:\n  test:\n    cmd: cargo test\n".to_string(),
             revision: Some("rev-project-preview".to_string()),
         },
     );
@@ -717,7 +718,7 @@ nodes:
         ConfigScope::Organization,
         ConfigSourceView {
             scope: "org".to_string(),
-            source: "# Read-only organization ceilings (signed policy bundle)\norg_policy:\n  require_sandbox: true\n  max_adoption_level: 2\n".to_string(),
+            source: r#"{"org_policy":{"require_sandbox":true,"max_adoption_level":2}}"#.to_string(),
             revision: Some("rev-org-preview".to_string()),
         },
     );
@@ -1382,5 +1383,49 @@ nodes:
         providers,
         provider_models,
         migration_plan,
+    }
+}
+
+/// The bundled workflow uses the saved sample runners. Preview never contacts a provider.
+pub(crate) fn execution(source: &str, workflow: &str) -> yunta_protocol::views::ExecutionPlan {
+    use yunta_domain::config::{parse_config, ConfigScope};
+    use yunta_protocol::views::{ExecutionPlan, ExecutionRunner, ExecutionStep};
+    if workflow != "fragua" {
+        return ExecutionPlan::default();
+    }
+    let Ok(layer) = parse_config(source, ConfigScope::Project) else {
+        return ExecutionPlan::default();
+    };
+    let choices = layer
+        .config
+        .run
+        .runners
+        .into_iter()
+        .map(|(name, r)| ExecutionRunner {
+            name: name.to_string(),
+            provider: r.provider.to_string(),
+            model: r.model,
+            effort: r.effort,
+            fallback: r
+                .fallback
+                .into_iter()
+                .map(|name| name.to_string())
+                .collect(),
+            warning: None,
+            blocked: None,
+        })
+        .collect();
+    let steps = ["plan", "implement"]
+        .into_iter()
+        .map(|path| ExecutionStep {
+            path: path.into(),
+            runners: vec!["builder".into()],
+            locked: None,
+        })
+        .collect();
+    ExecutionPlan {
+        steps,
+        choices,
+        truncated: false,
     }
 }

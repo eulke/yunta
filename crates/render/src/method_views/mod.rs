@@ -237,6 +237,9 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
             .ok()
             .map(|r| render_provider_probe(&r)),
         Method::ConfigGet => Some(render_config_value(val)),
+        Method::ConfigEdit => Some(titled_doc("Settings preview").with(note(
+            "Nothing saved. Review the changed fields before saving.",
+        ))),
         Method::ConfigCheck => serde_json::from_value::<WorkflowCheckView>(val.clone())
             .ok()
             .map(|r| render_config_check(&r))
