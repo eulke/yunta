@@ -5,7 +5,7 @@ import { lazy, type ReactNode, Suspense, useEffect, useMemo, useRef, useState } 
 import yuntaLogo from "../brand/yunta.svg?no-inline";
 import { Interruption } from "../features/inbox/Interruption";
 import { useInbox } from "../features/inbox/useInbox";
-import { SetupReturn } from "../features/work/SetupReturn";
+import { SetupReturn, SetupReturnTarget } from "../features/work/SetupReturn";
 import { parseProjectEntry, useActiveProject } from "../lib/project";
 import { useTheme } from "../lib/theme";
 import { isTypingOrDialogOpen } from "../lib/ui-helpers";
@@ -57,6 +57,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const workspaceReady = initQuery.isSuccess && !authError && !maintenanceReason;
   const { activeProject, activeWorkspace, setActiveProject, checkSwitchGuard } = useActiveProject();
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [setupTarget, setSetupTarget] = useState<HTMLDivElement | null>(null);
   const [pendingProjectSwitch, setPendingProjectSwitch] = useState<{
     next: string | null;
     workspace: string | null;
@@ -372,6 +373,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 
       {initQuery.data?.actor_id && !isReadOnly && !unavailable ? (
         <SetupReturn
+          target={setupTarget}
           key={JSON.stringify([initQuery.data.actor_id, activeWorkspace, activeProject])}
           actor={initQuery.data.actor_id}
           workspace={activeWorkspace}
@@ -394,7 +396,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       <div
         className={`flex-1 min-w-0 ${isFocusRoute ? "" : "pb-[calc(4.5rem+env(safe-area-inset-bottom))] lg:pb-8"}`}
       >
-        {children}
+        <SetupReturnTarget.Provider value={setSetupTarget}>{children}</SetupReturnTarget.Provider>
       </div>
 
       {!isFocusRoute ? (

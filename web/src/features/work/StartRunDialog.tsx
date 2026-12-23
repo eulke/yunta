@@ -1227,8 +1227,15 @@ function ProjectSetupCard({
                 </div>
                 <div className="min-w-0">
                   <dt className="text-ink-muted">Test command</dt>
-                  <dd className="font-mono text-ink-primary break-words">
-                    {initPreview.test_command}
+                  <dd className="text-ink-primary break-words">
+                    {initPreview.test_command === "true" ? (
+                      <span>
+                        No tests detected. The placeholder <code>true</code> always passes. Replace
+                        it in Settings → Commands before relying on this check.
+                      </span>
+                    ) : (
+                      <code>{initPreview.test_command}</code>
+                    )}
                   </dd>
                 </div>
               </dl>

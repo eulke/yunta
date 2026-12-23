@@ -503,16 +503,21 @@ test.describe("Live Yunta Web Workspace", () => {
     await page.getByRole("button", { name: "New run", exact: true }).first().click();
     const setup = page.getByRole("dialog", { name: "Start a run" });
     await setup.getByLabel("Workflow", { exact: true }).selectOption("e2e-provider");
-    const provider = setup.getByLabel("Provider for write");
+    const provider = setup.getByLabel("Runner for write");
     await expect(provider).toHaveValue("");
     const plan = setup.getByRole("region", { name: "Run providers" });
-    await expect(provider.locator("option:checked")).toContainText("claude · sonnet · builder");
+    await expect(provider).toHaveAccessibleDescription(
+      "Workflow default · builder · claude · sonnet",
+    );
     await provider.selectOption("alternate");
     await expect(setup.getByText("Checking workflow readiness…")).toHaveCount(0);
-    await expect(provider.locator("option:checked")).toContainText("codex · Automatic · alternate");
+    await expect(provider).toHaveAccessibleDescription(
+      "This run only · alternate · codex · Automatic",
+    );
     await setup.getByLabel(/^Request/).fill("Keep my pending request");
     await plan.getByRole("button", { name: "Configure runners" }).click();
-    await expect(page.getByRole("heading", { name: "Runners", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Runners", exact: true })).toBeFocused();
+    await expect(page.getByRole("button", { name: "Recheck and continue" })).toBeInViewport();
     await page.getByRole("button", { name: /builder.*claude/ }).click();
     await expect(page.getByLabel("Model", { exact: true })).toHaveValue("sonnet");
     await maybeShot(page, testInfo.project.name, "settings-runners");
@@ -540,7 +545,9 @@ test.describe("Live Yunta Web Workspace", () => {
     await provider.selectOption("");
     await expect(provider).toHaveValue("");
     await expect(setup.getByText("Checking workflow readiness…")).toHaveCount(0);
-    await expect(provider.locator("option:checked")).toContainText("claude · sonnet · builder");
+    await expect(provider).toHaveAccessibleDescription(
+      "Workflow default · builder · claude · sonnet",
+    );
     expect(await setup.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
     expect(await providerRuns()).toEqual(initialRuns);
   });
@@ -559,30 +566,42 @@ test.describe("Live Yunta Web Workspace", () => {
     await page.getByRole("button", { name: "New run", exact: true }).first().click();
     const setup = page.getByRole("dialog", { name: "Start a run" });
     await setup.getByLabel("Workflow", { exact: true }).selectOption("e2e-provider");
-    const choice = setup.getByLabel("Provider for write");
+    const choice = setup.getByLabel("Runner for write");
     const start = setup.getByRole("button", { name: "Start run", exact: true });
-    await expect(choice.locator("option:checked")).toContainText("claude · sonnet · builder");
+    await expect(choice).toHaveAccessibleDescription(
+      "Workflow default · builder · claude · sonnet",
+    );
     await expect(setup.getByRole("alert", { name: "Preflight checks" })).toBeVisible();
     await expect(start).toBeDisabled();
     const request = "Summarize this project with the backup provider";
     await setup.getByLabel(/^Request/).fill(request);
     await setup.getByRole("button", { name: "Configure runners" }).click();
+    const search = page.getByLabel("Search settings", { exact: true });
+    await search.fill("builder");
     await page.getByRole("button", { name: "Add runner", exact: true }).click();
     const add = page.getByRole("dialog", { name: "Add runner", exact: true });
     const runner = `backup-${testInfo.project.name}`;
     await add.getByLabel("Name", { exact: true }).fill(runner);
-    await add.getByRole("combobox").selectOption("codex");
+    await add.getByRole("combobox", { name: "Provider", exact: true }).selectOption("codex");
     await add.getByLabel("Model (optional)").fill("gpt-5.3-codex");
     await add.getByRole("button", { name: "Add to draft" }).click();
+    await expect(search).toHaveValue("");
+    const created = page.getByRole("button", { name: new RegExp(`^${runner}.*codex`) });
+    await expect(created).toBeFocused();
+    await expect(created).toBeInViewport();
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByText("Configuration saved.", { exact: true })).toBeVisible();
     const saved = read("config.yaml");
     expect(saved).toContain(runner);
+    await expect(page.getByRole("button", { name: "Recheck and continue" })).toBeInViewport();
     await page.getByRole("button", { name: "Recheck and continue" }).click();
     await expect(setup.getByLabel(/^Request/)).toHaveValue(request);
-    await expect(choice.locator("option:checked")).toContainText("builder");
+    await expect(choice).toHaveAccessibleDescription(/Workflow default · builder/);
     await choice.selectOption(runner);
-    await expect(choice.locator("option:checked")).toContainText("codex · gpt-5.3-codex");
+    await expect(choice.locator("option:checked")).toHaveText(runner);
+    await expect(choice).toHaveAccessibleDescription(
+      `This run only · ${runner} · codex · gpt-5.3-codex`,
+    );
     await expect(start).toBeEnabled();
     expect(await providerRuns()).toEqual(initialRuns);
     await maybeShot(page, testInfo.project.name, "alternate-ready");
@@ -648,9 +667,9 @@ test.describe("Live Yunta Web Workspace", () => {
     await maybeShot(page, testInfo.project.name, "workspace-naming");
 
     await page.getByRole("button", { name: "Preview diff" }).click();
-    await expect(page.getByText(marker).first()).toBeVisible();
-
-    await page.getByRole("button", { name: "Save" }).click();
+    const review = page.getByRole("dialog", { name: "Diff preview before save" });
+    await expect(review.getByText(marker).first()).toBeVisible();
+    await review.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByRole("status").filter({ hasText: /configuration saved/i })).toBeVisible({
       timeout: 10_000,
     });

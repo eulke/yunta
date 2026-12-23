@@ -8,6 +8,7 @@ import {
   RouterProvider,
 } from "@tanstack/react-router";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider } from "../../lib/theme";
 import { PROTOCOL_VERSION } from "../../protocol/generated";
@@ -105,9 +106,20 @@ const BRANCH: ConfigField = {
   effective: "main",
 };
 const SOURCE = "# local\nversion: 1\n";
+const VISITS: ConfigField = {
+  label: "Step visits",
+  path: ["limits", "visits"],
+  section: "Limits",
+  kind: "number",
+  description: "Limit repeated visits to a step.",
+  options: [],
+  effective: "3",
+  rules: { min: 0, max: 4294967295, inherited: "100", zero: "Zero prevents every visit." },
+};
 function mountFields(
   preview: (request: ConfigEditParams) => ConfigForm | Promise<ConfigForm>,
   role: "admin" | "runner" = "admin",
+  scope: SettingsScope = "project",
 ) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   let disk: ConfigSourceView = { scope: "project", source: SOURCE, revision: "rev-a" };
@@ -120,6 +132,23 @@ function mountFields(
   });
   const call = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
     if (method === "daemon.status") return READY_STATUS as never;
+    if (method === "policy.status" && scope === "organization")
+      return {
+        active: false,
+        gateway_enabled: false,
+        policy: {
+          max_tokens_per_run: 100,
+          daily_spend_ceiling_cents: 50,
+          adoption_max_level: 3,
+          providers_allow: ["claude"],
+        },
+      } as never;
+    if (method === "policy.save")
+      return {
+        active: true,
+        gateway_enabled: false,
+        policy: (params as { policy: unknown }).policy,
+      } as never;
     if (method === "config.get")
       return ((params as { scope?: string }).scope ? disk : SAMPLE_EFFECTIVE_CONFIG) as never;
     if (method === "config.edit") return (await preview(params as ConfigEditParams)) as never;
@@ -129,11 +158,158 @@ function mountFields(
     if (method === "adoption.status") return null as never;
     return {} as never;
   });
-  renderSettings("project", client);
+  renderSettings(scope, client);
   return { call, client };
 }
 
 describe("SettingsPage", () => {
+  it("signs only whole policy limits and distinguishes an explicit zero from no ceiling", async () => {
+    const { call } = mountFields(
+      ({ source }) => ({ source, fields: [], values: {} }),
+      "admin",
+      "organization",
+    );
+    const spend = await screen.findByLabelText<HTMLInputElement>("Daily spend ceiling (cents)");
+    const tokens = screen.getByLabelText<HTMLInputElement>("Max weighted tokens / run");
+    const save = screen.getByRole<HTMLButtonElement>("button", { name: /Save signed policy/ });
+    fireEvent.click(screen.getByRole("radio", { name: /Level 2/ }));
+    for (const raw of ["1e3", "1.9", "-19", "", "9007199254740993"]) {
+      fireEvent.change(spend, { target: { value: raw } });
+      expect(spend.value).toBe(raw);
+      expect(spend.getAttribute("aria-invalid")).toBe("true");
+      expect(save.disabled).toBe(true);
+    }
+    fireEvent.change(spend, { target: { value: "0" } });
+    fireEvent.change(tokens, { target: { value: "12.5" } });
+    fireEvent.click(save);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Remove token ceiling" }));
+    fireEvent.click(save);
+    const confirm = await screen.findByRole<HTMLButtonElement>("button", {
+      name: "Sign & apply policy",
+    });
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    fireEvent.click(confirm);
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("policy.save", {
+        policy: {
+          max_tokens_per_run: null,
+          daily_spend_ceiling_cents: 0,
+          adoption_max_level: 2,
+          providers_allow: ["claude"],
+        },
+      }),
+    );
+  });
+  it("keeps incomplete numbers dirty across navigation until the user corrects or resets them", async () => {
+    const { call } = mountFields(({ source, edits }) => ({
+      source: edits ? `${SOURCE}# reset` : source,
+      fields: [VISITS, BASE],
+      values: edits ? {} : { limits: { visits: 3 } },
+    }));
+    const input = await screen.findByLabelText<HTMLInputElement>("Step visits");
+    for (const raw of ["-", "", "1e3", "1.9", "4294967296", "9007199254740993"]) {
+      fireEvent.change(input, { target: { value: raw } });
+      expect(input.value).toBe(raw);
+      expect(input.getAttribute("aria-invalid")).toBe("true");
+      expect(screen.getByText("unsaved")).toBeTruthy();
+      for (const name of ["Save", "Validate", "Advanced YAML", "Preview diff"]) {
+        expect(screen.getByRole<HTMLButtonElement>("button", { name }).disabled).toBe(true);
+      }
+    }
+    fireEvent.change(input, { target: { value: "-" } });
+    fireEvent.click(screen.getByRole("button", { name: "General" }));
+    await userEvent.click(screen.getByRole("tab", { name: "Person" }));
+    await screen.findByRole("dialog", { name: /Discard unsaved/ });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Fix Step visits" }));
+    expect(screen.getByLabelText<HTMLInputElement>("Step visits").value).toBe("-");
+    expect(call).not.toHaveBeenCalledWith(
+      "config.edit",
+      expect.objectContaining({ edits: expect.anything() }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Reset to inherited · Step visits" }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("config.edit", {
+        scope: "project",
+        source: SOURCE,
+        edits: [{ op: "unset", path: VISITS.path }],
+      }),
+    );
+    expect(screen.getByLabelText<HTMLInputElement>("Step visits").value).toBe("");
+    expect(screen.getByText(/Zero prevents every visit/)).toBeTruthy();
+  });
+  it("checks unknown numbers without losing masked or unrelated values", async () => {
+    const { call } = mountFields(({ source, edits }) => ({
+      source: edits ? `${SOURCE}# checked` : source,
+      fields: [BASE],
+      values: { future: { retries: 3, headers: { token: "hidden" }, extra: true } },
+    }));
+    fireEvent.click(await screen.findByRole("button", { name: "Other settings" }));
+    fireEvent.click(screen.getByText("future"));
+    fireEvent.click(screen.getByText("headers"));
+    expect(screen.getByLabelText<HTMLInputElement>("token").type).toBe("password");
+    const input = screen.getByLabelText<HTMLInputElement>("retries");
+    fireEvent.change(input, { target: { value: "-" } });
+    expect(input.value).toBe("-");
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "General" }));
+    fireEvent.click(screen.getByRole("button", { name: "Fix retries" }));
+    expect(screen.getByLabelText<HTMLInputElement>("retries").value).toBe("-");
+    fireEvent.change(screen.getByLabelText("retries"), { target: { value: "0" } });
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "config.edit",
+        expect.objectContaining({
+          edits: [{ op: "set", path: ["future", "retries"], value: 0 }],
+        }),
+      ),
+    );
+  });
+  it("links a rejected edit to its field and retains the daemon detail", async () => {
+    mountFields(({ source, edits }) => {
+      if (edits)
+        throw new YuntaRpcError({
+          code: "invalid",
+          rule: "config_edit",
+          fix: "Invalid branch on line 2",
+          data: { path: BASE.path },
+        });
+      return { source, fields: [BASE], values: {} };
+    });
+    const input = await screen.findByLabelText("Base branch");
+    fireEvent.change(input, { target: { value: "bad" } });
+    await waitFor(() => expect(input.getAttribute("aria-invalid")).toBe("true"));
+    const descriptions = input
+      .getAttribute("aria-describedby")
+      ?.split(" ")
+      .map((id) => document.getElementById(id)?.textContent)
+      .join(" ");
+    expect(descriptions).toContain("Invalid branch on line 2");
+    expect(screen.getByText("config_edit").closest("details")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Undo pending edits" }));
+    expect(input.getAttribute("aria-invalid")).not.toBe("true");
+  });
+  it("moves tab focus without discarding or activating a different scope", async () => {
+    mountFields(({ source }) => ({ source, fields: [BASE], values: {} }));
+    const user = userEvent.setup();
+    const tab = await screen.findByRole("tab", { name: "Project" });
+    expect(tab.getAttribute("aria-controls")).toBe(
+      screen.getByRole("tabpanel", { name: "Project" }).id,
+    );
+    tab.focus();
+    for (const [key, label] of [
+      ["ArrowRight", "Organization"],
+      ["ArrowRight", "Person"],
+      ["End", "Organization"],
+      ["Home", "Person"],
+      ["ArrowLeft", "Organization"],
+    ] as const) {
+      await user.keyboard(`{${key}}`);
+      expect(document.activeElement).toBe(screen.getByRole("tab", { name: label }));
+      expect(tab.getAttribute("aria-selected")).toBe("true");
+    }
+  });
   it("edits the workspace template, previews it and saves the exact source with its original revision", async () => {
     const updated = `${SOURCE}workspace:\n  branch: fix\n`;
     const { call } = mountFields(({ source, edits }) => ({
@@ -248,7 +424,7 @@ describe("SettingsPage", () => {
         expect.objectContaining({ edits: [{ op: "set", path, value: "opus" }] }),
       ),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Reset Model" }));
+    fireEvent.click(screen.getByRole("button", { name: "Use automatic model" }));
     await waitFor(() =>
       expect(call).toHaveBeenCalledWith(
         "config.edit",
@@ -760,4 +936,413 @@ describe("SettingsPage", () => {
     });
     expect(callSpy).not.toHaveBeenCalledWith("adoption.promote", expect.anything());
   });
+});
+
+describe("Resolved settings controls", () => {
+  it("explains blocked and inherited choices and sends the numeric adoption level", async () => {
+    const fields: ConfigField[] = [
+      {
+        ...BASE,
+        path: ["defaults", "loads"],
+        label: "Session settings",
+        kind: "select",
+        options: ["run", "person"],
+        effective: "run",
+        rules: {
+          inherited: "run",
+          origin: "Machine",
+          blocked: { person: "Change this in Person." },
+          impact: "Machine restricts this project to Run.",
+        },
+      },
+      {
+        ...BASE,
+        path: ["metrics", "enabled"],
+        label: "Collect metrics",
+        kind: "toggle",
+        effective: "false",
+        rules: { inherited: "true" },
+      },
+      {
+        ...BASE,
+        path: ["adoption", "level"],
+        label: "Adoption level",
+        kind: "number",
+        options: ["0", "1", "2", "3"],
+        effective: "1",
+        rules: { inherited: "1", blocked: { "3": "Organization limits adoption to Level 2." } },
+      },
+    ];
+    const { call } = mountFields(({ source, edits }) => ({
+      source: edits ? `${source}# level` : source,
+      fields,
+      values: { defaults: { loads: "person" }, metrics: { enabled: false } },
+    }));
+    const restricted = await screen.findByRole<HTMLInputElement>("radio", { name: "Person" });
+    expect(restricted.checked).toBe(true);
+    expect(restricted.disabled).toBe(true);
+    expect(screen.getByText("Change this in Person.")).toBeTruthy();
+    expect(screen.getByText(/Requested Person · Effective Run/)).toBeTruthy();
+    expect(screen.getByRole<HTMLInputElement>("radio", { name: "Off" }).checked).toBe(true);
+    expect(screen.getByRole("radio", { name: "Inherit · On" })).toBeTruthy();
+    expect(screen.getByRole<HTMLInputElement>("radio", { name: /^Level 3/ }).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("radio", { name: /^Level 2/ }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "config.edit",
+        expect.objectContaining({
+          edits: [{ op: "set", path: ["adoption", "level"], value: 2 }],
+        }),
+      ),
+    );
+    fireEvent.click(screen.getByRole("radio", { name: "Inherit · On" }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "config.edit",
+        expect.objectContaining({
+          edits: [{ op: "unset", path: ["metrics", "enabled"] }],
+        }),
+      ),
+    );
+  });
+
+  it("offers command references, focuses new rows, and never submits blanks", async () => {
+    const guards: ConfigField = {
+      ...BASE,
+      path: ["guards"],
+      label: "Guards",
+      kind: "list",
+      effective: "check, lint",
+    };
+    const catalog = {
+      commands: ["check", "lint", "test"],
+      environments: [],
+      providers: [],
+      runners: [],
+      secrets: [],
+    };
+    const { call } = mountFields(({ source, edits }) => ({
+      fields: [guards, BASE],
+      catalog,
+      source: edits ? `${source}# list` : source,
+      values: { guards: edits?.[0]?.op === "set" ? edits[0].value : ["check", "lint"] },
+    }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add item to Guards" }));
+    const row = screen.getByLabelText<HTMLInputElement>("Guards 3");
+    expect(document.activeElement).toBe(row);
+    expect(screen.getByRole("group", { name: "Guards" }).contains(row)).toBe(true);
+    expect(row.getAttribute("aria-describedby")).toBeTruthy();
+    expect(Array.from(row.list?.options ?? [], (option) => option.value)).toEqual([
+      "check",
+      "lint",
+      "test",
+    ]);
+    expect(screen.queryByText("unsaved")).toBeNull();
+    expect(screen.queryByText(/Checking changes/)).toBeNull();
+    fireEvent.change(row, { target: { value: "ghost" } });
+    expect(screen.getByText(/No matching command/)).toBeTruthy();
+    fireEvent.change(row, { target: { value: "test" } });
+    fireEvent.click(screen.getByRole("button", { name: "Move Guards 3 up" }));
+    expect(document.activeElement).toBe(screen.getByLabelText("Guards 2"));
+    expect(screen.getByLabelText<HTMLInputElement>("Guards 2").value).toBe("test");
+    fireEvent.keyDown(document.activeElement ?? row, { key: "ArrowUp", altKey: true });
+    expect(document.activeElement).toBe(screen.getByLabelText("Guards 1"));
+    fireEvent.click(screen.getByRole("button", { name: "Remove Guards 3" }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "config.edit",
+        expect.objectContaining({
+          edits: [{ op: "set", path: ["guards"], value: ["test", "check"] }],
+        }),
+      ),
+    );
+    fireEvent.change(screen.getByLabelText("Guards 1"), { target: { value: "" } });
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Save" }).disabled).toBe(true);
+    expect(screen.getByText(/empty item/)).toBeTruthy();
+    expect(call).not.toHaveBeenCalledWith(
+      "config.edit",
+      expect.objectContaining({
+        edits: [expect.objectContaining({ value: expect.arrayContaining([""]) })],
+      }),
+    );
+  });
+
+  it("keeps requested environment names separate from an empty effective list", async () => {
+    const field: ConfigField = {
+      ...BASE,
+      path: ["env", "pass"],
+      kind: "list",
+      label: "Environment variables",
+      effective: "",
+      rules: { inherited: "ALLOWED", impact: "Change the allowed variables in Person." },
+    };
+    mountFields(({ source }) => ({
+      source,
+      fields: [field],
+      values: { env: { pass: ["RESTRICTED"] } },
+    }));
+    const variable = await screen.findByLabelText<HTMLInputElement>("Environment variables 1");
+    expect(variable.value).toBe("RESTRICTED");
+    expect(Array.from(variable.list?.options ?? [], (option) => option.value)).toEqual(["ALLOWED"]);
+    expect(screen.getByText(/Effective None/)).toBeTruthy();
+    expect(screen.getByText(/No environment variables pass through/)).toBeTruthy();
+    expect(screen.getByText(/Change the allowed variables/)).toBeTruthy();
+  });
+
+  it("groups Limits, explains the resolved cap, and preserves compound durations", async () => {
+    const fields: ConfigField[] = [
+      VISITS,
+      {
+        ...VISITS,
+        path: ["limits", "weighted_tokens_per_run"],
+        label: "Tokens per run",
+        rules: { zero: "Zero removes this budget." },
+      },
+      {
+        ...VISITS,
+        path: ["limits", "parallel_runs"],
+        label: "Parallel runs",
+        effective: "4",
+        rules: { impact: "The Machine limit is 4." },
+      },
+      {
+        ...VISITS,
+        path: ["limits", "session_idle"],
+        label: "Idle timeout",
+        kind: "text",
+        effective: "600s",
+        rules: { quantity: "duration" },
+      },
+      {
+        ...VISITS,
+        path: ["limits", "disk"],
+        label: "Disk space",
+        kind: "text",
+        effective: "16777216",
+        rules: { quantity: "bytes" },
+      },
+    ];
+    const { call } = mountFields(({ source, edits }) => ({
+      source: edits ? `${source}# time` : source,
+      fields,
+      values: {
+        limits: {
+          parallel_runs: 8,
+          disk: "16MiB",
+          session_idle: edits?.[0]?.op === "set" ? edits[0].value : "10m",
+        },
+      },
+    }));
+    for (const name of ["Budget", "Concurrency", "Execution", "Timeouts", "Storage"])
+      expect(await screen.findByRole("heading", { name })).toBeTruthy();
+    expect(screen.getByText(/Requested 8 · Effective 4/)).toBeTruthy();
+    expect(screen.getByText("The Machine limit is 4.")).toBeTruthy();
+    expect(screen.queryByText(/Effective (600s|16777216)/)).toBeNull();
+    const duration = screen.getByLabelText<HTMLInputElement>("Idle timeout");
+    expect(duration.value).toBe("10");
+    expect(screen.getByLabelText<HTMLSelectElement>("Idle timeout unit").value).toBe("m");
+    expect(screen.getByLabelText<HTMLSelectElement>("Disk space unit").value).toBe("MiB");
+    fireEvent.click(screen.getByRole("button", { name: "Advanced value for Idle timeout" }));
+    expect(duration.value).toBe("10m");
+    expect(screen.queryByText("unsaved")).toBeNull();
+    fireEvent.change(duration, { target: { value: "1h 30m" } });
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "config.edit",
+        expect.objectContaining({
+          edits: [{ op: "set", path: ["limits", "session_idle"], value: "1h 30m" }],
+        }),
+      ),
+    );
+    fireEvent.change(screen.getByLabelText("Search settings"), { target: { value: "budget" } });
+    expect(screen.queryByLabelText("Idle timeout")).toBeNull();
+    expect(screen.getByLabelText("Tokens per run")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(screen.getByLabelText<HTMLInputElement>("Idle timeout").value).toBe("1h 30m");
+  });
+
+  it("finds nested labels and visible model IDs without indexing command bodies or credentials", async () => {
+    mountFields(({ source }) => ({
+      source,
+      fields: [BASE],
+      values: {
+        commands: { test: { cmd: "echo unlisted", secrets: ["PRIVATE_KEY"], environment: "ci" } },
+        runners: { builder: { provider: "claude", model: "sonnet" } },
+        providers: { internal: { env: { key: "unlisted-secret" } } },
+      },
+    }));
+    const search = await screen.findByLabelText("Search settings");
+    for (const [term, group] of [
+      ["Reasoning effort", "Runners"],
+      ["sonnet", "Runners"],
+      ["Secret names", "Commands"],
+      ["Environment", "Commands"],
+      ["ACP executable", "Providers"],
+    ] as const) {
+      fireEvent.change(search, { target: { value: term } });
+      expect(screen.getByRole("region", { name: `${group} settings` })).toBeTruthy();
+    }
+    for (const term of ["unlisted", "PRIVATE_KEY"]) {
+      fireEvent.change(search, { target: { value: term } });
+      expect(screen.getByText("No matching settings")).toBeTruthy();
+    }
+  });
+});
+
+describe("Settings access and recovery", () => {
+  it("keeps policy read-only for a runner while browser preferences apply immediately", async () => {
+    const { call } = mountFields(
+      ({ source }) => ({ source, values: {}, fields: [] }),
+      "runner",
+      "organization",
+    );
+    const field = await screen.findByLabelText<HTMLInputElement>("Daily spend ceiling (cents)");
+    expect(field.matches(":disabled")).toBe(true);
+    expect(screen.getByRole("radio", { name: /Level 2/ }).matches(":disabled")).toBe(true);
+    expect(screen.queryByRole("button", { name: /Save signed policy/ })).toBeNull();
+    fireEvent.click(screen.getByText("Appearance & preferences"));
+    const motion = screen.getByRole("switch", { name: "Reduce motion" });
+    const previous = motion.getAttribute("aria-checked");
+    fireEvent.click(motion);
+    expect(motion.getAttribute("aria-checked")).not.toBe(previous);
+    expect(document.documentElement.dataset.reducedMotion).toBe(
+      motion.getAttribute("aria-checked"),
+    );
+    fireEvent.click(motion);
+    expect(call).not.toHaveBeenCalledWith("policy.save", expect.anything());
+  });
+
+  it("preserves an invalid cell while another value in the same array changes", async () => {
+    const { call } = mountFields(({ source, edits }) => ({
+      source: edits ? `${source}# item` : source,
+      fields: [BASE],
+      values: { future: edits?.[0]?.op === "set" ? edits[0].value : [3, 4] },
+    }));
+    fireEvent.click(await screen.findByRole("button", { name: "Other settings" }));
+    fireEvent.click(screen.getByText("future · 2"));
+    fireEvent.change(screen.getByLabelText("Item 1"), { target: { value: "-" } });
+    fireEvent.change(screen.getByLabelText("Item 2"), { target: { value: "5" } });
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "config.edit",
+        expect.objectContaining({
+          edits: [{ op: "set", path: ["future"], value: [3, 5] }],
+        }),
+      ),
+    );
+    expect(screen.getByLabelText<HTMLInputElement>("Item 1").value).toBe("-");
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Save" }).disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText("Item 1"), { target: { value: "7" } });
+    await waitFor(() =>
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: "Save" }).disabled).toBe(false),
+    );
+    expect(call).toHaveBeenCalledWith(
+      "config.edit",
+      expect.objectContaining({
+        edits: [{ op: "set", path: ["future"], value: [7, 5] }],
+      }),
+    );
+  });
+
+  it("names merge actions and writes the selected configuration key", async () => {
+    const merge: ConfigField = {
+      ...BASE,
+      label: "Merge method",
+      kind: "select",
+      section: "Delivery",
+      path: ["merge_queue", "mode"],
+      options: ["pr_api_strict", "external", "manual_pr_merge"],
+      effective: "pr_api_strict",
+    };
+    const stale: ConfigField = {
+      ...merge,
+      label: "Stale approvals",
+      path: ["merge_queue", "on_stale_approval"],
+      options: ["sync_before_approval", "require_reapproval"],
+      effective: "sync_before_approval",
+    };
+    const { call } = mountFields(({ source }) => ({ source, fields: [merge, stale], values: {} }));
+    expect(await screen.findByRole("radio", { name: "Inherit · Yunta merges" })).toBeTruthy();
+    expect(screen.getByText(/Pause for a new approval/)).toBeTruthy();
+    expect(screen.getByText("pr_api_strict").closest("details")).toBeTruthy();
+    fireEvent.click(screen.getByRole("radio", { name: "A person merges" }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "config.edit",
+        expect.objectContaining({
+          edits: [{ op: "set", path: merge.path, value: "manual_pr_merge" }],
+        }),
+      ),
+    );
+  });
+});
+
+it("keeps a blank new row out of edits to existing list items", async () => {
+  const warm: ConfigField = {
+    ...BASE,
+    path: ["workspace", "warm"],
+    label: "Warm directories",
+    kind: "list",
+    effective: "target",
+  };
+  const { call } = mountFields(({ source, edits }) => ({
+    source,
+    fields: [warm],
+    values: { workspace: { warm: edits?.[0]?.op === "set" ? edits[0].value : ["target"] } },
+  }));
+  fireEvent.click(await screen.findByRole("button", { name: "Add item to Warm directories" }));
+  fireEvent.change(screen.getByLabelText("Warm directories 1"), { target: { value: "cache" } });
+  expect(screen.queryByLabelText("Warm directories 3")).toBeNull();
+  await waitFor(() =>
+    expect(call).toHaveBeenCalledWith(
+      "config.edit",
+      expect.objectContaining({
+        edits: [{ op: "set", path: warm.path, value: ["cache"] }],
+      }),
+    ),
+  );
+});
+
+it("restores the saved unit with its amount when undoing an invalid change", async () => {
+  const timeout: ConfigField = {
+    ...BASE,
+    label: "Idle timeout",
+    path: ["limits", "session_idle"],
+    rules: { quantity: "duration" },
+    effective: "600s",
+  };
+  mountFields(({ source }) => ({
+    source,
+    fields: [timeout],
+    values: { limits: { session_idle: "10m" } },
+  }));
+  const unit = await screen.findByLabelText<HTMLSelectElement>("Idle timeout unit");
+  fireEvent.change(unit, { target: { value: "h" } });
+  fireEvent.change(screen.getByLabelText("Idle timeout"), { target: { value: "-" } });
+  fireEvent.click(screen.getByRole("button", { name: "Undo pending edits" }));
+  expect(unit.value).toBe("m");
+  expect(screen.getByLabelText<HTMLInputElement>("Idle timeout").value).toBe("10");
+});
+
+it("lets users inspect a compound duration as seconds without rewriting it", async () => {
+  const timeout: ConfigField = {
+    ...BASE,
+    label: "Session timeout",
+    path: ["limits", "session_wall"],
+    rules: { quantity: "duration" },
+    effective: "5400s",
+  };
+  mountFields(({ source }) => ({
+    source,
+    fields: [timeout],
+    values: { limits: { session_wall: "1h 30m" } },
+  }));
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Use amount and unit for Session timeout" }),
+  );
+  expect(screen.getByLabelText<HTMLInputElement>("Session timeout").value).toBe("5400");
+  expect(screen.getByLabelText<HTMLSelectElement>("Session timeout unit").value).toBe("s");
+  fireEvent.click(screen.getByRole("button", { name: "Advanced value for Session timeout" }));
+  expect(screen.getByLabelText<HTMLInputElement>("Session timeout").value).toBe("1h 30m");
+  expect(screen.queryByText("unsaved")).toBeNull();
 });

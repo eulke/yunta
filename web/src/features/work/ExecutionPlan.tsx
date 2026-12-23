@@ -1,5 +1,5 @@
 import { Bot, Lock, RotateCcw } from "lucide-react";
-import { type MouseEvent, useState } from "react";
+import { type MouseEvent, useId, useState } from "react";
 import { Button, TonePill } from "../../components/ui";
 import type { ExecutionRunner, PreflightReport } from "../../protocol/generated";
 import { useProviderProbeMutation } from "../../protocol/queries";
@@ -9,7 +9,7 @@ type Plan = PreflightReport["execution"];
 type Selections = Record<string, string>;
 
 const selectStyle =
-  "w-full min-w-0 rounded-md border border-border-default bg-surface-base px-2.5 py-2 text-label text-ink-primary focus-visible:outline-border-focus disabled:opacity-60";
+  "min-h-11 sm:min-h-9 w-full min-w-0 rounded-md border border-border-default bg-surface-base px-2.5 py-2 text-label text-ink-primary focus-visible:outline-border-focus disabled:opacity-60";
 
 export function staleSelections(plan: Plan, runners: Selections) {
   return Object.entries(runners).some(
@@ -24,18 +24,99 @@ function keepInputFocusedUntilPause(event: MouseEvent<HTMLButtonElement>) {
 }
 
 function describe(runner: ExecutionRunner) {
-  return [runner.provider, runner.model ?? "Automatic", runner.effort, runner.name]
+  return [runner.name, runner.provider, runner.model ?? "Automatic", runner.effort]
     .filter(Boolean)
     .join(" · ");
 }
 
-function RunnerChoices({ choices }: { choices: ExecutionRunner[] }) {
-  return choices.map((choice) => (
-    <option key={choice.name} value={choice.name} disabled={Boolean(choice.blocked)}>
-      {describe(choice)}
-      {choice.blocked ? ` — ${choice.blocked}` : choice.warning ? " — Recent issue" : ""}
-    </option>
-  ));
+function RunnerSelect({
+  label,
+  value,
+  defaults,
+  choices,
+  mixed,
+  disabled,
+  choose,
+}: {
+  label: string;
+  value: string;
+  defaults: string[];
+  choices: ExecutionRunner[];
+  mixed?: boolean;
+  disabled: boolean;
+  choose: (runner: string) => void;
+}) {
+  const id = useId();
+  const [filter, setFilter] = useState("");
+  const term = filter.trim().toLowerCase();
+  const matches = term ? choices.filter((c) => describe(c).toLowerCase().includes(term)) : choices;
+  const selected = choices.find((c) => c.name === value);
+  const visible = selected && !matches.includes(selected) ? [selected, ...matches] : matches;
+  const current = selected ? describe(selected) : value || defaults.join(", ");
+  return (
+    <div className="min-w-0 space-y-1">
+      {choices.length > 8 ? (
+        <input
+          type="search"
+          aria-label={`Filter ${label.toLowerCase()}`}
+          className={selectStyle}
+          value={filter}
+          placeholder="Find a runner, provider or model"
+          disabled={disabled}
+          onChange={(e) => setFilter(e.currentTarget.value)}
+        />
+      ) : null}
+      {term && !matches.length ? (
+        <div role="status" className="flex flex-wrap items-center gap-2 text-caption">
+          No matching runners.
+          <Button size="sm" onClick={() => setFilter("")}>
+            Clear filter
+          </Button>
+        </div>
+      ) : null}
+      <select
+        className={selectStyle}
+        aria-label={label}
+        aria-describedby={`${id}-summary`}
+        disabled={disabled}
+        value={mixed ? "*" : value}
+        onChange={(e) => {
+          choose(e.currentTarget.value);
+          setFilter("");
+        }}
+      >
+        <option value="">Workflow default</option>
+        {mixed ? (
+          <option disabled value="*">
+            Custom by step
+          </option>
+        ) : null}
+        {value && !selected && !mixed ? (
+          <option disabled value={value}>
+            {value} · unavailable
+          </option>
+        ) : null}
+        {visible.map((c) => {
+          const issue = c.blocked || (c.warning ? "Recent issue" : "");
+          const detail = issue ? `${describe(c)} — ${issue}` : describe(c);
+          return (
+            <option key={c.name} value={c.name} disabled={Boolean(c.blocked)}>
+              {!mixed && c.name === value ? c.name : detail}
+            </option>
+          );
+        })}
+      </select>
+      <p id={`${id}-summary`} className="text-caption text-ink-muted [overflow-wrap:anywhere]">
+        {mixed
+          ? "Each step keeps its own choice."
+          : value
+            ? `This run only · ${current}`
+            : current
+              ? `Workflow default · ${current}`
+              : "Each step uses its workflow default."}
+      </p>
+    </div>
+  );
 }
 
 function ProviderCheck({
@@ -184,40 +265,29 @@ export function ExecutionPlan({
         </p>
       ) : null}
       {eligible.length && !plan?.truncated ? (
-        <label className="block space-y-1">
+        <div className="min-w-0 space-y-1">
           <span>
-            Provider for{" "}
+            Runner for{" "}
             {single ? (
               <strong>{single.path}</strong>
             ) : (
               `${eligible.length} editable ${eligible.length === 1 ? "step" : "steps"}`
             )}
           </span>
-          <select
-            className={selectStyle}
-            aria-label={single ? `Provider for ${single.path}` : "Provider for this run"}
-            value={mixed ? "*" : (first ?? "")}
+          <RunnerSelect
+            label={single ? `Runner for ${single.path}` : "Runner for this run"}
+            value={first ?? ""}
+            mixed={mixed}
+            defaults={single?.runners.map(label) ?? []}
+            choices={choices}
             disabled={disabled}
-            onChange={(event) => {
-              const runner = event.currentTarget.value;
+            choose={(runner) =>
               onChange(
                 runner ? Object.fromEntries(eligible.map((step) => [step.path, runner])) : {},
-              );
-            }}
-          >
-            <option value="">
-              {single && !first && single.runners.length
-                ? `${single.runners.map(label).join(", ")} · Workflow default`
-                : "Workflow defaults"}
-            </option>
-            {mixed ? (
-              <option disabled value="*">
-                Custom by step
-              </option>
-            ) : null}
-            <RunnerChoices choices={choices} />
-          </select>
-        </label>
+              )
+            }
+          />
+        </div>
       ) : null}
       {Array.from(used.keys()).some((name) => !byName.has(name)) ||
       steps.some((step) => !step.runners.length && !Object.hasOwn(runners, step.path)) ? (
@@ -306,29 +376,19 @@ export function ExecutionPlan({
                     </p>
                   </div>
                 ) : (
-                  <select
-                    aria-label={`Provider for ${step.path}`}
-                    className={selectStyle}
+                  <RunnerSelect
+                    label={`Runner for ${step.path}`}
+                    choices={choices}
+                    defaults={step.runners.map(label)}
+                    value={Object.hasOwn(runners, step.path) ? (runners[step.path] ?? "") : ""}
                     disabled={disabled}
-                    value={Object.hasOwn(runners, step.path) ? runners[step.path] : ""}
-                    onChange={(event) => {
+                    choose={(runner) => {
                       const next = { ...runners };
-                      if (event.currentTarget.value)
-                        onChange({ ...next, [step.path]: event.currentTarget.value });
-                      else {
-                        delete next[step.path];
-                        onChange(next);
-                      }
+                      if (runner) next[step.path] = runner;
+                      else delete next[step.path];
+                      onChange(next);
                     }}
-                  >
-                    <option value="">
-                      Workflow default
-                      {!Object.hasOwn(runners, step.path) && step.runners.length
-                        ? ` · ${step.runners.map(label).join(", ")}`
-                        : ""}
-                    </option>
-                    <RunnerChoices choices={choices} />
-                  </select>
+                  />
                 )}
               </li>
             ))}
@@ -341,7 +401,9 @@ export function ExecutionPlan({
       </p>
       {canProbe && providers.size ? (
         <details className="space-y-2">
-          <summary className="cursor-pointer text-tone-accent-fg">Check provider access</summary>
+          <summary className="cursor-pointer text-tone-accent-fg max-sm:py-3.5 pointer-coarse:py-3.5">
+            Check provider access
+          </summary>
           <p className="text-caption text-ink-muted">
             Setup checks inspect the daemon without sending a turn. A live test requires
             confirmation.

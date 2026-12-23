@@ -142,7 +142,7 @@ export function ModalDialog({
           className={`fixed left-1/2 top-1/2 z-50 w-[min(94vw,100%)] ${maxWidthClass} -translate-x-1/2 -translate-y-1/2 rounded-md border border-border-default bg-surface-overlay p-5 shadow-lg focus:outline-none max-h-[88dvh] flex flex-col`}
         >
           <div className="flex items-start justify-between gap-3">
-            <div>
+            <div className="min-w-0 [overflow-wrap:anywhere]">
               <RadixDialog.Title className="text-title3 text-ink-primary">
                 {title}
               </RadixDialog.Title>
@@ -157,7 +157,7 @@ export function ModalDialog({
                 type="button"
                 aria-label="Close dialog"
                 disabled={dismissDisabled}
-                className="rounded-sm p-1 text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary focus-visible:outline-2 focus-visible:outline-border-focus cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
+                className="grid size-11 -m-2.5 sm:size-8 sm:-m-1 pointer-coarse:size-11 pointer-coarse:-m-2.5 shrink-0 place-items-center rounded-sm text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary focus-visible:outline-2 focus-visible:outline-border-focus cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <X className="h-4 w-4" />
               </button>

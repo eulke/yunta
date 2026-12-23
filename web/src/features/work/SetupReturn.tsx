@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { createContext, lazy, type RefCallback, Suspense, useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { Button } from "../../components/ui";
 import type { RunRequest, RunView } from "../../protocol/generated";
 import { queryKeys, runDestination } from "../../protocol/queries";
@@ -26,6 +27,7 @@ export function setupKey(
 }
 
 const settingsDraftKey = ["activeSettingsDraft"] as const;
+export const SetupReturnTarget = createContext<RefCallback<HTMLDivElement> | null>(null);
 export function usePendingSettingsGuard(dirty: boolean) {
   const client = useQueryClient();
   useEffect(() => {
@@ -41,10 +43,12 @@ export function SetupReturn({
   actor,
   project,
   workspace = null,
+  target,
 }: {
   actor: string;
   project: string | null;
   workspace?: string | null;
+  target?: HTMLDivElement | null;
 }) {
   const client = useQueryClient();
   const key = setupKey(actor, project, workspace);
@@ -79,17 +83,23 @@ export function SetupReturn({
     });
     setOpen(true);
   };
-  return (
+  const banner = (
     <aside
       aria-label="Pending workflow setup"
-      className="flex flex-wrap items-center justify-center gap-2 border-b border-border-subtle bg-surface-raised px-3 py-2 text-label"
+      className={
+        target
+          ? "flex flex-wrap items-center gap-x-2 text-caption [&_button]:max-sm:px-1.5"
+          : "flex flex-wrap items-center justify-center gap-2 border-b border-border-subtle bg-surface-raised px-3 py-2 text-label"
+      }
     >
-      <span className="[overflow-wrap:anywhere]">
+      <span className={target ? "max-w-full truncate font-medium" : "[overflow-wrap:anywhere]"}>
         Setup paused · {data.workflow || "Choose a workflow"}
       </span>
       {editing ? (
         <span className="text-tone-warning-fg" role="status">
-          Save or discard your settings changes before continuing.
+          {target
+            ? "Save or discard edits to continue."
+            : "Save or discard your settings changes before continuing."}
         </span>
       ) : null}
       <Button size="sm" variant="secondary" disabled={editing} onClick={resume}>
@@ -110,4 +120,5 @@ export function SetupReturn({
       ) : null}
     </aside>
   );
+  return target ? createPortal(banner, target) : banner;
 }

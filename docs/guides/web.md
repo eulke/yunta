@@ -32,15 +32,19 @@ Use the header to [create a workspace](workspace-and-knowledge.md), change its p
 
 ## Edit settings
 
-In **More → Settings**, choose **Project** for the repository or **Person** for your local machine. Personal configuration is available through `yunta open` on the host. Saving requires administrator access.
+In **More → Settings**, choose **Project** for the repository, **Person** for your local machine, or **Organization** for policy ceilings. Use the arrow keys to move between scopes and Enter or Space to open one. Personal configuration is available through `yunta open` on the host. Saving requires administrator access. Changes under **Appearance & preferences** take effect immediately in this browser.
 
-Use **Fields** to search by name or pick a category. **Inherited** means this scope leaves a value to other layers or the default. **Reset to inherited** removes your setting. Check the effective value when a policy limits what you can change.
+In **Fields**, pick a category or search for a setting, runner name, or model ID. **Inherited** means this scope uses another layer or the default. Choose **Inherit** or **Reset to inherited** to remove an override. Check **Effective** to see what the draft permits. A disabled option explains which restriction applies.
 
-- In **Runners**, select a name to edit its provider, model, reasoning effort or fallback order. **Add runner** creates another choice for new runs. Leave the model blank for automatic selection or use **Discover models** for suggestions.
+- In **Runners**, open a runner or choose **Add runner**. Choose the provider before the model and reasoning effort. Use automatic selection, **Discover models**, or a manual model ID. Order fallbacks by which runner or provider to try first. Check unresolved references before starting a run.
+- In **Commands**, enter the command on one or more lines. Select available environment and secret names when the daemon lists them. Keep secret values out of the draft. For **Guards**, choose the names of configured commands.
+- In **Limits**, check what zero means for each limit. Enter a whole number for a count. For timeouts and sizes, choose an amount and unit. Use **Advanced value** for a compound duration such as `1h 30m`.
 - In **Workspace**, edit the branch and worktree templates. Sample values show how the names resolve. Only the templates go into the configuration.
-- **Advanced YAML** and **Fields** share a draft. If the form cannot read your configuration, repair the source in **Advanced YAML**. If a field fails validation, correct it or choose **Undo pending edits** to return to the last valid draft.
+- **Advanced YAML** and **Fields** share a draft. If the form cannot read your configuration, repair the source in **Advanced YAML**. If a field fails validation, use **Fix** to return to it or **Undo pending edits** to return to the last valid draft. Clearing a count keeps the field unfinished until you enter a value or reset it.
 
-Use **Preview diff** and **Validate** before **Save**. Nothing in the draft takes effect until you save. If the file changes on disk, compare your draft with the current file before reloading or confirming an overwrite.
+Choose **Validate** to check the draft. Open **Preview diff** to compare it with the file on disk, then choose **Save** or **Back to settings**. Nothing in the draft takes effect until you save. If the file changes on disk, compare your draft with the current file before reloading or confirming an overwrite.
+
+In **Organization**, choose the highest adoption level projects can use. Enter whole numbers for weighted tokens and daily spending in cents. A daily ceiling of zero blocks new runs. Choose **Remove daily spend ceiling** to lift it. Review the policy before you choose **Save signed policy** and confirm activation.
 
 ## Start a run
 

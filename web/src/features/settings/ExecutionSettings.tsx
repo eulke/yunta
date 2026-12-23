@@ -1,9 +1,17 @@
 import { Bot, ChevronRight, Cpu, Plus, Terminal, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useId, useRef, useState } from "react";
 import { Button, ModalDialog } from "../../components/ui";
-import type { CommandReportFormat, Config, KnownCli, LoadsPolicy } from "../../protocol/generated";
-import { useProviderModels } from "../../protocol/queries";
-import { ExtraValues, inputStyle, SettingValue } from "./SettingsValues";
+import type { Config, ConfigCatalog } from "../../protocol/generated";
+import { useProviderModels, useProviders } from "../../protocol/queries";
+import {
+  AcpInput,
+  CommandFields,
+  CommandInput,
+  cliOptions,
+  ProviderFields,
+} from "./ExecutionFields";
+import { ModelInput, ProviderSelect, RunnerControls, type RunnerOptions } from "./RunnerControls";
+import { inputStyle } from "./SettingsValues";
 import { at, type Change, record } from "./useSettingsForm";
 
 export const groups = {
@@ -29,37 +37,47 @@ export const groups = {
   },
 };
 export type Group = keyof typeof groups;
-const cliOptions = Object.keys({ claude: true, codex: true, antigravity: true } satisfies Record<
-  KnownCli,
-  boolean
->);
-const loadOptions = Object.keys({ run: true, person: true } satisfies Record<LoadsPolicy, boolean>);
-const reportOptions = Object.keys({ none: true, junit_xml: true } satisfies Record<
-  CommandReportFormat,
-  boolean
->);
+
+function commandPreview(program: string) {
+  const lines = program.trim().split("\n");
+  return lines.length > 1 ? `${lines[0]} · ${lines.length} lines` : program;
+}
 
 function AddEntry({
   group,
-  providers,
+  options,
   entries,
   onAdd,
+  onCloseAutoFocus,
   close,
 }: {
   group: Group;
-  providers: string[];
+  options: RunnerOptions;
   entries: Record<string, unknown>;
   onAdd: (name: string, value: unknown) => void;
+  onCloseAutoFocus: (event: Event) => void;
   close: () => void;
 }) {
   const [name, setName] = useState("");
   const [choice, setChoice] = useState("");
+  const [modelProvider, setModelProvider] = useState("");
   const [text, setText] = useState("");
+  const [args, setArgs] = useState<string[]>([]);
+  const id = useId();
   const key = name.trim();
-  const duplicate = Object.hasOwn(entries, key);
-  const requiresText = group === "commands" || choice === "acp";
+  const problem = Object.hasOwn(entries, key)
+    ? "This name already exists in this scope."
+    : key && !/^[a-z][a-z0-9-]{0,47}$/.test(key)
+      ? "Start with a lowercase letter. Use up to 48 lowercase letters, numbers or hyphens."
+      : "";
+  const acp = group === "providers" && choice === "acp";
+  const reviewModel = group === "runners" && Boolean(text.trim()) && modelProvider !== choice;
   const disabled =
-    !key || duplicate || (group !== "commands" && !choice) || (requiresText && !text.trim());
+    !key ||
+    reviewModel ||
+    Boolean(problem) ||
+    (group === "commands" ? !text.trim() : !choice) ||
+    (acp && !args[0]?.trim());
   const add = () => {
     if (disabled) return;
     const value =
@@ -67,14 +85,15 @@ function AddEntry({
         ? { provider: choice, ...(text.trim() ? { model: text.trim() } : {}) }
         : group === "commands"
           ? { cmd: text }
-          : choice === "acp"
-            ? { acp: [text.trim()] }
+          : acp
+            ? { acp: args }
             : { cli: choice };
     onAdd(key, value);
   };
   return (
     <ModalDialog
       open
+      onCloseAutoFocus={onCloseAutoFocus}
       onOpenChange={(open) => {
         if (!open) close();
       }}
@@ -92,56 +111,76 @@ function AddEntry({
       }
     >
       <div className="space-y-3 text-label text-ink-body">
-        <label className="block space-y-1">
-          <span>Name</span>
+        <div className="space-y-1">
+          <label htmlFor={id}>Name</label>
           <input
+            id={id}
             className={inputStyle}
             value={name}
+            aria-invalid={Boolean(problem)}
+            aria-describedby={`${id}-help`}
+            autoCapitalize="off"
+            spellCheck={false}
             onChange={(e) => setName(e.currentTarget.value)}
           />
-        </label>
-        {duplicate ? (
-          <p role="alert" className="text-tone-danger-fg">
-            This name already exists in this scope.
+          <p
+            id={`${id}-help`}
+            role={problem ? "alert" : undefined}
+            className={problem ? "text-caption text-tone-danger-fg" : "text-caption text-ink-muted"}
+          >
+            {problem || "Use a short name, such as check-build."}
           </p>
-        ) : null}
-        {group !== "commands" ? (
-          <label className="block space-y-1">
-            <span>{group === "runners" ? "Provider" : "Launch with"}</span>
-            <select
-              className={inputStyle}
-              value={choice}
-              onChange={(e) => setChoice(e.currentTarget.value)}
-            >
-              <option value="" disabled>
-                Select a provider
-              </option>
-              {(group === "runners" ? providers : cliOptions).map((p) => (
-                <option key={p} value={p}>
-                  {p}
-                </option>
-              ))}
-              {group === "providers" ? <option value="acp">Custom ACP executable</option> : null}
-            </select>
-          </label>
-        ) : null}
-        {requiresText || group === "runners" ? (
-          <label className="block space-y-1">
-            <span>
-              {group === "commands"
-                ? "Command"
-                : group === "runners"
-                  ? "Model (optional)"
-                  : "ACP executable"}
-            </span>
-            <input
-              className={inputStyle}
+        </div>
+        {group === "runners" ? (
+          <>
+            <ProviderSelect options={options} value={choice} choose={setChoice} />
+            <ModelInput
+              adding
+              options={options}
+              provider={choice}
               value={text}
-              onChange={(e) => setText(e.currentTarget.value)}
-              placeholder={group === "runners" ? "Automatic" : ""}
+              choose={(value) => {
+                setText(value);
+                setModelProvider(choice);
+              }}
             />
-          </label>
-        ) : null}
+            {reviewModel ? (
+              <div className="space-y-2 text-caption">
+                <p role="alert" className="text-tone-warning-fg [overflow-wrap:anywhere]">
+                  Check that {choice} supports {text}. Keep this ID, edit it or use the automatic
+                  model.
+                </p>
+                <Button size="sm" onClick={() => setModelProvider(choice)}>
+                  Keep model ID
+                </Button>
+              </div>
+            ) : null}
+          </>
+        ) : group === "commands" ? (
+          <CommandInput value={text} onChange={setText} />
+        ) : (
+          <>
+            <label className="block space-y-1">
+              <span>Launch with</span>
+              <select
+                className={inputStyle}
+                value={choice}
+                onChange={(e) => setChoice(e.currentTarget.value)}
+              >
+                <option value="" disabled>
+                  Choose how to launch
+                </option>
+                {cliOptions.map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
+                <option value="acp">Custom ACP executable</option>
+              </select>
+            </label>
+            {acp ? <AcpInput value={args} onChange={setArgs} /> : null}
+          </>
+        )}
       </div>
     </ModalDialog>
   );
@@ -151,6 +190,9 @@ export function ExecutionSettings({
   group,
   values,
   effective,
+  catalog,
+  query = "",
+  onCreate,
   personal,
   change,
   canEdit,
@@ -158,33 +200,61 @@ export function ExecutionSettings({
   group: Group;
   values: unknown;
   effective: Config | null;
+  catalog?: ConfigCatalog | null | undefined;
+  query?: string | undefined;
+  onCreate?: (() => void) | undefined;
   personal: boolean;
   change: Change;
   canEdit: boolean;
 }) {
   const [adding, setAdding] = useState(false);
+  const createdRow = useRef<HTMLButtonElement>(null);
+  const focusNewRow = useRef(false);
   const [expanded, expand] = useState<string | null>(null);
   const items = record(at(values, [group]));
-  const providers = Array.from(
-    new Set([
-      ...Object.keys(record(at(values, ["providers"]))),
-      ...Object.keys(effective?.providers ?? {}),
-      ...cliOptions,
-    ]),
-  );
-  const runners = Array.from(
-    new Set([
-      ...Object.keys(record(at(values, ["runners"]))),
-      ...Object.keys(effective?.runners ?? {}),
-    ]),
-  );
   const { title, label, icon: Icon, intro } = groups[group];
   const catalogs = useProviderModels(false);
-  const saved = Object.keys(effective?.[group] ?? {}).filter((name) => !Object.hasOwn(items, name));
+  const status = useProviders(group === "runners" && canEdit && Boolean(catalog));
+  const options: RunnerOptions = {
+    catalog,
+    models: catalogs.data,
+    status: status.data,
+    providers:
+      catalog?.providers.map((p) => p.id) ??
+      Array.from(new Set([...Object.keys(record(at(values, ["providers"]))), ...cliOptions])),
+  };
+  const resolved = catalog
+    ? {
+        runners: catalog.runners.map((r) => r.name),
+        providers: catalog.providers.filter((p) => !cliOptions.includes(p.id)).map((p) => p.id),
+        commands: catalog.commands,
+      }[group]
+    : Object.keys(effective?.[group] ?? {});
+  const saved = resolved.filter((name) => !Object.hasOwn(items, name));
+  const entries = Object.entries(items);
+  const term = query.trim().toLowerCase();
+  const matches = term
+    ? entries.filter(([name, spec]) =>
+        [name, ...(group === "runners" ? [record(spec).model, record(spec).provider] : [])].some(
+          (v) => typeof v === "string" && v.toLowerCase().includes(term),
+        ),
+      )
+    : [];
+  const visible = matches.length ? matches : entries;
+  const active =
+    term && !matches.some(([name]) => name === expanded)
+      ? (matches.find(([name]) => name === term)?.[0] ?? visible[0]?.[0])
+      : expanded;
   return (
     <div className="min-w-0 space-y-3 text-label">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-body font-semibold text-ink-primary">{title}</h3>
+        <h3
+          tabIndex={-1}
+          data-group-title={group}
+          className="text-body font-semibold text-ink-primary"
+        >
+          {title}
+        </h3>
         {canEdit ? (
           <Button size="sm" onClick={() => setAdding(true)}>
             <Plus className="size-3.5" />
@@ -214,52 +284,52 @@ export function ExecutionSettings({
       ) : null}
       {group === "providers" && !personal ? (
         <p className="text-caption text-ink-muted">
-          Only trusted settings can define gateways and what a provider loads. Use Personal for
-          those settings.
+          Only trusted settings can define gateways and what a provider loads. Use Person for those
+          settings.
         </p>
       ) : null}
       {adding && canEdit ? (
         <AddEntry
           group={group}
           entries={items}
-          providers={providers}
+          options={options}
           close={() => setAdding(false)}
+          onCloseAutoFocus={(event) => {
+            if (!focusNewRow.current) return;
+            focusNewRow.current = false;
+            const row = createdRow.current;
+            if (!row) return;
+            event.preventDefault();
+            row.focus({ preventScroll: true });
+            row.scrollIntoView?.({ block: "center" });
+          }}
           onAdd={(name, value) => {
+            focusNewRow.current = true;
+            onCreate?.();
             change({ op: "set", path: [group, name], value });
             expand(name);
             setAdding(false);
           }}
         />
       ) : null}
-      {Object.entries(items).map(([name, spec]) => {
+      {visible.map(([name, spec]) => {
         const path = [group, name];
         const data = record(spec);
         const provider = String(data.provider ?? "");
-        const catalog = catalogs.data?.find((c) => c.provider === provider);
         const summary =
           group === "runners"
             ? `${provider} · ${data.model ?? "Automatic"}`
             : group === "commands"
-              ? String(typeof spec === "string" ? spec : data.cmd)
+              ? commandPreview(typeof spec === "string" ? spec : String(data.cmd ?? ""))
               : String(data.cli ?? "ACP");
-        const control = (
-          key: string,
-          label: string,
-          options: Partial<Parameters<typeof SettingValue>[0]["field"]> = {},
-        ) => (
-          <SettingValue
-            field={{ path: [...path, key], label, ...options }}
-            values={values}
-            change={change}
-          />
-        );
         return (
           <div key={name} className="min-w-0 rounded-lg border border-border-subtle">
             <button
+              ref={expanded === name ? createdRow : undefined}
               type="button"
-              aria-expanded={expanded === name}
+              aria-expanded={active === name}
               className="flex w-full min-w-0 items-center gap-2 rounded-lg p-3 text-left hover:bg-ctrl-highlight"
-              onClick={() => expand(expanded === name ? null : name)}
+              onClick={() => expand(active === name ? "" : name)}
             >
               <Icon className="size-4 shrink-0 text-ink-muted" />
               <span className="min-w-0 grow">
@@ -267,95 +337,20 @@ export function ExecutionSettings({
                 <span className="block truncate text-caption text-ink-muted">{summary}</span>
               </span>
               <ChevronRight
-                className={`size-4 shrink-0 text-ink-muted ${expanded === name ? "rotate-90" : ""}`}
+                className={`size-4 shrink-0 text-ink-muted ${active === name ? "rotate-90" : ""}`}
               />
             </button>
-            {expanded === name ? (
+            {active === name ? (
               <fieldset
                 disabled={!canEdit}
                 className="min-w-0 divide-y divide-border-subtle border-t border-border-subtle px-3"
               >
                 {group === "runners" ? (
-                  <>
-                    {control("provider", "Provider", {
-                      kind: "select",
-                      options: providers,
-                      required: true,
-                    })}
-                    {control("model", "Model", {
-                      placeholder: "Automatic",
-                      hints: catalog?.models,
-                      description: catalog?.note ?? "Leave blank to use the provider default.",
-                    })}
-                    {control("effort", "Reasoning effort", {
-                      hints: ["adaptive", "low", "medium", "high", "xhigh", "max", "ultra"],
-                      description: "The provider checks which levels it supports.",
-                    })}
-                    {control("fallback", "Fallback runners", {
-                      kind: "list",
-                      hints: runners.filter((other) => other !== name),
-                      description:
-                        "Try these runners in order if the primary runner cannot continue.",
-                    })}
-                  </>
+                  <RunnerControls options={options} name={name} values={values} change={change} />
                 ) : group === "providers" ? (
-                  <>
-                    {data.cli
-                      ? control("cli", "CLI", {
-                          kind: "select",
-                          options: cliOptions,
-                          required: true,
-                        })
-                      : control("acp", "ACP executable and arguments", {
-                          kind: "list",
-                          required: true,
-                        })}
-                    {control("command", "Launch command override", {
-                      kind: "list",
-                      description: "One item per argument, starting with the executable.",
-                    })}
-                    {control("hosts", "Allowed hosts", { kind: "list" })}
-                    {personal
-                      ? control("loads", "Load settings from", {
-                          kind: "select",
-                          options: loadOptions,
-                        })
-                      : null}
-                    <ExtraValues
-                      values={Object.fromEntries(
-                        Object.entries(data).filter(
-                          ([key]) => !["cli", "acp", "command", "hosts", "loads"].includes(key),
-                        ),
-                      )}
-                      path={path}
-                      change={change}
-                    />
-                  </>
-                ) : typeof spec === "string" ? (
-                  <>
-                    {control("cmd", "Command", { path, required: true })}
-                    <div className="py-2">
-                      <Button
-                        size="sm"
-                        onClick={() => change({ op: "set", path, value: { cmd: spec } })}
-                      >
-                        Add command options
-                      </Button>
-                    </div>
-                  </>
+                  <ProviderFields path={path} values={values} change={change} personal={personal} />
                 ) : (
-                  <>
-                    {control("cmd", "Command", { required: true })}
-                    {control("environment", "Environment")}
-                    {control("network", "Network hosts", { kind: "list" })}
-                    {control("secrets", "Secret names", {
-                      kind: "list",
-                      description: "Reference existing names. Keep secret values out of commands.",
-                    })}
-                    {control("report", "Test report", { kind: "select", options: reportOptions })}
-                    {control("repeatable", "Repeatable", { kind: "toggle" })}
-                    {control("flake_sensitive", "Sensitive to flaky results", { kind: "toggle" })}
-                  </>
+                  <CommandFields values={values} path={path} change={change} catalog={catalog} />
                 )}
                 {canEdit ? (
                   <div className="py-2">
@@ -377,15 +372,22 @@ export function ExecutionSettings({
       ) : null}
       {saved.length ? (
         <div className="space-y-1 border-t border-border-subtle pt-2 text-caption text-ink-muted">
-          <p className="font-medium">Also in the saved configuration</p>
-          {saved.map((name) => (
-            <p key={name}>
-              {name}
-              {group === "runners"
-                ? ` · ${effective?.runners?.[name]?.provider} · ${effective?.runners?.[name]?.model ?? "Automatic"}`
-                : ""}
-            </p>
-          ))}
+          <p className="font-medium">
+            {catalog ? "Inherited from other layers" : "Also in the saved configuration"}
+          </p>
+          {saved.map((name) => {
+            const runner =
+              group === "runners"
+                ? (catalog?.runners.find((item) => item.name === name) ??
+                  effective?.runners?.[name])
+                : undefined;
+            return (
+              <p key={name} className="[overflow-wrap:anywhere]">
+                {name}
+                {runner ? ` · ${runner.provider} · ${runner.model ?? "Automatic"}` : ""}
+              </p>
+            );
+          })}
         </div>
       ) : null}
     </div>

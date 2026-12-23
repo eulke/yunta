@@ -245,9 +245,9 @@ function providerDialog(
 describe("StartRunDialog", () => {
   it("checks and launches the exact selected steps without overriding locked reviewers or defaults", async () => {
     const { call } = providerDialog();
-    const bulk = await screen.findByLabelText("Provider for this run");
+    const bulk = await screen.findByLabelText("Runner for this run");
     expect(screen.getByText("Quota exhausted recently.")).toBeTruthy();
-    expect(screen.getByText(/Fallback → codex · Automatic · backup/)).toBeTruthy();
+    expect(screen.getByText(/Fallback → backup · codex · Automatic/)).toBeTruthy();
     expect(
       (within(bulk).getByRole("option", { name: /Unavailable by policy/ }) as HTMLOptionElement)
         .disabled,
@@ -260,8 +260,8 @@ describe("StartRunDialog", () => {
       ),
     );
     fireEvent.click(screen.getByText(/Choose by step/));
-    expect(screen.queryByLabelText("Provider for compare")).toBeNull();
-    fireEvent.change(screen.getByLabelText("Provider for prepare"), { target: { value: "" } });
+    expect(screen.queryByLabelText("Runner for compare")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Runner for prepare"), { target: { value: "" } });
     const runnerMap = { "nested/build": "backup" };
     await waitFor(() =>
       expect(call).toHaveBeenCalledWith(
@@ -286,11 +286,12 @@ describe("StartRunDialog", () => {
       choices: [],
       truncated: false,
     }));
-    const provider = await screen.findByLabelText("Provider for write");
-    expect(provider.textContent).toContain("claude · Automatic");
+    const provider = await screen.findByLabelText("Runner for write");
+    expect(provider.textContent).toContain("Workflow default");
+    expect(screen.getByText("Workflow default · claude · Automatic")).toBeTruthy();
     expect(screen.getByText(/Configure runners to add another choice/)).toBeTruthy();
     expect(screen.queryByText(/Choose by step/)).toBeNull();
-    expect(screen.queryByLabelText("Provider for this run")).toBeNull();
+    expect(screen.queryByLabelText("Runner for this run")).toBeNull();
   });
   it("limits a partial plan to individual overrides and searches beyond the first page", async () => {
     const steps = Array.from({ length: 35 }, (_, i) => ({
@@ -299,10 +300,10 @@ describe("StartRunDialog", () => {
     }));
     const { call } = providerDialog("admin", () => ({ ...EXECUTION, steps, truncated: true }));
     fireEvent.click(await screen.findByText("Choose by step"));
-    expect(screen.queryByLabelText("Provider for this run")).toBeNull();
-    expect(screen.queryByLabelText("Provider for nested/step-33")).toBeNull();
+    expect(screen.queryByLabelText("Runner for this run")).toBeNull();
+    expect(screen.queryByLabelText("Runner for nested/step-33")).toBeNull();
     fireEvent.change(screen.getByLabelText("Find a step"), { target: { value: "step-33" } });
-    fireEvent.change(screen.getByLabelText("Provider for nested/step-33"), {
+    fireEvent.change(screen.getByLabelText("Runner for nested/step-33"), {
       target: { value: "backup" },
     });
     await waitFor(() =>
@@ -335,7 +336,7 @@ describe("StartRunDialog", () => {
     const { call } = providerDialog("runner", (request) =>
       request.runners ? undefined : EXECUTION,
     );
-    const bulk = await screen.findByLabelText("Provider for this run");
+    const bulk = await screen.findByLabelText("Runner for this run");
     expect(screen.queryByText("Check provider access")).toBeNull();
     expect(screen.queryByText("Configure runners")).toBeNull();
     fireEvent.change(bulk, { target: { value: "backup" } });
@@ -348,7 +349,7 @@ describe("StartRunDialog", () => {
   });
   it("keeps the request and run-only choices while the admin edits runner settings", async () => {
     const { call, client, view } = providerDialog();
-    fireEvent.change(await screen.findByLabelText("Provider for this run"), {
+    fireEvent.change(await screen.findByLabelText("Runner for this run"), {
       target: { value: "backup" },
     });
     fireEvent.change(screen.getByLabelText(/^Request/), { target: { value: "Check this build" } });
@@ -359,7 +360,7 @@ describe("StartRunDialog", () => {
     renderWithRouter(<SetupReturn actor="alice" project={null} />, client);
     fireEvent.click(await screen.findByRole("button", { name: "Recheck and continue" }));
     expect(await screen.findByDisplayValue("Check this build")).toBeTruthy();
-    const bulk = await screen.findByLabelText("Provider for this run");
+    const bulk = await screen.findByLabelText("Runner for this run");
     expect((bulk as HTMLSelectElement).value).toBe("backup");
     await waitFor(() =>
       expect(call).toHaveBeenCalledWith(

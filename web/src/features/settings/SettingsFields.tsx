@@ -1,13 +1,81 @@
 import { useLocation } from "@tanstack/react-router";
 import { Search } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "../../components/ui";
-import type { Config, ConfigField } from "../../protocol/generated";
+import type { Config, ConfigField, ConfigForm } from "../../protocol/generated";
 import { ExecutionSettings, type Group, groups } from "./ExecutionSettings";
 import { ExtraValues, inputStyle, SettingValue } from "./SettingsValues";
-import { at, type Change, record } from "./useSettingsForm";
+import { displayValue } from "./settingsChoices";
+import { at, type Change, record, samePath } from "./useSettingsForm";
 
 const named = Object.keys(groups) as Group[];
+
+const nestedLabels: Record<Group, string[]> = {
+  runners: ["Provider", "Model", "Reasoning effort", "Fallback runners"],
+  providers: [
+    "Launch with",
+    "CLI",
+    "ACP executable and arguments",
+    "Launch command override",
+    "Allowed hosts",
+    "Load settings from",
+    "Gateway access",
+  ],
+  commands: [
+    "Command",
+    "Environment",
+    "Network hosts",
+    "Secret names",
+    "Test report",
+    "Repeatable",
+    "Sensitive to flaky results",
+  ],
+};
+
+function executionTerms(group: Group, values: unknown, catalog: ConfigForm["catalog"]) {
+  const terms = [...nestedLabels[group]];
+  for (const [name, spec] of Object.entries(record(at(values, [group])))) {
+    terms.push(name);
+    const data = record(spec);
+    const keys =
+      group === "runners"
+        ? ["provider", "model", "effort"]
+        : group === "commands"
+          ? ["environment", "report"]
+          : ["cli", "loads"];
+    for (const key of keys) if (typeof data[key] === "string") terms.push(data[key]);
+  }
+  if (group === "runners") {
+    for (const runner of catalog?.runners ?? [])
+      terms.push(runner.name, runner.provider, runner.model ?? "", runner.effort ?? "");
+  }
+  return terms;
+}
+
+function limitSection(field: ConfigField) {
+  const key = field.path[1] ?? "";
+  if (key.includes("token")) return "Budget";
+  if (key.startsWith("parallel_") || key === "max_concurrent_runs_per_repo") return "Concurrency";
+  if (
+    field.rules?.quantity === "duration" ||
+    ["session_idle", "session_wall", "judgment_timeout"].includes(key)
+  )
+    return "Timeouts";
+  if (
+    field.rules?.quantity === "bytes" ||
+    [
+      "tool_output_inline",
+      "inline_context",
+      "session_memory",
+      "disk",
+      "object_size",
+      "artifact_size",
+      "checkpoint_size",
+    ].includes(key)
+  )
+    return "Storage";
+  return "Execution";
+}
 
 function remaining(values: unknown, known: string[][]): Record<string, unknown> {
   const other: Record<string, unknown> = {};
@@ -27,7 +95,8 @@ function remaining(values: unknown, known: string[][]): Record<string, unknown> 
 }
 
 export function SettingsFields({
-  fields,
+  form,
+  focusPath,
   values,
   effective,
   personal,
@@ -35,7 +104,8 @@ export function SettingsFields({
   change,
   workspacePreview,
 }: {
-  fields: ConfigField[];
+  form: ConfigForm;
+  focusPath: string[] | undefined;
   values: unknown;
   effective: Config | null;
   personal: boolean;
@@ -43,6 +113,7 @@ export function SettingsFields({
   change: Change;
   workspacePreview: (branch: string | undefined, worktree: string | undefined) => ReactNode;
 }) {
+  const { fields } = form;
   const extra = remaining(values, [
     ...fields.map((f) => f.path),
     ...named.map((group) => [group]),
@@ -58,30 +129,97 @@ export function SettingsFields({
   );
   const hash = useLocation({ select: (location) => location.hash });
   const sectionRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (hash === "runners") sectionRef.current?.scrollIntoView?.({ block: "start" });
-  }, [hash]);
   const [chosen, choose] = useState(hash === "runners" ? "Runners" : sections[0]);
   const [filter, setFilter] = useState("");
+  useEffect(() => {
+    if (hash !== "runners") return;
+    choose("Runners");
+    setFilter("");
+    const frame = requestAnimationFrame(() => {
+      sectionRef.current
+        ?.querySelector<HTMLElement>("[data-group-title=runners]")
+        ?.focus({ preventScroll: true });
+      sectionRef.current?.scrollIntoView?.({ block: "start" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [hash]);
   const query = filter.trim().toLowerCase();
   const selected = chosen && sections.includes(chosen) ? chosen : sections[0];
   const pick = (section: string) => {
     choose(section);
     setFilter("");
+    const panel = sectionRef.current;
+    if (panel && panel.getBoundingClientRect().top < 0) panel.scrollIntoView({ block: "start" });
   };
+  const pendingFocus = useRef<string[]>(undefined);
+  const lastRequest = useRef<string[]>(undefined);
+  useLayoutEffect(() => {
+    if (!focusPath || lastRequest.current === focusPath) return;
+    lastRequest.current = focusPath;
+    const group = named.find((key) => key === focusPath[0]);
+    const field = fields.find((item) => samePath(focusPath, item.path));
+    pendingFocus.current = focusPath;
+    choose(group ? groups[group].title : (field?.section ?? "Other settings"));
+    setFilter(group ? (focusPath[1] ?? "") : "");
+  }, [focusPath, fields]);
+  useLayoutEffect(() => {
+    const path = pendingFocus.current;
+    if (!path) return;
+    const row = Array.from(
+      sectionRef.current?.querySelectorAll<HTMLElement>("[data-setting-path]") ?? [],
+    ).find((el) => el.dataset.settingPath === JSON.stringify(path));
+    const control =
+      row?.querySelector<HTMLElement>("input:not(:disabled),select,textarea") ??
+      row?.querySelector<HTMLElement>("button");
+    if (control) {
+      for (let el = control.parentElement; el; el = el.parentElement)
+        if (el instanceof HTMLDetailsElement) el.open = true;
+      control.focus();
+      control.scrollIntoView?.({ block: "center" });
+      pendingFocus.current = undefined;
+    }
+  });
   const matches = (...parts: string[]) => parts.some((part) => part.toLowerCase().includes(query));
   const visible = fields.filter((field) =>
-    matches(field.section, field.label, field.description, field.path.join(".")),
+    matches(
+      field.section,
+      field.label,
+      field.description,
+      field.path.join("."),
+      ...(field.section === "Limits" ? [limitSection(field)] : []),
+      ...field.options.flatMap((value) => [value, displayValue(field, value)]),
+    ),
   );
+  const nested = (group: Group) =>
+    Boolean(query) && matches(...executionTerms(group, values, form.catalog));
   const results = sections.filter((section) => {
     if (!query) return section === selected;
     const group = named.find((key) => groups[key].title === section);
-    if (group)
-      return matches(section, groups[group].intro, ...Object.keys(record(at(values, [group]))));
+    if (group && (matches(section, groups[group].intro) || nested(group))) return true;
     return section === "Other settings"
       ? matches(section, ...Object.keys(extra))
       : visible.some((f) => f.section === section);
   });
+  function renderField(field: ConfigField) {
+    const key = field.path.join(".");
+    const hints =
+      key === "guards"
+        ? form.catalog?.commands
+        : key === "env.pass" && !personal
+          ? field.options.length
+            ? field.options
+            : field.rules?.inherited?.split(", ").filter(Boolean)
+          : undefined;
+    return (
+      <SettingValue
+        key={JSON.stringify(field.path)}
+        field={{ ...field, hints }}
+        values={values}
+        change={change}
+        inherit
+      />
+    );
+  }
   const template = (name: string) => {
     const field = fields.find(
       (f) => f.path[0] === "workspace" && f.path[1] === name && f.path[2] !== "edit_template",
@@ -93,9 +231,9 @@ export function SettingsFields({
   return (
     <div
       ref={sectionRef}
-      className="grid min-w-0 gap-4 scroll-mt-20 rounded-lg border border-border-subtle bg-surface-canvas p-3 [overflow-wrap:anywhere] md:grid-cols-[11rem_minmax(0,1fr)] md:gap-6 md:p-4"
+      className="grid min-w-0 gap-4 scroll-mt-48 rounded-lg border border-border-subtle bg-surface-canvas p-3 [overflow-wrap:anywhere] md:grid-cols-[11rem_minmax(0,1fr)] md:gap-6 md:p-4"
     >
-      <div className="min-w-0 space-y-2">
+      <div className="min-w-0 space-y-2 md:sticky md:top-40 md:max-h-[calc(100dvh-15rem)] md:self-start md:overflow-y-auto md:p-0.5">
         <div className="relative">
           <Search
             className="absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-ink-muted"
@@ -157,36 +295,69 @@ export function SettingsFields({
         ) : null}
         {results.map((section) => {
           const group = named.find((key) => groups[key].title === section);
+          const sectionFields = visible.filter((field) => field.section === section);
           return (
             <section key={section} aria-label={`${section} settings`} className="min-w-0">
               <fieldset className="min-w-0" disabled={!canEdit && !group}>
                 {group ? (
-                  <ExecutionSettings
-                    group={group}
-                    values={values}
-                    effective={effective}
-                    personal={personal}
-                    change={change}
-                    canEdit={canEdit}
-                  />
+                  <>
+                    <ExecutionSettings
+                      group={group}
+                      onCreate={() => pick(section)}
+                      catalog={form.catalog}
+                      query={nested(group) ? query : undefined}
+                      values={values}
+                      effective={effective}
+                      personal={personal}
+                      change={change}
+                      canEdit={canEdit}
+                    />
+                    {sectionFields.length ? (
+                      <fieldset
+                        disabled={!canEdit}
+                        className="min-w-0 divide-y divide-border-subtle"
+                      >
+                        {sectionFields.map(renderField)}
+                      </fieldset>
+                    ) : null}
+                  </>
                 ) : (
                   <>
                     <h3 className="text-body font-semibold text-ink-primary">{section}</h3>
                     {section === "Other settings" ? (
                       <ExtraValues values={extra} change={change} />
+                    ) : section === "Limits" ? (
+                      <div className="space-y-4 pt-3">
+                        {["Budget", "Concurrency", "Execution", "Timeouts", "Storage"].map(
+                          (title) => {
+                            const limits = sectionFields.filter(
+                              (field) => limitSection(field) === title,
+                            );
+                            if (!limits.length) return null;
+                            const explicit = limits.filter(
+                              (field) => at(values, field.path) !== undefined,
+                            ).length;
+                            return (
+                              <section key={title} aria-label={title}>
+                                <div className="flex items-baseline justify-between gap-2 border-b border-border-subtle pb-2">
+                                  <h4 className="text-label font-semibold text-ink-primary">
+                                    {title}
+                                  </h4>
+                                  <span className="text-caption text-ink-muted">
+                                    {explicit} of {limits.length} set here
+                                  </span>
+                                </div>
+                                <div className="divide-y divide-border-subtle">
+                                  {limits.map(renderField)}
+                                </div>
+                              </section>
+                            );
+                          },
+                        )}
+                      </div>
                     ) : (
                       <div className="divide-y divide-border-subtle">
-                        {visible
-                          .filter((field) => field.section === section)
-                          .map((field) => (
-                            <SettingValue
-                              key={JSON.stringify(field.path)}
-                              field={field}
-                              values={values}
-                              change={change}
-                              inherit
-                            />
-                          ))}
+                        {sectionFields.map(renderField)}
                       </div>
                     )}
                   </>
@@ -199,7 +370,7 @@ export function SettingsFields({
                 <p className="border-t border-border-subtle pt-3 text-caption text-ink-muted">
                   Yunta does not accept hooks or custom MCP servers here.
                   {!personal
-                    ? " Secret sources, the proxy and CA bundle belong in trusted settings such as Personal."
+                    ? " Choose Person to set secret sources, the proxy and the CA bundle on this host."
                     : ""}
                 </p>
               ) : null}
