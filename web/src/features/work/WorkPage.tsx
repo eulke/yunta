@@ -19,7 +19,7 @@ import {
   Zap,
 } from "lucide-react";
 import { ContextMenu, DropdownMenu } from "radix-ui";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import { deliveryTabs } from "../../components/Navigation";
 import { RunAction, RunTabs, rowAction } from "../../components/RunAction";
@@ -64,11 +64,6 @@ import { focusStep, reviewLabel, runDecision, statusOf } from "../runs/runView";
 import { InitiativesTab } from "./InitiativesTab";
 import { MergeQueueTab } from "./MergeQueueTab";
 import { WorkItems } from "./WorkItems";
-
-const LazyStartRunDialog = lazy(async () => {
-  const mod = await import("./StartRunDialog");
-  return { default: mod.StartRunDialog };
-});
 
 export type WorkTab = "runs" | (typeof deliveryTabs)[number][0];
 export type RunStatusFilter = "active" | "waiting" | "running" | "stopped" | "finished" | "all";
@@ -117,7 +112,6 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
   const canAdmin = hasMinimumRole(initQuery.data?.role, "admin");
   const immutableRetention = policyQuery.data?.policy.immutable_run_retention ?? false;
 
-  const [startOpen, setStartOpen] = useState(false);
   const [pendingAction, setPendingAction] = useState<{
     run: RunView;
     action: "stop" | "resume";
@@ -297,7 +291,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
             </DropdownMenu.Root>
           ) : null}
           {tab === "runs" && !maintenanceReason && canRun ? (
-            <Button variant="primary" onClick={() => setStartOpen(true)}>
+            <Button variant="primary" onClick={() => void navigate({ to: "/new" })}>
               <Plus className="size-4" /> New run
             </Button>
           ) : null}
@@ -510,12 +504,6 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
           </div>
         )}
       </div>
-
-      {startOpen ? (
-        <Suspense fallback={null}>
-          <LazyStartRunDialog open={startOpen} onOpenChange={setStartOpen} />
-        </Suspense>
-      ) : null}
 
       {pendingAction ? (
         <ConfirmModal

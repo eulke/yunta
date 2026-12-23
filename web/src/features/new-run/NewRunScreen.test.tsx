@@ -1,0 +1,435 @@
+// @vitest-environment jsdom
+// What the New run screen owes a person beyond its script: who may start and where, a correction,
+// whose draft is whose, a start that ends after they left, the ways out and back, the setup of a
+// project, and the pickers under a hand and under a keyboard.
+//
+// Reached by: `web/src/protocol/queries.tsx`, `web/src/features/work/SetupReturn.tsx`.
+
+import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ProjectChoice } from "../../components/projectChoices";
+import { YuntaRpcError } from "../../protocol/client";
+import type { InitializeResult, PreflightIssue, RunView } from "../../protocol/generated";
+import { queryKeys } from "../../protocol/queries";
+import { ADMIN, DaemonStub, onScreenOf, renderApp, settle } from "./newRunApp";
+import { refusalOf, reportOf, SCRIPT, scriptSummaries, type Verdict } from "./newRunScript";
+
+const RUNNER: InitializeResult = { ...ADMIN, role: "runner" };
+const PROJECT = SCRIPT.project.name;
+const SHOP: ProjectChoice = { name: "shop", path: "/code/shop" };
+const STARTED = { id: "01JSTARTED0000000000000001", revision: 1 };
+const STOPPED = {
+  ...SCRIPT.recent_runs[0],
+  id: "01JSTOPPED0000000000000001",
+  workflow: "tidy",
+  status: "stopped",
+  request: "Round refunds",
+  base_sha: "0000000",
+  project: PROJECT,
+} as RunView;
+
+const NOT_INITIALIZED: PreflightIssue = {
+  kind: { code: "project_not_initialized" },
+  message: "repository is not initialized",
+  fix: "run `yunta init`",
+  remediation: { kind: "init_project" },
+};
+const NO_CLAUDE: PreflightIssue = {
+  kind: {
+    code: "provider",
+    provider: "claude",
+    issue: "provider_binary_not_found",
+    binary: "claude",
+  },
+  message: "`claude` is not on `PATH`",
+  fix: "install the CLI",
+  remediation: { kind: "check_providers" },
+};
+/** What a person settles on another page. */
+const NO_RUNNER: PreflightIssue = {
+  kind: { code: "missing_runners", runners: ["reviewer"] },
+  message: "runner `reviewer` is not configured",
+  fix: "add it to `runners`",
+  remediation: { kind: "edit_config", scope: "project" },
+};
+
+const user = userEvent.setup({ delay: null });
+
+type Options = {
+  answers?: ConstructorParameters<typeof DaemonStub>[0];
+  person?: InitializeResult;
+  projects?: ProjectChoice[];
+};
+
+/** Opens the app at `at` and answers the first check with `verdict`. */
+async function open(at: string, { answers, person, projects }: Options = {}, verdict?: Verdict) {
+  const daemon = new DaemonStub(answers, person);
+  const app = renderApp(at, projects);
+  await settle();
+  if (daemon.sent.length > 0) await check(daemon, verdict);
+  return { daemon, ...app };
+}
+
+/** Answers the last check with `verdict`. */
+async function check(daemon: DaemonStub, verdict: Verdict = {}) {
+  const last = daemon.sentTo("run.preflight").at(-1);
+  if (!last) throw new Error("no check to answer");
+  last.resolve(reportOf(last.params, "readiness", verdict));
+  await settle();
+}
+
+async function press(name: string | RegExp) {
+  await user.click(screen.getByRole("button", { name }));
+  await settle();
+}
+
+async function follow(name: string) {
+  await user.click(screen.getByRole("link", { name }));
+  await settle();
+}
+
+const request = () => screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Request" });
+
+async function write(text: string) {
+  await user.click(request());
+  await user.clear(request());
+  await user.type(request(), text);
+}
+
+const title = () => screen.getByRole("heading", { level: 1 }).textContent;
+const words = () => screen.getAllByRole("alert").map((alert) => alert.textContent);
+const starts = (daemon: DaemonStub) => daemon.sentTo("run.start").map(({ params }) => params);
+
+beforeEach(() => {
+  window.localStorage.clear();
+  onScreenOf(1440);
+});
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe("who may start", () => {
+  it("says what a person who only reads is missing, and sends nothing for them", async () => {
+    const { daemon } = await open("/new", { person: { ...ADMIN, role: "viewer" } });
+    const refusal = "Read-only session; runner role required to start a run.";
+    expect(words().join()).toContain(refusal);
+    await press("Start run");
+    expect(document.activeElement?.textContent).toContain(refusal);
+    expect(daemon.sent).toEqual([]);
+  });
+
+  it("asks for nothing in a workspace the person does not reach", async () => {
+    window.localStorage.setItem(
+      "yunta.web.workspaceProject",
+      JSON.stringify({ activeWorkspace: "shop", activeProject: PROJECT }),
+    );
+    const workflows = vi.fn();
+    const { daemon } = await open("/new", {
+      answers: { "workspace.list": () => ({ items: [] }), "workflow.list": workflows },
+    });
+    expect(words().join()).toContain(
+      "Run access is unavailable for the selected workspace and project.",
+    );
+    expect(workflows).not.toHaveBeenCalled();
+    expect(daemon.sent).toEqual([]);
+  });
+
+  it("holds the start in maintenance and leads to the migration", async () => {
+    const maintenance = { maintenance_reason: "a migration is pending" };
+    const answers = { "daemon.status": () => ({ version: "0.1.0", ...maintenance }) };
+    const { daemon, router } = await open("/new", {
+      answers,
+      person: { ...ADMIN, ...maintenance },
+    });
+    expect(words().join()).toContain("The daemon is in maintenance mode.");
+    await press("Start run");
+    expect(daemon.sent).toEqual([]);
+    await press("Open Migration panel");
+    expect(router.state.location.pathname).toBe("/daemon");
+  });
+});
+
+describe("a correction", () => {
+  const answers = { "run.get": () => STOPPED };
+  const at = `/new?corrects=${STOPPED.id}`;
+
+  it("holds the stopped run's workflow and project, and starts from its request", async () => {
+    const { daemon } = await open(at, { answers, projects: [SHOP] });
+    expect(title()).toBe(`Run a correction in ${PROJECT} from main`);
+    expect(request().value).toBe("Round refunds");
+    const pill = screen.getByRole<HTMLButtonElement>("button", { name: "Workflow: tidy" });
+    expect(pill.disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: PROJECT })).toBeNull();
+    await press("Start run");
+    expect(starts(daemon)).toEqual([expect.objectContaining({ corrects: STOPPED.id })]);
+  });
+
+  it("sends one key with a start sent again, and another with the next correction", async () => {
+    const { daemon } = await open(at, { answers });
+    await press("Start run");
+    daemon.sentTo("run.start")[0]?.reject(new Error("the connection dropped"));
+    await settle();
+    await press("Try again");
+    daemon.sentTo("run.start")[1]?.resolve(STARTED);
+    await settle();
+    const { idempotency_key: first } = starts(daemon)[0] ?? {};
+    expect(first).toBeTruthy();
+    expect(starts(daemon)[1]?.idempotency_key).toBe(first);
+
+    cleanup();
+    const next = await open(at, { answers });
+    await press("Start run");
+    expect(starts(next.daemon)[0]?.idempotency_key).not.toBe(first);
+  });
+
+  it("ends in the same app with a draft of its own for the next correction", async () => {
+    const { daemon, router } = await open(at, { answers });
+    await write("Round refunds to the cent");
+    await press("Start run");
+    daemon.sentTo("run.start")[0]?.resolve(STARTED);
+    await settle();
+    expect(router.state.location.pathname).toBe(`/runs/${STARTED.id}`);
+    await act(() => router.navigate({ to: "/new", search: { corrects: STOPPED.id } }));
+    await settle();
+    expect(request().value).toBe("Round refunds");
+    await press("Start run");
+    const [first, second] = starts(daemon).map((params) => params.idempotency_key);
+    expect(second).not.toBe(first);
+  });
+});
+
+describe("whose draft is whose", () => {
+  it("keeps one per project, and picks the project in the title", async () => {
+    const projects = [{ name: null, path: "/code/payments-api" }, SHOP];
+    const { daemon } = await open("/new?workflow=tidy", { projects });
+    await write("Round refunds");
+    await press(PROJECT);
+    const picker = screen.getByRole("dialog", { name: "Project" });
+    const rows = within(picker).getAllByRole("radio");
+    expect(rows.map((row) => row.textContent?.trim())).toEqual([PROJECT, "shop"]);
+    await user.click(within(picker).getByRole("radio", { name: "shop" }));
+    await settle();
+    expect(request().value).toBe("");
+    expect(daemon.sentTo("run.preflight").at(-1)?.params.project).toBe("shop");
+    await press(/^payments-api/);
+    await user.click(screen.getByRole("radio", { name: new RegExp(`^${PROJECT}`) }));
+    await settle();
+    expect(request().value).toBe("Round refunds");
+  });
+
+  it("shows nobody what another person wrote", async () => {
+    const { queries } = await open("/new?workflow=tidy");
+    await write("Round refunds");
+    await act(async () => {
+      queries.setQueryData(queryKeys.initialize, { ...ADMIN, actor_id: "bruno" });
+    });
+    await settle();
+    expect(request().value).toBe("");
+  });
+
+  it("opens nothing when a start ends after the person left, and starts over empty", async () => {
+    const { daemon, router } = await open("/new?workflow=tidy");
+    await write("Round refunds");
+    await press("Start run");
+    await follow("Go elsewhere");
+    daemon.sentTo("run.start")[0]?.resolve(STARTED);
+    await settle();
+    expect(router.state.location.pathname).toBe("/work");
+    await follow("Open New run");
+    expect(request().value).toBe("");
+  });
+
+  it("keeps what they wrote when the start they left is refused, and asks about it again", async () => {
+    const { daemon } = await open("/new?workflow=tidy");
+    await write("Round refunds");
+    await press("Start run");
+    await follow("Go elsewhere");
+    const start = daemon.sentTo("run.start")[0];
+    if (!start) throw new Error("nothing was started");
+    start.reject(refusalOf(start.params, { issues: [NO_CLAUDE] }));
+    await settle();
+    const asked = daemon.sentTo("run.preflight").length;
+    await follow("Open New run");
+    expect(request().value).toBe("Round refunds");
+    expect(daemon.sentTo("run.preflight").length).toBe(asked + 1);
+  });
+});
+
+describe("a way out that leaves the screen", () => {
+  it("leaves the way back, which asks again about what was held", async () => {
+    const { daemon, router } = await open("/new?workflow=tidy", {}, { issues: [NO_RUNNER] });
+    await write("Round refunds");
+    await press("Open Project Settings");
+    expect(router.state.location.pathname).toBe("/settings/project");
+    expect(screen.getByText("Setup paused · tidy")).toBeTruthy();
+    const asked = daemon.sentTo("run.preflight").length;
+    await press("Recheck and continue");
+    expect(router.state.location.pathname).toBe("/new");
+    expect(request().value).toBe("Round refunds");
+    expect(daemon.sentTo("run.preflight").length).toBe(asked + 1);
+    expect(screen.queryByText("Setup paused · tidy")).toBeNull();
+  });
+
+  it("comes back to the correction it was paused on", async () => {
+    const answers = { "run.get": () => STOPPED };
+    const at = `/new?corrects=${STOPPED.id}`;
+    const { router } = await open(at, { answers }, { issues: [NO_RUNNER] });
+    await press("Open Project Settings");
+    await press("Recheck and continue");
+    expect(router.state.location.search).toEqual({ corrects: STOPPED.id });
+    expect(screen.queryByText("Setup paused · tidy")).toBeNull();
+  });
+
+  it("forgets what was held when the person discards the setup", async () => {
+    await open("/new?workflow=tidy", {}, { issues: [NO_RUNNER] });
+    await write("Round refunds");
+    await press("Open Project Settings");
+    await press("Discard setup");
+    await follow("Open New run");
+    await user.click(screen.getByRole("button", { name: /^Workflow: / }));
+    await user.click(screen.getByRole("option", { name: /^tidy/ }));
+    await settle();
+    expect(request().value).toBe("");
+  });
+});
+
+describe("the setup of a project", () => {
+  const bare = {
+    "workflow.list": () => ({ items: [] }),
+    "config.get": () => ({ source: "", revision: null }),
+  };
+
+  it("lets an admin read what it writes and set the project up in place", async () => {
+    const init = vi.fn(({ dry_run }: Record<string, unknown>) => ({
+      project: PROJECT,
+      config_yaml: "version: 1\n",
+      detected_providers: ["claude"],
+      test_command: "npm test",
+      wrote_config: !dry_run,
+    }));
+    const answers = { "project.init": init };
+    const { daemon } = await open("/new?workflow=tidy", { answers }, { issues: [NOT_INITIALIZED] });
+    expect(screen.getByText("npm test")).toBeTruthy();
+    expect(init).toHaveBeenCalledWith({ dry_run: true, project: PROJECT });
+    const asked = daemon.sentTo("run.preflight").length;
+    await press("Initialize project config");
+    expect(init).toHaveBeenCalledWith({ dry_run: false, project: PROJECT });
+    expect(daemon.sentTo("run.preflight").length).toBe(asked + 1);
+    await check(daemon);
+    expect(screen.getByRole("status").textContent).toBe("Initialized .yunta/config.yaml.");
+    expect(screen.queryByRole("button", { name: "Initialize project config" })).toBeNull();
+  });
+
+  it("tells anyone else whom to ask", async () => {
+    await open("/new?workflow=tidy", { person: RUNNER }, { issues: [NOT_INITIALIZED] });
+    expect(words().join()).toContain("Ask a project Admin to initialize .yunta/config.yaml.");
+    expect(screen.queryByRole("button", { name: "Initialize project config" })).toBeNull();
+  });
+
+  it("offers it to a repository with no configuration and no workflow", async () => {
+    await open("/new", { answers: bare });
+    expect(words().join()).toContain("Repository is not initialized");
+    expect(screen.getByRole("button", { name: "Initialize project config" })).toBeTruthy();
+  });
+
+  it("leads to the packs from a project that is set up and has no workflow", async () => {
+    const answers = { ...bare, "config.get": () => ({ source: "version: 1", revision: "r1" }) };
+    const { router } = await open("/new", { answers });
+    expect(words().join()).toContain("No workflows are available in this repository yet.");
+    await press("Open Packs");
+    expect(router.state.location.pathname).toBe("/packs");
+  });
+
+  it("shows why the workflows could not be read, and reads them again", async () => {
+    const list = vi.fn<() => unknown>(() => {
+      throw new YuntaRpcError({
+        code: "invalid",
+        rule: "config_invalid",
+        fix: "fix line 3 of .yunta/config.yaml",
+        data: null,
+      });
+    });
+    await open("/new", { answers: { "workflow.list": list } });
+    expect(words().join()).toContain("fix line 3 of .yunta/config.yaml");
+    list.mockImplementation(() => ({ items: scriptSummaries() }));
+    await press(/retry/i);
+    expect(screen.getByRole("button", { name: "Workflow: acme/build" })).toBeTruthy();
+  });
+});
+
+describe("under a hand and a keyboard", () => {
+  it("picks the workflow the address asks for once, with the person in what it needs", async () => {
+    const { router } = await open("/new?workflow=check");
+    await act(() => router.navigate({ to: "/new", search: { workflow: "ship" } }));
+    await settle();
+    expect(screen.getByRole("button", { name: "Workflow: ship" })).toBeTruthy();
+    expect(router.state.location.search).toEqual({});
+    expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "ticket" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("finds a workflow from an empty text without leaving the keys", async () => {
+    await open("/new");
+    await user.type(request(), "/");
+    const search = screen.getByRole("combobox", { name: "Find a workflow" });
+    expect(document.activeElement).toBe(search);
+    await user.type(search, "ti{ArrowDown}{ArrowUp}{Enter}");
+    await settle();
+    expect(screen.getByRole("button", { name: "Workflow: tidy" })).toBeTruthy();
+    expect(document.activeElement).toBe(request());
+    expect(request().value).toBe("");
+    await user.type(request(), "a/b");
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("closes a picker with Escape and goes back to the pill that opened it", async () => {
+    await open("/new");
+    const pill = screen.getByRole("button", { name: /^Workflow: / });
+    await user.click(pill);
+    await user.keyboard("{Escape}");
+    await settle();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(pill);
+  });
+
+  it("starts from inside a picker with the start keys", async () => {
+    const { daemon } = await open("/new?workflow=tidy");
+    await write("Round refunds");
+    await user.click(screen.getByRole("button", { name: /^Workflow: / }));
+    await user.keyboard("{Meta>}{Enter}{/Meta}");
+    await settle();
+    expect(starts(daemon)).toHaveLength(1);
+  });
+
+  // A notice that lands between the press and its click would move the button from under it.
+  it("keeps an answer back while the start is pressed", async () => {
+    const { daemon } = await open("/new?workflow=tidy");
+    await write("Round refunds");
+    await user.tab();
+    await settle();
+    const button = screen.getByRole("button", { name: "Start run" });
+    fireEvent.pointerDown(button);
+    await check(daemon, { issues: [NO_CLAUDE] });
+    expect(words().join()).not.toContain("claude");
+    fireEvent.pointerUp(button);
+    fireEvent.click(button);
+    await settle();
+    expect(starts(daemon)).toHaveLength(1);
+  });
+
+  it("opens the pickers as sheets on a narrow screen and beside their pills on a wide one", async () => {
+    for (const [width, sheet] of [
+      [390, true],
+      [1440, false],
+    ] as const) {
+      onScreenOf(width);
+      await open("/new");
+      await user.click(screen.getByRole("button", { name: /^Workflow: / }));
+      expect(screen.getByRole("dialog").classList.contains("picker-sheet")).toBe(sheet);
+      cleanup();
+    }
+  });
+});

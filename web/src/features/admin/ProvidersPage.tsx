@@ -1,4 +1,5 @@
 import { Cpu } from "lucide-react";
+import { useState } from "react";
 import {
   EmptyState,
   ErrorBanner,
@@ -163,27 +164,52 @@ export function ProbeResultView({ result }: { result: ProviderProbeResult }) {
   );
 }
 
-/** The probe button of one provider's card and the last answer it got; no turn is sent. */
+/** What proves one provider launches, and the last answer it got. */
 function ProviderProbeBlock({ providerId }: { providerId: string }) {
   const probe = useProviderProbeMutation();
+  const [confirming, setConfirming] = useState(false);
   const failure = probe.error?.message;
+  const send = (turn: boolean) => {
+    setConfirming(false);
+    probe.mutate({ provider: providerId, ...(turn ? { turn } : {}) });
+  };
   return (
     <div className="space-y-2 border-t border-border-subtle pt-2.5 min-w-0">
       <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" disabled={probe.isPending} onClick={() => send(false)}>
+          {probe.isPending ? "Probing" : "Probe"}
+        </Button>
         <Button
           size="sm"
+          variant="ghost"
           disabled={probe.isPending}
-          onClick={() => probe.mutate({ provider: providerId })}
+          aria-expanded={confirming}
+          onClick={() => setConfirming(!confirming)}
         >
-          {probe.isPending ? "Probing" : "Probe"}
+          Test with one turn
         </Button>
         {!probe.data && !failure ? (
           <span className="text-caption text-ink-muted">
-            Shows how this provider would launch on the daemon's machine and proves each step; no
-            turn is sent.
+            A probe shows how this provider would launch on the daemon's machine and proves each
+            step; no turn is sent.
           </span>
         ) : null}
       </div>
+      {confirming ? (
+        <div className="space-y-2 rounded-md border border-tone-warning-border bg-tone-warning-bg p-3">
+          <p className="text-body text-ink-primary">
+            Send one test turn to {providerId}? It uses tokens and may incur a charge.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" onClick={() => send(true)}>
+              Send one test turn
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => setConfirming(false)}>
+              Cancel
+            </Button>
+          </div>
+        </div>
+      ) : null}
       {failure ? (
         <p className="text-caption text-tone-danger-fg break-words">Probe failed: {failure}</p>
       ) : null}

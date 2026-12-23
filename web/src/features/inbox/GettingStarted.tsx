@@ -1,4 +1,4 @@
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import {
   ArrowRight,
   Check,
@@ -182,15 +182,8 @@ function Practice() {
   );
 }
 
-export function GettingStarted({
-  firstVisit,
-  canRun,
-  start,
-}: {
-  firstVisit: boolean;
-  canRun: boolean;
-  start: () => void;
-}) {
+export function GettingStarted({ firstVisit, canRun }: { firstVisit: boolean; canRun: boolean }) {
+  const navigate = useNavigate();
   const { data: session } = useInitialize();
   const [path, setPath] = useState<(typeof paths)[number]["id"]>(canRun ? "practice" : "team");
   const current = paths.find((choice) => choice.id === path);
@@ -248,7 +241,7 @@ export function GettingStarted({
               configuration and required providers on the machine that runs it.
             </p>
             {canRun ? (
-              <Button variant="primary" onClick={start}>
+              <Button variant="primary" onClick={() => void navigate({ to: "/new" })}>
                 Choose a workflow
               </Button>
             ) : (

@@ -1,0 +1,288 @@
+import {
+  Bot,
+  ChevronDown,
+  Diamond,
+  LoaderCircle,
+  Plus,
+  SlidersHorizontal,
+  TriangleAlert,
+  Workflow,
+} from "lucide-react";
+import type { ComponentProps, KeyboardEvent, ReactNode } from "react";
+import { GrowingText, WritingBox } from "../../components/WritingBox";
+import { DecisionPicker } from "./DecisionPicker";
+import type { Draft } from "./draft";
+import { fieldId, InputField, invalidBy, typesInto, wordsId } from "./InputField";
+import { ModelPicker } from "./ModelPicker";
+import {
+  type BoxText,
+  type Field,
+  type FieldView,
+  modelPickerHeading,
+  PILL_NAMES,
+  type Pill,
+  type PillKind,
+  TEXT,
+} from "./newRun";
+import { OptionPicker } from "./OptionPicker";
+import { type OpenPicker, Picker } from "./Picker";
+import { WorkflowPicker } from "./WorkflowPicker";
+
+const PILL_SIGNS = {
+  workflow: Workflow,
+  model: Bot,
+  decisions: Diamond,
+  options: SlidersHorizontal,
+} as const satisfies Record<PillKind, unknown>;
+
+const PICKER_LABELS: Record<PillKind, string> = {
+  workflow: "Choose a workflow",
+  model: "Models",
+  decisions: "Decisions",
+  options: "Options",
+};
+
+const START_KEYS = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘↵" : "Ctrl ↵";
+
+/** The box a run begins in: what a person writes, what stops the start, the pills and the start. */
+export function RunBox({
+  draft,
+  notice,
+  withheld,
+  listing,
+  picker,
+  onPicker,
+  onWrite,
+  onStart,
+  onPress,
+}: {
+  draft: Draft;
+  notice: ReactNode;
+  /** Whether the person may not start a run here. */
+  withheld: boolean;
+  /** Whether the workflows are still being read. */
+  listing: boolean;
+  picker: OpenPicker | null;
+  onPicker: (picker: OpenPicker | null) => void;
+  /** Puts the person back in what they write. */
+  onWrite: () => void;
+  onStart: () => void;
+  /** A pointer went down on a pill or on the start. */
+  onPress: () => void;
+}) {
+  const { model } = draft;
+  const text = model.textBox();
+  const fields = model.fields();
+  const calm = model.needsNothing();
+  const pills = model.pills();
+  const wrong = [
+    ...fields.map(({ input, words }): [Field, string | null] => [
+      { kind: "input", name: input },
+      words,
+    ]),
+    [TEXT, text.kind === "shown" ? text.words : null] as [Field, string | null],
+  ].filter(([, words]) => words !== null);
+  const opensWorkflows = pills.some((pill) => pill.kind === "workflow" && pill.opens);
+  return (
+    <WritingBox label={model.title().lead}>
+      <div className="box-body">
+        {fields.map((view) => (
+          <FieldRow key={view.input} draft={draft} view={view} />
+        ))}
+        {calm ? <p className="box-calm">{calm}</p> : null}
+        <BoxTextField
+          draft={draft}
+          text={text}
+          alone={fields.length === 0 && !calm}
+          onSlash={opensWorkflows ? () => onPicker({ name: "workflow" }) : null}
+        />
+      </div>
+      <div role="alert" className="box-missing">
+        {wrong.map(([field, words]) => (
+          <p key={wordsId(field)} id={wordsId(field)}>
+            {words}
+          </p>
+        ))}
+      </div>
+      {notice}
+      <div
+        className="box-foot"
+        onPointerDown={({ currentTarget, target }) => {
+          // An open picker is no part of the foot, though its presses reach it through React.
+          if (currentTarget.contains(target as Node)) onPress();
+        }}
+      >
+        <div className="pills">
+          {pills.map((pill) => (
+            <PillPicker
+              key={pill.kind}
+              draft={draft}
+              pill={pill}
+              picker={picker}
+              onPicker={onPicker}
+              onWrite={onWrite}
+            />
+          ))}
+          {pills.length === 0 && listing ? (
+            <span role="status" className="pills-coming">
+              Loading workflows…
+            </span>
+          ) : null}
+        </div>
+        <StartButton draft={draft} withheld={withheld} onStart={onStart} />
+      </div>
+    </WritingBox>
+  );
+}
+
+function FieldRow({ draft, view }: { draft: Draft; view: FieldView }) {
+  return (
+    <div className="box-field" data-control={view.control.kind} data-wrong={view.words !== null}>
+      <label htmlFor={fieldId({ kind: "input", name: view.input })}>{view.label}</label>
+      <InputField draft={draft} view={view} />
+    </div>
+  );
+}
+
+function BoxTextField({
+  draft,
+  text,
+  alone,
+  onSlash,
+}: {
+  draft: Draft;
+  text: BoxText;
+  /** Whether the box holds nothing else. */
+  alone: boolean;
+  /** What `/` opens on an empty text, when it opens something. */
+  onSlash: (() => void) | null;
+}) {
+  if (text.kind === "offered") {
+    return (
+      <button type="button" className="box-offer" onClick={() => draft.act({ kind: "open_text" })}>
+        <Plus aria-hidden />
+        {text.words}
+      </button>
+    );
+  }
+  const slash = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    const plain = !event.metaKey && !event.ctrlKey && !event.altKey;
+    if (onSlash && plain && event.key === "/" && !text.text && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      onSlash();
+    }
+  };
+  return (
+    <div className="box-text" data-alone={alone}>
+      <label htmlFor={fieldId(TEXT)} className={alone ? "sr-only" : undefined}>
+        {text.label}
+      </label>
+      <GrowingText
+        spellCheck={false}
+        placeholder={text.placeholder}
+        value={text.text}
+        onKeyDown={slash}
+        {...typesInto(draft, TEXT)}
+        {...invalidBy(TEXT, text.words)}
+      />
+    </div>
+  );
+}
+
+function PillPicker({
+  draft,
+  pill,
+  picker,
+  onPicker,
+  onWrite,
+}: {
+  draft: Draft;
+  pill: Pill;
+  picker: OpenPicker | null;
+  onPicker: (picker: OpenPicker | null) => void;
+  onWrite: () => void;
+}) {
+  const { model } = draft;
+  if (!pill.opens) return <PillButton pill={pill} />;
+  const models = pill.kind === "model" ? model.modelPicker() : null;
+  const label = models ? modelPickerHeading(models) : PICKER_LABELS[pill.kind];
+  const backToText = () => {
+    onPicker(null);
+    onWrite();
+  };
+  return (
+    <Picker
+      label={label}
+      trigger={<PillButton pill={pill} />}
+      open={picker?.name === pill.kind && !model.isStarting()}
+      onOpenChange={(open) => onPicker(open ? { name: pill.kind } : null)}
+      startAt={picker?.startAt}
+    >
+      {pill.kind === "workflow" ? (
+        <WorkflowPicker
+          model={model}
+          onPick={(workflow) => {
+            onPicker(null);
+            draft.act({ kind: "pick_workflow", workflow });
+          }}
+        />
+      ) : null}
+      {models ? <ModelPicker draft={draft} models={models} onPicked={backToText} /> : null}
+      {pill.kind === "decisions" ? <DecisionPicker draft={draft} /> : null}
+      {pill.kind === "options" ? <OptionPicker draft={draft} /> : null}
+    </Picker>
+  );
+}
+
+function PillButton({ pill, ...rest }: { pill: Pill } & ComponentProps<"button">) {
+  const Sign = pill.state === "problem" ? TriangleAlert : PILL_SIGNS[pill.kind];
+  return (
+    <button
+      type="button"
+      {...rest}
+      className="pill"
+      data-pill={pill.state}
+      disabled={!pill.opens}
+      aria-label={`${PILL_NAMES[pill.kind]}: ${pill.label}`}
+    >
+      <Sign aria-hidden />
+      <span>{pill.label}</span>
+      {pill.opens ? <ChevronDown aria-hidden /> : null}
+    </button>
+  );
+}
+
+/**
+ * The start control: a button in the Tab order in every state. Pressing it takes no focus, so the
+ * text keeps the keyboard open under a thumb and nothing moves between the press and the click.
+ */
+function StartButton({
+  draft,
+  withheld,
+  onStart,
+}: {
+  draft: Draft;
+  withheld: boolean;
+  onStart: () => void;
+}) {
+  const label = draft.model.startLabel();
+  const starting = draft.model.isStarting();
+  const [verb, ...rest] = label.split(" ");
+  return (
+    <button
+      type="button"
+      className="start"
+      aria-label={label}
+      aria-disabled={withheld || starting}
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={onStart}
+    >
+      {starting ? <LoaderCircle aria-hidden className="animate-spin" /> : null}
+      <span aria-hidden>
+        {verb}
+        <span className="roomy"> {rest.join(" ")}</span>
+      </span>
+      {starting ? null : <kbd aria-hidden>{START_KEYS}</kbd>}
+    </button>
+  );
+}

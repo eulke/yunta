@@ -1,0 +1,55 @@
+.conversation-log {
+  max-height: clamp(10rem, calc(100dvh - 30rem), 40rem);
+}
+/* Over a box the log takes what the page leaves of the window, so the box rests at its foot and
+   keeps its place as the first messages come. */
+[data-writes="true"] {
+  flex: 1;
+}
+[data-writes="true"] > .conversation-log {
+  flex: 1 1 0;
+  min-height: 10rem;
+  max-height: none;
+}
+.message-form {
+  padding: 12px 14px 0;
+}
+.message-form > .growing-text {
+  min-height: 48px;
+}
+.message-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: -4px;
+  padding: 4px 0 10px;
+}
+.message-foot > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--s-ink-muted);
+}
+.message-foot > button {
+  flex: none;
+  gap: 8px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: var(--s-radius-md);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+@media (width >= 640px) {
+  .conversation-log {
+    max-height: clamp(12rem, calc(100dvh - 27rem), 45rem);
+  }
+}
+@media (width < 560px) {
+  .message-foot > button {
+    height: 44px;
+  }
+}

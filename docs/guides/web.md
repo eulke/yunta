@@ -9,7 +9,7 @@ yunta open <run-id>
 
 ## Navigate the workspace
 
-The first visit to an empty local Inbox offers three starting points. **Try an example** previews the file check and shows the commands to run it in a terminal. **My repository** opens the workflow picker and checks setup. **Join a team** helps you check the connected identity and project. Reopen the guide with **Getting started**.
+The first visit to an empty local Inbox offers three starting points. **Try an example** previews the file check and shows the commands to run it in a terminal. **My repository** leads to **New run**, which says what setup is missing. **Join a team** helps you check the connected identity and project. Reopen the guide with **Getting started**.
 
 **Inbox** puts the current review first. Its progress strip follows the workflow. Choose **What changed** to inspect the patch or select an open finding. In a narrow window, the shortcuts and recent receipts follow the work.
 
@@ -25,7 +25,7 @@ Use the header to [create a workspace](workspace-and-knowledge.md), change its p
 - **Knowledge & Members:** Review attached knowledge sources (with a link to **Knowledge** for search and learning proposals), delegated workspace administrators, and project grants for users, teams (`team:<id>`), and identity groups (`group:<name>`). Delegated workspace administrators update only members and Slack channels; they cannot elevate their own access, view or edit automations, or remove the workspace.
 - **Operations & Automations:** View published operations with declared input/output contracts and operations shared by other workspaces. Unscoped server administrators and owners of the workspace's organization view and edit Slack, GitHub, and Jira [workspace automations](bridges.md#route-work-with-workspace-automations); automations stay hidden from delegated workspace administrators and regular members.
 - **Organizations & Teams:** Open **Settings → Organization** (or **Organizations & teams** in the workspace picker) to manage [organizations and teams](organizations.md). Solo and local use does not require them. Unscoped server administrators create or remove organizations and assign registered projects. Saving the first organization or workspace activates workspace project grants server-wide while the server-wide signed policy stays in effect. Organization owners update their organization's name and owners and manage its teams and workspaces.
-- **Inbox** counts decisions, unexpected stops and team requests that need your action in the selected workspace and project. Choose **Review request** to inspect the exact inputs and destination before accepting. Use **History** to check an earlier answer. Cases that need someone else's approval stay under **Waiting for an operator**. Choose **Getting started** for [local practice](../tutorial.md#practice-in-a-new-folder), an existing repository or a team connection. **Start run** checks prerequisites and keeps input drafts separate for each actor, workspace, project and workflow.
+- **Inbox** counts decisions, unexpected stops and team requests that need your action in the selected workspace and project. Choose **Review request** to inspect the exact inputs and destination before accepting. Use **History** to check an earlier answer. Cases that need someone else's approval stay under **Waiting for an operator**. Choose **Getting started** for [local practice](../tutorial.md#practice-in-a-new-folder), an existing repository or a team connection. **New run** keeps a separate draft for each person, workspace and project.
 - **Project switcher:** On multi-repository daemons, use the header selector to scope runs, workflows, settings, packs, merge queue, knowledge, and Health metrics to one project.
 - **Delivery → Work items** Submit standalone or local-continuation requests (including declared operation inputs), open any work item's **History** drawer for revisions, linked runs, and delivery receipts, continue an existing request into a defined initiative, or run read-only **Diagnose request** before confirming any destination (diagnosis never starts a run automatically). Owning teams inspect requester-submitted operation inputs read-only in the **History** drawer and in the review dialog before choosing **Accept and run**.
 - **Delivery → Initiatives** Define and validate multi-repository [initiatives](cluster-and-initiatives.md#published-operations-as-initiative-dag-stages) combining workflow and published operation stages, wire declared `${stages.<id>.outputs.<name>}` values into downstream inputs, start standalone or from an existing work item, and inspect stage deliveries and outputs.
@@ -48,19 +48,22 @@ In **Organization**, choose the highest adoption level projects can use. Enter w
 
 ## Start a run
 
-Choose **New run** in the header or in Runs. Pick a workflow and review its steps, the destination and the writable paths. **Check readiness** repeats the checks without starting a run.
+Choose **New run** in the header or in **Runs**. Write what the run is for, then choose **Start run** or press **Cmd+Enter** (**Ctrl+Enter** on Windows and Linux). The title names the project the run works in and the branch it starts from. Choose either one to change it.
 
-For an agent workflow, **Providers & models** shows which runner each step uses. A runner pairs a provider with a model. Keep the workflow defaults, switch all editable steps to another runner, or use **Choose by step**. A partial preview allows individual changes only. Locked steps retain their assignments. **Reset choices** restores the workflow defaults.
+The buttons under the text hold the rest. Each one shows when there is something to choose:
 
-A recent quota warning describes a past refusal. Readiness cannot confirm the current balance. Administrators can open **Check provider access** to inspect setup without sending a turn. **Test with one turn** requires confirmation and can spend tokens. The organization can restrict these checks.
+- **Workflow** lists what is installed, what this project defines and your own. Type to find one. Some workflows ask for other values instead of a request, and their fields take its place. Text they do not ask for stays as a note for the agents.
+- **Model** picks one model for all steps, or one for each step. The choice applies to this run only. A locked step keeps the one it has. Choose **Workflow default** to undo a choice.
+- **Decisions** answers a gate before the run reaches it. With **Ask at every gate**, nothing passes without you.
+- **Options** holds the values the workflow does not require. A value left at its default is not sent, so the workflow applies its own.
 
-Choose **Configure runners** or **View providers** to pause setup. After saving or discarding edits in Settings, choose **Recheck and continue**. Yunta checks the same destination, request, inputs and runner choices again. Changing a runner in **New run** affects only that launch. Cancelling a new setup or changing workflows clears the runner choices.
+The line under the box says what the run does and when it asks you. The steps below it show the same path, and **Details** lists the paths it writes, the protected ones and the repository. Until you write, **Start from a recent run** offers the request and workflow of an earlier one.
 
-Fill in the required fields first. Expand **Workflow inputs** for optional values. Leaving a text field trims it and checks any change. A blank input uses its workflow default. A Boolean input with no default needs an explicit choice.
-
-- **Start run** stays in the Tab order while unavailable. A screen reader announces the reason beside it. Select the issue there to reach the field or the explanation and suggested fix. A readiness check can succeed with a missing required input. If launch fails, the form focuses the first field the daemon names.
-- While Yunta starts a run, the form stays open and holds its values. The run page opens as soon as the daemon accepts the request.
-- Within the app, closing the form retains your request per workspace and project, and your inputs per workflow. A successful start clears the request and the inputs for that workflow. Yunta hides drafts if you lose run access.
+- **Start run** waits for no check. When a value is missing, the screen names it and moves you to its field.
+- When a model cannot launch on this machine, a notice says why and offers one that can. After you fix the provider, choose **Check again**. A warning beside a model describes a past refusal and cannot confirm the current balance. In **Providers**, administrators use **Probe** to check a provider's setup and **Test with one turn** to send it one paid turn.
+- When a notice takes you to Settings, Providers or Workflow Studio, the request waits as you left it. Choose **Recheck and continue** to return to it, or **Discard setup** to drop it.
+- The run's page opens as soon as the daemon accepts the request, with a box to write to its agent.
+- While the app stays open, leaving the screen keeps the text and what you chose for each workflow. A start clears the text and the choices for its workflow. Without run access, the text stays and a notice says what is missing.
 
 ## Follow a run
 
@@ -93,17 +96,17 @@ Signing pauses if the browser loses its connection. After you reconnect, review 
 
 Inbox offers **Resume private note** when you leave a draft on a passage. It restores the passage and selection in the same tab. Signing sends your answers. Any unsent notes stay private under **Private notes** in the closed decision. You can copy the text or discard each note.
 
-If you leave the start dialog to fix a prerequisite, choose **Recheck and continue** to check the same inputs again. In **Runs**, confirm the run and revision before you stop or resume it. If the connection drops, wait for the run list to refresh. If another client changes the run, close the dialog and review the new state before you try again. A budget grant increases the chosen limit. Resume a stopped run separately.
+In **Runs**, confirm the run and revision before you stop or resume it. If the connection drops, wait for the run list to refresh. If another client changes the run, close the dialog and review the new state before you try again. A budget grant increases the chosen limit. Resume a stopped run separately.
 
 ## Handle a failure during a review
 
 1. Choose **Review failures** when a different run needs help. The alert leaves your current editor open.
 2. Check the project, workflow, step, attempts and exit code. If details are missing, refresh them before you confirm.
 3. **Retry step** uses the same base. **Stop run** ends this attempt. To check a new commit, stop the run, commit the fix and choose **Prepare correction**.
-4. Review the inputs and start the correction. The original workspace, project and workflow stay fixed even when you open the run from another project. A correction gets a new work item. If the repository or workspace changes, start a separate run. When the correction finishes, choose **Verify receipt**. **Delivery → Work items → History** links the correction to its source and shows delivery checks by commit.
-5. Choose **Back to my work** to return to the open review and its text selection.
+4. Check the request and choose **Start run**. The original workspace, project and workflow stay fixed even when you open the run from another project. A correction gets a new work item. If the repository or workspace changes, start a separate run. The correction's page opens when it starts. Choose **Verify receipt** there when it finishes. **Delivery → Work items → History** links the correction to its source and shows delivery checks by commit.
+5. Choose **Resume private note** in **Inbox** to return to the open review and its text selection. Before the correction starts, **Back to my work** does the same.
 
-If the correction still points to the original commit, commit your fix and check readiness again. Choose **Repeat on the same commit** only when you intend to test the same base.
+If the correction still points to the original commit, commit your fix and choose **Check again**. Choose **Repeat on the same commit** only when you intend to test the same base.
 
 [Practice with a missing file](../tutorial.md#recover-from-a-failed-command)
 

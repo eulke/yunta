@@ -1,10 +1,9 @@
-import { Link } from "@tanstack/react-router";
-import { lazy, Suspense, useState } from "react";
+import { Link, useNavigate } from "@tanstack/react-router";
+import { useState } from "react";
 import { ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
 import { Button, ModalDialog } from "../../components/ui";
 import { formatStopReason, shortRunId } from "../../lib/format";
 import { hasMinimumRole } from "../../protocol/client";
-import type { RunView } from "../../protocol/generated";
 import {
   useDecision,
   useDecisionMutations,
@@ -14,10 +13,6 @@ import {
   useWorkspaceAccess,
 } from "../../protocol/queries";
 import { caseTitle, failureDetail, type InboxCase, recoveryEffect } from "./inbox";
-
-const StartRunDialog = lazy(async () => ({
-  default: (await import("../work/StartRunDialog")).StartRunDialog,
-}));
 
 export function CaseDialog({
   item,
@@ -45,15 +40,14 @@ function Incident({
   cases,
   onCloseAutoFocus,
 }: Parameters<typeof CaseDialog>[0]) {
-  const [correction, setCorrection] = useState(false);
-  const [replacement, setReplacement] = useState<RunView | null>(null);
+  const navigate = useNavigate();
   const [verify, setVerify] = useState(false);
   const [pending, setPending] = useState<{ option: string; revision: number; id: string } | null>(
     null,
   );
-  const id = replacement?.id ?? item.run.id;
+  const { id } = item.run;
   const current = useRun(id);
-  const run = current.data ?? replacement ?? item.run;
+  const run = current.data ?? item.run;
   useRunTopicSubscription(id, false, run.revision);
   const open =
     run.decisions.find((d) => d.open && d.kind === "failure" && d.id === item.decision?.id) ??
@@ -117,7 +111,9 @@ function Incident({
       dismissDisabled={busy}
       title={
         run.receipt
-          ? "Correction complete"
+          ? run.corrects
+            ? "Correction complete"
+            : "Run complete"
           : run.status === "stopped"
             ? "Run stopped"
             : open
@@ -222,7 +218,13 @@ function Incident({
           <>
             <p>{formatStopReason(run.stop_reason)}. Open the run to inspect recovery options.</p>
             {canStart && hasMinimumRole(role, "runner") ? (
-              <Button disabled={!live || current.isError} onClick={() => setCorrection(true)}>
+              <Button
+                disabled={!live || current.isError}
+                onClick={() => {
+                  close();
+                  void navigate({ to: "/new", search: { corrects: id } });
+                }}
+              >
                 Prepare correction
               </Button>
             ) : null}
@@ -267,19 +269,6 @@ function Incident({
             </button>
           ))}
       </div>
-      {correction ? (
-        <Suspense fallback={<p role="status">Loading setup…</p>}>
-          <StartRunDialog
-            open
-            correction={run}
-            onOpenChange={setCorrection}
-            onStarted={(next) => {
-              setReplacement(next);
-              setVerify(false);
-            }}
-          />
-        </Suspense>
-      ) : null}
     </ModalDialog>
   );
 }

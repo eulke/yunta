@@ -1,0 +1,56 @@
+.writing-box {
+  border: 1px solid var(--s-border-default);
+  border-radius: var(--s-radius-lg);
+  background: var(--s-surface-raised);
+  box-shadow:
+    var(--s-shadow-sm),
+    0 8px 24px -12px rgb(15 17 23 / 0.18);
+  view-transition-name: yunta-box;
+}
+.writing-box:has(.growing-text:focus) {
+  border-color: var(--s-border-focus);
+}
+.growing-text {
+  display: block;
+  width: 100%;
+  min-height: 72px;
+  max-height: 192px;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  resize: none;
+  overflow-y: auto;
+  background: none;
+  font-size: 16px;
+  line-height: 24px;
+  color: var(--s-ink-primary);
+}
+.growing-text::placeholder {
+  color: var(--s-ink-muted);
+  opacity: 1;
+}
+
+::view-transition-group(yunta-box) {
+  animation-duration: 320ms;
+  animation-timing-function: var(--s-ease-standard);
+}
+::view-transition-old(yunta-box),
+::view-transition-new(yunta-box) {
+  height: 100%;
+  object-fit: none;
+  object-position: 0 0;
+  overflow: clip;
+}
+/* The box a run opens with is wider than the one it grows from, and takes the focus under a
+   pointer: until it is whole, its image lacks the border it is cut before. */
+@media (pointer: fine) {
+  ::view-transition-new(yunta-box) {
+    border-radius: var(--s-radius-lg);
+    outline: 1px solid var(--s-border-focus);
+    outline-offset: -1px;
+  }
+}
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 220ms;
+}

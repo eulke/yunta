@@ -32,9 +32,6 @@ import { useInbox } from "./useInbox";
 const WorkItemList = lazy(async () => ({
   default: (await import("../work/WorkItems")).WorkItemList,
 }));
-const StartRunDialog = lazy(async () => ({
-  default: (await import("../work/StartRunDialog")).StartRunDialog,
-}));
 const CaseDialog = lazy(async () => ({ default: (await import("./CaseDialog")).CaseDialog }));
 const actionClass =
   "inline-flex min-h-10 items-center gap-2 rounded-sm px-3 text-label font-medium text-tone-accent-fg hover:bg-ctrl-highlight focus-visible:outline-2";
@@ -257,7 +254,6 @@ function ScopedInbox() {
   } = useInbox(workspaceReady, true);
   const connection = useOptionalRealtimeConnectionState();
   const [reviewing, setReviewing] = useState<InboxCase | null>(null);
-  const [start, setStart] = useState(false);
   const [response, setResponse] = useState<WorkItem | null>(null);
   const guide = useSearch({ strict: false }).guide === "start";
   const ready = workspaceReady && !unavailable && !!runs.data;
@@ -326,9 +322,7 @@ function ScopedInbox() {
               </Link>
             </p>
           ) : null}
-          {showGuide && (
-            <GettingStarted firstVisit={firstVisit} canRun={mayRun} start={() => setStart(true)} />
-          )}
+          {showGuide && <GettingStarted firstVisit={firstVisit} canRun={mayRun} />}
           {!showGuide && (
             <div className="space-y-5">
               <Link
@@ -485,11 +479,6 @@ function ScopedInbox() {
             </div>
           )}
         </>
-      ) : null}
-      {start ? (
-        <Suspense fallback={<LoadingSkeleton rows={1} label="Opening run setup" />}>
-          <StartRunDialog open onOpenChange={setStart} />
-        </Suspense>
       ) : null}
       {reviewing ? (
         <Suspense fallback={<p role="status">Loading recovery options…</p>}>

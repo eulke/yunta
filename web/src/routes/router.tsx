@@ -14,7 +14,9 @@ import type { EditorSearchParams } from "../features/editor/WorkflowStudioPage";
 import type { HealthSearchParams } from "../features/health/HealthPage";
 import { InboxPage } from "../features/inbox/InboxPage";
 import type { KnowledgeSearchParams, KnowledgeTab } from "../features/knowledge/KnowledgePage";
+import type { NewRunSearch } from "../features/new-run/NewRunPage";
 import type { RunDetailTab } from "../features/runs/RunDetailPage";
+import { RunPage } from "../features/runs/runPage";
 import type { SettingsScope } from "../features/settings/SettingsPage";
 import type { RunStatusFilter, WorkSearchParams, WorkTab } from "../features/work/WorkPage";
 import type { WorkspaceSearchParams, WorkspaceTab } from "../features/workspace/WorkspacePage";
@@ -32,9 +34,9 @@ const LazyDecisionDeskPage = lazy(async () => {
   return { default: mod.DecisionDeskPage };
 });
 
-const LazyRunDetailPage = lazy(async () => {
-  const mod = await import("../features/runs/RunDetailPage");
-  return { default: mod.RunDetailPage };
+const LazyNewRunPage = lazy(async () => {
+  const mod = await import("../features/new-run/NewRunPage");
+  return { default: mod.NewRunPage };
 });
 
 const LazyHealthPage = lazy(async () => {
@@ -214,6 +216,23 @@ const workRoute = createRoute({
   },
 });
 
+const newRunRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/new",
+  validateSearch: (search: Record<string, unknown>): NewRunSearch => {
+    const workflow = coerceStringParam(search.workflow);
+    const corrects = coerceStringParam(search.corrects);
+    return { ...(workflow ? { workflow } : {}), ...(corrects ? { corrects } : {}) };
+  },
+  component: function NewRunRouteView() {
+    return (
+      <Suspense fallback={<RouteFallback label="Loading the run screen" />}>
+        <LazyNewRunPage {...newRunRoute.useSearch()} />
+      </Suspense>
+    );
+  },
+});
+
 const runsIndexRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/runs",
@@ -247,7 +266,7 @@ const runDetailRoute = createRoute({
           </main>
         }
       >
-        <LazyRunDetailPage key={runId} runId={runId} tab={tab} />
+        <RunPage key={runId} runId={runId} tab={tab} />
       </Suspense>
     );
   },
@@ -475,6 +494,7 @@ const routeTree = rootRoute.addChildren([
   legacyInboxRoute,
   inboxRoute,
   workRoute,
+  newRunRoute,
   runsIndexRoute,
   runDetailRoute,
   decisionDeskRoute,

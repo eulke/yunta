@@ -4,8 +4,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RunView, VoiceMessage } from "../../protocol/generated";
 import { RunConversation } from "./RunConversation";
 
-const { send, interrupt, frames } = vi.hoisted(() => ({
+const { send, interrupt, frames, voices } = vi.hoisted(() => ({
   frames: [] as VoiceMessage[],
+  /** Whether the agents of a test that gives no frame said something. */
+  voices: { heard: true },
   send: vi.fn(),
   interrupt: vi.fn(),
 }));
@@ -15,7 +17,7 @@ vi.mock("../../protocol/queries", () => ({
     interruptSession: { mutate: interrupt, reset: vi.fn() },
   }),
   useVoiceMessages: () =>
-    frames.length
+    frames.length || !voices.heard
       ? frames
       : [
           { seq: 1, kind: "voice", text: "Checking the API", session_id: "one" },
@@ -49,9 +51,64 @@ function write(value: string) {
 }
 afterEach(() => {
   frames.length = 0;
+  voices.heard = true;
   cleanup();
   vi.resetAllMocks();
 });
+/** A run whose agent has not come yet, or came as the session `one`. */
+function starting(came = false, canRun = true) {
+  const run = {
+    id: "task",
+    status: "running",
+    sessions: came ? [sessions[0]] : [],
+    route: {
+      nodes: [],
+      stops: [
+        { kind: "command", label: "check", mark: "running" },
+        { kind: "agent", label: "sort", mark: "ahead", runners: ["tester"] },
+        { kind: "agent", label: "fix", mark: "ahead", runners: ["builder"] },
+      ],
+    },
+  } as unknown as RunView;
+  return <RunConversation run={run} connected shown canRun={canRun} showEvents={vi.fn()} />;
+}
+
+describe("before the first session", () => {
+  it("waits for the agent on its way with a box that keeps what is written for it", async () => {
+    voices.heard = false;
+    send.mockResolvedValue({ ok: true });
+    const view = render(starting());
+    expect(screen.getByText("Waiting for the first update from this agent.")).toBeTruthy();
+    expect(screen.getByText("tester · sort")).toBeTruthy();
+    expect(screen.getByText("To sort · tester")).toBeTruthy();
+    expect(draft().placeholder).toBe("Message tester…");
+    write("Keep the audit log");
+    const button = () => screen.getByRole<HTMLButtonElement>("button", { name: "Send" });
+    expect(button().disabled).toBe(true);
+    draft().focus();
+
+    view.rerender(starting(true));
+    expect(document.activeElement).toBe(draft());
+    expect(draft().value).toBe("Keep the audit log");
+    expect(screen.getByText("To step-0 · tester")).toBeTruthy();
+    fireEvent.click(button());
+    expect(send).toHaveBeenCalledWith({
+      run_id: "task",
+      session_id: "one",
+      message: "Keep the audit log",
+    });
+    expect(draft().value).toBe("");
+    expect(await screen.findByText(/You · Accepted by Yunta/)).toBeTruthy();
+  });
+
+  it("gives no box to a person who may only read", () => {
+    voices.heard = false;
+    render(starting(false, false));
+    expect(screen.getByText("Waiting for the first update from this agent.")).toBeTruthy();
+    expect(screen.queryByRole("textbox")).toBeNull();
+  });
+});
+
 describe("Live conversation", () => {
   it("keeps the next draft through a delayed acknowledgement and a change of recipient", async () => {
     let acknowledge = () => {};

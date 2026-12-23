@@ -1,0 +1,56 @@
+import { useState } from "react";
+import { RouteRail } from "../../components/RouteRail";
+import { repositoryName } from "../../components/RunTarget";
+import type { RunTarget } from "../../protocol/generated";
+import type { Draft } from "./draft";
+import { DETAILS, HIDE_DETAILS } from "./newRun";
+
+/** What the run does, before it does it: its sentence, where it may write and its route. */
+export function Outline({ draft }: { draft: Draft }) {
+  const [detailed, setDetailed] = useState(false);
+  const outline = draft.model.outline();
+  if (!outline) {
+    return draft.isChecking() ? (
+      <div className="run-outline run-outline-coming" aria-hidden />
+    ) : null;
+  }
+  const target = draft.model.report()?.target;
+  return (
+    <div className="run-outline">
+      <p>
+        {outline.summary}{" "}
+        {target ? (
+          <button type="button" aria-expanded={detailed} onClick={() => setDetailed(!detailed)}>
+            {detailed ? HIDE_DETAILS : DETAILS}
+          </button>
+        ) : null}
+      </p>
+      {target && detailed ? <Details target={target} /> : null}
+      <RouteRail stops={outline.stops} />
+    </div>
+  );
+}
+
+function Details({ target }: { target: RunTarget }) {
+  const kept = target.protected_paths ?? [];
+  return (
+    <dl>
+      <dt>Writes</dt>
+      <dd>{writes(target)}</dd>
+      {kept.length > 0 ? (
+        <>
+          <dt>Protected</dt>
+          <dd>{kept.join(", ")}</dd>
+        </>
+      ) : null}
+      <dt>Repository</dt>
+      <dd title={target.repository_id}>{repositoryName(target)}</dd>
+    </dl>
+  );
+}
+
+function writes({ writable_paths: paths, dynamic_scope: dynamic }: RunTarget): string {
+  if (paths.length === 0) return dynamic ? "Selected at runtime" : "Nothing";
+  const named = paths.includes("**") ? "Any file in its worktree" : paths.join(", ");
+  return dynamic ? `${named} + runtime paths` : named;
+}

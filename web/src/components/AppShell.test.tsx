@@ -9,6 +9,7 @@ import {
   RouterProvider,
 } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { use } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DecisionDeskPage } from "../features/decision/DecisionDeskPage";
 import { InboxPage } from "../features/inbox/InboxPage";
@@ -23,6 +24,7 @@ import type { DaemonStatusView, InitializeResult } from "../protocol/generated";
 import { PROTOCOL_VERSION } from "../protocol/generated";
 import { RealtimeProvider } from "../protocol/queries";
 import { AppShell } from "./AppShell";
+import { ProjectChoicesContext } from "./projectChoices";
 
 class IdleMockWebSocket {
   static readonly CONNECTING = 0;
@@ -47,6 +49,12 @@ afterEach(() => {
   window.localStorage.clear();
 });
 
+/** A page that offers the projects of the shell's switcher too. */
+function OfferedProjects() {
+  const { offered } = use(ProjectChoicesContext);
+  return offered.map(({ name, path }) => <p key={name}>{`${name ?? "its own"} at ${path}`}</p>);
+}
+
 function renderAppShell(queryClient: QueryClient, initialPath = "/inbox", inbox = false) {
   (globalThis as unknown as { WebSocket: typeof IdleMockWebSocket }).WebSocket = IdleMockWebSocket;
 
@@ -60,7 +68,15 @@ function renderAppShell(queryClient: QueryClient, initialPath = "/inbox", inbox 
   const inboxRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: "/inbox",
-    component: () => (inbox ? <InboxPage /> : <div>Inbox workspace body</div>),
+    component: () =>
+      inbox ? (
+        <InboxPage />
+      ) : (
+        <div>
+          <p>Inbox workspace body</p>
+          <OfferedProjects />
+        </div>
+      ),
   });
   const daemonRoute = createRoute({
     getParentRoute: () => rootRoute,
@@ -346,7 +362,9 @@ describe("AppShell maintenance gating and auth retry", () => {
     const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "project.list") {
-        return { items: ["payments-api=/repos/payments", "billing-ui=/repos/billing"] } as never;
+        return {
+          items: ["default=/repos/home", "payments-api=/repos/payments", "billing-ui="],
+        } as never;
       }
       if (method === "run.list") return { items: [] } as never;
       return {} as never;
@@ -374,6 +392,11 @@ describe("AppShell maintenance gating and auth retry", () => {
     expect(mobileNav.querySelector("button")?.textContent).toBe("More");
 
     const switcher = await screen.findByLabelText("Active project");
+    expect(screen.getAllByText(/ at /).map((project) => project.textContent)).toEqual([
+      "its own at /repos/home",
+      "payments-api at /repos/payments",
+      "billing-ui at null",
+    ]);
     fireEvent.change(switcher, { target: { value: "payments-api" } });
 
     await waitFor(() => {
@@ -485,7 +508,7 @@ describe("AppShell maintenance gating and auth retry", () => {
     expect(screen.queryByText("Someone else's task")).toBeNull();
     expect(screen.queryByText("Unrelated request")).toBeNull();
     expect(screen.getByText("2 cases need your attention")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "New run" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "New run" })).toBeTruthy();
     expect(await screen.findByText("Ready to release?")).toBeTruthy();
     expect(
       screen.getByRole("list", { name: "Workflow progress" }).querySelector('[aria-current="step"]')
@@ -508,7 +531,7 @@ describe("AppShell maintenance gating and auth retry", () => {
     expect(screen.queryByText("Ship this change")).toBeNull();
     expect(screen.queryByRole("link", { name: /Review changes/ })).toBeNull();
     expect(screen.getByRole("link", { name: "Inspect" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "New run" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "New run" })).toBeNull();
     expect(screen.queryByText("Review other")).toBeNull();
   });
 

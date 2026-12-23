@@ -3,10 +3,16 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import { ErrorBanner } from "../../components/StateNotice";
 import { Button } from "../../components/ui";
+import { GrowingText, WritingBox } from "../../components/WritingBox";
 import type { RunView, VoiceMessage } from "../../protocol/generated";
 import { useRunMutations, useVoiceMessages } from "../../protocol/queries";
-
+import { MESSAGE_FIELD } from "./runPage";
+import { nextAgent, onlyRunner } from "./runView";
 import { callKey, conversationBlocks, ToolGroup } from "./ToolActivity";
+import "./RunConversation.css";
+
+/** The draft written before the run has a session to send it to. */
+const FIRST_SESSION = "";
 
 type Outgoing = {
   session: string;
@@ -75,12 +81,14 @@ export function RunConversation({
       ...active.map((s) => s.id),
       ...(target ? [target] : []),
       ...messages.map((m) => m.session_id),
-      ...Object.keys(drafts),
+      ...Object.keys(drafts).filter((id) => id !== FIRST_SESSION),
       ...outgoing.map((m) => m.session),
     ]),
   ];
-  const selected = target ?? sessionIds[0] ?? "";
+  const selected = target ?? sessionIds[0] ?? FIRST_SESSION;
+  const awaited = selected === FIRST_SESSION ? nextAgent(run) : undefined;
   const session = run.sessions.find((s) => s.id === selected);
+  const runner = session?.runner ?? (awaited && onlyRunner(awaited));
   const frames = messages.filter((m) => m.session_id === selected).sort((a, b) => a.seq - b.seq);
   const latest = frames.at(-1);
   const canSend =
@@ -90,7 +98,8 @@ export function RunConversation({
     run.status !== "stopped" &&
     run.status !== "closed" &&
     run.status !== "finished";
-  const text = drafts[selected] ?? "";
+  const text = drafts[selected] ?? drafts[FIRST_SESSION] ?? "";
+  const writes = canSend || text !== "" || (awaited !== undefined && canRun);
   const pending = outgoing.some((m) => m.session === selected && m.state === "Sending");
   const thread = outgoing.filter((m) => m.session === selected);
   const last = thread.at(-1);
@@ -105,9 +114,14 @@ export function RunConversation({
     tail.current = true;
     setUnread(0);
   };
-  // Keep a session pinned even if it disappears between updates. Never move a draft to a sibling.
+  // Keep a session pinned even if it disappears between updates. Never move a draft to a sibling:
+  // only what was written before the first session goes to it, as it comes.
   useEffect(() => {
-    if (shown && selected && !target) setTarget(selected);
+    if (!shown || !selected || target) return;
+    setTarget(selected);
+    setDrafts(({ [FIRST_SESSION]: early, ...prev }) =>
+      early === undefined ? prev : { [selected]: early, ...prev },
+    );
   }, [shown, selected, target]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: a streaming turn grows without changing the number of rows
   useLayoutEffect(() => {
@@ -190,7 +204,7 @@ export function RunConversation({
       : run.status === "stopped"
         ? "This run is stopped."
         : "No agent is live on this run.";
-  if (!selected)
+  if (!selected && !awaited)
     return (
       <div className="py-6">
         <p className="font-semibold">{empty}</p>
@@ -203,30 +217,42 @@ export function RunConversation({
       </div>
     );
   return (
-    <section aria-label="Conversation" className="max-w-3xl mx-auto space-y-3">
-      <div className="flex items-center justify-between gap-2 flex-wrap">
-        <select
-          aria-label="Conversation and recipient"
-          className="min-h-11 min-w-0 max-w-full rounded-md border border-border-default px-2 font-medium text-label bg-surface-base"
-          value={selected}
-          onChange={(e) => changeSession(e.target.value)}
-        >
-          {sessionIds.map((id) => {
-            const s = run.sessions.find((item) => item.id === id);
-            return (
-              <option key={id} value={id}>
-                {s ? `${s.runner} · ${s.node} · visit ${s.visit} · ${id.slice(-6)}` : id}
-                {s?.active && !s.parked ? "" : " · history"}
-                {drafts[id] ? " · draft" : ""}
-              </option>
-            );
-          })}
-        </select>
+    <section
+      aria-label="Conversation"
+      className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-3"
+    >
+      {/* The same rows before and after the first session, so it moves nothing as it comes. */}
+      <div className="flex flex-col items-start gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+        {selected ? (
+          <select
+            aria-label="Conversation and recipient"
+            className="min-h-11 min-w-0 max-w-full rounded-md border border-border-default px-2 font-medium text-label bg-surface-base"
+            value={selected}
+            onChange={(e) => changeSession(e.target.value)}
+          >
+            {sessionIds.map((id) => {
+              const s = run.sessions.find((item) => item.id === id);
+              return (
+                <option key={id} value={id}>
+                  {s ? `${s.runner} · ${s.node} · visit ${s.visit} · ${id.slice(-6)}` : id}
+                  {s?.active && !s.parked ? "" : " · history"}
+                  {drafts[id] ? " · draft" : ""}
+                </option>
+              );
+            })}
+          </select>
+        ) : (
+          <p className="flex min-h-11 items-center gap-2 font-medium text-label text-ink-primary">
+            <Bot aria-hidden className="size-4" />
+            {runner ? `${runner} · ` : null}
+            {awaited?.label}
+          </p>
+        )}
         <span className="text-caption text-ink-muted">
           {active.length} live · Recent activity only
         </span>
       </div>
-      <div className="relative">
+      <div className="relative flex flex-col" data-writes={writes}>
         <div
           ref={scroller}
           role="log"
@@ -239,11 +265,11 @@ export function RunConversation({
               setUnread(0);
             }
           }}
-          className="max-h-[clamp(10rem,calc(100dvh-30rem),40rem)] sm:max-h-[clamp(12rem,calc(100dvh-27rem),45rem)] overflow-y-auto overscroll-contain text-body space-y-3 py-2 pr-2"
+          className="conversation-log overflow-y-auto overscroll-contain text-body space-y-3 py-2 pr-2"
         >
           {!frames.length && !thread.length && (
             <p className="text-ink-muted">
-              {session?.active
+              {session?.active || awaited
                 ? "Waiting for the first update from this agent."
                 : "No recent messages for this session."}
             </p>
@@ -299,47 +325,48 @@ export function RunConversation({
           </Button>
         )}
       </div>
-      {canSend || text ? (
-        <form
-          className="rounded-xl border border-border-default focus-within:border-border-focus bg-surface-base p-2.5"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void send(text);
-          }}
-        >
-          <textarea
-            aria-label="Message to agent"
-            placeholder={`Message ${session?.runner ?? "agent"}…`}
-            className="w-full bg-transparent p-1 text-body resize-y"
-            rows={2}
-            value={text}
-            onKeyDown={(e) => {
-              if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.nativeEvent.isComposing)
-                e.currentTarget.form?.requestSubmit();
+      {writes ? (
+        <WritingBox label="Message">
+          <form
+            className="message-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void send(text);
             }}
-            onChange={(e) => {
-              const value = e.target.value;
-              setTarget(selected);
-              setDrafts((prev) => ({ ...prev, [selected]: value }));
-            }}
-          />
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-caption text-ink-muted">
-              To {session?.node ?? selected} · {session?.runner} · {selected.slice(-6)}
-            </span>
-            <Button
-              variant="primary"
-              className="min-h-11"
-              type="submit"
-              disabled={!canSend || pending || !connected || !text.trim()}
-            >
-              {pending ? "Sending…" : "Send"}
-              <ArrowUp className="size-4" />
-            </Button>
-          </div>
-        </form>
+          >
+            <GrowingText
+              id={MESSAGE_FIELD}
+              aria-label="Message to agent"
+              placeholder={`Message ${runner ?? "agent"}…`}
+              value={text}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.nativeEvent.isComposing)
+                  e.currentTarget.form?.requestSubmit();
+              }}
+              onChange={(e) => {
+                const value = e.target.value;
+                if (selected) setTarget(selected);
+                setDrafts((prev) => ({ ...prev, [selected]: value }));
+              }}
+            />
+            <div className="message-foot">
+              <span>
+                To {session?.node ?? awaited?.label ?? selected}
+                {runner ? ` · ${runner}` : null}
+              </span>
+              <Button
+                variant="primary"
+                type="submit"
+                disabled={!canSend || pending || !connected || !text.trim()}
+              >
+                {pending ? "Sending…" : "Send"}
+                <ArrowUp className="size-4" />
+              </Button>
+            </div>
+          </form>
+        </WritingBox>
       ) : null}
-      {!canSend || !connected ? (
+      {(!canSend && !(awaited && canRun)) || !connected ? (
         <p role="status" className="text-label text-ink-muted">
           {!connected
             ? "Disconnected. Wait for reconnection before sending."

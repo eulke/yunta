@@ -22,6 +22,13 @@ function formatReadContext(target: RunTargetDetails): string | null {
   return target.read_mode ? `${parts.join(" · ")} (${target.read_mode})` : parts.join(" · ");
 }
 
+/** What people call the repository a run works in: its address, or part of its id when it has none. */
+export function repositoryName(target: RunTargetDetails): string {
+  return (
+    target.repository || `Local · ${target.repository_id.replace(/^sha256:/, "").slice(0, 12)}`
+  );
+}
+
 export function RunTarget({
   target,
   project,
@@ -60,8 +67,7 @@ export function RunTarget({
             <GitFork aria-hidden className="h-3.5 w-3.5 shrink-0" />
             <span className="sr-only">Repository</span>
             <span className="break-all font-mono" title={details.repository_id}>
-              {details.repository ||
-                `Local · ${details.repository_id.replace(/^sha256:/, "").slice(0, 12)}`}
+              {repositoryName(details)}
             </span>
           </span>
         ) : null}

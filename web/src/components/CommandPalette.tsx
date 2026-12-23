@@ -12,13 +12,14 @@ import { deliveryTabs, preferences, primary, systemLinks, workspaceLinks } from 
 export function CommandPalette({
   open,
   onOpenChange,
-  onOpenStartRun,
+  mayStartRun,
   available,
 }: {
   open: boolean;
   available: boolean;
   onOpenChange: (open: boolean) => void;
-  onOpenStartRun?: () => void;
+  /** Whether the person may start a run in the project selected. */
+  mayStartRun: boolean;
 }) {
   const navigate = useNavigate();
   const { activeProject, activeWorkspace } = useActiveProject();
@@ -144,11 +145,11 @@ export function CommandPalette({
                 heading="Actions"
                 className="[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-caption [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-ink-muted"
               >
-                {onOpenStartRun && available ? (
+                {mayStartRun && available ? (
                   <PaletteItem
                     onSelect={() => {
                       onOpenChange(false);
-                      onOpenStartRun();
+                      void navigate({ to: "/new" });
                     }}
                     icon={<Play className="h-4 w-4" />}
                   >

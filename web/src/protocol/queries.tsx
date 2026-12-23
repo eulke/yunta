@@ -1,6 +1,5 @@
 import {
   focusManager,
-  keepPreviousData,
   onlineManager,
   useMutation,
   useQueries,
@@ -59,7 +58,6 @@ import type {
   RunPruneParams,
   RunRequest,
   RunResumeParams,
-  RunStartParams,
   RunView,
   SessionMessageParams,
   SubscriptionEvent,
@@ -102,6 +100,8 @@ export const queryKeys = {
       ? (["workflowGraph", { workflow, runId, project }] as const)
       : (["workflowGraph", { workflow, runId }] as const),
   projects: ["projects"] as const,
+  /** Under `projects`, so what refreshes the list refreshes the one read whole. */
+  project: (name?: string | null) => ["projects", "whole", name ?? null] as const,
   organizations: ["organizations"] as const,
   teams: ["teams"] as const,
   workspaces: ["workspaces"] as const,
@@ -165,11 +165,6 @@ export const queryKeys = {
       : (["knowledgeDoc", sourceId, path, startLine ?? 1, maxLines ?? null] as const),
   learningProposals: ["learningProposals"] as const,
   learningSignals: ["learningSignals"] as const,
-};
-
-/** The keys of mutations a screen reads while they are in flight, wherever they were sent. */
-export const mutationKeys = {
-  startRun: ["run.start"] as const,
 };
 
 const MAX_VOICE_MESSAGES_PER_RUN = 1_000;
@@ -918,19 +913,16 @@ export function useConfig(scope?: "project" | "person", enabled = true, project?
 }
 
 /**
- * Asks whether a person can go on filling `run` in (`readiness` mode): when the asking component
- * mounts and whenever `run` changes, even to a request it asked before, since an answer is never
- * fresh. While the next answer loads, the last one stays as placeholder data, so a form keeps the
- * fields it declares. With `askOnOpen` false, mounting asks only when no answer for `run` is kept.
+ * Asks what stops `run` (`readiness` mode), each time a component that shows it mounts, since an
+ * answer is never fresh. Not the New run screen's own question, which its draft asks as a person
+ * fills the run in.
  */
-export function useRunPreflight(run: RunRequest, enabled = true, askOnOpen = true) {
+export function useRunPreflight(run: RunRequest, enabled = true) {
   return useQuery({
     queryKey: queryKeys.preflight(run),
     queryFn: () => yuntaClient.call("run.preflight", { ...run, mode: "readiness" }),
     enabled: enabled && run.workflow.length > 0,
-    refetchOnMount: askOnOpen,
     staleTime: 0,
-    placeholderData: keepPreviousData,
     retry: false,
   });
 }
@@ -1230,6 +1222,19 @@ export function useProjects(enabled = true) {
   });
 }
 
+/**
+ * One project whole: its base, its branches and what its checkout has uncommitted. Read again at
+ * every visit, since a person commits and switches branches outside the browser.
+ */
+export function useProject(name?: string | null, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.project(name),
+    queryFn: () => yuntaClient.call("project.get", name ? { name } : {}),
+    enabled,
+    staleTime: 0,
+  });
+}
+
 let workflowSourceFetchSeq = 0;
 const workflowSourceSettledSeq = new Map<string, { dataSeq: number; errorSeq: number }>();
 
@@ -1495,12 +1500,6 @@ export function useRunMutations() {
   };
 
   return {
-    startRun: useMutation({
-      mutationKey: mutationKeys.startRun,
-      mutationFn: (params: RunStartParams) =>
-        yuntaClient.call("run.start", { ...params, return_after_commit: true }),
-      onSuccess: (run) => invalidateRuns(run.id),
-    }),
     stopRun: useMutation({
       mutationFn: (params: RunActionParams) => yuntaClient.call("run.stop", params),
       onSuccess: (run) => invalidateRuns(run.id),
