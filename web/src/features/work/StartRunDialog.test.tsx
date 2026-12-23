@@ -15,12 +15,14 @@ import { ActiveProjectProvider, useActiveProject } from "../../lib/project";
 import { YuntaRpcError, yuntaClient } from "../../protocol/client";
 import {
   type DaemonStatusView,
+  type ExecutionPlan,
   type InitializeResult,
   PREFLIGHT_REFUSAL_RULE,
   PROTOCOL_VERSION,
   type PreflightIssue,
   type PreflightReport,
   type ProjectInitView,
+  type RunRequest,
   type RunView,
   type WorkflowInputView,
   type WorkflowSummaryView,
@@ -197,7 +199,178 @@ function WorkspaceScopeHarness() {
   );
 }
 
+const EXECUTION: ExecutionPlan = {
+  steps: [
+    { path: "prepare", runners: ["main"] },
+    { path: "nested/build", runners: ["main"] },
+    {
+      path: "compare",
+      runners: ["main", "restricted"],
+      locked: "This step requires multiple reviewers.",
+    },
+  ],
+  choices: [
+    {
+      name: "main",
+      provider: "claude",
+      model: "sonnet",
+      effort: "high",
+      fallback: ["backup"],
+      warning: "Quota exhausted recently.",
+    },
+    { name: "backup", provider: "codex", fallback: [] },
+    { name: "restricted", provider: "other", fallback: [], blocked: "Unavailable by policy." },
+  ],
+  truncated: false,
+};
+function providerDialog(
+  role: "admin" | "runner" = "admin",
+  plan: (params: RunRequest) => ExecutionPlan | undefined = () => EXECUTION,
+) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  vi.spyOn(yuntaClient, "initialize").mockResolvedValue({ ...ADMIN_INIT, role });
+  const call = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+    if (method === "daemon.status") return READY_STATUS as never;
+    if (method === "workflow.list") return { items: WORKFLOWS } as never;
+    if (method === "run.preflight")
+      return { ...GREEN_PREFLIGHT, execution: plan(params as RunRequest) } as never;
+    if (method === "run.start") return { id: "01JTESTRUN0000000000000001" } as never;
+    if (method === "provider.probe") throw new Error("Provider offline");
+    return {} as never;
+  });
+  const view = renderWithRouter(<StartRunDialog open onOpenChange={vi.fn()} />, client);
+  return { client, call, view };
+}
 describe("StartRunDialog", () => {
+  it("checks and launches the exact selected steps without overriding locked reviewers or defaults", async () => {
+    const { call } = providerDialog();
+    const bulk = await screen.findByLabelText("Provider for this run");
+    expect(screen.getByText("Quota exhausted recently.")).toBeTruthy();
+    expect(screen.getByText(/Fallback → codex · Automatic · backup/)).toBeTruthy();
+    expect(
+      (within(bulk).getByRole("option", { name: /Unavailable by policy/ }) as HTMLOptionElement)
+        .disabled,
+    ).toBe(true);
+    fireEvent.change(bulk, { target: { value: "backup" } });
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "run.preflight",
+        expect.objectContaining({ runners: { prepare: "backup", "nested/build": "backup" } }),
+      ),
+    );
+    fireEvent.click(screen.getByText(/Choose by step/));
+    expect(screen.queryByLabelText("Provider for compare")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Provider for prepare"), { target: { value: "" } });
+    const runnerMap = { "nested/build": "backup" };
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "run.preflight",
+        expect.objectContaining({ runners: runnerMap }),
+      ),
+    );
+    await waitFor(() => expect(startOffered()).toBe(true));
+    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "run.start",
+        expect.objectContaining({ runners: runnerMap }),
+      ),
+    );
+    expect(call).not.toHaveBeenCalledWith("config.save", expect.anything());
+    expect(call).not.toHaveBeenCalledWith("provider.probe", expect.anything());
+  });
+  it("uses one selector for an implicit provider and offers setup when the workflow has no configured runner", async () => {
+    providerDialog("admin", () => ({
+      steps: [{ path: "write", runners: ["claude"] }],
+      choices: [],
+      truncated: false,
+    }));
+    const provider = await screen.findByLabelText("Provider for write");
+    expect(provider.textContent).toContain("claude · Automatic");
+    expect(screen.getByText(/Configure runners to add another choice/)).toBeTruthy();
+    expect(screen.queryByText(/Choose by step/)).toBeNull();
+    expect(screen.queryByLabelText("Provider for this run")).toBeNull();
+  });
+  it("limits a partial plan to individual overrides and searches beyond the first page", async () => {
+    const steps = Array.from({ length: 35 }, (_, i) => ({
+      path: `nested/step-${i}`,
+      runners: ["main"],
+    }));
+    const { call } = providerDialog("admin", () => ({ ...EXECUTION, steps, truncated: true }));
+    fireEvent.click(await screen.findByText("Choose by step"));
+    expect(screen.queryByLabelText("Provider for this run")).toBeNull();
+    expect(screen.queryByLabelText("Provider for nested/step-33")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Find a step"), { target: { value: "step-33" } });
+    fireEvent.change(screen.getByLabelText("Provider for nested/step-33"), {
+      target: { value: "backup" },
+    });
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "run.preflight",
+        expect.objectContaining({ runners: { "nested/step-33": "backup" } }),
+      ),
+    );
+  });
+  it("requires a fresh confirmation before any token-spending provider test", async () => {
+    const { call } = providerDialog();
+    fireEvent.click(await screen.findByText("Check provider access"));
+    fireEvent.click(screen.getByRole("button", { name: "Check claude setup" }));
+    await screen.findByText("Provider offline");
+    expect(call).toHaveBeenCalledWith("provider.probe", { provider: "claude" });
+    fireEvent.click(screen.getByRole("button", { name: "Test with one turn" }));
+    expect(screen.getByText(/may incur a charge/)).toBeTruthy();
+    expect(call).not.toHaveBeenCalledWith(
+      "provider.probe",
+      expect.objectContaining({ turn: true }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Send one test turn" }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("provider.probe", { provider: "claude", turn: true }),
+    );
+    expect(screen.queryByRole("button", { name: "Send one test turn" })).toBeNull();
+    expect(call).not.toHaveBeenCalledWith("run.start", expect.anything());
+  });
+  it("withholds launch when a runner disappears and recovers by dropping the run-only overrides", async () => {
+    const { call } = providerDialog("runner", (request) =>
+      request.runners ? undefined : EXECUTION,
+    );
+    const bulk = await screen.findByLabelText("Provider for this run");
+    expect(screen.queryByText("Check provider access")).toBeNull();
+    expect(screen.queryByText("Configure runners")).toBeNull();
+    fireEvent.change(bulk, { target: { value: "backup" } });
+    await screen.findByText(/A step or runner is no longer available/);
+    expect(startOffered()).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Reset choices" }));
+    await waitFor(() => expect(startOffered()).toBe(true));
+    const requests = call.mock.calls.filter(([m]) => m === "run.preflight");
+    expect(requests.at(-1)?.[1]).not.toHaveProperty("runners");
+  });
+  it("keeps the request and run-only choices while the admin edits runner settings", async () => {
+    const { call, client, view } = providerDialog();
+    fireEvent.change(await screen.findByLabelText("Provider for this run"), {
+      target: { value: "backup" },
+    });
+    fireEvent.change(screen.getByLabelText(/^Request/), { target: { value: "Check this build" } });
+    fireEvent.click(screen.getByRole("button", { name: "Configure runners" }));
+    await waitFor(() => expect(view.router.state.location.pathname).toBe("/settings/project"));
+    expect(view.router.state.location.hash).toBe("runners");
+    cleanup();
+    renderWithRouter(<SetupReturn actor="alice" project={null} />, client);
+    fireEvent.click(await screen.findByRole("button", { name: "Recheck and continue" }));
+    expect(await screen.findByDisplayValue("Check this build")).toBeTruthy();
+    const bulk = await screen.findByLabelText("Provider for this run");
+    expect((bulk as HTMLSelectElement).value).toBe("backup");
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "run.preflight",
+        expect.objectContaining({
+          request: "Check this build",
+          runners: { prepare: "backup", "nested/build": "backup" },
+        }),
+      ),
+    );
+  });
+
   it("fires zero background RPCs while closed", async () => {
     const initSpy = vi.spyOn(yuntaClient, "initialize");
     const callSpy = vi.spyOn(yuntaClient, "call");
@@ -1095,16 +1268,21 @@ describe("StartRunDialog", () => {
     expect(
       screen.getByRole("button", {
         name: "Start run",
-        description: "Resolve what the report above names to start.",
+        description: "View issue · policy denied",
       }),
     ).toBe(start);
-    const reason = screen.getByText("Resolve what the report above names to start.");
+    const link = screen.getByRole("button", { name: "View issue · policy denied" });
+    const reason = document.getElementById(
+      start.getAttribute("aria-describedby") ?? "",
+    ) as HTMLElement;
     expect(reason.getAttribute("role"), "the reason is a polite live region").toBe("status");
 
     await user.keyboard("{Enter}");
     expect(screen.getByRole("dialog", { name: "Start a run" })).toBeTruthy();
     expect(callSpy).not.toHaveBeenCalledWith("run.start", expect.anything());
 
+    await user.click(link);
+    expect(document.activeElement).toBe(screen.getByRole("alert", { name: "Preflight checks" }));
     await user.type(screen.getByRole("textbox", { name: "target" }), "docs");
     expect(reason.textContent).toBe("Leave the field to check what it holds.");
     await user.tab();
@@ -1140,7 +1318,7 @@ describe("StartRunDialog", () => {
     expect(
       screen.getByRole("button", {
         name: "Start run",
-        description: "Resolve what the report above names to start.",
+        description: "View issue · policy denied",
       }),
     ).toBe(start);
   });

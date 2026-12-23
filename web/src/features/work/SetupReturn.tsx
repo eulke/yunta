@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { Button } from "../../components/ui";
-import type { RunView } from "../../protocol/generated";
+import type { RunRequest, RunView } from "../../protocol/generated";
 import { queryKeys, runDestination } from "../../protocol/queries";
 import { requestFor, type StartDraft } from "./startRunForm";
 
@@ -12,6 +12,7 @@ const StartRunDialog = lazy(async () => ({
 export type SetupDraft = {
   workflow: string;
   draft: StartDraft;
+  runners?: RunRequest["runners"];
   askAlways: boolean;
   correction: RunView | undefined;
   optional: Record<string, boolean>;
@@ -22,6 +23,18 @@ export function setupKey(
   workspace: string | null = null,
 ) {
   return ["pendingRunSetup", actor, workspace, project ?? null] as const;
+}
+
+const settingsDraftKey = ["activeSettingsDraft"] as const;
+export function usePendingSettingsGuard(dirty: boolean) {
+  const client = useQueryClient();
+  useEffect(() => {
+    if (!dirty) return;
+    client.setQueryData(settingsDraftKey, true);
+    return () => {
+      client.setQueryData(settingsDraftKey, false);
+    };
+  }, [dirty, client]);
 }
 
 export function SetupReturn({
@@ -41,6 +54,11 @@ export function SetupReturn({
     queryFn: async () => null,
     gcTime: Infinity,
   });
+  const { data: editing } = useQuery({
+    queryKey: settingsDraftKey,
+    enabled: false,
+    queryFn: async () => false,
+  });
   const [open, setOpen] = useState(false);
   if (!data) return null;
   const resume = () => {
@@ -54,6 +72,7 @@ export function SetupReturn({
           data.workflow,
           destination.activeProject,
           destination.activeWorkspace,
+          data.runners,
         ),
       ),
       refetchType: "none",
@@ -68,7 +87,12 @@ export function SetupReturn({
       <span className="[overflow-wrap:anywhere]">
         Setup paused · {data.workflow || "Choose a workflow"}
       </span>
-      <Button size="sm" variant="secondary" onClick={resume}>
+      {editing ? (
+        <span className="text-tone-warning-fg" role="status">
+          Save or discard your settings changes before continuing.
+        </span>
+      ) : null}
+      <Button size="sm" variant="secondary" disabled={editing} onClick={resume}>
         Recheck and continue
       </Button>
       <Button size="sm" variant="ghost" onClick={() => client.setQueryData(key, null)}>

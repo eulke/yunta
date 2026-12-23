@@ -483,13 +483,60 @@ test.describe("Live Yunta Web Workspace", () => {
     expect(pageErrors).toEqual([]);
   });
 
-  test("Settings project CAS save persists edited YAML cleanly across reload", async ({
+  test("preview providers, pause to configure runners and continue the same run without launching it", async ({
     page,
   }, testInfo) => {
-    test.skip(
-      !BEARER_TOKEN || testInfo.project.name !== "chromium-desktop",
-      "Desktop Settings CAS live mutation test",
-    );
+    test.skip(!BEARER_TOKEN || !YUNTA_E2E_REPO, "Requires a seeded daemon");
+    const token = await mintFreshWebToken();
+    await page.goto(`${BASE_URL}/inbox?t=${encodeURIComponent(token)}`, {
+      waitUntil: "networkidle",
+    });
+    await page.getByRole("button", { name: "New run", exact: true }).first().click();
+    const setup = page.getByRole("dialog", { name: "Start a run" });
+    await setup.getByLabel("Workflow", { exact: true }).selectOption("e2e-provider");
+    const provider = setup.getByLabel("Provider for write");
+    await expect(provider).toHaveValue("");
+    const plan = setup.getByRole("region", { name: "Run providers" });
+    await expect(provider.locator("option:checked")).toContainText("claude · sonnet · builder");
+    await provider.selectOption("alternate");
+    await expect(setup.getByText("Checking workflow readiness…")).toHaveCount(0);
+    await expect(provider.locator("option:checked")).toContainText("codex · Automatic · alternate");
+    await setup.getByLabel(/^Request/).fill("Keep my pending request");
+    await plan.getByRole("button", { name: "Configure runners" }).click();
+    await expect(page.getByRole("heading", { name: "Runners", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: /builder.*claude/ }).click();
+    await expect(page.getByLabel("Model", { exact: true })).toHaveValue("sonnet");
+    await maybeShot(page, testInfo.project.name, "settings-runners");
+    await page.getByLabel("Model", { exact: true }).fill("opus");
+    await expect(page.getByRole("button", { name: "Recheck and continue" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
+    await page.getByRole("button", { name: "Discard", exact: true }).click();
+    await page.getByRole("button", { name: "Discard changes", exact: true }).click();
+    await page.getByLabel("Model", { exact: true }).waitFor({ state: "hidden" });
+    await expect(page.getByRole("button", { name: /builder.*claude.*sonnet/ })).toBeVisible();
+    await page.getByRole("button", { name: "Recheck and continue" }).click();
+    await expect(setup.getByLabel(/^Request/)).toHaveValue("Keep my pending request");
+    await expect(provider).toHaveValue("alternate");
+    await expect(plan.getByText("Choose by step")).toHaveCount(0);
+    await expect(setup.getByText("Checking workflow readiness…")).toHaveCount(0);
+    await provider.scrollIntoViewIfNeeded();
+    await maybeShot(page, testInfo.project.name, "provider-selection");
+    const issues = setup.getByRole("alert", { name: "Preflight checks" });
+    if (await issues.isVisible()) {
+      await setup.getByRole("status").getByRole("button").click();
+      await expect(issues).toBeFocused();
+    }
+    await provider.selectOption("");
+    await expect(provider).toHaveValue("");
+    await expect(setup.getByText("Checking workflow readiness…")).toHaveCount(0);
+    await expect(provider.locator("option:checked")).toContainText("claude · sonnet · builder");
+    expect(await setup.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  });
+
+  test("Settings project CAS save persists fields and Advanced YAML together across reload", async ({
+    page,
+  }, testInfo) => {
+    test.skip(!BEARER_TOKEN || !YUNTA_E2E_REPO, "Settings CAS live mutation test");
 
     const consoleErrors: string[] = [];
     const pageErrors: string[] = [];
@@ -503,14 +550,25 @@ test.describe("Live Yunta Web Workspace", () => {
       waitUntil: "networkidle",
     });
 
+    await page.getByRole("button", { name: "Advanced YAML" }).click();
     const editor = page.getByLabel("project configuration YAML");
     await expect(editor).toBeVisible();
     const current = await editor.inputValue();
-    const updated = `${current.trimEnd()}\n# e2e-settings-cas-saved\n`;
+    const marker = `# e2e-settings-cas-saved-${testInfo.project.name}`;
+    const updated = `${current.trimEnd()}\n${marker}\n`;
     await editor.fill(updated);
+    await page.getByRole("button", { name: "Fields", exact: true }).click();
+    await expect(page.getByLabel("Configuration category")).toBeAttached();
+    if (await page.getByLabel("Configuration category").isVisible())
+      await page.getByLabel("Configuration category").selectOption("Workspace");
+    else await page.getByRole("button", { name: "Workspace", exact: true }).click();
+    const template = `yunta/${"$"}{workflow.name}/${"$"}{run.short_id}`;
+    await page.getByLabel("Branch template", { exact: true }).fill(template);
+    await expect(page.getByText("Resolved branch", { exact: true })).toBeVisible();
+    await maybeShot(page, testInfo.project.name, "workspace-naming");
 
     await page.getByRole("button", { name: "Preview diff" }).click();
-    await expect(page.getByText("# e2e-settings-cas-saved").first()).toBeVisible();
+    await expect(page.getByText(marker).first()).toBeVisible();
 
     await page.getByRole("button", { name: "Save" }).click();
     await expect(page.getByRole("status").filter({ hasText: /configuration saved/i })).toBeVisible({
@@ -518,6 +576,12 @@ test.describe("Live Yunta Web Workspace", () => {
     });
 
     await page.reload({ waitUntil: "networkidle" });
+    await expect(page.getByLabel("Configuration category")).toBeAttached();
+    if (await page.getByLabel("Configuration category").isVisible())
+      await page.getByLabel("Configuration category").selectOption("Workspace");
+    else await page.getByRole("button", { name: "Workspace", exact: true }).click();
+    await expect(page.getByLabel("Branch template", { exact: true })).toHaveValue(template);
+    await page.getByRole("button", { name: "Advanced YAML" }).click();
     await expect(page.getByLabel("project configuration YAML")).toHaveValue(
       /# e2e-settings-cas-saved/,
     );

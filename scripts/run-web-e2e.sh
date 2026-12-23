@@ -60,6 +60,22 @@ project:
   base: main
 limits:
   visits: 3
+runners:
+  builder: { provider: claude, model: sonnet }
+  alternate: { provider: codex }
+EOF
+cat > "$REPO_DIR/.yunta/workflows/e2e-provider.yaml" <<'EOF'
+version: 1
+description: Preview a provider choice
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  write:
+    kind: agent
+    prompt: Summarize the repository
+    outputs:
+      summary: text
 EOF
 cat > "$REPO_DIR/.yunta/workflows/e2e-cap.yaml" <<'EOF'
 version: 1

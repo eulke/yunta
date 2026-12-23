@@ -1413,6 +1413,8 @@ export function useSettingsMutations() {
       onSuccess: () => {
         void qc.invalidateQueries({ queryKey: ["config"] });
         void qc.invalidateQueries({ queryKey: queryKeys.metricsSummary });
+        void qc.invalidateQueries({ queryKey: queryKeys.providers });
+        void qc.invalidateQueries({ queryKey: queryKeys.providerModels });
         void qc.invalidateQueries({ queryKey: ["migrationPlan"] });
         void qc.invalidateQueries({ queryKey: ["preflight"] });
       },

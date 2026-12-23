@@ -1,4 +1,4 @@
-import { Link, useNavigate } from "@tanstack/react-router";
+import { Link, useBlocker, useNavigate } from "@tanstack/react-router";
 import {
   AlertTriangle,
   Check,
@@ -23,7 +23,12 @@ import { formatTokens } from "../../lib/format";
 import { type HighlightedToken, highlightCodeLines } from "../../lib/highlighter";
 import { useActiveProject, useProjectSwitchGuard } from "../../lib/project";
 import { type DensityPreference, type ThemePreference, useTheme } from "../../lib/theme";
-import { extractConflictFoundSha, hasMinimumRole, isConflictError } from "../../protocol/client";
+import {
+  extractConflictFoundSha,
+  hasMinimumRole,
+  isConflictError,
+  YuntaRpcError,
+} from "../../protocol/client";
 import type {
   AdoptionLevel,
   Config,
@@ -45,6 +50,9 @@ import {
   useSettingsMutations,
 } from "../../protocol/queries";
 import { OrganizationsAndTeamsSection } from "../organizations/OrganizationsAndTeamsSection";
+import { usePendingSettingsGuard } from "../work/SetupReturn";
+import { SettingsFields } from "./SettingsFields";
+import { useSettingsForm } from "./useSettingsForm";
 import { computeLineDiff, type DiffPreviewLine } from "./yamlDiff";
 
 export type SettingsScope = "person" | "project" | "organization";
@@ -203,7 +211,8 @@ function MigrationPreviewBlock({ preview }: { preview: string }) {
   );
 }
 
-function ConfigYamlEditorCard({
+function ConfigurationEditor({
+  effectiveConfig,
   scope,
   project,
   title,
@@ -213,6 +222,7 @@ function ConfigYamlEditorCard({
   onDirtyChange,
 }: {
   scope: "person" | "project";
+  effectiveConfig: Config | null;
   project: string | null;
   title: string;
   description: string;
@@ -256,6 +266,24 @@ function ConfigYamlEditorCard({
   const [conflictActive, setConflictActive] = useState(false);
   const [overwriteConfirmOpen, setOverwriteConfirmOpen] = useState(false);
 
+  const [advanced, setAdvanced] = useState(false);
+  const [discardOpen, setDiscardOpen] = useState(false);
+  const { form, values, pending, issue, change, reset } = useSettingsForm(
+    scope,
+    effectiveProject,
+    draft,
+    setDraft,
+    Boolean(initializedFor && !advanced && workspaceReady),
+  );
+  const busy =
+    mutations.saveConfig.isPending ||
+    initProjectMutation.isPending ||
+    applyMigrationMutation.isPending;
+  const changed = () => {
+    setSavedNotice(null);
+    mutations.checkConfig.reset();
+    mutations.saveConfig.reset();
+  };
   const loadKey = `${scope}:${effectiveProject ?? "default"}:${savedRevision ?? "absent"}:${savedSource.length}`;
   useEffect(() => {
     if (!sourceView || initializedFor === loadKey) return;
@@ -268,7 +296,7 @@ function ConfigYamlEditorCard({
     const sameTarget = Boolean(
       initializedFor?.startsWith(`${scope}:${effectiveProject ?? "default"}:`),
     );
-    const hasLocalEdits = sameTarget && draft !== loadedSource;
+    const hasLocalEdits = sameTarget && (pending || draft !== loadedSource);
     if (hasLocalEdits) {
       setConflictActive(true);
       setConflictSha(savedRevision);
@@ -293,9 +321,10 @@ function ConfigYamlEditorCard({
     draft,
     loadedSource,
     conflictActive,
+    pending,
   ]);
 
-  const isDirty = sourceView !== null && draft !== loadedSource;
+  const isDirty = initializedFor !== null && (pending || draft !== loadedSource);
   const latestDraftRef = useRef(draft);
   latestDraftRef.current = draft;
   useEffect(() => {
@@ -304,6 +333,7 @@ function ConfigYamlEditorCard({
   }, [isDirty, onDirtyChange]);
 
   const performSave = (expected: ExpectedRevision) => {
+    if (!canEdit || busy || pending) return;
     setSavedNotice(null);
     const savingText = draft;
     mutations.saveConfig.mutate(
@@ -327,6 +357,7 @@ function ConfigYamlEditorCard({
           if (isConflictError(err)) {
             setConflictActive(true);
             setConflictSha(extractConflictFoundSha(err));
+            void configQuery.refetch();
           }
         },
       },
@@ -389,8 +420,21 @@ function ConfigYamlEditorCard({
     );
   };
 
+  if (
+    configQuery.error instanceof YuntaRpcError &&
+    configQuery.error.rule === "remote_person_config_forbidden"
+  )
+    return (
+      <section className="space-y-2 rounded-lg border border-border-subtle p-4 text-label text-ink-body">
+        <h2 className="text-title3 text-ink-primary">Personal configuration stays on the host</h2>
+        <p>
+          Open Yunta locally with <code>yunta open</code> to edit personal settings. For this
+          repository, choose Project.
+        </p>
+      </section>
+    );
   return (
-    <section className="space-y-4 border-t border-border-subtle pt-5">
+    <section className="min-w-0 space-y-4 border-t border-border-subtle pt-5 [overflow-wrap:anywhere]">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <div className="flex items-center gap-2">
@@ -404,14 +448,39 @@ function ConfigYamlEditorCard({
               <span className="font-mono text-caption text-ink-muted">not created yet</span>
             )}
           </div>
-          <p className="mt-0.5 text-body text-ink-muted">{description}</p>
+          <p className="mt-0.5 text-label text-ink-muted">{description}</p>
         </div>
-
+        <div className="inline-flex gap-1 rounded-lg border border-border-subtle bg-surface-canvas p-1">
+          <Button
+            size="sm"
+            variant={advanced ? "ghost" : "secondary"}
+            aria-pressed={!advanced}
+            onClick={() => setAdvanced(false)}
+          >
+            Fields
+          </Button>
+          <Button
+            size="sm"
+            variant={advanced ? "secondary" : "ghost"}
+            aria-pressed={advanced}
+            disabled={pending}
+            onClick={() => setAdvanced(true)}
+          >
+            Advanced YAML
+          </Button>
+        </div>
+      </div>
+      <div className="sticky top-0 z-10 space-y-1 border-b border-border-subtle bg-surface-base py-2">
         <div className="flex flex-wrap items-center gap-2">
+          {isDirty ? (
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => setDiscardOpen(true)}>
+              Discard
+            </Button>
+          ) : null}
           <Button
             variant="secondary"
             size="sm"
-            disabled={!isDirty}
+            disabled={!isDirty || pending}
             onClick={() => setShowDiff((prev) => !prev)}
           >
             <Eye className="h-3.5 w-3.5" />
@@ -420,7 +489,7 @@ function ConfigYamlEditorCard({
           <Button
             variant="secondary"
             size="sm"
-            disabled={mutations.checkConfig.isPending}
+            disabled={mutations.checkConfig.isPending || pending || !initializedFor}
             onClick={() =>
               mutations.checkConfig.mutate({
                 scope,
@@ -437,9 +506,10 @@ function ConfigYamlEditorCard({
               size="sm"
               disabled={
                 !isDirty ||
+                busy ||
+                pending ||
                 conflictActive ||
-                (awaitingSavedRevision && configQuery.isFetching) ||
-                mutations.saveConfig.isPending
+                (awaitingSavedRevision && configQuery.isFetching)
               }
               onClick={() =>
                 performSave(
@@ -454,8 +524,45 @@ function ConfigYamlEditorCard({
             </Button>
           ) : null}
         </div>
+        {pending && !issue ? (
+          <p role="status" className="text-caption text-ink-muted">
+            Checking changes…
+          </p>
+        ) : null}
+        {pending && issue ? (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center gap-2 text-label text-tone-danger-fg"
+          >
+            <p>{issue} Fix this value before saving or switching to YAML.</p>
+            <Button size="sm" onClick={reset}>
+              Undo pending edits
+            </Button>
+          </div>
+        ) : null}
       </div>
-
+      <ConfirmModal
+        open={discardOpen}
+        onOpenChange={setDiscardOpen}
+        title="Discard configuration changes?"
+        description="This restores the last saved values for this scope."
+        confirmLabel="Discard changes"
+        busy={configQuery.isFetching}
+        confirmTone="danger"
+        onConfirm={() => {
+          reset();
+          changed();
+          setShowDiff(false);
+          setDiscardOpen(false);
+          setDraft(savedSource);
+          setLoadedSource(savedSource);
+          setLoadedRevision(savedRevision);
+          setInitializedFor(loadKey);
+          setConflictActive(false);
+          setConflictSha(null);
+          if (conflictActive) void configQuery.refetch();
+        }}
+      />
       {!canEdit ? (
         <div className="flex items-center gap-2 text-caption text-tone-info-fg">
           <Lock className="h-3.5 w-3.5 shrink-0" />
@@ -614,7 +721,7 @@ function ConfigYamlEditorCard({
                   {item.preview ? <MigrationPreviewBlock preview={item.preview} /> : null}
                   {canEdit && isDirty ? (
                     <p className="text-caption text-tone-warning-fg">
-                      Save or discard your unsaved YAML edits before applying this migration.
+                      Save or discard your changes before applying this migration.
                     </p>
                   ) : null}
                   {!canEdit ? (
@@ -660,10 +767,7 @@ function ConfigYamlEditorCard({
                   variant="secondary"
                   size="sm"
                   onClick={() => {
-                    setConflictActive(false);
-                    setConflictSha(null);
-                    setInitializedFor(null);
-                    void configQuery.refetch();
+                    setDiscardOpen(true);
                   }}
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
@@ -673,7 +777,7 @@ function ConfigYamlEditorCard({
                   <Button
                     variant="primary"
                     size="sm"
-                    disabled={mutations.saveConfig.isPending}
+                    disabled={busy || pending}
                     onClick={() => {
                       mutations.saveConfig.reset();
                       setOverwriteConfirmOpen(true);
@@ -716,23 +820,58 @@ function ConfigYamlEditorCard({
             )
           ) : null}
 
-          <label className="block">
-            <span className="sr-only">{title} YAML</span>
-            <textarea
-              aria-label={`${scope} configuration YAML`}
-              value={draft}
-              readOnly={!canEdit}
-              onChange={(e) => {
-                setDraft(e.target.value);
-                setSavedNotice(null);
+          {advanced ? (
+            <label className="block">
+              <span className="sr-only">{title} YAML</span>
+              <textarea
+                aria-label={`${scope} configuration YAML`}
+                value={draft}
+                readOnly={!canEdit || busy}
+                onChange={(e) => {
+                  setDraft(e.target.value);
+                  changed();
+                }}
+                rows={14}
+                spellCheck={false}
+                className="w-full rounded-sm border border-border-default bg-surface-base p-3 font-mono text-code text-ink-primary focus:border-border-focus focus:outline-none"
+              />
+            </label>
+          ) : form ? (
+            <SettingsFields
+              fields={form.fields}
+              values={values}
+              effective={effectiveConfig}
+              personal={scope === "person"}
+              canEdit={canEdit && !busy}
+              change={(...edits) => {
+                if (canEdit && !busy) {
+                  changed();
+                  change(...edits);
+                }
               }}
-              rows={14}
-              spellCheck={false}
-              className="w-full rounded-sm border border-border-default bg-surface-base p-3 font-mono text-code text-ink-primary focus:border-border-focus focus:outline-none"
+              workspacePreview={(branch, worktree) => (
+                <WorkspaceNamingPreviewSection
+                  branchTemplate={branch ?? DEFAULT_BRANCH_TEMPLATE}
+                  worktreeTemplate={worktree ?? DEFAULT_WORKTREE_TEMPLATE}
+                  workspaceReady={workspaceReady}
+                />
+              )}
             />
-          </label>
-
-          {showDiff ? (
+          ) : issue ? (
+            <div
+              role="alert"
+              className="space-y-2 rounded-md border border-tone-warning-border bg-tone-warning-bg p-3 text-label text-tone-warning-fg"
+            >
+              <p>Fields unavailable. {issue}</p>
+              <p>Use Advanced YAML to review the source. Your draft stays intact.</p>
+              <Button size="sm" onClick={reset}>
+                Retry fields
+              </Button>
+            </div>
+          ) : (
+            <LoadingSkeleton rows={4} label="Loading settings fields" />
+          )}
+          {showDiff && !pending ? (
             <div className="space-y-1.5">
               <p className="text-caption font-medium text-ink-muted">Diff preview before save</p>
               <ShikiYamlDiffPreview before={savedSource} after={draft} />
@@ -774,33 +913,22 @@ const DEFAULT_BRANCH_TEMPLATE = `yunta/${"$"}{workflow.name}/${"$"}{run.short_id
 const DEFAULT_WORKTREE_TEMPLATE = `${"$"}{project.slug}/${"$"}{run.short_id}`;
 
 function WorkspaceNamingPreviewSection({
-  effectiveConfig,
+  branchTemplate,
+  worktreeTemplate,
   workspaceReady,
 }: {
-  effectiveConfig: Config | null;
+  branchTemplate: string;
+  worktreeTemplate: string;
   workspaceReady: boolean;
 }) {
   const { previewWorkspace } = useSettingsMutations();
   const previewMutate = previewWorkspace.mutate;
-  const [branchTemplate, setBranchTemplate] = useState(
-    effectiveConfig?.workspace.branch_template ?? DEFAULT_BRANCH_TEMPLATE,
-  );
-  const [worktreeTemplate, setWorktreeTemplate] = useState(
-    effectiveConfig?.workspace.worktree_template ?? DEFAULT_WORKTREE_TEMPLATE,
-  );
   const [sampleWorkflow, setSampleWorkflow] = useState("fragua");
   const [sampleKey, setSampleKey] = useState("PAY-142");
   const [sampleTitle, setSampleTitle] = useState("Idempotent payment retries");
   const [resolved, setResolved] = useState<ResolvedWorkspaceNames | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [wasmRetryNonce, setWasmRetryNonce] = useState(0);
-
-  useEffect(() => {
-    if (effectiveConfig?.workspace) {
-      setBranchTemplate(effectiveConfig.workspace.branch_template);
-      setWorktreeTemplate(effectiveConfig.workspace.worktree_template);
-    }
-  }, [effectiveConfig?.workspace]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: wasmRetryNonce intentionally re-triggers preview evaluation
   useEffect(() => {
@@ -878,24 +1006,6 @@ function WorkspaceNamingPreviewSection({
         <h2 className="text-title3 text-ink-primary">Workspace naming preview</h2>
       </div>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <label className="block space-y-1">
-          <span className="text-caption font-medium text-ink-muted">Branch template</span>
-          <input
-            type="text"
-            value={branchTemplate}
-            onChange={(e) => setBranchTemplate(e.target.value)}
-            className="w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 font-mono text-code text-ink-primary focus:border-border-focus focus:outline-none"
-          />
-        </label>
-        <label className="block space-y-1">
-          <span className="text-caption font-medium text-ink-muted">Worktree template</span>
-          <input
-            type="text"
-            value={worktreeTemplate}
-            onChange={(e) => setWorktreeTemplate(e.target.value)}
-            className="w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 font-mono text-code text-ink-primary focus:border-border-focus focus:outline-none"
-          />
-        </label>
         <label className="block space-y-1">
           <span className="text-caption font-medium text-ink-muted">Sample workflow</span>
           <input
@@ -1262,11 +1372,20 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
   const settingsMutations = useSettingsMutations();
 
   const [hasUnsavedDraft, setHasUnsavedDraft] = useState(false);
+  usePendingSettingsGuard(hasUnsavedDraft);
   useProjectSwitchGuard(
     hasUnsavedDraft && scope === "project",
     "Switching projects discards your unsaved project configuration edits.",
   );
-  const [pendingScopeSwitch, setPendingScopeSwitch] = useState<SettingsScope | null>(null);
+  const leave = useBlocker({
+    disabled: !hasUnsavedDraft,
+    enableBeforeUnload: true,
+    withResolver: true,
+    shouldBlockFn: ({ current, next }) => current.pathname !== next.pathname,
+  });
+  useEffect(() => {
+    if (!hasUnsavedDraft && leave.status === "blocked") leave.proceed();
+  }, [hasUnsavedDraft, leave]);
   const [promoteConfirm, setPromoteConfirm] = useState<{
     pack_ref: string;
     project_id: string;
@@ -1284,10 +1403,6 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
 
   const requestScopeSwitch = (next: SettingsScope) => {
     if (next === scope) return;
-    if (hasUnsavedDraft) {
-      setPendingScopeSwitch(next);
-      return;
-    }
     void navigate({ to: "/settings/$scope", params: { scope: next }, replace: true });
   };
 
@@ -1437,8 +1552,9 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
           {maintenanceReason ? (
             <MaintenanceNotice reason={maintenanceReason} />
           ) : (
-            <ConfigYamlEditorCard
+            <ConfigurationEditor
               key="person"
+              effectiveConfig={null}
               scope="person"
               project={null}
               title="Personal configuration"
@@ -1469,6 +1585,17 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
           <MaintenanceNotice reason={maintenanceReason} />
         ) : (
           <div className="space-y-6">
+            <ConfigurationEditor
+              key={`project:${activeProject ?? "default"}`}
+              scope="project"
+              effectiveConfig={effectiveConfig}
+              project={activeProject}
+              title="Project configuration"
+              description="Changes apply to this project after you save .yunta/config.yaml."
+              canEdit={canEditConfig}
+              workspaceReady={workspaceReady}
+              onDirtyChange={setHasUnsavedDraft}
+            />
             {effectiveConfigQuery.isError ? (
               <ErrorBanner
                 error={effectiveConfigQuery.error}
@@ -1595,22 +1722,6 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
                 ) : null}
               </div>
             </section>
-
-            <WorkspaceNamingPreviewSection
-              effectiveConfig={effectiveConfig}
-              workspaceReady={workspaceReady}
-            />
-
-            <ConfigYamlEditorCard
-              key={`project:${activeProject ?? "default"}`}
-              scope="project"
-              project={activeProject}
-              title="Project configuration (.yunta/config.yaml)"
-              description="Edits are validated before saving and protected against conflicting writes."
-              canEdit={canEditConfig}
-              workspaceReady={workspaceReady}
-              onDirtyChange={setHasUnsavedDraft}
-            />
           </div>
         )
       ) : maintenanceReason ? (
@@ -1669,21 +1780,16 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
       </ConfirmModal>
 
       <ConfirmModal
-        open={Boolean(pendingScopeSwitch)}
+        open={leave.status === "blocked"}
         onOpenChange={(open) => {
-          if (!open) setPendingScopeSwitch(null);
+          if (!open && leave.status === "blocked") leave.reset();
         }}
         title="Discard unsaved configuration edits?"
-        description="You have unsaved edits in the current scope. Switching tabs discards them."
-        confirmLabel="Discard and switch"
+        description="Leaving this scope discards your changes."
+        confirmLabel="Discard and leave"
         confirmTone="danger"
         onConfirm={() => {
-          const target = pendingScopeSwitch;
-          setPendingScopeSwitch(null);
-          setHasUnsavedDraft(false);
-          if (target) {
-            void navigate({ to: "/settings/$scope", params: { scope: target }, replace: true });
-          }
+          if (leave.status === "blocked") leave.proceed();
         }}
       />
     </main>

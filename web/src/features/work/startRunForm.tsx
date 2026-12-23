@@ -100,11 +100,13 @@ export function requestFor(
   workflow: string,
   project: string | null,
   workspace: string | null = null,
+  runners: RunRequest["runners"] = {},
 ): RunRequest {
   const inputs = draft.inputs[workflow] ?? {};
   return {
     workflow,
     request: draft.request || null,
+    ...(Object.keys(runners).length ? { runners } : {}),
     ...(Object.keys(inputs).length > 0 ? { inputs: { ...inputs } } : {}),
     ...(project ? { project } : {}),
     ...(workspace ? { workspace } : {}),

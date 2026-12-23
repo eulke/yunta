@@ -18,6 +18,9 @@ vi.mock("../../lib/domainWasm", () => ({
 
 import { YuntaRpcError, yuntaClient } from "../../protocol/client";
 import type {
+  ConfigEditParams,
+  ConfigField,
+  ConfigForm,
   ConfigSourceView,
   DaemonStatusView,
   InitializeResult,
@@ -83,7 +86,236 @@ const INIT_PREVIEW: ProjectInitView = {
   config_yaml: "runners:\n  builder:\n    provider: claude\n",
 };
 
+const BASE: ConfigField = {
+  label: "Base branch",
+  path: ["project", "base"],
+  section: "General",
+  kind: "text",
+  description: "Default branch",
+  options: [],
+  effective: "main",
+};
+const BRANCH: ConfigField = {
+  label: "Branch template",
+  path: ["workspace", "branch", "template"],
+  section: "Workspace",
+  kind: "text",
+  description: "Naming pattern",
+  options: [],
+  effective: "main",
+};
+const SOURCE = "# local\nversion: 1\n";
+function mountFields(
+  preview: (request: ConfigEditParams) => ConfigForm | Promise<ConfigForm>,
+  role: "admin" | "runner" = "admin",
+) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let disk: ConfigSourceView = { scope: "project", source: SOURCE, revision: "rev-a" };
+  vi.spyOn(yuntaClient, "initialize").mockResolvedValue({
+    protocol_version: PROTOCOL_VERSION,
+    server_version: "0.1.0",
+    capabilities: ["web"],
+    role,
+    actor_id: "alice",
+  });
+  const call = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+    if (method === "daemon.status") return READY_STATUS as never;
+    if (method === "config.get")
+      return ((params as { scope?: string }).scope ? disk : SAMPLE_EFFECTIVE_CONFIG) as never;
+    if (method === "config.edit") return (await preview(params as ConfigEditParams)) as never;
+    if (method === "config.save")
+      disk = { scope: "project", source: (params as { source: string }).source, revision: "rev-b" };
+    if (method === "migration.plan") return { items: [] } as never;
+    if (method === "adoption.status") return null as never;
+    return {} as never;
+  });
+  renderSettings("project", client);
+  return { call, client };
+}
+
 describe("SettingsPage", () => {
+  it("edits the workspace template, previews it and saves the exact source with its original revision", async () => {
+    const updated = `${SOURCE}workspace:\n  branch: fix\n`;
+    const { call } = mountFields(({ source, edits }) => ({
+      source: edits ? updated : source,
+      values: edits ? { workspace: { branch: { template: "fix" } } } : {},
+      fields: [BASE, BRANCH],
+    }));
+    await screen.findByLabelText("Base branch");
+    expect(screen.queryByLabelText("project configuration YAML")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Search settings"), { target: { value: "naming" } });
+    fireEvent.change(screen.getByLabelText("Branch template"), { target: { value: "fix" } });
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("config.edit", {
+        scope: "project",
+        source: SOURCE,
+        edits: [{ op: "set", path: BRANCH.path, value: "fix" }],
+      }),
+    );
+    expect(call).toHaveBeenCalledWith(
+      "workspace.preview",
+      expect.objectContaining({ config: expect.objectContaining({ branch: { template: "fix" } }) }),
+    );
+    expect(call).not.toHaveBeenCalledWith("config.save", expect.anything());
+    fireEvent.click(screen.getByRole("button", { name: "Advanced YAML" }));
+    expect(
+      (screen.getByLabelText("project configuration YAML") as HTMLTextAreaElement).value,
+    ).toEqual(updated);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByText("Configuration saved.");
+    expect(call).toHaveBeenCalledWith("config.save", {
+      scope: "project",
+      source: updated,
+      expected: { kind: "revision", sha256: "rev-a" },
+    });
+  });
+  it("keeps unfinished values across categories and rejects stale responses, even during a disk conflict", async () => {
+    let resolve!: (value: ConfigForm) => void;
+    const deferred = new Promise<ConfigForm>((done) => {
+      resolve = done;
+    });
+    const { call, client } = mountFields(({ source, edits }) => {
+      const edit = edits?.[0];
+      if (edit?.op === "set") {
+        if (edit.value === "slow") return deferred;
+        if (edit.value === "bad") throw new Error("Invalid base branch");
+        return {
+          source: `${SOURCE}project: {base: good}`,
+          fields: [BASE],
+          values: { project: { base: "good" } },
+        };
+      }
+      return { source, fields: [BASE], values: {} };
+    });
+    const input = await screen.findByLabelText("Base branch");
+    fireEvent.change(input, { target: { value: "slow" } });
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "config.edit",
+        expect.objectContaining({ edits: [{ op: "set", path: BASE.path, value: "slow" }] }),
+      ),
+    );
+    fireEvent.change(input, { target: { value: "bad" } });
+    fireEvent.click(screen.getByRole("button", { name: "Commands" }));
+    expect(await screen.findByText(/Invalid base branch/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "General" }));
+    expect((screen.getByLabelText("Base branch") as HTMLInputElement).value).toBe("bad");
+    expect(
+      (screen.getByRole("button", { name: "Advanced YAML" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    client.setQueriesData(
+      { queryKey: ["config", "project"] },
+      { scope: "project", source: "external", revision: "rev-new" },
+    );
+    await screen.findByText(/changed on disk while you were editing/);
+    fireEvent.change(screen.getByLabelText("Base branch"), { target: { value: "good" } });
+    await waitFor(() =>
+      expect(
+        (screen.getByRole("button", { name: "Advanced YAML" }) as HTMLButtonElement).disabled,
+      ).toBe(false),
+    );
+    resolve({ source: "older", fields: [BASE], values: { project: { base: "slow" } } });
+    fireEvent.click(screen.getByRole("button", { name: "Advanced YAML" }));
+    expect(
+      (screen.getByLabelText("project configuration YAML") as HTMLTextAreaElement).value,
+    ).toContain("good");
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+  it("applies an exact path edit for a dotted runner name and resets only that field", async () => {
+    const { call } = mountFields(({ source, edits }) => {
+      const op = edits?.[0];
+      return {
+        source: op ? SOURCE + op.op : source,
+        fields: [BASE],
+        values: {
+          runners: {
+            "code.review": {
+              provider: "claude",
+              ...(op?.op === "unset" ? {} : { model: op?.value ?? "sonnet" }),
+            },
+          },
+        },
+      };
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Runners" }));
+    fireEvent.click(screen.getByRole("button", { name: /code.review/ }));
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "opus" } });
+    const path = ["runners", "code.review", "model"];
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "config.edit",
+        expect.objectContaining({ edits: [{ op: "set", path, value: "opus" }] }),
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Reset Model" }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "config.edit",
+        expect.objectContaining({ edits: [{ op: "unset", path }] }),
+      ),
+    );
+    expect((screen.getByLabelText("Model") as HTMLInputElement).value).toBe("");
+  });
+  it.each([
+    ["Runners", "runner", "Provider", "codex", { provider: "codex" }],
+    ["Providers", "provider", "Launch with", "claude", { cli: "claude" }],
+    ["Commands", "command", "Command", "cargo test", { cmd: "cargo test" }],
+  ] as const)(
+    "creates %s in the draft and waits for an explicit save",
+    async (section, entry, field, value, expected) => {
+      const { call } = mountFields(({ source, edits }) => ({
+        source: edits ? `${source}# staged` : source,
+        fields: [BASE],
+        values: edits ? { [section.toLowerCase()]: { checks: expected } } : {},
+      }));
+      fireEvent.click(await screen.findByRole("button", { name: section }));
+      fireEvent.click(screen.getByRole("button", { name: `Add ${entry}` }));
+      fireEvent.change(screen.getByLabelText("Name"), { target: { value: "checks" } });
+      fireEvent.change(screen.getByLabelText(field), { target: { value } });
+      fireEvent.click(screen.getByRole("button", { name: "Add to draft" }));
+      await waitFor(() =>
+        expect(call).toHaveBeenCalledWith(
+          "config.edit",
+          expect.objectContaining({
+            edits: [{ op: "set", path: [section.toLowerCase(), "checks"], value: expected }],
+          }),
+        ),
+      );
+      expect(call).not.toHaveBeenCalledWith("config.save", expect.anything());
+      expect(call).not.toHaveBeenCalledWith("provider.models", expect.anything());
+    },
+  );
+  it("repairs unsupported YAML without losing it or replacing the revision", async () => {
+    const { call } = mountFields(({ source }) => {
+      if (source === SOURCE) throw new Error("Unknown key in configuration");
+      return { source, fields: [BASE], values: {} };
+    });
+    await screen.findByText(/Unknown key in configuration/);
+    fireEvent.click(screen.getByRole("button", { name: "Advanced YAML" }));
+    const input = screen.getByLabelText("project configuration YAML") as HTMLTextAreaElement;
+    expect(input.value).toBe(SOURCE);
+    fireEvent.change(input, { target: { value: "version: 1\n" } });
+    fireEvent.click(screen.getByRole("button", { name: "Fields" }));
+    await screen.findByLabelText("Base branch");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("config.save", {
+        scope: "project",
+        source: "version: 1\n",
+        expected: { kind: "revision", sha256: "rev-a" },
+      }),
+    );
+  });
+  it("keeps fields and Advanced read-only when the session cannot save", async () => {
+    mountFields(({ source }) => ({ source, fields: [BASE], values: {} }), "runner");
+    expect((await screen.findByLabelText("Base branch")).matches(":disabled")).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Advanced YAML" }));
+    expect(
+      (screen.getByLabelText("project configuration YAML") as HTMLTextAreaElement).readOnly,
+    ).toBe(true);
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+  });
   it("shows inline starter initialization for Admin when project config revision is null and initializes cleanly", async () => {
     let projectConfig: ConfigSourceView = {
       scope: "project",
@@ -151,6 +383,7 @@ describe("SettingsPage", () => {
     await waitFor(() => {
       expect(screen.getByText("Initialized .yunta/config.yaml.")).toBeTruthy();
     });
+    fireEvent.click(screen.getByRole("button", { name: "Advanced YAML" }));
     await waitFor(() => {
       expect(
         (screen.getByLabelText("project configuration YAML") as HTMLTextAreaElement).value,
@@ -333,6 +566,7 @@ describe("SettingsPage", () => {
       ([m, p]) => m === "config.get" && (p as { scope?: string })?.scope === "project",
     ).length;
 
+    fireEvent.click(screen.getByRole("button", { name: "Advanced YAML" }));
     const textarea = screen.getByLabelText("project configuration YAML");
     fireEvent.change(textarea, {
       target: { value: "runners:\n  builder:\n    provider: claude\n# comment\n" },
@@ -483,6 +717,12 @@ describe("SettingsPage", () => {
         }
         return SAMPLE_EFFECTIVE_CONFIG as never;
       }
+      if (method === "config.edit")
+        return {
+          source: (params as ConfigEditParams).source,
+          fields: [BRANCH],
+          values: {},
+        } as never;
       if (method === "workspace.preview") {
         return {
           branch_name: "yunta/fragua/01arz3nd",

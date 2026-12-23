@@ -104,6 +104,8 @@ describe("ProvidersPage", () => {
       expect(screen.getByText("codex")).toBeTruthy();
     });
 
+    expect(screen.queryByRole("button", { name: "Probe" })).toBeNull();
+
     // Auto pill rendered for the 4 providers with supports_auto === true, not for offline.
     expect(screen.getAllByText("Auto (provider default)")).toHaveLength(4);
 
@@ -282,7 +284,7 @@ describe("ProvidersPage", () => {
       verdict: "Not ready: 2 problems.",
     };
     const probeCalls: unknown[] = [];
-    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(INIT_OK);
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue({ ...INIT_OK, role: "admin" });
     vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
       if (method === "daemon.status") return READY_STATUS as never;
       if (method === "provider.status") return probeProviders as never;

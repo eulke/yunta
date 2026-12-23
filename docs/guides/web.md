@@ -30,13 +30,37 @@ Use the header to [create a workspace](workspace-and-knowledge.md), change its p
 - **Delivery → Work items** Submit standalone or local-continuation requests (including declared operation inputs), open any work item's **History** drawer for revisions, linked runs, and delivery receipts, continue an existing request into a defined initiative, or run read-only **Diagnose request** before confirming any destination (diagnosis never starts a run automatically). Owning teams inspect requester-submitted operation inputs read-only in the **History** drawer and in the review dialog before choosing **Accept and run**.
 - **Delivery → Initiatives** Define and validate multi-repository [initiatives](cluster-and-initiatives.md#published-operations-as-initiative-dag-stages) combining workflow and published operation stages, wire declared `${stages.<id>.outputs.<name>}` values into downstream inputs, start standalone or from an existing work item, and inspect stage deliveries and outputs.
 
+## Edit settings
+
+In **More → Settings**, choose **Project** for the repository or **Person** for your local machine. Personal configuration is available through `yunta open` on the host. Saving requires administrator access.
+
+Use **Fields** to search by name or pick a category. **Inherited** means this scope leaves a value to other layers or the default. **Reset to inherited** removes your setting. Check the effective value when a policy limits what you can change.
+
+- In **Runners**, select a name to edit its provider, model, reasoning effort or fallback order. **Add runner** creates another choice for new runs. Leave the model blank for automatic selection or use **Discover models** for suggestions.
+- In **Workspace**, edit the branch and worktree templates. Sample values show how the names resolve. Only the templates go into the configuration.
+- **Advanced YAML** and **Fields** share a draft. If the form cannot read your configuration, repair the source in **Advanced YAML**. If a field fails validation, correct it or choose **Undo pending edits** to return to the last valid draft.
+
+Use **Preview diff** and **Validate** before **Save**. Nothing in the draft takes effect until you save. If the file changes on disk, compare your draft with the current file before reloading or confirming an overwrite.
+
 ## Start a run
 
 Choose **New run** in the header or in Runs. Pick a workflow and review its steps, the destination and the writable paths. **Check readiness** repeats the checks without starting a run.
 
-In **Runs**, choose **Running** for work in progress or **History** for completed and closed runs. Filter by workflow, step, run ID or work item. Open a run and choose **Runs** to return to the same filters and row. Expand **Repository and permissions** to inspect the target.
+For an agent workflow, **Providers & models** shows which runner each step uses. A runner pairs a provider with a model. Keep the workflow defaults, switch all editable steps to another runner, or use **Choose by step**. A partial preview allows individual changes only. Locked steps retain their assignments. **Reset choices** restores the workflow defaults.
+
+A recent quota warning describes a past refusal. Readiness cannot confirm the current balance. Administrators can open **Check provider access** to inspect setup without sending a turn. **Test with one turn** requires confirmation and can spend tokens. The organization can restrict these checks.
+
+Choose **Configure runners** or **View providers** to pause setup. After saving or discarding edits in Settings, choose **Recheck and continue**. Yunta checks the same destination, request, inputs and runner choices again. Changing a runner in **New run** affects only that launch. Cancelling a new setup or changing workflows clears the runner choices.
+
+Fill in the required fields first. Expand **Workflow inputs** for optional values. Leaving a text field trims it and checks any change. A blank input uses its workflow default. A Boolean input with no default needs an explicit choice.
+
+- **Start run** stays in the Tab order while unavailable. A screen reader announces the reason beside it. Select the issue there to reach the field or the explanation and suggested fix. A readiness check can succeed with a missing required input. If launch fails, the form focuses the first field the daemon names.
+- While Yunta starts a run, the form stays open and holds its values. The run page opens as soon as the daemon accepts the request.
+- Within the app, closing the form retains your request per workspace and project, and your inputs per workflow. A successful start clears the request and the inputs for that workflow. Yunta hides drafts if you lose run access.
 
 ## Follow a run
+
+In **Runs**, choose **Running** for work in progress or **History** for completed and closed runs. Filter by workflow, step, run ID or work item. Open a run and choose **Runs** to return to the same filters and row. Expand **Repository and permissions** to inspect the target.
 
 A run with an active agent opens in **Live**. A pending review takes priority. **Steps** focuses the current visit, including the attempt and exit code for a failure. **Show map** reveals the alternatives. Open **Events** on a step for the recorded history. Use the arrow keys, Home and End to move between views.
 
@@ -45,16 +69,6 @@ In **Live**, check the agent, step and visit before sending. Each conversation k
 Open a tool in **Live** to inspect the command, arguments, exit code and result the provider shares. The row updates in place and shows elapsed time when available. **Incomplete** means the final status is unknown. Select a group to expand consecutive calls or collapse them while keeping the error count visible. Three or more successful calls fold automatically unless you open a tool. Previews are redacted, length-limited and available only in recent activity. A tool error can be recoverable. Follow the agent’s reply and check **Steps** for the run outcome.
 
 A finished run can have an unverified receipt. Choose **Receipt** to check the recorded evidence and download it. A mismatch can also indicate a difference in event formats. Keep the original and copy the diagnostic for the project owner. If the check is unavailable, reconnect and try again.
-
-The form holds the request and a text for each input you set to something other than its default. Leaving a field trims its text, and a text left empty or equal to the default holds nothing: the field shows the default again and the workflow applies it. Leaving a field whose text changed, or picking a choice, runs the readiness check again with what the form holds; typing alone does not.
-
-- The status reads `Status: ready for inputs` when nothing blocks filling the form in, `Status: blocked` when something stops the run, and `Checking workflow readiness…` while the check runs. The readiness check leaves required inputs to the start: a required input left empty makes the daemon refuse the start, and the form names the field.
-- Inputs that need a value are marked required and come first; the rest stay grouped under **Workflow inputs**. A missing or invalid input shows under its field in the engine's words, such as ``input `count` expects an integer``. Other blockers show under **Resolve preflight blockers before starting this run** with their fix, and with an action where one helps, such as **Open Providers**, **Open Workflow Studio**, or **Initialize project config**.
-- **Start run** is offered only when the last report found nothing to fix in what the form holds. Otherwise it stays in the Tab order, marked unavailable, and the line beside it says why; a screen reader announces that line each time it changes. When the daemon refuses a start, its report replaces the form's and focus moves to the first field it names, or stays on **Start run** when it names none.
-- While a start is in flight the form holds still until the daemon answers: its fields, choices, workflow and **Pause at every human gate** take nothing, it sends no check, and it stays open. A start form opened from another page meanwhile holds still the same way. The daemon answers once the run exists or the start is refused, not when the run ends: a started run opens its page while it runs, and the page follows it.
-- A `bool` input shows `true` and `false` side by side. With a default, that one starts chosen; with none, neither is, and one click answers either.
-- What you set stays while the app runs, apart for each workspace and project: closing the form, with **Escape** too, or switching workflow and back shows it again, a field you were still typing in included. The request is one text across workflows, and each workflow keeps its own inputs. A started run clears the request and the inputs of the workflow it started. When workspace run access is unavailable, the form withholds **Start run** and hides drafts until access is available.
-- A launch the organization's policy refuses shows the policy's fix and offers no provider check.
 
 ## Review changes in Decision Desk
 

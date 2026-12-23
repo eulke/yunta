@@ -40,6 +40,7 @@ import {
   useWorkflows,
   useWorkspaceAccess,
 } from "../../protocol/queries";
+import { ExecutionPlan, staleSelections } from "./ExecutionPlan";
 import { type SetupDraft, setupKey } from "./SetupReturn";
 import {
   afterStart,
@@ -59,6 +60,14 @@ import {
 
 const REQUEST_FIELD_ID = "start-request";
 const WITHHELD_ID = "start-run-withheld";
+const ISSUES_ID = "start-run-issues";
+const BLOCKED = "Review the issues before starting.";
+
+function blockerTitle({ kind }: PreflightIssue) {
+  if (kind.code === "provider")
+    return `${kind.provider} · ${kind.issue.replace(/^provider_/, "").replaceAll("_", " ")}`;
+  return `View issue · ${kind.code.replaceAll("_", " ")}`;
+}
 
 function isConfigSourceView(val: unknown): val is ConfigSourceView {
   return typeof val === "object" && val !== null && "source" in val && "scope" in val;
@@ -136,7 +145,7 @@ function startWithheld(state: {
   if (!state.report) return "Checking workflow readiness…";
   if (state.mismatchedTarget)
     return "The preview does not match the selected workspace, project or repository.";
-  if (!state.report.ok) return "Resolve what the report above names to start.";
+  if (!state.report.ok) return BLOCKED;
   return null;
 }
 
@@ -194,7 +203,13 @@ export function StartRunDialog({
     correction?.workflow ??
     (workflows.find((summary) => summary.name === draft.workflow) ?? workflows[0])?.name ??
     "";
-  const run = requestFor(draft, workflow, activeProject, activeWorkspace);
+  const executionKey = JSON.stringify([actorId, draftScope, workflow]);
+  const [selection, selectRunners] = useState(() => ({
+    key: JSON.stringify([actorId, draftScope, resume?.workflow]),
+    runners: resume?.runners ?? {},
+  }));
+  const runners = selection.key === executionKey ? selection.runners : {};
+  const run = requestFor(draft, workflow, activeProject, activeWorkspace, runners);
   const starting = useStartInFlight(activeProject, activeWorkspace);
   const preflightQuery = useRunPreflight(run, dialogActive && workflow.length > 0, !starting);
   const graph = useWorkflowGraph(workflow, null, dialogActive && !!workflow, activeProject);
@@ -278,6 +293,7 @@ export function StartRunDialog({
       resetInitProject();
       setInitSuccessNotice(null);
       setEditing(null);
+      selectRunners({ key: "", runners: {} });
     }
   }, [open, resetStartRun, resetInitProject]);
 
@@ -346,8 +362,11 @@ export function StartRunDialog({
   const [confirmedBase, setConfirmedBase] = useState<string>();
   const sameBase = correction && report?.ok && correction.base_sha === report.base_sha;
   const baseKey = correction && report ? `${correction.id}:${report.base_sha}` : undefined;
-  const withheld =
-    sameBase && confirmedBase !== baseKey
+  const plan = latest?.workflow === workflow ? latest.execution : undefined;
+  const stale = Boolean(report && staleSelections(report.execution, runners));
+  const withheld = stale
+    ? "The provider choices changed. Reset or update this run’s choices."
+    : sameBase && confirmedBase !== baseKey
       ? "Confirm that you want to repeat the same commit."
       : startWithheld({
           maintenance: Boolean(maintenanceReason),
@@ -363,6 +382,17 @@ export function StartRunDialog({
           report,
         });
 
+  const firstIssue = withheld === BLOCKED ? issues[0] : undefined;
+  const showIssue = () => {
+    if (!firstIssue) return;
+    const field = issueField(firstIssue, declared);
+    if (field) setFocusField(field);
+    else {
+      const checks = document.getElementById(ISSUES_ID);
+      checks?.focus();
+      checks?.scrollIntoView?.({ block: "start" });
+    }
+  };
   const optionalKey = `${draftScope}::${workflow}`;
   const optionalHeld = layout.optional.some(
     (input) => draft.inputs[workflow]?.[input.name] !== undefined,
@@ -383,6 +413,7 @@ export function StartRunDialog({
             : draft;
       queryClient.setQueryData<SetupDraft>(key, {
         draft: { ...pending, workflow },
+        runners,
         workflow,
         askAlways,
         correction,
@@ -392,10 +423,10 @@ export function StartRunDialog({
     onOpenChange(false);
   };
 
-  const closeAndOpenSettings = (scope: "project" | "person") => {
+  const closeAndOpenSettings = (scope: "project" | "person", hash = "") => {
     if (mutationBusy) return;
     pauseSetup();
-    void navigate({ to: "/settings/$scope", params: { scope } });
+    void navigate({ to: "/settings/$scope", params: { scope }, hash });
   };
 
   const closeAndOpenDaemon = () => {
@@ -581,7 +612,18 @@ export function StartRunDialog({
         <>
           {/* A live region that stays mounted, so a reason that changes is announced. */}
           <p id={WITHHELD_ID} role="status" className="mr-auto min-w-0 text-caption text-ink-muted">
-            {withheld}
+            {firstIssue ? (
+              <button
+                type="button"
+                className="cursor-pointer text-left font-medium text-tone-warning-fg underline underline-offset-2 [overflow-wrap:anywhere]"
+                onClick={showIssue}
+                title={firstIssue.message}
+              >
+                {blockerTitle(firstIssue)}
+              </button>
+            ) : (
+              withheld
+            )}
           </p>
           <Button variant="secondary" disabled={mutationBusy} onClick={close}>
             {resume ? "Keep for later" : "Cancel"}
@@ -697,6 +739,7 @@ export function StartRunDialog({
                   const next = e.target.value;
                   setEditing(null);
                   update((held) => ({ ...held, workflow: next }));
+                  selectRunners({ key: "", runners: {} });
                   startRun.reset();
                   setInitSuccessNotice(null);
                 }}
@@ -783,6 +826,29 @@ export function StartRunDialog({
                 </p>
               )}
             </section>
+            {workflow && (plan?.steps.length || run.runners) ? (
+              <ExecutionPlan
+                key={executionKey}
+                plan={plan}
+                runners={runners}
+                project={activeProject}
+                stale={stale}
+                disabled={mutationBusy}
+                onChange={(next) => {
+                  selectRunners({ key: executionKey, runners: next });
+                  startRun.reset();
+                }}
+                onConfigure={
+                  isAdmin &&
+                  selectedProject === activeProject &&
+                  selectedWorkspace === activeWorkspace
+                    ? () => closeAndOpenSettings("project", "runners")
+                    : undefined
+                }
+                canProbe={isAdmin && !issues.some((issue) => issue.kind.code === "policy_denied")}
+                onProviders={closeAndOpenProviders}
+              />
+            ) : null}
             {workflowsQuery.isError ? (
               <ErrorBanner
                 error={workflowsQuery.error}
@@ -1024,6 +1090,8 @@ function PreflightNotice({
   return (
     <div
       role="alert"
+      id={ISSUES_ID}
+      tabIndex={-1}
       aria-label="Preflight checks"
       className="space-y-3 rounded-md border border-tone-warning-border bg-tone-warning-bg/50 p-3.5 text-body text-ink-primary"
     >
