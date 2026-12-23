@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers};
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::RunId;
+use yunta_domain::outline::RouteStopMark;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::{
@@ -29,7 +30,7 @@ use yunta_render::new_run::{
     Said, Target, WayOut, CHOSEN_BY_STEP, DECIDE_EARLY, INCLUDE_UNCOMMITTED,
 };
 
-use super::{InitPreview, ScreenId, TuiApp, UpdateOutcome};
+use super::{InitPreview, RunWords, ScreenId, TuiApp, UpdateOutcome};
 use crate::intent::{Effect, NewRunId, SettingsScope, TextEditBuffer};
 
 /// The widest the screen gets: past this a person loses the line they are reading.
@@ -1231,7 +1232,7 @@ impl TuiApp {
             };
         }
         if control && key.code == KeyCode::Char('s') {
-            return self.start_new_run();
+            return self.start_new_run(Action::Start);
         }
         if screen.picker.is_some() {
             return self.handle_picker_key(key);
@@ -1245,7 +1246,7 @@ impl TuiApp {
             KeyCode::Esc => return self.leave_new_run(),
             KeyCode::Tab => self.walk_new_run(true),
             KeyCode::BackTab => self.walk_new_run(false),
-            KeyCode::Enter if writes => return self.start_new_run(),
+            KeyCode::Enter if writes => return self.start_new_run(Action::Start),
             KeyCode::Enter => return self.take_place(),
             KeyCode::Char(' ') if !writes => return self.take_place(),
             KeyCode::Char('/') if free && !screen.corrects() && !control => {
@@ -1301,9 +1302,9 @@ impl TuiApp {
         )
     }
 
-    /// Starts the run with what the screen holds. The daemon judges the request, so nothing the
-    /// screen knows of it keeps the start back.
-    fn start_new_run(&mut self) -> UpdateOutcome {
+    /// Starts the run by `action`, unless this person may not start one. The daemon judges the
+    /// request, so nothing the terminal knows of it keeps the start back.
+    fn start_new_run(&mut self, action: Action) -> UpdateOutcome {
         self.last_error = None;
         if let Some(withheld) = self.start_withheld() {
             let screen = self.new_runs.current_mut();
@@ -1313,7 +1314,7 @@ impl TuiApp {
             return UpdateOutcome::handled(Vec::new());
         }
         self.new_runs.current_mut().picker = None;
-        UpdateOutcome::handled(self.act_on_new_run(Action::Start))
+        UpdateOutcome::handled(self.act_on_new_run(action))
     }
 
     fn new_run_places(&self) -> Vec<Vec<Place>> {
@@ -1422,7 +1423,11 @@ impl TuiApp {
         let action = match way_out {
             WayOut::Here(remedy) => {
                 let checks = remedy == Remedy::CheckAgain;
-                let mut effects = self.act_on_new_run(Action::Take(remedy));
+                let action = Action::Take(remedy);
+                if action.starts() {
+                    return self.start_new_run(action);
+                }
+                let mut effects = self.act_on_new_run(action);
                 if checks && !self.connection.connected {
                     effects.push(Effect::GetDaemonStatus);
                 }
@@ -1448,7 +1453,9 @@ impl TuiApp {
             RemediationAction::InspectWorkflow { workflow } if workflow.is_empty() => {
                 self.jump_cockpit_screen('3')
             }
-            RemediationAction::InspectWorkflow { workflow } => self.edit_workflow_of(&workflow),
+            RemediationAction::InspectWorkflow { workflow } => {
+                self.edit_workflow_of_new_run(&workflow)
+            }
         }
     }
 
@@ -1459,7 +1466,8 @@ impl TuiApp {
         UpdateOutcome::handled(Vec::new())
     }
 
-    fn edit_workflow_of(&mut self, workflow: &str) -> UpdateOutcome {
+    /// Opens the file of `workflow`, one of the project the New run screen starts in.
+    pub(super) fn edit_workflow_of_new_run(&mut self, workflow: &str) -> UpdateOutcome {
         match self.new_runs.current().project.clone() {
             None => self.request_edit_workflow_by_name(workflow),
             Some(project) => self.only_from(&project, "workflows"),
@@ -1512,7 +1520,7 @@ impl TuiApp {
             KeyCode::Char('o') if searches && control => {
                 let workflow = self.new_runs.current().row().map(|row| row.label);
                 return match workflow {
-                    Some(workflow) => self.edit_workflow_of(&workflow),
+                    Some(workflow) => self.edit_workflow_of_new_run(&workflow),
                     None => UpdateOutcome::handled(Vec::new()),
                 };
             }
@@ -1677,14 +1685,23 @@ impl TuiApp {
             return Vec::new();
         };
         let mut effects = Vec::new();
-        match answer {
-            Ok(report) => screen.run.checked(question, report),
-            Err(error) => {
-                screen.run.check_failed(question);
-                effects.extend(self.learn_of_maintenance(&error));
-            }
+        let starts = screen.run.is_starting();
+        let reaction = match &answer {
+            Ok(report) => screen.run.checked(question, report.clone()),
+            Err(error) => screen.run.check_failed(question, error.clone()),
+        };
+        // A correction whose start the answer stops. A person who left reads it where they are.
+        let stopped = starts && !screen.run.is_starting();
+        let notice = stopped.then(|| screen.run.notice()).flatten();
+        if let (false, NewRunId::Correction(run), Some(notice)) =
+            (self.shows_new_run(id), id, notice)
+        {
+            self.say_about_run(run, RunWords::said(notice.words()));
         }
-        effects.extend(self.react(id, Reaction::default()));
+        if let Err(error) = &answer {
+            effects.extend(self.learn_of_maintenance(error));
+        }
+        effects.extend(self.react(id, reaction));
         effects
     }
 
@@ -1695,7 +1712,13 @@ impl TuiApp {
     ) -> Vec<Effect> {
         let mut effects = self.learn_of_maintenance(&error);
         if !self.shows_new_run(id) {
-            self.last_error = Some(error.clone());
+            match id {
+                // Leaving a correction goes back to the run it corrects.
+                NewRunId::Correction(run) => {
+                    self.say_about_run(run, RunWords::Refused(error.clone()));
+                }
+                NewRunId::Project(_) => self.last_error = Some(error.clone()),
+            }
         }
         if let Some(screen) = self.new_runs.get_mut(id) {
             let reaction = screen.run.start_failed(error);
@@ -1737,14 +1760,17 @@ impl TuiApp {
         }
     }
 
-    /// Opens the run where the person goes on: talking to its agents, or on the decision that
-    /// waits when it has none.
+    /// Opens the run where the person goes on: talking to its first agent, or on the decision it
+    /// waits for when that comes before any agent works.
     fn open_started_run(&mut self, run: &RunView) -> Vec<Effect> {
         let origin = self.detail_origin;
         self.selected_run_id = Some(run.id.clone());
         let mut effects = self.open_run_map(run).effects;
         self.detail_origin = origin;
-        match run.route.next_agent() {
+        let agent = run.route.next_agent();
+        let mut before = run.route.stops.iter().take_while(|at| Some(*at) != agent);
+        let asks = before.any(|at| matches!(at.mark, RouteStopMark::Asks | RouteStopMark::Waiting));
+        match agent.filter(|_| !asks) {
             Some(first) => self.open_first_message(&run.id, first),
             None => {
                 self.awaited_decision = Some(run.id.clone());

@@ -111,15 +111,14 @@ export class Draft {
     }
     const { question, params } = call;
     this.unanswered = question;
-    const answered = (tell: () => void) =>
+    const answered = (tell: () => Reaction) =>
       this.land(() => {
         if (this.unanswered === question) this.unanswered = null;
-        tell();
-        this.changed();
+        this.react(tell());
       });
     yuntaClient.call("run.preflight", params).then(
       (report) => answered(() => this.model.checked(question, report)),
-      () => answered(() => this.model.checkFailed(question)),
+      (error) => answered(() => this.model.checkFailed(question, daemonError(error))),
     );
   }
 

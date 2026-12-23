@@ -11,6 +11,9 @@
 //! [`Action::Start`] sends `run.start` at once, and a refusal repaints the screen. A start kept
 //! back until a check agrees loses the tap that also leaves the text field.
 //!
+//! A correction is the exception. The daemon starts one from any commit, the one that failed
+//! included, so its start asks first and goes out on the answer. The press is kept meanwhile.
+//!
 //! A pick is held only where it differs from what the workflow or the project says, so no request
 //! carries a default and applying the default stays the daemon's. What is painted is derived from
 //! what is held and from the last report. An issue of that report is painted while the part of
@@ -117,6 +120,17 @@ pub enum Action {
     Take(Remedy),
 }
 
+impl Action {
+    /// Whether it starts the run, which a screen withholds from who may not start one.
+    #[must_use]
+    pub const fn starts(&self) -> bool {
+        matches!(
+            self,
+            Self::Start | Self::Take(Remedy::TryAgain | Remedy::RepeatCommit)
+        )
+    }
+}
+
 /// What a step asks of the screen that made it.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[must_use = "the screen sends the call and moves the focus"]
@@ -170,7 +184,7 @@ pub enum Remedy {
     UseModel { runner: String, model: String },
     /// Asks the same question once more, for what changed outside the screen.
     CheckAgain,
-    /// Lets a correction start from the commit the stopped run started from.
+    /// Starts a correction from the commit the stopped run started from.
     RepeatCommit,
     /// Drops every model, answer and asking rule picked for the workflow.
     ClearModelsAndDecisions,
@@ -293,6 +307,8 @@ struct Answer {
 enum Start {
     /// None is in flight, and nothing the screen paints is about the last one.
     Ready,
+    /// A correction asked which commit it starts from, and goes out on the answer.
+    Asking(RunRequest),
     InFlight(RunRequest),
     /// It was not sent: this field needs a value.
     Unfilled(Field),
@@ -559,6 +575,7 @@ impl NewRun {
                 if let Subject::Correction(correction) = &mut self.subject {
                     correction.repeats_commit = true;
                 }
+                return self.send_start();
             }
             Remedy::ClearModelsAndDecisions => {
                 if let Some(setup) = self.setup_mut() {
@@ -575,8 +592,8 @@ impl NewRun {
         }
     }
 
-    /// Sends the start, or says why there is nothing to send yet. A start that stops here leaves
-    /// the field the person was in, so it asks about a text it took from it.
+    /// Sends the start, or says why there is nothing to send yet. A correction asks first: only
+    /// an answer says whether its commit holds the fix, and an earlier one may be old.
     fn send_start(&mut self) -> Reaction {
         let Some(run) = self.request() else {
             return Reaction {
@@ -584,6 +601,19 @@ impl NewRun {
                 focus: self.first_way_out(),
             };
         };
+        if self.first_unfilled().is_none() && self.stopped_commit().is_some() {
+            self.start = Start::Asking(run.clone());
+            return Reaction {
+                send: Some(self.question(run, false)),
+                focus: None,
+            };
+        }
+        self.start_or_stop(run)
+    }
+
+    /// Sends the start of `run`, unless what the screen knows stops it. A start that stops here
+    /// leaves the field the person was in, so it asks about a text it took from it.
+    fn start_or_stop(&mut self, run: RunRequest) -> Reaction {
         self.start = Start::Ready;
         let stop = match self.first_unfilled() {
             Some(field) => {
@@ -594,7 +624,7 @@ impl NewRun {
                 Some(Focus::WayOut(WayOut::Here(Remedy::CheckAgain)))
             }
             None => self
-                .repeats_the_stopped_commit()
+                .starts_from_the_stopped_commit()
                 .then_some(Focus::WayOut(WayOut::Here(Remedy::RepeatCommit))),
         };
         if stop.is_some() {
@@ -672,9 +702,9 @@ impl NewRun {
     }
 
     /// The report that answers `question`. One that answers an older question changes nothing.
-    pub fn checked(&mut self, question: Question, report: PreflightReport) {
+    pub fn checked(&mut self, question: Question, report: PreflightReport) -> Reaction {
         let Some(asked) = self.asked.as_ref().filter(|a| a.question == question) else {
-            return;
+            return Reaction::default();
         };
         let before = self.answer.take().filter(|_| asked.again);
         let confirmed = before
@@ -687,13 +717,32 @@ impl NewRun {
             report,
             confirmed,
         });
+        match &self.start {
+            Start::Asking(run) => self.start_or_stop(run.clone()),
+            _ => Reaction::default(),
+        }
     }
 
-    /// `question` got an error and no report. The screen says nothing of it, since a start needs
-    /// no report and says its own errors, and the next step asks again.
-    pub fn check_failed(&mut self, question: Question) {
-        if self.asked.as_ref().is_some_and(|a| a.question == question) {
-            self.asked = None;
+    /// `question` was not sent, so the next step asks again.
+    pub fn check_withheld(&mut self, question: Question) {
+        self.asked.take_if(|asked| asked.question == question);
+    }
+
+    /// `question` got an error and no report. The screen says it only of a start that waited for
+    /// the answer. Any other start needs no report and says its own errors, and the next step asks
+    /// again.
+    pub fn check_failed(&mut self, question: Question, error: ProtocolError) -> Reaction {
+        let last = self.asked.take_if(|asked| asked.question == question);
+        let (Some(_), Start::Asking(run)) = (last, &self.start) else {
+            return Reaction::default();
+        };
+        self.start = Start::Failed {
+            run: run.clone(),
+            error,
+        };
+        Reaction {
+            send: None,
+            focus: self.first_way_out(),
         }
     }
 
@@ -757,10 +806,10 @@ impl NewRun {
         self.open
     }
 
-    /// Whether a `run.start` is in flight, which holds the screen still.
+    /// Whether a start is on its way, which holds the screen still.
     #[must_use]
     pub const fn is_starting(&self) -> bool {
-        matches!(self.start, Start::InFlight(_))
+        matches!(self.start, Start::Asking(_) | Start::InFlight(_))
     }
 
     /// The name of the workflow the screen starts, or `None` while none is offered.
@@ -976,21 +1025,26 @@ impl NewRun {
         self.input(input).map(field_of)
     }
 
-    /// Whether this corrects a run from the very commit that run started from, and the person
-    /// did not choose to.
-    fn repeats_the_stopped_commit(&self) -> bool {
-        let Subject::Correction(correction) = &self.subject else {
-            return false;
-        };
-        !correction.repeats_commit
-            && self.last_answer().is_some_and(|answer| {
-                answer.run.base == self.branch && answer.report.base_sha == correction.base_sha
-            })
+    /// The commit a correction may not start from: the stopped run's own, unless the person chose
+    /// to repeat it or brings what no commit has.
+    fn stopped_commit(&self) -> Option<&str> {
+        match &self.subject {
+            Subject::Correction(correction) if !correction.repeats_commit && !self.uncommitted => {
+                Some(&correction.base_sha)
+            }
+            _ => None,
+        }
+    }
+
+    fn starts_from_the_stopped_commit(&self) -> bool {
+        self.last_answer().is_some_and(|answer| {
+            answer.run.base == self.branch
+                && self.stopped_commit() == Some(answer.report.base_sha.as_str())
+        })
     }
 
     /// Whether the project holds another repository than the one the stopped run worked in: its
-    /// name can be registered for a different one meanwhile, and the daemon starts a correction
-    /// there all the same.
+    /// name can be registered for a different one meanwhile. The daemon refuses that correction.
     fn corrects_elsewhere(&self) -> bool {
         let Subject::Correction(correction) = &self.subject else {
             return false;
@@ -1153,9 +1207,10 @@ impl NewRun {
         self.own_inputs(true)
             .map(|input| {
                 let control = match input.kind {
-                    WorkflowInputKind::Bool => {
-                        Control::Choice(vec![Choice::of("true", "Yes"), Choice::of("false", "No")])
-                    }
+                    WorkflowInputKind::Bool => choice(
+                        input,
+                        [Choice::of("true", "Yes"), Choice::of("false", "No")],
+                    ),
                     _ => control(input),
                 };
                 self.field_view(input, control)
@@ -1390,7 +1445,7 @@ impl NewRun {
                 "Register that repository again, then check again.",
             );
             notice.offer(WayOut::Here(Remedy::CheckAgain));
-        } else if self.repeats_the_stopped_commit() {
+        } else if self.starts_from_the_stopped_commit() {
             notice.say(
                 "The commit has not changed.",
                 "Commit your fix first or explicitly repeat this commit.",
@@ -1838,6 +1893,14 @@ impl Notice {
             self.ways_out.push(way_out);
         }
     }
+
+    /// All it says, in one line for a place that has no room for its ways out.
+    #[must_use]
+    pub fn words(&self) -> String {
+        let said = self.says.iter().flat_map(|said| [&said.lead, &said.text]);
+        let said: Vec<&str> = said.map(String::as_str).filter(|s| !s.is_empty()).collect();
+        said.join(" ")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2051,10 +2114,14 @@ fn control(input: &WorkflowInputView) -> Control {
         WorkflowInputKind::Text | WorkflowInputKind::Int => Control::ShortText,
         WorkflowInputKind::Document { .. } => Control::LongText,
         WorkflowInputKind::Bool => Control::Checkbox,
-        WorkflowInputKind::Enum => {
-            Control::Choice(input.values.iter().map(|v| Choice::of(v, v)).collect())
-        }
+        WorkflowInputKind::Enum => choice(input, input.values.iter().map(|v| Choice::of(v, v))),
     }
+}
+
+/// A choice among `values`, the first to choose none where the workflow gives no default.
+fn choice(input: &WorkflowInputView, values: impl IntoIterator<Item = Choice>) -> Control {
+    let none = input.default.is_none().then(|| Choice::of("", "Select…"));
+    Control::Choice(none.into_iter().chain(values).collect())
 }
 
 /// What people call the model a runner starts.

@@ -10214,10 +10214,15 @@ mod new_run_script {
                         self.click(&id);
                     }
                 }
-                (WorkflowInputKind::Bool, true) => {
-                    self.pick_value(&id, if value == "true" { "Yes" } else { "No" });
-                }
-                _ => self.pick_value(&id, value),
+                _ => self.pick_value(
+                    &id,
+                    match value {
+                        "" => "Select…",
+                        "true" => "Yes",
+                        "false" => "No",
+                        value => value,
+                    },
+                ),
             }
         }
 
@@ -10991,6 +10996,29 @@ mod new_run_script {
         }
     }
 
+    /// A daemon with a stopped run of `tidy` in `docs`, whose commit `from` makes of the one a new
+    /// run starts from.
+    fn with_a_stopped_run(from: impl FnOnce(String) -> String) -> (ScriptDaemon, RunId) {
+        let id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FBW").unwrap();
+        let daemon = ScriptDaemon::new(script());
+        let projects = ["payments-api", "docs"];
+        *daemon.workspaces.lock().unwrap() =
+            vec![workspace("payments", &projects, Access::Approve)];
+        let mut runs = daemon.runs.lock().unwrap();
+        let mut stopped = make_test_run(id.clone(), RunStatus::Stopped, "tidy");
+        stopped.decisions.clear();
+        stopped.base_sha = from(runs[0].base_sha.clone());
+        stopped.request = Some("Tidy the docs".into());
+        stopped.target = runs[0].target.clone().map(|target| RunTarget {
+            project_id: "docs".to_string(),
+            work_item: Some("first-item".to_string()),
+            ..target
+        });
+        runs.push(stopped);
+        drop(runs);
+        (daemon, id)
+    }
+
     /// A stopped run is corrected from its own page: the screen opens on its project, workflow
     /// and request, whatever project was selected, and starts a run that names it. Every attempt
     /// at one correction carries one key, so a start whose answer was lost makes no second run.
@@ -10999,26 +11027,7 @@ mod new_run_script {
     /// Reached by: `crates/render/src/new_run.rs`
     #[gpui::test]
     fn a_correction_starts_where_its_stopped_run_did(cx: &mut TestAppContext) {
-        let stopped_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FBW").unwrap();
-        let daemon = ScriptDaemon::new(script());
-        *daemon.workspaces.lock().unwrap() = vec![workspace(
-            "payments",
-            &["payments-api", "docs"],
-            Access::Approve,
-        )];
-        {
-            let mut runs = daemon.runs.lock().unwrap();
-            let mut stopped = make_test_run(stopped_id.clone(), RunStatus::Stopped, "tidy");
-            stopped.decisions.clear();
-            stopped.base_sha = runs[0].base_sha.clone();
-            stopped.request = Some("Tidy the docs".into());
-            stopped.target = runs[0].target.clone().map(|target| RunTarget {
-                project_id: "docs".to_string(),
-                work_item: Some("first-item".to_string()),
-                ..target
-            });
-            runs.push(stopped);
-        }
+        let (daemon, stopped_id) = with_a_stopped_run(|base| base);
         let mut desk = Desk::on(cx, daemon);
         desk.press_new();
         desk.write(REQUEST_FIELD, "Unfinished");
@@ -11042,11 +11051,12 @@ mod new_run_script {
         assert_eq!(asked[0].workflow, "tidy");
         assert_eq!(asked[0].project.as_deref(), Some("docs"));
         desk.report(0, &Verdict::default());
-        desk.press(&primary("enter"));
-        assert_eq!(desk.focused().label, "Repeat on the same commit");
-        desk.press("enter");
         desk.write(REQUEST_FIELD, "Tidy the docs again");
         desk.press(&primary("enter"));
+        assert_eq!(desk.sent_runs().len(), 1, "it asks before it starts");
+        desk.report(0, &Verdict::default());
+        assert_eq!(desk.focused().label, "Repeat on the same commit");
+        desk.press("enter");
         let first = desk.next_start();
         assert_eq!(first.corrects.as_ref(), Some(&stopped_id));
         assert_eq!(
@@ -11087,6 +11097,63 @@ mod new_run_script {
             first,
             "a second attempt is the same start"
         );
+    }
+
+    /// A correction starts on the daemon's answer, and the person can be on another daemon by
+    /// then. No daemon receives that start, and the person reads so where they are. Back on the
+    /// first one the screen holds what they wrote, and one press starts it.
+    ///
+    /// Reached by: `crates/render/src/new_run.rs`
+    #[gpui::test]
+    fn a_correction_never_starts_on_another_daemon(cx: &mut TestAppContext) {
+        let (daemon, stopped_id) = with_a_stopped_run(|_| "fed9876".into());
+        let mut desk = Desk::on(cx, daemon);
+        desk.open_run_page(&stopped_id);
+        desk.click("session-prepare-correction");
+        desk.write(REQUEST_FIELD, "Tidy the docs again");
+        desk.press(&primary("enter"));
+        assert!(!desk.sent_runs().is_empty(), "it asks before it starts");
+        desk.switch_daemon(OTHER_DAEMON);
+        desk.report(0, &Verdict::default());
+        desk.nothing_sent();
+        let said = desk
+            .store
+            .read_with(&desk.cx, |s, _| s.status_notice.clone());
+        let said = said
+            .expect("the person reads that it did not start")
+            .message;
+        assert!(said.contains("before the run started"), "{said}");
+
+        desk.switch_daemon(HOME_DAEMON);
+        desk.open_run_page(&stopped_id);
+        desk.click("session-prepare-correction");
+        assert_eq!(desk.shown(REQUEST_FIELD), "Tidy the docs again");
+        desk.sent_runs();
+        desk.press(&primary("enter"));
+        assert_eq!(desk.sent_runs().len(), 1);
+        desk.report(0, &Verdict::default());
+        assert_eq!(desk.next_start().corrects, Some(stopped_id));
+    }
+
+    /// A person who left a correction while it asked reads why it did not start where they are.
+    ///
+    /// Reached by: `crates/render/src/new_run.rs`
+    #[gpui::test]
+    fn a_correction_that_stops_after_the_person_left_says_why(cx: &mut TestAppContext) {
+        let (daemon, stopped_id) = with_a_stopped_run(|base| base);
+        let mut desk = Desk::on(cx, daemon);
+        desk.open_run_page(&stopped_id);
+        desk.click("session-prepare-correction");
+        desk.press(&primary("enter"));
+        desk.click("nav-inbox");
+        desk.report(0, &Verdict::default());
+        let said = desk
+            .store
+            .read_with(&desk.cx, |s, _| s.status_notice.clone());
+        let said = said
+            .expect("the person reads that it did not start")
+            .message;
+        assert!(said.starts_with("The commit has not changed."), "{said}");
     }
 
     /// The keys alone reach everything on the screen, in the order it is read, and the pickers

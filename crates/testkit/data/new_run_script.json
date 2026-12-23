@@ -877,7 +877,7 @@
     },
     {
       "name": "a_boolean_that_needs_a_value_starts_with_neither_choice_made",
-      "rule": "A boolean the workflow gives no default shows neither choice until the person makes one, and one action answers either.",
+      "rule": "A boolean the workflow gives no default shows neither choice until the person makes one, and one action answers either or takes the answer back.",
       "steps": [
         { "step": "open" },
         { "step": "preflight_sent", "workflow": "acme/build" },
@@ -892,7 +892,11 @@
         { "step": "choose", "field": "confirm", "value": "true" },
         { "step": "preflight_sent", "workflow": "ship", "inputs": { "confirm": "true" } },
         { "step": "report" },
-        { "step": "field_shows", "field": "confirm", "text": "true" }
+        { "step": "field_shows", "field": "confirm", "text": "true" },
+        { "step": "choose", "field": "confirm", "value": "" },
+        { "step": "preflight_sent", "workflow": "ship" },
+        { "step": "report" },
+        { "step": "field_shows", "field": "confirm", "text": "" }
       ]
     },
     {

@@ -19,7 +19,7 @@ When stdout or stdin is redirected, `--json`, `--tsv`, or `--no-tui` is supplied
 | Inbox | Use `j` and `k` to select a case. Type `/` to filter by workspace, project, repository, work item, run, step, or decision. Combine terms with spaces. Press `Enter` to apply the filter, `Esc` to undo an edit or `Esc` again to clear the applied filter. The preview follows the highlighted case, beside the list at 80 columns and below it on smaller screens. Press `Enter` for the decision, active session, receipt or map. Use `m` for the map, `l` for an active session, or `v` to verify a receipt. |
 | New run | Write what the run is for and press `Enter`. `Ctrl+N` adds a line, `Tab` goes to the options, `Ctrl+S` starts from any of them and `Esc` goes back. |
 | Work | Press `1` for runs, `2` for the queue or `6` for initiatives. Use `/` to filter runs and `Enter` to inspect one. |
-| Run detail | Press `1` for the map, `2` for live output, `3` for the receipt or `4` for events. Press `d` to decide. Use `Esc` to return to the list. A run you start opens on `2`, ready to write to its agent. If no agent works in it, its first decision opens when it waits for you. |
+| Run detail | Press `1` for the map, `2` for live output, `3` for the receipt or `4` for events. Press `d` to decide. Use `Esc` to return to the list. A run you start opens on `2`, ready to write to its agent. If it asks you something before any agent works, that decision opens as soon as it waits for you. |
 | Live session | When several agents are active, select the step on the map. Use `m` to check the recipient and write a message, `Enter` to send it, `Ctrl+N` for another line, `!` to interrupt, `G` to follow the tail and `Esc` to return. |
 | Review | Use `Tab` to switch places, `j` and `k` to move, `p` to reveal proof and `n` for notes. |
 
@@ -31,7 +31,7 @@ Press `Esc` to return from a review or live session to the screen where you open
 
 If a step fails, open **Failure review** to see the attempts, any recorded exit status and the workflow file. Check the named step against the base commit. A personal workflow lives under the daemon user's home directory. Retry repeats the step on the same commit. Stop keeps the history. In the Inbox or on the map, `x` asks to stop an active run and `u` asks to resume a stopped run. Press `Enter` to confirm or `Esc` to cancel.
 
-To use a committed fix, open the stopped run in the same project and press `C`. The screen keeps the original workflow, project and workspace, and fills in the request. Press `Enter` to start a separate run from the new base, or `Esc` to return without starting one. If the commit has not changed, the screen says so before you start. From a shell, use `yunta run <workflow> --corrects <stopped-run-id>`. The command looks up the original project and workspace. A workspace correction gets a new work item.
+To use a committed fix, open the stopped run in the same project and press `C`. The screen keeps the original workflow, project and workspace, and fills in the request. Press `Enter` to start a separate run from the new base, or `Esc` to return without starting one. If the commit has not changed, nothing starts. Commit your fix and press `Ctrl+S`, or take **Repeat on the same commit** to test the same base. From a shell, use `yunta run <workflow> --corrects <stopped-run-id>`. The command looks up the original project and workspace. A workspace correction gets a new work item.
 
 The same key can do different things on another screen. Press `?` for the active shortcuts.
 

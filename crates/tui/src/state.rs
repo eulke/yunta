@@ -5363,7 +5363,7 @@ impl TuiApp {
         let shown = self.new_runs.current().run.workflow().map(str::to_string);
         let first = || self.workflows.first().map(|workflow| workflow.name.clone());
         if let Some(name) = shown.or_else(first) {
-            return self.request_edit_workflow_by_name(&name);
+            return self.edit_workflow_of_new_run(&name);
         }
         self.notice = Some("No workflow available to edit.".to_string());
         UpdateOutcome::handled(Vec::new())

@@ -350,7 +350,8 @@ impl<'a> Screen<'a> {
         let asked = asked.and_then(|at| self.asked.get(at));
         let (question, run) = asked.ok_or("no run.preflight to answer")?;
         let report = (self.script).report(run, PreflightMode::Readiness, verdict.clone());
-        self.model.checked(*question, report);
+        let reaction = self.model.checked(*question, report);
+        self.react(reaction);
         Ok(())
     }
 

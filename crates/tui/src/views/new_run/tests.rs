@@ -551,6 +551,7 @@ impl<'a> Driver<'a> {
             return same(&self.at(field)?.0, &value.to_string());
         }
         self.take_row(match value {
+            "" => "Select…",
             "true" => "Yes",
             "false" => "No",
             value => value,
@@ -1182,8 +1183,8 @@ fn read_field(
         no if no == "No" => "false".to_string(),
         text => text,
     };
-    // A choice with nothing chosen paints its sign alone.
-    let text = if text == grid.theme.opens_glyph() {
+    // The words of a choice with nothing chosen, which with the focus read like any other.
+    let text = if text == grid.theme.words("Select…") {
         String::new()
     } else {
         text

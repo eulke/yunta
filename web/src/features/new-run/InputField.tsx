@@ -66,8 +66,7 @@ export function InputField({ draft, view }: { draft: Draft; view: FieldView }) {
           {...invalid}
         />
       );
-    case "choice": {
-      const unset = view.text === "" || (declared !== undefined && declared.default == null);
+    case "choice":
       return (
         <SelectOf
           id={fieldId(field)}
@@ -75,11 +74,10 @@ export function InputField({ draft, view }: { draft: Draft; view: FieldView }) {
           value={view.text}
           disabled={model.isStarting()}
           invalid={view.words === null ? undefined : wordsId(field)}
-          choices={[...(unset ? [{ value: "", label: "Select…" }] : []), ...view.control.choices]}
+          choices={view.control.choices}
           onPick={(value) => draft.act({ kind: "choose", input: view.input, value })}
         />
       );
-    }
     case "checkbox":
       return (
         <input

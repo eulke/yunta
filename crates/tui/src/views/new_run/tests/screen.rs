@@ -4,6 +4,7 @@
 use yunta_domain::event::DecisionKind;
 use yunta_domain::id::{DecisionId, NodePath, SessionId};
 use yunta_domain::launch::SandboxBackend;
+use yunta_domain::outline::{RouteStop, RouteStopMark};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::Role;
 use yunta_protocol::views::{
@@ -95,6 +96,25 @@ impl Driver<'_> {
             Request::Preflight(_) => None,
         });
         start.expect("a start was sent")
+    }
+
+    /// Opens the correction of `stopped` from its own map.
+    fn corrects(&mut self, stopped: &RunView) {
+        self.go_to_runs().expect("Esc goes back to the runs");
+        self.app.runs = vec![stopped.clone()];
+        self.app.active_run = Some(stopped.clone());
+        self.app.screen = ScreenId::RunMap;
+        self.press(KeyCode::Char('C'));
+        assert_eq!(self.app.screen, ScreenId::NewRun);
+    }
+
+    /// Starts the correction on screen, which goes out once the daemon says from which commit.
+    fn starts_correcting(&mut self) {
+        self.key(control('s'));
+        assert!(self.sent_no_start(), "it asks first");
+        let last = self.asked.len().checked_sub(1);
+        self.answer(last, &Verdict::default())
+            .expect("it asked which commit it starts from");
     }
 
     fn sent_no_start(&self) -> bool {
@@ -310,14 +330,32 @@ fn a_start_in_flight_holds_on_every_way_back_until_it_fails() {
     assert_eq!(driver.start_sent().run.request.as_deref(), Some(TEXT));
 }
 
+/// A run whose first agent works only once a person decides, or that has none, opens on that
+/// decision.
 #[test]
-fn a_run_without_agents_opens_the_decision_it_waits_for() {
+fn a_run_that_asks_before_any_agent_works_opens_the_decision_it_waits_for() {
     let (script, theme) = (load(), TuiTheme::plain_unicode());
-    let mut driver = on_screen(&script, &theme, WIDE, "check");
-    driver.key(control('s'));
-    let mut run = driver.run_starts(|_| {});
+    for workflow in ["check", "acme/build"] {
+        let mut driver = on_screen(&script, &theme, WIDE, workflow);
+        driver.key(control('s'));
+        if driver.sent_no_start() {
+            driver.writes(TEXT);
+            driver.key(control('s'));
+        }
+        let run = driver.run_starts(|run| {
+            let asks = |stop: &RouteStop| stop.mark != RouteStopMark::Asks;
+            run.route.stops.sort_by_key(asks);
+        });
+        opens_its_decision_once(&mut driver, run);
+    }
+}
+
+fn opens_its_decision_once(driver: &mut Driver<'_>, mut run: RunView) {
     assert_eq!(driver.app.screen, ScreenId::RunMap);
-    assert!(driver.paint().cursor.is_none(), "it has nobody to write to");
+    assert!(
+        driver.paint().cursor.is_none(),
+        "nobody reads a message yet"
+    );
     let decision = DecisionId::from_parts(1_800_000_000_000, 9);
     run.revision += 1;
     run.status = RunStatus::Waiting;
@@ -375,6 +413,7 @@ fn a_correction_is_its_own_draft_and_every_try_of_it_is_one_run() {
         ..RunRequest::default()
     });
     stopped.status = RunStatus::Stopped;
+    stopped.base_sha = "fed9876".into();
     stopped.target = Some(RunTargetView {
         project_id: "api".into(),
         repository_id: yunta_domain::id::ProjectId::example(),
@@ -391,15 +430,7 @@ fn a_correction_is_its_own_draft_and_every_try_of_it_is_one_run() {
         changed_paths: Vec::new(),
         rejected_paths: Vec::new(),
     });
-    let corrects = |driver: &mut Driver<'_>| {
-        driver.go_to_runs().expect("Esc goes back to the runs");
-        driver.app.runs = vec![stopped.clone()];
-        driver.app.active_run = Some(stopped.clone());
-        driver.app.screen = ScreenId::RunMap;
-        driver.press(KeyCode::Char('C'));
-        assert_eq!(driver.app.screen, ScreenId::NewRun);
-    };
-    corrects(&mut driver);
+    driver.corrects(&stopped);
     assert_eq!(driver.text(), TEXT);
     driver.writes("Round them down");
 
@@ -419,9 +450,9 @@ fn a_correction_is_its_own_draft_and_every_try_of_it_is_one_run() {
     driver.press(KeyCode::Char('s'));
     assert_eq!(driver.text(), "The project's own draft");
 
-    corrects(&mut driver);
+    driver.corrects(&stopped);
     assert_eq!(driver.text(), "Round them down");
-    driver.key(control('s'));
+    driver.starts_correcting();
     let first = driver.start_sent();
     assert_eq!(first.corrects.as_ref(), Some(&stopped.id));
     assert_eq!(first.run.project.as_deref(), Some("api"));
@@ -439,14 +470,60 @@ fn a_correction_is_its_own_draft_and_every_try_of_it_is_one_run() {
         screen,
         error: ProtocolError::new(ErrorCode::Unavailable, None, "Try again."),
     });
-    driver.key(control('s'));
+    driver.starts_correcting();
     assert_eq!(driver.start_sent().run.idempotency_key.as_ref(), Some(&key));
     driver.run_starts(|_| {});
 
-    corrects(&mut driver);
+    driver.corrects(&stopped);
     assert_eq!(driver.text(), TEXT, "a correction that started is over");
-    driver.key(control('s'));
+    driver.starts_correcting();
     assert_ne!(driver.start_sent().run.idempotency_key, Some(key));
+}
+
+/// A correction starts on the daemon's answer. What keeps it from starting then is said where the
+/// person is: beside its way out while they wait there, and under the stopped run once they left,
+/// since leaving goes back to it.
+#[test]
+fn a_correction_that_does_not_start_says_why_where_the_person_is() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "tidy");
+    let mut stopped = driver.started(&RunRequest {
+        workflow: "tidy".into(),
+        request: Some(TEXT.into()),
+        ..RunRequest::default()
+    });
+    stopped.status = RunStatus::Stopped;
+    let failure = |fix: &str| ProtocolError::new(ErrorCode::Unavailable, None, fix);
+
+    driver.corrects(&stopped);
+    driver.starts_correcting();
+    assert!(driver.sent_no_start(), "its commit is the one that failed");
+    let repeat = Focused::WayOut("Repeat on the same commit".into());
+    assert_eq!(driver.paint().focus, Some(repeat));
+
+    driver.key(control('s'));
+    driver.press(KeyCode::Esc);
+    let (screen, question, _) = driver.asked.last().cloned().expect("it asks again");
+    driver.tell(News::PreflightFailed {
+        screen,
+        question,
+        error: failure("Start the daemon again."),
+    });
+    assert_eq!(driver.app.screen, ScreenId::RunMap);
+    assert!(driver.shows("Start the daemon again."));
+
+    driver.press(KeyCode::Char('C'));
+    let ways_out = driver.paint().ways_out;
+    assert_eq!(ways_out.first().map(String::as_str), Some("Try again"));
+    driver.starts_correcting();
+    driver.press(KeyCode::Enter);
+    driver.press(KeyCode::Esc);
+    let (screen, _) = driver.starting.take().expect("the person repeated it");
+    driver.tell(News::StartRunFailed {
+        screen,
+        error: failure("Close the other terminal."),
+    });
+    assert!(driver.shows("Close the other terminal."));
 }
 
 // Who may start.
@@ -464,6 +541,24 @@ fn a_viewer_reads_the_screen_and_why_it_starts_nothing() {
     let why = "Read-only session; runner role required to start a run.";
     assert_eq!(seen.notice.as_deref(), Some(why));
     assert_eq!(driver.text(), TEXT);
+}
+
+/// `Try again` is a start like any other: who may not start a run starts none with it.
+#[test]
+fn a_way_out_that_starts_the_run_is_withheld_with_the_start() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
+    driver.writes(TEXT);
+    driver.press(KeyCode::Enter);
+    driver.start_sent();
+    let (screen, _) = driver.starting.take().expect("a start is in flight");
+    let error = ProtocolError::new(ErrorCode::Unavailable, None, "Start the daemon again.");
+    driver.tell(News::StartRunFailed { screen, error });
+    let again = Focused::WayOut("Try again".into());
+    assert_eq!(driver.paint().focus, Some(again));
+    driver.app.connected_role = Some(Role::Viewer);
+    driver.press(KeyCode::Enter);
+    assert!(driver.sent_no_start());
 }
 
 #[test]
@@ -675,6 +770,19 @@ fn the_files_of_another_project_are_not_the_terminals_to_edit() {
         driver.press(KeyCode::Tab);
         assert!(!driver.shows(&words), "read, and the person moved on");
     }
+
+    // The palette edits the workflow on screen, which is another project's all the same.
+    let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
+    driver.press(KeyCode::Tab);
+    driver.key(control('k'));
+    for letter in "workflow YAML".chars() {
+        driver.press(KeyCode::Char(letter));
+    }
+    driver.press(KeyCode::Enter);
+    assert!(driver.shows(&format!(
+        "Open Yunta in {} to edit its",
+        script.project.name
+    )));
 }
 
 // Writing, and the lists.

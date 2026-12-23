@@ -14,6 +14,9 @@
 // a start sends `run.start` at once, and a refusal repaints the screen. A start kept back until a
 // check agrees loses the tap that also leaves the text field.
 //
+// A correction is the exception. The daemon starts one from any commit, the one that failed
+// included, so its start asks first and goes out on the answer. The press is kept meanwhile.
+//
 // A pick is held only where it differs from what the workflow or the project says, so no request
 // carries a default and applying the default stays the daemon's. What is painted is derived from
 // what is held and from the last report. An issue of that report is painted while the part of the
@@ -159,7 +162,7 @@ export type Remedy =
   | { readonly kind: "use_model"; readonly runner: string; readonly model: string }
   /** Asks the same question once more, for what changed outside the screen. */
   | { readonly kind: "check_again" }
-  /** Lets a correction start from the commit the stopped run started from. */
+  /** Starts a correction from the commit the stopped run started from. */
   | { readonly kind: "repeat_commit" }
   /** Drops every model, answer and asking rule picked for the workflow. */
   | { readonly kind: "clear_models_and_decisions" };
@@ -256,6 +259,8 @@ interface Answer {
 type Start =
   /** None is in flight, and nothing the screen paints is about the last one. */
   | { readonly kind: "ready" }
+  /** A correction asked which commit it starts from, and goes out on the answer. */
+  | { readonly kind: "asking"; readonly run: RunRequest }
   | { readonly kind: "in_flight"; readonly run: RunRequest }
   /** It was not sent: this field needs a value. */
   | { readonly kind: "unfilled"; readonly field: Field }
@@ -508,7 +513,7 @@ export class NewRun {
         if (this.subject.kind === "correction") {
           this.subject.repeatsCommit = true;
         }
-        break;
+        return this.sendStart();
       case "clear_models_and_decisions": {
         const setup = this.setupToChange();
         if (setup) {
@@ -523,14 +528,26 @@ export class NewRun {
   }
 
   /**
-   * Sends the start, or says why there is nothing to send yet. A start that stops here leaves the
-   * field the person was in, so it asks about a text it took from it.
+   * Sends the start, or says why there is nothing to send yet. A correction asks first: only an
+   * answer says whether its commit holds the fix, and an earlier one may be old.
    */
   private sendStart(): Reaction {
     const run = this.request();
     if (!run) {
       return { send: null, focus: this.firstWayOut() };
     }
+    if (!this.firstUnfilled() && this.stoppedCommit() !== null) {
+      this.start = { kind: "asking", run };
+      return { send: this.question(run, false), focus: null };
+    }
+    return this.startOrStop(run);
+  }
+
+  /**
+   * Sends the start of `run`, unless what the screen knows stops it. A start that stops here
+   * leaves the field the person was in, so it asks about a text it took from it.
+   */
+  private startOrStop(run: RunRequest): Reaction {
     this.start = { kind: "ready" };
     const unfilled = this.firstUnfilled();
     if (unfilled) {
@@ -541,7 +558,7 @@ export class NewRun {
       const wayOut: WayOut = { at: "here", remedy: { kind: "check_again" } };
       return { send: this.ask(), focus: { kind: "way_out", wayOut } };
     }
-    if (this.repeatsTheStoppedCommit()) {
+    if (this.startsFromTheStoppedCommit()) {
       const wayOut: WayOut = { at: "here", remedy: { kind: "repeat_commit" } };
       return { send: this.ask(), focus: { kind: "way_out", wayOut } };
     }
@@ -597,24 +614,31 @@ export class NewRun {
   }
 
   /** The report that answers `question`. One that answers an older question changes nothing. */
-  checked(question: Question, report: PreflightReport): void {
+  checked(question: Question, report: PreflightReport): Reaction {
     const asked = this.asked;
     if (asked?.question !== question) {
-      return;
+      return NOTHING;
     }
     const before = asked.again ? (this.answer?.report.issues ?? []) : [];
     const confirmed = before.filter((issue) => report.issues.some((other) => same(other, issue)));
     this.answer = { run: asked.run, report, confirmed };
+    return this.start.kind === "asking" ? this.startOrStop(this.start.run) : NOTHING;
   }
 
   /**
-   * `question` got an error and no report. The screen says nothing of it, since a start needs no
-   * report and says its own errors, and the next step asks again.
+   * `question` got an error and no report. The screen says it only of a start that waited for the
+   * answer. Any other start needs no report and says its own errors, and the next step asks again.
    */
-  checkFailed(question: Question): void {
-    if (this.asked?.question === question) {
-      this.asked = null;
+  checkFailed(question: Question, error: DaemonError): Reaction {
+    if (this.asked?.question !== question) {
+      return NOTHING;
     }
+    this.asked = null;
+    if (this.start.kind !== "asking") {
+      return NOTHING;
+    }
+    this.start = { kind: "failed", run: this.start.run, error };
+    return { send: null, focus: this.firstWayOut() };
   }
 
   /**
@@ -674,9 +698,9 @@ export class NewRun {
     return this.open;
   }
 
-  /** Whether a `run.start` is in flight, which holds the screen still. */
+  /** Whether a start is on its way, which holds the screen still. */
   isStarting(): boolean {
-    return this.start.kind === "in_flight";
+    return this.start.kind === "asking" || this.start.kind === "in_flight";
   }
 
   /** The name of the workflow the screen starts, or `null` while none is offered. */
@@ -893,25 +917,27 @@ export class NewRun {
   }
 
   /**
-   * Whether this corrects a run from the very commit that run started from, and the person did not
-   * choose to.
+   * The commit a correction may not start from: the stopped run's own, unless the person chose to
+   * repeat it or brings what no commit has.
    */
-  private repeatsTheStoppedCommit(): boolean {
-    if (this.subject.kind !== "correction" || this.subject.repeatsCommit) {
-      return false;
-    }
+  private stoppedCommit(): string | null {
+    const { subject } = this;
+    const leaves = subject.kind === "correction" && !subject.repeatsCommit && !this.uncommitted;
+    return leaves ? subject.baseSha : null;
+  }
+
+  private startsFromTheStoppedCommit(): boolean {
     const answer = this.lastAnswer();
     return (
       answer !== null &&
       (answer.run.base ?? null) === this.branch &&
-      answer.report.base_sha === this.subject.baseSha
+      answer.report.base_sha === this.stoppedCommit()
     );
   }
 
   /**
    * Whether the project holds another repository than the one the stopped run worked in: its name
-   * can be registered for a different one meanwhile, and the daemon starts a correction there all
-   * the same.
+   * can be registered for a different one meanwhile. The daemon refuses that correction.
    */
   private correctsElsewhere(): boolean {
     if (this.subject.kind !== "correction" || this.subject.repository === null) {
@@ -1046,7 +1072,10 @@ export class NewRun {
   /** The fields of the box, in declaration order: every input a person must give. */
   fields(): ReadonlyArray<FieldView> {
     return this.ownInputs(true).map((input) =>
-      this.fieldView(input, input.kind.type === "bool" ? YES_OR_NO : controlOf(input)),
+      this.fieldView(
+        input,
+        input.kind.type === "bool" ? choiceOf(input, YES_OR_NO) : controlOf(input),
+      ),
     );
   }
 
@@ -1244,7 +1273,7 @@ export class NewRun {
         "Register that repository again, then check again.",
       );
       offerHere({ kind: "check_again" });
-    } else if (this.repeatsTheStoppedCommit()) {
+    } else if (this.startsFromTheStoppedCommit()) {
       say("The commit has not changed.", "Commit your fix first or explicitly repeat this commit.");
       offerHere({ kind: "repeat_commit" });
       offerHere({ kind: "check_again" });
@@ -1650,13 +1679,10 @@ export interface BranchRow {
 
 const NO_STEPS: ExecutionPlan = { steps: [], choices: [], truncated: false };
 
-const YES_OR_NO: Control = {
-  kind: "choice",
-  choices: [
-    { value: "true", label: "Yes" },
-    { value: "false", label: "No" },
-  ],
-};
+const YES_OR_NO: ReadonlyArray<Choice> = [
+  { value: "true", label: "Yes" },
+  { value: "false", label: "No" },
+];
 
 function emptySetup(): Setup {
   return { inputs: new Map(), runners: new Map(), answers: new Map(), asksAtEveryGate: false };
@@ -1748,11 +1774,17 @@ function controlOf(input: WorkflowInputView): Control {
     case "bool":
       return { kind: "checkbox" };
     case "enum":
-      return {
-        kind: "choice",
-        choices: (input.values ?? []).map((value) => ({ value, label: value })),
-      };
+      return choiceOf(
+        input,
+        (input.values ?? []).map((value) => ({ value, label: value })),
+      );
   }
+}
+
+/** A choice among `values`, the first to choose none where the workflow gives no default. */
+function choiceOf(input: WorkflowInputView, values: ReadonlyArray<Choice>): Control {
+  const none = input.default == null ? [{ value: "", label: "Select…" }] : [];
+  return { kind: "choice", choices: [...none, ...values] };
 }
 
 function pillOf(kind: PillKind, label: string, changed: boolean, problem: boolean): Pill {

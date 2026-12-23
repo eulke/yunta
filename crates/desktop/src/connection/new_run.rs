@@ -22,7 +22,7 @@ use yunta_protocol::methods::{Method, ProjectParams, RunPreflightParams, RunStar
 use yunta_protocol::views::{PreflightReport, ProjectView, RunView};
 use yunta_render::new_run::{Action, Call, Question, Reaction, Remedy};
 
-use super::DaemonConnection;
+use super::{daemon_switched_err, DaemonConnection};
 use crate::new_run::{NewRunPlace, StartAccess};
 use crate::preview;
 use crate::workspace::{ConfigScope, ConnectionState, FactorySection, StatusNotice};
@@ -70,7 +70,7 @@ impl DaemonConnection {
     /// Takes one step of a person on the New run screen. A person who may not start there can
     /// still write and choose, and `Check again` asks the daemon how things stand.
     pub fn act_on_new_run(&self, action: Action, cx: &mut Context<Self>) {
-        let starts = matches!(action, Action::Start | Action::Take(Remedy::TryAgain));
+        let starts = action.starts();
         if self.store.read(cx).start_access() != StartAccess::Granted {
             if action == Action::Take(Remedy::CheckAgain) {
                 self.refresh_all(cx);
@@ -154,10 +154,7 @@ impl DaemonConnection {
         }
         if store.active_daemon.is_preview {
             let report = preview::new_run::report(&params);
-            self.store.update(cx, |s, cx| {
-                s.new_run_checked(&place, question, report);
-                cx.notify();
-            });
+            self.take_new_run_check(&place, question, Ok(report), cx);
             return;
         }
         let answer = self.ask_for_new_run::<PreflightReport, _>(Method::RunPreflight, params);
@@ -167,13 +164,7 @@ impl DaemonConnection {
             let _ = conn.update(cx, |conn, cx| {
                 let maintained =
                     matches!(&answer, Err(error) if error.rule.as_deref() == Some("migration_required"));
-                conn.store.update(cx, |s, cx| {
-                    match answer {
-                        Ok(report) => s.new_run_checked(&place, question, report),
-                        Err(_) => s.new_run_check_failed(&place, question),
-                    }
-                    cx.notify();
-                });
+                conn.take_new_run_check(&place, question, answer, cx);
                 conn.preview_new_run_setup(&place, cx);
                 if maintained && conn.is_on_daemon(&place, cx) {
                     conn.refresh_all(cx);
@@ -183,7 +174,26 @@ impl DaemonConnection {
         .detach();
     }
 
+    fn take_new_run_check(
+        &self,
+        place: &NewRunPlace,
+        question: Question,
+        answer: Result<PreflightReport, ProtocolError>,
+        cx: &mut Context<Self>,
+    ) {
+        let reaction = self.store.update(cx, |s, cx| {
+            cx.notify();
+            s.new_run_checked(place, question, answer)
+        });
+        self.follow_new_run(place, reaction, cx);
+    }
+
     fn start_new_run(&self, place: NewRunPlace, params: RunStartParams, cx: &mut Context<Self>) {
+        // A correction goes out on an answer, and the person can leave its daemon meanwhile.
+        if self.is_switching() || !self.is_on_daemon(&place, cx) {
+            self.refuse_new_run(&place, daemon_switched_err("before the run started"), cx);
+            return;
+        }
         if self.store.read(cx).active_daemon.is_preview {
             let words = format!(
                 "Preview mode: connect to a daemon to start `{}`",

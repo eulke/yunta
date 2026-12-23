@@ -73,10 +73,21 @@ impl Screen {
 
     /// Answers the last question with `issues`, on a machine where `blocked` cannot launch.
     fn report(&mut self, issues: Vec<PreflightIssue>, blocked: &[&str]) {
+        self.answer(verdict(issues, blocked), |_| {});
+    }
+
+    /// Answers the last question with a report that finds nothing wrong, from the commit `base`.
+    fn report_at(&mut self, base: &str) {
+        self.answer(Verdict::default(), |report| report.base_sha = base.into());
+    }
+
+    /// Answers the last question with the report of `verdict`, as `change` leaves it.
+    fn answer(&mut self, verdict: Verdict, change: impl FnOnce(&mut PreflightReport)) {
         let (question, run) = self.asked.as_ref().expect("a question was asked");
-        let verdict = verdict(issues, blocked);
-        let report = self.script.report(run, PreflightMode::Readiness, verdict);
-        self.model.checked(*question, report);
+        let mut report = self.script.report(run, PreflightMode::Readiness, verdict);
+        change(&mut report);
+        let reaction = self.model.checked(*question, report);
+        self.react(reaction);
     }
 
     fn write(&mut self, field: Field, text: &str) {
@@ -653,11 +664,19 @@ fn a_declared_input_shows_the_control_its_kind_takes() {
             ),
             with(
                 named("confirm"),
-                Control::Choice(vec![Choice::of("true", "Yes"), Choice::of("false", "No")])
+                Control::Choice(vec![
+                    Choice::of("", "Select…"),
+                    Choice::of("true", "Yes"),
+                    Choice::of("false", "No"),
+                ])
             ),
             with(
                 named("speed"),
-                Control::Choice(vec![Choice::of("slow", "slow"), Choice::of("fast", "fast")])
+                Control::Choice(vec![
+                    Choice::of("", "Select…"),
+                    Choice::of("slow", "slow"),
+                    Choice::of("fast", "fast"),
+                ])
             ),
         ]
     );
@@ -673,6 +692,24 @@ fn a_declared_input_shows_the_control_its_kind_takes() {
     let [_, dry] = screen.model.options().try_into().expect("two options");
     assert_eq!(dry.label, "Only say what would change");
     assert_eq!((dry.description, dry.control), (None, Control::Checkbox));
+}
+
+/// Choosing none is choosing the default, so a choice offers it only where there is no default.
+#[test]
+fn a_choice_with_a_default_offers_no_way_to_choose_none() {
+    for default in [None, Some("slow".to_string())] {
+        let mut screen = Screen::changed("ship", |workflow| {
+            workflow.listed.inputs[3].default.clone_from(&default);
+        });
+        screen.report(vec![], &[]);
+        let options = screen.model.options();
+        let speed = options.iter().find(|option| option.input == "speed");
+        let Some(Control::Choice(choices)) = speed.map(|speed| &speed.control) else {
+            panic!("speed is a choice the workflow can do without: {options:?}");
+        };
+        let offers_none = choices.iter().any(|choice| choice.value.is_empty());
+        assert_eq!(offers_none, default.is_none());
+    }
 }
 
 #[test]
@@ -833,14 +870,10 @@ fn a_model_that_cannot_launch_says_why_in_full() {
         ("policy_provider_denied", "Not available"),
     ] {
         let mut screen = Screen::on("tidy");
-        let (question, run) = screen.asked.clone().expect("a question was asked");
         let mut verdict = verdict(vec![], &["builder"]);
         let mut issues = verdict.cannot_launch.values_mut();
         issues.next().expect("one runner").code = code.into();
-        let report = screen
-            .script
-            .report(&run, PreflightMode::Readiness, verdict);
-        screen.model.checked(question, report);
+        screen.answer(verdict, |_| {});
         let Some(ModelPicker::Step { rows, .. }) = screen.model.model_picker() else {
             panic!("tidy has one step");
         };
@@ -1094,41 +1127,90 @@ fn a_correction_of_the_same_commit_starts_only_when_the_person_repeats_it() {
         (same.to_vec(), ways_out.map(str::to_string).to_vec())
     );
     screen.act(Action::Start);
+    screen.report(vec![], &[]);
     assert_eq!(screen.start, None);
     let repeat = WayOut::Here(Remedy::RepeatCommit);
     assert_eq!(screen.focus, Some(Focus::WayOut(repeat)));
     screen.act(Action::Take(Remedy::RepeatCommit));
     assert_eq!(screen.model.notice(), None);
-    screen.act(Action::Start);
-    let start = screen.start.expect("the start is sent");
+    let start = screen.start.expect("repeating it is starting it");
     assert_eq!(start.corrects, Some(stopped_run().id));
     assert_eq!(start.run.idempotency_key.as_deref(), Some("one-correction"));
 }
 
+/// Only an answer says whether the fix is in the commit, and one from before the start may be old:
+/// a correction that goes out without it can repeat the run that failed, step by step.
 #[test]
-fn a_correction_of_another_commit_starts_at_once() {
-    for committed_first in [true, false] {
+fn a_correction_asks_which_commit_it_starts_from_before_it_goes_out() {
+    for answered_before in [false, true] {
         let mut screen = correction();
-        screen.report(vec![], &[]);
-        if committed_first {
-            screen.act(Action::Take(Remedy::CheckAgain));
-            let (question, run) = screen.asked.clone().expect("a question was asked");
-            let mode = PreflightMode::Readiness;
-            let mut report = screen.script.report(&run, mode, Verdict::default());
-            report.base_sha = "fed9876".into();
-            screen.model.checked(question, report);
-        } else {
-            // No report says which commit this branch is at, so nothing stops the start.
-            screen.act(Action::StartFrom("release/2.4".into()));
+        if answered_before {
+            screen.report(vec![], &[]);
+            assert!(screen.model.notice().is_some(), "the fix is not in yet");
         }
-        assert_eq!(screen.model.notice(), None);
+        let before = screen.asked.clone();
         screen.act(Action::Start);
-        assert!(screen.start.is_some());
+        assert_eq!(screen.start, None);
+        assert_ne!(screen.asked, before, "the start asks");
+        assert!(screen.model.is_starting());
+        assert_eq!(screen.model.start_label(), "Starting…");
+        screen.report_at("fed9876");
+        let start = screen.start.take().expect("the start is sent");
+        assert_eq!(start.corrects, Some(stopped_run().id));
+        assert_eq!(screen.model.notice(), None);
     }
 }
 
-/// The daemon corrects a run in whatever repository its project is registered for, so the screen
-/// is the one that says it is another.
+/// The fix is in what no commit has, so the run starts from another tree than the stopped one.
+#[test]
+fn a_correction_with_uncommitted_changes_starts_from_the_same_commit() {
+    let mut screen = correction();
+    screen.report(vec![], &[]);
+    screen.act(Action::IncludeUncommitted(true));
+    assert_eq!(screen.model.notice(), None);
+    screen.act(Action::Start);
+    let start = screen.start.expect("the start is sent");
+    assert!(start.run.with_changes);
+}
+
+#[test]
+fn a_correction_that_cannot_learn_its_commit_says_why_and_can_be_sent_again() {
+    let mut screen = correction();
+    screen.act(Action::Start);
+    let (question, _) = screen.asked.clone().expect("the start asks");
+    let error = ProtocolError::internal("the daemon lost its store; start it again");
+    let failed = screen.model.check_failed(question, error);
+    screen.react(failed);
+    let says = vec![pair("The daemon lost its store; start it again.", "")];
+    assert_eq!(screen.notice(), (says, vec!["Try again".to_string()]));
+    let try_again = WayOut::Here(Remedy::TryAgain);
+    assert_eq!(screen.focus, Some(Focus::WayOut(try_again.clone())));
+    assert_eq!(screen.start, None);
+    screen.act(Action::Take(Remedy::TryAgain));
+    screen.report_at("fed9876");
+    assert!(screen.start.is_some());
+}
+
+/// A person who leaves meanwhile finds the run started, or the words that stopped it.
+#[test]
+fn a_correction_goes_on_to_start_after_the_person_leaves() {
+    let mut screen = correction();
+    screen.act(Action::Start);
+    screen.act(Action::Leave);
+    screen.report_at("fed9876");
+    assert!(screen.start.is_some());
+
+    let mut screen = correction();
+    screen.act(Action::Start);
+    screen.act(Action::Leave);
+    screen.report(vec![], &[]);
+    assert_eq!(screen.start, None);
+    screen.act(Action::Open);
+    assert!(screen.model.notice().is_some());
+}
+
+/// The daemon refuses such a correction, in words that name no way back to it. The screen says it
+/// before anybody starts one.
 #[test]
 fn a_correction_in_another_repository_does_not_start() {
     let repository = |origin: &str| RunTargetView {
@@ -1154,12 +1236,10 @@ fn a_correction_in_another_repository_does_not_start() {
     let model = NewRun::correcting(Target::default(), &stopped, "one-correction".into());
     let mut screen = Screen::of(script(), model);
     let answer = |screen: &mut Screen, origin: &str| {
-        let (question, run) = screen.asked.clone().expect("a question was asked");
-        let mode = PreflightMode::Readiness;
-        let mut report = screen.script.report(&run, mode, Verdict::default());
-        report.base_sha = "fed9876".into();
-        report.target = Some(repository(origin));
-        screen.model.checked(question, report);
+        screen.answer(Verdict::default(), |report| {
+            report.base_sha = "fed9876".into();
+            report.target = Some(repository(origin));
+        });
     };
     answer(&mut screen, "github.com/shop/storefront");
     let differs = pair(
@@ -1169,13 +1249,13 @@ fn a_correction_in_another_repository_does_not_start() {
     let ways_out = vec!["Check again".to_string()];
     assert_eq!(screen.notice(), (vec![differs], ways_out));
     screen.act(Action::Start);
+    answer(&mut screen, "github.com/shop/storefront");
     assert_eq!(screen.start, None);
     let again = WayOut::Here(Remedy::CheckAgain);
     assert_eq!(screen.focus, Some(Focus::WayOut(again)));
-    screen.act(Action::Take(Remedy::CheckAgain));
+    screen.act(Action::Start);
     answer(&mut screen, "github.com/shop/payments");
     assert_eq!(screen.model.notice(), None);
-    screen.act(Action::Start);
     assert!(screen.start.is_some());
 }
 
@@ -1273,12 +1353,14 @@ fn a_list_read_again_keeps_the_workflow_on_screen() {
 fn a_check_that_failed_is_silent_and_the_next_step_asks_again() {
     let mut screen = Screen::on("check");
     let (failed, run) = screen.asked.clone().expect("a question was asked");
-    screen.model.check_failed(failed);
+    let error = ProtocolError::internal("the daemon lost its store; start it again");
+    let silent = screen.model.check_failed(failed, error.clone());
+    assert_eq!(silent, Reaction::default());
     assert_eq!(screen.model.notice(), None);
     screen.act(Action::LeaveField);
     let (again, same) = screen.asked.clone().expect("a question was asked");
     assert!(again != failed && same == run);
-    screen.model.check_failed(failed);
+    let _ = screen.model.check_failed(failed, error);
     screen.act(Action::LeaveField);
     assert_eq!(screen.asked, Some((again, same)), "an old failure is late");
 }

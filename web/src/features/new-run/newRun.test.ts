@@ -241,7 +241,7 @@ class Screen {
     if (!asked) {
       throw new Error("no run.preflight to answer");
     }
-    this.model.checked(asked.question, reportOf(asked.run, "readiness", verdict));
+    this.react(this.model.checked(asked.question, reportOf(asked.run, "readiness", verdict)));
   }
 
   takeStart(): RunRequest {
@@ -332,12 +332,12 @@ function answerTo(
   reaction: Reaction,
   baseSha = "abc1234",
   target?: PreflightReport["target"],
-) {
+): Reaction {
   if (reaction.send?.kind !== "preflight") {
     throw new Error(`expected a question, got ${JSON.stringify(reaction)}`);
   }
   const { question, params } = reaction.send;
-  model.checked(question, {
+  return model.checked(question, {
     ...reportOf(params, "readiness", {}),
     base_sha: baseSha,
     target,
@@ -407,37 +407,93 @@ describe("a correction", () => {
     expect(model.recentRuns()).toEqual([]);
   });
 
+  /** A correction the person is on, with the first check still unanswered. */
+  function correction(): NewRun {
+    return opened(NewRun.correcting(TARGET, STOPPED, "key"));
+  }
+
   it("asks before it repeats the stopped run's own commit, and every start carries one key", () => {
-    const model = NewRun.correcting(TARGET, STOPPED, "key");
-    model.projectRead(SCRIPT.project);
-    model.workflowsListed(scriptSummaries());
-    answerTo(model, model.act({ kind: "open" }));
+    const model = correction();
+    const withheld = answerTo(model, model.act({ kind: "start" }));
     expect(model.notice()?.says[0]?.lead).toBe("The commit has not changed.");
-    const withheld = model.act({ kind: "start" });
-    expect(withheld.send).toBeNull();
-    expect(withheld.focus).toEqual({
-      kind: "way_out",
-      wayOut: { at: "here", remedy: { kind: "repeat_commit" } },
+    expect(withheld).toEqual({
+      send: null,
+      focus: {
+        kind: "way_out",
+        wayOut: { at: "here", remedy: { kind: "repeat_commit" } },
+      },
     });
-    model.act({ kind: "take", remedy: { kind: "repeat_commit" } });
+    const start = model.act({ kind: "take", remedy: { kind: "repeat_commit" } });
     expect(model.notice()).toBeNull();
-    const start = model.act({ kind: "start" });
+    expect(start.send?.kind).toBe("start");
     expect(start.send?.params).toMatchObject({ corrects: STOPPED.id, idempotency_key: "key" });
     model.startFailed({ fix: "try again later" });
     const again = model.act({ kind: "take", remedy: { kind: "try_again" } });
     expect(again.send?.params).toEqual(start.send?.params);
   });
 
-  it("says nothing of the commit once the project moved past it", () => {
-    const model = NewRun.correcting(TARGET, STOPPED, "key");
-    model.workflowsListed(scriptSummaries());
-    answerTo(model, model.act({ kind: "open" }), "def5678");
-    expect(model.notice()).toBeNull();
-    expect(model.act({ kind: "start" }).send?.kind).toBe("start");
+  // Only an answer says whether the fix is in the commit, and one from before the start may be old:
+  // a correction that goes out without it can repeat the run that failed, step by step.
+  it("asks which commit it starts from before it goes out", () => {
+    for (const answeredBefore of [false, true]) {
+      const model = NewRun.correcting(TARGET, STOPPED, "key");
+      model.workflowsListed(scriptSummaries());
+      const opening = model.act({ kind: "open" });
+      if (answeredBefore) {
+        answerTo(model, opening);
+        expect(model.notice(), "the fix is not in yet").not.toBeNull();
+      }
+      const asks = model.act({ kind: "start" });
+      expect(asks.send?.kind).toBe("preflight");
+      expect(model.isStarting()).toBe(true);
+      expect(model.startLabel()).toBe("Starting…");
+      const start = answerTo(model, asks, "def5678");
+      expect(start.send?.params).toMatchObject({ corrects: STOPPED.id });
+      expect(model.notice()).toBeNull();
+    }
   });
 
-  // The daemon corrects a run in whatever repository its project is registered for, so the screen
-  // is the one that says it is another.
+  // The fix is in what no commit has, so the run starts from another tree than the stopped one.
+  it("starts from the same commit when it brings uncommitted changes", () => {
+    const model = correction();
+    answerTo(model, model.act({ kind: "take", remedy: { kind: "check_again" } }));
+    expect(model.notice()).not.toBeNull();
+    model.act({ kind: "include_uncommitted", on: true });
+    expect(model.notice()).toBeNull();
+    const start = model.act({ kind: "start" });
+    expect(start.send?.kind).toBe("start");
+    expect(start.send?.params).toMatchObject({ with_changes: true });
+  });
+
+  it("says why it could not learn its commit, and can be sent again", () => {
+    const model = correction();
+    const asks = model.act({ kind: "start" });
+    if (asks.send?.kind !== "preflight") throw new Error("the start asks");
+    const failed = model.checkFailed(asks.send.question, { fix: "the daemon is shutting down" });
+    expect(model.notice()?.says).toEqual([{ lead: "The daemon is shutting down.", text: "" }]);
+    const wayOut: WayOut = { at: "here", remedy: { kind: "try_again" } };
+    expect(failed).toEqual({ send: null, focus: { kind: "way_out", wayOut } });
+    const again = model.act({ kind: "take", remedy: { kind: "try_again" } });
+    expect(answerTo(model, again, "def5678").send?.kind).toBe("start");
+  });
+
+  // A person who leaves meanwhile finds the run started, or the words that stopped it.
+  it("goes on to start after the person leaves", () => {
+    for (const [commit, starts] of [
+      ["def5678", true],
+      ["abc1234", false],
+    ] as const) {
+      const model = correction();
+      const asks = model.act({ kind: "start" });
+      model.act({ kind: "leave" });
+      expect(answerTo(model, asks, commit).send?.kind === "start").toBe(starts);
+      model.act({ kind: "open" });
+      expect(model.notice() === null).toBe(starts);
+    }
+  });
+
+  // The daemon refuses such a correction, in words that name no way back to it. The screen says it
+  // before anybody starts one.
   it("does not start in another repository than the one the stopped run worked in", () => {
     const stopped = { ...STOPPED, target: targetIn("shop-payments") };
     const model = NewRun.correcting(TARGET, stopped, "key");
@@ -453,13 +509,36 @@ describe("a correction", () => {
       ],
       waysOut: [checkAgain],
     });
-    const withheld = model.act({ kind: "start" });
-    expect(withheld.send).toBeNull();
-    expect(withheld.focus).toEqual({ kind: "way_out", wayOut: checkAgain });
-    const again = model.act({ kind: "take", remedy: { kind: "check_again" } });
-    answerTo(model, again, "def5678", targetIn("shop-payments"));
+    const elsewhere = model.act({ kind: "start" });
+    expect(answerTo(model, elsewhere, "def5678", targetIn("shop-storefront"))).toEqual({
+      send: null,
+      focus: { kind: "way_out", wayOut: checkAgain },
+    });
+    const back = model.act({ kind: "start" });
+    const start = answerTo(model, back, "def5678", targetIn("shop-payments"));
     expect(model.notice()).toBeNull();
-    expect(model.act({ kind: "start" }).send?.kind).toBe("start");
+    expect(start.send?.kind).toBe("start");
+  });
+});
+
+describe("a choice", () => {
+  // Choosing none is choosing the default, so only a choice with no default offers it.
+  it.each([
+    [undefined, true],
+    ["slow", false],
+  ])("whose default is %s offers to choose none: %s", (byDefault, offers) => {
+    const workflows = scriptSummaries().map((workflow) => ({
+      ...workflow,
+      inputs: (workflow.inputs ?? []).map((input) =>
+        input.name === "speed" ? { ...input, default: byDefault } : input,
+      ),
+    }));
+    const model = NewRun.of(TARGET);
+    model.workflowsListed(workflows);
+    model.act({ kind: "pick_workflow", workflow: "ship" });
+    const control = model.options().find((option) => option.input === "speed")?.control;
+    if (control?.kind !== "choice") throw new Error("speed is no choice");
+    expect(control.choices.some((choice) => choice.value === "")).toBe(offers);
   });
 });
 
@@ -536,9 +615,10 @@ describe("what the daemon answers", () => {
     model.workflowsListed(scriptSummaries());
     const first = model.act({ kind: "open" });
     expect(model.act({ kind: "leave_field" }).send).toBeNull();
-    if (first.send?.kind === "preflight") {
-      model.checkFailed(first.send.question);
-    }
+    if (first.send?.kind !== "preflight") throw new Error("opening asks");
+    const silent = model.checkFailed(first.send.question, { fix: "the daemon is shutting down" });
+    expect(silent).toEqual({ send: null, focus: null });
+    expect(model.notice()).toBeNull();
     expect(model.act({ kind: "leave_field" }).send?.kind).toBe("preflight");
   });
 });

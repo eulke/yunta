@@ -30,7 +30,7 @@ use yunta_render::new_run::{
 
 use crate::workspace::{
     ConfigScope, ConfigScopeEditorState, ConnectionState, DesktopStore, EditorTab, FactorySection,
-    OperationalState, TabKind,
+    OperationalState, StatusNotice, TabKind,
 };
 use crate::workspaces_model::{effective_project_access, max_effective_project_access};
 
@@ -130,6 +130,12 @@ impl NewRunScreen {
     fn read_again(&mut self) {
         self.reads_project = true;
         self.reads_setup = true;
+    }
+
+    /// `question` was not sent. The screen asks as soon as the person may.
+    fn withhold(&mut self, question: Question) {
+        self.run.check_withheld(question);
+        self.unasked = Some(Unasked::Withheld);
     }
 
     /// Asks what is held unless it was asked. Where the workflows are known it says so through
@@ -447,30 +453,39 @@ impl DesktopStore {
 
     /// `question` was not sent: the person may not ask it.
     pub(crate) fn new_run_check_withheld(&mut self, place: &NewRunPlace, question: Question) {
-        self.new_run_unanswered(place, question, Unasked::Withheld);
-    }
-
-    /// `question` got an error.
-    pub(crate) fn new_run_check_failed(&mut self, place: &NewRunPlace, question: Question) {
-        self.new_run_unanswered(place, question, Unasked::Failed);
-    }
-
-    fn new_run_unanswered(&mut self, place: &NewRunPlace, question: Question, why: Unasked) {
         if let Some(screen) = self.new_runs.screens.get_mut(place) {
-            screen.run.check_failed(question);
-            screen.unasked = Some(why);
+            screen.withhold(question);
         }
     }
 
+    /// The daemon answered `question`, with a report or with an error.
     pub(crate) fn new_run_checked(
         &mut self,
         place: &NewRunPlace,
         question: Question,
-        report: PreflightReport,
-    ) {
-        if let Some(screen) = self.new_runs.screens.get_mut(place) {
-            screen.run.checked(question, report);
+        answer: Result<PreflightReport, ProtocolError>,
+    ) -> Reaction {
+        let Some(screen) = self.new_runs.screens.get_mut(place) else {
+            return Reaction::default();
+        };
+        let starts = screen.run.is_starting();
+        let reaction = match answer {
+            Ok(report) => screen.run.checked(question, report),
+            Err(error) => {
+                screen.unasked = Some(Unasked::Failed);
+                screen.run.check_failed(question, error)
+            }
+        };
+        // A correction whose start the answer stops. A person who left reads it where they are.
+        let stopped = starts && !screen.run.is_starting();
+        let notice = stopped.then(|| screen.run.notice()).flatten();
+        if let Some(notice) = notice.filter(|_| !screen.run.is_open()) {
+            self.status_notice = Some(StatusNotice {
+                message: notice.words(),
+                is_error: true,
+            });
         }
+        reaction
     }
 
     pub(crate) fn new_run_project_read(&mut self, place: &NewRunPlace, project: ProjectView) {
@@ -502,8 +517,7 @@ impl DesktopStore {
             screen.reads_setup = true;
             let again = screen.run.act(Action::Take(Remedy::CheckAgain));
             if let Some(Call::Preflight { question, .. }) = again.send {
-                screen.run.check_failed(question);
-                screen.unasked = Some(Unasked::Withheld);
+                screen.withhold(question);
             }
         }
     }

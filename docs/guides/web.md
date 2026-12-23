@@ -106,7 +106,7 @@ In **Runs**, confirm the run and revision before you stop or resume it. If the c
 4. Check the request and choose **Start run**. The original workspace, project and workflow stay fixed even when you open the run from another project. A correction gets a new work item. If the repository or workspace changes, start a separate run. The correction's page opens when it starts. Choose **Verify receipt** there when it finishes. **Delivery → Work items → History** links the correction to its source and shows delivery checks by commit.
 5. Choose **Resume private note** in **Inbox** to return to the open review and its text selection. Before the correction starts, **Back to my work** does the same.
 
-If the correction still points to the original commit, commit your fix and choose **Check again**. Choose **Repeat on the same commit** only when you intend to test the same base.
+**Start run** reads the commit first. If it is still the original one, nothing starts. Commit your fix and choose **Start run** again. Choose **Repeat on the same commit** only when you intend to test the same base.
 
 [Practice with a missing file](../tutorial.md#recover-from-a-failed-command)
 

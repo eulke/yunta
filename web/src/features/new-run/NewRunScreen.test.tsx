@@ -101,6 +101,14 @@ const title = () => screen.getByRole("heading", { level: 1 }).textContent;
 const words = () => screen.getAllByRole("alert").map((alert) => alert.textContent);
 const starts = (daemon: DaemonStub) => daemon.sentTo("run.start").map(({ params }) => params);
 
+/** Presses `name` on a correction, which starts once the daemon says from which commit. */
+async function correct(daemon: DaemonStub, name = "Start run") {
+  const sent = starts(daemon).length;
+  await press(name);
+  expect(starts(daemon)).toHaveLength(sent);
+  await check(daemon);
+}
+
 beforeEach(() => {
   window.localStorage.clear();
   onScreenOf(1440);
@@ -163,16 +171,27 @@ describe("a correction", () => {
     const pill = screen.getByRole<HTMLButtonElement>("button", { name: "Workflow: tidy" });
     expect(pill.disabled).toBe(true);
     expect(screen.queryByRole("button", { name: PROJECT })).toBeNull();
-    await press("Start run");
+    await correct(daemon);
     expect(starts(daemon)).toEqual([expect.objectContaining({ corrects: STOPPED.id })]);
+  });
+
+  it("says why the daemon named no commit, and asks it again with the next try", async () => {
+    const { daemon } = await open(at, { answers });
+    await press("Start run");
+    daemon.sentTo("run.preflight").at(-1)?.reject(new Error("the connection dropped"));
+    await settle();
+    expect(words().join()).toContain("The connection dropped.");
+    expect(starts(daemon)).toEqual([]);
+    await correct(daemon, "Try again");
+    expect(starts(daemon)).toHaveLength(1);
   });
 
   it("sends one key with a start sent again, and another with the next correction", async () => {
     const { daemon } = await open(at, { answers });
-    await press("Start run");
+    await correct(daemon);
     daemon.sentTo("run.start")[0]?.reject(new Error("the connection dropped"));
     await settle();
-    await press("Try again");
+    await correct(daemon, "Try again");
     daemon.sentTo("run.start")[1]?.resolve(STARTED);
     await settle();
     const { idempotency_key: first } = starts(daemon)[0] ?? {};
@@ -181,21 +200,21 @@ describe("a correction", () => {
 
     cleanup();
     const next = await open(at, { answers });
-    await press("Start run");
+    await correct(next.daemon);
     expect(starts(next.daemon)[0]?.idempotency_key).not.toBe(first);
   });
 
   it("ends in the same app with a draft of its own for the next correction", async () => {
     const { daemon, router } = await open(at, { answers });
     await write("Round refunds to the cent");
-    await press("Start run");
+    await correct(daemon);
     daemon.sentTo("run.start")[0]?.resolve(STARTED);
     await settle();
     expect(router.state.location.pathname).toBe(`/runs/${STARTED.id}`);
     await act(() => router.navigate({ to: "/new", search: { corrects: STOPPED.id } }));
     await settle();
     expect(request().value).toBe("Round refunds");
-    await press("Start run");
+    await correct(daemon);
     const [first, second] = starts(daemon).map((params) => params.idempotency_key);
     expect(second).not.toBe(first);
   });

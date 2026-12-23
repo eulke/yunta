@@ -449,12 +449,16 @@ impl View<'_> {
         let placeholder = field.description.as_deref().unwrap_or_default();
         let mut value = match &field.control {
             Control::Choice(choices) => {
-                let mut picked = choices.iter().filter(|choice| choice.value == field.text);
-                let (words, style) = match picked.next() {
-                    Some(choice) => (choice.label.as_str(), theme.body()),
-                    None => (placeholder, theme.muted()),
+                let picked = choices.iter().find(|choice| choice.value == field.text);
+                let label = picked.map_or("", |choice| choice.label.as_str());
+                let (words, style) = if field.text.is_empty() {
+                    // Nothing is chosen, and what the field is for says more than that.
+                    (field.description.as_deref().unwrap_or(label), theme.muted())
+                } else {
+                    (label, theme.body())
                 };
-                let words = truncate_to_width(words, width.saturating_sub(2), theme.ellipsis());
+                let words = theme.words(words);
+                let words = truncate_to_width(&words, width.saturating_sub(2), theme.ellipsis());
                 Region {
                     focus: on.then_some(0..1),
                     lines: vec![Line::from(self.pick(&place, &words, true, style))],
@@ -1087,5 +1091,6 @@ fn picker_width(
 }
 
 // The script comes from a crate that builds on Unix alone.
-#[cfg(all(test, unix))]
+#[cfg(unix)]
+#[cfg(test)]
 mod tests;

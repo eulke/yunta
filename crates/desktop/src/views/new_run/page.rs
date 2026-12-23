@@ -366,18 +366,10 @@ impl NewRunView {
             input: view.input.clone(),
             value: value.to_string(),
         };
-        let declared = run
-            .report()
-            .and_then(|report| report.inputs.iter().find(|input| input.name == view.input));
-        let unset = view.text.is_empty() || declared.is_some_and(|input| input.default.is_none());
-        let none = unset.then(|| Value::new("Select…", view.text.is_empty(), choose("")));
-        let values = none
-            .into_iter()
-            .chain(choices.iter().map(|choice| {
-                let picked = choice.value == view.text;
-                Value::new(&choice.label, picked, choose(&choice.value))
-            }))
-            .collect();
+        let choices = choices.iter().map(|choice| {
+            let picked = choice.value == view.text;
+            Value::new(&choice.label, picked, choose(&choice.value))
+        });
         self.select(
             Choosing {
                 select: Select {
@@ -390,7 +382,7 @@ impl NewRunView {
                     off: run.is_starting(),
                     open: false,
                 },
-                values,
+                values: choices.collect(),
             },
             t,
             cx,
