@@ -20,7 +20,7 @@
 //! - [`editor`]: foreground `$VISUAL`/`$EDITOR` controller with span-accurate YAML diagnostics.
 //! - [`secondary_state`]: state models for Health, Knowledge, Migrations, command palette, and editor recovery.
 //! - [`views`]: Ratatui screen renderers (`Inbox`, `Work`, `RunMap`, `LiveSession`,
-//!   `PlanReview`, `StartForm`, `Health`, `Knowledge`, `Packs`, `Providers`, `Daemon`,
+//!   `PlanReview`, `NewRun`, `Health`, `Knowledge`, `Packs`, `Providers`, `Daemon`,
 //!   `Migrations`, `Settings`, `EditorDiagnostics`, plus `:` palette and `?` keymap overlays).
 //! - [`runtime`]: live terminal host (`run_tui`, `run_tui_with_initial_view`) and
 //!   [`DaemonPerformer`] subscription pump.
@@ -233,154 +233,6 @@ mod tests {
         }
         assert_eq!(app.project_config.source, draft);
         assert!(!app.editing_settings);
-    }
-
-    /// Bulk and per-step choices bind exact editable paths. The launch cannot
-    /// race the new check and preserves the other request fields.
-    /// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/intent.rs`
-    #[test]
-    fn one_run_picker_maps_eligible_paths_only_and_rechecks_before_launch() {
-        use yunta_protocol::methods::{PreflightMode, Role};
-        use yunta_protocol::views::{
-            ExecutionPlan, ExecutionRunner, ExecutionStep, LaunchIssueView, PreflightReport,
-            WorkflowPlace, WorkflowSummaryView,
-        };
-        let mut app = seeded_app();
-        app.connected_role = Some(Role::Admin);
-        app.workflows = ["ticket", "other"]
-            .into_iter()
-            .map(|name| WorkflowSummaryView {
-                has_agents: true,
-                inputs: Vec::new(),
-                name: name.into(),
-                description: String::new(),
-                place: WorkflowPlace::Project,
-                node_count: 3,
-            })
-            .collect();
-        app.start_form.request = "fix this".into();
-        press_code(&mut app, KeyCode::Char('s'));
-        let mut report = PreflightReport {
-            outline: Default::default(),
-            workflow: "ticket".into(),
-            mode: PreflightMode::Readiness,
-            base_sha: "abcd".into(),
-            target: None,
-            warnings: vec![],
-            issues: vec![],
-            inputs: vec![],
-            project_initialized: true,
-            execution: ExecutionPlan {
-                steps: ["fix/work", "fix/test", "review"]
-                    .into_iter()
-                    .map(|p| ExecutionStep {
-                        replaces: Vec::new(),
-                        path: p.into(),
-                        runners: vec!["writer".into()],
-                        locked: (p == "review").then(|| "Fixed reviewers".into()),
-                    })
-                    .collect(),
-                choices: ["spare", "denied", "writer"]
-                    .into_iter()
-                    .map(|name| ExecutionRunner {
-                        provider_name: "Codex".into(),
-                        name: name.into(),
-                        provider: "codex".into(),
-                        model: Some("fast".into()),
-                        effort: None,
-                        fallback: vec!["other".into()],
-                        blocked: (name == "denied").then(|| LaunchIssueView {
-                            code: "policy".into(),
-                            message: "Policy restriction".into(),
-                            fix: String::new(),
-                        }),
-                        warning: None,
-                    })
-                    .collect(),
-                truncated: true,
-            },
-        };
-        let load = |a: &mut TuiApp, r: PreflightReport| {
-            a.apply_news(News::PreflightLoaded {
-                request_id: a.start_form.preflight_seq,
-                report: r,
-            });
-        };
-        load(&mut app, report.clone());
-        let screen = assert_exact_grid_geometry(&mut app, 60, 24, &TuiTheme::plain_unicode());
-        assert!(screen.contains("[p] Runners"), "{screen}");
-        press_code(&mut app, KeyCode::Char('p'));
-        press_code(&mut app, KeyCode::Right);
-        for width in [60, 80, 120] {
-            let screen =
-                assert_exact_grid_geometry(&mut app, width, 24, &TuiTheme::plain_unicode());
-            for needle in [
-                "Partial plan",
-                "Credits unknown",
-                "spare",
-                "fast",
-                "fallback",
-                "fixed",
-            ] {
-                assert!(screen.contains(needle), "{needle}\n{screen}");
-            }
-        }
-        assert!(press_code(&mut app, KeyCode::Enter).is_empty());
-        press_code(&mut app, KeyCode::Down);
-        press_code(&mut app, KeyCode::Right);
-        assert!(press_code(&mut app, KeyCode::Enter).is_empty());
-        press_code(&mut app, KeyCode::End);
-        press_code(&mut app, KeyCode::Left);
-        assert!(press_code(&mut app, KeyCode::Enter).is_empty());
-        assert!(app.start_form.runners.is_empty());
-        press_code(&mut app, KeyCode::Esc);
-        report.execution.truncated = false;
-        load(&mut app, report.clone());
-        press_code(&mut app, KeyCode::Char('p'));
-        press_code(&mut app, KeyCode::Right);
-        let effects = press_code(&mut app, KeyCode::Enter);
-        let [Effect::RunPreflight { run, .. }] = &effects[..] else {
-            panic!("{effects:?}")
-        };
-        assert_eq!(
-            serde_json::json!(run.runners),
-            serde_json::json!({"fix/work":"spare","fix/test":"spare"})
-        );
-        assert!(!app.start_offered());
-        assert!(press_code(&mut app, KeyCode::Enter)
-            .iter()
-            .all(|e| !matches!(e, Effect::StartRun { .. })));
-        load(&mut app, report.clone());
-        press_code(&mut app, KeyCode::Char('p'));
-        press_code(&mut app, KeyCode::Down);
-        let effects = press_code(&mut app, KeyCode::Enter);
-        let [Effect::RunPreflight { run, .. }] = &effects[..] else {
-            panic!("{effects:?}")
-        };
-        assert_eq!(
-            serde_json::json!(run.runners),
-            serde_json::json!({"fix/test":"spare"})
-        );
-        assert_eq!(run.request.as_deref(), Some("fix this"));
-        load(&mut app, report.clone());
-        for key in ['C', 'P'] {
-            press_code(&mut app, KeyCode::Char(key));
-            let returned = press_code(&mut app, KeyCode::Esc);
-            assert_eq!(app.screen, ScreenId::StartForm);
-            assert!(returned
-                .iter()
-                .any(|e| matches!(e,Effect::RunPreflight{run:checked,..} if checked==run)));
-            assert!(!app.start_offered());
-            load(&mut app, report.clone());
-        }
-        let mut other = app.clone();
-        press_code(&mut other, KeyCode::Down);
-        assert!(other.start_form.runners.is_empty());
-        let start = press_code(&mut app, KeyCode::Enter);
-        assert!(
-            matches!(&start[..],[Effect::StartRun{run:submitted,..}] if submitted==run),
-            "{start:?}"
-        );
     }
 
     fn assert_exact_grid_geometry(
@@ -684,11 +536,10 @@ mod tests {
             assert_exact_grid_geometry(&mut app, cols, rows, &theme);
             app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
 
-            // Start Form
+            // New run
             app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
-            let start_txt = assert_exact_grid_geometry(&mut app, cols, rows, &theme);
-            assert!(start_txt.contains("Start a run"));
-            assert!(start_txt.contains("gate depth"));
+            let new_run = assert_exact_grid_geometry(&mut app, cols, rows, &theme);
+            assert!(new_run.contains("New run") && new_run.contains("fragua"));
 
             // Back to Runs -> RunMap
             app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
@@ -718,7 +569,7 @@ mod tests {
         for screen in [
             ScreenId::Runs,
             ScreenId::Inbox,
-            ScreenId::StartForm,
+            ScreenId::NewRun,
             ScreenId::RunMap,
             ScreenId::LiveSession,
             ScreenId::PlanReview,
@@ -890,84 +741,6 @@ mod tests {
         });
         app.apply_news(News::RunUpdated(run));
         assert_eq!(app.inbox().needs_you, 1);
-    }
-
-    #[test]
-    fn correction_previews_the_stopped_workflow_and_does_not_reuse_an_unrelated_start_draft() {
-        use yunta_domain::event::{RunStatus, StopReason};
-        use yunta_protocol::views::PreflightReport;
-        let mut app = seeded_app();
-        app.on_focus(true);
-        app.screen = ScreenId::RunMap;
-        app.start_form.request = "Another task".into();
-        let stop = app.handle_key(KeyEvent::plain(KeyCode::Char('x')), false);
-        assert!(stop.effects.is_empty());
-        assert!(app.lifecycle_confirm.is_some());
-        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
-        assert!(app.lifecycle_confirm.is_none());
-        let mut stopped = app.active_run.as_ref().unwrap().clone();
-        stopped.status = RunStatus::Stopped;
-        stopped.stop_reason = Some(StopReason::Person);
-        stopped.project = Some("api".into());
-        stopped.target = Some(billing_target());
-        stopped.decisions.clear();
-        stopped.revision += 1;
-        app.apply_news(News::RunUpdated(stopped.clone()));
-        for cancel in [true, false] {
-            let preview = app.handle_key(KeyEvent::plain(KeyCode::Char('C')), false);
-            assert_eq!(app.screen, ScreenId::StartForm);
-            assert_ne!(app.start_form.request.as_str(), "Another task");
-            let request_id = preview
-                .effects
-                .iter()
-                .find_map(|e| match e {
-                    Effect::RunPreflight {
-                        request_id, run, ..
-                    } if run.workflow == stopped.workflow => {
-                        assert_eq!(run.project.as_deref(), Some("api"));
-                        assert_eq!(run.workspace.as_deref(), Some("billing"));
-                        assert!(run.work_item.is_none());
-                        Some(*request_id)
-                    }
-                    _ => None,
-                })
-                .unwrap();
-            let mut target = billing_target();
-            target.work_item = None;
-            app.apply_news(News::PreflightLoaded {
-                request_id,
-                report: PreflightReport {
-                    outline: Default::default(),
-                    execution: Default::default(),
-                    mode: yunta_protocol::methods::PreflightMode::Readiness,
-                    target: Some(target),
-                    workflow: stopped.workflow.clone(),
-                    base_sha: "abc123".into(),
-                    warnings: vec![],
-                    issues: vec![],
-                    project_initialized: true,
-                    inputs: vec![],
-                },
-            });
-            let text = render_app_to_text(&mut app, 60, 24, &TuiTheme::plain_unicode());
-            assert!(
-                text.contains("Correct") && text.contains(stopped.id.as_str()),
-                "{text}"
-            );
-            if cancel {
-                app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
-                assert_eq!(app.screen, ScreenId::RunMap);
-                assert_eq!(app.start_form.request.as_str(), "Another task");
-            } else {
-                let start = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-                assert_eq!(start.effects.len(), 1);
-                let params = start.effects[0].to_rpc_params();
-                assert_eq!(params["corrects"], stopped.id.as_str());
-                assert_eq!(params["project"], "api");
-                assert_eq!(params["workspace"], "billing");
-                assert!(params.get("work_item").is_none());
-            }
-        }
     }
 
     #[test]
@@ -1631,7 +1404,7 @@ nodes:
             for screen in [
                 ScreenId::Runs,
                 ScreenId::Inbox,
-                ScreenId::StartForm,
+                ScreenId::NewRun,
                 ScreenId::RunMap,
                 ScreenId::PlanReview,
                 ScreenId::Health,
@@ -1971,22 +1744,29 @@ nodes:
         );
         assert!(argv_dedup.iter().any(|a| a == "--goto"));
 
-        // 3. Switching selected workflow in StartForm and pressing `e` opens the NEW workflow, not stale detail.
+        // 3. Ctrl+O on a workflow of the New run list opens that one, and never the picked one.
         let mut app = seeded_app();
-        app.workflows
-            .push(yunta_protocol::views::WorkflowSummaryView {
-                has_agents: true,
-                inputs: Vec::new(),
-                name: "second-wf".into(),
-                description: "Second".into(),
-                place: yunta_protocol::views::WorkflowPlace::Project,
-                node_count: 1,
-            });
+        let mut workflows = app.workflows.clone();
+        workflows.push(yunta_protocol::views::WorkflowSummaryView {
+            inputs: Vec::new(),
+            name: "second-wf".into(),
+            description: "Second".into(),
+            place: yunta_protocol::views::WorkflowPlace::Project,
+            node_count: 1,
+            has_agents: true,
+        });
+        app.apply_news(News::WorkflowsLoaded {
+            project: None,
+            workflows,
+        });
         app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
-        app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
-        assert_eq!(app.start_workflow(), Some("second-wf"));
-        assert!(app.start_form.workflow_detail.is_none());
-        let edit_out = app.handle_key(KeyEvent::plain(KeyCode::Char('e')), false);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('/')), false);
+        app.handle_key(KeyEvent::plain(KeyCode::Down), false);
+        let edit = KeyEvent {
+            modifiers: surco_tty::KeyModifiers::CONTROL,
+            ..KeyEvent::plain(KeyCode::Char('o'))
+        };
+        let edit_out = app.handle_key(edit, false);
         assert!(
             app.take_pending_editor_request().is_none(),
             "must fetch second-wf before opening editor"
@@ -1996,6 +1776,7 @@ nodes:
             .iter()
             .any(|e| matches!(e, Effect::GetWorkflow { name } if name == "second-wf")));
         assert_eq!(app.pending_workflow_edit.as_deref(), Some("second-wf"));
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
 
         // 4. First-time Settings `e` on unloaded config queues pending_config_edit and launches on ConfigLoaded,
         //    and discarding a failed config edit does NOT leave Settings dirty!
@@ -2166,7 +1947,7 @@ nodes:
         );
         assert!(app2.run_graphs.contains_key(&run_id));
         let graph_follow = app2.apply_news(News::WorkflowGraphLoaded {
-            run_id: Some(run_id.clone()),
+            run_id: run_id.clone(),
             graph: yunta_protocol::views::WorkflowGraphView {
                 workflow: "fragua".into(),
                 nodes: Vec::new(),
@@ -2179,13 +1960,13 @@ nodes:
         assert_eq!(
             graph_follow
                 .iter()
-                .filter(|e| matches!(e, Effect::GetWorkflowGraph { run_id: Some(r), .. } if r == &run_id))
+                .filter(|e| matches!(e, Effect::GetWorkflowGraph { run_id: r, .. } if r == &run_id))
                 .count(),
             1
         );
         // Settled reply at live revision 7 clears in-flight state and emits zero follow-ups.
         let settled_follow = app2.apply_news(News::WorkflowGraphLoaded {
-            run_id: Some(run_id.clone()),
+            run_id: run_id.clone(),
             graph: yunta_protocol::views::WorkflowGraphView {
                 workflow: "fragua".into(),
                 nodes: Vec::new(),
@@ -2255,7 +2036,7 @@ nodes:
             edges: Vec::new(),
         };
         let _ = app2.apply_news(News::WorkflowGraphLoaded {
-            run_id: Some(run_id.clone()),
+            run_id: run_id.clone(),
             graph: unverified_graph,
             revision: None,
         });
@@ -2420,254 +2201,11 @@ nodes:
     }
 
     #[test]
-    fn start_form_preflight_blocks_submit_preserves_i_edit_and_completes_admin_init_at_all_sizes() {
-        use yunta_protocol::methods::Role;
-        use yunta_protocol::views::{
-            PreflightIssue, PreflightIssueKind, PreflightReport, ProjectInitView, RemediationAction,
-        };
-
-        let uni = TuiTheme::plain_unicode();
-        let asc = TuiTheme::plain_ascii();
-
-        for (cols, rows) in [(60_u16, 24_u16), (80_u16, 24_u16), (120_u16, 35_u16)] {
-            let mut app = seeded_app();
-            app.connected_role = Some(Role::Admin);
-            app.on_focus(true);
-            app.on_resize(cols, rows);
-
-            // Opening StartForm automatically dispatches `RunPreflight`.
-            let open_out = app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
-            assert_eq!(app.screen, ScreenId::StartForm);
-            let open_req_id = open_out
-                .effects
-                .iter()
-                .find_map(|e| match e {
-                    Effect::RunPreflight { request_id, run } if run.workflow == "fragua" => {
-                        Some(*request_id)
-                    }
-                    _ => None,
-                })
-                .expect("opening StartForm must dispatch RunPreflight");
-
-            // Deliver `ProjectNotInitialized` preflight failure -> Admin auto-fetches `PreviewProjectInit`.
-            let pre_follow = app.apply_news(News::PreflightLoaded {
-                request_id: open_req_id,
-                report: PreflightReport {
-                    outline: Default::default(),
-                    execution: Default::default(),
-                    target: None,
-                    workflow: "fragua".into(),
-                    base_sha: "abc1234".into(),
-                    mode: yunta_protocol::methods::PreflightMode::Readiness,
-                    warnings: Vec::new(),
-                    issues: vec![PreflightIssue {
-                        kind: PreflightIssueKind::ProjectNotInitialized,
-                        message: "repository is not initialized (missing .yunta/config.yaml)"
-                            .into(),
-                        fix: "run yunta init".into(),
-                        remediation: Some(RemediationAction::InitProject),
-                    }],
-                    project_initialized: false,
-                    inputs: Vec::new(),
-                },
-            });
-            assert!(pre_follow
-                .iter()
-                .any(|e| matches!(e, Effect::PreviewProjectInit)));
-
-            let init_view = ProjectInitView {
-                ok: true,
-                dry_run: true,
-                wrote_config: false,
-                project_root: "/tmp/demo".into(),
-                primary_provider: "claude".into(),
-                secondary_provider: Some("codex".into()),
-                detected_providers: vec!["claude".into(), "codex".into()],
-                test_command: "cargo test".into(),
-                read_allow: vec![".".into()],
-                config_yaml: "version: 1\nrunners:\n  builder:\n    provider: claude\ncommands:\n  test: cargo test\n".into(),
-                starter_pack: None,
-                detail: None,
-            };
-            let _ = app.apply_news(News::ProjectInitPreviewed(init_view.clone()));
-
-            // Render at exact grid geometry (Unicode + ASCII), verify init preview visible.
-            let blocked_txt = assert_exact_grid_geometry(&mut app, cols, rows, &uni);
-            assert!(
-                blocked_txt.contains("claude") && blocked_txt.contains("cargo test"),
-                "inline project init preview must show detected providers and test command at {cols}x{rows}:\n{blocked_txt}"
-            );
-            let asc_txt = assert_exact_grid_geometry(&mut app, cols, rows, &asc);
-            assert!(
-                asc_txt.is_ascii(),
-                "StartForm ASCII mode leaked non-ASCII at {cols}x{rows}"
-            );
-
-            // Toggle collapsible YAML preview with `v` and scroll cleanly without clipping.
-            app.handle_key(KeyEvent::plain(KeyCode::Char('v')), false);
-            assert!(app.start_form.show_init_yaml);
-            let yaml_txt = assert_exact_grid_geometry(&mut app, cols, rows, &uni);
-            assert!(
-                yaml_txt.contains("version: 1") || yaml_txt.contains("runners:"),
-                "toggling v must reveal config_yaml preview at {cols}x{rows}:\n{yaml_txt}"
-            );
-            app.handle_key(KeyEvent::plain(KeyCode::Char('J')), false);
-            assert_exact_grid_geometry(&mut app, cols, rows, &uni);
-
-            // Pressing `Enter` while preflight.ok == false (even with empty request!) MUST block `StartRun`.
-            assert!(app.start_form.request.is_empty());
-            let blocked_enter = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-            assert!(
-                !blocked_enter
-                    .effects
-                    .iter()
-                    .any(|e| matches!(e, Effect::StartRun { .. })),
-                "Enter must never dispatch StartRun when preflight.ok is false"
-            );
-            assert!(app.notice.as_deref().is_some_and(|n| n.contains("Press I")));
-
-            // Lowercase `i` MUST still edit request, and typing uppercase `I`/`C`/`M` types text instead of chords!
-            app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
-            assert!(app.start_form.typing());
-            for ch in "ICMP".chars() {
-                let typed = app.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
-                assert!(typed.effects.is_empty());
-                assert_eq!(app.screen, ScreenId::StartForm);
-                assert!(app.lifecycle_confirm.is_none());
-            }
-            let committed = app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
-            assert!(!app.start_form.typing());
-            assert_eq!(app.start_form.request, "ICMP");
-            let asked_again = committed
-                .effects
-                .iter()
-                .find_map(|e| match e {
-                    Effect::RunPreflight { request_id, run }
-                        if run.request.as_deref() == Some("ICMP") =>
-                    {
-                        Some(*request_id)
-                    }
-                    _ => None,
-                })
-                .expect("leaving the request field asks with its text");
-            let _ = app.apply_news(News::PreflightLoaded {
-                request_id: asked_again,
-                report: PreflightReport {
-                    outline: Default::default(),
-                    execution: Default::default(),
-                    target: None,
-                    workflow: "fragua".into(),
-                    base_sha: "abc1234".into(),
-                    mode: yunta_protocol::methods::PreflightMode::Readiness,
-                    warnings: Vec::new(),
-                    issues: vec![PreflightIssue {
-                        kind: PreflightIssueKind::ProjectNotInitialized,
-                        message: "repository is not initialized (missing .yunta/config.yaml)"
-                            .into(),
-                        fix: "run yunta init".into(),
-                        remediation: Some(RemediationAction::InitProject),
-                    }],
-                    project_initialized: false,
-                    inputs: Vec::new(),
-                },
-            });
-
-            // Uppercase `I` arms 2-step init confirmation; Enter confirms `Effect::InitProject`.
-            app.handle_key(KeyEvent::plain(KeyCode::Char('I')), false);
-            assert!(app.lifecycle_confirm.is_some());
-            let confirm_txt = assert_exact_grid_geometry(&mut app, cols, rows, &uni);
-            assert!(confirm_txt.contains("Initialize project config"));
-            let init_out = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-            assert!(init_out
-                .effects
-                .iter()
-                .any(|e| matches!(e, Effect::InitProject { force: false })));
-
-            // `ProjectInitialized` stays inside StartForm and immediately reloads config, workflows, migration plan, and preflight.
-            let mut applied_view = init_view;
-            applied_view.dry_run = false;
-            applied_view.wrote_config = true;
-            let after_init = app.apply_news(News::ProjectInitialized(applied_view));
-            assert_eq!(app.screen, ScreenId::StartForm);
-            assert!(after_init
-                .iter()
-                .any(|e| matches!(e, Effect::GetConfig { scope: Some(s), .. } if s == "project")));
-            assert!(after_init
-                .iter()
-                .any(|e| matches!(e, Effect::ListWorkflows)));
-            let post_init_req_id = after_init
-                .iter()
-                .find_map(|e| match e {
-                    Effect::RunPreflight { request_id, run } if run.workflow == "fragua" => {
-                        Some(*request_id)
-                    }
-                    _ => None,
-                })
-                .expect("ProjectInitialized must dispatch fresh RunPreflight");
-            assert!(post_init_req_id > open_req_id);
-
-            // Stale pre-init reply for the SAME workflow must be fenced out!
-            let _ = app.apply_news(News::PreflightLoaded {
-                request_id: open_req_id,
-                report: PreflightReport {
-                    outline: Default::default(),
-                    execution: Default::default(),
-                    target: None,
-                    workflow: "fragua".into(),
-                    base_sha: "abc1234".into(),
-                    mode: yunta_protocol::methods::PreflightMode::Readiness,
-                    warnings: Vec::new(),
-                    issues: Vec::new(),
-                    project_initialized: false,
-                    inputs: Vec::new(),
-                },
-            });
-            assert!(
-                app.start_form.preflight_loading && app.start_form.preflight.is_none(),
-                "stale same-workflow preflight reply must be ignored"
-            );
-
-            // Post-init green preflight allows `Enter` to start the run immediately.
-            let _ = app.apply_news(News::PreflightLoaded {
-                request_id: post_init_req_id,
-                report: PreflightReport {
-                    outline: Default::default(),
-                    execution: Default::default(),
-                    target: None,
-                    workflow: "fragua".into(),
-                    base_sha: "abc1234".into(),
-                    mode: yunta_protocol::methods::PreflightMode::Readiness,
-                    warnings: Vec::new(),
-                    issues: Vec::new(),
-                    project_initialized: true,
-                    inputs: Vec::new(),
-                },
-            });
-            let ready_txt = assert_exact_grid_geometry(&mut app, cols, rows, &uni);
-            assert!(
-                ready_txt.contains("Status: ready for inputs"),
-                "post-init green preflight must show ready status at {cols}x{rows}:\n{ready_txt}"
-            );
-            let keys = ready_txt.lines().last().unwrap();
-            assert!(
-                keys.contains("Enter start") && keys.contains("Esc back"),
-                "{keys}"
-            );
-            let start_out = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-            assert!(start_out
-                .effects
-                .iter()
-                .any(|e| matches!(e, Effect::StartRun { run, .. } if run.workflow == "fragua")));
-        }
-    }
-
-    #[test]
-    fn start_form_and_settings_enforce_admin_rbac_and_typed_remediations() {
+    fn settings_and_migrations_take_changes_from_an_admin_alone() {
         use yunta_protocol::methods::Role;
         use yunta_protocol::views::{
             MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity,
-            PendingMigrationView, PreflightIssue, PreflightIssueKind, PreflightReport,
-            RemediationAction,
+            PendingMigrationView,
         };
 
         let uni = TuiTheme::plain_unicode();
@@ -2687,43 +2225,8 @@ nodes:
                 "{role_opt:?} must not have Admin privilege"
             );
 
-            // 1. StartForm with ProjectNotInitialized: NO PreviewProjectInit, NO InitProject on `I`, `C` jumps to Settings.
-            app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
-            let req_id = app.start_form.preflight_seq;
-            let follow = app.apply_news(News::PreflightLoaded {
-                request_id: req_id,
-                report: PreflightReport {
-                    outline: Default::default(),
-                    execution: Default::default(),
-                    target: None,
-                    workflow: "fragua".into(),
-                    base_sha: "abc".into(),
-                    mode: yunta_protocol::methods::PreflightMode::Readiness,
-                    warnings: Vec::new(),
-                    issues: vec![PreflightIssue {
-                        kind: PreflightIssueKind::ProjectNotInitialized,
-                        message: "repository is not initialized".into(),
-                        fix: "run yunta init".into(),
-                        remediation: Some(RemediationAction::InitProject),
-                    }],
-                    project_initialized: false,
-                    inputs: Vec::new(),
-                },
-            });
-            assert!(
-                !follow
-                    .iter()
-                    .any(|e| matches!(e, Effect::PreviewProjectInit)),
-                "{role_opt:?} must never invoke project.init preview"
-            );
-            let txt = assert_exact_grid_geometry(&mut app, 80, 24, &uni);
-            assert!(txt.contains("Ask a project Admin"));
-            let init_attempt = app.handle_key(KeyEvent::plain(KeyCode::Char('I')), false);
-            assert!(init_attempt.effects.is_empty());
-            assert!(app.lifecycle_confirm.is_none());
-
-            // Pressing `C` opens read-only Project Settings.
-            app.handle_key(KeyEvent::plain(KeyCode::Char('C')), false);
+            // 1. Project Settings open to read.
+            app.handle_key(KeyEvent::plain(KeyCode::Char('S')), false);
             assert_eq!(app.screen, ScreenId::Settings);
             assert_eq!(app.settings_scope, SettingsScope::Project);
             let _ = app.apply_news(News::ConfigLoaded {
@@ -2794,7 +2297,7 @@ nodes:
         });
         assert!(cfg_follow
             .iter()
-            .any(|e| matches!(e, Effect::PreviewProjectInit)));
+            .any(|e| matches!(e, Effect::PreviewProjectInit { .. })));
         let _ = admin_app.apply_news(News::MigrationPlanLoaded(MigrationPlanView {
             ready: true,
             maintenance_mode: false,
@@ -2831,145 +2334,6 @@ nodes:
             admin_app.migrations.selected_item().map(|i| i.id.as_str()),
             Some("config.project.auto_models")
         );
-
-        // 3. Raced StartRunFailed surfaces typed CTAs (`config_invalid`, `project_not_initialized`, `migration_required`).
-        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
-        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
-        let _ = admin_app.apply_news(News::StartRunFailed(ProtocolError::new(
-            ErrorCode::Invalid,
-            Some("config_invalid"),
-            "broken yaml",
-        )));
-        let raced_txt = assert_exact_grid_geometry(&mut admin_app, 80, 24, &uni);
-        assert!(raced_txt.contains("[C] Open Project Settings"));
-        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('C')), false);
-        assert_eq!(admin_app.screen, ScreenId::Settings);
-
-        // Redacted server/machine `ConfigInvalid` with `remediation: None` MUST NOT fabricate bogus Settings CTA;
-        // empty `InspectWorkflow` MUST NOT render `[e] Edit .yaml in $EDITOR`.
-        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
-        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
-        assert_eq!(admin_app.screen, ScreenId::StartForm);
-        let seq_redacted = admin_app.start_form.preflight_seq;
-        let _ = admin_app.apply_news(News::PreflightLoaded {
-            request_id: seq_redacted,
-            report: PreflightReport {
-                outline: Default::default(),
-                execution: Default::default(),
-                target: None,
-                workflow: "fragua".into(),
-                base_sha: "abc".into(),
-                mode: yunta_protocol::methods::PreflightMode::Readiness,
-                warnings: Vec::new(),
-                issues: vec![
-                    PreflightIssue {
-                        kind: PreflightIssueKind::ConfigInvalid {
-                            scope: "server".into(),
-                            path: "<redacted>".into(),
-                            line: None,
-                            column: None,
-                        },
-                        message: "server configuration is invalid".into(),
-                        fix: "contact the server operator".into(),
-                        remediation: None,
-                    },
-                    PreflightIssue {
-                        kind: PreflightIssueKind::WorkflowNotFound {
-                            workflow: String::new(),
-                        },
-                        message: "no workflow selected".into(),
-                        fix: "add a workflow".into(),
-                        remediation: Some(RemediationAction::InspectWorkflow {
-                            workflow: String::new(),
-                        }),
-                    },
-                ],
-                project_initialized: true,
-                inputs: Vec::new(),
-            },
-        });
-        let redacted_txt = assert_exact_grid_geometry(&mut admin_app, 80, 24, &uni);
-        assert!(
-            !redacted_txt.contains("[C] Open server Settings"),
-            "redacted server ConfigInvalid must not fabricate Settings CTA:\n{redacted_txt}"
-        );
-        assert!(
-            !redacted_txt.contains("Edit .yaml"),
-            "empty InspectWorkflow must not render Edit .yaml:\n{redacted_txt}"
-        );
-        // `C` still works consistently as a Settings shortcut (defaulting to Project) as documented in `?` / docs.
-        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('C')), false);
-        assert_eq!(admin_app.screen, ScreenId::Settings);
-        assert_eq!(admin_app.settings_scope, SettingsScope::Project);
-
-        // `ConfigInvalid { scope: "person" }` with explicit `EditConfig { scope: "person" }` jumps to Person Settings.
-        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
-        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
-        assert_eq!(admin_app.screen, ScreenId::StartForm);
-        let seq_person = admin_app.start_form.preflight_seq;
-        let _ = admin_app.apply_news(News::PreflightLoaded {
-            request_id: seq_person,
-            report: PreflightReport {
-                outline: Default::default(),
-                execution: Default::default(),
-                target: None,
-                workflow: "fragua".into(),
-                base_sha: "abc".into(),
-                mode: yunta_protocol::methods::PreflightMode::Readiness,
-                warnings: Vec::new(),
-                issues: vec![PreflightIssue {
-                    kind: PreflightIssueKind::ConfigInvalid {
-                        scope: "person".into(),
-                        path: "~/.yunta/config.yaml".into(),
-                        line: Some(3),
-                        column: Some(5),
-                    },
-                    message: "bad person config".into(),
-                    fix: "fix line 3".into(),
-                    remediation: Some(RemediationAction::EditConfig {
-                        scope: "person".into(),
-                    }),
-                }],
-                project_initialized: true,
-                inputs: Vec::new(),
-            },
-        });
-        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('C')), false);
-        assert_eq!(admin_app.screen, ScreenId::Settings);
-        assert_eq!(admin_app.settings_scope, SettingsScope::Person);
-
-        // Raced `project_not_initialized` and `migration_required` StartRunFailed trigger preview / migration refresh.
-        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
-        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
-        assert_eq!(admin_app.screen, ScreenId::StartForm);
-        admin_app.init_preview = None;
-        admin_app.init_preview_loading = false;
-        let raced_init = admin_app.apply_news(News::StartRunFailed(ProtocolError::new(
-            ErrorCode::Invalid,
-            Some("project_not_initialized"),
-            "missing config",
-        )));
-        assert!(raced_init
-            .iter()
-            .any(|e| matches!(e, Effect::PreviewProjectInit)));
-        let raced_mig = admin_app.apply_news(News::StartRunFailed(ProtocolError::new(
-            ErrorCode::Unavailable,
-            Some("migration_required"),
-            "maintenance required",
-        )));
-        assert!(raced_mig
-            .iter()
-            .any(|e| matches!(e, Effect::GetDaemonStatus)));
-        assert!(raced_mig
-            .iter()
-            .any(|e| matches!(e, Effect::LoadMigrationPlan)));
-
-        // Switching workflows (`j`) dispatches a fresh RunPreflight with incremented request_id.
-        let prev_seq = admin_app.start_form.preflight_seq;
-        let step_out = admin_app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
-        assert!(step_out.effects.iter().any(
-            |e| matches!(e, Effect::RunPreflight { request_id, .. } if *request_id > prev_seq)
-        ));
     }
 
     #[test]
@@ -3196,7 +2560,7 @@ nodes:
             .any(|e| matches!(e, Effect::ListRuns { all: true })));
         assert!(clear_follow
             .iter()
-            .any(|e| matches!(e, Effect::ListWorkflows)));
+            .any(|e| matches!(e, Effect::ListWorkflows { .. })));
         assert!(
             app.notice
                 .as_deref()
@@ -3204,16 +2568,14 @@ nodes:
             "clear transition must preserve applied-count notice"
         );
 
-        // 4. Typing-mode safety: entering Maintenance Mode while typing in StartForm MUST NOT switch screens
-        // or let typed 'a' + Enter arm/apply migrations!
+        // 4. Entering Maintenance Mode while a person writes on New run leaves them there, and what
+        // they type never arms or applies a migration.
         app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
         app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
-        app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
-        assert!(app.start_form.typing());
         let _ = app.apply_news(News::DaemonStatus(maint_status.clone()));
         assert_eq!(
             app.screen,
-            ScreenId::StartForm,
+            ScreenId::NewRun,
             "entering Maintenance Mode while typing must not hijack active input screen"
         );
         let typed_a = app.handle_key(KeyEvent::plain(KeyCode::Char('a')), false);
@@ -3442,7 +2804,7 @@ nodes:
 
         let outcome = app.handle_key(KeyEvent::plain(KeyCode::Char('p')), false);
         assert!(
-            matches!(outcome.effects.as_slice(), [Effect::ProbeProvider { provider }] if provider == "claude"),
+            matches!(outcome.effects.as_slice(), [Effect::ProbeProvider { provider, turn: false }] if provider == "claude"),
             "p probes the selected provider: {:?}",
             outcome.effects
         );
@@ -3557,6 +2919,24 @@ nodes:
             failed.contains("Probe failed: ask an admin to probe"),
             "{failed}"
         );
+
+        let press = |app: &mut TuiApp, code: KeyCode| app.handle_key(KeyEvent::plain(code), false);
+        assert!(press(&mut app, KeyCode::Char('T')).effects.is_empty());
+        let asked = assert_exact_grid_geometry(&mut app, 120, 40, &uni);
+        assert!(
+            asked.contains("Sends one test turn to claude. It uses tokens"),
+            "{asked}"
+        );
+        assert!(press(&mut app, KeyCode::Esc).effects.is_empty());
+        let _ = press(&mut app, KeyCode::Char('T'));
+        let sent = press(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(sent.effects.as_slice(), [Effect::ProbeProvider { provider, turn: true }] if provider == "claude"),
+            "one turn after a yes: {:?}",
+            sent.effects
+        );
+        let testing = assert_exact_grid_geometry(&mut app, 120, 40, &uni);
+        assert!(testing.contains("Probing"), "{testing}");
     }
 
     /// The daemon screen says each warning and the state of the daemon's trust store: the
@@ -3630,84 +3010,15 @@ nodes:
     }
 
     #[test]
-    fn start_form_preflight_failure_clears_stale_hints_dedups_settings_and_surfaces_preview_error()
-    {
-        use yunta_protocol::methods::Role;
-        use yunta_protocol::views::{
-            PreflightIssue, PreflightIssueKind, PreflightReport, RemediationAction,
-        };
-
-        let uni = TuiTheme::plain_unicode();
+    fn a_failed_answer_ends_what_waited_for_it_and_says_why() {
         let mut app = seeded_app();
-        app.connected_role = Some(Role::Admin);
-        app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
-        let seq = app.start_form.preflight_seq;
+        app.connected_role = Some(yunta_protocol::methods::Role::Admin);
 
-        // Multiple invalid config scopes deduplicate `"C settings"` in the status bar.
-        let _ = app.apply_news(News::PreflightLoaded {
-            request_id: seq,
-            report: PreflightReport {
-                outline: Default::default(),
-                execution: Default::default(),
-                target: None,
-                workflow: "fragua".into(),
-                base_sha: String::new(),
-                project_initialized: true,
-                inputs: Vec::new(),
-                mode: yunta_protocol::methods::PreflightMode::Readiness,
-                warnings: Vec::new(),
-                issues: vec![
-                    PreflightIssue {
-                        kind: PreflightIssueKind::ConfigInvalid {
-                            scope: "person".into(),
-                            path: "~/.yunta/config.yaml".into(),
-                            line: Some(2),
-                            column: Some(1),
-                        },
-                        message: "bad person config".into(),
-                        fix: "fix person config".into(),
-                        remediation: Some(RemediationAction::EditConfig {
-                            scope: "person".into(),
-                        }),
-                    },
-                    PreflightIssue {
-                        kind: PreflightIssueKind::ConfigInvalid {
-                            scope: "project".into(),
-                            path: ".yunta/config.yaml".into(),
-                            line: Some(4),
-                            column: Some(1),
-                        },
-                        message: "bad project config".into(),
-                        fix: "fix project config".into(),
-                        remediation: Some(RemediationAction::EditConfig {
-                            scope: "project".into(),
-                        }),
-                    },
-                ],
-            },
-        });
-        let rendered = assert_exact_grid_geometry(&mut app, 120, 35, &uni);
-        assert_eq!(
-            rendered.matches("C settings").count(),
-            1,
-            "multiple invalid scopes must not duplicate C settings hint:\n{rendered}"
-        );
-
-        // Failed manual `r` recheck clears `start_form.preflight` so stale hints vanish.
-        app.handle_key(KeyEvent::plain(KeyCode::Char('r')), false);
-        let recheck_seq = app.start_form.preflight_seq;
-        let _ = app.apply_news(News::PreflightFailed {
-            request_id: recheck_seq,
-            error: ProtocolError::new(ErrorCode::Internal, Some("probe"), "daemon busy"),
-        });
-        assert!(app.start_form.preflight.is_none());
-        assert!(!app.start_form.preflight_loading);
-        assert!(app.start_form_remediations().is_empty());
-
-        // Dry-run init preview failure surfaces error text in `notice` without clobbering `last_error`.
-        app.init_preview_loading = true;
-        app.last_error = None;
+        // A preview that failed says why, and the next visit asks for it again.
+        app.init_previews
+            .insert(None, crate::state::InitPreview::Loading);
         let _ = app.apply_news(News::ProjectInitFailed {
+            project: None,
             dry_run: true,
             error: ProtocolError::new(
                 ErrorCode::Internal,
@@ -3715,15 +3026,13 @@ nodes:
                 "could not detect build tool",
             ),
         });
-        assert!(!app.init_preview_loading);
+        assert!(app.init_previews.is_empty());
         assert!(app.last_error.is_none());
         assert!(app
             .notice
             .as_deref()
             .is_some_and(|n| n.contains("could not detect build tool")));
 
-        // Decode errors clear loading/applying flags cleanly.
-        app.start_form.preflight_loading = true;
         app.migrations.applying = true;
         app.migrations.loading = true;
         let _ = app.apply_news(News::Error(ProtocolError::new(
@@ -3731,7 +3040,6 @@ nodes:
             Some("decode_response"),
             "malformed response",
         )));
-        assert!(!app.start_form.preflight_loading);
         assert!(!app.migrations.applying);
         assert!(!app.migrations.loading);
     }
@@ -3849,192 +3157,10 @@ nodes:
     }
 
     #[test]
-    fn start_form_marks_required_fields_keeps_descriptions_in_view_and_paints_choices() {
-        use std::collections::BTreeMap;
-
-        use yunta_protocol::methods::{PreflightMode, Role, RunPreflightParams};
-        use yunta_protocol::views::{
-            PreflightIssue, PreflightIssueKind, PreflightReport, RemediationAction,
-            WorkflowInputKind, WorkflowInputView, WorkflowPlace, WorkflowSummaryView,
-        };
-
-        use crate::state::StartField;
-
+    fn providers_shows_the_gateway_of_a_provider_and_why_it_does_not_launch() {
         let uni = TuiTheme::plain_unicode();
-        let text = |name: &str, required: bool, description: Option<&str>| WorkflowInputView {
-            name: name.into(),
-            kind: WorkflowInputKind::Text,
-            required,
-            default: None,
-            description: description.map(Into::into),
-            values: Vec::new(),
-            is_request: name == "request",
-        };
-        let ready = |workflow: &str, inputs: Vec<WorkflowInputView>| PreflightReport {
-            outline: Default::default(),
-            execution: Default::default(),
-            target: None,
-            workflow: workflow.into(),
-            base_sha: "abc1234".into(),
-            mode: PreflightMode::Readiness,
-            warnings: Vec::new(),
-            issues: Vec::new(),
-            project_initialized: true,
-            inputs,
-        };
-
         let mut app = seeded_app();
-        app.connected_role = Some(Role::Admin);
-        app.workflows = ["yunta/fix", "yunta/merge-repair", "yunta/fragua-guided"]
-            .into_iter()
-            .map(|name| WorkflowSummaryView {
-                has_agents: true,
-                inputs: Vec::new(),
-                name: name.into(),
-                place: WorkflowPlace::Project,
-                description: format!("{name} workflow"),
-                node_count: 3,
-            })
-            .collect();
-
-        // A required request reads `Request *` with its description, and `r` asks readiness again.
-        let _ = app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
-        let _ = app.apply_news(News::PreflightLoaded {
-            request_id: app.start_form.preflight_seq,
-            report: ready(
-                "yunta/fix",
-                vec![text("request", true, Some("What needs to be fixed"))],
-            ),
-        });
-        let fix_txt = assert_exact_grid_geometry(&mut app, 80, 24, &uni);
-        assert!(
-            fix_txt.contains("Request *")
-                && fix_txt.contains("What needs to be fixed (required; press i to type)"),
-            "required request must render `Request *` and required placeholder:\n{fix_txt}"
-        );
-        let r_out = app.handle_key(KeyEvent::plain(KeyCode::Char('r')), false);
-        let r_eff = r_out
-            .effects
-            .iter()
-            .find(|e| matches!(e, Effect::RunPreflight { .. }))
-            .expect("r must emit RunPreflight");
-        let r_parsed: RunPreflightParams = serde_json::from_value(r_eff.to_rpc_params()).unwrap();
-        assert_eq!(r_parsed.mode, PreflightMode::Readiness);
-
-        // An optional request reads as optional, and a focused input keeps its wrapped
-        // description in view at 60x24.
-        app.start_form.focus = Some(StartField::Workflow);
-        let _ = app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
-        let _ = app.apply_news(News::PreflightLoaded {
-            request_id: app.start_form.preflight_seq,
-            report: ready(
-                "yunta/merge-repair",
-                vec![
-                    text(
-                        "guard-baseline-sha",
-                        true,
-                        Some("Baseline commit SHA for the integration guard check across multiple wrapped lines"),
-                    ),
-                    text("branch-name", true, None),
-                ],
-            ),
-        });
-        let merge_txt = assert_exact_grid_geometry(&mut app, 60, 24, &uni);
-        assert!(
-            merge_txt.contains("(optional; press i to type)"),
-            "optional request must display optional placeholder:\n{merge_txt}"
-        );
-        app.start_form.focus = Some(StartField::Input("guard-baseline-sha".into()));
-        app.start_form.follow_focus = true;
-        let focused_merge_txt = assert_exact_grid_geometry(&mut app, 60, 24, &uni);
-        assert!(
-            focused_merge_txt.contains("guard-baseline-sha *")
-                && focused_merge_txt.contains("Baseline commit SHA"),
-            "focused multi-line input description must stay within focus_range:\n{focused_merge_txt}"
-        );
-
-        // A boolean paints both values with its default chosen; Space picks the other one and
-        // asks, and `j` moves on to the next input instead of staying on the boolean.
-        app.start_form.focus = Some(StartField::Workflow);
-        let _ = app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
-        let flag = |name: &str| WorkflowInputView {
-            name: name.into(),
-            kind: WorkflowInputKind::Bool,
-            required: false,
-            default: Some("true".into()),
-            description: None,
-            values: Vec::new(),
-            is_request: false,
-        };
-        let _ = app.apply_news(News::PreflightLoaded {
-            request_id: app.start_form.preflight_seq,
-            report: ready("yunta/fragua-guided", vec![flag("consult"), flag("proof")]),
-        });
-        let guided_txt = assert_exact_grid_geometry(&mut app, 80, 24, &uni);
-        assert!(
-            guided_txt.contains("consult: [x] true  [ ] false"),
-            "a boolean paints true and false side by side, its default chosen:\n{guided_txt}"
-        );
-        app.start_form.focus = Some(StartField::Input("consult".into()));
-        let toggled = app.handle_key(KeyEvent::plain(KeyCode::Char(' ')), false);
-        let asked = toggled
-            .effects
-            .iter()
-            .find_map(|e| match e {
-                Effect::RunPreflight { run, .. } => Some(run.inputs.clone()),
-                _ => None,
-            })
-            .expect("picking a choice asks");
-        assert_eq!(
-            asked,
-            BTreeMap::from([("consult".to_string(), "false".to_string())])
-        );
-        app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
-        assert_eq!(
-            app.start_form.focus,
-            Some(StartField::Input("proof".into()))
-        );
-
-        // An input issue paints at its field, never with the workflow's `Edit .yaml` offer.
-        let _ = app.apply_news(News::PreflightLoaded {
-            request_id: app.start_form.preflight_seq,
-            report: PreflightReport {
-                outline: Default::default(),
-                execution: Default::default(),
-                issues: vec![PreflightIssue {
-                    kind: PreflightIssueKind::InputInvalid {
-                        input: "proof".into(),
-                        expected: "true or false".into(),
-                    },
-                    message: "input `proof` expects true or false".into(),
-                    fix: "provide a valid value for input `proof`".into(),
-                    remediation: Some(RemediationAction::InspectWorkflow {
-                        workflow: "yunta/fragua-guided".into(),
-                    }),
-                }],
-                ..ready("yunta/fragua-guided", vec![flag("consult"), flag("proof")])
-            },
-        });
-        let invalid_txt = assert_exact_grid_geometry(&mut app, 80, 24, &uni);
-        let rows: Vec<&str> = invalid_txt.lines().collect();
-        let proof_row = rows
-            .iter()
-            .position(|row| row.contains("proof: "))
-            .expect("the proof row");
-        assert!(
-            rows.get(proof_row + 1)
-                .is_some_and(|row| row.contains("input `proof` expects true or false")),
-            "an input issue paints under its field:\n{invalid_txt}"
-        );
-        assert!(
-            !invalid_txt.contains("Edit .yaml"),
-            "InputInvalid must never render an InspectWorkflow Edit .yaml CTA:\n{invalid_txt}"
-        );
-
-        // GatewayUnavailable preflight issue offers `[P] Check Providers` CTA, and Providers
-        // screen displays gateway origin, access class, state, and the provider's launch issue.
-        let mut gw_app = seeded_app();
-        let _ = gw_app.apply_news(News::ProvidersLoaded(vec![
+        let _ = app.apply_news(News::ProvidersLoaded(vec![
             yunta_protocol::views::ProviderStatusView {
                 id: "claude-corp".into(),
                 binary: "claude".into(),
@@ -4055,8 +3181,8 @@ nodes:
                 }],
             },
         ]));
-        gw_app.handle_key(KeyEvent::plain(KeyCode::Char('7')), false);
-        let prov_txt = assert_exact_grid_geometry(&mut gw_app, 100, 28, &uni);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('7')), false);
+        let prov_txt = assert_exact_grid_geometry(&mut app, 100, 28, &uni);
         assert!(
             prov_txt.contains("Gateway: declared (http://127.0.0.1:18787, private)")
                 && prov_txt.contains("[policy_denied]"),
@@ -4066,40 +3192,6 @@ nodes:
             prov_txt.contains("forbidden by policy (policy_host_denied)")
                 && prov_txt.contains("fix: ask an administrator"),
             "TUI Providers screen must render the provider's launch issue:\n{prov_txt}"
-        );
-
-        gw_app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
-        gw_app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
-        let _ = gw_app.apply_news(News::PreflightLoaded {
-            request_id: gw_app.start_form.preflight_seq,
-            report: PreflightReport {
-                outline: Default::default(),
-                execution: Default::default(),
-                target: None,
-                workflow: "ship".into(),
-                base_sha: "abc1234".into(),
-                mode: yunta_protocol::methods::PreflightMode::Readiness,
-                warnings: Vec::new(),
-                issues: vec![PreflightIssue {
-                    kind: PreflightIssueKind::GatewayUnavailable {
-                        provider: "claude-corp".into(),
-                    },
-                    message: "the loopback gateway of provider `claude-corp` refused connection"
-                        .into(),
-                    fix: "start local gateway".into(),
-                    remediation: None,
-                }],
-                project_initialized: true,
-                inputs: Vec::new(),
-            },
-        });
-        assert!(gw_app
-            .start_form_remediations()
-            .contains(&RemediationAction::CheckProviders));
-        let gw_start_txt = assert_exact_grid_geometry(&mut gw_app, 100, 28, &uni);
-        assert!(
-            gw_start_txt.contains("[P] Check Providers"),
-            "TUI StartForm must render [P] Check Providers for GatewayUnavailable:\n{gw_start_txt}"
         );
     }
 

@@ -242,6 +242,18 @@ impl TuiTheme {
         }
     }
 
+    /// A choice a person changed from what it was. The accent says so, and an underline where there
+    /// is no color.
+    #[must_use]
+    pub fn changed(&self) -> Style {
+        let accent = self.tone(Tone::Accent);
+        if self.depth == ColorDepth::Plain {
+            accent.add_modifier(Modifier::UNDERLINED)
+        } else {
+            accent
+        }
+    }
+
     /// Diff added line style.
     #[must_use]
     pub fn diff_added(&self, emphasized: bool) -> Style {
@@ -308,6 +320,42 @@ impl TuiTheme {
         match self.glyphs {
             GlyphSet::Unicode => "▸",
             GlyphSet::Ascii => ">",
+        }
+    }
+
+    /// What follows the words of something that opens (`▾` or `v`).
+    #[must_use]
+    pub const fn opens_glyph(&self) -> &'static str {
+        match self.glyphs {
+            GlyphSet::Unicode => "▾",
+            GlyphSet::Ascii => "v",
+        }
+    }
+
+    /// The choice in force in a list (`●` or `*`).
+    #[must_use]
+    pub const fn in_force_glyph(&self) -> &'static str {
+        match self.glyphs {
+            GlyphSet::Unicode => "●",
+            GlyphSet::Ascii => "*",
+        }
+    }
+
+    /// What joins two stops of a route (`──` or `--`).
+    #[must_use]
+    pub const fn route_link(&self) -> &'static str {
+        match self.glyphs {
+            GlyphSet::Unicode => "──",
+            GlyphSet::Ascii => "--",
+        }
+    }
+
+    /// `text` with the marks a shared model writes in, in the glyphs this terminal has.
+    #[must_use]
+    pub fn words(&self, text: &str) -> String {
+        match self.glyphs {
+            GlyphSet::Unicode => text.to_string(),
+            GlyphSet::Ascii => text.replace('·', self.sep()).replace('…', self.ellipsis()),
         }
     }
 

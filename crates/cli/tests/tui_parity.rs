@@ -243,19 +243,29 @@ nodes:
         let boot = app.bootstrap();
         pump_effects(&mut app, &tui_tx, boot).await;
 
-        // Open Start Form (`s`), verify workflow gate options are loaded, enter request, start!
+        // Open New run (`s`), read where the run stops for a person, and start it with a note for
+        // its agents, which the workflow offers and does not ask for: right before the workflow,
+        // which has the focus.
         send_key(&mut app, &tui_tx, KeyCode::Char('s')).await;
-        assert_eq!(app.screen, ScreenId::StartForm);
-        assert!(render_screen_text(&mut app).contains("gate approve"));
-        send_key(&mut app, &tui_tx, KeyCode::Char('i')).await;
+        assert_eq!(app.screen, ScreenId::NewRun);
+        let offered = render_screen_text(&mut app);
+        assert!(offered.contains("+ Add a note for the agents"), "{offered}");
+        assert!(offered.contains("plan ── ◆ approve"), "{offered}");
+        send_key(&mut app, &tui_tx, KeyCode::BackTab).await;
+        send_key(&mut app, &tui_tx, KeyCode::Enter).await;
         for ch in "Ship parity".chars() {
             send_key(&mut app, &tui_tx, KeyCode::Char(ch)).await;
         }
-        send_key(&mut app, &tui_tx, KeyCode::Enter).await; // finish typing request
-        send_key(&mut app, &tui_tx, KeyCode::Enter).await; // submit start form
+        send_key(&mut app, &tui_tx, KeyCode::Enter).await;
+
+        // The run opens on its conversation, ready to write to the agent, and the map is an `Esc`
+        // and a `1` away.
+        assert_eq!(app.screen, ScreenId::RunMap);
+        assert!(render_screen_text(&mut app).contains("To plan · builder"));
+        send_key(&mut app, &tui_tx, KeyCode::Esc).await;
+        send_key(&mut app, &tui_tx, KeyCode::Char('1')).await;
 
         // Moment 1: open decision on RunMap matches `yunta status --json`!
-        assert_eq!(app.screen, ScreenId::RunMap);
         let tui_run_id = app.active_run.as_ref().unwrap().id.clone();
         refresh_run_until(&mut app, &tui_tx, "the plan gate to open", |run| {
             run.decisions.iter().any(|decision| decision.open)

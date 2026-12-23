@@ -1,6 +1,6 @@
 # Work from the terminal
 
-Run `yunta tui` in your repository. The Inbox shows decisions you can answer, stops you can recover from, work in progress and receipts you can verify. A read-only decision or a deliberate stop stays visible without adding to the number that needs your attention. Press `s` to choose a workflow and read the readiness check.
+Run `yunta tui` in your repository. The Inbox shows decisions you can answer, stops you can recover from, work in progress and receipts you can verify. A read-only decision or a deliberate stop stays visible without adding to the number that needs your attention. Press `s` to start a run.
 
 ## Try a first run
 
@@ -17,10 +17,10 @@ When stdout or stdin is redirected, `--json`, `--tsv`, or `--no-tui` is supplied
 | Where you are | What to do |
 | --- | --- |
 | Inbox | Use `j` and `k` to select a case. Type `/` to filter by workspace, project, repository, work item, run, step, or decision. Combine terms with spaces. Press `Enter` to apply the filter, `Esc` to undo an edit or `Esc` again to clear the applied filter. The preview follows the highlighted case, beside the list at 80 columns and below it on smaller screens. Press `Enter` for the decision, active session, receipt or map. Use `m` for the map, `l` for an active session, or `v` to verify a receipt. |
-| Start | Choose a workflow with `j` and `k`, then move between fields with `Tab` (or `j`/`k`). Press `i` to edit a text field and `Enter` or `Esc` to leave it. On a `bool` or `enum` input, `Left` and `Right` pick a choice and `Space` moves to the next one. Press `Enter` to start once the hints offer `Enter start`. |
+| New run | Write what the run is for and press `Enter`. `Ctrl+N` adds a line, `Tab` goes to the options, `Ctrl+S` starts from any of them and `Esc` goes back. |
 | Work | Press `1` for runs, `2` for the queue or `6` for initiatives. Use `/` to filter runs and `Enter` to inspect one. |
-| Run detail | Press `1` for the map, `2` for live output, `3` for the receipt or `4` for events. Press `d` to decide. Use `Esc` to return to the list. |
-| Live session | When several agents are active, select the step on the map. Use `m` to check the recipient and write a message, Enter to send it, `!` to interrupt, `G` to follow the tail and `Esc` to return. |
+| Run detail | Press `1` for the map, `2` for live output, `3` for the receipt or `4` for events. Press `d` to decide. Use `Esc` to return to the list. A run you start opens on `2`, ready to write to its agent. If no agent works in it, its first decision opens when it waits for you. |
+| Live session | When several agents are active, select the step on the map. Use `m` to check the recipient and write a message, `Enter` to send it, `Ctrl+N` for another line, `!` to interrupt, `G` to follow the tail and `Esc` to return. |
 | Review | Use `Tab` to switch places, `j` and `k` to move, `p` to reveal proof and `n` for notes. |
 
 The footer shows what Enter opens on the selected row. The map starts on the step that needs attention. A message draft belongs to its run, agent and visit. If the visit ends, the draft stays unsent.
@@ -31,30 +31,33 @@ Press `Esc` to return from a review or live session to the screen where you open
 
 If a step fails, open **Failure review** to see the attempts, any recorded exit status and the workflow file. Check the named step against the base commit. A personal workflow lives under the daemon user's home directory. Retry repeats the step on the same commit. Stop keeps the history. In the Inbox or on the map, `x` asks to stop an active run and `u` asks to resume a stopped run. Press `Enter` to confirm or `Esc` to cancel.
 
-To use a committed fix, open the stopped run in the same project and press `C`. The form keeps the original workflow, request, project, and workspace. Check the destination and write scope. Review the new base, choose any inputs and gate settings, then press `Enter` to start a separate run. Press `Esc` to return without launching. From a shell, use `yunta run <workflow> --corrects <stopped-run-id>`. The command looks up the original project and workspace. A workspace correction gets a new work item.
+To use a committed fix, open the stopped run in the same project and press `C`. The screen keeps the original workflow, project and workspace, and fills in the request. Press `Enter` to start a separate run from the new base, or `Esc` to return without starting one. If the commit has not changed, the screen says so before you start. From a shell, use `yunta run <workflow> --corrects <stopped-run-id>`. The command looks up the original project and workspace. A workspace correction gets a new work item.
 
 The same key can do different things on another screen. Press `?` for the active shortcuts.
 
 ## Start a run
 
-The start form holds the request and one text for each input you set to something other than its default. When you leave a field or pick a choice, its text is trimmed. A text that is then empty, or equal to the input's default, holds nothing: the field shows the default again and no request carries it, so the workflow applies its default as written. Leaving a field whose text changed, or picking a choice, runs the readiness check again with what the form holds; typing alone does not.
+Press `s` from Inbox or Runs, write what the run is for and press `Enter`. The title names the project the run works in and the branch it starts from. Move to either one and press `Enter` to change it.
 
-- The status line reads `ready for inputs` when nothing blocks filling the form in, `blocked` when something stops the run, and `checking` while the check runs. The readiness check does not look at required inputs left empty: those are checked when the run starts, where the daemon refuses the start and the form names the field.
-- A missing or invalid input shows under its field in the engine's words, such as ``input `count` expects an integer``. Other blockers show above the form with their fix. A readiness check leaves the cursor where you are.
-- `Enter start` shows in the hints only when the last check found nothing to fix in what the form holds. While a check is in flight, `Enter` starts nothing and the message line says why.
-- While a start is in flight the form holds still: it takes no text, no choice and no workflow switch, and runs no check. A key pressed then says so on the message line, except `Esc` or `q`, which leaves the form. Pressing `s` brings back the same form, still held, until the daemon answers. The daemon answers once the run exists or the start is refused, not when the run ends: a started run opens its map while it runs, and the map follows it. When the daemon refuses the start, its blockers become the form's and the cursor moves to the first field they name. Any other failure shows its words and frees the form.
-- A `bool` input shows `true` and `false` side by side. With a default, that one starts chosen; with none, neither is, and one key answers either.
-- What you set stays while the TUI runs: closing the form or switching workflow and back shows it again. The request is one text across workflows, and each workflow keeps its own inputs. A started run clears the request and the inputs of the workflow it started. When the daemon lists the workflows again, the form stays on its workflow; if that workflow is gone, the form moves to the first one and checks again.
+`Tab` goes through the options under the text, and the arrows move among neighbours. `Enter` opens one, `Enter` again picks a row and `Esc` closes it:
 
-When the workflow uses providers, press `p` to inspect the steps and configured runners before starting. A runner binds a provider to a model or leaves the choice automatic. Check fallback runners, restrictions and recent failures. Available credits remain unknown until you check the provider account.
+- The **workflow** comes first. Press `/` while the text is empty to go straight to the list, then type to find one. `Ctrl+O` edits the YAML of the workflow on the cursor. Some workflows ask for other values instead of a request, and their fields take its place. Text they do not ask for stays as a note for the agents.
+- The **model** applies to all steps, or to one step, for this run only. A locked step keeps the one it has. **Workflow default** undoes a choice.
+- **Decisions** answers a gate before the run reaches it. With **Ask at every gate**, nothing passes without you.
+- **Options** holds the values the workflow does not require. A value left at its default is not sent, so the workflow applies its own.
 
-Use `↑` and `↓` to choose one step or all editable steps. Use `←` and `→` to select a runner. `Enter` applies the choice to this run and checks it again. `Esc` cancels. Choose workflow defaults to undo an override, or press `X` on the form to reset all choices. Fixed reviews stay intact. A partial plan only allows individual changes. From the start form, press `C` for Settings or `P` for Providers, then `Esc` to recheck the same draft against saved settings. Opening a new form or switching workflows clears runner overrides.
+An option shows when there is something to choose. The line under the box says what the run does and when it asks you, the steps show the same path, and **Details** lists the paths it writes. Until you write, the recent runs below offer their request and workflow.
 
-For a blocked start (including an unreachable provider gateway, which offers `[P] Check Providers`), check providers with `7` (showing each profile's gateway origin, access class, and static state), the daemon with `8`, migrations with `M` or settings with `S`. A launch the organization's policy refuses shows the policy's fix and offers no provider check.
+- `Enter` waits for no check. When a value is missing, the screen names it and moves you to its field.
+- When a model cannot launch on this machine, the screen says why and offers one that can. After you fix the provider, choose **Check again**. Move to a way out with `Tab` and take it with `Enter`. One that opens Settings, Providers or Migrations comes back to the same request with `Esc`.
+- The run's screen opens as soon as the daemon accepts the request. `Esc` leaves New run meanwhile, and the run starts all the same.
+- While `yunta tui` runs, leaving the screen keeps the text and what you chose for each workflow. A start clears the text and the choices for its workflow.
+
+A warning beside a model describes a past refusal and cannot confirm the current balance. In Providers (`7`), press `p` to check a provider's setup, or `T` to send it one paid test turn after you confirm.
 
 ## Edit settings with the keyboard
 
-Press `S` from Inbox or Runs, or `C` on the start form. Switch layers with `Tab`, `←` or `→`. Project and personal drafts stay separate. Organization policy is read-only. Personal settings require a local connection.
+Press `S` from Inbox or Runs. Switch layers with `Tab`, `←` or `→`. Project and personal drafts stay separate. Organization policy is read-only. Personal settings require a local connection.
 
 - Press `/` to search labels, paths and runner values. Use `↑` and `↓` to select a match and `Enter` to focus it. Outside search, `j` and `k` move between fields. Check the effective value and any constraint below the list.
 - Press `Enter` to edit a field. Press `Space` to toggle a local switch. In a picker, type to filter and use the arrows to choose. A blocked choice shows the reason. `Enter` keeps a value in the draft, `Ctrl+U` clears text and `Esc` cancels.
@@ -69,7 +72,7 @@ Press `S` from Inbox or Runs, or `C` on the start form. Switch layers with `Tab`
 
 - Press `:` or `Ctrl+K` from any screen (when not editing text) to open the fuzzy command palette and jump across views, open runs, or run actions.
 - Press `?` to toggle the contextual keymap overlay for the active screen.
-- Press `e` on Start Form (workflow YAML) or Settings (Person/Project config YAML) to release raw mode and alternate screen, launch `$VISUAL` or `$EDITOR` directly without a shell, preserve comments and key order, display inline `(line, column, length)` caret diagnostics on invalid YAML, and recover cleanly from compare-and-swap revision conflicts.
+- Press `Ctrl+O` in the workflow list of New run (workflow YAML) or `e` in Settings (Person/Project config YAML) to release raw mode and alternate screen, launch `$VISUAL` or `$EDITOR` directly without a shell, preserve comments and key order, display inline `(line, column, length)` caret diagnostics on invalid YAML, and recover cleanly from compare-and-swap revision conflicts.
 - Pressing `Ctrl+Z` on POSIX terminals suspends the TUI cleanly (`SIGTSTP`), restores normal shell mode, and re-enters raw mode and alternate screen on `fg` (`SIGCONT`).
 
 ## Leaving inline notes and confirming decisions

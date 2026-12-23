@@ -12,7 +12,7 @@ use crate::geometry::{hard_wrap_tokens, truncate_to_width};
 use crate::intent::SettingsScope;
 use crate::settings::{display_value, field_choices, readable, rule_hints};
 use crate::state::settings::{local_value, value_text, Edit, Selection};
-use crate::state::TuiApp;
+use crate::state::{InitPreview, TuiApp};
 use crate::theme::TuiTheme;
 use crate::views::{render_cockpit_header, render_status_bar};
 use yunta_domain::settings::{ConfigField, ConfigForm, ConfigQuantity};
@@ -120,7 +120,8 @@ pub(crate) fn render_settings(
                 lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Warning))));
             }
             if is_admin {
-                if let Some(preview) = &app.init_preview {
+                let starter = app.init_previews.get(&None);
+                if let Some(InitPreview::Ready(preview)) = starter {
                     let providers = if preview.detected_providers.is_empty() {
                         preview.primary_provider.clone()
                     } else {
@@ -135,7 +136,7 @@ pub(crate) fn render_settings(
                     ) {
                         lines.push(Line::from(Span::styled(chunk, theme.body())));
                     }
-                } else if app.init_preview_loading {
+                } else if starter.is_some() {
                     lines.push(Line::from(Span::styled(
                         truncate_to_width(
                             "Loading starter config preview...",

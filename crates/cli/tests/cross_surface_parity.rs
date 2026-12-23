@@ -49,7 +49,8 @@ mod unix_cross_surface_parity {
     use yunta_server::http::RemoteServer;
     use yunta_server::socket::LocalDaemon;
     use yunta_testkit::parity::{assert_canonical_event_logs_match, CanonicalizeOptions};
-    use yunta_tui::{execute_effect, Effect, News, ScreenId, TuiApp};
+    use yunta_tui::views::render_app_to_text;
+    use yunta_tui::{execute_effect, Effect, News, ScreenId, TuiApp, TuiTheme};
 
     fn fixed_clock() -> Clock {
         Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
@@ -186,6 +187,21 @@ nodes:
         let step = app.handle_key(KeyEvent::plain(code), false);
         assert!(step.handled, "key {code:?} ignored on {:?}", app.screen);
         pump_tui_effects(app, tx, step.effects).await;
+    }
+
+    /// Starts the workflow on New run, which asks for nothing, with `note` for its agents: from
+    /// the workflow back to what offers the note. The run opens ready to write to its agent, and
+    /// `Esc` closes that box.
+    async fn start_tui_run_with_a_note(app: &mut TuiApp, tx: &SocketRpcTransport, note: &str) {
+        send_tui_key(app, tx, KeyCode::BackTab).await;
+        send_tui_key(app, tx, KeyCode::Enter).await;
+        for ch in note.chars() {
+            send_tui_key(app, tx, KeyCode::Char(ch)).await;
+        }
+        send_tui_key(app, tx, KeyCode::Enter).await;
+        assert_eq!(app.screen, ScreenId::RunMap);
+        send_tui_key(app, tx, KeyCode::Esc).await;
+        assert_eq!(app.screen, ScreenId::RunMap);
     }
 
     /// Reads the TUI's open run again, as a live TUI does on each push, until `settled` holds of
@@ -509,14 +525,8 @@ nodes:
         pump_tui_effects(&mut app, &tx, boot).await;
 
         send_tui_key(&mut app, &tx, KeyCode::Char('s')).await;
-        assert_eq!(app.screen, ScreenId::StartForm);
-        send_tui_key(&mut app, &tx, KeyCode::Char('i')).await;
-        for ch in "Ship parity".chars() {
-            send_tui_key(&mut app, &tx, KeyCode::Char(ch)).await;
-        }
-        send_tui_key(&mut app, &tx, KeyCode::Enter).await;
-        send_tui_key(&mut app, &tx, KeyCode::Enter).await;
-        assert_eq!(app.screen, ScreenId::RunMap);
+        assert_eq!(app.screen, ScreenId::NewRun);
+        start_tui_run_with_a_note(&mut app, &tx, "Ship parity").await;
         let run_id = app.active_run.as_ref().unwrap().id.clone();
         refresh_tui_run_until(&mut app, &tx, "the plan gate to open", |run| {
             run.decisions.iter().any(|decision| decision.open)
@@ -1145,7 +1155,7 @@ nodes:
             events
         };
 
-        // 3. TUI: StartForm preflight -> `I` + `Enter` init -> `i` request + `Enter` start.
+        // 3. TUI: New run says the project is not set up -> its way out + `Enter` init -> start.
         let tui_events = {
             let tx = SocketRpcTransport::new(
                 tui_fix.daemon.socket_path().to_path_buf(),
@@ -1158,25 +1168,29 @@ nodes:
             let boot = app.bootstrap();
             pump_tui_effects(&mut app, &tx, boot).await;
             send_tui_key(&mut app, &tx, KeyCode::Char('s')).await;
-            assert_eq!(app.screen, ScreenId::StartForm);
-            let pre_report = app.start_form.preflight.as_ref().expect("TUI preflight");
-            assert_project_not_initialized_report("tui", pre_report);
-
-            send_tui_key(&mut app, &tx, KeyCode::Char('I')).await;
-            assert!(app.lifecycle_confirm.is_some());
-            send_tui_key(&mut app, &tx, KeyCode::Enter).await;
+            assert_eq!(app.screen, ScreenId::NewRun);
+            const WAY_OUT: &str = "[ Initialize project config ]";
+            let shown =
+                |app: &mut TuiApp| render_app_to_text(app, 120, 35, &TuiTheme::plain_unicode());
+            let not_set_up = shown(&mut app);
             assert!(
-                app.start_form.preflight.as_ref().is_some_and(|p| p.ok()),
-                "TUI preflight must turn ok after InitProject"
+                not_set_up.contains("Repository is not initialized")
+                    && not_set_up.contains(WAY_OUT),
+                "{not_set_up}"
             );
 
-            send_tui_key(&mut app, &tx, KeyCode::Char('i')).await;
-            for ch in "Onboard parity".chars() {
-                send_tui_key(&mut app, &tx, KeyCode::Char(ch)).await;
-            }
+            // The way out is right before the workflow, which has the focus.
+            send_tui_key(&mut app, &tx, KeyCode::BackTab).await;
             send_tui_key(&mut app, &tx, KeyCode::Enter).await;
+            assert!(app.lifecycle_confirm.is_some());
             send_tui_key(&mut app, &tx, KeyCode::Enter).await;
-            assert_eq!(app.screen, ScreenId::RunMap);
+            let set_up = shown(&mut app);
+            assert!(
+                !set_up.contains("not initialized") && !set_up.contains(WAY_OUT),
+                "nothing stops a start once the project is set up:\n{set_up}"
+            );
+
+            start_tui_run_with_a_note(&mut app, &tx, "Onboard parity").await;
             let run_id = app.active_run.as_ref().unwrap().id.clone();
             refresh_tui_run_until(&mut app, &tx, "the run to settle", |run| {
                 run.status != RunStatus::Running

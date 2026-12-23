@@ -1,0 +1,865 @@
+//! What the terminal's screen does that the script has no step for: its keys, its lists, who may
+//! start, and where a person comes from and goes to.
+
+use yunta_domain::event::DecisionKind;
+use yunta_domain::id::{DecisionId, NodePath, SessionId};
+use yunta_domain::launch::SandboxBackend;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::methods::Role;
+use yunta_protocol::views::{
+    DaemonStatusView, DecisionSummaryView, LaunchIssueView, PreflightIssue, PreflightIssueKind,
+    ProjectInitView, RemediationAction, RunTargetView, SessionView,
+};
+
+use super::*;
+use crate::state::RunDetailTab;
+
+const TEXT: &str = "Round refunds to the cent";
+
+/// The words of a store that waits for its migrations.
+const NEEDS_MIGRATION: &str = "The store is one schema behind.";
+
+fn control(letter: char) -> KeyEvent {
+    KeyEvent {
+        modifiers: KeyModifiers::CONTROL,
+        ..KeyEvent::plain(KeyCode::Char(letter))
+    }
+}
+
+/// The screen on the script's project, with `workflow` picked.
+fn on_screen<'a>(
+    script: &'a NewRunScript,
+    theme: &'a TuiTheme,
+    size: (u16, u16),
+    workflow: &str,
+) -> Driver<'a> {
+    let mut driver = Driver::new(script, size, theme).expect("the driver opens the project");
+    driver.press(KeyCode::Char('s'));
+    driver.does(Step::PickWorkflow {
+        workflow: workflow.to_string(),
+    });
+    driver
+}
+
+fn load() -> NewRunScript {
+    NewRunScript::load().expect("the New run script parses")
+}
+
+impl Driver<'_> {
+    fn does(&mut self, step: Step) {
+        if let Err(why) = self.take(&step) {
+            let grid = self.paint().rows.join("\n");
+            panic!("{step:?}: {why}\n{grid}");
+        }
+    }
+
+    fn writes(&mut self, text: &str) {
+        self.does(Step::Type {
+            field: REQUEST_FIELD.to_string(),
+            text: text.to_string(),
+        });
+    }
+
+    /// The text of the run, as the grid shows it.
+    fn text(&mut self) -> String {
+        self.at(REQUEST_FIELD).expect("the screen has a text").0
+    }
+
+    fn shows(&mut self, words: &str) -> bool {
+        self.paint().rows.iter().any(|row| row.contains(words))
+    }
+
+    fn picks_project(&mut self, project: &str) {
+        self.reach(|seen| {
+            seen.on.as_deref().is_some_and(|on| {
+                on.starts_with(
+                    // The title offers the project first, whatever its name.
+                    seen.title
+                        .trim_start_matches("New run in ")
+                        .split(' ')
+                        .next()
+                        .unwrap_or_default(),
+                ) && !on.is_empty()
+            })
+        })
+        .expect("the title offers the projects");
+        self.press(KeyCode::Enter);
+        self.take_row(project).expect("the list has the project");
+    }
+
+    /// The parameters of the start in flight, which the daemon receives.
+    fn start_sent(&mut self) -> RunStartParams {
+        let mut sent = std::mem::take(&mut self.sent).into_iter();
+        let start = sent.find_map(|request| match request {
+            Request::Start(params) => Some(params),
+            Request::Preflight(_) => None,
+        });
+        start.expect("a start was sent")
+    }
+
+    fn sent_no_start(&self) -> bool {
+        let mut sent = self.sent.iter();
+        !sent.any(|request| matches!(request, Request::Start(_)))
+    }
+
+    /// The run of the start in flight, with `change` made to it.
+    fn run_starts(&mut self, change: impl FnOnce(&mut RunView)) -> RunView {
+        let (screen, request) = self.starting.take().expect("a start is in flight");
+        let mut run = self.started(&request);
+        change(&mut run);
+        self.tell(News::RunStarted {
+            screen,
+            run: run.clone(),
+        });
+        run
+    }
+
+    fn in_maintenance(&mut self, reason: Option<&str>) {
+        self.tell(News::DaemonStatus(DaemonStatusView {
+            version: "1.0.0".into(),
+            uptime_secs: 9,
+            sandbox_backend: "seatbelt".into(),
+            live_runs: 0,
+            waiting_runs: 0,
+            socket_path: "/tmp/yunta.sock".into(),
+            build_id: None,
+            exe_path: None,
+            exe_fingerprint: None,
+            instance_id: None,
+            active_clients: 1,
+            failed_deliveries: 0,
+            maintenance_reason: reason.map(str::to_string),
+            warnings: Vec::new(),
+            trust: Default::default(),
+            notices: Vec::new(),
+        }));
+    }
+}
+
+fn agent_at(step: &str, visit: u32) -> SessionView {
+    SessionView {
+        accounting: None,
+        id: SessionId::from_parts(1_800_000_000_000, visit.into()),
+        node: NodePath::parse(step).expect("the step has a path"),
+        visit,
+        runner: "builder".into(),
+        provider: "codex".into(),
+        model: "gpt-6.2-sol".into(),
+        active: true,
+        parked: false,
+        backend: SandboxBackend::External,
+    }
+}
+
+// Coming and going.
+
+#[test]
+fn opening_puts_a_person_in_the_text_and_going_back_loses_nothing() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
+    driver.press(KeyCode::Esc);
+    for from in [ScreenId::Inbox, ScreenId::Runs] {
+        driver.app.screen = from;
+        driver.press(KeyCode::Char('s'));
+        assert_eq!(driver.paint().focus, Some(Focused::Text), "from {from:?}");
+        driver.writes(TEXT);
+        driver.press(KeyCode::Esc);
+        assert_eq!(driver.app.screen, from);
+        driver.press(KeyCode::Char('s'));
+        assert_eq!(driver.text(), TEXT);
+        driver.press(KeyCode::Esc);
+    }
+}
+
+#[test]
+fn each_project_keeps_its_own_draft() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
+    driver.writes(TEXT);
+    driver.picks_project(OPENED_PROJECT);
+    assert!(driver.paint().title.contains(OPENED_PROJECT));
+    assert_eq!(driver.text(), "");
+    driver.writes("Another project's text");
+    driver.picks_project(&script.project.name);
+    assert_eq!(driver.text(), TEXT);
+    driver.picks_project(OPENED_PROJECT);
+    assert_eq!(driver.text(), "Another project's text");
+}
+
+#[test]
+fn a_started_run_opens_its_conversation_ready_to_write_to_its_agent() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
+    driver.writes(TEXT);
+    driver.does(Step::Report(Verdict {
+        issues: Vec::new(),
+        cannot_launch: Default::default(),
+    }));
+    driver.press(KeyCode::Enter);
+    assert!(driver.paint().keys.contains("STARTING"));
+    let mut run = driver.run_starts(|_| {});
+    assert_eq!(driver.app.screen, ScreenId::RunMap);
+    assert_eq!(driver.app.run_detail_tab, RunDetailTab::Voice);
+    let seen = driver.paint();
+    assert_eq!(seen.rows.first().map(|row| row.trim()), Some(TEXT));
+    assert!(seen.cursor.is_some(), "the message box takes the keys");
+    for words in [
+        "Waiting for the first update from this agent.",
+        "To plan · reviewer",
+        "Message reviewer…",
+        // Where the run is stands out, so the gate that asks reads like every other stop ahead.
+        "tests ── ship ── pr",
+    ] {
+        assert!(driver.shows(words), "{words}");
+    }
+
+    // What is written before the agent is there goes to it, and to nobody after it.
+    for letter in "Keep the API".chars() {
+        driver.press(KeyCode::Char(letter));
+    }
+    assert!(driver
+        .app
+        .handle_key(KeyEvent::plain(KeyCode::Enter), false)
+        .effects
+        .is_empty());
+    run.revision += 1;
+    run.sessions = vec![agent_at("plan", 1)];
+    driver.tell(News::RunUpdated(run.clone()));
+    let sent = driver
+        .app
+        .handle_key(KeyEvent::plain(KeyCode::Enter), false);
+    let to = &run.sessions.first().expect("the run has an agent").id;
+    assert!(
+        matches!(
+            sent.effects.as_slice(),
+            [Effect::SteerSession { session_id, text, .. }]
+                if session_id == to && text == "Keep the API"
+        ),
+        "{:?}",
+        sent.effects
+    );
+}
+
+#[test]
+fn an_empty_message_box_turns_to_the_next_agent_and_a_written_one_stays_with_its_own() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
+    driver.writes(TEXT);
+    driver.press(KeyCode::Enter);
+    let mut run = driver.run_starts(|run| run.sessions = vec![agent_at("plan", 1)]);
+    assert!(driver.shows("To plan · builder"));
+    let mut next = |driver: &mut Driver<'_>, visit: u32, step: &str| {
+        run.revision += 1;
+        run.sessions
+            .iter_mut()
+            .for_each(|agent| agent.active = false);
+        run.sessions.push(agent_at(step, visit));
+        driver.tell(News::RunUpdated(run.clone()));
+    };
+    next(&mut driver, 2, "implement");
+    assert!(driver.shows("To implement · builder · visit 2"));
+    driver.press(KeyCode::Char('x'));
+    next(&mut driver, 3, "review");
+    assert!(driver.shows("Visit ended · draft kept"));
+    assert!(!driver.shows("To review"));
+}
+
+#[test]
+fn leaving_while_the_run_starts_stops_nothing_and_brings_nobody_back() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
+    driver.writes(TEXT);
+    driver.press(KeyCode::Enter);
+    driver.press(KeyCode::Esc);
+    assert_eq!(driver.app.screen, ScreenId::Runs);
+    let run = driver.run_starts(|_| {});
+    assert_eq!(driver.app.screen, ScreenId::Runs);
+    assert!(driver.app.runs.iter().any(|known| known.id == run.id));
+    driver.press(KeyCode::Char('s'));
+    assert_eq!(driver.text(), "");
+}
+
+/// Every way back finds the start as it was: opening the screen again, and the daemon listing the
+/// workflows without the one that starts. A daemon that goes away fails the call, which frees the
+/// screen with its words.
+#[test]
+fn a_start_in_flight_holds_on_every_way_back_until_it_fails() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
+    driver.writes(TEXT);
+    driver.press(KeyCode::Enter);
+    driver.start_sent();
+    let project = Some(script.project.name.clone());
+    driver.tell(News::WorkflowsLoaded {
+        project,
+        workflows: Vec::new(),
+    });
+    driver.press(KeyCode::Esc);
+    driver.press(KeyCode::Char('s'));
+    assert!(driver.paint().keys.contains("STARTING"));
+    assert!(driver.shows(TEXT));
+    driver.key(control('s'));
+    assert!(driver.sent_no_start(), "one start is one run");
+
+    let (screen, _) = driver.starting.take().expect("a start is in flight");
+    let error = ProtocolError::new(ErrorCode::Unavailable, None, "Start the daemon again.");
+    driver.tell(News::StartRunFailed { screen, error });
+    assert!(driver.shows("Start the daemon again."));
+    assert_eq!(driver.text(), TEXT);
+    driver.key(control('s'));
+    assert_eq!(driver.start_sent().run.request.as_deref(), Some(TEXT));
+}
+
+#[test]
+fn a_run_without_agents_opens_the_decision_it_waits_for() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "check");
+    driver.key(control('s'));
+    let mut run = driver.run_starts(|_| {});
+    assert_eq!(driver.app.screen, ScreenId::RunMap);
+    assert!(driver.paint().cursor.is_none(), "it has nobody to write to");
+    let decision = DecisionId::from_parts(1_800_000_000_000, 9);
+    run.revision += 1;
+    run.status = RunStatus::Waiting;
+    run.decisions = vec![DecisionSummaryView {
+        can_resolve: None,
+        id: decision.clone(),
+        kind: DecisionKind::Gate,
+        node: NodePath::parse("review").expect("the gate has a path"),
+        open: true,
+        note_count: 0,
+        resolved_option: None,
+        expires_at: None,
+    }];
+    let effects = driver.app.apply_news(News::RunUpdated(run.clone()));
+    let opened = effects.iter().any(|effect| {
+        matches!(effect, Effect::GetDecision { decision_id, .. } if *decision_id == decision)
+    });
+    assert!(opened, "{effects:?}");
+
+    // Once: a person who went back to the map stays there.
+    driver.press(KeyCode::Esc);
+    run.revision += 1;
+    let effects = driver.app.apply_news(News::RunUpdated(run));
+    let again = effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::GetDecision { .. }));
+    assert!(!again, "{effects:?}");
+}
+
+/// A start waits for no check, so the run says who its first agent is before a check does.
+#[test]
+fn a_run_started_before_its_check_answers_opens_the_same() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "tidy");
+    driver.writes(TEXT);
+    assert!(driver.app.new_runs.current().run.report().is_none());
+    driver.press(KeyCode::Enter);
+    driver.run_starts(|_| {});
+    assert!(driver.shows("To tidy · reviewer"));
+    assert!(driver.shows("Message reviewer…"));
+}
+
+// A correction.
+
+#[test]
+fn a_correction_is_its_own_draft_and_every_try_of_it_is_one_run() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
+    driver.writes("The project's own draft");
+    driver.press(KeyCode::Esc);
+    let mut stopped = driver.started(&RunRequest {
+        workflow: "acme/build".into(),
+        request: Some(TEXT.into()),
+        project: Some("api".into()),
+        ..RunRequest::default()
+    });
+    stopped.status = RunStatus::Stopped;
+    stopped.target = Some(RunTargetView {
+        project_id: "api".into(),
+        repository_id: yunta_domain::id::ProjectId::example(),
+        repository: None,
+        workspace: Some("billing".into()),
+        work_item: Some("PAY-42".into()),
+        read_mode: None,
+        read_paths: Vec::new(),
+        knowledge_sources: Vec::new(),
+        writable_paths: vec!["src/**".into()],
+        dynamic_scope: false,
+        protected_paths: Vec::new(),
+        delivery_conditions: Vec::new(),
+        changed_paths: Vec::new(),
+        rejected_paths: Vec::new(),
+    });
+    let corrects = |driver: &mut Driver<'_>| {
+        driver.go_to_runs().expect("Esc goes back to the runs");
+        driver.app.runs = vec![stopped.clone()];
+        driver.app.active_run = Some(stopped.clone());
+        driver.app.screen = ScreenId::RunMap;
+        driver.press(KeyCode::Char('C'));
+        assert_eq!(driver.app.screen, ScreenId::NewRun);
+    };
+    corrects(&mut driver);
+    assert_eq!(driver.text(), TEXT);
+    driver.writes("Round them down");
+
+    // Its workflow is the stopped run's.
+    for _ in 0..MOST_KEYS {
+        driver.press(KeyCode::Tab);
+        let pills = driver.paint().pills;
+        let workflow = pills.first().expect("the screen names the workflow");
+        assert_eq!(workflow.label, "acme/build");
+        assert!(!workflow.on, "the workflow is not to pick");
+    }
+
+    // Going back is to the run it corrects, and another draft holds nothing of it.
+    driver.press(KeyCode::Esc);
+    assert_eq!(driver.app.screen, ScreenId::RunMap);
+    driver.press(KeyCode::Esc);
+    driver.press(KeyCode::Char('s'));
+    assert_eq!(driver.text(), "The project's own draft");
+
+    corrects(&mut driver);
+    assert_eq!(driver.text(), "Round them down");
+    driver.key(control('s'));
+    let first = driver.start_sent();
+    assert_eq!(first.corrects.as_ref(), Some(&stopped.id));
+    assert_eq!(first.run.project.as_deref(), Some("api"));
+    assert_eq!(first.run.workspace.as_deref(), Some("billing"));
+    assert_eq!(first.run.work_item, None, "the engine links it");
+    assert_eq!(first.run.request.as_deref(), Some("Round them down"));
+    let key = first
+        .run
+        .idempotency_key
+        .clone()
+        .expect("a correction has a key");
+
+    let (screen, _) = driver.starting.take().expect("a start is in flight");
+    driver.tell(News::StartRunFailed {
+        screen,
+        error: ProtocolError::new(ErrorCode::Unavailable, None, "Try again."),
+    });
+    driver.key(control('s'));
+    assert_eq!(driver.start_sent().run.idempotency_key.as_ref(), Some(&key));
+    driver.run_starts(|_| {});
+
+    corrects(&mut driver);
+    assert_eq!(driver.text(), TEXT, "a correction that started is over");
+    driver.key(control('s'));
+    assert_ne!(driver.start_sent().run.idempotency_key, Some(key));
+}
+
+// Who may start.
+
+#[test]
+fn a_viewer_reads_the_screen_and_why_it_starts_nothing() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
+    driver.writes(TEXT);
+    driver.app.connected_role = Some(Role::Viewer);
+    driver.press(KeyCode::Enter);
+    driver.key(control('s'));
+    assert!(driver.sent_no_start());
+    let seen = driver.paint();
+    let why = "Read-only session; runner role required to start a run.";
+    assert_eq!(seen.notice.as_deref(), Some(why));
+    assert_eq!(driver.text(), TEXT);
+}
+
+#[test]
+fn a_store_that_waits_for_migrations_shows_the_way_to_them_and_back() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
+    driver.writes(TEXT);
+    driver.in_maintenance(Some(NEEDS_MIGRATION));
+    assert_eq!(driver.app.screen, ScreenId::NewRun, "nobody asked to leave");
+    let notice = driver.paint().notice.expect("the screen says why");
+    assert!(
+        notice.starts_with("Daemon is in Maintenance Mode."),
+        "{notice}"
+    );
+    assert!(notice.contains(NEEDS_MIGRATION), "{notice}");
+
+    driver.press(KeyCode::Enter);
+    assert!(driver.sent_no_start());
+    assert!(matches!(driver.paint().focus, Some(Focused::WayOut(_))));
+    driver.press(KeyCode::Enter);
+    assert_eq!(driver.app.screen, ScreenId::Migrations);
+    driver.in_maintenance(None);
+    driver.press(KeyCode::Esc);
+    assert_eq!(driver.app.screen, ScreenId::NewRun);
+    assert_eq!(driver.text(), TEXT);
+    assert_eq!(driver.paint().notice, None);
+}
+
+#[test]
+fn a_daemon_that_is_away_says_so_beside_what_is_written() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
+    driver.writes(TEXT);
+    driver.app.connection.connected = false;
+    let notice = driver.paint().notice;
+    assert_eq!(notice.as_deref(), Some("Offline · showing last update"));
+    assert_eq!(driver.text(), TEXT);
+}
+
+// The ways out to another place.
+
+/// What stops every request, with `remediation` as the way out.
+fn stopped_by(remediation: RemediationAction) -> Verdict {
+    Verdict {
+        issues: vec![PreflightIssue {
+            kind: PreflightIssueKind::ProjectNotInitialized,
+            message: "something is missing".into(),
+            fix: "add it".into(),
+            remediation: Some(remediation),
+        }],
+        cannot_launch: Default::default(),
+    }
+}
+
+fn starter(dry_run: bool) -> ProjectInitView {
+    let runners: String = (0..40).map(|at| format!("  runner-{at}: {{}}\n")).collect();
+    ProjectInitView {
+        ok: true,
+        dry_run,
+        wrote_config: !dry_run,
+        project_root: "/work/payments-api".into(),
+        primary_provider: "codex".into(),
+        secondary_provider: None,
+        detected_providers: vec!["codex".into()],
+        test_command: "make test".into(),
+        read_allow: Vec::new(),
+        config_yaml: format!("version: 1\nrunners:\n{runners}"),
+        starter_pack: None,
+        detail: None,
+    }
+}
+
+#[test]
+fn setting_up_a_project_shows_the_file_first_and_then_asks_again() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, SMALL, "acme/build");
+    let project = Some(script.project.name.clone());
+    let label = "Initialize project config";
+    let (screen, question, run) = driver.asked.pop().expect("the screen asked");
+    let report = script.report(
+        &run,
+        PreflightMode::Readiness,
+        stopped_by(RemediationAction::InitProject),
+    );
+    let effects = driver.app.apply_news(News::PreflightLoaded {
+        screen,
+        question,
+        report,
+    });
+    let previews = |effect: &Effect| matches!(effect, Effect::PreviewProjectInit { project: of } if *of == project);
+    assert!(effects.iter().any(previews), "{effects:?}");
+    driver.tell(News::ProjectInitPreviewed {
+        project: project.clone(),
+        view: starter(true),
+    });
+
+    driver.does(Step::TakeWayOut {
+        label: label.into(),
+    });
+    assert!(driver.shows("Initialize project config"));
+    assert!(driver.shows("version: 1"), "the file is there to read");
+    assert!(!driver.shows("runner-30"));
+    for _ in 0..MOST_KEYS {
+        driver.press(KeyCode::Down);
+    }
+    assert!(driver.shows("runner-39"), "down to its last line");
+    driver.sent.clear();
+
+    // Esc changes nothing, and Enter sends the one change.
+    driver.press(KeyCode::Esc);
+    assert!(driver.app.lifecycle_confirm.is_none());
+    driver.does(Step::TakeWayOut {
+        label: label.into(),
+    });
+    let confirmed = driver
+        .app
+        .handle_key(KeyEvent::plain(KeyCode::Enter), false);
+    assert!(
+        matches!(
+            confirmed.effects.as_slice(),
+            [Effect::InitProject { project: of }] if *of == project
+        ),
+        "{:?}",
+        confirmed.effects
+    );
+    driver.tell(News::ProjectInitialized {
+        project,
+        view: starter(false),
+    });
+    assert_eq!(driver.app.screen, ScreenId::NewRun);
+    let again = matches!(driver.sent.pop_front(), Some(Request::Preflight(_)));
+    assert!(
+        again,
+        "the screen asks again for the project that is set up"
+    );
+}
+
+#[test]
+fn only_an_admin_sets_up_a_project() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
+    driver.app.connected_role = Some(Role::Runner);
+    driver.does(Step::Report(stopped_by(RemediationAction::InitProject)));
+    assert!(driver.app.init_previews.is_empty(), "nothing to preview");
+    let label = "Initialize project config";
+    driver.does(Step::TakeWayOut {
+        label: label.into(),
+    });
+    assert!(driver.app.lifecycle_confirm.is_none());
+    assert_eq!(driver.app.screen, ScreenId::NewRun);
+}
+
+#[test]
+fn a_place_that_settles_the_problem_comes_back_to_the_screen_as_it_was() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let person = RemediationAction::EditConfig {
+        scope: "person".into(),
+    };
+    let packs = RemediationAction::InspectWorkflow {
+        workflow: String::new(),
+    };
+    for (way_out, label, place) in [
+        (
+            RemediationAction::CheckProviders,
+            "Open Providers",
+            ScreenId::Providers,
+        ),
+        (person, "Open Person Settings", ScreenId::Settings),
+        (packs, "Open Packs", ScreenId::Packs),
+    ] {
+        let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
+        driver.writes(TEXT);
+        driver.does(Step::Report(stopped_by(way_out)));
+        driver.does(Step::TakeWayOut {
+            label: label.into(),
+        });
+        assert_eq!(driver.app.screen, place);
+        driver.sent.clear();
+        driver.press(KeyCode::Esc);
+        assert_eq!(driver.app.screen, ScreenId::NewRun, "{label}");
+        assert_eq!(driver.text(), TEXT, "{label}");
+        let again = matches!(driver.sent.pop_front(), Some(Request::Preflight(_)));
+        assert!(again, "{label}: something may have changed there");
+    }
+}
+
+/// The terminal edits the files of the project it was opened in, and says so for another.
+#[test]
+fn the_files_of_another_project_are_not_the_terminals_to_edit() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let settings = RemediationAction::EditConfig {
+        scope: "project".into(),
+    };
+    let workflow = RemediationAction::InspectWorkflow {
+        workflow: "acme/build".into(),
+    };
+    for (way_out, label) in [
+        (settings, "Open Project Settings"),
+        (workflow, "Edit acme/build.yaml"),
+    ] {
+        let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
+        driver.does(Step::Report(stopped_by(way_out)));
+        driver.does(Step::TakeWayOut {
+            label: label.into(),
+        });
+        assert_eq!(driver.app.screen, ScreenId::NewRun);
+        let words = format!("Open Yunta in {} to edit its", script.project.name);
+        assert!(driver.shows(&words), "{label}");
+        driver.press(KeyCode::Tab);
+        assert!(!driver.shows(&words), "read, and the person moved on");
+    }
+}
+
+// Writing, and the lists.
+
+#[test]
+fn what_arrives_while_a_person_writes_changes_neither_the_text_nor_the_focus() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
+    driver.writes(TEXT);
+    driver.press(KeyCode::Left);
+    let project = Some(script.project.name.clone());
+    let cursor = driver.paint().cursor;
+    let mut workflows = script.summaries();
+    workflows.reverse();
+    let arrives = [
+        News::WorkflowsLoaded {
+            project: project.clone(),
+            workflows,
+        },
+        News::ProjectLoaded {
+            project,
+            view: script.project.clone(),
+        },
+        News::ProjectsLoaded(
+            ["another", &script.project.name]
+                .map(ListedProject::parse)
+                .into(),
+        ),
+        News::RunsLoaded(Vec::new()),
+    ];
+    driver.sent.clear();
+    for news in arrives {
+        driver.tell(news);
+        assert_eq!(driver.text(), TEXT);
+        assert_eq!(driver.paint().cursor, cursor);
+        assert!(driver.sent.is_empty(), "the question is the same");
+    }
+    driver.does(Step::Report(stopped_by(RemediationAction::CheckProviders)));
+    assert_eq!(driver.text(), TEXT);
+    assert_eq!(driver.paint().focus, Some(Focused::Text));
+    driver.press(KeyCode::Char('!'));
+    assert_eq!(driver.text(), "Round refunds to the cen!t");
+}
+
+#[test]
+fn the_text_takes_lines_and_scrolls_past_its_rows() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, SMALL, "acme/build");
+    driver.writes("line 1");
+    driver.key(control('n'));
+    let pasted = (2..=TEXT_ROWS).map(|at| format!("line {at}"));
+    driver.app.handle_paste(&pasted.collect::<Vec<_>>().join(
+        "
+",
+    ));
+    assert!(driver.shows("line 1") && driver.shows(&format!("line {TEXT_ROWS}")));
+    driver.key(control('n'));
+    for letter in "the last one".chars() {
+        driver.press(KeyCode::Char(letter));
+    }
+    let seen = driver.paint();
+    assert!(!driver.shows("line 1 "), "the first line scrolled away");
+    assert!(driver.shows("the last one"));
+    assert!(seen.cursor.is_some());
+    assert_eq!(
+        seen.pills.first().map(|pill| pill.label.as_str()),
+        Some("acme/build")
+    );
+    for _ in 0..TEXT_ROWS {
+        driver.press(KeyCode::Up);
+    }
+    assert!(driver.shows("line 1 "), "and the cursor brings it back");
+    driver.press(KeyCode::Enter);
+    let sent = driver.start_sent().run.request.expect("the run has a text");
+    assert_eq!(sent.lines().count(), TEXT_ROWS + 1);
+}
+
+#[test]
+fn the_workflow_list_finds_by_name_and_says_when_nothing_matches() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
+    driver.press(KeyCode::Char('/'));
+    let rows = |driver: &mut Driver<'_>| {
+        let list = driver.paint().list.expect("the list is open");
+        // The first row is where the search is written.
+        let rows = list.rows.into_iter().skip(1).filter(|row| row.takes);
+        rows.map(|row| row.label).collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&mut driver).len(), script.workflows.len());
+    for letter in "tid".chars() {
+        driver.press(KeyCode::Char(letter));
+    }
+    assert_eq!(rows(&mut driver), ["tidy"]);
+    driver.press(KeyCode::Char('?'));
+    assert!(rows(&mut driver).is_empty());
+    assert!(driver.shows("No workflow matches."));
+    driver.press(KeyCode::Enter);
+    assert!(driver.paint().list.is_some(), "there is nothing to take");
+    driver.press(KeyCode::Backspace);
+    driver.press(KeyCode::Enter);
+    let seen = driver.paint();
+    assert_eq!(seen.list, None);
+    assert_eq!(seen.focus, Some(Focused::Text), "back to write");
+    assert_eq!(
+        seen.pills.first().map(|pill| pill.label.as_str()),
+        Some("tidy")
+    );
+
+    // With something written, a slash is a letter.
+    driver.writes("src/lib.rs");
+    assert_eq!(driver.text(), "src/lib.rs");
+}
+
+#[test]
+fn a_model_that_cannot_launch_is_read_and_never_picked() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "ship");
+    let issue = LaunchIssueView {
+        code: "binary_missing".into(),
+        message: "claude is not on PATH".into(),
+        fix: "Install it.".into(),
+    };
+    driver.does(Step::Report(Verdict {
+        issues: Vec::new(),
+        cannot_launch: [("reviewer".to_string(), issue)].into(),
+    }));
+    driver
+        .open_pill(PillKind::Model)
+        .expect("the model is a pill");
+    let blocked = driver.model_words("reviewer").expect("the script has it");
+    let list = driver.paint().list.expect("the list is open");
+    let row = list.rows.iter().find(|row| row.label == blocked);
+    assert_eq!(row.map(|row| row.takes), Some(false), "{:?}", list.rows);
+    assert!(driver.shows("claude is not on PATH"));
+    let mut reached = Vec::new();
+    for _ in 0..list.rows.len() {
+        driver.press(KeyCode::Down);
+        let list = driver.paint().list.expect("the list stays open");
+        reached.extend(list.row_on().map(|row| row.label.clone()));
+    }
+    assert!(
+        reached.len() > 1 && !reached.contains(&blocked),
+        "{reached:?}"
+    );
+}
+
+// The smallest terminal.
+
+/// Its keys say the first things a person needs, each one whole.
+#[test]
+fn the_key_bar_leaves_out_what_does_not_fit_and_cuts_nothing() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
+    let wide = "NEW RUN   Enter start  Ctrl+N new line  Tab options  / workflows  Esc back";
+    assert_eq!(driver.paint().keys.trim(), wide);
+    let mut driver = on_screen(&script, &theme, SMALL, "acme/build");
+    let small = "NEW RUN   Enter start  Ctrl+N new line  Tab options";
+    assert_eq!(driver.paint().keys.trim(), small);
+}
+
+#[test]
+fn every_place_of_a_long_screen_shows_with_its_keys_on_the_smallest_terminal() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, SMALL, "ship");
+    driver.does(Step::Report(stopped_by(RemediationAction::CheckProviders)));
+    driver.key(control('s'));
+    let first = driver.paint().on;
+    let mut places = Vec::new();
+    for _ in 0..MOST_KEYS {
+        let seen = driver.paint();
+        let grid = seen.rows.join(
+            "
+",
+        );
+        assert!(
+            seen.focus.is_some(),
+            "after {places:?}:
+{grid}"
+        );
+        assert!(seen.keys.trim_start().starts_with("NEW RUN"), "{grid}");
+        places.push(seen.on);
+        driver.press(KeyCode::Tab);
+        if driver.paint().on == first {
+            return;
+        }
+    }
+    panic!("the focus never comes round: {places:?}");
+}

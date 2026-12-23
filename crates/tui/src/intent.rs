@@ -7,10 +7,12 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as NucleoConfig, Matcher, Utf32Str};
 use serde_json::{json, Value};
+use surco_tty::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
 use yunta_client::core::ClientCore;
 use yunta_domain::document::{Part, Passage, Receipt};
@@ -27,20 +29,23 @@ use yunta_protocol::methods::{
     InitiativeListResult, KnowledgeSearchHit, KnowledgeSearchParams, KnowledgeSearchResult,
     KnowledgeSourcesResult, KnowledgeSyncParams, KnowledgeSyncResult, LearningDismissParams,
     LearningProposalsResult, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusView,
-    Method, MetricsFlakyResult, PackParams, PolicyStatusView, PreflightMode, ProjectInitParams,
+    Method, MetricsFlakyResult, PackParams, PolicyStatusView, ProjectInitParams, ProjectParams,
     ProviderProbeParams, ProviderProbeResult, Role, RunDeleteParams, RunGrantParams,
-    RunGrantResult, RunListParams, RunPreflightParams, RunPruneParams, RunPruneResult, RunRequest,
+    RunGrantResult, RunListParams, RunPreflightParams, RunPruneParams, RunPruneResult,
     RunResumeParams, RunStartParams, SessionMessageParams, WorkflowCheckParams, WorkflowGetParams,
-    WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult,
+    WorkflowGraphParams, WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
     ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, ExpectedRevision,
     MigrationApplyParams, MigrationApplyResult, MigrationPlanParams, MigrationPlanView,
-    PackSummary, Page, PreflightReport, ProjectInitView, ProviderModelCatalogView,
+    PackSummary, Page, PreflightReport, ProjectInitView, ProjectView, ProviderModelCatalogView,
     ProviderStatusView, RunView, SubscriptionEvent, VoiceMessage, WorkflowCheckView,
     WorkflowGraphView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
+use yunta_render::new_run::{ListedProject, Question};
+
+use crate::geometry::grapheme_cells;
 
 /// Configuration layer edited in the TUI Settings view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +98,17 @@ impl NoteAnchorKey {
     }
 }
 
+/// Which New run screen a call is from, so its answer goes back to it and not to the one on
+/// display by then.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NewRunId {
+    /// The draft of a project. `None` is the project the terminal was opened in, which no
+    /// request of its screen names.
+    Project(Option<String>),
+    /// The correction of this stopped run.
+    Correction(RunId),
+}
+
 /// Protocol side effect emitted by [`crate::state::TuiApp`] and executed by
 /// [`crate::runtime::DaemonPerformer`].
 #[derive(Debug, Clone, PartialEq)]
@@ -100,13 +116,25 @@ pub enum Effect {
     ListRuns {
         all: bool,
     },
-    ListWorkflows,
+    /// The runs of a project the terminal was not opened in; [`Self::ListRuns`] reads the ones
+    /// of the project it was.
+    ListProjectRuns {
+        project: String,
+    },
+    ListProjects,
+    /// `None` reads the project the terminal was opened in.
+    GetProject {
+        project: Option<String>,
+    },
+    ListWorkflows {
+        project: Option<String>,
+    },
     GetWorkflow {
         name: String,
     },
     GetWorkflowGraph {
         workflow: String,
-        run_id: Option<RunId>,
+        run_id: RunId,
     },
     GetRun {
         run_id: RunId,
@@ -120,15 +148,16 @@ pub enum Effect {
     GetRunEvents {
         run_id: RunId,
     },
-    /// Asks `run.preflight` in readiness mode with what the start form holds; `request_id`
-    /// tells its answer from the answer to an older ask.
     RunPreflight {
-        request_id: u64,
-        run: RunRequest,
+        screen: NewRunId,
+        question: Question,
+        params: Box<RunPreflightParams>,
     },
-    PreviewProjectInit,
+    PreviewProjectInit {
+        project: Option<String>,
+    },
     InitProject {
-        force: bool,
+        project: Option<String>,
     },
     LoadMigrationPlan,
     ApplyMigrations {
@@ -137,16 +166,15 @@ pub enum Effect {
         expected_revisions: BTreeMap<String, String>,
     },
     GetProviderModels,
-    /// Proves how one provider would launch on the daemon's machine; no turn is sent.
+    /// Proves how one provider would launch on the daemon's machine. With `turn` its CLI also
+    /// takes one, which spends tokens.
     ProbeProvider {
         provider: String,
+        turn: bool,
     },
-    /// Starts a run with what the start form holds, the values its last `run.preflight` carried,
-    /// asking for the answer as soon as the run exists: the form holds still until it lands, and
-    /// the run then goes on live.
     StartRun {
-        corrects: Option<RunId>,
-        run: RunRequest,
+        screen: NewRunId,
+        params: Box<RunStartParams>,
     },
     StopRun {
         run_id: RunId,
@@ -283,8 +311,10 @@ impl Effect {
     #[must_use]
     pub const fn method(&self) -> Method {
         match self {
-            Self::ListRuns { .. } => Method::RunList,
-            Self::ListWorkflows => Method::WorkflowList,
+            Self::ListRuns { .. } | Self::ListProjectRuns { .. } => Method::RunList,
+            Self::ListProjects => Method::ProjectList,
+            Self::GetProject { .. } => Method::ProjectGet,
+            Self::ListWorkflows { .. } => Method::WorkflowList,
             Self::GetWorkflow { .. } => Method::WorkflowGet,
             Self::GetWorkflowGraph { .. } => Method::WorkflowGraph,
             Self::GetRun { .. } => Method::RunGet,
@@ -292,7 +322,7 @@ impl Effect {
             Self::GetRunReceipt { .. } => Method::RunReceipt,
             Self::GetRunEvents { .. } => Method::RunEvents,
             Self::RunPreflight { .. } => Method::RunPreflight,
-            Self::PreviewProjectInit | Self::InitProject { .. } => Method::ProjectInit,
+            Self::PreviewProjectInit { .. } | Self::InitProject { .. } => Method::ProjectInit,
             Self::LoadMigrationPlan => Method::MigrationPlan,
             Self::ApplyMigrations { .. } => Method::MigrationApply,
             Self::GetProviderModels => Method::ProviderModels,
@@ -356,8 +386,8 @@ impl Effect {
             | Self::AddNote { run_id, .. }
             | Self::ResolveDecision { run_id, .. }
             | Self::SteerSession { run_id, .. }
-            | Self::InterruptSession { run_id, .. } => Some(run_id),
-            Self::GetWorkflowGraph { run_id, .. } => run_id.as_ref(),
+            | Self::InterruptSession { run_id, .. }
+            | Self::GetWorkflowGraph { run_id, .. } => Some(run_id),
             _ => None,
         }
     }
@@ -372,14 +402,26 @@ impl Effect {
                 all: *all,
                 project: None,
             }),
-            Self::ListWorkflows => json!({}),
+            Self::ListProjectRuns { project } => to_json(RunListParams {
+                cursor: None,
+                limit: None,
+                all: true,
+                project: Some(project.clone()),
+            }),
+            Self::GetProject { project } => to_json(ProjectParams {
+                name: project.clone(),
+                ..ProjectParams::default()
+            }),
+            Self::ListWorkflows { project } => to_json(WorkflowListParams {
+                project: project.clone(),
+            }),
             Self::GetWorkflow { name } => to_json(WorkflowGetParams {
                 name: name.clone(),
                 place: None,
             }),
             Self::GetWorkflowGraph { workflow, run_id } => to_json(WorkflowGraphParams {
                 workflow: Some(workflow.clone()),
-                run_id: run_id.clone(),
+                run_id: Some(run_id.clone()),
                 project: None,
             }),
             Self::GetRun { run_id }
@@ -395,19 +437,16 @@ impl Effect {
                 message: None,
                 delegated_actor: None,
             }),
-            Self::RunPreflight { run, .. } => to_json(RunPreflightParams {
-                run: run.clone(),
-                mode: PreflightMode::Readiness,
-            }),
-            Self::PreviewProjectInit => to_json(ProjectInitParams {
+            Self::RunPreflight { params, .. } => to_json(params),
+            Self::PreviewProjectInit { project } => to_json(ProjectInitParams {
                 force: false,
                 dry_run: true,
-                project: None,
+                project: project.clone(),
             }),
-            Self::InitProject { force } => to_json(ProjectInitParams {
-                force: *force,
+            Self::InitProject { project } => to_json(ProjectInitParams {
+                force: false,
                 dry_run: false,
-                project: None,
+                project: project.clone(),
             }),
             Self::LoadMigrationPlan => to_json(MigrationPlanParams { domain: None }),
             Self::ApplyMigrations {
@@ -420,17 +459,13 @@ impl Effect {
                 expected_revisions: expected_revisions.clone(),
             }),
             Self::GetProviderModels => json!({}),
-            Self::ProbeProvider { provider } => to_json(ProviderProbeParams {
+            Self::ProbeProvider { provider, turn } => to_json(ProviderProbeParams {
                 provider: provider.clone(),
                 project: None,
                 loads: None,
-                turn: false,
+                turn: *turn,
             }),
-            Self::StartRun { run, corrects } => to_json(RunStartParams {
-                run: run.clone(),
-                corrects: corrects.clone(),
-                return_after_commit: true,
-            }),
+            Self::StartRun { params, .. } => to_json(params),
             Self::ResumeRun { run_id, runner } => to_json(RunResumeParams {
                 run_id: run_id.clone(),
                 grant_tokens: None,
@@ -523,7 +558,8 @@ impl Effect {
                 message: Some(text.clone()),
                 delegated_actor: None,
             }),
-            Self::GetDaemonStatus
+            Self::ListProjects
+            | Self::GetDaemonStatus
             | Self::GetProviderStatus
             | Self::GetMergeQueueStatus
             | Self::ListInitiatives
@@ -620,8 +656,27 @@ impl Effect {
             Self::ListRuns { .. } => {
                 decode_or_err::<Page<RunView>>(val, |p| News::RunsLoaded(p.items))
             }
-            Self::ListWorkflows => {
-                decode_or_err::<Page<WorkflowSummaryView>>(val, |p| News::WorkflowsLoaded(p.items))
+            Self::ListProjectRuns { project } => {
+                let project = project.clone();
+                decode_or_err::<Page<RunView>>(val, |p| News::ProjectRunsLoaded {
+                    project,
+                    runs: p.items,
+                })
+            }
+            Self::ListProjects => decode_or_err::<Page<String>>(val, |p| {
+                let listed = p.items.iter().map(|entry| ListedProject::parse(entry));
+                News::ProjectsLoaded(listed.collect())
+            }),
+            Self::GetProject { project } => {
+                let project = project.clone();
+                decode_or_err::<ProjectView>(val, |view| News::ProjectLoaded { project, view })
+            }
+            Self::ListWorkflows { project } => {
+                let project = project.clone();
+                decode_or_err::<Page<WorkflowSummaryView>>(val, |p| News::WorkflowsLoaded {
+                    project,
+                    workflows: p.items,
+                })
             }
             Self::GetWorkflow { .. } => {
                 decode_or_err::<WorkflowSourceView>(val, News::WorkflowLoaded)
@@ -650,36 +705,48 @@ impl Effect {
                     events: page.items,
                 })
             }
-            Self::RunPreflight { request_id, .. } => {
-                let req_id = *request_id;
+            Self::RunPreflight {
+                screen, question, ..
+            } => {
+                let question = *question;
                 decode_or_map::<PreflightReport>(
                     val,
                     |report| News::PreflightLoaded {
-                        request_id: req_id,
+                        screen: screen.clone(),
+                        question,
                         report,
                     },
                     |error| News::PreflightFailed {
-                        request_id: req_id,
+                        screen: screen.clone(),
+                        question,
                         error,
                     },
                 )
             }
-            Self::PreviewProjectInit => {
-                decode_or_map::<ProjectInitView>(val, News::ProjectInitPreviewed, |error| {
-                    News::ProjectInitFailed {
-                        dry_run: true,
-                        error,
-                    }
-                })
-            }
-            Self::InitProject { .. } => {
-                decode_or_map::<ProjectInitView>(val, News::ProjectInitialized, |error| {
-                    News::ProjectInitFailed {
-                        dry_run: false,
-                        error,
-                    }
-                })
-            }
+            Self::PreviewProjectInit { project } => decode_or_map::<ProjectInitView>(
+                val,
+                |view| News::ProjectInitPreviewed {
+                    project: project.clone(),
+                    view,
+                },
+                |error| News::ProjectInitFailed {
+                    project: project.clone(),
+                    dry_run: true,
+                    error,
+                },
+            ),
+            Self::InitProject { project } => decode_or_map::<ProjectInitView>(
+                val,
+                |view| News::ProjectInitialized {
+                    project: project.clone(),
+                    view,
+                },
+                |error| News::ProjectInitFailed {
+                    project: project.clone(),
+                    dry_run: false,
+                    error,
+                },
+            ),
             Self::LoadMigrationPlan => decode_or_map::<MigrationPlanView>(
                 val,
                 News::MigrationPlanLoaded,
@@ -695,7 +762,7 @@ impl Effect {
                 News::ProviderModelsLoaded,
                 News::ProviderModelsFailed,
             ),
-            Self::ProbeProvider { provider } => {
+            Self::ProbeProvider { provider, .. } => {
                 let provider = provider.clone();
                 let failed = provider.clone();
                 decode_or_map::<ProviderProbeResult>(
@@ -710,9 +777,17 @@ impl Effect {
                     },
                 )
             }
-            Self::StartRun { .. } => {
-                decode_or_map::<RunView>(val, News::RunStarted, News::StartRunFailed)
-            }
+            Self::StartRun { screen, .. } => decode_or_map::<RunView>(
+                val,
+                |run| News::RunStarted {
+                    screen: screen.clone(),
+                    run,
+                },
+                |error| News::StartRunFailed {
+                    screen: screen.clone(),
+                    error,
+                },
+            ),
             Self::StopRun { .. }
             | Self::ResumeRun { .. }
             | Self::CloseRun { .. }
@@ -931,17 +1006,29 @@ pub enum News {
     },
     ConnectedRole(Option<Role>),
     PreflightLoaded {
-        request_id: u64,
+        screen: NewRunId,
+        question: Question,
         report: PreflightReport,
     },
     PreflightFailed {
-        request_id: u64,
+        screen: NewRunId,
+        question: Question,
         error: ProtocolError,
     },
-    StartRunFailed(ProtocolError),
-    ProjectInitPreviewed(ProjectInitView),
-    ProjectInitialized(ProjectInitView),
+    StartRunFailed {
+        screen: NewRunId,
+        error: ProtocolError,
+    },
+    ProjectInitPreviewed {
+        project: Option<String>,
+        view: ProjectInitView,
+    },
+    ProjectInitialized {
+        project: Option<String>,
+        view: ProjectInitView,
+    },
     ProjectInitFailed {
+        project: Option<String>,
         dry_run: bool,
         error: ProtocolError,
     },
@@ -959,14 +1046,30 @@ pub enum News {
         error: ProtocolError,
     },
     RunsLoaded(Vec<RunView>),
-    WorkflowsLoaded(Vec<WorkflowSummaryView>),
+    ProjectRunsLoaded {
+        project: String,
+        runs: Vec<RunView>,
+    },
+    /// The names of the projects the daemon knows.
+    ProjectsLoaded(Vec<ListedProject>),
+    ProjectLoaded {
+        project: Option<String>,
+        view: ProjectView,
+    },
+    WorkflowsLoaded {
+        project: Option<String>,
+        workflows: Vec<WorkflowSummaryView>,
+    },
     WorkflowLoaded(WorkflowSourceView),
     WorkflowGraphLoaded {
-        run_id: Option<RunId>,
+        run_id: RunId,
         graph: WorkflowGraphView,
         revision: Option<u64>,
     },
-    RunStarted(RunView),
+    RunStarted {
+        screen: NewRunId,
+        run: RunView,
+    },
     RunLoaded(RunView),
     RunUpdated(RunView),
     /// A grant recorded, with the engine's sentence for what it raised.
@@ -1178,12 +1281,20 @@ pub fn decode_push_notification(
     }
 }
 
-/// Grapheme-safe single-line text input buffer with cursor movement and safe paste.
+/// The text a person is editing, in a field of one line or in a box of several rows.
+///
+/// The cursor never splits a grapheme cluster and a paste never triggers a command. Line breaks
+/// enter through [`Self::insert_break`] and [`Self::insert_lines`] alone, so a field that calls
+/// neither stays one line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TextEditBuffer {
     text: String,
     /// Byte offset of the editing cursor (always on a grapheme cluster boundary).
     cursor: usize,
+    /// The column the cursor keeps while it goes up and down over shorter rows.
+    column: Option<usize>,
+    /// The first row on screen when not all of them fit.
+    top: usize,
 }
 
 impl TextEditBuffer {
@@ -1196,9 +1307,16 @@ impl TextEditBuffer {
     /// Creates a buffer initialized with `initial` and cursor at the end.
     #[must_use]
     pub fn from_text(initial: impl Into<String>) -> Self {
-        let text = initial.into();
-        let cursor = text.len();
-        Self { text, cursor }
+        let mut buffer = Self::default();
+        buffer.set(initial);
+        buffer
+    }
+
+    /// Creates a buffer that holds `raw` with its line breaks, clean of terminal escapes, and
+    /// the cursor at the end.
+    #[must_use]
+    pub fn from_lines(raw: &str) -> Self {
+        Self::from_text(clean_lines(raw))
     }
 
     /// Returns the underlying string slice.
@@ -1216,13 +1334,43 @@ impl TextEditBuffer {
     /// Replaces the entire buffer and places cursor at the end.
     pub fn set(&mut self, value: impl Into<String>) {
         self.text = value.into();
-        self.cursor = self.text.len();
+        self.place(self.text.len());
     }
 
     /// Clears the buffer completely.
     pub fn clear(&mut self) {
-        self.text.clear();
-        self.cursor = 0;
+        self.set("");
+    }
+
+    /// Applies one key of a text editor and says whether it was one. `wrap` is the width the
+    /// text wraps at, which gives the rows to go up and down and lets a line break in; a field
+    /// of one line has none.
+    pub fn press(&mut self, key: KeyEvent, wrap: Option<usize>) -> bool {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match (key.code, wrap) {
+                (KeyCode::Char('a'), _) => self.move_line_start(),
+                (KeyCode::Char('e'), _) => self.move_line_end(),
+                (KeyCode::Char('u'), _) => self.delete_line(),
+                (KeyCode::Char('n'), Some(_)) => self.insert_break(),
+                _ => return false,
+            }
+            return true;
+        }
+        match (key.code, wrap) {
+            (KeyCode::Char(ch), _) if !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.insert_char(ch);
+            }
+            (KeyCode::Backspace, _) => self.backspace(),
+            (KeyCode::Delete, _) => self.delete_next(),
+            (KeyCode::Left, _) => self.move_left(),
+            (KeyCode::Right, _) => self.move_right(),
+            (KeyCode::Home, _) => self.move_line_start(),
+            (KeyCode::End, _) => self.move_line_end(),
+            (KeyCode::Up, Some(width)) => self.move_up(width),
+            (KeyCode::Down, Some(width)) => self.move_down(width),
+            _ => return false,
+        }
+        true
     }
 
     /// Inserts a printable character at the cursor position.
@@ -1230,9 +1378,12 @@ impl TextEditBuffer {
         if ch.is_control() {
             return;
         }
-        let pos = self.cursor.min(self.text.len());
-        self.text.insert(pos, ch);
-        self.cursor = pos + ch.len_utf8();
+        self.insert(ch.encode_utf8(&mut [0; 4]));
+    }
+
+    /// Ends the line at the cursor and goes on in a line of its own.
+    pub fn insert_break(&mut self) {
+        self.insert("\n");
     }
 
     /// Sanitizes and inserts a pasted string, stripping ANSI escape sequences,
@@ -1254,9 +1405,12 @@ impl TextEditBuffer {
                 prev_space = false;
             }
         }
-        let pos = self.cursor.min(self.text.len());
-        self.text.insert_str(pos, &clean);
-        self.cursor = pos + clean.len();
+        self.insert(&clean);
+    }
+
+    /// Inserts a pasted text with its line breaks, clean of everything a terminal would run.
+    pub fn insert_lines(&mut self, raw: &str) {
+        self.insert(&clean_lines(raw));
     }
 
     /// Keep literal command whitespace. Reject unsafe controls as a unit so
@@ -1269,53 +1423,206 @@ impl TextEditBuffer {
         {
             return false;
         }
-        let pos = self.cursor.min(self.text.len());
-        self.text.insert_str(pos, &text);
-        self.cursor = pos + text.len();
+        self.insert(&text);
         true
+    }
+
+    fn insert(&mut self, clean: &str) {
+        self.text.insert_str(self.cursor, clean);
+        self.place(self.cursor + clean.len());
     }
 
     /// Deletes one extended UAX #29 grapheme cluster before the cursor.
     pub fn backspace(&mut self) {
-        if self.cursor == 0 || self.text.is_empty() {
-            return;
-        }
-        let pos = self.cursor.min(self.text.len());
-        let before = self.text.get(..pos).unwrap_or("");
-        if let Some((start, _)) = before.grapheme_indices(true).next_back() {
-            self.text.drain(start..pos);
-            self.cursor = start;
-        }
+        let end = self.cursor;
+        self.move_left();
+        self.text.drain(self.cursor..end);
+    }
+
+    /// Deletes the grapheme cluster after the cursor.
+    pub fn delete_next(&mut self) {
+        let start = self.cursor;
+        self.move_right();
+        self.text.drain(start..self.cursor);
+        self.place(start);
+    }
+
+    /// Deletes the line the cursor is in. An empty line goes with its break, so pressing the key
+    /// again goes on with the line above.
+    pub fn delete_line(&mut self) {
+        let (start, end) = self.line();
+        let start = if start == end {
+            start.saturating_sub(1)
+        } else {
+            start
+        };
+        self.text.drain(start..end);
+        self.place(start);
     }
 
     /// Moves the cursor one grapheme cluster left.
     pub fn move_left(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        let before = self.text.get(..self.cursor).unwrap_or("");
-        if let Some((start, _)) = before.grapheme_indices(true).next_back() {
-            self.cursor = start;
-        }
+        let (before, _) = self.split_at_cursor();
+        let step = before.graphemes(true).next_back().map_or(0, str::len);
+        self.place(self.cursor - step);
     }
 
     /// Moves the cursor one grapheme cluster right.
     pub fn move_right(&mut self) {
-        let after = self.text.get(self.cursor..).unwrap_or("");
-        if let Some(first) = after.graphemes(true).next() {
-            self.cursor += first.len();
+        let (_, after) = self.split_at_cursor();
+        let step = after.graphemes(true).next().map_or(0, str::len);
+        self.place(self.cursor + step);
+    }
+
+    /// Moves the cursor to the start of its line, however many rows the line wraps into.
+    pub fn move_line_start(&mut self) {
+        self.place(self.line().0);
+    }
+
+    /// Moves the cursor to the end of its line, however many rows the line wraps into.
+    pub fn move_line_end(&mut self) {
+        self.place(self.line().1);
+    }
+
+    /// Moves the cursor to the row above, as the text wraps at `width`.
+    pub fn move_up(&mut self, width: usize) {
+        let (row, _) = self.caret(width);
+        if let Some(above) = row.checked_sub(1) {
+            self.move_to_row(above, width);
         }
+    }
+
+    /// Moves the cursor to the row below, as the text wraps at `width`.
+    pub fn move_down(&mut self, width: usize) {
+        let (row, _) = self.caret(width);
+        self.move_to_row(row + 1, width);
+    }
+
+    fn move_to_row(&mut self, row: usize, width: usize) {
+        let (_, column) = self.caret(width);
+        let column = self.column.unwrap_or(column);
+        let rows = self.row_spans(width);
+        let Some(span) = rows.get(row).cloned() else {
+            return;
+        };
+        // The end of a row that wraps is the start of the next one, so the cursor stops before
+        // its last cluster.
+        let wraps = rows.get(row + 1).is_some_and(|next| next.start == span.end);
+        let text = self.text.get(span.clone()).unwrap_or("");
+        let last = text.graphemes(true).next_back().map_or(0, str::len);
+        let room = text.len() - if wraps { last } else { 0 };
+        let mut cells = 0;
+        let mut offset = 0;
+        for grapheme in text.graphemes(true) {
+            cells += grapheme_cells(grapheme);
+            if cells > column || offset + grapheme.len() > room {
+                break;
+            }
+            offset += grapheme.len();
+        }
+        self.place(span.start + offset);
+        self.column = Some(column);
+    }
+
+    /// The text as it wraps at `width` cells, one slice per row and at least one. A row breaks
+    /// after its last space, or inside a word longer than the row; the spaces at a break stay at
+    /// the end of their row, past the width when they do not fit.
+    #[must_use]
+    pub fn rows(&self, width: usize) -> Vec<&str> {
+        self.row_spans(width)
+            .into_iter()
+            .map(|span| self.text.get(span).unwrap_or(""))
+            .collect()
+    }
+
+    /// The row and the column of the cursor, as the text wraps at `width`.
+    #[must_use]
+    pub fn caret(&self, width: usize) -> (usize, usize) {
+        let rows = self.row_spans(width);
+        let row = rows
+            .iter()
+            .rposition(|span| span.start <= self.cursor)
+            .unwrap_or(0);
+        let start = rows.get(row).map_or(0, |span| span.start);
+        let before = self.text.get(start..self.cursor).unwrap_or("");
+        (row, crate::geometry::display_width(before).min(width))
+    }
+
+    /// The rows to show where only `height` of them fit, as the text wraps at `width`: the ones
+    /// [`Self::keep_in_view`] left there, moved no further than the cursor needs.
+    #[must_use]
+    pub fn window(&self, width: usize, height: usize) -> Range<usize> {
+        let rows = self.row_spans(width).len();
+        let height = height.max(1);
+        let (cursor, _) = self.caret(width);
+        let top = self
+            .top
+            .clamp((cursor + 1).saturating_sub(height), cursor)
+            .min(rows.saturating_sub(height));
+        top..rows.min(top + height)
+    }
+
+    /// Scrolls the text as far as the cursor needs to be on one of the `height` rows shown.
+    pub fn keep_in_view(&mut self, width: usize, height: usize) {
+        self.top = self.window(width, height).start;
+    }
+
+    fn row_spans(&self, width: usize) -> Vec<Range<usize>> {
+        let mut rows = Vec::new();
+        let mut line_start = 0;
+        for line in self.text.split('\n') {
+            let mut start = line_start;
+            let mut cells = 0;
+            let mut after_space = None;
+            for (offset, grapheme) in line.grapheme_indices(true) {
+                let at = line_start + offset;
+                let wide = grapheme_cells(grapheme);
+                while grapheme != " " && cells + wide > width && start < at {
+                    let (next, used) = after_space.take().unwrap_or((at, cells));
+                    rows.push(start..next);
+                    start = next;
+                    cells -= used;
+                }
+                cells += wide;
+                if grapheme == " " {
+                    after_space = Some((at + grapheme.len(), cells));
+                }
+            }
+            line_start += line.len() + 1;
+            rows.push(start..line_start - 1);
+        }
+        rows
+    }
+
+    /// The start and the end of the line the cursor is in.
+    fn line(&self) -> (usize, usize) {
+        let (before, after) = self.split_at_cursor();
+        (
+            before.rfind('\n').map_or(0, |at| at + 1),
+            self.cursor + after.find('\n').unwrap_or(after.len()),
+        )
+    }
+
+    fn place(&mut self, cursor: usize) {
+        self.cursor = cursor;
+        self.column = None;
     }
 
     /// Returns `(before_cursor, after_cursor)` slices for rendering a visual caret.
     #[must_use]
     pub fn split_at_cursor(&self) -> (&str, &str) {
-        let pos = self.cursor.min(self.text.len());
-        (
-            self.text.get(..pos).unwrap_or(""),
-            self.text.get(pos..).unwrap_or(""),
-        )
+        self.text.split_at(self.cursor)
     }
+}
+
+/// `raw` with its line breaks and nothing else a terminal would act on.
+fn clean_lines(raw: &str) -> String {
+    let lines = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let clean: Vec<String> = lines
+        .split('\n')
+        .map(crate::geometry::sanitize_terminal_text)
+        .collect();
+    clean.join("\n")
 }
 
 thread_local! {
@@ -1372,7 +1679,6 @@ pub(crate) fn fuzzy_rank_fields<'a, T, S: AsRef<str>, const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yunta_domain::id::GateId;
 
     #[test]
     fn grapheme_backspace_and_paste_sanitization_are_safe() {
@@ -1383,12 +1689,138 @@ mod tests {
         assert_eq!(buf.as_str(), "ok line1 line2 !");
     }
 
+    /// The marker stands where the cursor is, so a case reads as a person sees it.
+    fn with_cursor(buf: &TextEditBuffer) -> String {
+        let (before, after) = buf.split_at_cursor();
+        format!("{before}|{after}")
+    }
+
+    fn keys(buf: &mut TextEditBuffer, width: usize, codes: &[KeyCode]) {
+        for code in codes {
+            assert!(buf.press(KeyEvent::plain(*code), Some(width)), "{code:?}");
+        }
+    }
+
+    fn control(buf: &mut TextEditBuffer, wrap: Option<usize>, letter: char) -> bool {
+        let chord = KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL);
+        buf.press(chord, wrap)
+    }
+
+    #[test]
+    fn text_wraps_after_spaces_and_inside_a_word_longer_than_the_row() {
+        let buf = TextEditBuffer::from_text("Retry the failed payments\n\nabcdefghijkl 漢字漢字漢");
+        assert_eq!(
+            buf.rows(10),
+            [
+                "Retry the ",
+                "failed ",
+                "payments",
+                "",
+                "abcdefghij",
+                "kl ",
+                "漢字漢字漢"
+            ]
+        );
+        assert_eq!(TextEditBuffer::new().rows(10), [""]);
+        let spaces = TextEditBuffer::from_text("ab     cd");
+        assert_eq!(spaces.rows(4), ["ab     ", "cd"]);
+        assert_eq!(TextEditBuffer::from_text("漢a").rows(1), ["漢", "a"]);
+    }
+
+    #[test]
+    fn the_cursor_goes_up_and_down_by_the_rows_on_screen_and_keeps_its_column() {
+        use KeyCode::{Char, Down, Up};
+        let mut buf = TextEditBuffer::from_text("Retry the failed payments\nno\nthe other line");
+        keys(&mut buf, 10, &[Up, Up]);
+        assert_eq!(
+            with_cursor(&buf),
+            "Retry the failed payments\nno|\nthe other line"
+        );
+        keys(&mut buf, 10, &[Up, Up]);
+        assert_eq!(
+            with_cursor(&buf),
+            "Retry the fail|ed payments\nno\nthe other line"
+        );
+        keys(&mut buf, 10, &[Down, Down, Down, Down, Down]);
+        assert_eq!(
+            with_cursor(&buf),
+            "Retry the failed payments\nno\nthe other line|"
+        );
+        // Past a row that wraps the cursor stays in the row it was moved to.
+        let mut wide = TextEditBuffer::from_text("ab cd\nlonger");
+        keys(&mut wide, 4, &[Up, Up, Char('x')]);
+        assert_eq!(wide.caret(4).0, 1);
+        assert_eq!(wide.as_str(), "ab cdx\nlonger");
+    }
+
+    #[test]
+    fn a_long_text_scrolls_only_as_far_as_the_cursor_needs() {
+        use KeyCode::{Down, Up};
+        let mut buf = TextEditBuffer::from_text("1\n2\n3\n4\n5\n6");
+        let mut shown = |codes: &[KeyCode]| {
+            keys(&mut buf, 10, codes);
+            buf.keep_in_view(10, 3);
+            buf.window(10, 3)
+        };
+        assert_eq!(shown(&[]), 3..6);
+        assert_eq!(shown(&[Up, Up]), 3..6);
+        assert_eq!(shown(&[Up]), 2..5);
+        assert_eq!(shown(&[Down, Down]), 2..5);
+        assert_eq!(shown(&[Down]), 3..6);
+        assert_eq!(TextEditBuffer::new().window(10, 3), 0..1);
+    }
+
+    #[test]
+    fn line_keys_work_on_the_line_the_cursor_is_in() {
+        let mut buf = TextEditBuffer::from_text("one\ntwo three\nfour");
+        keys(&mut buf, 40, &[KeyCode::Up, KeyCode::Home]);
+        assert_eq!(with_cursor(&buf), "one\n|two three\nfour");
+        assert!(control(&mut buf, Some(40), 'e'));
+        assert_eq!(with_cursor(&buf), "one\ntwo three|\nfour");
+        assert!(control(&mut buf, Some(40), 'n'));
+        keys(&mut buf, 40, &[KeyCode::Char('!')]);
+        assert_eq!(with_cursor(&buf), "one\ntwo three\n!|\nfour");
+        assert!(control(&mut buf, Some(40), 'a'));
+        assert!(control(&mut buf, Some(40), 'u'));
+        assert_eq!(with_cursor(&buf), "one\ntwo three\n|\nfour");
+        for _ in 0..4 {
+            assert!(control(&mut buf, Some(40), 'u'));
+        }
+        assert_eq!(with_cursor(&buf), "|\nfour");
+    }
+
+    #[test]
+    fn a_field_of_one_line_takes_no_line_break_and_leaves_the_row_keys_to_the_screen() {
+        let mut buf = TextEditBuffer::from_text("PAY-1");
+        assert!(!control(&mut buf, None, 'n'));
+        assert!(!control(&mut buf, None, 'k'));
+        assert!(!buf.press(KeyEvent::plain(KeyCode::Up), None));
+        assert!(!buf.press(KeyEvent::plain(KeyCode::Enter), Some(20)));
+        assert_eq!(buf.as_str(), "PAY-1");
+    }
+
+    #[test]
+    fn a_paste_keeps_its_line_breaks_and_drops_what_a_terminal_would_run() {
+        let mut buf = TextEditBuffer::from_text("Fix:");
+        buf.insert_lines("\r\none\r\x1b[31mtwo\x07\n  three");
+        assert_eq!(buf.as_str(), "Fix:\none\ntwo\n  three");
+    }
+
     #[test]
     fn fuzzy_rank_preserves_order_when_empty_and_ranks_best_matches() {
         let items = ["payments-api", "auth-svc", "ledger-core"];
         assert_eq!(fuzzy_rank("", &items, |s| (*s).to_string()), vec![0, 1, 2]);
         let ranked = fuzzy_rank("auth", &items, |s| (*s).to_string());
         assert_eq!(ranked, vec![1]);
+    }
+
+    /// What New run asks as it opens: only its model makes a question.
+    fn opening_question() -> Effect {
+        let mut app = crate::state::seeded_app();
+        let opened = app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
+        let mut asked = opened.effects.into_iter();
+        let asked = asked.find(|effect| matches!(effect, Effect::RunPreflight { .. }));
+        asked.expect("New run asks as it opens")
     }
 
     #[test]
@@ -1398,11 +1830,16 @@ mod tests {
         let opt_id = OptionId::parse("approve").expect("valid option");
         let all_effects = vec![
             Effect::ListRuns { all: false },
-            Effect::ListWorkflows,
+            Effect::ListProjectRuns {
+                project: "demo".into(),
+            },
+            Effect::ListProjects,
+            Effect::GetProject { project: None },
+            Effect::ListWorkflows { project: None },
             Effect::GetWorkflow { name: "w".into() },
             Effect::GetWorkflowGraph {
                 workflow: "w".into(),
-                run_id: Some(run_id.clone()),
+                run_id: run_id.clone(),
             },
             Effect::GetRun {
                 run_id: run_id.clone(),
@@ -1416,15 +1853,9 @@ mod tests {
             Effect::GetRunEvents {
                 run_id: run_id.clone(),
             },
-            Effect::RunPreflight {
-                request_id: 1,
-                run: RunRequest {
-                    workflow: "w".into(),
-                    ..RunRequest::default()
-                },
-            },
-            Effect::PreviewProjectInit,
-            Effect::InitProject { force: false },
+            opening_question(),
+            Effect::PreviewProjectInit { project: None },
+            Effect::InitProject { project: None },
             Effect::LoadMigrationPlan,
             Effect::ApplyMigrations {
                 ids: vec!["store.schema".into()],
@@ -1434,13 +1865,11 @@ mod tests {
             Effect::GetProviderModels,
             Effect::ProbeProvider {
                 provider: "codex".into(),
+                turn: true,
             },
             Effect::StartRun {
-                corrects: None,
-                run: RunRequest {
-                    workflow: "w".into(),
-                    ..RunRequest::default()
-                },
+                screen: NewRunId::Project(None),
+                params: Box::default(),
             },
             Effect::StopRun {
                 run_id: run_id.clone(),
@@ -1575,64 +2004,47 @@ mod tests {
         }
     }
 
+    /// An answer the terminal cannot read goes to whoever asked, so nobody waits for one that
+    /// came.
     #[test]
-    fn run_preflight_and_run_start_carry_the_same_request_and_decode_errors_map_to_typed_failures()
-    {
-        let run = RunRequest {
-            workflow: "fragua".into(),
-            request: Some("Fix it".into()),
-            inputs: BTreeMap::from([("ticket".to_string(), "T-1".to_string())]),
-            gates: BTreeMap::from([(
-                GateId::parse("plan").expect("gate"),
-                OptionId::parse("approve").expect("option"),
-            )]),
-            ..RunRequest::default()
+    fn an_answer_that_does_not_decode_goes_to_what_asked_for_it() {
+        let unread = |error: &ProtocolError| error.rule.as_deref() == Some("decode_response");
+        let asked = opening_question();
+        let checked = asked.decode_response(json!({ "unexpected": true }));
+        let News::PreflightFailed {
+            screen,
+            question,
+            error,
+        } = checked
+        else {
+            panic!("{checked:?}")
         };
-        let eff = Effect::RunPreflight {
-            request_id: 7,
-            run: run.clone(),
-        };
-        let parsed: RunPreflightParams = serde_json::from_value(eff.to_rpc_params())
-            .expect("RunPreflight params must parse as RunPreflightParams");
-        assert_eq!(parsed.mode, PreflightMode::Readiness);
-        assert_eq!(parsed.run, run);
-        let started: RunStartParams = serde_json::from_value(
-            Effect::StartRun {
-                run: run.clone(),
-                corrects: None,
-            }
-            .to_rpc_params(),
-        )
-        .expect("StartRun params must parse as RunStartParams");
-        assert_eq!(started.run, run);
-        assert!(
-            started.return_after_commit,
-            "a start asks for the answer as soon as the run exists"
-        );
-
-        let bad_preflight = eff.decode_response(json!({ "unexpected": true }));
+        assert!(unread(&error));
         assert!(matches!(
-            bad_preflight,
-            News::PreflightFailed { request_id: 7, ref error }
-                if error.rule.as_deref() == Some("decode_response")
+            asked,
+            Effect::RunPreflight { screen: ref from, question: of, .. }
+                if *from == screen && of == question
         ));
-
-        let bad_apply = Effect::ApplyMigrations {
+        let started = Effect::StartRun {
+            screen: screen.clone(),
+            params: Box::default(),
+        }
+        .decode_response(json!({ "unexpected": true }));
+        assert!(matches!(
+            started,
+            News::StartRunFailed { screen: ref at, ref error } if *at == screen && unread(error)
+        ));
+        let applied = Effect::ApplyMigrations {
             ids: vec!["store.sqlite.schema".into()],
             include_advisory: false,
             expected_revisions: BTreeMap::new(),
         }
         .decode_response(json!("not-an-object"));
+        assert!(matches!(applied, News::MigrationFailed(ref error) if unread(error)));
+        let previewed = Effect::PreviewProjectInit { project: None }.decode_response(json!(null));
         assert!(matches!(
-            bad_apply,
-            News::MigrationFailed(ref error) if error.rule.as_deref() == Some("decode_response")
-        ));
-
-        let bad_preview = Effect::PreviewProjectInit.decode_response(json!(null));
-        assert!(matches!(
-            bad_preview,
-            News::ProjectInitFailed { dry_run: true, ref error }
-                if error.rule.as_deref() == Some("decode_response")
+            previewed,
+            News::ProjectInitFailed { project: None, dry_run: true, ref error } if unread(error)
         ));
     }
 }

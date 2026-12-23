@@ -280,7 +280,7 @@ fn render_queue(
         } else if app.runs.is_empty() && !app.can(Method::RunStart) {
             "No runs yet. Press r to refresh."
         } else if app.runs.is_empty() {
-            "No runs yet. Press s to choose a workflow."
+            "No runs yet. Press s to start one."
         } else if inbox {
             "Inbox clear. Press 1 to browse runs."
         } else {
@@ -344,8 +344,8 @@ fn render_queue(
         let guidance = if filters {
             "Search by ID, workflow, step, status, project or work item."
         } else if app.can(Method::RunStart) {
-            "Start a run
-Choose a workflow and check its readiness before launch.
+            "New run
+Write what you need, pick a workflow and start.
 
 7 Providers    S Settings"
         } else {
@@ -399,7 +399,7 @@ Ask a project operator to start a run."
         keys.extend([
             ("j/k", "Move"),
             if app.can(Method::RunStart) {
-                ("s", "Start")
+                ("s", "New run")
             } else {
                 ("r", "Refresh")
             },
@@ -725,7 +725,6 @@ fn render_inspector(
         let diagram = app
             .run_graphs
             .get(&run.id)
-            .or_else(|| app.workflow_graphs.get(&run.workflow))
             .filter(|_| room > 0)
             .map(|graph| render_canonical_dag_lines(graph, area.width, theme))
             .filter(|diagram| diagram.len() <= room);

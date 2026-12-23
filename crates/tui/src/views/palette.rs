@@ -169,7 +169,7 @@ fn screen_label(screen: ScreenId) -> &'static str {
     match screen {
         ScreenId::Inbox => "Inbox",
         ScreenId::Runs => "Runs",
-        ScreenId::StartForm => "Start Form",
+        ScreenId::NewRun => "New run",
         ScreenId::RunMap => "Run Map",
         ScreenId::LiveSession => "Live Voice",
         ScreenId::PlanReview => "Plan Review",
@@ -211,7 +211,7 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static
                 ("g", "Preview a local practice run when available"),
                 ("Esc", "Undo an edit or clear an applied filter"),
                 ("v", "Verify the selected receipt"),
-                ("s / r", "Start a run / refresh Inbox"),
+                ("s / r", "New run / refresh Inbox"),
             ]);
         }
         ScreenId::Runs => {
@@ -220,7 +220,7 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static
                 ("a", "Toggle Active / All runs"),
                 ("Enter", "Open selected run map"),
                 ("d", "Open Plan Review on waiting run"),
-                ("s", "Start new workflow run"),
+                ("s", "New run"),
                 ("x / u / y", "Stop / Resume / Sync run"),
                 ("c / D", "Close / Delete run (2-step confirm)"),
                 ("Space / .", "Contextual command chord (m/v/p/g/P)"),
@@ -255,21 +255,19 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static
                 ("Enter / Esc", "Commit armed CONFIRM / Disarm or back"),
             ]);
         }
-        ScreenId::StartForm => {
+        ScreenId::NewRun => {
             rows.extend([
-                ("Tab / S-Tab", "Cycle workflow, request, gates, inputs"),
-                ("i", "Type request or input value"),
-                ("p / X", "Select runners for this run / reset all"),
                 (
-                    "↑ ↓ / ← →",
-                    "Pick step / runner, Enter applies and rechecks",
+                    "Enter",
+                    "Start from a text / open or take what has the focus",
                 ),
-                ("I / v", "Initialize project config (Admin) / Toggle YAML"),
-                ("C / M / P", "Open Settings / Migrations / Providers"),
-                ("J / K / PgUp/Dn", "Scroll preflight and form viewport"),
-                ("g / r", "Cycle gate override / Recheck preflight"),
-                ("e", "Edit selected workflow YAML in $EDITOR"),
-                ("Enter", "Start workflow run (when preflight is ready)"),
+                ("Ctrl+S", "Start from anywhere"),
+                ("Ctrl+N", "New line in the text"),
+                ("Tab / S-Tab", "Next / Previous place"),
+                ("Arrows", "Move among neighbours"),
+                ("/", "Choose a workflow while the text is empty"),
+                ("Ctrl+O", "Edit the YAML of the workflow on the cursor"),
+                ("Esc", "Close the list / go back and keep the draft"),
             ]);
         }
         ScreenId::Health => {
@@ -331,6 +329,7 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static
                 ("j / k", "Select provider"),
                 ("J / K / PgUp/Dn", "Scroll the provider's detail"),
                 ("p", "Probe how the provider would launch; sends no turn"),
+                ("T", "Test it with one turn, which uses tokens"),
                 ("r", "Refresh provider status and model catalogs"),
                 ("C", "Start a correction for a stopped run"),
                 ("v on Receipt", "Verify the run receipt"),

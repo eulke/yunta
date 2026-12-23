@@ -1,17 +1,19 @@
 //! Ratatui view renderers for every screen in the native Yunta TUI cockpit.
 
 mod migrations;
+mod new_run;
 mod palette;
 mod plan_review;
+mod rail;
 mod run_map;
 mod runs;
 mod secondary;
 mod settings;
-mod start_form;
+mod text_box;
 
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
@@ -81,7 +83,7 @@ pub fn render_frame(frame: &mut Frame<'_>, app: &mut TuiApp, theme: &TuiTheme) {
 
     match app.screen {
         ScreenId::PlanReview => plan_review::render_plan_review(frame, area, app, theme),
-        ScreenId::StartForm => start_form::render_start_form(frame, area, app, theme),
+        ScreenId::NewRun => new_run::render_new_run(frame, area, app, theme),
         ScreenId::RunMap => run_map::render_run_map(frame, area, app, theme),
         ScreenId::LiveSession => run_map::render_live_session(frame, area, app, theme),
         ScreenId::Health => secondary::render_health(frame, area, app, theme),
@@ -101,9 +103,7 @@ pub fn render_frame(frame: &mut Frame<'_>, app: &mut TuiApp, theme: &TuiTheme) {
     if app.space_chord && app.screen == ScreenId::Runs {
         render_space_which_key(frame, area, app, theme);
     }
-    if let Some(confirm) = &app.lifecycle_confirm {
-        render_lifecycle_confirm(frame, area, confirm, theme);
-    }
+    render_lifecycle_confirm(frame, area, app, theme);
     if app.show_help {
         palette::render_keymap_overlay(frame, area, app, theme);
     }
@@ -347,6 +347,47 @@ pub(crate) fn render_status_bar(
     frame.render_widget(Paragraph::new(line).style(theme.subtle()), area);
 }
 
+/// The cell of the screen at `column` and `row` of `area`.
+pub(crate) fn cell_at(area: Rect, column: usize, row: usize) -> Position {
+    let cells = |count: usize| u16::try_from(count).unwrap_or(u16::MAX);
+    Position::new(
+        area.x.saturating_add(cells(column)),
+        area.y.saturating_add(cells(row)),
+    )
+}
+
+/// Renders the bottom row of a screen a person writes in: the mode, then each key and what it
+/// does, in two tones so the keys read apart from the words. A narrow row leaves out its last keys
+/// whole, so the first ones a person needs go first.
+pub(crate) fn render_key_bar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    mode: &str,
+    hints: &[(&str, &str)],
+    theme: &TuiTheme,
+) {
+    let mode = format!(" {mode} ");
+    let mut room = usize::from(area.width).saturating_sub(display_width(&mode));
+    let mut spans = vec![Span::styled(mode, theme.selected())];
+    for (key, words) in hints {
+        // Two cells before the key and one before its words.
+        let cells = display_width(key) + display_width(words) + 3;
+        if cells > room {
+            break;
+        }
+        room -= cells;
+        spans.push(Span::styled(
+            format!("  {key}"),
+            theme.subtle().patch(theme.primary()),
+        ));
+        spans.push(Span::styled(format!(" {words}"), theme.subtle()));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(theme.subtle()),
+        area,
+    );
+}
+
 fn render_space_which_key(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
     let waiting = app
         .selected_run()
@@ -408,16 +449,39 @@ fn render_space_which_key(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme
     frame.render_widget(Paragraph::new(lines).block(block), popup);
 }
 
-fn render_lifecycle_confirm(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    confirm: &crate::state::LifecycleConfirm,
-    theme: &TuiTheme,
-) {
+/// The action to confirm, and under it the file it writes when there is one to read first.
+fn render_lifecycle_confirm(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme: &TuiTheme) {
+    let Some(confirm) = app.lifecycle_confirm.clone() else {
+        return;
+    };
     let modal_w = area.width.saturating_sub(4).min(64);
     let inner_w = usize::from(modal_w.saturating_sub(2)).max(16);
-    let wrapped = hard_wrap_tokens(&confirm.consequence, inner_w);
-    let modal_h = u16::try_from(wrapped.len() + 3)
+    let mut lines: Vec<Line<'static>> = hard_wrap_tokens(&confirm.consequence, inner_w)
+        .into_iter()
+        .map(|l| Line::from(Span::styled(l, theme.body())))
+        .collect();
+    let written = app.starter_config().map(|yaml| {
+        let rows = yaml
+            .lines()
+            .flat_map(|line| hard_wrap_tokens(line, inner_w));
+        rows.collect::<Vec<_>>()
+    });
+    let mut keys = "Enter confirm  Esc cancel";
+    if let Some(rows) = written {
+        // The borders, the row of keys and the empty rows around the file.
+        let around = lines.len() + 5;
+        let room = usize::from(area.height).saturating_sub(2 + around).max(1);
+        let last = rows.len().saturating_sub(room);
+        app.starter_config_scroll = app.starter_config_scroll.min(last);
+        if last > 0 {
+            keys = "Enter confirm  Up/Down scroll  Esc cancel";
+        }
+        let shown = rows.into_iter().skip(app.starter_config_scroll).take(room);
+        lines.push(Line::default());
+        lines.extend(shown.map(|row| Line::from(Span::styled(row, theme.muted()))));
+        lines.push(Line::default());
+    }
+    let modal_h = u16::try_from(lines.len() + 3)
         .unwrap_or(6)
         .min(area.height.saturating_sub(2));
     let x = area.x + (area.width.saturating_sub(modal_w)) / 2;
@@ -435,12 +499,8 @@ fn render_lifecycle_confirm(
         .border_set(theme.border_set())
         .border_style(theme.tone(Tone::Warning))
         .style(theme.overlay());
-    let mut lines: Vec<Line<'static>> = wrapped
-        .into_iter()
-        .map(|l| Line::from(Span::styled(l, theme.body())))
-        .collect();
     lines.push(Line::from(Span::styled(
-        truncate_to_width("Enter confirm  Esc cancel", inner_w, theme.ellipsis()),
+        truncate_to_width(keys, inner_w, theme.ellipsis()),
         theme.tone(Tone::Warning),
     )));
     frame.render_widget(Paragraph::new(lines).block(block), rect);
