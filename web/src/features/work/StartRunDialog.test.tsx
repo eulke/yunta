@@ -27,6 +27,7 @@ import {
   type WorkflowInputView,
   type WorkflowSummaryView,
 } from "../../protocol/generated";
+import { queryKeys } from "../../protocol/queries";
 import { SetupReturn } from "./SetupReturn";
 import { StartRunDialog } from "./StartRunDialog";
 import { StartDraftsProvider } from "./startRunForm";
@@ -228,10 +229,10 @@ function providerDialog(
   plan: (params: RunRequest) => ExecutionPlan | undefined = () => EXECUTION,
 ) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  vi.spyOn(yuntaClient, "initialize").mockResolvedValue({ ...ADMIN_INIT, role });
+  client.setQueryData(queryKeys.initialize, { ...ADMIN_INIT, role });
+  client.setQueryData(queryKeys.workflows, { items: WORKFLOWS });
   const call = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
     if (method === "daemon.status") return READY_STATUS as never;
-    if (method === "workflow.list") return { items: WORKFLOWS } as never;
     if (method === "run.preflight")
       return { ...GREEN_PREFLIGHT, execution: plan(params as RunRequest) } as never;
     if (method === "run.start") return { id: "01JTESTRUN0000000000000001" } as never;

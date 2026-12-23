@@ -36,7 +36,7 @@ For a workspace, use `workspace_workflows` and `work_diagnose` to inspect routin
 
 Ask the assistant to show the provider, model and fallbacks for each step in `run_preflight`. Choose the workflow defaults or a configured runner from `execution.choices`. For one run, pass a `runners` map keyed by exact editable step paths, for example `{"fix/work":"spare"}`. Keep fixed reviews intact. Repeat `run_preflight` with that selection, then use the same launch arguments for `run_start`.
 
-Recent failures can warn about quota or credentials. Check actual credits in the provider account. A `provider_probe` without `turn` checks setup. A probe with `turn=true` spends tokens and requires separate approval.
+A quota warning describes a recent refusal in this project. Resolve sign-in problems separately. Check actual credits in the provider account. A `provider_probe` without `turn` checks setup. A probe with `turn=true` spends tokens and requires separate approval.
 
 ## Preview and save settings
 
@@ -44,7 +44,7 @@ Recent failures can warn about quota or credentials. Check actual credits in the
 2. Pass the scoped source to `config_edit` with typed edits such as `[{"op":"set","path":["limits","parallel_runs"],"value":2}]`. Use `op=unset` without a value to inherit. Inspect the preview privately. Share only the relevant settings and mask secrets.
 3. An Admin calls `config_save` with the preview source and the original `expected` revision. Use `{"kind":"absent"}` for a missing file or `{"kind":"revision","sha256":"…"}` for an existing file.
 
-A save or paid probe first returns `-32002`. Review the target and consequences. After explicit approval the assistant repeats the identical arguments with the single-use `confirmation_token`. A change requires another preview. On a file conflict, reread the layer and reapply the edits before asking again.
+Clients that save in one call must handle a confirmation step. A save or paid probe first returns `-32002`. The save preview names the changed fields and omits values that may contain secrets. Review the target and compare the original and proposed values privately, especially commands and permissions. The token binds the request to this preview. The client must obtain your approval before repeating the identical arguments with the single-use `confirmation_token`. A change requires another preview. On a file conflict, reread the layer and reapply the edits before asking again.
 
 ## Try the retry backoff fix
 

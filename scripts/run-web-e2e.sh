@@ -44,6 +44,39 @@ DATA_DIR="$TMP_ROOT/data"
 SOCK_PATH="$TMP_ROOT/yunta.sock"
 mkdir -p "$HOME_DIR" "$REPO_DIR/.yunta/workflows" "$DATA_DIR"
 
+# Keep both the unavailable default and the optional test session independent
+# of any provider logins on the machine running the browser.
+export YUNTA_E2E_TEST_PROVIDER=0
+mkdir -p "$TMP_ROOT/bin"
+if [ "${1:-}" = "--with-test-provider" ]; then
+  shift
+  DOUBLE="$ROOT/target/debug/fake-codex"
+  if [ ! -x "$DOUBLE" ]; then
+    echo "Build the provider double with cargo build --locked --bin fake-codex first." >&2
+    exit 1
+  fi
+  export YUNTA_E2E_TEST_PROVIDER=1
+  mkdir -p "$HOME_DIR/.codex"
+  cat > "$HOME_DIR/.codex/auth.json" <<'EOF'
+{"auth_mode":"chatgpt","tokens":{"id_token":"test.fixture.fake","access_token":"fixture-only","refresh_token":"fixture-only","account_id":"fixture"}}
+EOF
+  cat > "$TMP_ROOT/turn.json" <<'EOF'
+{
+  "session_id": "fixture-codex",
+  "resolved_model": "gpt-5.3-codex",
+  "available_models": ["gpt-5.3-codex"],
+  "turns": [[
+    {"action":"call_bridge_tool","tool":"submit","arg":"{\"output\":\"summary\",\"value\":\"Summary from the configured runner\"}"}
+  ]]
+}
+EOF
+  cat > "$TMP_ROOT/bin/codex" <<EOF
+#!/bin/sh
+exec "$DOUBLE" --script "$TMP_ROOT/turn.json" "\$@"
+EOF
+  chmod +x "$TMP_ROOT/bin/codex"
+fi
+
 # Seed a tiny clean git repository with a changed file and commented workflow.
 git -C "$REPO_DIR" init -q -b main
 git -C "$REPO_DIR" config user.email "e2e@yunta.local"
@@ -146,7 +179,7 @@ nodes:
     message: Confirm release handoff.
     options: [{ id: done, label: Done }]
 EOF
-git -C "$REPO_DIR" add -A
+git -C "$REPO_DIR" add .yunta app.rs
 git -C "$REPO_DIR" commit -q -m "initial commit"
 
 # Pick an ephemeral free loopback port cleanly via Python.
@@ -157,6 +190,7 @@ BASE_URL="http://127.0.0.1:$PORT"
 (
   cd "$REPO_DIR"
   exec env \
+    PATH="$TMP_ROOT/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
     HOME="$HOME_DIR" \
     YUNTA_SOCKET="$SOCK_PATH" \
     YUNTA_WEB_DIST="$WEB_DIST" \

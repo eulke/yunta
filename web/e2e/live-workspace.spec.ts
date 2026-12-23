@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 
@@ -18,6 +18,7 @@ const YUNTA_E2E_BIN = process.env.YUNTA_E2E_BIN ?? "";
 const YUNTA_E2E_SOCK = process.env.YUNTA_E2E_SOCK ?? "";
 const YUNTA_E2E_HOME = process.env.YUNTA_E2E_HOME ?? "";
 const YUNTA_E2E_REPO = process.env.YUNTA_E2E_REPO ?? "";
+const TEST_PROVIDER = process.env.YUNTA_E2E_TEST_PROVIDER === "1";
 const SCREENSHOT_DIR = process.env.YUNTA_E2E_SCREENSHOT_DIR ?? "";
 
 async function maybeShot(page: Page, projectName: string, slug: string): Promise<void> {
@@ -60,6 +61,13 @@ async function mintFreshWebToken(name = "e2e-person"): Promise<string> {
     purpose: "gate_link",
   });
   return res.token;
+}
+
+async function providerRuns() {
+  const page = await rpcCall<{ items: { id: string; workflow: string }[] }>("run.list", {
+    all: true,
+  });
+  return page.items.filter((run) => run.workflow === "e2e-provider").map((run) => run.id);
 }
 
 test.describe("Live Yunta Web Workspace", () => {
@@ -487,6 +495,7 @@ test.describe("Live Yunta Web Workspace", () => {
     page,
   }, testInfo) => {
     test.skip(!BEARER_TOKEN || !YUNTA_E2E_REPO, "Requires a seeded daemon");
+    const initialRuns = await providerRuns();
     const token = await mintFreshWebToken();
     await page.goto(`${BASE_URL}/inbox?t=${encodeURIComponent(token)}`, {
       waitUntil: "networkidle",
@@ -522,7 +531,9 @@ test.describe("Live Yunta Web Workspace", () => {
     await provider.scrollIntoViewIfNeeded();
     await maybeShot(page, testInfo.project.name, "provider-selection");
     const issues = setup.getByRole("alert", { name: "Preflight checks" });
-    if (await issues.isVisible()) {
+    if (!TEST_PROVIDER) {
+      await expect(issues).toBeVisible();
+      await expect(setup.getByRole("button", { name: "Start run", exact: true })).toBeDisabled();
       await setup.getByRole("status").getByRole("button").click();
       await expect(issues).toBeFocused();
     }
@@ -531,6 +542,75 @@ test.describe("Live Yunta Web Workspace", () => {
     await expect(setup.getByText("Checking workflow readiness…")).toHaveCount(0);
     await expect(provider.locator("option:checked")).toContainText("claude · sonnet · builder");
     expect(await setup.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    expect(await providerRuns()).toEqual(initialRuns);
+  });
+
+  test("configure a runner, start with its model and preserve the workflow default", async ({
+    page,
+  }, testInfo) => {
+    test.skip(!TEST_PROVIDER || !BEARER_TOKEN || !YUNTA_E2E_REPO, "Requires --with-test-provider");
+    const initialRuns = await providerRuns();
+    const read = (file: string) => readFileSync(join(YUNTA_E2E_REPO, ".yunta", file), "utf8");
+    const workflow = read("workflows/e2e-provider.yaml");
+    const token = await mintFreshWebToken();
+    await page.goto(`${BASE_URL}/inbox?t=${encodeURIComponent(token)}`, {
+      waitUntil: "networkidle",
+    });
+    await page.getByRole("button", { name: "New run", exact: true }).first().click();
+    const setup = page.getByRole("dialog", { name: "Start a run" });
+    await setup.getByLabel("Workflow", { exact: true }).selectOption("e2e-provider");
+    const choice = setup.getByLabel("Provider for write");
+    const start = setup.getByRole("button", { name: "Start run", exact: true });
+    await expect(choice.locator("option:checked")).toContainText("claude · sonnet · builder");
+    await expect(setup.getByRole("alert", { name: "Preflight checks" })).toBeVisible();
+    await expect(start).toBeDisabled();
+    const request = "Summarize this project with the backup provider";
+    await setup.getByLabel(/^Request/).fill(request);
+    await setup.getByRole("button", { name: "Configure runners" }).click();
+    await page.getByRole("button", { name: "Add runner", exact: true }).click();
+    const add = page.getByRole("dialog", { name: "Add runner", exact: true });
+    const runner = `backup-${testInfo.project.name}`;
+    await add.getByLabel("Name", { exact: true }).fill(runner);
+    await add.getByRole("combobox").selectOption("codex");
+    await add.getByLabel("Model (optional)").fill("gpt-5.3-codex");
+    await add.getByRole("button", { name: "Add to draft" }).click();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByText("Configuration saved.", { exact: true })).toBeVisible();
+    const saved = read("config.yaml");
+    expect(saved).toContain(runner);
+    await page.getByRole("button", { name: "Recheck and continue" }).click();
+    await expect(setup.getByLabel(/^Request/)).toHaveValue(request);
+    await expect(choice.locator("option:checked")).toContainText("builder");
+    await choice.selectOption(runner);
+    await expect(choice.locator("option:checked")).toContainText("codex · gpt-5.3-codex");
+    await expect(start).toBeEnabled();
+    expect(await providerRuns()).toEqual(initialRuns);
+    await maybeShot(page, testInfo.project.name, "alternate-ready");
+    await start.click();
+    await page.waitForURL(/\/runs\/[a-z0-9]+/i);
+    const run_id = new URL(page.url()).pathname.split("/")[2];
+    await expect
+      .poll(async () => (await rpcCall<{ status: string }>("run.get", { run_id })).status, {
+        timeout: 15_000,
+      })
+      .toBe("finished");
+    expect((await providerRuns()).filter((id) => !initialRuns.includes(id))).toEqual([run_id]);
+    const events = await rpcCall<{
+      items: { body: { kind: string; provider?: string; requested_model?: string } }[];
+    }>("run.events", { run_id });
+    const sessions = events.items
+      .map((event) => event.body)
+      .filter((body) => body.kind === "session_opened");
+    expect(sessions).toMatchObject([{ provider: "codex", requested_model: "gpt-5.3-codex" }]);
+    expect(JSON.stringify(events.items)).toContain("Summary from the configured runner");
+    expect(read("config.yaml")).toBe(saved);
+    expect(read("workflows/e2e-provider.yaml")).toBe(workflow);
+    const preview = await rpcCall<{ execution: { steps: { runners: string[] }[] }; ok: boolean }>(
+      "run.preflight",
+      { workflow: "e2e-provider" },
+    );
+    expect(preview.execution.steps[0]?.runners).toEqual(["builder"]);
+    expect(preview.ok).toBe(false);
   });
 
   test("Settings project CAS save persists fields and Advanced YAML together across reload", async ({

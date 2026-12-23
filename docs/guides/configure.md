@@ -63,7 +63,7 @@ Open **New run** and select a workflow. Under **Providers & models**, check the 
 
 Check readiness again before you start. Your choices apply to this run only. Reset the choices to use the workflow defaults.
 
-A setup check cannot tell you how many credits you have. A quota warning means a turn in this project exhausted that provider's quota within the past hour. It clears after a successful turn on that provider, after an hour, or when the daemon restarts. A test turn can cost money. Send one only if you want to test access to the provider. The provider can choose a different model for that test.
+A setup check can find an installed CLI even when it cannot complete a turn. It cannot confirm provider access or remaining credits. A quota warning means a turn in this project exhausted that provider's quota within the past hour. It clears after a successful turn on that provider, after an hour, or when the daemon restarts. A test turn can cost money. Send one only if you want to test access to the provider. The provider can choose a different model for that test.
 
 ### Corporate TLS root CAs and upstream proxies
 

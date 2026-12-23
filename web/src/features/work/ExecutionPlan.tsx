@@ -336,8 +336,8 @@ export function ExecutionPlan({
         </details>
       ) : null}
       <p className="text-caption text-ink-muted">
-        {changed ? null : "Choices apply only to this run. "}Readiness cannot confirm remaining
-        credits.
+        {changed ? null : "Choices apply only to this run. "}Readiness checks local setup. It cannot
+        confirm provider access or remaining credits.
       </p>
       {canProbe && providers.size ? (
         <details className="space-y-2">
