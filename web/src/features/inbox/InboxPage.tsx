@@ -16,7 +16,6 @@ import {
 } from "lucide-react";
 import { lazy, Suspense, useState } from "react";
 import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
-import { StudioMenu } from "../../components/StudioMenu";
 import { Button } from "../../components/ui";
 import { hasMinimumRole } from "../../protocol/client";
 import { destinationOf, ReviewLink, RunSummary } from "./RunSummary";
@@ -437,16 +436,15 @@ function ScopedInbox() {
                         <Workflow />
                         <span>
                           <strong>Workflows</strong>
-                          <small>Browse workflows and inspect YAML</small>
+                          <small>Browse workflows and open Studio</small>
                         </span>
                         <ChevronRight />
                       </Link>
-                      <StudioMenu shortcut />
                       <Link className="inbox-row" to="/work" search={{ tab: "queue" }}>
                         <Boxes />
                         <span>
                           <strong>Delivery</strong>
-                          <small>Merge queue and initiatives</small>
+                          <small>Work items, merge queue and initiatives</small>
                         </span>
                         <ChevronRight />
                       </Link>

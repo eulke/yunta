@@ -1,4 +1,5 @@
 import { focusStep } from "../runs/runView";
+import { encodeSavePlace, workflowId, workflowScope } from "./workflowCatalog";
 import "./studio.css";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useBlocker, useNavigate } from "@tanstack/react-router";
@@ -114,11 +115,6 @@ function isNewWorkflowNotFound(err: unknown): boolean {
   return true;
 }
 
-function encodeSavePlace(place: WorkflowPlace): string {
-  if (place.kind === "other_project") return `other:${place.project}`;
-  return place.kind;
-}
-
 function decodeSavePlace(raw: string): WorkflowPlace {
   if (raw === "person") return { kind: "person" };
   if (raw.startsWith("other:")) {
@@ -146,6 +142,26 @@ export function WorkflowStudioPage({
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const sourceQuery = useWorkflowSource(workflowName, requestedPlace, workspaceReady);
   const projectsQuery = useProjects(workspaceReady);
+  const actor = initQuery.data?.actor_id;
+  const openedPlace = sourceQuery.data?.place;
+  useEffect(() => {
+    if (!actor || !openedPlace || !sourceQuery.isSuccess || !workspaceReady) return;
+    const id = workflowId(workflowName, requestedPlace ?? openedPlace);
+    qc.setQueryData<string[]>(
+      ["recentWorkflows", ...workflowScope(actor, activeWorkspace, activeProject)],
+      (old = []) => [id, ...old.filter((key) => key !== id)].slice(0, 8),
+    );
+  }, [
+    actor,
+    activeProject,
+    activeWorkspace,
+    openedPlace,
+    requestedPlace,
+    qc,
+    sourceQuery.isSuccess,
+    workflowName,
+    workspaceReady,
+  ]);
   const traceProject =
     requestedPlace?.kind === "other_project"
       ? requestedPlace.project
@@ -1189,7 +1205,9 @@ export function WorkflowStudioPage({
             title="Back to workflows"
           >
             <ArrowLeft size={15} />
+            Workflows
           </Link>
+          <span aria-hidden="true">/</span>
           <h1 title={workflowName}>{workflowName}</h1>
           {isDirty && (
             <button

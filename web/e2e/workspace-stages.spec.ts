@@ -173,8 +173,8 @@ test.describe("Live Workspace Stages E2E", () => {
       await expect(page.getByRole("heading", { name: orgName })).toBeVisible();
       await expect(page.getByText(`team:${teamId}`)).toBeVisible();
 
-      await page.getByRole("button", { name: "More destinations" }).click();
-      await page.getByRole("menuitem", { name: "Workspace" }).click();
+      await page.getByRole("button", { name: /^More( destinations)?$/ }).click();
+      await page.getByRole("menuitem", { name: "Workspace overview" }).click();
       await expect(page).toHaveURL(/\/workspace/);
       await page.getByRole("button", { name: "New workspace" }).first().click();
       const wsDialog = page.getByRole("dialog", { name: "New workspace" });

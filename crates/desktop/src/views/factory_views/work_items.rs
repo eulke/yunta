@@ -1,4 +1,4 @@
-//! Native GPUI Work Items inbox inside `Work -> Work Items`.
+//! Native GPUI Work Items inbox inside `Delivery -> Work Items`.
 //!
 //! Covers request submission (local workflow or published team operation with
 //! typed contract inputs from `available_contracts` on the selected consumer
@@ -1743,7 +1743,7 @@ impl FactoryWorkspaceView {
         self.store.update(cx, |s, cx| {
             s.work_inbox.highlighted_initiative_id = Some(initiative_id);
             s.work_subtab = WorkSubtab::Initiatives;
-            s.open_factory_tab(crate::workspace::FactorySection::Work);
+            s.open_factory_tab(crate::workspace::FactorySection::Delivery);
             cx.notify();
         });
         self.connection.update(cx, |c, cx| c.load_initiatives(cx));

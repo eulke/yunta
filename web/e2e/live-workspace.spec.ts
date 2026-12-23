@@ -223,20 +223,18 @@ test.describe("Live Yunta Web Workspace", () => {
     );
     expect(overflowInbox).toBeLessThanOrEqual(1);
     if (SEEDED_RUN_ID && SEEDED_DECISION_ID) {
-      const editor = page.getByRole("button", { name: /Workflow Studio/ });
-      await editor.click();
-      const picker = page.getByRole("menu", { name: /Workflow Studio/ });
-      const entries = picker.getByRole("menuitem");
-      await expect(entries.first()).toHaveAttribute("href", /\/editor\/.+place=/);
-      await page.keyboard.press("Escape");
-      await expect(editor).toBeFocused();
+      const shortcuts = page.getByRole("complementary", { name: "Workspace shortcuts" });
+      await expect(shortcuts.getByRole("button", { name: /Workflow Studio/ })).toHaveCount(0);
+      await expect(shortcuts.getByRole("link", { name: /Workflows/ })).toHaveAttribute(
+        "href",
+        "/editor",
+      );
     }
 
     // Work
     await page.goto(`${BASE_URL}/work`, { waitUntil: "networkidle" });
     await expect(page.getByRole("heading", { name: "Runs", exact: true })).toBeVisible();
-    await expect(page.getByRole("tab", { name: "Merge Queue" })).toBeVisible();
-    await expect(page.getByRole("tab", { name: "Initiatives" })).toBeVisible();
+    await expect(page.getByRole("tab", { name: "Merge Queue" })).toHaveCount(0);
     await maybeShot(page, testInfo.project.name, "work");
     const overflowWork = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,
@@ -294,7 +292,9 @@ test.describe("Live Yunta Web Workspace", () => {
     // Command palette on desktop
     if (testInfo.project.name === "chromium-desktop") {
       await page.keyboard.press("Control+k");
-      const paletteInput = page.getByPlaceholder(/jump to view/i);
+      const paletteInput = page
+        .getByRole("dialog", { name: "Command palette" })
+        .getByRole("combobox");
       await expect(paletteInput).toBeVisible();
       await paletteInput.fill("Daemon");
       await page.keyboard.press("Enter");
@@ -331,6 +331,81 @@ test.describe("Live Yunta Web Workspace", () => {
     expect(pageErrors).toEqual([]);
     expect(cspViolations).toEqual([]);
     expect(externalRequests).toEqual([]);
+  });
+
+  test("navigation keeps Runs, Delivery and the workflow catalog distinct", async ({
+    page,
+  }, info) => {
+    test.skip(!BEARER_TOKEN || !STUDIO_WORKFLOW, "Requires the seeded workflow catalog");
+    await page.goto(`${BASE_URL}/work?t=${encodeURIComponent(await mintFreshWebToken())}`);
+    await expect(page.getByRole("heading", { name: "Runs", exact: true })).toBeVisible();
+    const compact = (page.viewportSize()?.width ?? 0) < 1024;
+    const nav = page.getByRole("navigation", { name: compact ? "Mobile navigation" : "Primary" });
+    const more = page.getByRole("button", { name: /^More( destinations)?$/ });
+    await expect(more).toHaveCount(1);
+    await expect(nav.getByRole("button", { name: /Studio/ })).toHaveCount(0);
+    await more.click();
+    await expect(page.getByRole("menuitem", { name: "Workspace overview" })).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: /Workflows|Studio/ })).toHaveCount(0);
+    await expect(page.getByRole("menuitem", { name: "Health" })).toHaveCount(compact ? 1 : 0);
+    await maybeShot(page, info.project.name, "menu");
+    await page.keyboard.press("Escape");
+    await expect(more).toBeFocused();
+    await nav.getByRole("link", { name: "Delivery" }).click();
+    await expect(page.getByRole("heading", { name: "Delivery" })).toBeVisible();
+    await expect(page.getByRole("tab", { name: "Merge Queue" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await page.getByRole("tab", { name: "Work items" }).click();
+    await expect(nav.locator('[aria-current="page"]')).toHaveText("Delivery");
+    await expect(page.getByRole("tab", { name: "Runs" })).toHaveCount(0);
+    await page.getByRole("tab", { name: "Initiatives" }).click();
+    await expect(page).toHaveURL(/tab=initiatives/);
+    await expect(nav.locator('[aria-current="page"]')).toHaveText("Delivery");
+    await nav.getByRole("link", { name: "Workflows" }).click();
+    const filter = page.getByLabel("Find a workflow");
+    await expect(page.getByRole("button", { name: "New run" })).toHaveCount(0);
+    await filter.fill(STUDIO_WORKFLOW);
+    await page.getByRole("link", { name: "Open in Studio", exact: true }).click();
+    await expect(page.getByRole("heading", { name: STUDIO_WORKFLOW, exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Save", exact: true })).toBeVisible();
+    await maybeShot(page, info.project.name, "studio-navigation");
+    if (compact) {
+      await more.click();
+      await expect(page.getByRole("menuitem", { name: "Workflows", exact: true })).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
+      await expect(page.getByRole("menuitem", { name: "Runs", exact: true })).toBeVisible();
+      await expect(page.getByRole("menuitem", { name: "Health" })).toBeVisible();
+      await page.keyboard.press("Escape");
+    } else {
+      await expect(nav.locator('[aria-current="page"]')).toHaveText("Workflows");
+    }
+    await page.getByRole("link", { name: "Back to workflows" }).click();
+    await expect(filter).toHaveValue(STUDIO_WORKFLOW);
+    await expect(
+      page.getByRole("list", { name: "Workflows" }).getByRole("button", { pressed: true }),
+    ).toBeFocused();
+    await page.getByRole("button", { name: "Recent", exact: true }).click();
+    await expect(page.getByRole("link", { name: "Open in Studio", exact: true })).toHaveAttribute(
+      "href",
+      /place=project/,
+    );
+    await expect
+      .poll(() => page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth))
+      .toBeLessThanOrEqual(1);
+    await maybeShot(page, info.project.name, "workflows");
+    await page.keyboard.press("Control+k");
+    const command = page.getByRole("dialog", { name: "Command palette" });
+    await command.getByRole("combobox").fill(STUDIO_WORKFLOW);
+    await command.getByRole("option", { name: new RegExp(`${STUDIO_WORKFLOW}.*Project`) }).click();
+    await expect(page).toHaveURL(/\/editor\/.+place=project/);
+    await page.getByRole("link", { name: "Back to workflows" }).click();
+    await nav.getByRole("link", { name: "Runs", exact: true }).click();
+    await expect(nav.locator('[aria-current="page"]')).toHaveText("Runs");
+    await expect(page.getByRole("tablist", { name: "Delivery" })).toHaveCount(0);
   });
 
   test("Workflow Studio edits canvas preserving YAML comments via domain-wasm and saves with CAS over local yunta open", async ({

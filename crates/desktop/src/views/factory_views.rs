@@ -1,5 +1,5 @@
-//! The sidebar and command palette open the same control-plane tabs. The work
-//! view owns run filters and delivery queues. System tabs share one header.
+//! The sidebar and command palette open the same control-plane tabs. Runs owns
+//! execution filters. Delivery groups work items, the merge queue and initiatives.
 //! Each view uses the connected actor’s permissions and operational state.
 
 mod initiatives;
@@ -96,6 +96,9 @@ pub struct FactoryWorkspaceView {
     last_start_inputs: BTreeMap<(String, String), String>,
     /// The count of the last focus move the store asked for that this view made.
     applied_start_focus: u64,
+    catalog_search: Entity<TextInput>,
+    workflow_name: Entity<TextInput>,
+    naming_workflow: bool,
     knowledge_search_input: Entity<TextInput>,
     settings_input: Entity<TextInput>,
     work_workflow_input: Entity<TextInput>,
@@ -173,6 +176,24 @@ impl FactoryWorkspaceView {
             .with_submit_on_enter(false)
             .with_leave_on_outside_press()
         });
+        let catalog_search = cx.new(|cx| TextInput::new("Find a workflow", false, theme, cx));
+        let workflow_name = cx.new(|cx| TextInput::new("Workflow name", false, theme, cx));
+        cx.subscribe(&catalog_search, |this, _, event, cx| {
+            if matches!(event, TextInputEvent::Cancelled) {
+                this.catalog_search.update(cx, |i, cx| i.clear(cx));
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&workflow_name, |this, _, event, cx| {
+            match event {
+                TextInputEvent::Submitted(_) => this.begin_workflow(cx),
+                TextInputEvent::Cancelled => this.naming_workflow = false,
+                _ => {}
+            }
+            cx.notify();
+        })
+        .detach();
         let knowledge_search_input = cx.new(|cx| {
             TextInput::new(
                 "Search authorized knowledge sources (Enter to search)...",
@@ -331,6 +352,9 @@ impl FactoryWorkspaceView {
                 this.work_op_inputs.clear();
                 this.init_inputs.clear();
                 this.ws_admin_inputs.clear();
+                this.catalog_search.update(cx, |i, cx| i.clear(cx));
+                this.workflow_name.update(cx, |i, cx| i.clear(cx));
+                this.naming_workflow = false;
                 this.knowledge_search_input.update(cx, |i, cx| i.clear(cx));
                 this.start_workflow_input.update(cx, |i, cx| i.clear(cx));
                 this.start_request_input.update(cx, |i, cx| i.clear(cx));
@@ -354,6 +378,8 @@ impl FactoryWorkspaceView {
                 .update(cx, |i, _| i.set_theme(theme));
             this.start_request_input
                 .update(cx, |i, _| i.set_theme(theme));
+            this.catalog_search.update(cx, |i, _| i.set_theme(theme));
+            this.workflow_name.update(cx, |i, _| i.set_theme(theme));
             this.knowledge_search_input
                 .update(cx, |i, _| i.set_theme(theme));
             this.settings_input.update(cx, |i, _| i.set_theme(theme));
@@ -378,7 +404,7 @@ impl FactoryWorkspaceView {
             connection,
             confirmation: None,
             origin: WindowOrigin::Main,
-            active_section: FactorySection::Work,
+            active_section: FactorySection::Runs,
             inbox_scroll: Default::default(),
             focus: cx.focus_handle(),
             workspace_name_input,
@@ -390,6 +416,9 @@ impl FactoryWorkspaceView {
             last_start_request: String::new(),
             last_start_inputs: BTreeMap::new(),
             applied_start_focus,
+            catalog_search,
+            workflow_name,
+            naming_workflow: false,
             knowledge_search_input,
             settings_input,
             work_workflow_input,
@@ -432,7 +461,7 @@ impl FactoryWorkspaceView {
             self.sync_start_run_inputs(cx);
         } else if section == FactorySection::Workspaces {
             self.sync_workspace_admin_inputs(cx);
-        } else if section == FactorySection::Work {
+        } else if section == FactorySection::Delivery {
             self.sync_work_inbox_inputs(cx);
             self.sync_initiative_inputs(cx);
         }
@@ -618,16 +647,14 @@ impl FactoryWorkspaceView {
         }
         match action {
             PendingDestructiveAction::StopRun(rid) => {
-                self.active_section == FactorySection::Work
-                    && s.work_subtab == WorkSubtab::Runs
+                self.active_section == FactorySection::Runs
                     && s.can_control_run(rid)
                     && s.runs.iter().any(|r| {
                         &r.id == rid && matches!(r.status, RunStatus::Running | RunStatus::Waiting)
                     })
             }
             PendingDestructiveAction::DeleteRun(rid) => {
-                self.active_section == FactorySection::Work
-                    && s.work_subtab == WorkSubtab::Runs
+                self.active_section == FactorySection::Runs
                     && s.can_delete_run(rid)
                     && s.runs.iter().any(|r| {
                         &r.id == rid
@@ -638,14 +665,14 @@ impl FactoryWorkspaceView {
                     })
             }
             PendingDestructiveAction::EvictQueueItem(item_id) => {
-                self.active_section == FactorySection::Work
+                self.active_section == FactorySection::Delivery
                     && s.work_subtab == WorkSubtab::MergeQueue
                     && s.merge_queue
                         .as_ref()
                         .is_some_and(|mq| mq.items.iter().any(|it| &it.item_id == item_id))
             }
             PendingDestructiveAction::AbortInitiative(init_id) => {
-                self.active_section == FactorySection::Work
+                self.active_section == FactorySection::Delivery
                     && s.work_subtab == WorkSubtab::Initiatives
                     && s.initiatives.iter().any(|it| &it.id == init_id)
             }
@@ -700,7 +727,7 @@ impl FactoryWorkspaceView {
                     })
             }
             PendingDestructiveAction::DeclineWorkItem(item_id) => {
-                self.active_section == FactorySection::Work
+                self.active_section == FactorySection::Delivery
                     && s.work_subtab == WorkSubtab::WorkItems
                     && crate::workspaces_model::WorkInboxState::role_can_mutate(
                         s.connected_role,
@@ -1979,9 +2006,6 @@ impl FactoryWorkspaceView {
         ];
         let title = match cur {
             FactorySection::StartRun if state.start_correction.is_some() => "Continue correction",
-            FactorySection::StartRun => "New run",
-            FactorySection::Work if state.work_subtab == WorkSubtab::Runs => "Runs",
-            FactorySection::Work => "Delivery",
             _ if system.contains(&cur) => "System",
             _ => cur.label(),
         };
@@ -2027,7 +2051,7 @@ impl FactoryWorkspaceView {
                     theme,
                     cx.listener(move |this, _, _, cx| {
                         this.connection.update(cx, |c, cx| {
-                            if cur == FactorySection::Workflows {
+                            if matches!(cur, FactorySection::Workflows | FactorySection::Runs) {
                                 c.refresh_all(cx)
                             } else {
                                 c.hydrate_factory_section(cur, cx)
@@ -2039,8 +2063,117 @@ impl FactoryWorkspaceView {
             .into_any_element()
     }
 
+    fn begin_workflow(&mut self, cx: &mut Context<Self>) {
+        if !self.naming_workflow || self.active_section != FactorySection::Workflows {
+            return;
+        }
+        let name = self.workflow_name.read(cx).text().trim().to_owned();
+        let opened = self.store.update(cx, |s, cx| {
+            let opened = s.create_workflow_draft(&name);
+            cx.notify();
+            opened
+        });
+        if opened {
+            self.naming_workflow = false;
+            self.workflow_name.update(cx, |i, cx| i.clear(cx));
+            self.catalog_search.update(cx, |i, cx| i.clear(cx));
+        }
+    }
+
+    fn catalog_controls(&self, t: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let state = self.store.read(cx);
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(t.scaled(8.))
+            .flex_shrink_0()
+            .flex_wrap();
+        if self.naming_workflow && state.can_create_workflow() {
+            let name = self.workflow_name.read(cx).text().trim();
+            let error = state.workflow_name_error(name);
+            return div()
+                .flex()
+                .flex_col()
+                .gap(t.scaled(6.))
+                .flex_shrink_0()
+                .child(
+                    row.child(
+                        div()
+                            .flex_1()
+                            .min_w(t.scaled(140.))
+                            .child(self.workflow_name.clone()),
+                    )
+                    .child(small_btn(
+                        "cancel-workflow",
+                        "Cancel",
+                        true,
+                        t,
+                        cx.listener(|this, _, _, cx| {
+                            this.naming_workflow = false;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        primary_btn(
+                            "create-workflow",
+                            "Open in Studio",
+                            error.is_none(),
+                            t,
+                            cx.listener(|this, _, _, cx| this.begin_workflow(cx)),
+                        )
+                        .debug_selector(|| "create-workflow".into()),
+                    ),
+                )
+                .child(
+                    div()
+                        .text_size(t.scaled(12.))
+                        .text_color(if !name.is_empty() && error.is_some() {
+                            t.tone_danger_fg()
+                        } else {
+                            t.ink_muted()
+                        })
+                        .child(if name.is_empty() {
+                            "Start a project draft. Review the destination in Studio before saving."
+                        } else {
+                            error.unwrap_or(
+                                "Project draft · Unsaved until you choose Save in Studio.",
+                            )
+                        }),
+                )
+                .into_any_element();
+        }
+        row.child(
+            div()
+                .flex_1()
+                .min_w(t.scaled(140.))
+                .debug_selector(|| "workflow-search".into())
+                .child(self.catalog_search.clone()),
+        )
+        .when(state.can_create_workflow(), |r| {
+            r.child(
+                primary_btn(
+                    "new-workflow",
+                    "New workflow",
+                    true,
+                    t,
+                    cx.listener(|this, _, window, cx| {
+                        this.naming_workflow = true;
+                        window.focus(&this.workflow_name.read(cx).focus_handle(cx), cx);
+                        cx.notify();
+                    }),
+                )
+                .role(gpui::Role::Button)
+                .aria_label("New workflow")
+                .min_h(t.scaled(32.))
+                .debug_selector(|| "new-workflow".into()),
+            )
+        })
+        .into_any_element()
+    }
+
     fn render_workflows(&self, t: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
         use super::components::{heading, Icon};
+        let controls = self.catalog_controls(t, cx);
         let state = self.store.read(cx);
         let mut body = div()
             .id("workflow-catalog")
@@ -2053,8 +2186,9 @@ impl FactoryWorkspaceView {
             .p(t.scaled(20.))
             .text_size(t.scaled(13.))
             .text_color(t.ink_body())
-            .child("Select a workflow to inspect its route and YAML in Workflow Studio.");
-        if state.workflows.is_empty() {
+            .child(controls);
+        let catalog = state.workflow_catalog();
+        if catalog.is_empty() {
             body = body
                 .child(heading("No workflows available", 16., t))
                 .child("Choose a project with workflows or inspect the installed packs.")
@@ -2082,8 +2216,24 @@ impl FactoryWorkspaceView {
                         )),
                 );
         }
-        for workflow in &state.workflows {
+        let search = self.catalog_search.read(cx).text().trim().to_lowercase();
+        let mut previous_group = None;
+        for workflow in catalog.iter().filter(|wf| {
+            wf.name.to_lowercase().contains(&search)
+                || wf.description.to_lowercase().contains(&search)
+        }) {
             let name = workflow.name.clone();
+            let group = if state.recent_workflows.contains(&name) {
+                "Recent"
+            } else {
+                "Workflows"
+            };
+            if previous_group != Some(group) {
+                if group == "Recent" || previous_group.is_some() {
+                    body = body.child(heading(group, 14., t));
+                }
+                previous_group = Some(group);
+            }
             let count = state.runs.iter().filter(|r| r.workflow == name).count();
             let scope = match &workflow.place {
                 yunta_protocol::views::WorkflowPlace::Person => "Personal",
@@ -2093,6 +2243,9 @@ impl FactoryWorkspaceView {
             body = body.child(
                 div()
                     .id(SharedString::from(format!("workflow-catalog-{name}")))
+                    .role(gpui::Role::Button)
+                    .aria_label(SharedString::from(format!("Open {name} in Studio")))
+                    .debug_selector(|| format!("workflow-catalog-{name}"))
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -2135,31 +2288,382 @@ impl FactoryWorkspaceView {
                     })),
             );
         }
+        if !catalog.is_empty() && previous_group.is_none() {
+            body = body
+                .child("No workflows match your search.")
+                .child(small_btn(
+                    "clear-workflow-search",
+                    "Clear search",
+                    true,
+                    t,
+                    cx.listener(|this, _, _, cx| {
+                        this.catalog_search.update(cx, |i, cx| i.clear(cx));
+                        cx.notify();
+                    }),
+                ));
+        }
         body.into_any_element()
     }
 
-    fn render_work(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let (
-            subtab,
-            status_filter,
-            work_items_count,
-            runs,
-            merge_queue,
-            initiatives_count,
-            is_readonly,
-        ) = {
-            let s = self.store.read(cx);
-            (
-                s.work_subtab,
-                s.work_status_filter,
-                s.work_inbox.items.len(),
-                s.runs.clone(),
-                s.merge_queue.clone(),
-                s.initiatives.len(),
-                s.is_read_only(),
+    fn render_runs(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let s = self.store.read(cx);
+        let status_filter = s.work_status_filter;
+        let runs = &s.runs;
+        let filters: [(Option<RunStatus>, &str); 6] = [
+            (None, "All"),
+            (Some(RunStatus::Waiting), "Waiting"),
+            (Some(RunStatus::Running), "Running"),
+            (Some(RunStatus::Stopped), "Stopped"),
+            (Some(RunStatus::Finished), "Finished"),
+            (Some(RunStatus::Closed), "Closed"),
+        ];
+        let filter_bar = div()
+            .flex_wrap()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(theme.space(surco_tokens::Space::Sm))
+            .pb(theme.space(surco_tokens::Space::Sm))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(theme.space(surco_tokens::Space::Sm))
+                    .flex_wrap()
+                    .children(filters.into_iter().map(|(st_opt, lbl)| {
+                        let active = status_filter == st_opt;
+                        div()
+                            .id(SharedString::from(format!("work-filter-{lbl}")))
+                            .cursor_pointer()
+                            .px(theme.space(surco_tokens::Space::Sm))
+                            .py(theme.space(surco_tokens::Space::Xxs))
+                            .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                            .bg(if active {
+                                theme.control_selected()
+                            } else {
+                                theme.surface_subtle()
+                            })
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                            .text_color(if active {
+                                theme.ink_primary()
+                            } else {
+                                theme.ink_muted()
+                            })
+                            .child(lbl)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.store.update(cx, |s, cx| {
+                                    s.work_status_filter = st_opt;
+                                    cx.notify();
+                                });
+                            }))
+                    })),
             )
-        };
+            .when(
+                matches!(self.origin, WindowOrigin::TearOff(_)) && s.can_open_start_form(),
+                |bar| {
+                    bar.child(
+                        primary_btn(
+                            "work-open-start-run-btn",
+                            "+ New run",
+                            true,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.jump_to_factory_section(FactorySection::StartRun, cx);
+                            }),
+                        )
+                        .debug_selector(|| "work-open-start-run-btn".into()),
+                    )
+                },
+            );
 
+        let filtered: Vec<_> = runs
+            .iter()
+            .filter(|r| status_filter.is_none_or(|f| r.status == f))
+            .collect();
+
+        let mut rows = div()
+            .flex()
+            .flex_col()
+            .gap(theme.space(surco_tokens::Space::Sm))
+            .child(filter_bar);
+        if filtered.is_empty() {
+            rows = rows.child(
+                div()
+                    .py(theme.space(surco_tokens::Space::Lg))
+                    .text_size(theme.scaled(12.5))
+                    .text_color(theme.ink_muted())
+                    .child("No runs match the active status filter."),
+            );
+        } else {
+            for run in filtered {
+                let rid_open = run.id.as_str().to_string();
+                let rid_stop = run.id.clone();
+                let can_control = self.store.read(cx).can_control_run(&run.id);
+                let can_delete = self.store.read(cx).can_delete_run(&run.id);
+                let store = self.store.clone();
+                let conn = self.connection.clone();
+                let decision = run.decisions.iter().find(|d| d.open);
+                let failure = run.failures.iter().rev().find(|f| {
+                    decision.map_or(run.status == RunStatus::Stopped, |d| {
+                        d.kind == yunta_domain::event::DecisionKind::Failure && f.node == d.node
+                    })
+                });
+                let detail = failure
+                    .map(crate::inbox::attempt_summary)
+                    .or_else(|| decision.map(|d| format!("Awaiting review · {}", d.node)))
+                    .unwrap_or_else(|| crate::workspace::format_run_progress(run));
+                let label = decision.map_or("Open", |d| {
+                    if self.store.read(cx).can_answer_decision(&d.id)
+                        && self.store.read(cx).online()
+                    {
+                        "Review"
+                    } else {
+                        "View"
+                    }
+                });
+                let target = decision
+                    .map(|d| crate::inbox::InboxTarget::Decision(run.id.clone(), d.id.clone()));
+                let open_id = run.id.to_string();
+                let rid_delete = run.id.clone();
+                use super::components::{
+                    badge, heading, plural, run_identity, run_status, stage_name,
+                };
+                let (icon, fg, bg) = run_status(run.status, theme);
+                let (key, title) = run_identity(run);
+                let mut meta = Vec::new();
+                meta.extend(run_destination(run));
+                meta.push(format!("r/{}", run.id.short_id()));
+                meta.push(run.workflow.clone());
+                if let Some(target) = &run.target {
+                    meta.push(plural(target.changed_paths.len(), "audited path"));
+                }
+                if let Some(step) = run
+                    .route
+                    .nodes
+                    .iter()
+                    .find(|n| matches!(n.status.as_str(), "running" | "waiting"))
+                {
+                    meta.push(stage_name(&step.path));
+                }
+                if let Some(branch) = &run.branch {
+                    meta.push(format!("Branch {branch}"));
+                }
+                let title = if key.starts_with("r/") {
+                    title
+                } else {
+                    format!("{key} · {title}")
+                };
+                let is_running_or_waiting =
+                    matches!(run.status, RunStatus::Running | RunStatus::Waiting);
+                let is_stopped = run.status == RunStatus::Stopped;
+                let is_deletable = matches!(
+                    run.status,
+                    RunStatus::Stopped | RunStatus::Finished | RunStatus::Closed
+                );
+
+                rows = rows.child(
+                    div()
+                        .id(SharedString::from(format!("work-run-{}", run.id)))
+                        .role(gpui::Role::Button)
+                        .cursor_pointer()
+                        .p(theme.scaled(15.))
+                        .rounded(theme.scaled(9.))
+                        .border_1()
+                        .border_color(theme.border_subtle())
+                        .hover(|st| st.bg(theme.control_highlight()))
+                        .flex()
+                        .items_center()
+                        .gap(theme.scaled(12.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.store.update(cx, |s, cx| {
+                                s.show_run(&rid_open);
+                                cx.notify();
+                            });
+                            this.connection
+                                .update(cx, |c, cx| c.sync_active_session_data(cx));
+                        }))
+                        .child(icon.draw(theme, 17., fg))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(theme.scaled(4.))
+                                .child(heading(title, 14., theme))
+                                .child(
+                                    div()
+                                        .text_size(theme.scaled(12.))
+                                        .text_color(theme.ink_muted())
+                                        .child(meta.join(" · ")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme.scaled(12.))
+                                        .text_color(if failure.is_some() {
+                                            theme.tone_danger_fg()
+                                        } else {
+                                            theme.ink_body()
+                                        })
+                                        .child(detail),
+                                ),
+                        )
+                        .child(badge(
+                            if failure.is_some() && decision.is_some() {
+                                "Failed step"
+                            } else {
+                                format_run_status(run.status)
+                            },
+                            fg,
+                            bg,
+                            theme,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(theme.space(surco_tokens::Space::Xs))
+                                .when(!is_stopped || decision.is_some(), |r| {
+                                    r.child(primary_btn(
+                                        &format!("open-run-{}", run.id),
+                                        label,
+                                        true,
+                                        theme,
+                                        move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            store.update(cx, |s, cx| {
+                                                if let Some(case) = &target {
+                                                    s.open_case(case);
+                                                } else {
+                                                    s.show_run(&open_id);
+                                                }
+                                                cx.notify();
+                                            });
+                                            conn.update(cx, |c, cx| c.sync_active_session_data(cx));
+                                        },
+                                    ))
+                                })
+                                .when(is_running_or_waiting && can_control, |r| {
+                                    let action =
+                                        PendingDestructiveAction::StopRun(rid_stop.clone());
+                                    if let Some(unlocked) = self.armed_state_for(&action) {
+                                        let action_confirm = action.clone();
+                                        r.child(small_btn(
+                                            &format!("work-stop-cancel-{}", run.id),
+                                            "Cancel",
+                                            true,
+                                            theme,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.disarm_destructive();
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(small_btn(
+                                            &format!("work-stop-confirm-{}", run.id),
+                                            if unlocked {
+                                                "Confirm Stop"
+                                            } else {
+                                                "Wait 0.4s..."
+                                            },
+                                            can_control && unlocked,
+                                            theme,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.try_confirm_destructive(
+                                                    &action_confirm,
+                                                    Instant::now(),
+                                                    cx,
+                                                );
+                                            }),
+                                        ))
+                                    } else {
+                                        let action_arm = action;
+                                        r.child(small_btn(
+                                            &format!("work-stop-{}", run.id),
+                                            "Stop",
+                                            can_control,
+                                            theme,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.arm_destructive(action_arm.clone(), cx);
+                                            }),
+                                        ))
+                                    }
+                                })
+                                .when(is_stopped && can_control, |r| {
+                                    r.child(resume_controls(run, &self.store, &self.connection, cx))
+                                })
+                                .when(is_deletable, |r| {
+                                    let action =
+                                        PendingDestructiveAction::DeleteRun(rid_delete.clone());
+                                    if let Some(unlocked) = self.armed_state_for(&action) {
+                                        let action_confirm = action.clone();
+                                        r.child(small_btn(
+                                            &format!("work-delete-cancel-{}", run.id),
+                                            "Cancel",
+                                            true,
+                                            theme,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.disarm_destructive();
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(small_btn(
+                                            &format!("work-delete-confirm-{}", run.id),
+                                            if unlocked {
+                                                "Confirm Delete"
+                                            } else {
+                                                "Wait 0.4s..."
+                                            },
+                                            can_delete && unlocked,
+                                            theme,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.try_confirm_destructive(
+                                                    &action_confirm,
+                                                    Instant::now(),
+                                                    cx,
+                                                );
+                                            }),
+                                        ))
+                                    } else {
+                                        let action_arm = action;
+                                        r.child(small_btn(
+                                            &format!("work-delete-{}", run.id),
+                                            "Delete",
+                                            can_delete,
+                                            theme,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.arm_destructive(action_arm.clone(), cx);
+                                            }),
+                                        ))
+                                    }
+                                }),
+                        ),
+                );
+            }
+        }
+        div()
+            .id("factory-runs-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(theme.space(surco_tokens::Space::Lg))
+            .child(rows)
+            .into_any_element()
+    }
+
+    fn render_delivery(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let s = self.store.read(cx);
+        let subtab = s.work_subtab;
+        let work_items_count = s.work_inbox.items.len();
+        let merge_queue = s.merge_queue.clone();
+        let initiatives_count = s.initiatives.len();
+        let is_readonly = s.is_read_only();
         let subtab_bar = div()
             .flex_wrap()
             .flex_shrink_0()
@@ -2173,12 +2677,6 @@ impl FactoryWorkspaceView {
             .border_color(theme.border_subtle())
             .children(
                 [
-                    (WorkSubtab::Runs, "runs", format!("Runs ({})", runs.len())),
-                    (
-                        WorkSubtab::WorkItems,
-                        "work-items",
-                        format!("Work Items ({work_items_count})"),
-                    ),
                     (
                         WorkSubtab::MergeQueue,
                         "merge-queue",
@@ -2186,6 +2684,11 @@ impl FactoryWorkspaceView {
                             "Merge Queue ({})",
                             merge_queue.as_ref().map_or(0, |m| m.items.len())
                         ),
+                    ),
+                    (
+                        WorkSubtab::WorkItems,
+                        "work-items",
+                        format!("Work items ({work_items_count})"),
                     ),
                     (
                         WorkSubtab::Initiatives,
@@ -2198,6 +2701,9 @@ impl FactoryWorkspaceView {
                     let active = tab == subtab;
                     div()
                         .id(SharedString::from(format!("work-subtab-{slug}")))
+                        .role(gpui::Role::Button)
+                        .aria_label(SharedString::from(label.clone()))
+                        .debug_selector(|| format!("work-subtab-{slug}"))
                         .cursor_pointer()
                         .px(theme.space(surco_tokens::Space::Sm))
                         .py(theme.space(surco_tokens::Space::Xs))
@@ -2228,355 +2734,6 @@ impl FactoryWorkspaceView {
 
         let content: gpui::AnyElement = match subtab {
             WorkSubtab::WorkItems => self.render_work_items(theme, cx),
-            WorkSubtab::Runs => {
-                let filters: [(Option<RunStatus>, &str); 6] = [
-                    (None, "All"),
-                    (Some(RunStatus::Waiting), "Waiting"),
-                    (Some(RunStatus::Running), "Running"),
-                    (Some(RunStatus::Stopped), "Stopped"),
-                    (Some(RunStatus::Finished), "Finished"),
-                    (Some(RunStatus::Closed), "Closed"),
-                ];
-                let filter_bar = div()
-                    .flex_wrap()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(theme.space(surco_tokens::Space::Sm))
-                    .pb(theme.space(surco_tokens::Space::Sm))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(theme.space(surco_tokens::Space::Sm))
-                            .flex_wrap()
-                            .children(filters.into_iter().map(|(st_opt, lbl)| {
-                                let active = status_filter == st_opt;
-                                div()
-                                    .id(SharedString::from(format!("work-filter-{lbl}")))
-                                    .cursor_pointer()
-                                    .px(theme.space(surco_tokens::Space::Sm))
-                                    .py(theme.space(surco_tokens::Space::Xxs))
-                                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                                    .bg(if active {
-                                        theme.control_selected()
-                                    } else {
-                                        theme.surface_subtle()
-                                    })
-                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                                    .text_color(if active {
-                                        theme.ink_primary()
-                                    } else {
-                                        theme.ink_muted()
-                                    })
-                                    .child(lbl)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.store.update(cx, |s, cx| {
-                                            s.work_status_filter = st_opt;
-                                            cx.notify();
-                                        });
-                                    }))
-                            })),
-                    )
-                    .child(primary_btn(
-                        "work-open-start-run-btn",
-                        "+ New run",
-                        self.store.read(cx).can_open_start_form(),
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.jump_to_factory_section(FactorySection::StartRun, cx);
-                        }),
-                    ));
-
-                let filtered: Vec<_> = runs
-                    .into_iter()
-                    .filter(|r| status_filter.is_none_or(|f| r.status == f))
-                    .collect();
-
-                let mut rows = div()
-                    .flex()
-                    .flex_col()
-                    .gap(theme.space(surco_tokens::Space::Sm))
-                    .child(filter_bar);
-                if filtered.is_empty() {
-                    rows = rows.child(
-                        div()
-                            .py(theme.space(surco_tokens::Space::Lg))
-                            .text_size(theme.scaled(12.5))
-                            .text_color(theme.ink_muted())
-                            .child("No runs match the active status filter."),
-                    );
-                } else {
-                    for run in filtered {
-                        let rid_open = run.id.as_str().to_string();
-                        let rid_stop = run.id.clone();
-                        let can_control = self.store.read(cx).can_control_run(&run.id);
-                        let can_delete = self.store.read(cx).can_delete_run(&run.id);
-                        let store = self.store.clone();
-                        let conn = self.connection.clone();
-                        let decision = run.decisions.iter().find(|d| d.open);
-                        let failure = run.failures.iter().rev().find(|f| {
-                            decision.map_or(run.status == RunStatus::Stopped, |d| {
-                                d.kind == yunta_domain::event::DecisionKind::Failure
-                                    && f.node == d.node
-                            })
-                        });
-                        let detail = failure
-                            .map(crate::inbox::attempt_summary)
-                            .or_else(|| decision.map(|d| format!("Awaiting review · {}", d.node)))
-                            .unwrap_or_else(|| crate::workspace::format_run_progress(&run));
-                        let label = decision.map_or("Open", |d| {
-                            if self.store.read(cx).can_answer_decision(&d.id)
-                                && self.store.read(cx).online()
-                            {
-                                "Review"
-                            } else {
-                                "View"
-                            }
-                        });
-                        let target = decision.map(|d| {
-                            crate::inbox::InboxTarget::Decision(run.id.clone(), d.id.clone())
-                        });
-                        let open_id = run.id.to_string();
-                        let rid_delete = run.id.clone();
-                        use super::components::{
-                            badge, heading, plural, run_identity, run_status, stage_name,
-                        };
-                        let (icon, fg, bg) = run_status(run.status, theme);
-                        let (key, title) = run_identity(&run);
-                        let mut meta = Vec::new();
-                        meta.extend(run_destination(&run));
-                        meta.push(format!("r/{}", run.id.short_id()));
-                        meta.push(run.workflow.clone());
-                        if let Some(target) = &run.target {
-                            meta.push(plural(target.changed_paths.len(), "audited path"));
-                        }
-                        if let Some(step) = run
-                            .route
-                            .nodes
-                            .iter()
-                            .find(|n| matches!(n.status.as_str(), "running" | "waiting"))
-                        {
-                            meta.push(stage_name(&step.path));
-                        }
-                        if let Some(branch) = &run.branch {
-                            meta.push(format!("Branch {branch}"));
-                        }
-                        let title = if key.starts_with("r/") {
-                            title
-                        } else {
-                            format!("{key} · {title}")
-                        };
-                        let is_running_or_waiting =
-                            matches!(run.status, RunStatus::Running | RunStatus::Waiting);
-                        let is_stopped = run.status == RunStatus::Stopped;
-                        let is_deletable = matches!(
-                            run.status,
-                            RunStatus::Stopped | RunStatus::Finished | RunStatus::Closed
-                        );
-
-                        rows = rows.child(
-                            div()
-                                .id(SharedString::from(format!("work-run-{}", run.id)))
-                                .role(gpui::Role::Button)
-                                .cursor_pointer()
-                                .p(theme.scaled(15.))
-                                .rounded(theme.scaled(9.))
-                                .border_1()
-                                .border_color(theme.border_subtle())
-                                .hover(|st| st.bg(theme.control_highlight()))
-                                .flex()
-                                .items_center()
-                                .gap(theme.scaled(12.))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.store.update(cx, |s, cx| {
-                                        s.show_run(&rid_open);
-                                        cx.notify();
-                                    });
-                                    this.connection
-                                        .update(cx, |c, cx| c.sync_active_session_data(cx));
-                                }))
-                                .child(icon.draw(theme, 17., fg))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(theme.scaled(4.))
-                                        .child(heading(title, 14., theme))
-                                        .child(
-                                            div()
-                                                .text_size(theme.scaled(12.))
-                                                .text_color(theme.ink_muted())
-                                                .child(meta.join(" · ")),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(theme.scaled(12.))
-                                                .text_color(if failure.is_some() {
-                                                    theme.tone_danger_fg()
-                                                } else {
-                                                    theme.ink_body()
-                                                })
-                                                .child(detail),
-                                        ),
-                                )
-                                .child(badge(
-                                    if failure.is_some() && decision.is_some() {
-                                        "Failed step"
-                                    } else {
-                                        format_run_status(run.status)
-                                    },
-                                    fg,
-                                    bg,
-                                    theme,
-                                ))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap(theme.space(surco_tokens::Space::Xs))
-                                        .when(!is_stopped || decision.is_some(), |r| {
-                                            r.child(primary_btn(
-                                                &format!("open-run-{}", run.id),
-                                                label,
-                                                true,
-                                                theme,
-                                                move |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                    store.update(cx, |s, cx| {
-                                                        if let Some(case) = &target {
-                                                            s.open_case(case);
-                                                        } else {
-                                                            s.show_run(&open_id);
-                                                        }
-                                                        cx.notify();
-                                                    });
-                                                    conn.update(cx, |c, cx| {
-                                                        c.sync_active_session_data(cx)
-                                                    });
-                                                },
-                                            ))
-                                        })
-                                        .when(is_running_or_waiting && can_control, |r| {
-                                            let action =
-                                                PendingDestructiveAction::StopRun(rid_stop.clone());
-                                            if let Some(unlocked) = self.armed_state_for(&action) {
-                                                let action_confirm = action.clone();
-                                                r.child(small_btn(
-                                                    &format!("work-stop-cancel-{}", run.id),
-                                                    "Cancel",
-                                                    true,
-                                                    theme,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.disarm_destructive();
-                                                        cx.notify();
-                                                    }),
-                                                ))
-                                                .child(small_btn(
-                                                    &format!("work-stop-confirm-{}", run.id),
-                                                    if unlocked {
-                                                        "Confirm Stop"
-                                                    } else {
-                                                        "Wait 0.4s..."
-                                                    },
-                                                    can_control && unlocked,
-                                                    theme,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.try_confirm_destructive(
-                                                            &action_confirm,
-                                                            Instant::now(),
-                                                            cx,
-                                                        );
-                                                    }),
-                                                ))
-                                            } else {
-                                                let action_arm = action;
-                                                r.child(small_btn(
-                                                    &format!("work-stop-{}", run.id),
-                                                    "Stop",
-                                                    can_control,
-                                                    theme,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.arm_destructive(
-                                                            action_arm.clone(),
-                                                            cx,
-                                                        );
-                                                    }),
-                                                ))
-                                            }
-                                        })
-                                        .when(is_stopped && can_control, |r| {
-                                            r.child(resume_controls(
-                                                &run,
-                                                &self.store,
-                                                &self.connection,
-                                                cx,
-                                            ))
-                                        })
-                                        .when(is_deletable, |r| {
-                                            let action = PendingDestructiveAction::DeleteRun(
-                                                rid_delete.clone(),
-                                            );
-                                            if let Some(unlocked) = self.armed_state_for(&action) {
-                                                let action_confirm = action.clone();
-                                                r.child(small_btn(
-                                                    &format!("work-delete-cancel-{}", run.id),
-                                                    "Cancel",
-                                                    true,
-                                                    theme,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.disarm_destructive();
-                                                        cx.notify();
-                                                    }),
-                                                ))
-                                                .child(small_btn(
-                                                    &format!("work-delete-confirm-{}", run.id),
-                                                    if unlocked {
-                                                        "Confirm Delete"
-                                                    } else {
-                                                        "Wait 0.4s..."
-                                                    },
-                                                    can_delete && unlocked,
-                                                    theme,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.try_confirm_destructive(
-                                                            &action_confirm,
-                                                            Instant::now(),
-                                                            cx,
-                                                        );
-                                                    }),
-                                                ))
-                                            } else {
-                                                let action_arm = action;
-                                                r.child(small_btn(
-                                                    &format!("work-delete-{}", run.id),
-                                                    "Delete",
-                                                    can_delete,
-                                                    theme,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.arm_destructive(
-                                                            action_arm.clone(),
-                                                            cx,
-                                                        );
-                                                    }),
-                                                ))
-                                            }
-                                        }),
-                                ),
-                        );
-                    }
-                }
-                rows.into_any_element()
-            }
             WorkSubtab::MergeQueue => {
                 let mut mq_col = div()
                     .flex()
@@ -2878,12 +3035,12 @@ impl FactoryWorkspaceView {
                     ))
                     .child(small_btn(
                         "health-drill-work",
-                        "Drill Down -> Work",
+                        "View runs",
                         true,
                         theme,
                         cx.listener(|this, _, _, cx| {
                             this.store.update(cx, |s, cx| {
-                                s.open_factory_tab(FactorySection::Work);
+                                s.open_factory_tab(FactorySection::Runs);
                                 cx.notify();
                             });
                         }),
@@ -5054,7 +5211,8 @@ impl Render for FactoryWorkspaceView {
                 )
             }
             FactorySection::Workflows => self.render_workflows(&theme, cx),
-            FactorySection::Work => self.render_work(&theme, cx),
+            FactorySection::Runs => self.render_runs(&theme, cx),
+            FactorySection::Delivery => self.render_delivery(&theme, cx),
             FactorySection::Workspaces => self.render_workspaces_admin(&theme, cx),
             FactorySection::Health => self.render_health(&theme, cx),
             FactorySection::Knowledge => self.render_knowledge(&theme, cx),

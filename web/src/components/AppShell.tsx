@@ -1,27 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
-import {
-  Activity,
-  AlertTriangle,
-  BookOpen,
-  Boxes,
-  Building2,
-  Cpu,
-  FileCode2,
-  GitBranch,
-  GraduationCap,
-  Inbox,
-  Keyboard,
-  Layers,
-  MoreHorizontal,
-  Plus,
-  Search,
-  Server,
-  Settings,
-  SunMoon,
-  Workflow,
-} from "lucide-react";
-import { DropdownMenu } from "radix-ui";
+import { AlertTriangle, GraduationCap, Layers, Plus, Search, SunMoon } from "lucide-react";
 import { lazy, type ReactNode, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import yuntaLogo from "../brand/yunta.svg?no-inline";
 import { Interruption } from "../features/inbox/Interruption";
@@ -44,9 +23,9 @@ import {
   useRealtime,
 } from "../protocol/queries";
 import { ConfirmModal } from "./ConfirmModal";
+import { MoreMenu, SectionLinks } from "./Navigation";
 import { SessionRequiredScreen } from "./SessionRequiredScreen";
 import { ReadOnlyBanner } from "./StateNotice";
-import { StudioMenu } from "./StudioMenu";
 import { ModalDialog } from "./ui";
 
 const LazyCommandPalette = lazy(async () => {
@@ -63,13 +42,6 @@ const LazyWorkspacePicker = lazy(async () => {
   const mod = await import("./WorkspacePicker");
   return { default: mod.WorkspacePicker };
 });
-
-const PRIMARY_NAV = [
-  { to: "/inbox", label: "Inbox", icon: Inbox },
-  { to: "/work", label: "Runs", icon: GitBranch },
-  { to: "/editor", label: "Workflows", icon: Workflow },
-  { to: "/health", label: "Health", icon: Activity },
-] as const;
 
 export function AppShell({ children }: { children: ReactNode }) {
   const navigate = useNavigate();
@@ -119,7 +91,6 @@ export function AppShell({ children }: { children: ReactNode }) {
   const { cycleTheme, theme, notificationsEnabled } = useTheme();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [startRunOpen, setStartRunOpen] = useState(false);
-  const [moreOpen, setMoreOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
   const prevMaintenanceReasonRef = useRef<string | null>(maintenanceReason);
@@ -241,8 +212,8 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   return (
     <div className="min-h-dvh bg-surface-base text-ink-body flex flex-col">
-      <header className="sticky top-0 z-30 h-[52px] lg:h-[58px] shrink-0 border-b border-border-subtle bg-surface-base px-2.5 sm:px-4 xl:px-8 flex items-center justify-between gap-1 sm:gap-3">
-        <div className="flex items-center gap-4 min-w-0">
+      <header className="sticky top-0 z-30 h-[52px] lg:h-[58px] shrink-0 border-b border-border-subtle bg-surface-base px-2.5 sm:px-4 xl:px-8 flex items-center justify-between gap-1 sm:gap-2 xl:gap-3">
+        <div className="flex items-center gap-2 xl:gap-4 min-w-0">
           <Link to="/inbox" className="shrink-0 hover:opacity-90">
             <img
               src={yuntaLogo}
@@ -253,38 +224,9 @@ export function AppShell({ children }: { children: ReactNode }) {
             />
           </Link>
 
-          {!isStudioCanvasRoute ? (
-            <nav aria-label="Primary" className="hidden lg:flex items-center gap-1">
-              {PRIMARY_NAV.map((item) => {
-                const active =
-                  pathname === item.to ||
-                  (item.to === "/work" &&
-                    (pathname.startsWith("/runs") || pathname.startsWith("/work/"))) ||
-                  (item.to === "/editor" && pathname.startsWith("/editor"));
-                return (
-                  <Link
-                    key={item.to}
-                    to={item.to}
-                    className={`inline-flex items-center gap-1.5 rounded-sm px-2.5 py-1.5 text-label transition-colors ${
-                      active
-                        ? "bg-tone-accent-bg/50 font-semibold text-tone-accent-fg"
-                        : "text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary"
-                    }`}
-                  >
-                    <span>{item.label}</span>
-                    {item.to === "/inbox" && waitingDecisionCount > 0 ? (
-                      <span className="font-mono text-caption text-tone-warning-fg tabular-nums">
-                        {waitingDecisionCount}
-                      </span>
-                    ) : null}
-                  </Link>
-                );
-              })}
-              {workspaceReady && !unavailable && (
-                <StudioMenu key={JSON.stringify([activeWorkspace, activeProject])} />
-              )}
-            </nav>
-          ) : null}
+          <nav aria-label="Primary" className="hidden lg:flex items-center gap-1">
+            <SectionLinks count={waitingDecisionCount} />
+          </nav>
         </div>
 
         <div className="flex min-w-0 items-center gap-1 sm:gap-2">
@@ -304,7 +246,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               aria-label={workspace ? `Workspaces, active ${workspace.name}` : "Workspaces"}
               aria-haspopup="dialog"
               onClick={() => setPickerOpen(true)}
-              title={workspace?.name ?? "Workspaces"}
+              title="Switch workspace"
               className="inline-flex min-w-0 shrink-0 max-w-32 items-center gap-1.5 rounded-sm px-2 py-1 text-label text-ink-primary hover:bg-ctrl-highlight cursor-pointer"
             >
               <Layers className="h-4 w-4 shrink-0" />
@@ -341,7 +283,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             <Search className="size-4" />
           </button>
 
-          {mayLaunch && pathname !== "/work" && !isFocusRoute ? (
+          {mayLaunch && pathname !== "/work" && pathname !== "/editor" && !isFocusRoute ? (
             <button
               type="button"
               aria-label="New run"
@@ -386,64 +328,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             <SunMoon className="h-4 w-4" />
           </button>
 
-          <DropdownMenu.Root open={moreOpen} onOpenChange={setMoreOpen}>
-            <DropdownMenu.Trigger asChild>
-              <button
-                type="button"
-                aria-label="More destinations"
-                className="inline-flex items-center gap-1 rounded-sm p-1.5 text-label text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary cursor-pointer"
-              >
-                <span className="hidden xl:inline">More</span>
-                <MoreHorizontal className="size-4" />
-              </button>
-            </DropdownMenu.Trigger>
-            <DropdownMenu.Portal>
-              <DropdownMenu.Content
-                align="end"
-                sideOffset={6}
-                className="z-50 min-w-[200px] rounded-md border border-border-default bg-surface-overlay p-1 shadow-md"
-              >
-                <MenuLink to="/knowledge" icon={<BookOpen className="size-4" />}>
-                  Knowledge
-                </MenuLink>
-                <MenuLink to="/workspace" icon={<Layers className="h-4 w-4" />}>
-                  Workspace
-                </MenuLink>
-                <MenuLink to="/settings/organization" icon={<Building2 className="h-4 w-4" />}>
-                  Organizations &amp; teams
-                </MenuLink>
-                <MenuLink to="/editor" icon={<FileCode2 className="h-4 w-4" />}>
-                  Workflows
-                </MenuLink>
-                <MenuLink to="/packs" icon={<Boxes className="h-4 w-4" />}>
-                  Packs
-                </MenuLink>
-                <MenuLink to="/providers" icon={<Cpu className="h-4 w-4" />}>
-                  Providers
-                </MenuLink>
-                <MenuLink to="/daemon" icon={<Server className="h-4 w-4" />}>
-                  Daemon
-                </MenuLink>
-                <DropdownMenu.Separator className="my-1 h-px bg-border-subtle" />
-                <DropdownMenu.Item
-                  onSelect={cycleTheme}
-                  className="flex sm:hidden cursor-pointer items-center gap-2 px-2.5 py-2 text-label focus:bg-ctrl-highlight"
-                >
-                  <SunMoon className="size-4" /> Theme · {theme}
-                </DropdownMenu.Item>
-                <MenuLink to="/settings/person" icon={<Settings className="h-4 w-4" />}>
-                  Settings
-                </MenuLink>
-                <DropdownMenu.Item
-                  onSelect={() => setShortcutsOpen(true)}
-                  className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-ink-primary outline-none hover:bg-ctrl-highlight cursor-pointer"
-                >
-                  <Keyboard className="h-4 w-4 text-ink-muted" />
-                  Keyboard shortcuts
-                </DropdownMenu.Item>
-              </DropdownMenu.Content>
-            </DropdownMenu.Portal>
-          </DropdownMenu.Root>
+          <MoreMenu focus={isFocusRoute} onShortcuts={() => setShortcutsOpen(true)} />
         </div>
       </header>
 
@@ -515,44 +400,10 @@ export function AppShell({ children }: { children: ReactNode }) {
       {!isFocusRoute ? (
         <nav
           aria-label="Mobile navigation"
-          className="fixed bottom-0 inset-x-0 z-30 grid grid-cols-[1fr_1fr_1.35fr_1fr_1fr] lg:hidden items-center border-t border-border-subtle bg-surface-base px-1 pt-1.5 pb-[max(6px,env(safe-area-inset-bottom))]"
+          className="fixed bottom-0 inset-x-0 z-30 grid grid-cols-[1fr_0.95fr_1.35fr_1.15fr_0.9fr] lg:hidden items-center border-t border-border-subtle bg-surface-base px-1 pt-1.5 pb-[max(6px,env(safe-area-inset-bottom))]"
         >
-          {PRIMARY_NAV.map((item) => {
-            const Icon = item.icon;
-            const active =
-              pathname === item.to ||
-              (item.to === "/work" &&
-                (pathname.startsWith("/runs") || pathname.startsWith("/work/")));
-            return (
-              <Link
-                key={item.to}
-                to={item.to}
-                className={`relative flex min-h-11 flex-col justify-center items-center gap-1 rounded-sm py-1 text-[0.7rem] ${
-                  active ? "text-tone-accent-fg font-medium" : "text-ink-muted"
-                }`}
-              >
-                <Icon className="size-[18px]" />
-                <span>
-                  {item.label}
-                  {item.to === "/inbox" && waitingDecisionCount ? (
-                    <span className="absolute top-0 left-[55%] rounded-full px-1 text-[10px] bg-tone-warning-bg text-tone-warning-fg">
-                      {waitingDecisionCount}
-                    </span>
-                  ) : null}
-                </span>
-              </Link>
-            );
-          })}
-          <button
-            type="button"
-            onClick={() => setMoreOpen(true)}
-            aria-haspopup="menu"
-            aria-expanded={moreOpen}
-            className="relative flex min-h-11 flex-col justify-center items-center gap-1 rounded-sm py-1 text-[0.7rem] text-ink-muted cursor-pointer"
-          >
-            <MoreHorizontal className="size-[18px]" />
-            <span>More</span>
-          </button>
+          <SectionLinks mobile count={waitingDecisionCount} />
+          <MoreMenu mobile onShortcuts={() => setShortcutsOpen(true)} />
         </nav>
       ) : null}
 
@@ -567,9 +418,8 @@ export function AppShell({ children }: { children: ReactNode }) {
           <LazyCommandPalette
             open={paletteOpen}
             onOpenChange={setPaletteOpen}
-            {...(hasMinimumRole(role, "runner") && canStart && !maintenanceReason
-              ? { onOpenStartRun: () => setStartRunOpen(true) }
-              : {})}
+            available={workspaceReady && !unavailable}
+            {...(mayLaunch ? { onOpenStartRun: () => setStartRunOpen(true) } : {})}
           />
         </Suspense>
       ) : null}
@@ -622,20 +472,6 @@ export function AppShell({ children }: { children: ReactNode }) {
         </dl>
       </ModalDialog>
     </div>
-  );
-}
-
-function MenuLink({ to, icon, children }: { to: string; icon: ReactNode; children: ReactNode }) {
-  return (
-    <DropdownMenu.Item asChild>
-      <Link
-        to={to}
-        className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-ink-primary outline-none hover:bg-ctrl-highlight"
-      >
-        <span className="text-ink-muted">{icon}</span>
-        <span>{children}</span>
-      </Link>
-    </DropdownMenu.Item>
   );
 }
 

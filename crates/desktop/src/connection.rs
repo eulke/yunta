@@ -1934,8 +1934,10 @@ impl DaemonConnection {
                         FactorySection::Migrations => {
                             s.migration_plan.is_none() && s.migration_plan_error.is_none()
                         }
-                        FactorySection::Inbox | FactorySection::Workflows => false,
-                        FactorySection::Work => {
+                        FactorySection::Inbox
+                        | FactorySection::Workflows
+                        | FactorySection::Runs => false,
+                        FactorySection::Delivery => {
                             s.maintenance_reason.is_none()
                                 && s.merge_queue.is_none()
                                 && s.work_inbox.items.is_empty()
@@ -4946,8 +4948,15 @@ impl DaemonConnection {
                 store.update(cx, |s, cx| {
                     match res {
                         Ok(Ok(view)) => {
-                            s.workflow_editors
-                                .insert(wf_key, WorkflowEditorState::from_source_view(view));
+                            // A draft can open while this source request is still in flight.
+                            if !s
+                                .workflow_editors
+                                .get(&wf_key)
+                                .is_some_and(|ed| ed.is_dirty())
+                            {
+                                s.workflow_editors
+                                    .insert(wf_key, WorkflowEditorState::from_source_view(view));
+                            }
                         }
                         Ok(Err(err)) => {
                             s.status_notice = Some(StatusNotice {
@@ -5047,6 +5056,16 @@ impl DaemonConnection {
                     ed.draft_source = source;
                     ed.clear_conflict();
                     ed.run_local_check();
+                    if !s.workflows.iter().any(|wf| wf.name == name) {
+                        if let Ok(wf) = yunta_domain::workflow::parse_workflow(&ed.saved_source) {
+                            s.workflows.push(WorkflowSummaryView {
+                                name: name.clone(),
+                                place: ed.place.clone(),
+                                description: wf.description.unwrap_or_default(),
+                                node_count: wf.nodes.len(),
+                            });
+                        }
+                    }
                 }
                 s.status_notice = Some(StatusNotice {
                     message: format!("Saved preview workflow `{name}`"),
@@ -5064,7 +5083,8 @@ impl DaemonConnection {
         let store = self.store.clone();
         let wf_key = name.clone();
         let saved_copy = source.clone();
-        cx.spawn(async move |_entity, cx| {
+        let creating = matches!(expected, ExpectedRevision::Absent);
+        cx.spawn(async move |entity, cx| {
             let res = runtime
                 .spawn(async move {
                     let val = transport
@@ -5087,6 +5107,7 @@ impl DaemonConnection {
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
                 return;
             }
+            let refresh_catalog = creating && matches!(res, Ok(Ok(_)));
             cx.update(|cx: &mut App| {
                 store.update(cx, |s, cx| {
                     match res {
@@ -5124,6 +5145,10 @@ impl DaemonConnection {
                     }
                     cx.notify();
                 });
+                if refresh_catalog {
+                    // best-effort: the daemon determines when a new definition is available to run.
+                    let _ = entity.update(cx, |conn, cx| conn.refresh_all(cx));
+                }
             });
         })
         .detach();
@@ -5403,8 +5428,7 @@ impl DaemonConnection {
         .detach();
     }
 
-    /// Hydrates live daemon data for an on-demand factory view (`StartRun`, `Work`, `Health`,
-    /// `Knowledge`, `Settings`, `Migrations`, `Packs`, or `Providers`).
+    /// Loads the data an on-demand view needs beyond the shared live snapshot.
     pub fn hydrate_factory_section(&self, section: FactorySection, cx: &mut Context<Self>) {
         if section == FactorySection::StartRun {
             // A form that opens has no field the person is on, even one they left by switching
@@ -5426,8 +5450,8 @@ impl DaemonConnection {
                 self.run_preflight(wf, cx);
             }
             _ if in_maintenance => {}
-            FactorySection::Inbox | FactorySection::Workflows => {}
-            FactorySection::Work => {
+            FactorySection::Inbox | FactorySection::Workflows | FactorySection::Runs => {}
+            FactorySection::Delivery => {
                 self.load_work_items(None, cx);
                 self.load_merge_queue(cx);
                 self.load_initiatives(cx);

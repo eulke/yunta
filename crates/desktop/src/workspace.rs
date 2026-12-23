@@ -80,7 +80,8 @@ pub enum FactorySection {
     Inbox,
     Workflows,
     StartRun,
-    Work,
+    Runs,
+    Delivery,
     Workspaces,
     Health,
     Knowledge,
@@ -92,11 +93,12 @@ pub enum FactorySection {
 
 impl FactorySection {
     /// Ordered list of all on-demand control-plane sections.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Inbox,
+        Self::Runs,
         Self::Workflows,
+        Self::Delivery,
         Self::StartRun,
-        Self::Work,
         Self::Workspaces,
         Self::Health,
         Self::Knowledge,
@@ -112,8 +114,9 @@ impl FactorySection {
         match self {
             Self::Inbox => "Inbox",
             Self::Workflows => "Workflows",
-            Self::StartRun => "Start Run",
-            Self::Work => "Runs",
+            Self::StartRun => "New run",
+            Self::Runs => "Runs",
+            Self::Delivery => "Delivery",
             Self::Workspaces => "Workspaces",
             Self::Health => "Health",
             Self::Knowledge => "Knowledge",
@@ -131,7 +134,8 @@ impl FactorySection {
             Self::Inbox => "Decisions, stopped checks and delivery receipts",
             Self::Workflows => "Inspect workflow routes and open YAML in Workflow Studio",
             Self::StartRun => "Preflight readiness check, project setup, and workflow launch",
-            Self::Work => "Work items inbox, runs, merge queue, and multi-repository initiatives",
+            Self::Runs => "Inspect active runs, history and receipts",
+            Self::Delivery => "Merge queue, work items and multi-repository initiatives",
             Self::Workspaces => {
                 "Organizations, teams, workspaces, project access, channels, operations, and automations"
             }
@@ -151,7 +155,8 @@ impl FactorySection {
             Self::Inbox => "◆",
             Self::Workflows => "◇",
             Self::StartRun => "▶",
-            Self::Work => "▤",
+            Self::Runs => "▤",
+            Self::Delivery => "⇢",
             Self::Workspaces => "◫",
             Self::Health => "◈",
             Self::Knowledge => "✦",
@@ -163,11 +168,10 @@ impl FactorySection {
     }
 }
 
-/// Active subtab inside the on-demand `Work` factory view.
+/// Delivery keeps its active tab while a run is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkSubtab {
     WorkItems,
-    Runs,
     MergeQueue,
     Initiatives,
 }
@@ -332,12 +336,20 @@ impl WorkflowEditorState {
     /// Initializes an editor from a loaded [`WorkflowSourceView`].
     #[must_use]
     pub fn from_source_view(view: WorkflowSourceView) -> Self {
+        Self::open(view.name, view.place, view.source, Some(view.revision))
+    }
+
+    fn open(name: String, place: WorkflowPlace, source: String, revision: Option<String>) -> Self {
         let mut st = Self {
-            name: view.name,
-            place: view.place,
-            saved_source: view.source.clone(),
-            draft_source: view.source,
-            revision: Some(view.revision),
+            name,
+            place,
+            saved_source: if revision.is_some() {
+                source.clone()
+            } else {
+                String::new()
+            },
+            draft_source: source,
+            revision,
             check_view: None,
             check_is_server: false,
             server_checked_source: None,
@@ -1560,6 +1572,8 @@ pub struct DesktopStore {
     created_run_seqs: BTreeMap<RunId, u64>,
     pub health_policy_off: Option<String>,
     pub workflow_editors: BTreeMap<String, WorkflowEditorState>,
+    /// Recent names only affect ordering inside this daemon's current catalog.
+    pub(crate) recent_workflows: Vec<String>,
     pub config_editors: BTreeMap<ConfigScope, ConfigScopeEditorState>,
     pub config_scope_seq: BTreeMap<ConfigScope, u64>,
     pub active_settings_scope: ConfigScope,
@@ -1702,6 +1716,7 @@ impl DesktopStore {
             created_run_seqs: BTreeMap::new(),
             health_policy_off: None,
             workflow_editors: BTreeMap::new(),
+            recent_workflows: Vec::new(),
             config_editors: BTreeMap::new(),
             config_scope_seq: BTreeMap::new(),
             active_settings_scope: ConfigScope::Project,
@@ -1720,7 +1735,7 @@ impl DesktopStore {
             providers: Vec::new(),
             provider_models: Vec::new(),
             provider_probes: BTreeMap::new(),
-            work_subtab: WorkSubtab::Runs,
+            work_subtab: WorkSubtab::MergeQueue,
             work_status_filter: None,
         };
 
@@ -2711,14 +2726,93 @@ impl DesktopStore {
         session.open_or_focus_tab(tab);
     }
 
+    pub(crate) fn can_create_workflow(&self) -> bool {
+        !self.is_read_only()
+            && self.maintenance_reason.is_none()
+            && self
+                .connected_role
+                .is_some_and(|role| role.can_invoke(Method::WorkflowSave))
+            && (self.workspace_picker.access_checks_enabled != Some(true)
+                || (self.is_admin() && self.workspace_picker.can_manage)
+                || self
+                    .workspace_picker
+                    .items
+                    .iter()
+                    .flat_map(|w| {
+                        w.projects.iter().filter(|p| {
+                            effective_project_access(w, p).is_some_and(|grant| grant >= Access::Run)
+                        })
+                    })
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    == 1)
+    }
+
+    pub(crate) fn workflow_name_error(&self, name: &str) -> Option<&'static str> {
+        if !name.starts_with(|c: char| c.is_ascii_lowercase())
+            || name.len() > 48
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        {
+            Some("Use up to 48 lowercase letters, digits or hyphens. Start with a letter.")
+        } else if self.workflows.iter().any(|wf| wf.name == name)
+            || self.workflow_editors.contains_key(name)
+        {
+            Some("This name is already in the catalog or open in Studio.")
+        } else {
+            None
+        }
+    }
+
+    /// Only Save publishes the draft. An absent revision makes a concurrent creation a conflict.
+    pub(crate) fn create_workflow_draft(&mut self, name: &str) -> bool {
+        if !self.can_create_workflow() || self.workflow_name_error(name).is_some() {
+            return false;
+        }
+        let source = yunta_domain::workflow::workflow_skeleton(name, "one-node");
+        self.workflow_editors.insert(
+            name.to_owned(),
+            WorkflowEditorState::open(name.to_owned(), WorkflowPlace::Project, source, None),
+        );
+        self.open_workflow_tab(name.to_owned());
+        true
+    }
+
+    /// Include unsaved editors for navigation only. A draft cannot be launched.
+    pub(crate) fn workflow_catalog(&self) -> Vec<WorkflowSummaryView> {
+        let mut items = self.workflows.clone();
+        for (name, ed) in &self.workflow_editors {
+            if !ed.saved_source.is_empty() || self.workflows.iter().any(|wf| &wf.name == name) {
+                continue;
+            }
+            let parsed = yunta_domain::workflow::parse_workflow(&ed.draft_source).ok();
+            items.push(WorkflowSummaryView {
+                name: name.clone(),
+                place: ed.place.clone(),
+                description: "Unsaved draft in Studio".into(),
+                node_count: parsed.map_or(0, |wf| wf.nodes.len()),
+            });
+        }
+        items.sort_by_key(|item| {
+            self.recent_workflows
+                .iter()
+                .position(|name| name == &item.name)
+                .unwrap_or(usize::MAX)
+        });
+        items
+    }
+
     /// Opens a workflow YAML + GPU DAG canvas tab inside the active session.
     pub fn open_workflow_tab(&mut self, name: String) {
+        self.recent_workflows.retain(|n| n != &name);
+        self.recent_workflows.insert(0, name.clone());
+        self.recent_workflows.truncate(8);
         let session = self.active_session_mut();
         session.open_or_focus_tab(EditorTab::workflow(name));
     }
 
-    /// Opens an on-demand factory control-plane view tab (`Work`, `Health`, `Knowledge`,
-    /// `Settings`, `Packs`, `Providers`) inside the active session.
+    /// Opens a control-plane tab inside the active session.
     pub fn open_factory_tab(&mut self, section: FactorySection) {
         if section == FactorySection::Inbox {
             self.open_inbox();
@@ -3856,6 +3950,7 @@ impl DesktopStore {
         self.file_trees.clear();
         self.cached_file_contents.clear();
         self.workflow_editors.clear();
+        self.recent_workflows.clear();
         self.config_editors.clear();
         self.config_scope_seq.clear();
         self.stale_decisions.clear();
@@ -4866,6 +4961,9 @@ impl DesktopStore {
         }
 
         for section in FactorySection::ALL {
+            if section == FactorySection::StartRun && !self.can_open_start_form() {
+                continue;
+            }
             let shortcut = match section {
                 FactorySection::Inbox => format!("{PRIMARY_MOD_LABEL}+I"),
                 FactorySection::Settings => format!("{PRIMARY_MOD_LABEL}+,"),
@@ -4942,7 +5040,7 @@ impl DesktopStore {
             }
         }
 
-        for wf in &self.workflows {
+        for wf in self.workflow_catalog() {
             candidates.push(PaletteItem {
                 id: format!("workflow:{}", wf.name),
                 group: PaletteGroup::Workflows,

@@ -359,8 +359,19 @@ describe("AppShell maintenance gating and auth retry", () => {
       expect(screen.getByText(/read-only session \(bridge_relay\)/i)).toBeTruthy();
     });
 
+    const primary = screen.getByRole("navigation", { name: "Primary" });
+    expect(Array.from(primary.querySelectorAll("a"), (a) => a.textContent)).toEqual([
+      "Inbox",
+      "Runs",
+      "Workflows",
+      "Delivery",
+      "Health",
+    ]);
+    expect(primary.querySelector("button")).toBeNull();
     const mobileNav = screen.getByRole("navigation", { name: "Mobile navigation" });
     expect(mobileNav.querySelector('a[href="/editor"]')).toBeTruthy();
+    expect(mobileNav.querySelector('a[href="/work?tab=queue"]')).toBeTruthy();
+    expect(mobileNav.querySelector("button")?.textContent).toBe("More");
 
     const switcher = await screen.findByLabelText("Active project");
     fireEvent.change(switcher, { target: { value: "payments-api" } });

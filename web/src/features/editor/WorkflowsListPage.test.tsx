@@ -23,7 +23,10 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function catalog(access: "read" | "run") {
+function catalog(
+  access: "read" | "run",
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+) {
   window.localStorage.setItem(
     "yunta.web.workspaceProject",
     JSON.stringify({ activeWorkspace: "team", activeProject: "api" }),
@@ -75,6 +78,12 @@ function catalog(access: "read" | "run") {
             description: "Run local checks",
             node_count: 2,
           },
+          {
+            name: "foreign",
+            place: { kind: "other_project", project: "private" },
+            description: "Private",
+            node_count: 1,
+          },
           { name: "tools/ship", place: { kind: "project" }, description: "Shared", node_count: 2 },
         ],
       } as never;
@@ -109,9 +118,7 @@ function catalog(access: "read" | "run") {
   render(
     <ThemeProvider>
       <ActiveProjectProvider>
-        <QueryClientProvider
-          client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
-        >
+        <QueryClientProvider client={client}>
           <RouterProvider router={router} />
         </QueryClientProvider>
       </ActiveProjectProvider>
@@ -146,6 +153,22 @@ describe("Workflow catalog", () => {
     expect(screen.queryByRole("region", { name: "Workflow preview" })).toBeNull();
     expect(screen.getByText(/Switch to the default project/)).toBeTruthy();
     expect(call).not.toHaveBeenCalledWith("workflow.get", { name: "tools/ship" });
+  });
+
+  it("only offers recent links for the same actor and accessible definitions in this project", async () => {
+    const client = new QueryClient();
+    client.setQueryData(
+      ["recentWorkflows", "alice", "team", "api"],
+      ["person:ship", "pack:tools/ship", "other:private:foreign", "other:api:deleted"],
+    );
+    client.setQueryData(["recentWorkflows", "bob", "team", "api"], ["other:api:ship"]);
+    catalog("read", client);
+    fireEvent.click(await screen.findByRole("button", { name: "Recent" }));
+    expect(
+      screen.getByRole("link", { name: "Open ship in Studio · Personal" }).getAttribute("href"),
+    ).toContain("place=person");
+    expect(screen.queryByRole("link", { name: "Open ship in Studio · Project" })).toBeNull();
+    expect(screen.queryByText(/tools\/ship|foreign|deleted/)).toBeNull();
   });
 
   it("checks a new workflow name against the project before opening a draft", async () => {

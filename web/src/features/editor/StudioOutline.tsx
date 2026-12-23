@@ -13,10 +13,12 @@ export function StudioOutline({
   name,
   place,
   search,
+  onOpen,
 }: {
   name: string;
   place: WorkflowPlace | undefined;
   search: { place?: string };
+  onOpen: () => void;
 }) {
   const source = useWorkflowSource(name, place);
   const engine = useQuery({
@@ -56,6 +58,7 @@ export function StudioOutline({
           to="/editor/$workflow"
           params={{ workflow: name }}
           search={search}
+          onClick={onOpen}
         >
           Open in Studio <ArrowUpRight size={14} />
         </Link>

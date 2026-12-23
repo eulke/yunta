@@ -1695,11 +1695,11 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
 
     store.update(&mut main_cx, |s, cx| {
         s.work_subtab = WorkSubtab::WorkItems;
-        s.open_factory_tab(FactorySection::Work);
+        s.open_factory_tab(FactorySection::Delivery);
         cx.notify();
     });
     connection.update(&mut main_cx, |c, cx| {
-        c.hydrate_factory_section(FactorySection::Work, cx);
+        c.hydrate_factory_section(FactorySection::Delivery, cx);
     });
     wait_until(
         &rt,
@@ -2097,7 +2097,7 @@ fn preview_mode_exercises_workspace_admin_work_inbox_and_initiatives(cx: &mut Te
 
     store.update(&mut main_cx, |s, cx| {
         s.work_subtab = WorkSubtab::Initiatives;
-        s.open_factory_tab(FactorySection::Work);
+        s.open_factory_tab(FactorySection::Delivery);
         cx.notify();
     });
     main_cx.run_until_parked();
@@ -2401,11 +2401,11 @@ fn work_item_detail_matches_page_by_exact_id_clears_stale_and_enforces_freshness
 
     store.update(&mut main_cx, |s, cx| {
         s.work_subtab = WorkSubtab::WorkItems;
-        s.open_factory_tab(FactorySection::Work);
+        s.open_factory_tab(FactorySection::Delivery);
         cx.notify();
     });
     connection.update(&mut main_cx, |c, cx| {
-        c.hydrate_factory_section(FactorySection::Work, cx);
+        c.hydrate_factory_section(FactorySection::Delivery, cx);
     });
 
     // 1. Multi-row Page<WorkItem> selects by exact id (never the unrelated first row).
@@ -3088,11 +3088,11 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
 
     store.update(&mut main_cx, |s, cx| {
         s.work_subtab = WorkSubtab::WorkItems;
-        s.open_factory_tab(FactorySection::Work);
+        s.open_factory_tab(FactorySection::Delivery);
         cx.notify();
     });
     connection.update(&mut main_cx, |c, cx| {
-        c.hydrate_factory_section(FactorySection::Work, cx);
+        c.hydrate_factory_section(FactorySection::Delivery, cx);
     });
     wait_until(
         &rt,

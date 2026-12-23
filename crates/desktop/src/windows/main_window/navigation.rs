@@ -10,17 +10,7 @@ use super::{MainWindow, STATUS_BAR_HEIGHT_PX, TITLEBAR_HEIGHT_PX};
 use crate::theme::{DesktopTheme, ThemeMode};
 use crate::views::components::{badge, icon_button, Icon};
 use crate::windows::tearoff::execute_canonical_tear_off;
-use crate::workspace::{
-    ConnectionState, DesktopStore, FactorySection, TabKind, WindowOrigin, WorkSubtab,
-};
-
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Destination {
-    Section(FactorySection),
-    AllRuns,
-    Delivery,
-    Studio,
-}
+use crate::workspace::{ConnectionState, DesktopStore, FactorySection, TabKind, WindowOrigin};
 
 fn key(key: &str, t: &DesktopTheme) -> Div {
     let modifier = if cfg!(target_os = "macos") {
@@ -40,16 +30,12 @@ fn key(key: &str, t: &DesktopTheme) -> Div {
         .child(format!("{modifier} {key}"))
 }
 
-fn selected_destination(store: &DesktopStore) -> Option<Destination> {
+fn selected_destination(store: &DesktopStore) -> Option<FactorySection> {
     match &store.active_session()?.active_tab()?.kind {
-        TabKind::Workflow { .. } => Some(Destination::Studio),
+        TabKind::Workflow { .. } => Some(FactorySection::Workflows),
         TabKind::FactoryView { section } => Some(match section {
-            FactorySection::Work if store.work_subtab == WorkSubtab::Runs => Destination::AllRuns,
-            FactorySection::Work => Destination::Delivery,
-            FactorySection::Packs | FactorySection::Migrations => {
-                Destination::Section(FactorySection::Providers)
-            }
-            sec => Destination::Section(*sec),
+            FactorySection::Packs | FactorySection::Migrations => FactorySection::Providers,
+            sec => *sec,
         }),
         _ => None,
     }
@@ -58,7 +44,7 @@ fn selected_destination(store: &DesktopStore) -> Option<Destination> {
 impl MainWindow {
     pub(super) fn navigate(
         &mut self,
-        dest: Destination,
+        dest: FactorySection,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -74,43 +60,16 @@ impl MainWindow {
             s.daemon_popover_open = false;
             cx.notify();
         });
-        if dest == Destination::Section(FactorySection::Inbox) {
+        if dest == FactorySection::Inbox {
             self.show_inbox(None, window, cx);
             return;
         }
         window.focus(&self.focus, cx);
         self.store.update(cx, |s, cx| {
-            match dest {
-                Destination::Section(sec) => s.open_factory_tab(sec),
-                Destination::AllRuns => {
-                    s.work_subtab = WorkSubtab::Runs;
-                    s.work_status_filter = None;
-                    s.open_factory_tab(FactorySection::Work);
-                }
-                Destination::Delivery => {
-                    if s.work_subtab == WorkSubtab::Runs {
-                        s.work_subtab = WorkSubtab::MergeQueue;
-                    }
-                    s.open_factory_tab(FactorySection::Work);
-                }
-                Destination::Studio => {
-                    let current = s
-                        .active_run()
-                        .and_then(|r| s.workflows.iter().find(|wf| wf.name == r.workflow));
-                    let target = current.or_else(|| {
-                        if s.workflows.len() == 1 {
-                            s.workflows.first()
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(wf) = target {
-                        s.open_workflow_tab(wf.name.clone());
-                    } else {
-                        s.open_factory_tab(FactorySection::Workflows);
-                    }
-                }
+            if dest == FactorySection::Runs {
+                s.work_status_filter = None;
             }
+            s.open_factory_tab(dest);
             cx.notify();
         });
         self.connection
@@ -119,7 +78,7 @@ impl MainWindow {
 
     pub(super) fn nav_button(
         &self,
-        dest: Destination,
+        dest: FactorySection,
         icon: Icon,
         label: &'static str,
         cx: &Context<Self>,
@@ -127,8 +86,8 @@ impl MainWindow {
         let s = self.store.read(cx);
         let t = &s.theme;
         let active = selected_destination(s) == Some(dest);
-        let new_run = dest == Destination::Section(FactorySection::StartRun);
-        let pending = if dest == Destination::Section(FactorySection::Inbox) {
+        let new_run = dest == FactorySection::StartRun;
+        let pending = if dest == FactorySection::Inbox {
             s.pending_decision_count()
         } else {
             0
@@ -222,6 +181,7 @@ impl MainWindow {
         let compact = width / t.zoom < 850.;
         let narrow = width / t.zoom < 600.;
         let shown = s.left_dock_open && !self.focus_mode;
+        let show_shortcuts = !shown || self.explorer;
         let inset = if cfg!(target_os = "macos") {
             px(69.)
         } else {
@@ -234,16 +194,27 @@ impl MainWindow {
             .items_center()
             .justify_end()
             .gap(t.scaled(8.))
-            .when(!shown && s.can_open_start_form(), |r| {
+            .when(show_shortcuts && s.can_open_start_form(), |r| {
                 r.child(
-                    icon_button("titlebar-new", "New run", Icon::Plus, false, t).on_click(
+                    icon_button(
+                        "titlebar-new",
+                        if s.start_correction.is_some() {
+                            "Continue correction"
+                        } else {
+                            "New run"
+                        },
+                        Icon::Plus,
+                        false,
+                        t,
+                    )
+                    .on_click(
                         cx.listener(|this, _, w, cx| {
-                            this.navigate(Destination::Section(FactorySection::StartRun), w, cx)
+                            this.navigate(FactorySection::StartRun, w, cx)
                         }),
                     ),
                 )
             })
-            .when(!shown, |r| {
+            .when(show_shortcuts, |r| {
                 r.child(
                     icon_button(
                         "titlebar-inbox",
@@ -252,9 +223,9 @@ impl MainWindow {
                         s.pending_decision_count() > 0,
                         t,
                     )
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.navigate(Destination::Section(FactorySection::Inbox), w, cx)
-                    })),
+                    .on_click(
+                        cx.listener(|this, _, w, cx| this.navigate(FactorySection::Inbox, w, cx)),
+                    ),
                 )
             })
             .when(!narrow, |r| {
@@ -300,11 +271,11 @@ impl MainWindow {
                     })),
                 )
             })
-            .when(!narrow, |r| {
+            .when(show_shortcuts && !narrow, |r| {
                 r.child(
                     icon_button("titlebar-settings", "Settings", Icon::Settings, false, t)
                         .on_click(cx.listener(|this, _, w, cx| {
-                            this.navigate(Destination::Section(FactorySection::Settings), w, cx)
+                            this.navigate(FactorySection::Settings, w, cx)
                         })),
                 )
             });
@@ -409,7 +380,7 @@ impl MainWindow {
         let zoom = t.zoom_percent_label();
         let active = s.active_run();
         let current = s.active_session().and_then(|session| session.active_tab());
-        let inbox = selected_destination(s) == Some(Destination::Section(FactorySection::Inbox));
+        let inbox = selected_destination(s) == Some(FactorySection::Inbox);
         let file = current.is_some_and(|tab| matches!(tab.kind, TabKind::File { .. }));
         let bar = div()
             .flex()

@@ -1,7 +1,8 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import "./studio.css";
 import { ArrowUpRight, Plus, Search, Workflow } from "lucide-react";
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useRef, useState } from "react";
 import {
   EmptyState,
   ErrorBanner,
@@ -9,61 +10,64 @@ import {
   MaintenanceNotice,
 } from "../../components/StateNotice";
 import { Button, ModalDialog } from "../../components/ui";
-import { useActiveProject } from "../../lib/project";
 import { hasMinimumRole } from "../../protocol/client";
-import type { WorkflowPlace } from "../../protocol/generated";
-import { useMaintenanceState, useWorkflows, useWorkspaceAccess } from "../../protocol/queries";
+import { useWorkflowCatalog } from "./workflowCatalog";
 
 const StudioOutline = lazy(() =>
   import("./StudioOutline").then((m) => ({ default: m.StudioOutline })),
 );
 
-function encodePlaceParam(place: WorkflowPlace): string {
-  if (place.kind === "other_project") return `other:${place.project}`;
-  return place.kind;
-}
+type View = { query: string; filter: string; current: string };
 
 export function WorkflowsListPage() {
+  const catalog = useWorkflowCatalog();
+  return <Catalog key={JSON.stringify(catalog.scope)} catalog={catalog} />;
+}
+
+function Catalog({ catalog }: { catalog: ReturnType<typeof useWorkflowCatalog> }) {
   const navigate = useNavigate();
-  const { activeProject: project } = useActiveProject();
-  const activeProject = project === "default" ? null : project;
-  const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
-  const workflowsQuery = useWorkflows(workspaceReady, project);
-  const workflows = workflowsQuery.data?.items ?? [];
-  const access = useWorkspaceAccess(workspaceReady);
+  const client = useQueryClient();
+  const {
+    activeProject,
+    initQuery,
+    maintenanceReason,
+    workflowsQuery,
+    access,
+    unavailable,
+    items,
+    recentItems,
+    scope,
+  } = catalog;
+  const viewKey = ["workflowCatalogView", ...scope];
+  const [previous] = useState(() => client.getQueryData<View>(viewKey));
+  const returnTo = useRef(previous?.current);
   const canCreate =
-    access.canStart && hasMinimumRole(initQuery.data?.role, "runner") && !maintenanceReason;
+    workflowsQuery.isSuccess &&
+    !unavailable &&
+    access.canStart &&
+    hasMinimumRole(initQuery.data?.role, "runner") &&
+    !maintenanceReason;
 
   const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState("");
 
-  const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState("All");
-  const [current, setCurrent] = useState("");
-  const items = workflows.map((wf) => {
-    const pack = wf.name.includes("/");
-    const place = pack
-      ? undefined
-      : wf.place.kind === "project" && activeProject
-        ? { kind: "other_project" as const, project: activeProject }
-        : wf.place;
-    const key = place ? encodePlaceParam(place) : "pack";
-    const group = pack ? "Pack" : place?.kind === "person" ? "Personal" : "Project";
-    return {
-      ...wf,
-      place,
-      group,
-      id: `${key}:${wf.name}`,
-      search: place ? { place: key } : {},
-      unavailable: pack && !!activeProject,
-    };
-  });
-  const groups = ["All", ...new Set(items.map((item) => item.group))];
-  const shown = items.filter(
+  const [query, setQuery] = useState(previous?.query ?? "");
+  const [filter, setFilter] = useState(previous?.filter ?? "All");
+  const [current, setCurrent] = useState(previous?.current ?? "");
+  const groups = [
+    "All",
+    ...(recentItems.length ? ["Recent"] : []),
+    ...new Set(items.map((wf) => wf.group)),
+  ];
+  const source = groups.includes(filter) ? filter : "All";
+  const shown = (source === "Recent" ? recentItems : items).filter(
     (wf) =>
-      (filter === "All" || wf.group === filter) &&
+      (source === "All" || source === "Recent" || wf.group === source) &&
       `${wf.name} ${wf.description}`.toLowerCase().includes(query.trim().toLowerCase()),
   );
+  const remember = (id: string) => {
+    client.setQueryData<View>(viewKey, { query, filter: source, current: id });
+  };
   const selected =
     shown.find((wf) => wf.id === current && !wf.unavailable) ?? shown.find((wf) => !wf.unavailable);
   const cleaned = newName.trim();
@@ -89,8 +93,13 @@ export function WorkflowsListPage() {
         <MaintenanceNotice reason={maintenanceReason} />
       ) : workflowsQuery.isError ? (
         <ErrorBanner error={workflowsQuery.error} onRetry={() => void workflowsQuery.refetch()} />
-      ) : workflowsQuery.isLoading ? (
+      ) : access.isLoading || workflowsQuery.isLoading ? (
         <LoadingSkeleton rows={3} label="Loading workflows" />
+      ) : unavailable ? (
+        <EmptyState
+          title="Workflow catalog unavailable"
+          description="Choose a workspace and project you can access."
+        />
       ) : !items.length ? (
         <EmptyState
           title="No workflows found"
@@ -108,7 +117,7 @@ export function WorkflowsListPage() {
                 <button
                   key={group}
                   type="button"
-                  aria-pressed={filter === group}
+                  aria-pressed={source === group}
                   onClick={() => setFilter(group)}
                 >
                   {group}
@@ -134,6 +143,13 @@ export function WorkflowsListPage() {
                     type="button"
                     aria-pressed={selected?.id === wf.id}
                     disabled={wf.unavailable}
+                    ref={(row) => {
+                      if (row && !row.disabled && returnTo.current === wf.id) {
+                        returnTo.current = undefined;
+                        row.focus({ preventScroll: true });
+                        row.scrollIntoView?.({ block: "nearest" });
+                      }
+                    }}
                     onClick={() => setCurrent(wf.id)}
                   >
                     <span>
@@ -157,6 +173,7 @@ export function WorkflowsListPage() {
                       to="/editor/$workflow"
                       params={{ workflow: wf.name }}
                       search={wf.search}
+                      onClick={() => remember(wf.id)}
                     >
                       <ArrowUpRight size={16} />
                     </Link>
@@ -171,6 +188,7 @@ export function WorkflowsListPage() {
                   name={selected.name}
                   place={selected.place}
                   search={selected.search}
+                  onOpen={() => remember(selected.id)}
                 />
               </Suspense>
             )}
@@ -201,6 +219,7 @@ export function WorkflowsListPage() {
           onSubmit={(e) => {
             e.preventDefault();
             if (!cleaned || error || !canCreate) return;
+            remember(selected?.id ?? "");
             setCreateOpen(false);
             setNewName("");
             void navigate({

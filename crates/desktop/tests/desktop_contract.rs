@@ -847,7 +847,7 @@ async fn gpui_plan_review_canvas_and_all_six_factory_views_render_and_enforce_co
 
     // Exercise Work subtabs, Health Table toggle + PolicyOff, and Cmd+, Settings 3-scope diff preview.
     store.update(&mut main_cx, |s, cx| {
-        s.open_factory_tab(FactorySection::Work);
+        s.open_factory_tab(FactorySection::Delivery);
         s.work_subtab = WorkSubtab::MergeQueue;
         cx.notify();
     });
@@ -7829,12 +7829,138 @@ fn receipt_verification_cannot_move_to_another_delivery() {
     ));
 }
 
+/// A new workflow appears among runnable definitions on save. A trip to Runs keeps the active delivery tab.
+/// Reached by: `crates/desktop/src/windows/main_window.rs`, `crates/desktop/src/windows/main_window/navigation.rs`, `crates/desktop/src/workspace.rs`, `crates/desktop/src/views/factory_views.rs`, `crates/desktop/src/views/canvas.rs`, `crates/desktop/src/connection.rs`
+#[gpui::test]
+fn navigation_keeps_workflows_and_delivery_distinct(cx: &mut TestAppContext) {
+    use yunta_desktop::workspace::{FactorySection, TabKind, WorkSubtab};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (store, connection) = cx.update(|cx| {
+        cx.bind_keys(build_keybindings());
+        let preview = DaemonTarget::OfflinePreview.to_option();
+        let mut state = DesktopStore::new(preview.clone(), vec![preview], Default::default(), None);
+        state.open_inbox();
+        state.inbox.return_to = None;
+        let store = cx.new(|_| state);
+        let connection = cx.new(|cx| {
+            DaemonConnection::new(
+                Arc::new(StubTransport),
+                rt.handle().clone(),
+                store.clone(),
+                cx,
+            )
+        });
+        (store, connection)
+    });
+    let main = cx.add_window(|window, cx| {
+        let view = MainWindow::new(store.clone(), connection.clone(), window, cx);
+        window.focus(&gpui::Focusable::focus_handle(&view, cx), cx);
+        view
+    });
+    let mut ui = VisualTestContext::from_window(main.into(), cx);
+    ui.run_until_parked();
+    let click = |ui: &mut VisualTestContext, selector: &'static str| {
+        let bounds = ui
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("Missing {selector}"));
+        ui.simulate_click(bounds.center(), gpui::Modifiers::none());
+        ui.run_until_parked();
+    };
+    assert!(ui.debug_bounds("nav-workflow-studio").is_none());
+    click(&mut ui, "nav-workflows");
+    click(&mut ui, "workflow-catalog-fragua");
+    store.read_with(&ui, |s, _| {
+        assert!(
+            matches!(&s.active_session().unwrap().active_tab().unwrap().kind,
+            TabKind::Workflow {name} if name=="fragua")
+        );
+    });
+    click(&mut ui, "workflow-back");
+    store.read_with(&ui, |s, _| {
+        assert!(matches!(
+            s.active_session().unwrap().active_tab().unwrap().kind,
+            TabKind::FactoryView {
+                section: FactorySection::Workflows
+            }
+        ));
+    });
+    click(&mut ui, "new-workflow");
+    ui.simulate_input("release-check");
+    ui.run_until_parked();
+    click(&mut ui, "create-workflow");
+    store.read_with(&ui, |s, _| {
+        let draft = &s.workflow_editors["release-check"];
+        assert!(draft.is_dirty() && draft.revision.is_none());
+        assert!(draft.check_view.as_ref().is_some_and(|check| check.ok));
+        assert!(!s.workflows.iter().any(|wf| wf.name == "release-check"));
+    });
+    click(&mut ui, "workflow-back");
+    click(&mut ui, "workflow-search");
+    ui.simulate_input("release");
+    ui.run_until_parked();
+    assert!(ui.debug_bounds("workflow-catalog-fragua").is_none());
+    click(&mut ui, "workflow-catalog-release-check");
+    click(&mut ui, "wf-save-btn");
+    store.read_with(&ui, |s, _| {
+        assert!(!s.workflow_editors["release-check"].is_dirty());
+        assert!(s.workflows.iter().any(|wf| wf.name == "release-check"));
+    });
+    click(&mut ui, "workflow-back");
+    store.update(&mut ui, |s, cx| {
+        s.connected_role = Some(yunta_protocol::methods::Role::Viewer);
+        cx.notify();
+    });
+    ui.run_until_parked();
+    assert!(ui.debug_bounds("new-workflow").is_none());
+    click(&mut ui, "nav-delivery");
+    click(&mut ui, "work-subtab-initiatives");
+    assert!(ui.debug_bounds("work-subtab-runs").is_none());
+    click(&mut ui, "nav-runs");
+    assert!(ui.debug_bounds("work-subtab-initiatives").is_none());
+    assert!(ui.debug_bounds("work-open-start-run-btn").is_none());
+    store.update(&mut ui, |s, cx| {
+        s.connected_role = Some(yunta_protocol::methods::Role::Admin);
+        cx.notify();
+    });
+    ui.run_until_parked();
+    assert!(ui.debug_bounds("nav-new-run").is_some());
+    assert!(ui.debug_bounds("nav-settings").is_some());
+    assert!(ui.debug_bounds("titlebar-new").is_none());
+    assert!(ui.debug_bounds("titlebar-settings").is_none());
+    assert!(ui.debug_bounds("work-open-start-run-btn").is_none());
+    store.update(&mut ui, |s, cx| {
+        s.left_dock_open = false;
+        cx.notify();
+    });
+    ui.run_until_parked();
+    assert!(ui.debug_bounds("nav-new-run").is_none());
+    assert!(ui.debug_bounds("titlebar-new").is_some());
+    assert!(ui.debug_bounds("titlebar-settings").is_some());
+    assert!(ui.debug_bounds("work-open-start-run-btn").is_none());
+    store.update(&mut ui, |s, cx| {
+        s.left_dock_open = true;
+        cx.notify();
+    });
+    ui.run_until_parked();
+    click(&mut ui, "nav-delivery");
+    store.read_with(&ui, |s, _| {
+        assert_eq!(s.work_subtab, WorkSubtab::Initiatives);
+        let session = s.active_session().unwrap();
+        assert_eq!(session.active_tab().unwrap().title, "Delivery");
+        assert!(session.open_tabs.iter().any(|t| t.title == "Runs"));
+        assert!(session.open_tabs.iter().any(|t| t.title == "fragua.yaml"));
+    });
+}
+
 /// Reading the Inbox never acknowledges evidence. A link opens only its own review,
 /// and a private draft stays scoped when another decision or a global tab takes focus.
 /// Reached by: `crates/desktop/src/views/inbox.rs`, `crates/desktop/src/views/diff_and_plan.rs`, `crates/desktop/src/windows/main_window.rs`, `crates/desktop/src/windows/main_window/navigation.rs`, `crates/desktop/src/workspace.rs`
 #[gpui::test]
 fn inbox_links_and_open_runs_restore_the_right_review_and_unsent_passage(cx: &mut TestAppContext) {
-    use yunta_desktop::workspace::{FactorySection, TabKind, WorkSubtab};
+    use yunta_desktop::workspace::{FactorySection, TabKind};
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -7898,11 +8024,10 @@ fn inbox_links_and_open_runs_restore_the_right_review_and_unsent_passage(cx: &mu
     });
     click(&mut ui, "nav-runs");
     store.read_with(&ui, |s, _| {
-        assert_eq!(s.work_subtab, WorkSubtab::Runs);
         assert!(matches!(
             s.active_session().unwrap().active_tab().unwrap().kind,
             TabKind::FactoryView {
-                section: FactorySection::Work
+                section: FactorySection::Runs
             }
         ));
     });

@@ -5,7 +5,6 @@
 
 mod navigation;
 use crate::views::components::{run_identity, Icon};
-use navigation::Destination;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -164,6 +163,8 @@ pub struct MainWindow {
     split_workflow_canvas: Entity<WorkflowCanvasView>,
     split_factory_view: Entity<FactoryWorkspaceView>,
     files_scroll: UniformListScrollHandle,
+    tab_scroll: gpui::ScrollHandle,
+    revealed_tab: Option<(String, usize, gpui::Pixels)>,
     interrupted_focus: Option<FocusHandle>,
     reviews: std::collections::BTreeMap<String, Entity<PlanReviewView>>,
     focus: FocusHandle,
@@ -424,6 +425,8 @@ impl MainWindow {
             split_workflow_canvas,
             split_factory_view,
             files_scroll: UniformListScrollHandle::new(),
+            tab_scroll: gpui::ScrollHandle::new(),
+            revealed_tab: None,
             interrupted_focus: None,
             reviews: Default::default(),
             focus: cx.focus_handle(),
@@ -1550,7 +1553,6 @@ impl MainWindow {
                 )
                 .into_any_element();
         }
-        let section = Destination::Section;
         let mut nav = div()
             .id("left-sessions-scroll")
             .track_focus(&self.sessions_focus)
@@ -1563,46 +1565,25 @@ impl MainWindow {
             .px(theme.scaled(10.))
             .py(theme.scaled(12.));
         if s.can_open_start_form() {
-            nav = nav.child(self.nav_button(
-                section(FactorySection::StartRun),
-                Icon::Plus,
-                "New run",
-                cx,
-            ));
+            nav = nav.child(self.nav_button(FactorySection::StartRun, Icon::Plus, "New run", cx));
         }
         nav = nav
-            .child(self.nav_button(section(FactorySection::Inbox), Icon::Inbox, "Inbox", cx))
-            .child(self.nav_button(Destination::AllRuns, Icon::Layers, "Runs", cx))
-            .child(self.nav_button(
-                section(FactorySection::Workflows),
-                Icon::Workflow,
-                "Workflows",
-                cx,
-            ))
-            .child(self.nav_button(Destination::Delivery, Icon::Delivery, "Delivery", cx))
-            .child(self.nav_button(
-                section(FactorySection::Knowledge),
-                Icon::Book,
-                "Knowledge",
-                cx,
-            ))
-            .child(self.nav_button(Destination::Studio, Icon::Studio, "Workflow Studio", cx))
+            .child(self.nav_button(FactorySection::Inbox, Icon::Inbox, "Inbox", cx))
+            .child(self.nav_button(FactorySection::Runs, Icon::Layers, "Runs", cx))
+            .child(self.nav_button(FactorySection::Workflows, Icon::Workflow, "Workflows", cx))
+            .child(self.nav_button(FactorySection::Delivery, Icon::Delivery, "Delivery", cx))
+            .child(self.nav_button(FactorySection::Knowledge, Icon::Book, "Knowledge", cx))
             .when(show_picker, |nav| {
                 nav.child(
-                    self.nav_button(
-                        section(FactorySection::Workspaces),
-                        Icon::Folder,
-                        "Workspaces",
-                        cx,
-                    )
-                    .when(active.is_some(), |btn| {
-                        btn.child(
-                            div()
-                                .truncate()
-                                .text_size(theme.scaled(11.))
-                                .child(picker_label),
-                        )
-                    }),
+                    self.nav_button(FactorySection::Workspaces, Icon::Folder, "Workspaces", cx)
+                        .when(active.is_some(), |btn| {
+                            btn.child(
+                                div()
+                                    .truncate()
+                                    .text_size(theme.scaled(11.))
+                                    .child(picker_label),
+                            )
+                        }),
                 )
             })
             .when(has_open_runs, |nav| {
@@ -1639,19 +1620,9 @@ impl MainWindow {
                         cx.notify();
                     })),
             )
-            .child(self.nav_button(section(FactorySection::Health), Icon::Health, "Health", cx))
-            .child(self.nav_button(
-                section(FactorySection::Providers),
-                Icon::System,
-                "System",
-                cx,
-            ))
-            .child(self.nav_button(
-                section(FactorySection::Settings),
-                Icon::Settings,
-                "Settings",
-                cx,
-            ));
+            .child(self.nav_button(FactorySection::Health, Icon::Health, "Health", cx))
+            .child(self.nav_button(FactorySection::Providers, Icon::System, "System", cx))
+            .child(self.nav_button(FactorySection::Settings, Icon::Settings, "Settings", cx));
         dock.child(nav).into_any_element()
     }
 
@@ -1701,18 +1672,38 @@ impl MainWindow {
             .border_b_1()
             .border_color(theme.border_subtle());
 
+        // Reveal the selected tab on navigation or resize. Background updates
+        // leave a reader free to scroll through the other open tabs.
+        let reveal = tabs.get(active_tab_idx).map(|tab| {
+            (
+                tab.id.clone(),
+                active_tab_idx,
+                self.tab_scroll.bounds().size.width,
+            )
+        });
+        if self.revealed_tab != reveal {
+            self.tab_scroll.scroll_to_item(active_tab_idx);
+            self.revealed_tab = reveal;
+        }
         let mut left_tabs = div()
+            .id("center-tabs")
             .flex()
+            .flex_1()
+            .min_w_0()
             .flex_row()
             .items_center()
             .h_full()
-            .overflow_hidden();
+            .overflow_x_scroll()
+            .track_scroll(&self.tab_scroll);
         for (idx, tab) in tabs.iter().enumerate() {
             let is_active = idx == active_tab_idx;
             let tab_id_select = tab.id.clone();
             left_tabs = left_tabs.child(
                 div()
                     .id(SharedString::from(format!("center-tab-{}", tab.id)))
+                    .debug_selector(|| format!("center-tab-{}", tab.id))
+                    .flex_shrink_0()
+                    .max_w(theme.scaled(240.))
                     .relative()
                     .cursor_pointer()
                     .flex()
@@ -1756,6 +1747,8 @@ impl MainWindow {
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(theme.scaled(12.5))
                             .text_color(if is_active && is_focused_pane {
                                 theme.ink_primary()
@@ -1787,6 +1780,7 @@ impl MainWindow {
 
         let torn_off_count = self.store.read(cx).torn_off_tabs.len();
         let pane_controls = div()
+            .flex_shrink_0()
             .flex()
             .flex_row()
             .items_center()
@@ -1868,6 +1862,10 @@ impl MainWindow {
         tab_strip = tab_strip.child(left_tabs).child(pane_controls);
 
         let active_tab = tabs.get(active_tab_idx).cloned();
+        let workflow = matches!(
+            active_tab.as_ref().map(|tab| &tab.kind),
+            Some(TabKind::Workflow { .. })
+        );
         let breadcrumb_text = active_tab
             .as_ref()
             .map(|t| match &t.kind {
@@ -1876,7 +1874,7 @@ impl MainWindow {
                     format!("r/{} > {}", run_id.short_id(), t.title)
                 }
                 TabKind::Session { run_id } => format!("r/{} > Session", run_id.short_id()),
-                TabKind::Workflow { name } => format!("workflows > {name}.yaml"),
+                TabKind::Workflow { .. } => "/ Workflow Studio".to_string(),
                 TabKind::FactoryView { section } => {
                     format!("workstation > {}", section.label())
                 }
@@ -1895,12 +1893,41 @@ impl MainWindow {
             .border_color(theme.border_subtle())
             .child(
                 div()
-                    .font_family(mono_font_family())
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(theme.scaled(6.))
                     .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                     .text_color(theme.ink_muted())
-                    .child(SharedString::from(breadcrumb_text)),
+                    .when(workflow, |row| {
+                        row.child(
+                            div()
+                                .id("workflow-back")
+                                .role(gpui::Role::Button)
+                                .aria_label("Back to workflows")
+                                .debug_selector(|| "workflow-back".to_string())
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .text_color(theme.tone_accent_fg())
+                                .hover(|s| s.underline())
+                                .child("← Workflows")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.navigate(FactorySection::Workflows, window, cx)
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono_font_family())
+                            .child(SharedString::from(breadcrumb_text)),
+                    ),
             )
-            .child(if is_remote {
+            .child(if workflow {
+                div().into_any_element()
+            } else if is_remote {
                 div()
                     .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                     .text_color(theme.ink_muted())
@@ -2321,7 +2348,7 @@ impl MainWindow {
                 .when(!self.focus_mode && (!inbox || split_tab.is_some()), |col| {
                     col.child(tab_strip)
                 })
-                .when(file, |col| col.child(breadcrumb))
+                .when(file || workflow, |col| col.child(breadcrumb))
                 .child(editor_area);
         }
 
@@ -2549,12 +2576,7 @@ impl MainWindow {
                             }
                         )),
                 )
-                .child(self.nav_button(
-                    Destination::Section(FactorySection::Workspaces),
-                    Icon::Folder,
-                    "Workspaces",
-                    cx,
-                ));
+                .child(self.nav_button(FactorySection::Workspaces, Icon::Folder, "Workspaces", cx));
 
             for d in daemons {
                 let is_cur = d.id == active_id;

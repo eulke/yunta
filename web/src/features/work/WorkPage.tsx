@@ -21,6 +21,7 @@ import {
 import { ContextMenu, DropdownMenu } from "radix-ui";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
+import { deliveryTabs } from "../../components/Navigation";
 import { RunAction, RunTabs, rowAction } from "../../components/RunAction";
 import { RunTarget } from "../../components/RunTarget";
 import {
@@ -69,7 +70,7 @@ const LazyStartRunDialog = lazy(async () => {
   return { default: mod.StartRunDialog };
 });
 
-export type WorkTab = "runs" | "items" | "queue" | "initiatives";
+export type WorkTab = "runs" | (typeof deliveryTabs)[number][0];
 export type RunStatusFilter = "active" | "waiting" | "running" | "stopped" | "finished" | "all";
 
 export interface WorkSearchParams {
@@ -250,7 +251,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-[1.875rem] font-semibold tracking-tight text-ink-primary">
-            {tab === "runs" ? "Runs" : tab === "items" ? "Work items" : "Delivery"}
+            {tab === "runs" ? "Runs" : "Delivery"}
           </h1>
           <p className="mt-1 text-label text-ink-muted [overflow-wrap:anywhere]">
             {activeWorkspace ? `${activeWorkspace} / ` : ""}
@@ -295,7 +296,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
               </DropdownMenu.Portal>
             </DropdownMenu.Root>
           ) : null}
-          {!maintenanceReason && canRun ? (
+          {tab === "runs" && !maintenanceReason && canRun ? (
             <Button variant="primary" onClick={() => setStartOpen(true)}>
               <Plus className="size-4" /> New run
             </Button>
@@ -303,22 +304,26 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
         </div>
       </div>
 
-      <div className="mt-4">
-        <RunTabs
-          name="Work sections"
-          tabs={
-            [
-              ["runs", "Runs"],
-              ["items", "Work items"],
-              ["queue", "Merge Queue"],
-              ["initiatives", "Initiatives"],
-            ] as const
-          }
-          active={tab}
-          select={(key) => updateSearch({ tab: key })}
-        />
-      </div>
-      <div id="run-panel" className="mt-4" role="tabpanel" aria-labelledby={`run-tab-${tab}`}>
+      {tab !== "runs" && (
+        <div className="mt-4">
+          <RunTabs
+            name="Delivery"
+            tabs={deliveryTabs}
+            active={tab}
+            select={(key) => updateSearch({ tab: key })}
+          />
+        </div>
+      )}
+      <div
+        className="mt-4"
+        {...(tab === "runs"
+          ? {}
+          : {
+              id: "run-panel",
+              role: "tabpanel",
+              "aria-labelledby": `run-tab-${tab}`,
+            })}
+      >
         {maintenanceReason ? (
           <MaintenanceNotice reason={maintenanceReason} />
         ) : tab === "items" ? (

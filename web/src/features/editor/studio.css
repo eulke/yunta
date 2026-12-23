@@ -101,10 +101,12 @@
 }
 .studio-back {
   color: var(--s-ink-muted);
-  display: grid;
-  place-items: center;
-  height: 30px;
-  width: 22px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+  font-size: 13px;
+  font-weight: 500;
 }
 .studio-back:hover {
   color: var(--s-tone-accent-fg);

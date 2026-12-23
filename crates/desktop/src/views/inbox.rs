@@ -20,7 +20,7 @@ use crate::inbox::{attempt_summary, stop_summary, Case, Group, InboxTarget, Rece
 use crate::theme::DesktopTheme;
 use crate::workspace::{
     role_label, short_decision_id, DesktopStore, FactorySection, PlanPlace, StatusNotice,
-    WindowOrigin, WorkSubtab,
+    WindowOrigin,
 };
 
 #[derive(Default)]
@@ -104,8 +104,7 @@ impl Desk<'_> {
         let conn = self.connection.clone();
         move |_, _, cx| {
             store.update(cx, |s, cx| {
-                if section == FactorySection::Work {
-                    s.work_subtab = WorkSubtab::Runs;
+                if section == FactorySection::Runs {
                     s.work_status_filter = None;
                 }
                 s.open_factory_tab(section);
@@ -870,7 +869,7 @@ pub(crate) fn render(
                         .when(case.group == Group::Review, |row| {
                             row.child(
                                 desk.link("inbox-all-runs", "Runs")
-                                    .on_click(desk.open_section(FactorySection::Work)),
+                                    .on_click(desk.open_section(FactorySection::Runs)),
                             )
                         }),
                 );
@@ -910,7 +909,7 @@ pub(crate) fn render(
     if !cases.iter().any(|c| c.group == Group::Review) && !cases.is_empty() {
         main = main.child(
             desk.link("inbox-all-runs", "Runs")
-                .on_click(desk.open_section(FactorySection::Work)),
+                .on_click(desk.open_section(FactorySection::Runs)),
         );
     }
     page = page.child(

@@ -90,7 +90,7 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
       await page.reload();
       await expect(page.getByRole("button", { name: "Workspaces, active Shop" })).toBeVisible();
       await expect(project).toHaveValue("frontend");
-      await page.getByRole("link", { name: "Runs", exact: true }).click();
+      await page.getByRole("link", { name: "Delivery", exact: true }).click();
       await page.getByRole("tab", { name: "Work items" }).click();
       await page.getByRole("button", { name: "New work item" }).click();
       const request = page.getByRole("dialog", { name: "New work item" });
@@ -104,7 +104,7 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
       const itemReview = page.getByRole("dialog", { name: "Review work item" });
       await expect(itemReview.getByText("frontend", { exact: true })).toBeVisible();
       await itemReview.getByRole("button", { name: "Cancel" }).click();
-      await page.getByRole("tab", { name: "Runs", exact: true }).click();
+      await page.getByRole("link", { name: "Runs", exact: true }).click();
       await page.getByRole("button", { name: "New run" }).click();
       const review = page.getByRole("dialog", { name: "Start a run" });
       await expect(review.getByText("frontend", { exact: true })).toBeVisible();

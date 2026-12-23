@@ -11,11 +11,15 @@ yunta open <run-id>
 
 The first visit to an empty local Inbox offers three starting points. **Try an example** previews the file check and shows the commands to run it in a terminal. **My repository** opens the workflow picker and checks setup. **Join a team** helps you check the connected identity and project. Reopen the guide with **Getting started**.
 
-**Inbox** puts the current review first. Its progress strip follows the workflow. Choose **What changed** to inspect the patch or select an open finding. In a narrow window, the shortcuts and recent receipts follow the work. The bottom bar switches between Inbox, Runs, Workflows, Health and More.
+**Inbox** puts the current review first. Its progress strip follows the workflow. Choose **What changed** to inspect the patch or select an open finding. In a narrow window, the shortcuts and recent receipts follow the work.
 
-Choose **Studio** in the header or **Workflow Studio** in Inbox to pick a personal or project workflow. **Workflows** lists installed packs and local definitions. In **More → Settings**, expand **Connection and access** to check the account or **Appearance & preferences** to change the theme. Configuration stays separate by scope. **Knowledge** shows sources in the selected project and highlights the most recent open learning draft for a listed source.
+The bottom bar opens **Inbox**, **Runs**, **Workflows**, **Delivery** and **More**. Choose **More → Health** for trends. When a decision or Studio fills the screen, **More** in the header holds the main destinations. On a wide screen, the header keeps all five sections visible, including **Health**.
 
-Use the header to [create a workspace](workspace-and-knowledge.md), change its projects, or switch to another product. Choose **More → Workspace** (or **Overview** inside the workspace picker) to open the workspace hub for the active product:
+Use **Workflows** to browse installed packs and local definitions, create a workflow or open a definition in Studio. Use **Runs** to follow executions and **Delivery** to manage the merge queue, requests and initiatives.
+
+In **More → Settings**, expand **Connection and access** to check the account or **Appearance & preferences** to change the theme. Configuration stays separate by scope. **Knowledge** shows sources in the selected project and highlights the most recent open learning draft for a listed source.
+
+Use the header to [create a workspace](workspace-and-knowledge.md), change its projects, or switch to another product. Choose **More → Workspace overview** (or **Overview** inside the workspace picker) to open the workspace hub for the active product:
 
 - **Overview & Projects:** Inspect the linked organization, delegated workspace administrators, team project ownership (for visibility only; effective access comes from workspace grants), your effective project access (`read`, `run`, or `approve`), and installed workflows per project with links to Workflow Studio.
 - **Knowledge & Members:** Review attached knowledge sources (with a link to **Knowledge** for search and learning proposals), delegated workspace administrators, and project grants for users, teams (`team:<id>`), and identity groups (`group:<name>`). Delegated workspace administrators update only members and Slack channels; they cannot elevate their own access, view or edit automations, or remove the workspace.
@@ -23,8 +27,8 @@ Use the header to [create a workspace](workspace-and-knowledge.md), change its p
 - **Organizations & Teams:** Open **Settings → Organization** (or **Organizations & teams** in the workspace picker) to manage [organizations and teams](organizations.md). Solo and local use does not require them. Unscoped server administrators create or remove organizations and assign registered projects. Saving the first organization or workspace activates workspace project grants server-wide while the server-wide signed policy stays in effect. Organization owners update their organization's name and owners and manage its teams and workspaces.
 - **Inbox** counts decisions, unexpected stops and team requests that need your action in the selected workspace and project. Choose **Review request** to inspect the exact inputs and destination before accepting. Use **History** to check an earlier answer. Cases that need someone else's approval stay under **Waiting for an operator**. Choose **Getting started** for [local practice](../tutorial.md#practice-in-a-new-folder), an existing repository or a team connection. **Start run** checks prerequisites and keeps input drafts separate for each actor, workspace, project and workflow.
 - **Project switcher:** On multi-repository daemons, use the header selector to scope runs, workflows, settings, packs, merge queue, knowledge, and Health metrics to one project.
-- **Runs → Work items** Inspect active and past runs, submit standalone or local-continuation requests (including declared operation inputs), open any work item's **History** drawer for revisions, linked runs, and delivery receipts, continue an existing request into a defined initiative, or run read-only **Diagnose request** before confirming any destination (diagnosis never starts a run automatically). Owning teams inspect requester-submitted operation inputs read-only in the **History** drawer and in the review dialog before choosing **Accept and run**.
-- **Runs → Initiatives** Define and validate multi-repository [initiatives](cluster-and-initiatives.md#published-operations-as-initiative-dag-stages) combining workflow and published operation stages, wire declared `${stages.<id>.outputs.<name>}` values into downstream inputs, start standalone or from an existing work item, and inspect stage deliveries and outputs.
+- **Delivery → Work items** Submit standalone or local-continuation requests (including declared operation inputs), open any work item's **History** drawer for revisions, linked runs, and delivery receipts, continue an existing request into a defined initiative, or run read-only **Diagnose request** before confirming any destination (diagnosis never starts a run automatically). Owning teams inspect requester-submitted operation inputs read-only in the **History** drawer and in the review dialog before choosing **Accept and run**.
+- **Delivery → Initiatives** Define and validate multi-repository [initiatives](cluster-and-initiatives.md#published-operations-as-initiative-dag-stages) combining workflow and published operation stages, wire declared `${stages.<id>.outputs.<name>}` values into downstream inputs, start standalone or from an existing work item, and inspect stage deliveries and outputs.
 
 ## Start a run
 
@@ -78,7 +82,7 @@ If you leave the start dialog to fix a prerequisite, choose **Recheck and contin
 1. Choose **Review failures** when a different run needs help. The alert leaves your current editor open.
 2. Check the project, workflow, step, attempts and exit code. If details are missing, refresh them before you confirm.
 3. **Retry step** uses the same base. **Stop run** ends this attempt. To check a new commit, stop the run, commit the fix and choose **Prepare correction**.
-4. Review the inputs and start the correction. The original workspace, project and workflow stay fixed even when you open the run from another project. A correction gets a new work item. If the repository or workspace changes, start a separate run. When the correction finishes, choose **Verify receipt**. **Runs → Work items → History** links the correction to its source and shows delivery checks by commit.
+4. Review the inputs and start the correction. The original workspace, project and workflow stay fixed even when you open the run from another project. A correction gets a new work item. If the repository or workspace changes, start a separate run. When the correction finishes, choose **Verify receipt**. **Delivery → Work items → History** links the correction to its source and shows delivery checks by commit.
 5. Choose **Back to my work** to return to the open review and its text selection.
 
 If the correction still points to the original commit, commit your fix and check readiness again. Choose **Repeat on the same commit** only when you intend to test the same base.
@@ -117,7 +121,9 @@ To raise a stopped run's cap without a decision, choose **Grant cap…** on its 
 
 Open the workflow from a run to inspect its trace. Studio selects the step that needs attention when the current definition contains it. Subsequent updates leave your selection in place.
 
-In **Studio**, search by name or description and filter by source. Select a workflow to preview its map or YAML, then choose **Open in Studio**. **Workspace → Projects** opens the selected project's copy. Pack workflows and projects with read access open read-only. Within a workspace the save menu offers projects where you have run access. If access changes during editing, your unsaved work stays in the tab.
+In **Workflows**, search by name or description and filter by source. Select a workflow to preview its map or YAML, then choose **Open in Studio**. Choose **← Workflows** to return to the catalog with your search and selection. **Recent** shows up to eight definitions you open in the current workspace and project while they remain in the local cache. Press **Cmd+K** or **Ctrl+K** and search for a workflow name to open it directly. Check the source beside the name when a personal and a project copy coexist.
+
+**Workspace → Projects** opens the selected project's copy. Pack workflows and projects with read access open read-only. Within a workspace the save menu offers projects where you have run access. If access changes during editing, your unsaved work stays in the tab.
 
 ![Workflow Studio shows the workflow graph, standby revision branch and inspector.](../assets/studio.png)
 
@@ -136,8 +142,8 @@ In **Studio**, search by name or description and filter by source. Select a work
 | Check rework, waiting runs, and spend | [Health](metrics-rag-and-learning.md) |
 | Inspect sources or review learning proposals | [Knowledge](knowledge-sources.md) or [Learning](learning.md) |
 | Edit project settings or apply migrations | [Settings](configure.md) or [Daemon](recovery.md) |
-| Inspect providers, gateway status, or installed packs | Command palette (`Cmd+K` / `Ctrl+K`) → **Providers** (shows gateway origin, access class, and policy state; unreachable gateways link directly from readiness checks) |
-| Follow queued PRs or multi-repo rollouts | **Runs → Merge Queue** or **Runs → Initiatives** |
+| Inspect providers, gateway status, or installed packs | **More → Providers** for gateway origin, access class and policy state, or **More → Packs** for installed packs |
+| Follow queued PRs or multi-repo rollouts | **Delivery → Merge Queue** or **Delivery → Initiatives** |
 
 ## Local loopback access and troubleshooting
 

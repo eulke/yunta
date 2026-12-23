@@ -1483,6 +1483,7 @@ impl WorkflowCanvasView {
                     .child(
                         div()
                             .id("wf-save-btn")
+                            .debug_selector(|| "wf-save-btn".into())
                             .cursor_pointer()
                             .px(theme.space(surco_tokens::Space::Md))
                             .py(theme.space(surco_tokens::Space::Xs))

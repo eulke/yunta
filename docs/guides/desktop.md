@@ -6,7 +6,7 @@ Open `yunta-desktop` to see **Inbox**. The badge counts decisions you can answer
 
 Choose **Runs** to open a run or jump directly to a decision. **Review** opens the decision for an eligible approver. **View** opens it for inspection. Confirm **Resume** after checking the base and revision.
 
-Use **In progress** to follow a run and **Recent history** for completed runs and receipts. On a small screen, scroll past the active runs to reach history and help. **Runs** includes runs you close in the sidebar. **Delivery** opens the work queues. Choosing a workspace filters **Open runs** and **Sessions and files** and sets the destination for new work. Check the project on the review and confirmation sheet. Choose **Workspaces** to check access.
+Use **In progress** to follow a run and **Recent history** for completed runs and receipts. On a small screen, scroll past the active runs to reach history and help. **Runs** includes runs you close in the sidebar. **Delivery** keeps its own tab for the merge queue, work items and initiatives. Opening **Runs** leaves your place in **Delivery** intact. Choosing a workspace filters **Open runs** and **Sessions and files** and sets the destination for new work. Check the project on the review and confirmation sheet. Choose **Workspaces** to check access.
 
 Open a completed run and choose **Verify receipt**. **Finished** describes the run. The receipt has its own status.
 
@@ -123,7 +123,9 @@ The form holds the request and one text for each input you set to something othe
 
 Choose **Check readiness** before launch and **Check again** after resolving a reported problem. Open Settings with **Cmd+,** or **Ctrl+,** to inspect scopes and preview project edits. Saving project configuration requires administrator access.
 
-Choose **Workflows** and select a workflow to open it in **Workflow Studio**. You can also use **Cmd+K** or **Ctrl+K** and select a workflow YAML file. Use the arrows to select a node. **F** toggles **Focus connections** to show just the selected node’s links. The layout and source stay in place. Press **C**, select another node and press **Enter** to link them or **Backspace** to disconnect them. Choose a dependency to reroute it.
+Choose **Workflows** to search by name or description. **Recent** keeps the most recently opened definitions at the top of the catalog for this daemon. Choose **New workflow** to name a project draft if you have access. Choose **Open in Studio** to review the starting node and the save destination. A draft stays out of the launch list until the daemon lists the saved workflow.
+
+Select a workflow to open it in **Workflow Studio**. Use **← Workflows** above the canvas to return to the catalog. The editor tab keeps unsaved changes. You can also use **Cmd+K** or **Ctrl+K** and select a workflow YAML file. Use the arrows to select a node. **F** toggles **Focus connections** to show just the selected node’s links. The layout and source stay in place. Press **C**, select another node and press **Enter** to link them or **Backspace** to disconnect them. Choose a dependency to reroute it.
 
 Select a gate and press the number next to an option. Change its label, destination or limit. Choose **Apply** or press **Cmd+Enter** or **Ctrl+Enter**. Review the YAML, undo any unwanted change, then choose **Check** and **Save**. If a property is still open, apply or cancel it first. See [the same workflow in Studio](web.md#edit-a-workflow-in-studio).
 
