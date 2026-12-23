@@ -3696,7 +3696,8 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
     use yunta_protocol::views::{
         AppliedMigrationView, ConfigSourceView, DaemonStatusView, MigrationApplyResult,
         MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity, PendingMigrationView,
-        PreflightReport, ProjectInitView, RemediationAction, WorkflowPlace, WorkflowSummaryView,
+        PreflightReport, ProjectInitView, ProjectView, RemediationAction, WorkflowPlace,
+        WorkflowSummaryView,
     };
     use yunta_render::new_run::WayOut;
 
@@ -3805,6 +3806,16 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                         };
                         Ok(json!({ "items": items, "next_cursor": null }))
                     }
+                    Method::ProjectGet => Ok(serde_json::to_value(ProjectView {
+                        name: "repo".to_string(),
+                        path: Some("/tmp/repo".to_string()),
+                        has_config: is_init,
+                        base: "main".to_string(),
+                        checked_out: Some("main".to_string()),
+                        branches: vec!["main".to_string()],
+                        uncommitted_files: 0,
+                    })
+                    .unwrap()),
                     Method::ConfigGet => Ok(serde_json::to_value(ConfigSourceView {
                         scope: "project".to_string(),
                         source: if is_init {

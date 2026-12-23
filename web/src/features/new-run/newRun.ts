@@ -1237,8 +1237,17 @@ export class NewRun {
     };
     const offerHere = (remedy: Remedy) => offer({ at: "here", remedy });
     if (this.workflows?.length === 0 && this.workflow() === null) {
-      say("No workflows are available in this repository yet.");
-      offer({ at: "elsewhere", action: { kind: "inspect_workflow", workflow: "" } });
+      // A check names a workflow, so here only the project can say nobody set it up.
+      if (this.project?.has_config === false) {
+        say(
+          "Repository is not initialized",
+          "(missing `.yunta/config.yaml` and no starter workflows installed).",
+        );
+        offer({ at: "elsewhere", action: { kind: "init_project" } });
+      } else {
+        say("No workflows are available in this repository yet.");
+        offer({ at: "elsewhere", action: { kind: "inspect_workflow", workflow: "" } });
+      }
     }
     if (this.start.kind === "failed" && same(this.request(), this.start.run)) {
       say(sentence(this.start.error.fix));

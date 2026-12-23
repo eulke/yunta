@@ -696,6 +696,46 @@ fn setting_up_a_project_shows_the_file_first_and_then_asks_again() {
     );
 }
 
+/// No check says it, since a check names a workflow and this project has none.
+#[test]
+fn a_repository_with_no_workflow_and_no_configuration_offers_to_set_it_up() {
+    let (mut script, theme) = (load(), TuiTheme::plain_unicode());
+    script.workflows.clear();
+    script.project.has_config = false;
+    let project = Some(script.project.name.clone());
+    let mut driver = Driver::new(&script, WIDE, &theme).expect("the driver opens the project");
+    driver.press(KeyCode::Char('s'));
+    assert_eq!(
+        driver.paint().notice.as_deref(),
+        Some("Repository is not initialized (missing .yunta/config.yaml and no starter workflows installed).")
+    );
+    // The project can be read before its workflows or after them.
+    assert!(driver.app.init_previews.remove(&project).is_some());
+    driver.tell(News::ProjectLoaded {
+        project: project.clone(),
+        view: script.project.clone(),
+    });
+    let previewed = driver.app.init_previews.contains_key(&project);
+    assert!(previewed, "what it writes is on its way");
+
+    driver.does(Step::TakeWayOut {
+        label: "Initialize project config".into(),
+    });
+    let confirmed = driver
+        .app
+        .handle_key(KeyEvent::plain(KeyCode::Enter), false);
+    let set_up =
+        |effect: &Effect| matches!(effect, Effect::InitProject { project: of } if *of == project);
+    assert!(confirmed.effects.iter().any(set_up), "{confirmed:?}");
+    let read_again = driver.app.apply_news(News::ProjectInitialized {
+        project: project.clone(),
+        view: starter(false),
+    });
+    let reads =
+        |effect: &Effect| matches!(effect, Effect::GetProject { project: of } if *of == project);
+    assert!(read_again.iter().any(reads), "{read_again:?}");
+}
+
 #[test]
 fn only_an_admin_sets_up_a_project() {
     let (script, theme) = (load(), TuiTheme::plain_unicode());

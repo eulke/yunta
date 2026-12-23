@@ -29,8 +29,8 @@ use yunta_render::new_run::{
 };
 
 use crate::workspace::{
-    ConfigScope, ConfigScopeEditorState, ConnectionState, DesktopStore, EditorTab, FactorySection,
-    OperationalState, StatusNotice, TabKind,
+    ConnectionState, DesktopStore, EditorTab, FactorySection, OperationalState, StatusNotice,
+    TabKind,
 };
 use crate::workspaces_model::{effective_project_access, max_effective_project_access};
 
@@ -90,9 +90,6 @@ struct NewRunScreen {
     /// Whether the project is to be read, as each visit does: its branches and its uncommitted
     /// files change outside this app.
     reads_project: bool,
-    /// Whether the project's configuration is to be read once it offers no workflow, to know
-    /// whether the project was ever set up.
-    reads_setup: bool,
     unasked: Option<Unasked>,
 }
 
@@ -110,7 +107,6 @@ pub(crate) struct Attended {
     pub(crate) place: NewRunPlace,
     pub(crate) reactions: Vec<Reaction>,
     pub(crate) reads_project: bool,
-    pub(crate) reads_setup: bool,
 }
 
 impl NewRunScreen {
@@ -121,15 +117,8 @@ impl NewRunScreen {
             runs: Vec::new(),
             project: None,
             reads_project: true,
-            reads_setup: true,
             unasked: None,
         }
-    }
-
-    /// Reads again, with the next question, what no question says.
-    fn read_again(&mut self) {
-        self.reads_project = true;
-        self.reads_setup = true;
     }
 
     /// `question` was not sent. The screen asks as soon as the person may.
@@ -403,7 +392,7 @@ impl DesktopStore {
             }
         }
         if !screen.run.is_open() {
-            screen.read_again();
+            screen.reads_project = true;
             screen.unasked = None;
             reactions.push(screen.run.act(Action::Open));
         } else if granted && screen.unasked == Some(Unasked::Withheld) {
@@ -411,18 +400,12 @@ impl DesktopStore {
             reactions.push(screen.ask());
         }
         let reads_project = granted && std::mem::take(&mut screen.reads_project);
-        let offers_none = screen.workflows.as_ref().is_some_and(Vec::is_empty);
-        let reads_setup = granted
-            && offers_none
-            && std::mem::take(&mut screen.reads_setup)
-            && self.may_read_project_config();
 
         self.new_runs.screens.insert(place.clone(), screen);
         Some(Attended {
             place,
             reactions,
             reads_project,
-            reads_setup,
         })
     }
 
@@ -433,7 +416,7 @@ impl DesktopStore {
             return Reaction::default();
         };
         if action == Action::Take(Remedy::CheckAgain) {
-            screen.read_again();
+            screen.reads_project = true;
         }
         screen.run.act(action)
     }
@@ -514,7 +497,7 @@ impl DesktopStore {
             if place.daemon != self.active_daemon.id {
                 continue;
             }
-            screen.reads_setup = true;
+            screen.reads_project = true;
             let again = screen.run.act(Action::Take(Remedy::CheckAgain));
             if let Some(Call::Preflight { question, .. }) = again.send {
                 screen.withhold(question);
@@ -559,32 +542,7 @@ impl DesktopStore {
         if let StartAccess::Refused(notice) = self.start_access() {
             return Some(notice);
         }
-        let run = self.new_run()?;
-        if self.new_runs.correcting.is_some() || self.workflows_on_offer() != Some(&[]) {
-            return run.notice();
-        }
-        // A check names a workflow, so where there is none the project's configuration says
-        // whether anybody set it up.
-        match self.config_editors.get(&ConfigScope::Project) {
-            Some(config) if config.revision.is_none() => Some(Notice {
-                says: vec![Said {
-                    lead: "Repository is not initialized".to_string(),
-                    text: "(missing `.yunta/config.yaml` and no starter workflows installed)."
-                        .to_string(),
-                }],
-                ways_out: vec![WayOut::Elsewhere(RemediationAction::InitProject)],
-            }),
-            _ => run.notice(),
-        }
-    }
-
-    /// Whether the person can read the project's configuration, with no edit of theirs in its
-    /// place.
-    fn may_read_project_config(&self) -> bool {
-        let edited = |editor: &ConfigScopeEditorState| editor.is_dirty() || editor.saving;
-        self.connected_role
-            .is_some_and(|role| role.can_invoke(Method::ConfigGet))
-            && !(self.config_editors.get(&ConfigScope::Project)).is_some_and(edited)
+        self.new_run()?.notice()
     }
 
     /// Whether the screen on show offers to write the project's first configuration.

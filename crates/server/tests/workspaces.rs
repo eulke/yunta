@@ -173,9 +173,9 @@ fn git_at(date: &str, root: &Path, args: &[&str]) {
 }
 
 /// A project answers with what a run can start from: where a run starts when its request names no
-/// base, its branches from the newest commit, and the files a commit does not have. A reader of
-/// the project alone learns no path of the machine, one who may not read it is refused, and a
-/// name nobody registered is not found.
+/// base, its branches from the newest commit, and the files a commit does not have. It also says
+/// whether it has a configuration. A reader of the project alone learns no path of the machine,
+/// one who may not read it is refused, and a name nobody registered is not found.
 ///
 /// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/access.rs`, `crates/engine/src/engine.rs`, `crates/workspace/src/git.rs`.
 #[tokio::test]
@@ -195,6 +195,7 @@ async fn a_project_says_what_a_run_can_start_from() {
     let mut answer = json!({
         "name": "shop",
         "path": shop,
+        "has_config": true,
         "base": "main",
         "checked_out": "beta",
         "branches": ["beta", "alpha", "main"],
@@ -278,6 +279,7 @@ async fn a_caller_reads_the_project_of_its_own_checkout() {
             json!({
                 "name": "tools",
                 "path": tools.canonicalize().unwrap(),
+                "has_config": false,
                 "base": "trunk",
                 "checked_out": "trunk",
                 "branches": ["trunk"],
@@ -286,6 +288,7 @@ async fn a_caller_reads_the_project_of_its_own_checkout() {
             json!({
                 "name": "scratch",
                 "path": bare,
+                "has_config": false,
                 "base": "HEAD",
                 "branches": [],
                 "uncommitted_files": 0,

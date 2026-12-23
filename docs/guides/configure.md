@@ -33,7 +33,7 @@ yunta init
 yunta list
 ```
 
-Initialization creates `.yunta/config.yaml` and installs the starter pack (`yunta/fix` and `yunta/review`). If you want to test a local decision without a provider first, follow the [5-minute quickstart](../tutorial.md).
+Initialization creates `.yunta/config.yaml` and installs the starter pack (`yunta/fix` and `yunta/review`). **New run** offers the same in the browser, Desktop and the terminal to an administrator of a repository with nothing set up, and shows the file before it writes it. If you want to test a local decision without a provider first, follow the [5-minute quickstart](../tutorial.md).
 
 ## Connect a provider and a real test
 

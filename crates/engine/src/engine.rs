@@ -3876,8 +3876,11 @@ impl Engine {
     #[must_use]
     pub fn project_view(&self, name: String, path: Option<String>) -> ProjectView {
         let git = self.workspace.git();
+        let loaded = self.load_config_report();
+        let has_config = !matches!(loaded.project, ConfigLayerLoadState::Absent);
+        let config = self.config_with_policy(loaded.effective);
         let checked_out = git.current_branch(&self.project_root).ok().flatten();
-        let base = match self.default_base(&self.load_config()) {
+        let base = match self.default_base(&config) {
             "HEAD" => checked_out.as_deref().unwrap_or("HEAD"),
             configured => configured,
         }
@@ -3890,6 +3893,7 @@ impl Engine {
         ProjectView {
             name,
             path,
+            has_config,
             base,
             checked_out,
             branches: self.branches_to_start_from(),

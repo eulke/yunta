@@ -3051,6 +3051,9 @@ impl TuiApp {
                     self.project_config.dirty = false;
                     effects.push(self.fetch_effect_for_settings_scope(SettingsScope::Project));
                 }
+                effects.push(Effect::GetProject {
+                    project: project.clone(),
+                });
                 effects.push(Effect::ListWorkflows {
                     project: project.clone(),
                 });
@@ -3233,7 +3236,9 @@ impl TuiApp {
                 effects.extend(self.preview_fetch_effects_for_selected());
             }
             News::ProjectsLoaded(projects) => self.take_projects(projects),
-            News::ProjectLoaded { project, view } => self.take_project(project.as_deref(), &view),
+            News::ProjectLoaded { project, view } => {
+                effects.extend(self.take_project(project.as_deref(), &view));
+            }
             News::ProjectRunsLoaded { project, runs } => self.take_project_runs(&project, &runs),
             News::WorkflowsLoaded { project, workflows } => {
                 effects.extend(self.take_workflows(project.as_deref(), &workflows));

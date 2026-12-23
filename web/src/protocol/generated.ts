@@ -2446,6 +2446,7 @@ export type ProjectView = {
   base: string;
   branches: Array<string>;
   checked_out?: string | null | undefined;
+  has_config: boolean;
   name: string;
   path?: string | null | undefined;
   uncommitted_files: number;

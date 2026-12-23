@@ -59,6 +59,10 @@ pub fn render_project(project: &ProjectView) -> Document {
     if let Some(path) = &project.path {
         rows.push(kv_code("path", path));
     }
+    if !project.has_config {
+        let how = RichText::plain("none yet, run ").push_code("yunta init");
+        rows.push(KeyValueRow::new("config", how));
+    }
     rows.push(kv_code("runs start from", &project.base));
     rows.push(match &project.checked_out {
         Some(branch) => kv_code("checked out", branch),

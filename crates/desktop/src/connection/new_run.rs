@@ -25,7 +25,7 @@ use yunta_render::new_run::{Action, Call, Question, Reaction, Remedy};
 use super::{daemon_switched_err, DaemonConnection};
 use crate::new_run::{NewRunPlace, StartAccess};
 use crate::preview;
-use crate::workspace::{ConfigScope, ConnectionState, FactorySection, StatusNotice};
+use crate::workspace::{ConnectionState, FactorySection, StatusNotice};
 
 impl DaemonConnection {
     /// Tells the New run screen on show what changed, and sends what it asks for.
@@ -46,9 +46,6 @@ impl DaemonConnection {
         }
         if attended.reads_project {
             self.read_new_run_project(attended.place, cx);
-        }
-        if attended.reads_setup {
-            self.load_config_scope(ConfigScope::Project, cx);
         }
         if told {
             self.store.update(cx, |_, cx| cx.notify());
@@ -283,6 +280,7 @@ impl DaemonConnection {
                     s.new_run_project_read(&place, project);
                     cx.notify();
                 });
+                conn.preview_new_run_setup(&place, cx);
             });
         })
         .detach();

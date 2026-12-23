@@ -1398,10 +1398,19 @@ impl NewRun {
             ways_out: Vec::new(),
         };
         if self.workflows.as_ref().is_some_and(Vec::is_empty) && self.workflow().is_none() {
-            notice.say("No workflows are available in this repository yet.", "");
-            notice.offer(WayOut::Elsewhere(RemediationAction::InspectWorkflow {
-                workflow: String::new(),
-            }));
+            // A check names a workflow, so here only the project can say nobody set it up.
+            if self.project.as_ref().is_some_and(|read| !read.has_config) {
+                notice.say(
+                    "Repository is not initialized",
+                    "(missing `.yunta/config.yaml` and no starter workflows installed).",
+                );
+                notice.offer(WayOut::Elsewhere(RemediationAction::InitProject));
+            } else {
+                notice.say("No workflows are available in this repository yet.", "");
+                notice.offer(WayOut::Elsewhere(RemediationAction::InspectWorkflow {
+                    workflow: String::new(),
+                }));
+            }
         }
         match &self.start {
             Start::Failed { run, error } if self.request().as_ref() == Some(run) => {

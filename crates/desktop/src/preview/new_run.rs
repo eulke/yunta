@@ -22,6 +22,7 @@ pub(crate) fn project() -> ProjectView {
     ProjectView {
         name: PROJECT.to_string(),
         path: Some("/tmp/yunta-preview/payments-api".to_string()),
+        has_config: true,
         base: "main".to_string(),
         checked_out: Some("feature/retries".to_string()),
         branches: ["feature/retries", "main", "release/2.4"]

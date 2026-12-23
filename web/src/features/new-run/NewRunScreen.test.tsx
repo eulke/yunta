@@ -316,10 +316,10 @@ describe("a way out that leaves the screen", () => {
 });
 
 describe("the setup of a project", () => {
-  const bare = {
+  const withNoWorkflow = (has_config: boolean) => ({
     "workflow.list": () => ({ items: [] }),
-    "config.get": () => ({ source: "", revision: null }),
-  };
+    "project.get": () => ({ ...SCRIPT.project, has_config }),
+  });
 
   it("lets an admin read what it writes and set the project up in place", async () => {
     const init = vi.fn(({ dry_run }: Record<string, unknown>) => ({
@@ -349,14 +349,21 @@ describe("the setup of a project", () => {
   });
 
   it("offers it to a repository with no configuration and no workflow", async () => {
-    await open("/new", { answers: bare });
+    const { daemon } = await open("/new", { answers: withNoWorkflow(false) });
     expect(words().join()).toContain("Repository is not initialized");
-    expect(screen.getByRole("button", { name: "Initialize project config" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Open Packs" })).toBeNull();
+    Object.assign(daemon.answers, {
+      "workflow.list": () => ({ items: scriptSummaries() }),
+      "project.get": () => SCRIPT.project,
+    });
+    await press("Initialize project config");
+    await check(daemon);
+    expect(screen.getByRole("button", { name: "Workflow: acme/build" })).toBeTruthy();
+    expect(words().join("")).toBe("");
   });
 
   it("leads to the packs from a project that is set up and has no workflow", async () => {
-    const answers = { ...bare, "config.get": () => ({ source: "version: 1", revision: "r1" }) };
-    const { router } = await open("/new", { answers });
+    const { router } = await open("/new", { answers: withNoWorkflow(true) });
     expect(words().join()).toContain("No workflows are available in this repository yet.");
     await press("Open Packs");
     expect(router.state.location.pathname).toBe("/packs");

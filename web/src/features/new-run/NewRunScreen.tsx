@@ -14,19 +14,13 @@ import { useKeyboardInset } from "../../lib/keyboardInset";
 import { useActiveProject } from "../../lib/project";
 import { isMotionReduced } from "../../lib/ui-helpers";
 import type { RemediationAction } from "../../protocol/generated";
-import {
-  useConfig,
-  useInitialize,
-  useProject,
-  useRuns,
-  useWorkflows,
-} from "../../protocol/queries";
+import { useInitialize, useProject, useRuns, useWorkflows } from "../../protocol/queries";
 import { MESSAGE_FIELD, RunPage } from "../runs/runPage";
 import { type PausedSetup, setupKey } from "../work/SetupReturn";
 import type { Draft } from "./draft";
 import { fieldId } from "./InputField";
 import { NoticeArea } from "./NoticeArea";
-import { type Focus, type Notice, TEXT, wayOutLabel } from "./newRun";
+import { type Focus, TEXT, wayOutLabel } from "./newRun";
 import { Outline } from "./Outline";
 import type { OpenPicker } from "./Picker";
 import { RecentRuns } from "./RecentRuns";
@@ -35,17 +29,6 @@ import { ScreenTitle } from "./ScreenTitle";
 import type { StartAccess } from "./startAccess";
 import { useWayElsewhere } from "./useWayElsewhere";
 import "./new-run.css";
-
-/** What a repository with no configuration and no workflow says, which no check can: it has none. */
-const NOT_SET_UP: Notice = {
-  says: [
-    {
-      lead: "Repository is not initialized",
-      text: "(missing `.yunta/config.yaml` and no starter workflows installed).",
-    },
-  ],
-  waysOut: [{ at: "elsewhere", action: { kind: "init_project" } }],
-};
 
 /** One draft on screen. A person writes in it from the moment it opens. */
 export function NewRunScreen({
@@ -177,10 +160,9 @@ export function NewRunScreen({
   const choices = useContext(ProjectChoicesContext);
   const offered = workflows.data?.items ?? [];
   const none = workflows.isSuccess && offered.length === 0 && corrects === null;
-  const config = useConfig("project", mayRead && none, target.project);
-  const bare = none && config.data && "source" in config.data && config.data.revision == null;
-  const unread = [workflows, config, project].find((query) => query.isError);
-  const notice = refusal ?? (none && !config.isSuccess ? null : bare ? NOT_SET_UP : model.notice());
+  const unread = [workflows, project].find((query) => query.isError);
+  // Whether the project was ever set up is the project's to say, so its answer comes first.
+  const notice = refusal ?? (none && project.isLoading ? null : model.notice());
   const elsewhere = (action: RemediationAction) => void goElsewhere(action, offered);
 
   return (
@@ -209,7 +191,7 @@ export function NewRunScreen({
                 <ErrorBanner error={unread.error} onRetry={() => void unread.refetch()} />
               </div>
             ) : null}
-            {none && config.isLoading ? (
+            {none && project.isLoading ? (
               <p role="status" className="start-notice" data-tone="quiet">
                 Checking project configuration…
               </p>
@@ -222,7 +204,7 @@ export function NewRunScreen({
               isAdmin={isAdmin}
               onElsewhere={elsewhere}
               more={
-                none && !bare ? (
+                none && project.data?.has_config ? (
                   <button type="button" onClick={() => void navigate({ to: "/packs" })}>
                     Open Packs
                   </button>

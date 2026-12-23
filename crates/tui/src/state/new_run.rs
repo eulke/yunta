@@ -1625,10 +1625,16 @@ impl TuiApp {
         self.new_runs.projects = projects;
     }
 
-    pub(super) fn take_project(&mut self, project: Option<&str>, view: &ProjectView) {
+    pub(super) fn take_project(
+        &mut self,
+        project: Option<&str>,
+        view: &ProjectView,
+    ) -> Vec<Effect> {
+        let mut effects = Vec::new();
         for id in self.new_runs.of_project(project) {
             if let Some(screen) = self.new_runs.get_mut(&id) {
                 screen.run.project_read(view.clone());
+                effects.extend(self.react(&id, Reaction::default()));
             }
         }
         if project.is_none() {
@@ -1638,6 +1644,7 @@ impl TuiApp {
             });
             self.list_opened_runs();
         }
+        effects
     }
 
     pub(super) fn take_workflows(

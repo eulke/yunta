@@ -1,6 +1,7 @@
 {
   "project": {
     "name": "payments-api",
+    "has_config": true,
     "base": "main",
     "checked_out": "feature/retries",
     "branches": ["feature/retries", "main", "release/2.4"],

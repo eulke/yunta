@@ -393,6 +393,30 @@ describe("the project", () => {
   });
 });
 
+describe("a project with no workflow", () => {
+  // A check names a workflow, so where there is none only the project can say nobody set it up.
+  it.each([
+    [
+      false,
+      "Repository is not initialized",
+      "(missing `.yunta/config.yaml` and no starter workflows installed).",
+      "Initialize project config",
+    ],
+    [true, "No workflows are available in this repository yet.", "", "Open Workflow Studio"],
+  ])("with a configuration: %s", (has_config, lead, text, wayOut) => {
+    const model = NewRun.of(TARGET);
+    model.projectRead({ ...SCRIPT.project, has_config });
+    model.workflowsListed([]);
+    model.act({ kind: "open" });
+    const { send, focus } = model.act({ kind: "start" });
+    expect(send).toBeNull();
+    expect(focus?.kind).toBe("way_out");
+    const notice = model.notice();
+    expect(notice?.says).toEqual([{ lead, text }]);
+    expect(notice?.waysOut.map(wayOutLabel)).toEqual([wayOut]);
+  });
+});
+
 describe("a correction", () => {
   it("starts from the stopped run's request and holds its workflow", () => {
     const model = opened(NewRun.correcting(TARGET, STOPPED, "key"));

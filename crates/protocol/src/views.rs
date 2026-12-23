@@ -1408,6 +1408,8 @@ pub struct ProjectView {
     /// Where the project lives on the daemon's machine, for a reader who may see it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Whether the project has a `.yunta/config.yaml`, which `project.init` writes.
+    pub has_config: bool,
     /// The git ref a run starts from when its request names none: the project's base, or the
     /// branch checked out when the project sets none and has no `main`, `HEAD` on a detached
     /// commit.

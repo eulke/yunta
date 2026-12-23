@@ -637,6 +637,10 @@
               "null"
             ]
           },
+          "has_config": {
+            "description": "Whether the project has a `.yunta/config.yaml`, which `project.init` writes.",
+            "type": "boolean"
+          },
           "name": {
             "type": "string"
           },
@@ -656,6 +660,7 @@
         },
         "required": [
           "name",
+          "has_config",
           "base",
           "branches",
           "uncommitted_files"

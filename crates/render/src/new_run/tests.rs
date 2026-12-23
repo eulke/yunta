@@ -639,6 +639,27 @@ fn a_project_with_no_workflow_says_so_and_sends_nothing() {
     assert!(matches!(screen.focus, Some(Focus::WayOut(_))));
 }
 
+/// A check names a workflow, so where there is none only the project can say nobody set it up.
+#[test]
+fn a_project_with_no_workflow_and_no_configuration_offers_to_set_it_up() {
+    let mut script = script();
+    script.workflows.clear();
+    script.project.has_config = false;
+    let mut screen = Screen::of(script, NewRun::new(Target::default()));
+    screen.act(Action::Start);
+    assert!(screen.asked.is_none() && screen.start.is_none());
+    let (says, ways_out) = screen.notice();
+    assert_eq!(
+        says,
+        [pair(
+            "Repository is not initialized",
+            "(missing `.yunta/config.yaml` and no starter workflows installed)."
+        )]
+    );
+    assert_eq!(ways_out, ["Initialize project config"]);
+    assert!(matches!(screen.focus, Some(Focus::WayOut(_))));
+}
+
 // The box.
 
 #[test]

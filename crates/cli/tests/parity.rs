@@ -719,7 +719,13 @@ nodes:
         assert_eq!(add.exit_code, 0, "project add failed: {}", add.stderr);
         let show = run_cli_with_transport(&argv(&["project", "show", "alpha"]), &tx).await;
         assert_eq!(show.exit_code, 0, "project show failed: {}", show.stderr);
-        for said in ["alpha", "path", "runs start from", "uncommitted files"] {
+        for said in [
+            "alpha",
+            "path",
+            "yunta init",
+            "runs start from",
+            "uncommitted files",
+        ] {
             assert!(show.stdout.contains(said), "show output: {}", show.stdout);
         }
         let rm = run_cli_with_transport(&argv(&["project", "remove", "alpha"]), &tx).await;
