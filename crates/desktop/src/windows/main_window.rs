@@ -37,12 +37,16 @@ use crate::views::canvas::WorkflowCanvasView;
 use crate::views::confirmation::ConfirmationSheet;
 use crate::views::diff_and_plan::{FileInspectorView, PlanReviewView};
 use crate::views::factory_views::FactoryWorkspaceView;
+use crate::views::new_run::NewRunView;
 use crate::views::palette::PaletteOverlay;
 use crate::views::session_view::AgentDockView;
+use crate::views::talk::MessageBoxView;
 use crate::views::text_input::{TextInput, TextInputEvent};
-use crate::windows::tearoff::{execute_canonical_tear_off, render_tab_body, TabViewHosts};
+use crate::windows::tearoff::{
+    execute_canonical_tear_off, follow_lost_focus, render_tab_body, TabViewHosts,
+};
 use crate::workspace::{
-    DesktopStore, FactorySection, FocusedPane, ProjectEntry, TabKind, WindowOrigin,
+    DesktopStore, EditorTab, FactorySection, FocusedPane, ProjectEntry, TabKind, WindowOrigin,
     WorktreeFileStatus, CONFIRMATION_ARM_LOCK_MS,
 };
 
@@ -158,10 +162,14 @@ pub struct MainWindow {
     pub file_inspector: Entity<FileInspectorView>,
     pub workflow_canvas: Entity<WorkflowCanvasView>,
     pub factory_view: Entity<FactoryWorkspaceView>,
+    pub new_run: Entity<NewRunView>,
     split_plan_review: Entity<PlanReviewView>,
     split_file_inspector: Entity<FileInspectorView>,
     split_workflow_canvas: Entity<WorkflowCanvasView>,
     split_factory_view: Entity<FactoryWorkspaceView>,
+    split_new_run: Entity<NewRunView>,
+    message_box: Entity<MessageBoxView>,
+    split_message_box: Entity<MessageBoxView>,
     files_scroll: UniformListScrollHandle,
     tab_scroll: gpui::ScrollHandle,
     revealed_tab: Option<(String, usize, gpui::Pixels)>,
@@ -246,6 +254,18 @@ impl MainWindow {
             FactoryWorkspaceView::new(store.clone(), connection.clone(), cx)
                 .with_confirmation(confirmation.clone(), WindowOrigin::Main)
         });
+        let new_run = cx.new(|cx| NewRunView::new(store.clone(), connection.clone(), window, cx));
+        let split_new_run =
+            cx.new(|cx| NewRunView::new(store.clone(), connection.clone(), window, cx));
+        let message_box = cx.new(|cx| MessageBoxView::new(store.clone(), connection.clone(), cx));
+        let split_message_box =
+            cx.new(|cx| MessageBoxView::new(store.clone(), connection.clone(), cx));
+        cx.on_focus_lost(window, |this, window, cx| {
+            let panes = this.panes(cx);
+            let dock = this.agent_dock.read(cx).message_box().clone();
+            follow_lost_focus(&this.store, &panes, Some(&dock), &this.focus, window, cx);
+        })
+        .detach();
         let initial_theme = store.read(cx).theme;
         let connect_url_input = cx.new(|cx| {
             TextInput::new(
@@ -420,10 +440,14 @@ impl MainWindow {
             file_inspector,
             workflow_canvas,
             factory_view,
+            new_run,
             split_plan_review,
             split_file_inspector,
             split_workflow_canvas,
             split_factory_view,
+            split_new_run,
+            message_box,
+            split_message_box,
             files_scroll: UniformListScrollHandle::new(),
             tab_scroll: gpui::ScrollHandle::new(),
             revealed_tab: None,
@@ -608,6 +632,50 @@ impl MainWindow {
             self.connection
                 .update(cx, |c, cx| c.sync_active_session_data(cx));
         }
+    }
+
+    /// The tabs on screen, each with the message box of its pane.
+    fn panes(&self, cx: &gpui::App) -> Vec<(EditorTab, Entity<MessageBoxView>)> {
+        let Some(session) = self.store.read(cx).active_session() else {
+            return Vec::new();
+        };
+        let primary = session.active_tab().map(|tab| (tab, &self.message_box));
+        let split = session.split_right_tab.as_ref();
+        primary
+            .into_iter()
+            .chain(split.map(|tab| (tab, &self.split_message_box)))
+            .map(|(tab, message_box)| (tab.clone(), message_box.clone()))
+            .collect()
+    }
+
+    /// Puts the person in the box to write to the agents of the run they are on: the one on its
+    /// page while that is on screen, else the one of the dock.
+    fn focus_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_mode = false;
+        let on_page = self
+            .panes(cx)
+            .into_iter()
+            .find(|(tab, _)| self.store.read(cx).run_written_in(tab).is_some());
+        let Some((_, message_box)) = on_page else {
+            self.store.update(cx, |s, cx| {
+                s.right_dock_open = true;
+                cx.notify();
+            });
+            self.agent_dock
+                .update(cx, |dock, cx| dock.focus_message(window, cx));
+            return;
+        };
+        let text = message_box.read(cx).focus_handle(cx);
+        window.focus(&text, cx);
+        let compact = self.was_compact;
+        self.store.update(cx, |s, cx| {
+            s.bottom_dock_maximized = false;
+            if compact {
+                s.left_dock_open = false;
+                s.right_dock_open = false;
+            }
+            cx.notify();
+        });
     }
 
     fn handle_workspace_key_down(
@@ -1564,8 +1632,8 @@ impl MainWindow {
             .gap(theme.scaled(2.))
             .px(theme.scaled(10.))
             .py(theme.scaled(12.));
-        if s.can_open_start_form() {
-            nav = nav.child(self.nav_button(FactorySection::StartRun, Icon::Plus, "New run", cx));
+        if s.can_open_new_run() {
+            nav = nav.child(self.nav_button(FactorySection::NewRun, Icon::Plus, "New run", cx));
         }
         nav = nav
             .child(self.nav_button(FactorySection::Inbox, Icon::Inbox, "Inbox", cx))
@@ -1980,6 +2048,8 @@ impl MainWindow {
             file_inspector: &self.file_inspector,
             workflow_canvas: &self.workflow_canvas,
             factory_view: &self.factory_view,
+            new_run: &self.new_run,
+            message_box: &self.message_box,
         };
         let (is_unconfigured, is_remote_daemon, is_preview_daemon, needs_picker, maintenance_msg) = {
             let s = self.store.read(cx);
@@ -2209,20 +2279,16 @@ impl MainWindow {
                                     .child(if maintenance_msg.is_some() {
                                         "Open Migrations"
                                     } else {
-                                        "Start Run"
+                                        "New run"
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let target = if maintenance_msg.is_some() {
                                             FactorySection::Migrations
                                         } else {
-                                            FactorySection::StartRun
+                                            FactorySection::NewRun
                                         };
-                                        this.store.update(cx, |st, cx| {
-                                            st.open_factory_tab(target);
-                                            cx.notify();
-                                        });
                                         this.connection
-                                            .update(cx, |c, cx| c.hydrate_factory_section(target, cx));
+                                            .update(cx, |c, cx| c.open_section(target, cx));
                                     })),
                             )
                             .child(
@@ -2288,6 +2354,8 @@ impl MainWindow {
                 file_inspector: &self.split_file_inspector,
                 workflow_canvas: &self.split_workflow_canvas,
                 factory_view: &self.split_factory_view,
+                new_run: &self.split_new_run,
+                message_box: &self.split_message_box,
             };
             div()
                 .flex_1()
@@ -2587,6 +2655,7 @@ impl MainWindow {
                 pop = pop.child(
                     div()
                         .id(SharedString::from(format!("daemon-opt-{}", d.id)))
+                        .debug_selector(|| format!("daemon-opt-{}", d.id))
                         .cursor_pointer()
                         .flex()
                         .flex_row()
@@ -3041,13 +3110,7 @@ impl Render for MainWindow {
                 window.focus(&fh, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusComposer, window, cx| {
-                this.focus_mode = false;
-                this.store.update(cx, |s, cx| {
-                    s.right_dock_open = true;
-                    cx.notify();
-                });
-                this.agent_dock
-                    .update(cx, |dock, cx| dock.focus_composer(window, cx));
+                this.focus_message(window, cx);
             }))
             .on_action(cx.listener(|this, _: &InterruptSession, _, cx| {
                 if this.store.read(cx).is_read_only() {
@@ -3093,18 +3156,9 @@ impl Render for MainWindow {
                 });
             }))
             .on_action(cx.listener(|this, _: &NewSession, _, cx| {
-                let target_section = if this.store.read(cx).maintenance_reason.is_some() {
-                    FactorySection::Migrations
-                } else {
-                    FactorySection::StartRun
-                };
-                this.store.update(cx, |s, cx| {
-                    s.open_factory_tab(target_section);
-                    cx.notify();
-                });
-                this.connection.update(cx, |c, cx| {
-                    c.hydrate_factory_section(target_section, cx);
-                });
+                let shows_it = this.store.read(cx).main_window_shows_new_run();
+                this.connection
+                    .update(cx, |c, cx| c.open_new_run(shows_it, cx));
             }))
             .on_action(cx.listener(|this, _: &ArmApprove, window, cx| {
                 this.arm_active_decision(false, window, cx);

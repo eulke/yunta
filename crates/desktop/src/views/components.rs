@@ -43,6 +43,16 @@ pub(crate) enum Icon {
     Files,
     Window,
     Close,
+    Agent,
+    Command,
+    PullRequest,
+    Options,
+    Down,
+    Check,
+    Up,
+    Lock,
+    Warning,
+    Spinner,
 }
 
 impl Icon {
@@ -81,6 +91,16 @@ impl Icon {
             Self::Files => "M 9 3H20V17H9ZM 5 7H4V21H15V20",
             Self::Window => "M 11 5H3V21H19V13M 14 3H21V10M 21 3L11 13",
             Self::Close => "M 6 6L18 18M 6 18L18 6",
+            Self::Agent => "M 12 8V4H8M 6 8H18Q20 8 20 10V18Q20 20 18 20H6Q4 20 4 18V10Q4 8 6 8ZM 2 14H4M 20 14H22M 15 13V15M 9 13V15",
+            Self::Command => "M 12 19H20M 4 17L10 11L4 5",
+            Self::PullRequest => "M 21 18A3 3 0 1 1 15 18A3 3 0 1 1 21 18M 9 6A3 3 0 1 1 3 6A3 3 0 1 1 9 6M 13 6H16Q18 6 18 8V15M 6 9V21",
+            Self::Options => "M 10 5H3M 12 19H3M 14 3V7M 16 17V21M 21 12H12M 21 19H16M 21 5H14M 8 10V14M 8 12H3",
+            Self::Down => "M 6 9L12 15L18 9",
+            Self::Check => "M 20 6L9 17L4 12",
+            Self::Up => "M 5 12L12 5L19 12M 12 19V5",
+            Self::Lock => "M 5 11H19Q21 11 21 13V20Q21 22 19 22H5Q3 22 3 20V13Q3 11 5 11ZM 7 11V7A5 5 0 0 1 17 7V11",
+            Self::Warning => "M 21.7 18L13.7 4Q12 1.5 10.3 4L2.3 18Q1.3 21 4 21H20Q22.7 21 21.7 18M 12 9V13M 12 17V17.1",
+            Self::Spinner => "M 21 12A9 9 0 1 1 14.8 3.4",
         };
         let data = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="{path}" stroke="black" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.65"/></svg>"#

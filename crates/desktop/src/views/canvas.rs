@@ -505,7 +505,9 @@ impl WorkflowCanvasView {
     ) -> Self {
         let theme = store.read(cx).theme;
         let yaml_input = cx.new(|cx| {
-            TextInput::new("Workflow YAML source...", true, theme, cx).with_submit_on_enter(false)
+            TextInput::new("Workflow YAML source...", true, theme, cx)
+                .with_submit_on_enter(false)
+                .for_source()
         });
         let add_node_id_input = cx.new(|cx| TextInput::new("new-node-id", false, theme, cx));
         let add_node_detail_input =
@@ -2465,8 +2467,8 @@ impl WorkflowCanvasView {
                         div()
                             .id("workflow-yaml-raw-editor")
                             .flex_1()
+                            .min_w_0()
                             .h_full()
-                            .overflow_y_scroll()
                             .p(theme.space(surco_tokens::Space::Sm))
                             .child(self.yaml_input.clone()),
                     )

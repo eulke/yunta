@@ -9,7 +9,8 @@
 use gpui::{px, rgba, BoxShadow, FontWeight, Hsla, Pixels, SharedString, WindowAppearance};
 use serde::{Deserialize, Serialize};
 use surco_tokens::{
-    ElevationShadow, RadiusStep, Rgb, Rgba as TokenRgba, Space, Theme, TypeRole, TypeWeight,
+    CubicBezier, ElevationShadow, RadiusStep, Rgb, Rgba as TokenRgba, Space, Theme, TypeRole,
+    TypeWeight,
 };
 
 /// Base desktop UI text size in logical pixels (`13px` dense workstation default).
@@ -157,6 +158,27 @@ pub fn mono_font_family() -> SharedString {
     {
         SharedString::from("monospace")
     }
+}
+
+/// How far along its way something is at `progress` of its time, moving along `curve`.
+#[must_use]
+pub fn eased(curve: CubicBezier, progress: f32) -> f32 {
+    let [x1, y1, x2, y2] = curve.as_f32s();
+    let at = |a: f32, b: f32, t: f32| {
+        let left = 1. - t;
+        3. * left * left * t * a + 3. * left * t * t * b + t * t * t
+    };
+    let (mut low, mut high) = (0., 1.);
+    // Twelve halvings leave an error under a thousandth, less than a pixel of any travel.
+    for _ in 0..12 {
+        let middle = (low + high) / 2.;
+        if at(x1, x2, middle) < progress {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    at(y1, y2, (low + high) / 2.)
 }
 
 /// Converts an opaque `surco_tokens::Rgb` into a GPUI [`Hsla`].
@@ -418,6 +440,11 @@ impl DesktopTheme {
     }
 
     #[must_use]
+    pub fn control_primary_active(&self) -> Hsla {
+        rgb_to_hsla(self.tokens.controls.primary_active)
+    }
+
+    #[must_use]
     pub fn control_primary_ink(&self) -> Hsla {
         rgb_to_hsla(self.tokens.controls.primary_ink)
     }
@@ -426,6 +453,16 @@ impl DesktopTheme {
     #[must_use]
     pub fn tone_accent_fg(&self) -> Hsla {
         rgb_to_hsla(self.tokens.tones.accent.fg)
+    }
+
+    #[must_use]
+    pub fn tone_accent_bg(&self) -> Hsla {
+        rgb_to_hsla(self.tokens.tones.accent.bg)
+    }
+
+    #[must_use]
+    pub fn tone_accent_border(&self) -> Hsla {
+        rgb_to_hsla(self.tokens.tones.accent.border)
     }
 
     #[must_use]
@@ -446,6 +483,11 @@ impl DesktopTheme {
     #[must_use]
     pub fn tone_warning_bg(&self) -> Hsla {
         rgb_to_hsla(self.tokens.tones.warning.bg)
+    }
+
+    #[must_use]
+    pub fn tone_warning_border(&self) -> Hsla {
+        rgb_to_hsla(self.tokens.tones.warning.border)
     }
 
     #[must_use]

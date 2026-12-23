@@ -626,7 +626,7 @@ impl FactoryWorkspaceView {
                                     true,
                                     theme,
                                     cx.listener(|this, _, _, cx| {
-                                        this.jump_to_factory_section(
+                                        this.open_section(
                                             FactorySection::Migrations,
                                             cx,
                                         );

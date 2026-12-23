@@ -65,6 +65,12 @@ impl MainWindow {
             return;
         }
         window.focus(&self.focus, cx);
+        if dest == FactorySection::NewRun {
+            let shows_it = self.store.read(cx).main_window_shows_new_run();
+            self.connection
+                .update(cx, |c, cx| c.open_new_run(shows_it, cx));
+            return;
+        }
         self.store.update(cx, |s, cx| {
             if dest == FactorySection::Runs {
                 s.work_status_filter = None;
@@ -86,14 +92,14 @@ impl MainWindow {
         let s = self.store.read(cx);
         let t = &s.theme;
         let active = selected_destination(s) == Some(dest);
-        let new_run = dest == FactorySection::StartRun;
+        let new_run = dest == FactorySection::NewRun;
         let pending = if dest == FactorySection::Inbox {
             s.pending_decision_count()
         } else {
             0
         };
         let id = format!("nav-{}", label.to_lowercase().replace(' ', "-"));
-        let label = if new_run && s.start_correction.is_some() {
+        let label = if new_run && s.corrected_run().is_some() {
             "Continue correction"
         } else {
             label
@@ -137,7 +143,7 @@ impl MainWindow {
                 },
             ))
             .child(div().flex_1().min_w_0().child(label))
-            .when(new_run && s.start_correction.is_none(), |btn| {
+            .when(new_run && s.corrected_run().is_none(), |btn| {
                 btn.child(key("N", t))
             })
             .when(pending > 0, |btn| {
@@ -194,11 +200,11 @@ impl MainWindow {
             .items_center()
             .justify_end()
             .gap(t.scaled(8.))
-            .when(show_shortcuts && s.can_open_start_form(), |r| {
+            .when(show_shortcuts && s.can_open_new_run(), |r| {
                 r.child(
                     icon_button(
                         "titlebar-new",
-                        if s.start_correction.is_some() {
+                        if s.corrected_run().is_some() {
                             "Continue correction"
                         } else {
                             "New run"
@@ -208,9 +214,7 @@ impl MainWindow {
                         t,
                     )
                     .on_click(
-                        cx.listener(|this, _, w, cx| {
-                            this.navigate(FactorySection::StartRun, w, cx)
-                        }),
+                        cx.listener(|this, _, w, cx| this.navigate(FactorySection::NewRun, w, cx)),
                     ),
                 )
             })
@@ -399,6 +403,7 @@ impl MainWindow {
             .child(
                 div()
                     .id("titlebar-daemon-chip")
+                    .debug_selector(|| "titlebar-daemon-chip".to_string())
                     .role(gpui::Role::Button)
                     .cursor_pointer()
                     .flex()

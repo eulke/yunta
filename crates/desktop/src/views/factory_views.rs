@@ -2,7 +2,6 @@
 //! execution filters. Delivery groups work items, the merge queue and initiatives.
 //! Each view uses the connected actor’s permissions and operational state.
 
-mod execution;
 mod initiatives;
 mod settings;
 mod work_items;
@@ -14,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     canvas, div, point, prelude::*, px, App, Bounds, Context, Entity, FocusHandle, Focusable, Hsla,
-    KeyDownEvent, MouseButton, PathBuilder, Pixels, Render, SharedString, Window,
+    KeyDownEvent, PathBuilder, Pixels, Render, SharedString, Window,
 };
 use surco_tokens::{RadiusStep, Space, Tone, TypeRole};
 use yunta_domain::event::RunStatus;
@@ -29,18 +28,18 @@ use yunta_domain::metrics::{
 use yunta_protocol::methods::{Method, ProbeRowTone, ProbeStepState, ProviderProbeResult};
 use yunta_protocol::views::{
     DaemonNoticeTone, DaemonStatusView, ExpectedRevision, MigrationSeverity, ModelDiscoverySource,
-    PendingMigrationView, PreflightIssue, PreflightIssueKind, PreflightReport, ProjectInitView,
-    ProviderModelCatalogView, RemediationAction, WorkflowInputKind, WorkflowInputView,
+    PendingMigrationView, ProviderModelCatalogView,
 };
 
 use crate::connection::DaemonConnection;
 use crate::syntax::{build_unified_diff, highlight_lines_for_language, DiffLineKind, LanguageId};
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::confirmation::ConfirmationSheet;
+use crate::views::project_setup;
 use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::workspace::{
     format_migration_domain, format_migration_risk, format_run_status, ConfigScope, DesktopStore,
-    FactorySection, OperationalState, ProviderProbe, StartField, WindowOrigin, WorkSubtab,
+    FactorySection, OperationalState, ProviderProbe, WindowOrigin, WorkSubtab,
     CONFIRMATION_ARM_LOCK_MS,
 };
 
@@ -85,19 +84,6 @@ pub struct FactoryWorkspaceView {
     active_section: FactorySection,
     pub(crate) inbox_scroll: super::inbox::InboxScroll,
     focus: FocusHandle,
-    workspace_name_input: Entity<TextInput>,
-    start_workflow_input: Entity<TextInput>,
-    start_request_input: Entity<TextInput>,
-    /// The field of each text input of the workflow the form shows, by workflow and input.
-    start_input_entities: BTreeMap<(String, String), Entity<TextInput>>,
-    /// Where the focus sits on each choice input of the workflow the form shows.
-    start_choice_focus: BTreeMap<(String, String), FocusHandle>,
-    last_start_workflow: String,
-    last_start_request: String,
-    /// The text each field of [`Self::start_input_entities`] last showed or reported.
-    last_start_inputs: BTreeMap<(String, String), String>,
-    /// The count of the last focus move the store asked for that this view made.
-    applied_start_focus: u64,
     catalog_search: Entity<TextInput>,
     workflow_name: Entity<TextInput>,
     naming_workflow: bool,
@@ -105,8 +91,6 @@ pub struct FactoryWorkspaceView {
     settings_input: Entity<TextInput>,
     settings: settings::Panel,
     last_settings_project: Option<String>,
-    execution: execution::LaunchOptions,
-    launch_scroll: gpui::ScrollHandle,
     work_workflow_input: Entity<TextInput>,
     work_request_input: Entity<TextInput>,
     work_op_inputs: BTreeMap<String, Entity<TextInput>>,
@@ -117,6 +101,8 @@ pub struct FactoryWorkspaceView {
     last_settings_scope: ConfigScope,
     last_settings_yaml: String,
     last_daemon_id: String,
+    /// The provider a person is asked about before its CLI takes a turn they pay for.
+    test_turn: Option<String>,
     pending_destructive: Option<(PendingDestructiveAction, Instant)>,
     _destructive_unlock_task: Option<gpui::Task<()>>,
 }
@@ -142,46 +128,6 @@ impl FactoryWorkspaceView {
         cx: &mut Context<Self>,
     ) -> Self {
         let theme = store.read(cx).theme;
-        let workspace_name_input = cx.new(|cx| TextInput::new("Workspace name", false, theme, cx));
-        cx.subscribe(&workspace_name_input, |this, _, event, cx| match event {
-            TextInputEvent::Changed(text) => this.store.update(cx, |s, cx| {
-                if let Some(draft) = &mut s.workspace_picker.draft {
-                    draft.name = text.clone();
-                    s.workspace_picker.error = None;
-                    cx.notify();
-                }
-            }),
-            TextInputEvent::Submitted(_) => {
-                this.connection.update(cx, |c, cx| c.create_workspace(cx))
-            }
-            TextInputEvent::Cancelled => this.store.update(cx, |s, cx| {
-                if !s.workspace_picker.saving {
-                    s.workspace_picker.draft = None;
-                    cx.notify();
-                }
-            }),
-            TextInputEvent::Left(_) => {}
-        })
-        .detach();
-        let start_workflow_input = cx.new(|cx| {
-            TextInput::new(
-                "Workflow name (Enter to check preflight)...",
-                false,
-                theme,
-                cx,
-            )
-            .with_leave_on_outside_press()
-        });
-        let start_request_input = cx.new(|cx| {
-            TextInput::new(
-                "Describe the change or task for this run...",
-                true,
-                theme,
-                cx,
-            )
-            .with_submit_on_enter(false)
-            .with_leave_on_outside_press()
-        });
         let catalog_search = cx.new(|cx| TextInput::new("Find a workflow", false, theme, cx));
         let workflow_name = cx.new(|cx| TextInput::new("Workflow name", false, theme, cx));
         cx.subscribe(&catalog_search, |this, _, event, cx| {
@@ -209,7 +155,9 @@ impl FactoryWorkspaceView {
             )
         });
         let settings_input = cx.new(|cx| {
-            TextInput::new("YAML configuration...", true, theme, cx).with_submit_on_enter(false)
+            TextInput::new("YAML configuration...", true, theme, cx)
+                .with_submit_on_enter(false)
+                .for_source()
         });
         let work_workflow_input = cx.new(|cx| {
             TextInput::new("Workflow name (e.g. fragua)...", false, theme, cx)
@@ -224,54 +172,6 @@ impl FactoryWorkspaceView {
             )
             .with_submit_on_enter(false)
         });
-
-        let conn_wf = connection.clone();
-        cx.subscribe(
-            &start_workflow_input,
-            move |this, _, event, cx| match event {
-                TextInputEvent::Changed(wf) => {
-                    this.last_start_workflow = wf.clone();
-                    conn_wf.update(cx, |c, cx| {
-                        c.invalidate_preflight_for_workflow_edit(wf.clone(), cx);
-                    });
-                }
-                TextInputEvent::Submitted(wf) => {
-                    this.last_start_workflow = wf.clone();
-                    conn_wf.update(cx, |c, cx| c.run_preflight(wf.clone(), cx));
-                }
-                TextInputEvent::Left(_) => {
-                    conn_wf.update(cx, |c, cx| c.commit_start_field(cx));
-                }
-                TextInputEvent::Cancelled => {}
-            },
-        )
-        .detach();
-
-        let store_req = store.clone();
-        let conn_req = connection.clone();
-        cx.subscribe(
-            &start_request_input,
-            move |this, _, event, cx| match event {
-                TextInputEvent::Changed(req) => {
-                    this.last_start_request = req.clone();
-                    store_req.update(cx, |s, cx| {
-                        let workflow = s.effective_start_workflow();
-                        s.type_start_text(&workflow, &StartField::Request, req.clone());
-                        cx.notify();
-                    });
-                }
-                TextInputEvent::Submitted(_) | TextInputEvent::Left(_) => {
-                    store_req.update(cx, |s, cx| {
-                        let workflow = s.effective_start_workflow();
-                        s.leave_start_field(&workflow, &StartField::Request);
-                        cx.notify();
-                    });
-                    conn_req.update(cx, |c, cx| c.commit_start_field(cx));
-                }
-                TextInputEvent::Cancelled => {}
-            },
-        )
-        .detach();
 
         let store_k = store.clone();
         let conn_k = connection.clone();
@@ -353,11 +253,6 @@ impl FactoryWorkspaceView {
             if daemon_changed {
                 this.last_daemon_id = daemon_id;
                 this.disarm_destructive();
-                this.last_start_workflow.clear();
-                this.last_start_request.clear();
-                this.start_input_entities.clear();
-                this.start_choice_focus.clear();
-                this.last_start_inputs.clear();
                 this.last_settings_yaml.clear();
                 this.settings = settings::Panel::new(theme, cx);
                 this.last_settings_project = None;
@@ -370,36 +265,16 @@ impl FactoryWorkspaceView {
                 this.workflow_name.update(cx, |i, cx| i.clear(cx));
                 this.naming_workflow = false;
                 this.knowledge_search_input.update(cx, |i, cx| i.clear(cx));
-                this.start_workflow_input.update(cx, |i, cx| i.clear(cx));
-                this.start_request_input.update(cx, |i, cx| i.clear(cx));
                 this.settings_input.update(cx, |i, cx| i.clear(cx));
                 this.work_workflow_input.update(cx, |i, cx| i.clear(cx));
                 this.work_request_input.update(cx, |i, cx| i.clear(cx));
             }
-            let picker = &store.read(cx).workspace_picker;
-            let name = picker
-                .draft
-                .as_ref()
-                .map(|w| w.name.clone())
-                .unwrap_or_default();
-            let saving = picker.saving;
-            this.workspace_name_input.update(cx, |i, cx| {
-                i.set_theme(theme);
-                i.set_disabled(saving, None);
-                i.set_text(name, cx);
-            });
-            this.start_workflow_input
-                .update(cx, |i, _| i.set_theme(theme));
-            this.start_request_input
-                .update(cx, |i, _| i.set_theme(theme));
             this.catalog_search.update(cx, |i, _| i.set_theme(theme));
             this.workflow_name.update(cx, |i, _| i.set_theme(theme));
             this.knowledge_search_input
                 .update(cx, |i, _| i.set_theme(theme));
             this.settings_input.update(cx, |i, _| i.set_theme(theme));
             this.sync_settings_input(cx);
-            this.sync_start_run_inputs(cx);
-            this.execution.sync(store.read(cx));
             this.sync_workspace_admin_inputs(cx);
             this.sync_work_inbox_inputs(cx);
             this.sync_initiative_inputs(cx);
@@ -409,11 +284,6 @@ impl FactoryWorkspaceView {
         .detach();
 
         let initial_daemon_id = store.read(cx).active_daemon.id.clone();
-        let applied_start_focus = store
-            .read(cx)
-            .start_run_focus
-            .as_ref()
-            .map_or(0, |(count, _)| *count);
         Self {
             store,
             connection,
@@ -422,15 +292,6 @@ impl FactoryWorkspaceView {
             active_section: FactorySection::Runs,
             inbox_scroll: Default::default(),
             focus: cx.focus_handle(),
-            workspace_name_input,
-            start_workflow_input,
-            start_request_input,
-            start_input_entities: BTreeMap::new(),
-            start_choice_focus: BTreeMap::new(),
-            last_start_workflow: String::new(),
-            last_start_request: String::new(),
-            last_start_inputs: BTreeMap::new(),
-            applied_start_focus,
             catalog_search,
             workflow_name,
             naming_workflow: false,
@@ -438,8 +299,6 @@ impl FactoryWorkspaceView {
             settings_input,
             settings: settings::Panel::new(theme, cx),
             last_settings_project: None,
-            execution: execution::LaunchOptions::default(),
-            launch_scroll: gpui::ScrollHandle::new(),
             work_workflow_input,
             work_request_input,
             work_op_inputs: BTreeMap::new(),
@@ -450,6 +309,7 @@ impl FactoryWorkspaceView {
             last_settings_scope: ConfigScope::Project,
             last_settings_yaml: String::new(),
             last_daemon_id: initial_daemon_id,
+            test_turn: None,
             pending_destructive: None,
             _destructive_unlock_task: None,
         }
@@ -468,137 +328,19 @@ impl FactoryWorkspaceView {
         self
     }
 
-    /// Binds this entity to `section` and keeps Settings and Start Run inputs synchronized.
+    /// Binds this entity to `section` and keeps the text inputs of its forms synchronized.
     pub fn bind_section(&mut self, section: FactorySection, cx: &mut Context<Self>) {
         if self.active_section != section {
             self.disarm_destructive();
-            self.execution = execution::LaunchOptions::default();
         }
         self.active_section = section;
         if section == FactorySection::Settings {
             self.sync_settings_input(cx);
-        } else if section == FactorySection::StartRun {
-            self.sync_start_run_inputs(cx);
         } else if section == FactorySection::Workspaces {
             self.sync_workspace_admin_inputs(cx);
         } else if section == FactorySection::Delivery {
             self.sync_work_inbox_inputs(cx);
             self.sync_initiative_inputs(cx);
-        }
-    }
-
-    /// Returns the Start Run workflow text input entity.
-    #[must_use]
-    pub fn start_workflow_input(&self) -> &Entity<TextInput> {
-        &self.start_workflow_input
-    }
-
-    /// Returns the Start Run request text input entity.
-    #[must_use]
-    pub fn start_request_input(&self) -> &Entity<TextInput> {
-        &self.start_request_input
-    }
-
-    /// Returns a managed custom Start Run text input entity by `(workflow, input_name)`.
-    #[must_use]
-    pub fn start_input_entity(&self, workflow: &str, name: &str) -> Option<&Entity<TextInput>> {
-        self.start_input_entities
-            .get(&(workflow.to_string(), name.to_string()))
-    }
-
-    #[must_use]
-    pub fn start_choice_focus(&self, workflow: &str, name: &str) -> Option<&FocusHandle> {
-        self.start_choice_focus
-            .get(&(workflow.to_string(), name.to_string()))
-    }
-
-    /// Returns the number of managed custom Start Run text input entities.
-    #[must_use]
-    pub fn start_input_entity_count(&self) -> usize {
-        self.start_input_entities.len()
-    }
-
-    /// Starts the run with what the form holds when Start is offered; a press while it is not
-    /// sends nothing.
-    pub fn trigger_start_run(&self, cx: &mut Context<Self>) {
-        let run = {
-            let s = self.store.read(cx);
-            s.start_offered()
-                .then(|| s.start_run_request_for(&s.effective_start_workflow()))
-        };
-        if let Some(run) = run {
-            self.connection.update(cx, |c, cx| c.start_run(run, cx));
-        }
-    }
-
-    /// The person picks `value` of the choice input `input`, with one click or one key: the form
-    /// holds it, and asks again when what it holds changed.
-    pub fn choose_start_input(&self, input: &str, value: &str, cx: &mut Context<Self>) {
-        if !self.store.read(cx).start_form_takes_edits() {
-            return;
-        }
-        self.store.update(cx, |s, cx| {
-            let workflow = s.effective_start_workflow();
-            s.choose_start_value(&workflow, input, value.to_string());
-            cx.notify();
-        });
-        self.connection.update(cx, |c, cx| c.commit_start_field(cx));
-    }
-
-    /// Picks the value right of the one the choice input `input` shows (`forward`), or left of
-    /// it; with none shown, the last or the first.
-    fn step_start_choice(&self, input: &str, forward: bool, cx: &mut Context<Self>) {
-        let value = {
-            let s = self.store.read(cx);
-            let workflow = s.effective_start_workflow();
-            s.start_declared_inputs(&workflow)
-                .iter()
-                .find(|inp| inp.name == input)
-                .and_then(|inp| {
-                    let values = choice_values(inp);
-                    let last = values.len().checked_sub(1)?;
-                    let at = values
-                        .iter()
-                        .position(|value| value == s.start_shown(&workflow, inp));
-                    let next = match (forward, at) {
-                        (false, Some(i)) => i.saturating_sub(1),
-                        (true, Some(i)) => (i + 1).min(last),
-                        (false, None) => 0,
-                        (true, None) => last,
-                    };
-                    values.get(next).cloned()
-                })
-        };
-        if let Some(value) = value {
-            self.choose_start_input(input, &value, cx);
-        }
-    }
-
-    /// Moves the focus to the field the store last asked for, once per ask.
-    fn apply_start_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (count, field, workflow) = {
-            let s = self.store.read(cx);
-            let Some((count, field)) = s.start_run_focus.clone() else {
-                return;
-            };
-            (count, field, s.effective_start_workflow())
-        };
-        if count == self.applied_start_focus {
-            return;
-        }
-        let handle = match &field {
-            StartField::Request => Some(self.start_request_input.read(cx).focus_handle(cx)),
-            StartField::Input(name) => {
-                let key = (workflow, name.clone());
-                self.start_input_entities
-                    .get(&key)
-                    .map(|entity| entity.read(cx).focus_handle(cx))
-                    .or_else(|| self.start_choice_focus.get(&key).cloned())
-            }
-        };
-        if let Some(handle) = handle {
-            self.applied_start_focus = count;
-            window.defer(cx, move |window, cx| window.focus(&handle, cx));
         }
     }
 
@@ -915,981 +657,47 @@ impl FactoryWorkspaceView {
         }
     }
 
-    fn sync_start_run_inputs(&mut self, cx: &mut Context<Self>) {
-        let (wf, req, takes_edits, theme, active_wf, text_inputs, choice_inputs) = {
-            let s = self.store.read(cx);
-            let active_wf = s.effective_start_workflow();
-            let declared: Vec<&WorkflowInputView> = s
-                .start_declared_inputs(&active_wf)
-                .iter()
-                .filter(|inp| !inp.is_request)
-                .collect();
-            let text_inputs: Vec<(WorkflowInputView, String)> = declared
-                .iter()
-                .filter(|inp| choice_values(inp).is_empty())
-                .map(|inp| ((*inp).clone(), s.start_shown(&active_wf, inp).to_string()))
-                .collect();
-            let choice_inputs: Vec<String> = declared
-                .iter()
-                .filter(|inp| !choice_values(inp).is_empty())
-                .map(|inp| inp.name.clone())
-                .collect();
-            (
-                s.start_draft().workflow.clone(),
-                s.start_draft().request.clone(),
-                s.start_form_takes_edits(),
-                s.theme,
-                active_wf,
-                text_inputs,
-                choice_inputs,
-            )
-        };
-        if wf != self.last_start_workflow {
-            self.last_start_workflow = wf.clone();
-            self.start_workflow_input.update(cx, |inp, cx| {
-                inp.set_disabled(!takes_edits, None);
-                inp.set_text(wf, cx);
-            });
+    fn render_project_setup(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::Div {
+        let store = self.store.read(cx);
+        let submitting = store.init_submitting;
+        let preview = project_setup::preview(store, theme);
+        let look = project_setup::next_look(store);
+        let look_id = if store.init_preview.is_some() {
+            "settings-init-toggle-yaml-btn"
         } else {
-            self.start_workflow_input
-                .update(cx, |inp, _| inp.set_disabled(!takes_edits, None));
-        }
-        if req != self.last_start_request {
-            self.last_start_request = req.clone();
-            self.start_request_input.update(cx, |inp, cx| {
-                inp.set_disabled(!takes_edits, None);
-                inp.set_text(req, cx);
-            });
-        } else {
-            self.start_request_input
-                .update(cx, |inp, _| inp.set_disabled(!takes_edits, None));
-        }
-
-        let text_keys: BTreeSet<(String, String)> = text_inputs
-            .iter()
-            .map(|(inp, _)| (active_wf.clone(), inp.name.clone()))
-            .collect();
-        self.start_input_entities
-            .retain(|key, _| text_keys.contains(key));
-        self.last_start_inputs
-            .retain(|key, _| text_keys.contains(key));
-        let choice_keys: BTreeSet<(String, String)> = choice_inputs
-            .into_iter()
-            .map(|name| (active_wf.clone(), name))
-            .collect();
-        self.start_choice_focus
-            .retain(|key, _| choice_keys.contains(key));
-        for key in choice_keys {
-            self.start_choice_focus
-                .entry(key)
-                .or_insert_with(|| cx.focus_handle());
-        }
-
-        for (inp, desired) in text_inputs {
-            let key = (active_wf.clone(), inp.name.clone());
-            if let Some(entity) = self.start_input_entities.get(&key) {
-                let last_seen = self
-                    .last_start_inputs
-                    .get(&key)
-                    .map(String::as_str)
-                    .unwrap_or("");
-                if desired.as_str() != last_seen {
-                    self.last_start_inputs.insert(key.clone(), desired.clone());
-                    entity.update(cx, |ti, cx| {
-                        ti.set_theme(theme);
-                        ti.set_disabled(!takes_edits, None);
-                        ti.set_text(desired, cx);
-                    });
-                } else {
-                    entity.update(cx, |ti, _| {
-                        ti.set_theme(theme);
-                        ti.set_disabled(!takes_edits, None);
-                    });
-                }
-            } else {
-                let multiline = matches!(inp.kind, WorkflowInputKind::Document { .. });
-                let placeholder = inp
-                    .description
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|d| !d.is_empty())
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| match inp.kind {
-                        WorkflowInputKind::Int => "Enter an integer...".to_string(),
-                        WorkflowInputKind::Document { .. } => "Enter document...".to_string(),
-                        _ => format!("Enter {}...", inp.name),
-                    });
-                let entity = cx.new(|cx| {
-                    TextInput::new(placeholder, multiline, theme, cx)
-                        .with_submit_on_enter(false)
-                        .with_leave_on_outside_press()
-                });
-                entity.update(cx, |ti, cx| {
-                    ti.set_disabled(!takes_edits, None);
-                    if !desired.is_empty() {
-                        ti.set_text(desired.clone(), cx);
-                    }
-                });
-                self.last_start_inputs.insert(key.clone(), desired);
-                let store_inp = self.store.clone();
-                let conn_inp = self.connection.clone();
-                let key_for_sub = key.clone();
-                cx.subscribe(&entity, move |this, _, event, cx| {
-                    let (workflow, name) = &key_for_sub;
-                    let field = StartField::Input(name.clone());
-                    match event {
-                        TextInputEvent::Changed(text) => {
-                            this.last_start_inputs
-                                .insert(key_for_sub.clone(), text.clone());
-                            store_inp.update(cx, |s, cx| {
-                                s.type_start_text(workflow, &field, text.clone());
-                                cx.notify();
-                            });
-                        }
-                        TextInputEvent::Submitted(_) | TextInputEvent::Left(_) => {
-                            store_inp.update(cx, |s, cx| {
-                                s.leave_start_field(workflow, &field);
-                                cx.notify();
-                            });
-                            conn_inp.update(cx, |c, cx| c.commit_start_field(cx));
-                        }
-                        TextInputEvent::Cancelled => {}
-                    }
-                })
-                .detach();
-                self.start_input_entities.insert(key, entity);
-            }
-        }
-    }
-
-    fn render_start_run(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let (
-            lines,
-            workflows,
-            active_wf,
-            declared,
-            start_err,
-            init_preview,
-            init_preview_loading,
-            init_submitting,
-            init_show_yaml,
-            takes_edits,
-            preflight_loading,
-            is_admin,
-            optional_expanded,
-            report_ok,
-        ) = {
-            let s = self.store.read(cx);
-            let active_wf = s.effective_start_workflow();
-            (
-                start_form_lines(s),
-                s.start_workflows().to_vec(),
-                active_wf.clone(),
-                s.start_declared_inputs(&active_wf).to_vec(),
-                s.start_run_error.clone(),
-                s.init_preview.clone(),
-                s.init_preview_loading,
-                s.init_submitting,
-                s.init_show_yaml,
-                s.start_form_takes_edits(),
-                s.start_run_preflight_loading,
-                s.is_admin(),
-                s.start_run_optional_inputs_expanded,
-                s.start_settled_report().map(PreflightReport::ok),
-            )
+            "settings-init-load-preview-btn"
         };
-
-        let request_inputs: Vec<&WorkflowInputView> =
-            declared.iter().filter(|i| i.is_request).collect();
-        let (required_inputs, optional_inputs): (Vec<&WorkflowInputView>, Vec<&WorkflowInputView>) =
-            declared
-                .iter()
-                .filter(|i| !i.is_request)
-                .partition(|i| i.needs_value());
-        let request_required = request_inputs.iter().any(|i| i.needs_value());
-        let request_desc = request_inputs
-            .iter()
-            .filter_map(|i| i.description.as_deref().map(str::trim))
-            .find(|d| !d.is_empty());
-        let optional_has_issue = optional_inputs.iter().any(|inp| {
-            let field = StartField::Input(inp.name.clone());
-            lines
-                .iter()
-                .any(|line| line.kind == StartLineKind::FieldIssue(field.clone()))
-        });
-        let show_optional = optional_expanded || optional_has_issue;
-
-        let mut col = div()
-            .id("factory-start-run-scroll")
-            .track_scroll(&self.launch_scroll)
-            .flex_1()
-            .overflow_y_scroll()
-            .p(theme.space(Space::Lg))
+        let actions = div()
             .flex()
-            .flex_col()
-            .gap(theme.space(Space::Md));
-
-        col = col.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(super::components::heading("Check readiness", 15., theme))
-                .child(small_btn(
-                    "start-run-recheck-btn",
-                    if report_ok.is_some() || start_err.is_some() {
-                        "Check again"
-                    } else {
-                        "Check readiness"
-                    },
-                    takes_edits && !preflight_loading,
-                    theme,
-                    cx.listener(move |this, _, _, cx| {
-                        let wf = this.store.read(cx).effective_start_workflow();
-                        this.connection.update(cx, |c, cx| c.run_preflight(wf, cx));
-                    }),
-                )),
-        );
-
-        let creating_workspace = {
-            let s = self.store.read(cx);
-            s.workspace_picker.draft.is_some()
-                && s.workspace_admin
-                    .can_create_unbound_workspace(s.connected_role, s.maintenance_reason.is_some())
-        };
-
-        for line in &lines {
-            match line.kind {
-                StartLineKind::Notice => {
-                    col = col.child(
-                        div()
-                            .p(theme.space(Space::Md))
-                            .rounded(theme.radius(RadiusStep::Sm))
-                            .bg(theme.tone_warning_bg())
-                            .border_1()
-                            .border_color(theme.tone_warning_fg())
-                            .text_size(theme.scaled(12.5))
-                            .text_color(theme.tone_warning_fg())
-                            .child(SharedString::from(line.text.clone())),
-                    );
-                }
-                StartLineKind::Status => {
-                    let tone = match report_ok {
-                        Some(true) => theme.tone_success_fg(),
-                        Some(false) => theme.tone_danger_fg(),
-                        None => theme.ink_muted(),
-                    };
-                    col = col.child(
-                        div()
-                            .text_size(theme.scaled(12.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(tone)
-                            .child(SharedString::from(line.text.clone())),
-                    );
-                }
-                StartLineKind::Warning => {
-                    col = col.child(
-                        div()
-                            .text_size(theme.type_px(TypeRole::Caption))
-                            .text_color(theme.tone_warning_fg())
-                            .child(SharedString::from(line.text.clone())),
-                    );
-                }
-                _ => {}
-            }
-        }
-
-        let correcting = self.store.read(cx).start_correction.is_some();
-        if let Some(original) = &self.store.read(cx).start_correction {
-            let s = self.store.read(cx);
-            let target = s
-                .correction_source()
-                .and_then(run_destination)
-                .unwrap_or_else(|| "Destination unavailable".into());
-            let scope = s
-                .start_settled_report()
-                .and_then(|report| report.target.as_ref())
-                .map(|target| workspaces::target_scope(target, theme));
-            col = col.child(
-                div().flex().flex_col().gap(theme.space(Space::Sm))
-                    .child(format!("Correction for r/{} · {target}", original.short_id()))
-                    .children(scope)
-                    .child(div().text_color(theme.ink_muted()).child(
-                        "Commit your fix first. This starts a new run on the current base. The original stays stopped."
-                    ))
-                    .child(small_btn("start-leave-correction", "Back to new run",
-                        !s.start_in_flight() && !s.init_submitting, theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.connection.update(cx, |c, cx| c.prepare_correction(None, cx));
-                        }))),
-            );
-        } else {
-            col = col.child(self.workspace_picker(theme, cx));
-            if creating_workspace {
-                return col.into_any_element();
-            }
-        }
-
-        // Workflow selector pills + custom workflow input
-        let mut wf_card = div()
-            .p(theme.space(Space::Md))
-            .rounded(theme.radius(RadiusStep::Sm))
-            .bg(theme.surface_raised())
-            .border_1()
-            .border_color(theme.border_subtle())
-            .flex()
-            .flex_col()
-            .gap(theme.space(Space::Sm))
-            .child(super::components::heading("Workflow", 15., theme));
-
-        if workflows.len() > 1 || workflows.first().is_some_and(|wf| wf.name != active_wf) {
-            wf_card = wf_card.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(theme.space(Space::Xs))
-                    .children(workflows.iter().map(|wf| {
-                        let wf_name = wf.name.clone();
-                        let selected = wf.name == active_wf;
-                        let chip_id = format!("start-wf-chip-{}", wf.name);
-                        let chip = div()
-                            .id(SharedString::from(chip_id.clone()))
-                            .debug_selector(|| chip_id)
-                            .px(theme.space(Space::Sm))
-                            .py(theme.scaled(5.))
-                            .rounded(theme.scaled(6.))
-                            .bg(if selected {
-                                theme.control_selected()
-                            } else {
-                                theme.surface_base()
-                            })
-                            .border_1()
-                            .border_color(if selected {
-                                theme.control_selected_border()
-                            } else {
-                                theme.border_subtle()
-                            })
-                            .font_family(mono_font_family())
-                            .text_size(theme.type_px(TypeRole::Caption))
-                            .text_color(theme.ink_primary())
-                            .child(SharedString::from(wf.name.clone()));
-                        if takes_edits {
-                            chip.cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.connection
-                                        .update(cx, |c, cx| c.run_preflight(wf_name.clone(), cx));
-                                }))
-                        } else {
-                            chip
-                        }
-                    })),
-            );
-        }
-
-        let request_heading = if request_required {
-            "Request *"
-        } else {
-            "Request (optional)"
-        };
-        wf_card = wf_card
-            .when(correcting, |card| card.child(active_wf.clone()))
-            .when(!correcting, |card| {
-                card.child(self.start_workflow_input.clone())
-            })
-            .child(super::components::heading(request_heading, 13., theme));
-        if let Some(desc) = request_desc {
-            wf_card = wf_card.child(
-                div()
-                    .text_size(theme.type_px(TypeRole::Caption))
-                    .text_color(theme.ink_muted())
-                    .child(SharedString::from(desc.to_string())),
-            );
-        }
-        wf_card = wf_card
-            .child(
-                div()
-                    .debug_selector(|| "start-run-request-input".to_string())
-                    .child(self.start_request_input.clone()),
-            )
-            .children(field_issue_lines(&lines, &StartField::Request, theme));
-
-        for inp in &required_inputs {
-            wf_card = wf_card.child(self.render_start_custom_input(
-                &active_wf,
-                inp,
-                &lines,
-                takes_edits,
-                theme,
-                cx,
-            ));
-        }
-
-        if !optional_inputs.is_empty() {
-            let opt_count = optional_inputs.len();
-            let toggle_label = if show_optional {
-                format!("WORKFLOW INPUTS ({opt_count}) [HIDE]")
-            } else {
-                format!("WORKFLOW INPUTS ({opt_count}) [SHOW]")
-            };
-            let mut opt_section = div()
-                .flex()
-                .flex_col()
-                .gap(theme.space(Space::Sm))
-                .pt(theme.space(Space::Xs))
-                .child(
-                    div()
-                        .id("start-run-optional-inputs-toggle")
-                        .debug_selector(|| "start-run-optional-inputs-toggle".to_string())
-                        .cursor_pointer()
-                        .text_size(theme.type_px(TypeRole::Caption))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.ink_body())
-                        .child(SharedString::from(toggle_label))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.store.update(cx, |s, cx| {
-                                s.start_run_optional_inputs_expanded =
-                                    !s.start_run_optional_inputs_expanded;
-                                cx.notify();
-                            });
-                        })),
-                );
-            if show_optional {
-                for inp in &optional_inputs {
-                    opt_section = opt_section.child(self.render_start_custom_input(
-                        &active_wf,
-                        inp,
-                        &lines,
-                        takes_edits,
-                        theme,
-                        cx,
-                    ));
-                }
-            }
-            wf_card = wf_card.child(opt_section);
-        }
-
-        if let Some(options) = self.render_execution(theme, cx) {
-            wf_card = wf_card.child(options);
-        }
-        let caption = lines
-            .iter()
-            .find(|line| line.kind == StartLineKind::Caption)
-            .map(|line| line.text.clone())
-            .unwrap_or_default();
-        let (start_label, offered) = lines
-            .iter()
-            .find_map(|line| match line.kind {
-                StartLineKind::Start { offered } => Some((line.text.clone(), offered)),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let issues_anchor = gpui::ScrollAnchor::for_handle(self.launch_scroll.clone());
-        let issue_link = issues_anchor.clone();
-        let submit = div()
-            .flex()
-            .flex_none()
             .flex_row()
             .items_center()
-            .justify_between()
             .gap(theme.space(Space::Sm))
-            .border_t_1()
-            .border_color(theme.border_subtle())
-            .px(theme.space(Space::Lg))
-            .py(theme.space(Space::Sm))
-            .child(
-                div()
-                    .min_w_0()
-                    .text_size(theme.type_px(TypeRole::Caption))
-                    .text_color(theme.ink_muted())
-                    .child(SharedString::from(caption)),
-            )
-            .when(
-                lines
-                    .iter()
-                    .any(|line| line.kind == StartLineKind::BlockerHeading),
-                |row| {
-                    row.child(small_btn(
-                        "start-issues",
-                        "Show blockers",
-                        true,
-                        theme,
-                        cx.listener(move |_, _, window, cx| issue_link.scroll_to(window, cx)),
-                    ))
+            .child(primary_btn(
+                "settings-init-apply-btn",
+                if submitting {
+                    "Initializing..."
+                } else {
+                    "Initialize Starter Config"
                 },
-            )
-            .child(
-                primary_btn(
-                    "start-run-submit-btn",
-                    &start_label,
-                    offered,
-                    theme,
-                    cx.listener(move |this, _, _, cx| {
-                        this.trigger_start_run(cx);
-                    }),
-                )
-                .px(theme.scaled(15.))
-                .py(theme.scaled(7.))
-                .rounded(theme.scaled(6.))
-                .text_size(theme.scaled(13.))
-                .flex_none()
-                .debug_selector(|| "start-run-submit-btn".to_string()),
-            );
-        col = col.child(wf_card);
-
-        if let Some(err) = start_err {
-            col = col.child(self.render_raced_start_error(
-                &err,
-                is_admin,
-                init_submitting,
+                !submitting,
                 theme,
-                cx,
-            ));
-        }
-
-        let mut cards: Vec<Vec<&StartLine>> = Vec::new();
-        for line in &lines {
-            match line.kind {
-                StartLineKind::BlockerHeading => cards.push(vec![line]),
-                StartLineKind::BlockerMessage
-                | StartLineKind::BlockerFix
-                | StartLineKind::Remedy(_) => {
-                    if let Some(card) = cards.last_mut() {
-                        card.push(line);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !cards.is_empty() {
-            let mut issues_col = div()
-                .id("start-issues-list")
-                .anchor_scroll(Some(issues_anchor))
-                .flex()
-                .flex_col()
-                .gap(theme.space(Space::Sm))
-                .child(section_label("PREFLIGHT BLOCKERS", theme));
-            let mut init_box_drawn = false;
-            for (idx, card) in cards.iter().enumerate() {
-                issues_col = issues_col.child(self.render_blocker_card(
-                    idx,
-                    card,
-                    is_admin,
-                    &mut init_box_drawn,
-                    init_preview.as_ref(),
-                    init_preview_loading,
-                    init_submitting,
-                    init_show_yaml,
-                    theme,
-                    cx,
-                ));
-            }
-            col = col.child(issues_col);
-        }
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(col.min_h_0())
-            .child(submit)
-            .into_any_element()
-    }
-
-    fn render_start_custom_input(
-        &self,
-        active_wf: &str,
-        inp: &WorkflowInputView,
-        lines: &[StartLine],
-        takes_edits: bool,
-        theme: &DesktopTheme,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let label = if inp.needs_value() {
-            format!("{} *", inp.name.to_uppercase())
-        } else {
-            inp.name.to_uppercase()
-        };
-        let mut field = div()
-            .flex()
-            .flex_col()
-            .gap(theme.space(Space::Xxs))
-            .child(section_label(&label, theme));
-
-        if let Some(desc) = inp
-            .description
-            .as_deref()
-            .map(str::trim)
-            .filter(|d| !d.is_empty())
-        {
-            field = field.child(
-                div()
-                    .text_size(theme.type_px(TypeRole::Caption))
-                    .text_color(theme.ink_muted())
-                    .child(SharedString::from(desc.to_string())),
-            );
-        }
-
-        let key = (active_wf.to_string(), inp.name.clone());
-        if let Some(entity) = self.start_input_entities.get(&key) {
-            let selector = format!("start-input-text-{}", inp.name);
-            field = field.child(div().debug_selector(|| selector).child(entity.clone()));
-        } else {
-            let kind = if matches!(inp.kind, WorkflowInputKind::Bool) {
-                "bool"
-            } else {
-                "enum"
-            };
-            let mut row = div()
-                .id(SharedString::from(format!(
-                    "start-input-{kind}-{}",
-                    inp.name
-                )))
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(theme.space(Space::Xs));
-            if let Some(focus) = self.start_choice_focus.get(&key) {
-                let focus_click = focus.clone();
-                let name_keys = inp.name.clone();
-                row = row
-                    .track_focus(focus)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |_, _, window, cx| window.focus(&focus_click, cx)),
-                    )
-                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-                        match ev.keystroke.key.as_str() {
-                            "left" => {
-                                this.step_start_choice(&name_keys, false, cx);
-                                cx.stop_propagation();
-                            }
-                            "right" => {
-                                this.step_start_choice(&name_keys, true, cx);
-                                cx.stop_propagation();
-                            }
-                            _ => {}
-                        }
-                    }));
-            }
-            for line in lines {
-                let StartLineKind::Choice {
-                    input,
-                    value,
-                    chosen,
-                } = &line.kind
-                else {
-                    continue;
-                };
-                if input != &inp.name {
-                    continue;
-                }
-                let chip_id = format!("start-input-{kind}-{}-{value}", inp.name);
-                let chip = div()
-                    .id(SharedString::from(chip_id.clone()))
-                    .debug_selector(|| chip_id)
-                    .px(theme.space(Space::Sm))
-                    .py(theme.space(Space::Xxs))
-                    .rounded(theme.radius(RadiusStep::Xs))
-                    .bg(if *chosen {
-                        theme.control_selected()
-                    } else {
-                        theme.surface_base()
-                    })
-                    .border_1()
-                    .border_color(if *chosen {
-                        theme.control_selected_border()
-                    } else {
-                        theme.border_subtle()
-                    })
-                    .font_family(mono_font_family())
-                    .text_size(theme.type_px(TypeRole::Caption))
-                    .text_color(theme.ink_primary())
-                    .child(SharedString::from(line.text.clone()));
-                let (name_click, value_click) = (inp.name.clone(), value.clone());
-                row = row.child(if takes_edits {
-                    chip.cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.choose_start_input(&name_click, &value_click, cx);
-                        }))
-                } else {
-                    chip
-                });
-            }
-            field = field.child(row);
-        }
-
-        field
-            .children(field_issue_lines(
-                lines,
-                &StartField::Input(inp.name.clone()),
-                theme,
+                cx.listener(|this, _, _, cx| {
+                    this.connection
+                        .update(cx, |c, cx| c.init_project(false, cx));
+                }),
             ))
-            .into_any_element()
-    }
-
-    fn render_raced_start_error(
-        &self,
-        err: &yunta_protocol::error::ProtocolError,
-        is_admin: bool,
-        init_submitting: bool,
-        theme: &DesktopTheme,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let mut banner = div()
-            .p(theme.space(Space::Md))
-            .rounded(theme.radius(RadiusStep::Sm))
-            .bg(theme.tone_danger_bg())
-            .border_1()
-            .border_color(theme.tone_danger_fg())
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(theme.space(Space::Md))
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap(theme.space(Space::Xxs))
-                    .child(
-                        div()
-                            .text_size(theme.scaled(12.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.tone_danger_fg())
-                            .child("Run start blocked"),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.type_px(TypeRole::Caption))
-                            .text_color(theme.tone_danger_fg())
-                            .child(SharedString::from(err.to_string())),
-                    ),
-            );
-
-        match err.rule.as_deref() {
-            Some("project_not_initialized") => {
-                if is_admin {
-                    banner = banner.child(primary_btn(
-                        "start-raced-init-btn",
-                        if init_submitting {
-                            "Initializing..."
-                        } else {
-                            "Initialize Project"
-                        },
-                        !init_submitting,
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.connection
-                                .update(cx, |c, cx| c.init_project(false, cx));
-                        }),
-                    ));
-                } else {
-                    banner = banner.child(small_btn(
-                        "start-raced-view-settings-btn",
-                        "View Project Settings",
-                        true,
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.jump_to_settings_scope(ConfigScope::Project, cx);
-                        }),
-                    ));
-                }
-            }
-            Some("config_invalid") => {
-                let target_scope = err
-                    .data
-                    .get("scope")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(parse_config_scope)
-                    .unwrap_or(ConfigScope::Project);
-                let label = match target_scope {
-                    ConfigScope::Person => "Open Person Settings",
-                    ConfigScope::Organization => "View Organization Policy",
-                    ConfigScope::Project => "Open Project Settings",
-                };
-                banner = banner.child(small_btn(
-                    "start-raced-edit-settings-btn",
+            .children(look.map(|label| {
+                small_btn(
+                    look_id,
                     label,
                     true,
                     theme,
-                    cx.listener(move |this, _, _, cx| {
-                        this.jump_to_settings_scope(target_scope, cx);
-                    }),
-                ));
-            }
-            Some("migration_required") => {
-                banner = banner.child(small_btn(
-                    "start-raced-migrations-btn",
-                    "Open Migrations",
-                    true,
-                    theme,
                     cx.listener(|this, _, _, cx| {
-                        this.jump_to_factory_section(FactorySection::Migrations, cx);
+                        project_setup::look(&this.store, &this.connection, cx);
                     }),
-                ));
-            }
-            _ => {}
-        }
-        banner
-    }
-
-    /// Paints one card of the issues no field shows from its lines: the heading, what the issue
-    /// says, how to fix it, and the button that fixes it. The first card offering the project's
-    /// initialization to an Admin holds the initialization preview.
-    #[allow(clippy::too_many_arguments)]
-    fn render_blocker_card(
-        &self,
-        idx: usize,
-        card_lines: &[&StartLine],
-        is_admin: bool,
-        init_box_drawn: &mut bool,
-        init_preview: Option<&ProjectInitView>,
-        init_preview_loading: bool,
-        init_submitting: bool,
-        init_show_yaml: bool,
-        theme: &DesktopTheme,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let mut card = div()
-            .p(theme.space(Space::Md))
-            .rounded(theme.radius(RadiusStep::Sm))
-            .bg(theme.surface_raised())
-            .border_1()
-            .border_color(theme.tone_warning_fg())
-            .flex()
-            .flex_col()
-            .gap(theme.space(Space::Sm));
-
-        for line in card_lines {
-            let text = SharedString::from(line.text.clone());
-            card = match &line.kind {
-                StartLineKind::BlockerHeading => card.child(
-                    div()
-                        .text_size(theme.scaled(12.5))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.tone_warning_fg())
-                        .child(text),
-                ),
-                StartLineKind::BlockerMessage => card.child(
-                    div()
-                        .text_size(theme.scaled(12.0))
-                        .text_color(theme.ink_primary())
-                        .child(text),
-                ),
-                StartLineKind::BlockerFix => card.child(
-                    div()
-                        .text_size(theme.type_px(TypeRole::Caption))
-                        .text_color(theme.ink_muted())
-                        .child(text),
-                ),
-                StartLineKind::Remedy(RemediationAction::InitProject) if is_admin => {
-                    if *init_box_drawn {
-                        card
-                    } else {
-                        *init_box_drawn = true;
-                        card.child(self.render_inline_init_preview_box(
-                            &format!("start-init-{idx}"),
-                            &line.text,
-                            init_preview,
-                            init_preview_loading,
-                            init_submitting,
-                            init_show_yaml,
-                            theme,
-                            cx,
-                        ))
-                    }
-                }
-                StartLineKind::Remedy(RemediationAction::InitProject) => {
-                    card.child(div().flex().flex_row().child(small_btn(
-                        &format!("preflight-view-settings-{idx}"),
-                        &line.text,
-                        true,
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.jump_to_settings_scope(ConfigScope::Project, cx);
-                        }),
-                    )))
-                }
-                StartLineKind::Remedy(RemediationAction::EditConfig { scope }) => {
-                    let target_scope = parse_config_scope(scope).unwrap_or(ConfigScope::Project);
-                    card.child(div().flex().flex_row().child(small_btn(
-                        &format!("preflight-edit-config-{idx}"),
-                        &line.text,
-                        true,
-                        theme,
-                        cx.listener(move |this, _, _, cx| {
-                            this.jump_to_settings_scope(target_scope, cx);
-                        }),
-                    )))
-                }
-                StartLineKind::Remedy(RemediationAction::RunMigrate) => {
-                    card.child(div().flex().flex_row().child(primary_btn(
-                        &format!("preflight-open-migrations-{idx}"),
-                        &line.text,
-                        true,
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.jump_to_factory_section(FactorySection::Migrations, cx);
-                        }),
-                    )))
-                }
-                StartLineKind::Remedy(RemediationAction::CheckProviders) => {
-                    card.child(div().flex().flex_row().child(small_btn(
-                        &format!("preflight-check-providers-{idx}"),
-                        &line.text,
-                        true,
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.jump_to_factory_section(FactorySection::Providers, cx);
-                        }),
-                    )))
-                }
-                StartLineKind::Remedy(RemediationAction::InspectWorkflow { workflow }) => {
-                    let workflow = workflow.clone();
-                    card.child(div().flex().flex_row().child(small_btn(
-                        &format!("preflight-inspect-wf-{idx}"),
-                        &line.text,
-                        true,
-                        theme,
-                        cx.listener(move |this, _, _, cx| {
-                            let wf = workflow.clone();
-                            let needs_load =
-                                !this.store.read(cx).workflow_editors.contains_key(&wf);
-                            this.store.update(cx, |s, cx| {
-                                s.open_workflow_tab(wf.clone());
-                                cx.notify();
-                            });
-                            if needs_load {
-                                this.connection
-                                    .update(cx, |c, cx| c.load_workflow_source(wf, cx));
-                            }
-                        }),
-                    )))
-                }
-                _ => card,
-            };
-        }
-        card
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_inline_init_preview_box(
-        &self,
-        id_prefix: &str,
-        cta_label: &str,
-        init_preview: Option<&ProjectInitView>,
-        init_preview_loading: bool,
-        init_submitting: bool,
-        init_show_yaml: bool,
-        theme: &DesktopTheme,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let mut box_div = div()
+                )
+            }));
+        div()
             .p(theme.space(Space::Sm))
             .rounded(theme.radius(RadiusStep::Xs))
             .bg(theme.surface_base())
@@ -1897,176 +705,14 @@ impl FactoryWorkspaceView {
             .border_color(theme.border_subtle())
             .flex()
             .flex_col()
-            .gap(theme.space(Space::Xs));
-
-        if init_preview_loading {
-            box_div = box_div.child(
-                div()
-                    .text_size(theme.type_px(TypeRole::Caption))
-                    .text_color(theme.ink_muted())
-                    .child("Detecting local provider CLIs and test commands..."),
-            );
-        } else if let Some(preview) = init_preview {
-            let providers_text = if preview.detected_providers.is_empty() {
-                "none detected".to_string()
-            } else {
-                preview.detected_providers.join(", ")
-            };
-            box_div = box_div
-                .child(
-                    div()
-                        .font_family(mono_font_family())
-                        .text_size(theme.type_px(TypeRole::Caption))
-                        .text_color(theme.ink_body())
-                        .child(SharedString::from(format!(
-                            "Detected providers: {providers_text} | primary: {}",
-                            preview.primary_provider
-                        ))),
-                )
-                .child(
-                    div()
-                        .font_family(mono_font_family())
-                        .text_size(theme.type_px(TypeRole::Caption))
-                        .text_color(theme.ink_muted())
-                        .child(SharedString::from(format!(
-                            "Test command: {}",
-                            preview.test_command
-                        ))),
-                );
-
-            if init_show_yaml {
-                let highlighted =
-                    highlight_lines_for_language(LanguageId::Yaml, &preview.config_yaml);
-                let total_lines = highlighted.len();
-                let omitted = total_lines.saturating_sub(MAX_MIGRATION_CARD_PREVIEW_LINES);
-                let mut yaml_col = div()
-                    .p(theme.space(Space::Sm))
-                    .rounded(theme.radius(RadiusStep::Xs))
-                    .bg(theme.surface_subtle())
-                    .border_1()
-                    .border_color(theme.border_subtle())
-                    .font_family(mono_font_family())
-                    .text_size(theme.type_px(TypeRole::Caption))
-                    .flex()
-                    .flex_col();
-                for spans in highlighted
-                    .into_iter()
-                    .take(MAX_MIGRATION_CARD_PREVIEW_LINES)
-                {
-                    let mut line_runs = div().flex().flex_row();
-                    for sp in spans {
-                        let col = sp
-                            .role
-                            .map(|r| theme.syntax_color(r))
-                            .unwrap_or_else(|| theme.ink_body());
-                        line_runs = line_runs
-                            .child(div().text_color(col).child(SharedString::from(sp.text)));
-                    }
-                    yaml_col = yaml_col.child(line_runs);
-                }
-                if omitted > 0 {
-                    let noun = if omitted == 1 { "line" } else { "lines" };
-                    yaml_col = yaml_col.child(
-                        div()
-                            .pt(theme.space(Space::Xxs))
-                            .text_color(theme.ink_muted())
-                            .child(SharedString::from(format!(
-                                "... {omitted} more {noun} omitted"
-                            ))),
-                    );
-                }
-                box_div = box_div.child(yaml_col);
-            }
-        }
-
-        let mut actions = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(theme.space(Space::Sm))
-            .child(primary_btn(
-                &format!("{id_prefix}-apply-btn"),
-                if init_submitting {
-                    "Initializing..."
-                } else {
-                    cta_label
-                },
-                !init_submitting,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.connection
-                        .update(cx, |c, cx| c.init_project(false, cx));
-                }),
-            ));
-
-        if init_preview.is_some() {
-            actions = actions.child(small_btn(
-                &format!("{id_prefix}-toggle-yaml-btn"),
-                if init_show_yaml {
-                    "Hide Config YAML"
-                } else {
-                    "Preview Config YAML"
-                },
-                true,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.store.update(cx, |s, cx| {
-                        s.init_show_yaml = !s.init_show_yaml;
-                        cx.notify();
-                    });
-                }),
-            ));
-        } else if !init_preview_loading {
-            actions = actions.child(small_btn(
-                &format!("{id_prefix}-load-preview-btn"),
-                "Preview Starter Config",
-                true,
-                theme,
-                cx.listener(|this, _, _, cx| {
-                    this.connection
-                        .update(cx, |c, cx| c.preview_project_init(cx));
-                }),
-            ));
-        }
-
-        box_div.child(actions)
+            .gap(theme.space(Space::Xs))
+            .children(preview)
+            .child(actions)
     }
 
-    fn jump_to_settings_scope(&self, scope: ConfigScope, cx: &mut Context<Self>) {
-        let (in_maintenance, should_load_scope) = {
-            let s = self.store.read(cx);
-            let maint = s.maintenance_reason.is_some();
-            let load = !maint
-                && s.config_editors
-                    .get(&scope)
-                    .is_none_or(|ed| !ed.is_dirty() && ed.conflict_notice.is_none() && !ed.saving);
-            (maint, load)
-        };
-        self.store.update(cx, |s, cx| {
-            s.active_settings_scope = scope;
-            if let Some(editor) = s.config_editors.get_mut(&scope) {
-                editor.show_diff_preview = false;
-            }
-            s.open_factory_tab(FactorySection::Settings);
-            cx.notify();
-        });
-        self.connection.update(cx, |c, cx| {
-            if should_load_scope {
-                c.load_config_scope(scope, cx);
-            }
-            if !in_maintenance {
-                c.load_migration_plan(cx);
-            }
-        });
-    }
-
-    fn jump_to_factory_section(&self, section: FactorySection, cx: &mut Context<Self>) {
-        self.store.update(cx, |s, cx| {
-            s.open_factory_tab(section);
-            cx.notify();
-        });
+    fn open_section(&self, section: FactorySection, cx: &mut Context<Self>) {
         self.connection
-            .update(cx, |c, cx| c.hydrate_factory_section(section, cx));
+            .update(cx, |c, cx| c.open_section(section, cx));
     }
 
     fn render_header(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -2079,7 +725,6 @@ impl FactoryWorkspaceView {
             FactorySection::Migrations,
         ];
         let title = match cur {
-            FactorySection::StartRun if state.start_correction.is_some() => "Continue correction",
             _ if system.contains(&cur) => "System",
             _ => cur.label(),
         };
@@ -2111,9 +756,7 @@ impl FactoryWorkspaceView {
                         })
                         .hover(|st| st.bg(theme.control_highlight()))
                         .child(section.label())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.jump_to_factory_section(section, cx)
-                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_section(section, cx)))
                 }))
             })
             .child(div().flex_1())
@@ -2276,7 +919,7 @@ impl FactoryWorkspaceView {
                             true,
                             t,
                             cx.listener(|this, _, _, cx| {
-                                this.jump_to_factory_section(FactorySection::Packs, cx)
+                                this.open_section(FactorySection::Packs, cx)
                             }),
                         ))
                         .child(small_btn(
@@ -2285,7 +928,7 @@ impl FactoryWorkspaceView {
                             true,
                             t,
                             cx.listener(|this, _, _, cx| {
-                                this.jump_to_factory_section(FactorySection::Workspaces, cx)
+                                this.open_section(FactorySection::Workspaces, cx)
                             }),
                         )),
                 );
@@ -2434,19 +1077,19 @@ impl FactoryWorkspaceView {
                     })),
             )
             .when(
-                matches!(self.origin, WindowOrigin::TearOff(_)) && s.can_open_start_form(),
+                matches!(self.origin, WindowOrigin::TearOff(_)) && s.can_open_new_run(),
                 |bar| {
                     bar.child(
                         primary_btn(
-                            "work-open-start-run-btn",
+                            "work-open-new-run-btn",
                             "+ New run",
                             true,
                             theme,
                             cx.listener(|this, _, _, cx| {
-                                this.jump_to_factory_section(FactorySection::StartRun, cx);
+                                this.open_section(FactorySection::NewRun, cx);
                             }),
                         )
-                        .debug_selector(|| "work-open-start-run-btn".into()),
+                        .debug_selector(|| "work-open-new-run-btn".into()),
                     )
                 },
             );
@@ -3497,10 +2140,6 @@ impl FactoryWorkspaceView {
             is_remote,
             maintenance_reason,
             migration_applying,
-            init_preview,
-            init_preview_loading,
-            init_submitting,
-            init_show_yaml,
             scope_migrations,
         ) = {
             let s = self.store.read(cx);
@@ -3513,10 +2152,6 @@ impl FactoryWorkspaceView {
                 s.active_daemon.is_remote,
                 s.maintenance_reason.clone(),
                 s.migration_applying,
-                s.init_preview.clone(),
-                s.init_preview_loading,
-                s.init_submitting,
-                s.init_show_yaml,
                 s.pending_config_migrations_for_scope(sc),
             )
         };
@@ -3733,10 +2368,7 @@ impl FactoryWorkspaceView {
                                     true,
                                     theme,
                                     cx.listener(|this, _, _, cx| {
-                                        this.jump_to_factory_section(
-                                            FactorySection::Migrations,
-                                            cx,
-                                        );
+                                        this.open_section(FactorySection::Migrations, cx);
                                     }),
                                 ))),
                         ),
@@ -3819,16 +2451,7 @@ impl FactoryWorkspaceView {
                             .child("Project configuration (.yunta/config.yaml) is not initialized"),
                     );
                 if is_admin && !ed.is_dirty() && !editing {
-                    callout = callout.child(self.render_inline_init_preview_box(
-                        "settings-init",
-                        "Initialize Starter Config",
-                        init_preview.as_ref(),
-                        init_preview_loading,
-                        init_submitting,
-                        init_show_yaml,
-                        theme,
-                        cx,
-                    ));
+                    callout = callout.child(self.render_project_setup(theme, cx));
                 } else if !is_admin {
                     callout = callout.child(
                         div()
@@ -4124,7 +2747,6 @@ impl FactoryWorkspaceView {
             .flex_1()
             .min_w_0()
             .h_full()
-            .overflow_scroll()
             .p(theme.space(Space::Md))
             .child(self.settings_input.clone());
         shell
@@ -4925,7 +3547,7 @@ impl FactoryWorkspaceView {
 }
 
 impl FactoryWorkspaceView {
-    /// The probe button of one provider's card and the last answer it got, painted as typed.
+    /// What proves one provider launches, and the last answer it got, painted as typed.
     fn render_provider_probe(
         &self,
         provider: &str,
@@ -4934,26 +3556,54 @@ impl FactoryWorkspaceView {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let running = matches!(probe, Some(ProviderProbe::Running));
-        let id = provider.to_string();
-        let button = small_btn(
-            &format!("provider-probe-{provider}"),
-            if running { "Probing" } else { "Probe" },
-            !running,
-            theme,
-            cx.listener(move |this, _, _, cx| {
+        let send = |turn: bool| {
+            let id = provider.to_string();
+            cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                this.test_turn = None;
                 let id = id.clone();
-                this.connection.update(cx, |c, cx| c.probe_provider(id, cx));
-            }),
-        );
+                this.connection
+                    .update(cx, |c, cx| c.probe_provider(id, turn, cx));
+            })
+        };
+        let ask = |asked: Option<String>| {
+            cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                this.test_turn.clone_from(&asked);
+                cx.notify();
+            })
+        };
+        let id = |action: &str| format!("provider-{action}-{provider}");
+        let paid = "It uses tokens and may incur a charge.";
+        let confirm = (self.test_turn.as_deref() == Some(provider)).then(|| {
+            let yes = small_btn(
+                &id("send-turn"),
+                "Send one test turn",
+                true,
+                theme,
+                send(true),
+            );
+            let no = small_btn(&id("cancel-turn"), "Cancel", true, theme, ask(None));
+            div()
+                .flex()
+                .flex_col()
+                .gap(theme.space(Space::Xs))
+                .p(theme.space(Space::Sm))
+                .rounded(theme.radius(RadiusStep::Xs))
+                .border_1()
+                .border_color(theme.tone_warning_border())
+                .bg(theme.tone_warning_bg())
+                .text_size(theme.type_px(TypeRole::Caption))
+                .child(format!("Send one test turn to {provider}? {paid}"))
+                .child(div().flex().gap(theme.space(Space::Xs)).children([yes, no]))
+        });
         let rows = match probe {
             None => vec![(
-                "Probe shows how this provider would launch on the daemon's machine and proves \
+                "A probe shows how this provider would launch on the daemon's machine and proves \
                  each step; no turn is sent."
                     .to_string(),
                 Tone::Muted,
             )],
             Some(ProviderProbe::Running) => vec![(
-                "The CLI starts inside the sandbox; no turn is sent.".to_string(),
+                "The CLI starts inside the sandbox.".to_string(),
                 Tone::Muted,
             )],
             Some(ProviderProbe::Failed(fix)) => {
@@ -4968,7 +3618,26 @@ impl FactoryWorkspaceView {
             .flex()
             .flex_col()
             .gap(theme.space(Space::Xxs))
-            .child(div().flex().flex_row().child(button))
+            .child(
+                div()
+                    .flex()
+                    .gap(theme.space(Space::Xs))
+                    .child(small_btn(
+                        &id("probe"),
+                        if running { "Probing" } else { "Probe" },
+                        !running,
+                        theme,
+                        send(false),
+                    ))
+                    .child(small_btn(
+                        &id("test"),
+                        "Test with one turn",
+                        !running,
+                        theme,
+                        ask(Some(provider.to_string())),
+                    )),
+            )
+            .children(confirm)
             .children(
                 rows.into_iter()
                     .map(|(text, tone)| toned_row(text, tone, theme)),
@@ -5042,354 +3711,14 @@ pub fn provider_probe_rows(result: &ProviderProbeResult) -> Vec<(String, Tone)> 
         .collect()
 }
 
-/// What one line of the Start Run form is, which says where the paint draws it and in which
-/// tone.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StartLineKind {
-    /// Why the form cannot start a run at all: the role, or the connection still settling.
-    Notice,
-    /// The status of the form's report, in the words of [`PreflightReport::status`].
-    Status,
-    /// A warning the form's report carries.
-    Warning,
-    /// One value of the choice input `input`, side by side with the others; `chosen` when the
-    /// field shows it.
-    Choice {
-        input: String,
-        value: String,
-        chosen: bool,
-    },
-    /// What an issue says at the field it names, in the issue's own words.
-    FieldIssue(StartField),
-    /// The heading of an issue no field shows, which opens its card among the blockers.
-    BlockerHeading,
-    /// What an issue no field shows says.
-    BlockerMessage,
-    /// How to fix an issue no field shows.
-    BlockerFix,
-    /// The button that fixes the issue of the card it closes.
-    Remedy(RemediationAction),
-    /// Why Start is not offered, or what a press does when it is.
-    Caption,
-    /// The Start button: `offered` when a press starts the run.
-    Start { offered: bool },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartLine {
-    pub kind: StartLineKind,
-    pub text: String,
-}
-
-impl StartLine {
-    fn new(kind: StartLineKind, text: impl Into<String>) -> Self {
-        Self {
-            kind,
-            text: text.into(),
-        }
-    }
-}
-
-/// Every line the Start Run form says, in the order a person reads them: why it cannot start a
-/// run at all, or the status of its report and the report's warnings; the values of each choice
-/// input; what each input issue says at the field it names; one card per issue no field shows
-/// (its heading, words, fix and the button that fixes it); why Start is withheld; the Start
-/// button. The paint draws these lines and no other text of theirs, so a test of this list reads
-/// what the window says. No line judges a value: what the form says about one is the engine's.
-#[must_use]
-pub fn start_form_lines(s: &DesktopStore) -> Vec<StartLine> {
-    use StartLineKind as Kind;
-
-    let workflow = s.effective_start_workflow();
-    let mut lines = Vec::new();
-    let role_can_start = !s.is_read_only()
-        && s.connected_role
-            .is_some_and(|r| r.can_invoke(Method::RunStart));
-    let creating_workspace = s.workspace_picker.draft.is_some()
-        && s.workspace_admin
-            .can_create_unbound_workspace(s.connected_role, s.maintenance_reason.is_some());
-    if let Some(reason) = &s.maintenance_reason {
-        lines.push(StartLine::new(
-            Kind::BlockerHeading,
-            "Daemon maintenance required",
-        ));
-        lines.push(StartLine::new(Kind::BlockerMessage, reason.clone()));
-        lines.push(StartLine::new(
-            Kind::BlockerFix,
-            "Open Migrations and apply blocking migrations before starting runs.",
-        ));
-        lines.push(StartLine::new(
-            Kind::Remedy(RemediationAction::RunMigrate),
-            "Open Migrations",
-        ));
-    } else if !role_can_start {
-        if !creating_workspace && (s.start_correction.is_some() || s.workspace_picker.allows_run())
-        {
-            lines.push(StartLine::new(Kind::Notice, start_role_notice(s)));
-        }
-    } else if !s.start_target_allows_run() || s.workspace_picker.draft.is_some() {
-        // The workspace picker card shows destination guidance or the creation draft.
-    } else {
-        let status = if s.start_run_preflight_loading {
-            "checking"
-        } else {
-            s.start_settled_report()
-                .map_or("not checked", PreflightReport::status)
-        };
-        lines.push(StartLine::new(Kind::Status, format!("Status: {status}")));
-    }
-    let report = s.start_settled_report().filter(|_| s.can_start_run());
-    for warning in report.iter().flat_map(|report| &report.warnings) {
-        lines.push(StartLine::new(Kind::Warning, format!("Warning: {warning}")));
-    }
-    for inp in s
-        .start_declared_inputs(&workflow)
-        .iter()
-        .filter(|inp| !inp.is_request)
-    {
-        let shown = s.start_shown(&workflow, inp);
-        for value in choice_values(inp) {
-            lines.push(StartLine::new(
-                Kind::Choice {
-                    input: inp.name.clone(),
-                    chosen: value == shown,
-                    value: value.clone(),
-                },
-                value,
-            ));
-        }
-    }
-    if let Some(report) = report {
-        for issue in &report.issues {
-            if let Some(field) = s.start_issue_field(&workflow, issue) {
-                lines.push(StartLine::new(
-                    Kind::FieldIssue(field),
-                    issue.message.clone(),
-                ));
-            }
-        }
-        for issue in report
-            .issues
-            .iter()
-            .filter(|issue| s.start_issue_field(&workflow, issue).is_none())
-        {
-            lines.push(StartLine::new(
-                Kind::BlockerHeading,
-                issue_heading(&issue.kind),
-            ));
-            lines.push(StartLine::new(Kind::BlockerMessage, issue.message.clone()));
-            if !issue.fix.trim().is_empty() {
-                lines.push(StartLine::new(Kind::BlockerFix, issue.fix.clone()));
-            }
-            let Some(action) = effective_remediation(issue) else {
-                continue;
-            };
-            let label = match &action {
-                RemediationAction::InitProject if s.is_admin() => Some("Initialize Project"),
-                RemediationAction::InitProject => {
-                    lines.push(StartLine::new(
-                        Kind::BlockerFix,
-                        "Ask a project Admin to initialize .yunta/config.yaml.",
-                    ));
-                    Some("View Project Settings")
-                }
-                RemediationAction::EditConfig { scope } => match parse_config_scope(scope) {
-                    Some(ConfigScope::Person) => Some("Open Person Settings"),
-                    Some(ConfigScope::Organization) => Some("View Organization Policy"),
-                    Some(ConfigScope::Project) => Some("Open Project Settings"),
-                    None => None,
-                },
-                RemediationAction::RunMigrate => Some("Open Migrations"),
-                RemediationAction::CheckProviders => Some("Open Providers"),
-                RemediationAction::InspectWorkflow { workflow } => (!workflow.trim().is_empty()
-                    && !matches!(issue.kind, PreflightIssueKind::InputInvalid { .. }))
-                .then_some("Inspect Workflow"),
-            };
-            if let Some(label) = label {
-                lines.push(StartLine::new(Kind::Remedy(action), label));
-            }
-        }
-    }
-    lines.push(StartLine::new(Kind::Caption, start_caption(s, &workflow)));
-    lines.push(StartLine::new(
-        Kind::Start {
-            offered: s.start_offered(),
-        },
-        if s.start_in_flight() {
-            "Starting Run..."
-        } else if s.start_correction.is_some() {
-            "Start correction"
-        } else {
-            "Start Run"
-        },
-    ));
-    lines
-}
-
-/// Why the form cannot start a run at all when the role is not known yet or cannot start one.
-fn start_role_notice(s: &DesktopStore) -> &'static str {
-    if s.connected_role.is_none() && !s.is_read_only() {
-        "Connecting to daemon and checking role permissions..."
-    } else {
-        "Read-only role: starting workflow runs is disabled."
-    }
-}
-
-/// The one line beside the Start button: why it is withheld, or what a press does.
-fn start_caption(s: &DesktopStore, workflow: &str) -> String {
-    if s.maintenance_reason.is_some() {
-        return "Daemon is in Maintenance Mode; open Migrations to apply blocking migrations."
-            .to_string();
-    }
-    let role_can_start = !s.is_read_only()
-        && s.connected_role
-            .is_some_and(|r| r.can_invoke(Method::RunStart));
-    if !role_can_start {
-        return start_role_notice(s).to_string();
-    }
-    if s.workspace_picker.draft.is_some() {
-        return "Finish creating the workspace or cancel to start a run.".to_string();
-    }
-    if !s.start_target_allows_run() {
-        return if s.start_correction.is_some() {
-            "Check that the original is still stopped and you can run in its workspace.".to_string()
-        } else {
-            "Select a runnable workspace project before starting.".to_string()
-        };
-    }
-    if s.start_in_flight() {
-        return "Starting the run; the form holds still until the run exists or the daemon refuses it."
-            .to_string();
-    }
-    if s.start_run_preflight_loading {
-        return "Checking workflow readiness...".to_string();
-    }
-    if workflow.is_empty() {
-        return "No workflow available to start.".to_string();
-    }
-    let Some(report) = s.start_settled_report() else {
-        return if s.start_run_error.is_some() {
-            "Readiness check failed. Choose Check again to retry.".to_string()
-        } else {
-            "Check readiness before launching this workflow.".to_string()
-        };
-    };
-    if s.start_run_asked.as_ref() != Some(&s.start_run_request_for(workflow)) {
-        return "Leave the field you changed to check its new value.".to_string();
-    }
-    if let Some(issue) = report.issues.first() {
-        return issue_heading(&issue.kind);
-    }
-    if !s.start_target_matches(report) {
-        return "The repository or target differs. Check its registration and run preflight again."
-            .into();
-    }
-    if s.start_correction.is_some() {
-        return "Start a linked run on the current base.".into();
-    }
-    "The engine checks these settings again before the run starts.".to_string()
-}
-
-/// The values a choice input offers side by side: `true` and `false` for a `bool`, the values
-/// of an `enum` that lists them. Empty for an input a person types.
-fn choice_values(inp: &WorkflowInputView) -> Vec<String> {
-    match inp.kind {
-        WorkflowInputKind::Bool => vec!["true".to_string(), "false".to_string()],
-        WorkflowInputKind::Enum => inp.values.clone(),
-        WorkflowInputKind::Text | WorkflowInputKind::Int | WorkflowInputKind::Document { .. } => {
-            Vec::new()
-        }
-    }
-}
-
-/// The heading of the card of an issue no field shows.
-fn issue_heading(kind: &PreflightIssueKind) -> String {
-    match kind {
-        PreflightIssueKind::ProjectNotInitialized => "Project configuration missing".to_string(),
-        PreflightIssueKind::ConfigInvalid {
-            scope,
-            path,
-            line,
-            column,
-        } => {
-            let loc = match (line, column) {
-                (Some(l), Some(c)) => format!("{path}:{l}:{c}"),
-                (Some(l), None) => format!("{path}:{l}"),
-                _ => path.clone(),
-            };
-            format!("Invalid {scope} configuration ({loc})")
-        }
-        PreflightIssueKind::MissingRunners { runners } => {
-            format!("Missing runners: {}", runners.join(", "))
-        }
-        PreflightIssueKind::MissingCommands { commands } => {
-            format!("Missing commands: {}", commands.join(", "))
-        }
-        PreflightIssueKind::Provider { provider, .. } => {
-            format!("Provider `{provider}` cannot launch")
-        }
-        PreflightIssueKind::WorkflowNotFound { workflow } => {
-            format!("Workflow not found: {workflow}")
-        }
-        PreflightIssueKind::WorkflowInvalid { rule } => format!("Workflow check failed ({rule})"),
-        PreflightIssueKind::InputMissing { input } => format!("Input `{input}` missing"),
-        PreflightIssueKind::InputInvalid { input, .. } => format!("Input `{input}` invalid"),
-        PreflightIssueKind::OverrideInvalid { rule } => {
-            format!("Request choice refused ({rule})")
-        }
-        PreflightIssueKind::PolicyDenied { rule } => {
-            format!("Denied by organization policy ({rule})")
-        }
-        PreflightIssueKind::ParallelRunsCap { active, limit } => {
-            format!("Parallel run limit reached ({active} of {limit})")
-        }
-        PreflightIssueKind::BaseRefInvalid => "Invalid base git reference".to_string(),
-        PreflightIssueKind::GatewayUnavailable { provider } => {
-            format!("Gateway unavailable for `{provider}`")
-        }
-    }
-}
-
-/// The remediation an issue offers: its own, else the one its kind implies. An issue the
-/// organization's policy states offers none of its kind's, since no local change fixes it.
-fn effective_remediation(issue: &PreflightIssue) -> Option<RemediationAction> {
-    issue.remediation.clone().or(match &issue.kind {
-        PreflightIssueKind::ProjectNotInitialized => Some(RemediationAction::InitProject),
-        PreflightIssueKind::Provider { .. } | PreflightIssueKind::GatewayUnavailable { .. } => {
-            Some(RemediationAction::CheckProviders)
-        }
-        _ => None,
-    })
-}
-
-/// The words each issue of `lines` says at `field`, painted under it.
-fn field_issue_lines(
-    lines: &[StartLine],
-    field: &StartField,
-    theme: &DesktopTheme,
-) -> Vec<gpui::Div> {
-    lines
-        .iter()
-        .filter(|line| matches!(&line.kind, StartLineKind::FieldIssue(at) if at == field))
-        .map(|line| {
-            div()
-                .text_size(theme.type_px(TypeRole::Caption))
-                .text_color(theme.tone_danger_fg())
-                .child(SharedString::from(line.text.clone()))
-        })
-        .collect()
-}
-
 impl Render for FactoryWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.prune_stale_destructive_arm(cx);
-        if self.active_section == FactorySection::StartRun {
-            self.apply_start_focus(window, cx);
-        }
         let theme = self.store.read(cx).theme;
         let header = self.render_header(&theme, cx);
         let body = match self.active_section {
-            FactorySection::StartRun => self.render_start_run(&theme, cx),
+            // The New run screen is a view of its own, which the window paints instead of this one.
+            FactorySection::NewRun => div().into_any_element(),
             FactorySection::Inbox => {
                 let width = super::components::pane_width(self.store.read(cx), self.origin, window);
                 super::inbox::render(
@@ -5415,30 +3744,24 @@ impl Render for FactoryWorkspaceView {
         div()
             .id("factory-workspace-view-root")
             .track_focus(&self.focus)
-            .when(
-                matches!(
-                    self.active_section,
-                    FactorySection::Settings | FactorySection::StartRun
-                ),
-                |root| {
-                    root.tab_group()
-                        .on_key_down(|event: &KeyDownEvent, window, cx| {
-                            let stroke = &event.keystroke;
-                            if stroke.key == "tab"
-                                && !stroke.modifiers.platform
-                                && !stroke.modifiers.control
-                                && !stroke.modifiers.alt
-                            {
-                                if stroke.modifiers.shift {
-                                    window.focus_prev(cx);
-                                } else {
-                                    window.focus_next(cx);
-                                }
-                                cx.stop_propagation();
+            .when(self.active_section == FactorySection::Settings, |root| {
+                root.tab_group()
+                    .on_key_down(|event: &KeyDownEvent, window, cx| {
+                        let stroke = &event.keystroke;
+                        if stroke.key == "tab"
+                            && !stroke.modifiers.platform
+                            && !stroke.modifiers.control
+                            && !stroke.modifiers.alt
+                        {
+                            if stroke.modifiers.shift {
+                                window.focus_prev(cx);
+                            } else {
+                                window.focus_next(cx);
                             }
-                        })
-                },
-            )
+                            cx.stop_propagation();
+                        }
+                    })
+            })
             .flex_1()
             .flex()
             .flex_col()
@@ -5948,8 +4271,10 @@ pub(crate) fn small_btn(
     theme: &DesktopTheme,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
+    let selector = id.to_string();
     let mut btn = div()
         .id(SharedString::from(id.to_string()))
+        .debug_selector(move || selector)
         .px(theme.space(Space::Sm))
         .py(theme.space(Space::Xxs))
         .rounded(theme.radius(RadiusStep::Xs))
@@ -6012,15 +4337,6 @@ pub(super) fn primary_btn(
             .on_click(on_click);
     }
     btn
-}
-
-fn parse_config_scope(scope: &str) -> Option<ConfigScope> {
-    match scope.trim().to_ascii_lowercase().as_str() {
-        "person" | "user" => Some(ConfigScope::Person),
-        "project" => Some(ConfigScope::Project),
-        "org" | "organization" => Some(ConfigScope::Organization),
-        _ => None,
-    }
 }
 
 fn render_migration_preview_text(preview: &str, theme: &DesktopTheme) -> gpui::Div {

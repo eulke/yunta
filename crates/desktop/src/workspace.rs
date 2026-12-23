@@ -23,18 +23,18 @@ use yunta_domain::initiative::InitiativeView;
 use yunta_domain::knowledge::KnowledgeSourceSpec;
 use yunta_domain::learning::LearningProposal;
 use yunta_domain::metrics::MetricsSummaryView;
+use yunta_domain::outline::RouteStop;
 use yunta_domain::workspaces::{Access, Workspace, WorkspaceListResult};
-use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
-    KnowledgeSearchHit, MergeQueueStatusView, Method, ProviderProbeResult, Role, RunRequest,
+    KnowledgeSearchHit, MergeQueueStatusView, Method, ProviderProbeResult, Role,
 };
 use yunta_protocol::views::{
     ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, GrantProposalView,
     MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity, NoteDestination,
-    PackSummary, PendingMigrationView, PreflightIssue, PreflightIssueKind, PreflightReport,
-    ProjectInitView, ProviderModelCatalogView, ProviderStatusView, RemediationAction, RunView,
-    SubscriptionEvent, VoiceCursor, VoiceMessage, WorkflowCheckView, WorkflowDiagnosticView,
-    WorkflowInputView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
+    PackSummary, PendingMigrationView, ProjectInitView, ProviderModelCatalogView,
+    ProviderStatusView, RunView, SessionView, SubscriptionEvent, VoiceCursor, VoiceMessage,
+    WorkflowCheckView, WorkflowDiagnosticView, WorkflowPlace, WorkflowSourceView,
+    WorkflowSummaryView,
 };
 use yunta_render::plan::option_label;
 
@@ -43,6 +43,7 @@ use crate::geometry::{
     PersistedWorkspaceGeometry, WindowGeometry, MAX_BOTTOM_DOCK_PX, MAX_LEFT_DOCK_PX,
     MAX_RIGHT_DOCK_PX, MIN_BOTTOM_DOCK_PX, MIN_LEFT_DOCK_PX, MIN_RIGHT_DOCK_PX,
 };
+use crate::new_run::{NewRuns, StartAccess};
 use crate::preview::build_preview_dataset;
 use crate::theme::DesktopTheme;
 use crate::workspaces_model::{
@@ -79,7 +80,7 @@ pub const OVERVIEW_SESSION_ID: &str = "workspace";
 pub enum FactorySection {
     Inbox,
     Workflows,
-    StartRun,
+    NewRun,
     Runs,
     Delivery,
     Workspaces,
@@ -98,7 +99,7 @@ impl FactorySection {
         Self::Runs,
         Self::Workflows,
         Self::Delivery,
-        Self::StartRun,
+        Self::NewRun,
         Self::Workspaces,
         Self::Health,
         Self::Knowledge,
@@ -114,7 +115,7 @@ impl FactorySection {
         match self {
             Self::Inbox => "Inbox",
             Self::Workflows => "Workflows",
-            Self::StartRun => "New run",
+            Self::NewRun => "New run",
             Self::Runs => "Runs",
             Self::Delivery => "Delivery",
             Self::Workspaces => "Workspaces",
@@ -133,7 +134,7 @@ impl FactorySection {
         match self {
             Self::Inbox => "Decisions, stopped checks and delivery receipts",
             Self::Workflows => "Inspect workflow routes and open YAML in Workflow Studio",
-            Self::StartRun => "Preflight readiness check, project setup, and workflow launch",
+            Self::NewRun => "Write what the run is for, pick its workflow and start it",
             Self::Runs => "Inspect active runs, history and receipts",
             Self::Delivery => "Merge queue, work items and multi-repository initiatives",
             Self::Workspaces => {
@@ -154,7 +155,7 @@ impl FactorySection {
         match self {
             Self::Inbox => "◆",
             Self::Workflows => "◇",
-            Self::StartRun => "▶",
+            Self::NewRun => "▶",
             Self::Runs => "▤",
             Self::Delivery => "⇢",
             Self::Workspaces => "◫",
@@ -205,6 +206,16 @@ impl ConfigScope {
             Self::Person => "Person",
             Self::Project => "Project",
             Self::Organization => "Organization",
+        }
+    }
+
+    /// The scope a daemon calls `name`.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "person" | "user" => Some(Self::Person),
+            "project" => Some(Self::Project),
+            "org" | "organization" => Some(Self::Organization),
+            _ => None,
         }
     }
 }
@@ -691,19 +702,17 @@ impl WorkspaceCreationNotice {
     }
 }
 
-/// Product workspace selection shared by the sessions dock and the Start Run form.
+/// Product workspace selection shared by the sessions dock and the New run screen.
 #[derive(Debug, Clone, Default)]
 pub struct WorkspacePicker {
     pub items: Vec<Workspace>,
-    pub workflows: Vec<WorkflowSummaryView>,
+    /// The workflows of the selected project, once the daemon listed them.
+    pub workflows: Option<Vec<WorkflowSummaryView>>,
     pub can_manage: bool,
     /// Server-reported `workspace.enabled` state when available (`None` if unavailable).
     pub access_checks_enabled: Option<bool>,
     pub selected: Option<String>,
     pub project: Option<String>,
-    pub draft: Option<Workspace>,
-    pub saving: bool,
-    pub error: Option<String>,
 }
 
 impl WorkspacePicker {
@@ -720,36 +729,14 @@ impl WorkspacePicker {
         }
     }
 
+    /// Whether a run can start somewhere else than in the project the daemon serves on its own.
+    pub(crate) fn offers_a_choice(&self) -> bool {
+        (self.items.iter()).any(|workspace| !workspace.projects.is_empty())
+    }
+
     pub fn active(&self) -> Option<&Workspace> {
         let id = self.selected.as_ref()?;
         self.items.iter().find(|w| &w.id == id)
-    }
-
-    pub fn allows_run(&self) -> bool {
-        if self.selected.is_none() {
-            return true;
-        }
-        let (Some(workspace), Some(project)) = (self.active(), &self.project) else {
-            return false;
-        };
-        effective_project_access(workspace, project).is_some_and(|access| access >= Access::Run)
-    }
-
-    pub fn new_workspace(&self) -> Result<Workspace, String> {
-        let mut draft = self.draft.clone().ok_or("Open New workspace first.")?;
-        draft.name = draft.name.trim().to_owned();
-        draft.id = draft
-            .name
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|p| !p.is_empty())
-            .collect::<Vec<_>>()
-            .join("-")
-            .to_ascii_lowercase();
-        if self.items.iter().any(|w| w.id == draft.id) {
-            return Err("A workspace already uses this name.".into());
-        }
-        draft.validate(&self.items).map_err(str::to_owned)?;
-        Ok(draft)
     }
 }
 
@@ -1109,6 +1096,26 @@ impl VoiceEntry {
     }
 }
 
+/// Whom a message to a run goes to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Recipient<'a> {
+    /// The agent at work.
+    Live(&'a SessionView),
+    /// The agent that comes next. What a person writes waits for it.
+    Coming(&'a RouteStop),
+    /// Several agents are at work, and the person chose none of them.
+    Unchosen,
+    /// No agent takes messages, or the one the draft was written for is gone.
+    Nobody,
+}
+
+/// The agents of `run` that take messages.
+fn agents_at_work(run: &RunView) -> impl Iterator<Item = &SessionView> + Clone {
+    let running = run.status == RunStatus::Running;
+    let sessions = run.sessions.iter();
+    sessions.filter(move |session| running && session.active && !session.parked)
+}
+
 /// Per-session continuity snapshot preserved across `Cmd+K` switches and live daemon pushes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionContinuity {
@@ -1360,49 +1367,6 @@ impl ConfirmationBlockReason {
     }
 }
 
-/// A field of the Start Run form: the one an input issue names, and the one the focus goes to
-/// when a refused start names it.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum StartField {
-    /// The request text, which a request-bound input reads.
-    Request,
-    Input(String),
-}
-
-/// A project can appear in several workspaces on the same daemon. Each has its own
-/// Start Run form, including the unscoped destination of a single-project daemon.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct StartDestination {
-    pub(crate) daemon: String,
-    pub(crate) workspace: Option<String>,
-    pub(crate) project: Option<String>,
-    pub(crate) corrects: Option<RunId>,
-}
-
-/// What the Start Run form holds at one destination while the app runs. The report
-/// belongs to the visible form only and a return to a draft always checks it again.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct StartDraft {
-    /// The workflow name as the person typed or picked it; empty means the first workflow.
-    pub workflow: String,
-    /// The request text, one text across workflows: as typed while the person is on its field,
-    /// trimmed once they leave it.
-    pub request: String,
-    /// The text of each input, by workflow, then by input: as typed while the person is on its
-    /// field, and once they leave it what [`WorkflowInputView::held`] makes of it, so an input
-    /// emptied or set to its default holds nothing and shows its default.
-    pub inputs: BTreeMap<String, BTreeMap<String, String>>,
-    /// Only explicit step bindings, isolated by workflow within this destination.
-    pub runners: BTreeMap<String, BTreeMap<String, yunta_domain::id::RunnerName>>,
-}
-
-static EMPTY_START_DRAFT: StartDraft = StartDraft {
-    workflow: String::new(),
-    request: String::new(),
-    inputs: BTreeMap::new(),
-    runners: BTreeMap::new(),
-};
-
 /// Subtle transient banner shown inside the status strip without stealing focus.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusNotice {
@@ -1528,23 +1492,7 @@ pub struct DesktopStore {
     pub maintenance_reason: Option<String>,
     pub migration_plan: Option<MigrationPlanView>,
     pub migration_plan_error: Option<String>,
-    /// The Start Run form's last report: a preflight's, or the one a refused start carried.
-    pub start_preflight: Option<PreflightReport>,
-    start_drafts: BTreeMap<StartDestination, StartDraft>,
-    /// The original run pins a correction to its own destination without moving the picker.
-    pub(crate) start_correction: Option<RunId>,
-    /// What the last `run.preflight` carried, which [`Self::start_preflight`] answers.
-    pub start_run_asked: Option<RunRequest>,
-    /// The field the focus goes to, with a count that grows each time one is asked for, so a
-    /// window moves the focus once per ask. A daemon switch keeps it: a count that started
-    /// again could equal the one a window last applied, and that window would move nothing.
-    pub start_run_focus: Option<(u64, StartField)>,
-    pub start_run_optional_inputs_expanded: bool,
-    pub start_run_preflight_loading: bool,
-    /// The daemons, by id, a `run.start` of the form waits on. Kept across daemon switches: the
-    /// form of each holds still until its answer lands, wherever the person is when it does.
-    pub start_runs_in_flight: BTreeSet<String>,
-    pub start_run_error: Option<ProtocolError>,
+    pub(crate) new_runs: NewRuns,
     pub init_preview: Option<ProjectInitView>,
     pub init_preview_loading: bool,
     pub init_submitting: bool,
@@ -1630,8 +1578,6 @@ pub struct DesktopStore {
     pub provider_models: Vec<ProviderModelCatalogView>,
     /// The last probe asked for each provider, painted on its card in the Providers view.
     pub provider_probes: BTreeMap<String, ProviderProbe>,
-    /// A probe of the chosen run project disappears with its readiness report.
-    pub(crate) start_probe: Option<(String, ProviderProbe)>,
     pub work_subtab: WorkSubtab,
     pub work_status_filter: Option<RunStatus>,
 }
@@ -1687,15 +1633,7 @@ impl DesktopStore {
             maintenance_reason: None,
             migration_plan: None,
             migration_plan_error: None,
-            start_preflight: None,
-            start_drafts: BTreeMap::new(),
-            start_correction: None,
-            start_run_asked: None,
-            start_run_focus: None,
-            start_run_optional_inputs_expanded: false,
-            start_run_preflight_loading: false,
-            start_runs_in_flight: BTreeSet::new(),
-            start_run_error: None,
+            new_runs: NewRuns::default(),
             init_preview: None,
             init_preview_loading: false,
             init_submitting: false,
@@ -1776,7 +1714,6 @@ impl DesktopStore {
             providers: Vec::new(),
             provider_models: Vec::new(),
             provider_probes: BTreeMap::new(),
-            start_probe: None,
             work_subtab: WorkSubtab::MergeQueue,
             work_status_filter: None,
         };
@@ -1880,11 +1817,6 @@ impl DesktopStore {
         self.maintenance_reason = None;
         self.migration_plan = Some(data.migration_plan);
         self.migration_plan_error = None;
-        self.start_draft_mut().workflow = self
-            .workflows
-            .first()
-            .map(|w| w.name.clone())
-            .unwrap_or_default();
         self.apply_runs_snapshot(data.runs);
         self.connection_state = ConnectionState::Preview;
         self.operational_state = OperationalState::Normal;
@@ -1911,7 +1843,7 @@ impl DesktopStore {
     }
 
     pub(crate) fn sync_config_project(&mut self) {
-        let project = self.start_destination().project;
+        let project = self.new_run_place().project;
         if project == self.config_project || self.active_daemon.is_preview {
             return;
         }
@@ -2013,30 +1945,6 @@ impl DesktopStore {
         self.is_admin() && self.project_allows(id, Access::Approve)
     }
 
-    /// New run opens the picker even when the selected workspace needs a project
-    /// or a different destination is the only one with run access.
-    pub fn can_open_start_form(&self) -> bool {
-        !self.is_read_only()
-            && self.maintenance_reason.is_none()
-            && self
-                .connected_role
-                .is_some_and(|role| role.can_invoke(Method::RunStart))
-            && (self.workspace_picker.access_checks_enabled != Some(true)
-                || (self.is_admin() && self.workspace_picker.can_manage)
-                || self.workspace_picker.items.iter().any(|workspace| {
-                    crate::workspaces_model::max_effective_project_access(workspace)
-                        .is_some_and(|grant| grant >= Access::Run)
-                }))
-    }
-
-    /// Returns `true` when the active session can invoke `run.preflight` and `run.start`.
-    #[must_use]
-    pub fn can_start_run(&self) -> bool {
-        self.can_open_start_form()
-            && self.start_target_allows_run()
-            && self.workspace_picker.draft.is_none()
-    }
-
     /// Returns `true` when the active actor can edit and save `scope` via `config.save`.
     #[must_use]
     pub fn can_edit_config(&self, scope: ConfigScope) -> bool {
@@ -2050,473 +1958,10 @@ impl DesktopStore {
     }
 
     pub(crate) fn config_project_available(&self) -> bool {
-        let target = self.start_destination();
-        target.project == self.config_project
-            && (target.workspace.is_none() || target.project.is_some())
-            && (self.start_correction.is_none() || self.correction_source().is_some())
-    }
-
-    /// A project-specific launch does not change the source open in the workflow editor.
-    pub fn start_workflows(&self) -> &[WorkflowSummaryView] {
-        if self.start_correction.is_some() {
-            &[]
-        } else if self.workspace_picker.selected.is_some() && !self.active_daemon.is_preview {
-            &self.workspace_picker.workflows
-        } else {
-            &self.workflows
-        }
-    }
-
-    /// Resolves the workflow name targeted by the Start Run preflight and launch form.
-    #[must_use]
-    pub fn effective_start_workflow(&self) -> String {
-        if let Some(source) = self.correction_source() {
-            return source.workflow.clone();
-        }
-        let trimmed = self.start_draft().workflow.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-        self.start_workflows()
-            .first()
-            .map(|w| w.name.clone())
-            .unwrap_or_default()
-    }
-
-    /// The inputs `workflow` declares, as its last report gives them.
-    #[must_use]
-    pub fn start_declared_inputs(&self, workflow: &str) -> &[WorkflowInputView] {
-        self.start_preflight
-            .as_ref()
-            .filter(|report| report.workflow == workflow)
-            .map_or(&[], |report| report.inputs.as_slice())
-    }
-
-    pub(crate) fn correction_source(&self) -> Option<&RunView> {
-        let id = self.start_correction.as_ref()?;
-        self.runs.iter().find(|run| run.id == *id)
-    }
-
-    /// A new run needs launch access in the recorded workspace itself, even when
-    /// another workspace grants control over an existing run of the same project.
-    pub fn can_prepare_correction(&self, source: &RunView) -> bool {
-        if source.status != RunStatus::Stopped
-            || !self.can_control_run(&source.id)
-            || self.active_daemon.is_preview
-            || self.workspace_picker.draft.is_some()
-        {
-            return false;
-        }
-        match &source.target {
-            Some(target) => target.workspace.as_ref().is_none_or(|workspace| {
-                self.workspace_picker
-                    .items
-                    .iter()
-                    .find(|w| w.id == *workspace)
-                    .and_then(|w| effective_project_access(w, &target.project_id))
-                    .is_some_and(|grant| grant >= Access::Run)
-            }),
-            None => source.project.is_some(),
-        }
-    }
-
-    pub(crate) fn start_target_allows_run(&self) -> bool {
-        if self.start_correction.is_some() {
-            self.correction_source()
-                .is_some_and(|source| self.can_prepare_correction(source))
-        } else if self.workspace_picker.selected.is_none()
-            && self.workspace_picker.access_checks_enabled == Some(true)
-            && !(self.is_admin() && self.workspace_picker.can_manage)
-        {
-            // The daemon can infer a destination only for one runnable project
-            // in one workspace. A shared project still needs a workspace choice.
-            self.workspace_picker
-                .items
-                .iter()
-                .flat_map(|workspace| {
-                    workspace.projects.iter().filter(move |project| {
-                        effective_project_access(workspace, project)
-                            .is_some_and(|grant| grant >= Access::Run)
-                    })
-                })
-                .take(2)
-                .count()
-                == 1
-        } else {
-            self.workspace_picker.allows_run()
-        }
-    }
-
-    pub(crate) fn start_destination(&self) -> StartDestination {
-        let (workspace, project) = if self.start_correction.is_some() {
-            let source = self.correction_source();
-            let target = source.and_then(|run| run.target.as_ref());
-            (
-                target.and_then(|target| target.workspace.clone()),
-                target
-                    .map(|target| target.project_id.clone())
-                    .or_else(|| source.and_then(|run| run.project.clone())),
-            )
-        } else {
-            (
-                self.workspace_picker.selected.clone(),
-                self.workspace_picker.project.clone(),
-            )
-        };
-        StartDestination {
-            daemon: self.active_daemon.id.clone(),
-            workspace,
-            project,
-            corrects: self.start_correction.clone(),
-        }
-    }
-
-    /// What the Start Run form holds for the current workspace and project.
-    #[must_use]
-    pub fn start_draft(&self) -> &StartDraft {
-        self.start_drafts
-            .get(&self.start_destination())
-            .unwrap_or(&EMPTY_START_DRAFT)
-    }
-
-    pub fn start_draft_mut(&mut self) -> &mut StartDraft {
-        self.start_drafts
-            .entry(self.start_destination())
-            .or_default()
-    }
-
-    /// Whether a `run.start` the form sent on the active daemon waits for its answer. The form
-    /// then holds still: it takes no text, no choice and no workflow switch, and sends no check,
-    /// so the answer that lands is for what the form holds.
-    #[must_use]
-    pub fn start_in_flight(&self) -> bool {
-        self.start_runs_in_flight.contains(&self.active_daemon.id)
-    }
-
-    /// Whether the form takes an edit: the role may start a run, and no start of the form is in
-    /// flight on the active daemon.
-    #[must_use]
-    pub fn start_form_takes_edits(&self) -> bool {
-        self.can_start_run() && !self.start_in_flight()
-    }
-
-    /// The text `input` of `workflow` shows: what the person typed, while they are on the
-    /// field, and once they leave it the text the form holds; else the workflow's default. Not
-    /// read through [`WorkflowInputView::held`]: a field showing that while the person types
-    /// would rewrite itself under their keys.
-    #[must_use]
-    pub fn start_shown<'a>(&'a self, workflow: &str, input: &'a WorkflowInputView) -> &'a str {
-        self.start_draft()
-            .inputs
-            .get(workflow)
-            .and_then(|texts| texts.get(&input.name))
-            .or(input.default.as_ref())
-            .map_or("", String::as_str)
-    }
-
-    /// What the form holds for `text` in `field` of `workflow` once the person leaves it: what
-    /// [`WorkflowInputView::held`] makes of it, and the trimmed text for the request, which has
-    /// no default, or for an input whose default the form does not know.
-    fn start_held_text<'a>(
-        &self,
-        workflow: &str,
-        field: &StartField,
-        text: &'a str,
-    ) -> Option<&'a str> {
-        let declared = match field {
-            StartField::Request => None,
-            StartField::Input(name) => self
-                .start_declared_inputs(workflow)
-                .iter()
-                .find(|inp| &inp.name == name),
-        };
-        match declared {
-            Some(input) => input.held(text),
-            None => Some(text.trim()).filter(|trimmed| !trimmed.is_empty()),
-        }
-    }
-
-    /// The person types into `field` of `workflow`: the draft keeps the text as it stands,
-    /// spaces and all, until the person leaves the field. Nothing while a start is in flight.
-    pub fn type_start_text(&mut self, workflow: &str, field: &StartField, text: String) {
-        if self.start_in_flight() {
-            return;
-        }
-        let draft = self.start_draft_mut();
-        match field {
-            StartField::Request => draft.request = text,
-            StartField::Input(name) => {
-                draft
-                    .inputs
-                    .entry(workflow.to_string())
-                    .or_default()
-                    .insert(name.clone(), text);
-            }
-        }
-    }
-
-    /// The person leaves `field` of `workflow`: the draft keeps what the form holds for its
-    /// text, so a text empty after trimming, or equal to the input's default, holds nothing
-    /// and the field shows its default again. Nothing while a start is in flight.
-    pub fn leave_start_field(&mut self, workflow: &str, field: &StartField) {
-        if self.start_in_flight() {
-            return;
-        }
-        let draft = self.start_draft();
-        let text = match field {
-            StartField::Request => Some(draft.request.as_str()),
-            StartField::Input(name) => draft
-                .inputs
-                .get(workflow)
-                .and_then(|texts| texts.get(name))
-                .map(String::as_str),
-        };
-        let Some(text) = text else {
-            return;
-        };
-        let held = self
-            .start_held_text(workflow, field, text)
-            .map(str::to_string);
-        let draft = self.start_draft_mut();
-        match field {
-            StartField::Request => draft.request = held.unwrap_or_default(),
-            StartField::Input(name) => {
-                let texts = draft.inputs.entry(workflow.to_string()).or_default();
-                match held {
-                    Some(held) => texts.insert(name.clone(), held),
-                    None => texts.remove(name),
-                };
-                if texts.is_empty() {
-                    draft.inputs.remove(workflow);
-                    draft.runners.remove(workflow);
-                }
-            }
-        }
-    }
-
-    /// The person leaves every field of the form at once: each text the draft keeps for the
-    /// workflow the form shows becomes what the form holds for it. Not the blur of one field,
-    /// which reaches the daemon the window is on when it lands, so a field left by switching
-    /// daemon gets its blur on the daemon switched to.
-    pub fn leave_start_fields(&mut self) {
-        let workflow = self.effective_start_workflow();
-        let inputs: Vec<String> = self
-            .start_draft()
-            .inputs
-            .get(&workflow)
-            .map(|texts| texts.keys().cloned().collect())
-            .unwrap_or_default();
-        self.leave_start_field(&workflow, &StartField::Request);
-        for input in inputs {
-            self.leave_start_field(&workflow, &StartField::Input(input));
-        }
-    }
-
-    /// The person picks `value` of the choice `input`: typing it and leaving the field at once.
-    pub fn choose_start_value(&mut self, workflow: &str, input: &str, value: String) {
-        let field = StartField::Input(input.to_string());
-        self.type_start_text(workflow, &field, value);
-        self.leave_start_field(workflow, &field);
-    }
-
-    /// A successful start clears only the request and workflow inputs that it used,
-    /// even if the person switches destinations before the answer arrives.
-    pub(crate) fn clear_started_start_draft(
-        &mut self,
-        destination: &StartDestination,
-        workflow: &str,
-    ) {
-        if let Some(draft) = self.start_drafts.get_mut(destination) {
-            draft.request.clear();
-            draft.inputs.remove(workflow);
-        }
-    }
-
-    /// What the form sends for `workflow`, the same in `run.preflight` and `run.start`: the
-    /// request text and each input text, as the form holds them once their fields are left,
-    /// so an edit still being typed reads as leaving its field holds it. An untouched default,
-    /// or a text equal to it, is never in it: the engine applies the default as the workflow
-    /// wrote it.
-    #[must_use]
-    pub fn start_run_request_for(&self, workflow: &str) -> RunRequest {
-        let draft = self.start_draft();
-        let destination = self.start_destination();
-        RunRequest {
-            workspace: destination.workspace,
-            project: destination.project,
-            workflow: workflow.to_string(),
-            request: self
-                .start_held_text(workflow, &StartField::Request, &draft.request)
-                .map(str::to_string),
-            runners: draft.runners.get(workflow).cloned().unwrap_or_default(),
-            inputs: draft
-                .inputs
-                .get(workflow)
-                .into_iter()
-                .flatten()
-                .filter_map(|(name, text)| {
-                    let field = StartField::Input(name.clone());
-                    let held = self.start_held_text(workflow, &field, text)?;
-                    Some((name.clone(), held.to_string()))
-                })
-                .collect(),
-            ..RunRequest::default()
-        }
-    }
-
-    /// A checked choice applies only to the eligible paths visible in that plan.
-    /// Reset still works when the workflow loses a step or a provider.
-    pub(crate) fn choose_start_runner(
-        &mut self,
-        asked: &RunRequest,
-        path: Option<&str>,
-        runner: Option<&str>,
-    ) -> bool {
-        if !self.start_form_takes_edits()
-            || self.start_run_preflight_loading
-            || self.effective_start_workflow() != asked.workflow
-            || self.start_run_request_for(&asked.workflow) != *asked
-        {
-            return false;
-        }
-        let mut next = asked.runners.clone();
-        if let Some(name) = runner {
-            let Some(report) = self
-                .start_settled_report()
-                .filter(|r| self.start_target_matches(r))
-            else {
-                return false;
-            };
-            if self.start_run_asked.as_ref() != Some(asked)
-                || !report
-                    .execution
-                    .choices
-                    .iter()
-                    .any(|r| r.name == name && r.blocked.is_none())
-                || (path.is_none() && report.execution.truncated)
-            {
-                return false;
-            }
-            let Ok(name) = yunta_domain::id::RunnerName::parse(name) else {
-                return false;
-            };
-            for step in &report.execution.steps {
-                if step.locked.is_none()
-                    && step.path != "*"
-                    && step.path != "default"
-                    && !step.path.is_empty()
-                    && path.is_none_or(|p| p == step.path)
-                {
-                    next.insert(step.path.clone(), name.clone());
-                }
-            }
-        } else if let Some(path) = path {
-            next.remove(path);
-        } else {
-            next.clear();
-        }
-        if next == asked.runners {
-            return false;
-        }
-        let overrides = &mut self.start_draft_mut().runners;
-        if next.is_empty() {
-            overrides.remove(&asked.workflow);
-        } else {
-            overrides.insert(asked.workflow.clone(), next);
-        }
-        self.start_run_asked = None;
-        true
-    }
-
-    /// The report the form paints: its last one, while no `run.preflight` is in flight, for the
-    /// workflow the form shows.
-    #[must_use]
-    pub fn start_settled_report(&self) -> Option<&PreflightReport> {
-        let workflow = self.effective_start_workflow();
-        self.start_preflight
-            .as_ref()
-            .filter(|report| !self.start_run_preflight_loading && report.workflow == workflow)
-    }
-
-    /// The field `issue` names, when it is an input issue for a field of the form: the request
-    /// text for a request-bound input.
-    #[must_use]
-    pub fn start_issue_field(&self, workflow: &str, issue: &PreflightIssue) -> Option<StartField> {
-        let (PreflightIssueKind::InputMissing { input }
-        | PreflightIssueKind::InputInvalid { input, .. }) = &issue.kind
-        else {
-            return None;
-        };
-        let declared = self
-            .start_declared_inputs(workflow)
-            .iter()
-            .find(|inp| &inp.name == input);
-        match declared {
-            Some(inp) if inp.is_request => Some(StartField::Request),
-            Some(_) => Some(StartField::Input(input.clone())),
-            None => (input == "request").then_some(StartField::Request),
-        }
-    }
-
-    /// A registration can point to a different repository between a stopped run
-    /// and a correction. Compare the fresh identity before offering a launch.
-    pub(crate) fn start_target_matches(&self, report: &PreflightReport) -> bool {
-        let original = self.correction_source().and_then(|run| run.target.as_ref());
-        let Some(target) = &report.target else {
-            return original.is_none();
-        };
-        let destination = self.start_destination();
-        destination
-            .project
-            .as_ref()
-            .is_none_or(|id| id == &target.project_id)
-            && (destination.workspace.is_none() || destination.workspace == target.workspace)
-            && original.is_none_or(|source| source.repository_id == target.repository_id)
-    }
-
-    /// Whether Start is offered: the form may start a run, nothing is in flight, and the last
-    /// report, which answers what the form holds now, has no issue.
-    #[must_use]
-    pub fn start_offered(&self) -> bool {
-        let workflow = self.effective_start_workflow();
-        self.can_start_run()
-            && !workflow.is_empty()
-            && !self.start_in_flight()
-            && self
-                .start_settled_report()
-                .is_some_and(|report| report.ok() && self.start_target_matches(report))
-            && self.start_run_asked.as_ref() == Some(&self.start_run_request_for(&workflow))
-    }
-
-    /// Takes `report` as the form's report, a preflight's or a refused start's, so each issue
-    /// paints where it belongs. Returns whether the report asks for the project's
-    /// initialization preview, which an Admin sees beside the issue.
-    pub fn take_start_report(&mut self, report: PreflightReport) -> bool {
-        let needs_init = report.issues.iter().any(|issue| {
-            matches!(issue.kind, PreflightIssueKind::ProjectNotInitialized)
-                || matches!(issue.remediation, Some(RemediationAction::InitProject))
-        });
-        if report.ok() {
-            self.start_run_error = None;
-        }
-        self.start_preflight = Some(report);
-        needs_init && self.is_admin() && self.init_preview.is_none()
-    }
-
-    /// Asks the window to move the focus to the first field an issue of the form's report
-    /// names, as a refused start does.
-    pub fn focus_first_start_issue(&mut self) {
-        let workflow = self.effective_start_workflow();
-        let field = self.start_preflight.as_ref().and_then(|report| {
-            report
-                .issues
-                .iter()
-                .find_map(|issue| self.start_issue_field(&workflow, issue))
-        });
-        if let Some(field) = field {
-            let count = self.start_run_focus.as_ref().map_or(0, |(count, _)| *count);
-            self.start_run_focus = Some((count.wrapping_add(1), field));
-        }
+        let place = self.new_run_place();
+        place.project == self.config_project
+            && (place.workspace.is_none() || place.project.is_some())
+            && (place.corrects.is_none() || self.corrected_source().is_some())
     }
 
     /// Returns any pending advisory `ConfigYaml` migration items targeting `scope`.
@@ -2564,19 +2009,6 @@ impl DesktopStore {
             self.armed_migration_confirmation = None;
         }
         self.migration_plan = plan;
-    }
-
-    /// Clears a `migration_required` start error once the daemon returns to Ready mode, so an
-    /// open background `Start Run` tab asks again instead of showing a stale maintenance prompt.
-    pub fn clear_stale_maintenance_start_state(&mut self) {
-        if self
-            .start_run_error
-            .as_ref()
-            .and_then(|err| err.rule.as_deref())
-            == Some("migration_required")
-        {
-            self.start_run_error = None;
-        }
     }
 
     /// Exports current layout and bounds for atomic persistence.
@@ -2944,8 +2376,8 @@ impl DesktopStore {
             }
             let parsed = yunta_domain::workflow::parse_workflow(&ed.draft_source).ok();
             items.push(WorkflowSummaryView {
-                has_agents: true,
                 inputs: Vec::new(),
+                has_agents: false,
                 name: name.clone(),
                 place: ed.place.clone(),
                 description: "Unsaved draft in Studio".into(),
@@ -3226,22 +2658,92 @@ impl DesktopStore {
         self.invalidate_review_arm();
     }
 
-    /// An old draft stays bound to its visit even if a replacement agent starts.
+    /// The agent of `run` that takes what the person writes: the one they chose, else the only one
+    /// at work. A draft stays with the visit it was written for, so while there is one no other
+    /// agent takes its place.
     #[must_use]
-    pub fn live_agent<'a>(
-        &self,
-        run: &'a RunView,
-    ) -> Option<&'a yunta_protocol::views::SessionView> {
-        let mut live = run
-            .sessions
-            .iter()
-            .filter(|a| a.active && !a.parked && run.status == RunStatus::Running);
+    pub fn live_agent<'a>(&self, run: &'a RunView) -> Option<&'a SessionView> {
+        let mut live = agents_at_work(run);
         let state = self.sessions.get(run.id.as_str());
-        if let Some((id, visit)) = state.and_then(|s| s.live_target.as_ref()) {
-            return live.find(|a| &a.id == id && a.visit == *visit);
+        if let Some((state, (id, visit))) =
+            state.and_then(|state| Some((state, state.live_target.as_ref()?)))
+        {
+            let chosen = live.clone().find(|a| a.id == *id && a.visit == *visit);
+            if chosen.is_some() || !state.steer_draft.is_empty() {
+                return chosen;
+            }
         }
         let first = live.next()?;
         live.next().is_none().then_some(first)
+    }
+
+    /// Whom a message to `run` goes to.
+    #[must_use]
+    pub fn recipient<'a>(&self, run: &'a RunView) -> Recipient<'a> {
+        if let Some(agent) = self.live_agent(run) {
+            return Recipient::Live(agent);
+        }
+        let addressed = self
+            .sessions
+            .get(run.id.as_str())
+            .is_some_and(|state| state.live_target.is_some() && !state.steer_draft.is_empty());
+        if run.status != RunStatus::Running || addressed {
+            return Recipient::Nobody;
+        }
+        if agents_at_work(run).next().is_some() {
+            return Recipient::Unchosen;
+        }
+        let next = run.route.next_agent();
+        next.map_or(Recipient::Nobody, Recipient::Coming)
+    }
+
+    /// What the person has written to the agents of `run` and not sent.
+    #[must_use]
+    pub fn steer_draft(&self, run: &RunId) -> &str {
+        self.sessions
+            .get(run.as_str())
+            .map_or("", |state| state.steer_draft.as_str())
+    }
+
+    /// Whether the page of `run` has a box to write in: an agent takes messages or is to come, or
+    /// the person left something written.
+    #[must_use]
+    pub fn takes_messages(&self, run: &RunView) -> bool {
+        !self.steer_draft(&run.id).is_empty()
+            || (self.can_control_run(&run.id) && self.recipient(run) != Recipient::Nobody)
+    }
+
+    /// The run whose page `tab` shows, when that page has a box to write in.
+    #[must_use]
+    pub(crate) fn run_written_in(&self, tab: &EditorTab) -> Option<&RunView> {
+        let TabKind::Session { run_id } = &tab.kind else {
+            return None;
+        };
+        let run = self.runs.iter().find(|run| run.id == *run_id)?;
+        self.takes_messages(run).then_some(run)
+    }
+
+    /// Whether the main window shows the page of `run`.
+    #[must_use]
+    pub fn main_window_shows_run(&self, run: &RunId) -> bool {
+        let shows =
+            |tab: &EditorTab| matches!(&tab.kind, TabKind::Session { run_id } if run_id == run);
+        self.active_session().is_some_and(|session| {
+            session.active_tab().is_some_and(shows)
+                || session.split_right_tab.as_ref().is_some_and(shows)
+        })
+    }
+
+    /// Gives what was written before a run had an agent to the first one that takes messages.
+    fn address_drafts(&mut self) {
+        for run in &self.runs {
+            let target = self.live_agent(run).map(|a| (a.id.clone(), a.visit));
+            if let Some(state) = self.sessions.get_mut(run.id.as_str()) {
+                if state.live_target.is_none() && !state.steer_draft.is_empty() {
+                    state.live_target = target;
+                }
+            }
+        }
     }
 
     /// Selecting a different visit never transfers a draft to another agent.
@@ -3249,7 +2751,8 @@ impl DesktopStore {
         let Some(state) = self.sessions.get_mut(id.as_str()) else {
             return;
         };
-        if !state.steer_draft.is_empty() && state.live_target.as_ref() != Some(&target) {
+        let other = |held: &(yunta_domain::id::SessionId, u32)| *held != target;
+        if !state.steer_draft.is_empty() && state.live_target.as_ref().is_some_and(other) {
             self.status_notice = Some(StatusNotice {
                 message: "Copy or clear your draft before changing agents.".into(),
                 is_error: true,
@@ -3261,29 +2764,24 @@ impl DesktopStore {
         self.focused_pane = FocusedPane::Agent;
     }
 
-    /// Updates the unsent steer composer draft for a specific `run_id`.
-    pub fn set_steer_draft_for_run(&mut self, run_id: &RunId, text: String) {
+    /// Keeps `text` as what the person has written to the agents of `run_id`. The first letter
+    /// binds it to the agent that takes messages then.
+    pub fn set_steer_draft(&mut self, run_id: &RunId, text: String) {
         let run_key = run_id.as_str().to_string();
-        self.sessions
-            .entry(run_key.clone())
-            .or_insert_with(|| SessionContinuity::new(run_key))
-            .steer_draft = text;
-    }
-
-    /// Updates the unsent steer composer draft for the active session.
-    pub fn set_steer_draft(&mut self, text: String) {
-        let target = self
-            .active_run()
+        let run = self.runs.iter().find(|run| run.id == *run_id);
+        let target = run
             .and_then(|run| self.live_agent(run))
-            .map(|a| (a.id.clone(), a.visit));
-        let state = self.active_session_mut();
-        if state.steer_draft.is_empty() && !text.is_empty() && target.is_some() {
+            .map(|agent| (agent.id.clone(), agent.visit));
+        let state = (self.sessions)
+            .entry(run_key.clone())
+            .or_insert_with(|| SessionContinuity::new(run_key));
+        if state.steer_draft.is_empty() && !text.is_empty() {
             state.live_target = target;
         }
         state.steer_draft = text;
     }
 
-    /// Returns a rejected message to its own empty composer. When the operator has
+    /// Returns a rejected message to its own empty box. When the operator has
     /// moved on, the original turn remains readable without changing the new draft.
     pub fn rollback_optimistic_steer(
         &mut self,
@@ -3598,6 +3096,7 @@ impl DesktopStore {
                 self.session_tabs.push(key);
             }
         }
+        self.address_drafts();
         for id in stale_ids {
             self.mark_decision_stale(id);
         }
@@ -3619,19 +3118,9 @@ impl DesktopStore {
             && (self.active_session_id == OVERVIEW_SESSION_ID
                 || !merged_ids.contains(&self.active_session_id))
         {
-            let preserved_factory_tab = self
-                .sessions
-                .get(&self.active_session_id)
-                .and_then(|sess| sess.active_tab())
-                .filter(|tab| matches!(tab.kind, TabKind::FactoryView { .. }))
-                .cloned();
-            if let Some(factory_tab) = preserved_factory_tab {
-                let overview = self
-                    .sessions
-                    .entry(OVERVIEW_SESSION_ID.to_string())
-                    .or_insert_with(|| SessionContinuity::new(OVERVIEW_SESSION_ID));
-                overview.open_or_focus_tab(factory_tab);
-                self.active_session_id = OVERVIEW_SESSION_ID.to_string();
+            let left = self.active_session_id.clone();
+            if self.keep_pages_from(&left) {
+                // The person stays on the page they are on.
             } else if let Some(first_waiting) = self
                 .runs
                 .iter()
@@ -3735,6 +3224,7 @@ impl DesktopStore {
                 .insert(run.id.clone(), self.run_mutation_seq);
             self.runs.insert(0, run.clone());
         }
+        self.address_drafts();
 
         let session = self
             .sessions
@@ -3814,6 +3304,29 @@ impl DesktopStore {
         }
     }
 
+    /// Moves the pages of the app a person has on screen out of the tabs of `session`, whose run
+    /// is gone: they open among the tabs of a run and show nothing of it. Whether one was there.
+    fn keep_pages_from(&mut self, session: &str) -> bool {
+        let is_page = |tab: &&EditorTab| matches!(tab.kind, TabKind::FactoryView { .. });
+        for torn in self.torn_off_tabs.values_mut() {
+            if torn.session_id == session && is_page(&&torn.tab) {
+                torn.session_id = OVERVIEW_SESSION_ID.to_string();
+            }
+        }
+        let shown = (self.sessions.get(session))
+            .filter(|_| self.active_session_id == session)
+            .and_then(|open| {
+                let shown = open.active_tab().into_iter().chain(&open.split_right_tab);
+                shown.into_iter().find(is_page).cloned()
+            });
+        let Some(page) = shown else {
+            return false;
+        };
+        self.active_session_id = OVERVIEW_SESSION_ID.to_string();
+        self.active_session_mut().open_or_focus_tab(page);
+        true
+    }
+
     /// Removes a permanently deleted run from all local caches, session tabs, and tear-offs,
     /// returning any GPUI tear-off window handles that belonged to the deleted run so the caller
     /// can close those native windows cleanly.
@@ -3837,6 +3350,7 @@ impl DesktopStore {
         }
         self.voice_streams.remove(run_id);
         self.file_trees.remove(&id_str);
+        self.keep_pages_from(&id_str);
         self.sessions.remove(&id_str);
         self.session_tabs.retain(|sid| sid != &id_str);
 
@@ -4068,6 +3582,7 @@ impl DesktopStore {
         self.torn_off_tabs.clear();
         self.invalidate_review_arm();
         self.armed_migration_confirmation = None;
+        self.leave_new_runs();
         self.active_daemon = daemon.clone();
         self.inbox = Default::default();
         self.resume_review = None;
@@ -4078,10 +3593,6 @@ impl DesktopStore {
         self.maintenance_reason = None;
         self.migration_plan = None;
         self.migration_plan_error = None;
-        self.start_preflight = None;
-        self.start_run_asked = None;
-        self.start_run_preflight_loading = false;
-        self.start_run_error = None;
         self.init_preview = None;
         self.init_preview_loading = false;
         self.init_submitting = false;
@@ -4099,7 +3610,6 @@ impl DesktopStore {
         self.workflows.clear();
         self.projects.clear();
         self.workspace_picker = WorkspacePicker::default();
-        self.start_correction = None;
         self.workspace_admin = WorkspaceAdminState::default();
         self.work_inbox = WorkInboxState::default();
         self.open_decisions.clear();
@@ -4134,7 +3644,6 @@ impl DesktopStore {
         self.providers.clear();
         self.provider_models.clear();
         self.provider_probes.clear();
-        self.start_probe = None;
         self.work_status_filter = None;
         self.needs_project_picker = false;
         self.focused_pane = FocusedPane::Center;
@@ -4160,22 +3669,9 @@ impl DesktopStore {
         closed_handles
     }
 
-    pub(crate) fn reset_start_readiness(&mut self) {
-        self.sync_config_project();
-        self.start_probe = None;
-        self.start_preflight = None;
-        self.start_run_asked = None;
-        self.start_run_error = None;
-        self.start_run_preflight_loading = false;
-        self.start_run_optional_inputs_expanded = false;
-        self.init_preview = None;
-        self.init_preview_loading = false;
-        self.init_show_yaml = false;
-    }
-
-    /// Switches drafts and discards readiness for the previous destination.
+    /// Puts the New run screen, and what follows its project, on another project.
     pub fn select_workspace(&mut self, id: Option<String>, project: Option<String>) -> bool {
-        if self.start_in_flight() || self.init_submitting || self.workspace_picker.saving {
+        if self.init_submitting {
             return false;
         }
         let project = match &id {
@@ -4194,13 +3690,8 @@ impl DesktopStore {
         };
         self.workspace_picker.selected = id;
         self.workspace_picker.project = project;
-        self.workspace_picker.error = None;
-        self.workspace_picker.draft = None;
-        self.start_correction = None;
-        self.reset_start_readiness();
-        if !self.active_daemon.is_preview {
-            self.workspace_picker.workflows.clear();
-        }
+        self.workspace_picker.workflows = None;
+        self.leave_correction();
         true
     }
 
@@ -4240,12 +3731,7 @@ impl DesktopStore {
         } else {
             Some(true)
         };
-        if !catalog.can_manage {
-            self.workspace_picker.draft = None;
-        }
-        if !self.start_target_allows_run() {
-            self.start_preflight = None;
-            self.start_run_asked = None;
+        if self.start_access() != StartAccess::Granted {
             self.init_preview = None;
         }
         self.work_inbox
@@ -5124,13 +4610,13 @@ impl DesktopStore {
         }
 
         for section in FactorySection::ALL {
-            if section == FactorySection::StartRun && !self.can_open_start_form() {
+            if section == FactorySection::NewRun && !self.can_open_new_run() {
                 continue;
             }
             let shortcut = match section {
                 FactorySection::Inbox => format!("{PRIMARY_MOD_LABEL}+I"),
                 FactorySection::Settings => format!("{PRIMARY_MOD_LABEL}+,"),
-                FactorySection::StartRun => format!("{PRIMARY_MOD_LABEL}+N"),
+                FactorySection::NewRun => format!("{PRIMARY_MOD_LABEL}+N"),
                 FactorySection::Migrations if self.maintenance_reason.is_some() => {
                     "Maintenance".to_string()
                 }
@@ -5629,6 +5115,87 @@ mod tests {
         assert!(notice.text.contains("Check the cap"));
     }
 
+    /// The first run of the preview while it runs, with `visits` of its first agent at work.
+    fn at_work(store: &DesktopStore, visits: &[u32]) -> RunView {
+        let mut run = store.runs[0].clone();
+        run.status = RunStatus::Running;
+        run.sessions.truncate(1);
+        let agent = run.sessions.remove(0);
+        run.sessions = visits
+            .iter()
+            .map(|visit| SessionView {
+                visit: *visit,
+                active: true,
+                parked: false,
+                ..agent.clone()
+            })
+            .collect();
+        run.route.stops = vec![RouteStop {
+            kind: yunta_domain::outline::RouteStopKind::Agent,
+            label: "fix".into(),
+            mark: yunta_domain::outline::RouteStopMark::Ahead,
+            runners: Vec::new(),
+        }];
+        run.revision += 1;
+        run
+    }
+
+    fn visit_of(recipient: Recipient<'_>) -> u32 {
+        match recipient {
+            Recipient::Live(agent) => agent.visit,
+            other => panic!("no agent takes the message: {other:?}"),
+        }
+    }
+
+    /// Reached by: `crates/protocol/src/views.rs`, `crates/domain/src/outline.rs`
+    #[test]
+    fn a_draft_stays_with_the_visit_it_was_written_to() {
+        let mut store = preview_store();
+        let run = at_work(&store, &[1]);
+        store.apply_run_update(run.clone());
+        store.set_steer_draft(&run.id, "Keep it small".into());
+        let next = RunView {
+            revision: run.revision + 1,
+            ..at_work(&store, &[2])
+        };
+        store.apply_run_update(next.clone());
+        assert_eq!(store.recipient(&next), Recipient::Nobody);
+        assert!(
+            store.takes_messages(&next),
+            "the draft can be copied and cleared"
+        );
+        store.set_steer_draft(&run.id, String::new());
+        assert_eq!(visit_of(store.recipient(&next)), 2);
+    }
+
+    /// What is written before anybody is at work is for the first agent that comes, and when
+    /// several do, for the one the person chooses.
+    #[test]
+    fn a_draft_written_ahead_goes_to_the_agent_that_comes() {
+        let mut store = preview_store();
+        let mut ahead = at_work(&store, &[]);
+        let id = ahead.id.clone();
+        store.apply_run_update(ahead.clone());
+        let coming = Recipient::Coming(&ahead.route.stops[0]);
+        assert_eq!(store.recipient(&ahead), coming);
+        store.set_steer_draft(&id, "Keep it small".into());
+
+        let mut several = ahead.clone();
+        several.sessions = at_work(&preview_store(), &[1, 2]).sessions;
+        several.revision += 1;
+        store.apply_run_update(several.clone());
+        assert_eq!(store.recipient(&several), Recipient::Unchosen);
+        let agent = several.sessions[0].id.clone();
+        store.select_agent(&id, (agent.clone(), 2));
+        assert_eq!(visit_of(store.recipient(&several)), 2);
+        store.select_agent(&id, (agent, 1));
+        assert_eq!(visit_of(store.recipient(&several)), 2, "the draft holds it");
+        assert_eq!(store.steer_draft(&id), "Keep it small");
+
+        ahead.status = RunStatus::Finished;
+        assert_eq!(store.recipient(&ahead), Recipient::Nobody);
+    }
+
     #[test]
     fn session_continuity_preserves_open_file_scroll_cursor_and_drafts_across_switches_and_pushes()
     {
@@ -5640,7 +5207,8 @@ mod tests {
         store.switch_session(&first_id);
         store.open_file_tab("src/retry.rs".to_string(), Some(42));
         store.set_scroll_and_cursor(240, 42, 12);
-        store.set_steer_draft("Verify 429 Retry-After cap".to_string());
+        let first = store.runs.first().expect("run 1").id.clone();
+        store.set_steer_draft(&first, "Verify 429 Retry-After cap".to_string());
         store.set_note_draft(
             "42-43@src/retry.rs".to_string(),
             "Does 30s apply to 429?".to_string(),

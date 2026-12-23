@@ -18,7 +18,7 @@ Open a completed run and choose **Verify receipt**. **Finished** describes the r
 **Getting started** opens automatically when Inbox is empty. With runs in the Inbox, use the **Getting started** link beside history.
 
 - For a first local run, use **Practice locally**. Copy `yunta practice --dry-run` into a terminal, inspect the destination, then run `yunta practice` and confirm. Use the same local daemon as the app. Refresh **Inbox**, open the README check and try **Check again**. Open the replacement decision, accept it, then choose **Verify receipt** on the finished run. Use `yunta practice --failure` to try recovery. The [practice guide](../tutorial.md#practice-in-a-new-folder) also shows how to use an explicit destination.
-- To use your own local repository, choose **Connect repository**. Enter the path or drop the Git folder on the sidebar. Choose **New run** to check a workflow.
+- To use your own local repository, choose **Connect repository**. Enter the path or drop the Git folder on the sidebar. Choose **New run** to write the first request.
 - To use a team server, choose **Join a team**, then **Connect Remote Server**. You can also select a server at launch.
 
 For an offline walkthrough, use `yunta-desktop --preview`. Open **Review changes** and compare the Retry-After question with the proof for the 30-second cap.
@@ -71,7 +71,7 @@ An **unsent draft** link opens **Notes**. Choose **Continue writing** to restore
 4. If the run changes, a stale confirmation closes. Review the current revision before choosing again. During a disconnect, the app keeps the last known count and your drafts. Reconnect before signing.
 5. Press **Cmd+Shift+O** to move the active tab to its own window. Closing that window returns the tab and cancels any pending confirmation there.
 
-A failed check shows the recorded attempts and available exit codes. **Retry** and **Resume** use the same base commit. To [check a fix on a new commit](../tutorial.md#recover-from-a-failed-command), stop the original run and commit your changes. Open the stopped run and choose **Prepare correction**. Review the inputs and choose **Start correction**. The new run links to the original and keeps its workflow, project and workspace. You need run access in that workspace.
+A failed check shows the recorded attempts and available exit codes. **Retry** and **Resume** use the same base commit. To [check a fix on a new commit](../tutorial.md#recover-from-a-failed-command), stop the original run and commit your changes. Open the stopped run and choose **Prepare correction**. Check the request and choose **Start run**. **Repeat on the same commit** starts it when nothing changed. The new run links to the original and keeps its workflow, project and workspace. You need run access in that workspace.
 
 **Back to new run** restores your ordinary draft. To return to the correction draft, choose **Prepare correction** on the same stopped run. A successful start clears only the submitted draft. Select a finished run and press **Cmd+Shift+V** to [verify its receipt](../tutorial.md#verify-the-receipt) against the connected daemon.
 
@@ -103,31 +103,28 @@ The desktop app grants more only through a decision's `grant`. To raise a run's 
 
 Toggle navigation with **Cmd+B** or **Ctrl+B**. Choose **Sessions and files** to browse projects and worktree files. **Cmd+1** focuses sessions and **Cmd+2** focuses files. Choose **Main navigation** to return. The focus button in the title bar temporarily hides the docks and tab strip. **Esc** exits focus mode.
 
-Choose **Agent** on a run or press **Alt+Cmd+B** or **Alt+Ctrl+B** to follow live activity and send guidance. Choose **Live** beside a step in the run map to target that visit. Copy or clear a draft before switching agents. If a send fails after you change visits or start another draft, the message stays in Live with a failure notice. Select a tool to inspect its command, arguments, exit code and result when available. The open row updates as the tool runs. Select the group summary to fold consecutive calls or review them individually. The summary keeps failures visible. An incomplete call has no confirmed outcome. Previews are redacted, length-limited and temporary.
+Choose **Agent** on a run or press **Alt+Cmd+B** or **Alt+Ctrl+B** to follow live activity. The box at the foot of a run's page, or of the Agent dock while that page is not on screen, writes to its agent. **Enter** adds a line and **Cmd+Enter** or **Ctrl+Enter** sends. What you write before an agent starts stays in the box until one does. Choose **Live** beside a step in the run map to target that visit. Copy or clear a draft before switching agents. If a send fails after you change visits or start another draft, the message stays in Live with a failure notice. Select a tool to inspect its command, arguments, exit code and result when available. The open row updates as the tool runs. Select the group summary to fold consecutive calls or review them individually. The summary keeps failures visible. An incomplete call has no confirmed outcome. Previews are redacted, length-limited and temporary.
 
 On a local macOS or Linux worktree, open a login shell with **Ctrl+backtick** or use **Open in $EDITOR** (terminal editors such as `vim`, `nvim`, `nano`, `hx`, and `emacs -nw` open directly inside the embedded terminal dock). A Windows or remote connection offers a read-only file inspector. Select the connection in the status bar or your role in Inbox to change servers.
 
 ## Start or edit work
 
-Choose **New run** or press **Cmd+N** or **Ctrl+N**. If you use workspaces, choose the workspace and target project first. The form loads that project's workflows and checks readiness there. Choose a workflow or type its name. Required inputs show directly below **Request**, and optional ones group under **Workflow Inputs**, which you can show or hide.
+Choose **New run** or press **Cmd+N** or **Ctrl+N**. Write what the run is for, then choose **Start run** or press **Cmd+Enter** or **Ctrl+Enter**. The title names the project the run works in and the branch it starts from. Choose either one to change it. With workspaces, the project list shows the projects of each one and leads to **Manage workspaces**.
 
-For workflows with agent steps, **Runner** shows which runner each step uses. Check the provider, model, reasoning effort, and fallback order under the runner name. **Automatic** leaves the model choice to the provider.
+The buttons under the text hold the rest. Each one shows when there is something to choose:
 
-- Use **Choose runner** for one step. For several steps, use **Change eligible steps** to select a runner for the group or **Review steps** to change individual steps. Search a long list by runner, provider, or model. Locked steps explain why their runners stay fixed.
-- Changes apply to this run only. **Use workflow defaults** removes the selection. Each change runs a fresh readiness check. When an administrator adds a missing runner through **Configure runners**, **Back to New run** restores the request and checks the saved configuration.
-- The setup check shows how the provider launches on the daemon. **Test with tokens** asks for confirmation before sending one turn, which may cost money. Neither check guarantees remaining credits or model quota.
+- **Workflow** lists what is installed, what this project defines and your own. Type to find one. Some workflows ask for other values instead of a request, and their fields take its place. Text they do not ask for stays as a note for the agents.
+- **Model** picks one model for all steps, or one for each step. The choice applies to this run only. A locked step keeps the one it has. Choose **Workflow default** to undo a choice.
+- **Decisions** answers a gate before the run reaches it. With **Ask at every gate**, nothing passes without you.
+- **Options** holds the values the workflow does not require. A value left at its default is not sent, so the workflow applies its own.
 
-The form holds the request and one text for each input you set to something other than its default. When you leave a field or pick a choice, its text is trimmed. A text that is then empty, or equal to the input's default, holds nothing: the field shows the default again and no request carries it, so the workflow applies its default as written. Closing the form or switching daemon leaves the field you are in the same way. Leaving a field whose text changed, or picking a choice, runs the readiness check again with what the form holds; typing alone does not. When a report shows that the form holds something other than what it asked with, such as a text that turns out to be the input's default, the check runs again by itself, unless you are typing in a field.
+The line under the box says what the run does and when it asks you. The steps below it show the same path, and **Details** lists the paths it writes, the protected ones and the repository. Until you write, **Start from a recent run** offers the request and workflow of an earlier one.
 
-- The status reads `ready for inputs` when nothing blocks filling the form in, `blocked` when something stops the run, and `checking` while the check runs. The readiness check does not look at required inputs left empty: those are checked when the run starts, where the daemon refuses the start and the form names the field.
-- The status reads `not checked` when the form holds no check for its workflow: while you type a workflow name, until you leave the field; after a check the daemon could not answer; and on a daemon you come back to while its start is still in flight. The line beside **Start Run** says what to do, such as **Check readiness**.
-- A missing or invalid input shows under its field in the engine's words, such as ``input `count` expects an integer``. Other blockers show as cards with their fix. An unreachable provider gateway links to **Providers**, which displays each profile's gateway origin, access class, and status badge. A launch the organization's policy refuses shows the policy's fix and offers no provider check.
-- **Start Run** is enabled only when the last check found nothing to fix in what the form holds and nothing is in flight; the line beside it says why it waits.
-- The form pauses while the daemon checks and records the start. You can close the form or switch daemons. If you stay on the same destination, a successful start opens the run as soon as it exists. If the daemon refuses the start, the form shows the reason and focuses the first field that needs attention.
-- A `bool` input shows `true` and `false` side by side. With a default, that one starts chosen; with none, neither is, and one click answers either. With a choice focused, the Left and Right arrows pick the value before or after.
-- While the app runs, each daemon, workspace and project has a separate draft. Switching destinations and back restores the request and each workflow's inputs, then checks readiness again. A successful start clears the request, inputs and runner selections for the submitted workflow at that destination.
-
-Choose **Check readiness** before launch and **Check again** after resolving a reported problem.
+- **Start run** waits for no check. When a value is missing, the screen names it and moves you to its field.
+- When a model cannot launch on the daemon's machine, a notice says why and offers one that can. After you fix the provider, choose **Check again**. A warning beside a model describes a past refusal and cannot confirm the current balance. In **Providers**, **Probe** checks a provider's setup and **Test with one turn** sends it one paid turn after you confirm.
+- When an administrator adds a runner in Settings, **Back to New run** returns to the request and checks it again.
+- The run takes the place of the screen as soon as the daemon accepts the request, with a box to write to its agent. You can leave the screen or switch daemons meanwhile.
+- While the app runs, each daemon, workspace and project keeps its own text and choices. A start clears the text and the choices for its workflow. Without run access, the text stays and a notice says what is missing.
 
 ### Change settings
 

@@ -747,12 +747,6 @@ impl WorkspaceAdminState {
         role == Some(Role::Admin) && self.can_manage_workspaces
     }
 
-    /// Returns `true` when the caller may create an unbound workspace (Start Run quick-create).
-    #[must_use]
-    pub fn can_create_unbound_workspace(&self, role: Option<Role>, in_maintenance: bool) -> bool {
-        self.is_unscoped_global_admin(role, in_maintenance)
-    }
-
     /// Returns `true` when the caller may create a new workspace (either unbound as global admin
     /// or inside a managed organization as an organization owner).
     #[must_use]
@@ -1871,7 +1865,7 @@ mod tests {
         assert!(!admin.can_edit_organization_projects(Some(Role::Runner), false));
         assert!(admin.can_manage_organization(&org_acme, Some(Role::Runner), false));
         assert!(!admin.can_manage_organization(&org_beta, Some(Role::Runner), false));
-        assert!(!admin.can_create_unbound_workspace(Some(Role::Runner), false));
+        assert!(!admin.can_create_workspace_in_org(None, Some(Role::Runner), false));
         assert!(admin.can_create_workspace_in_org(Some("acme"), Some(Role::Runner), false));
         assert!(!admin.can_create_workspace_in_org(Some("beta"), Some(Role::Runner), false));
         assert!(admin.can_manage_team_in_org("acme", Some(Role::Runner), false));
