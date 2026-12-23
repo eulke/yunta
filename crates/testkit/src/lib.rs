@@ -5,6 +5,7 @@
 //!
 //! - `agent_double`: In-process protocol-speaking [`agent_double::ProtocolTestProvider`] over `RunToolServer`.
 //! - `host`: The daemon account a test hands in ([`host::host_paths`]): a temporary home and the test's `PATH`.
+//! - `new_run`: The [`new_run::NewRunScript`] every New run screen runs, step by step.
 //! - `parity`: Canonical event-log normalizer and byte-equality assertions for cross-surface parity tests.
 //! - `personal`: What a compiled double loads of the person's own content, from where the real CLI loads it.
 //! - `script`: Scripted [`script::DoubleScript`] and [`script::TurnAction`] scenarios plus `session-bridge` invocation helper.
@@ -13,6 +14,7 @@
 
 pub mod agent_double;
 pub mod host;
+pub mod new_run;
 pub mod parity;
 pub mod personal;
 pub mod script;

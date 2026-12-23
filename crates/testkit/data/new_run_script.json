@@ -1,0 +1,1451 @@
+{
+  "project": {
+    "name": "payments-api",
+    "base": "main",
+    "checked_out": "feature/retries",
+    "branches": ["feature/retries", "main", "release/2.4"],
+    "uncommitted_files": 3
+  },
+  "models": [
+    {
+      "name": "builder",
+      "provider": "codex",
+      "provider_name": "Codex",
+      "model": "gpt-6.2-sol",
+      "effort": "medium",
+      "fallback": []
+    },
+    {
+      "name": "reviewer",
+      "provider": "claude",
+      "provider_name": "Claude Code",
+      "model": "opus",
+      "effort": "high",
+      "fallback": []
+    },
+    {
+      "name": "reviewer-alt",
+      "provider": "antigravity",
+      "provider_name": "Antigravity",
+      "model": "gemini-4-neon",
+      "fallback": []
+    }
+  ],
+  "recent_runs": [
+    {
+      "id": "01J00000000000000000000006",
+      "revision": 9,
+      "workflow": "acme/build",
+      "status": "finished",
+      "request": "Round refunds to the cent",
+      "base_sha": "abc1234",
+      "head_commit": "def5678",
+      "route": { "nodes": [] },
+      "tasks": [],
+      "decisions": [],
+      "findings": [],
+      "sessions": [],
+      "usage": {
+        "tokens": {
+          "uncached_input": 0,
+          "cache_write": 0,
+          "cache_read": 0,
+          "output": 0,
+          "weighted_tokens": 0
+        },
+        "weighted_tokens": 0,
+        "cap": 0,
+        "cache_hit_rate": 0.0
+      },
+      "trees": [],
+      "delivery": []
+    },
+    {
+      "id": "01J00000000000000000000005",
+      "revision": 9,
+      "workflow": "check",
+      "status": "finished",
+      "base_sha": "abc1234",
+      "head_commit": "def5678",
+      "route": { "nodes": [] },
+      "tasks": [],
+      "decisions": [],
+      "findings": [],
+      "sessions": [],
+      "usage": {
+        "tokens": {
+          "uncached_input": 0,
+          "cache_write": 0,
+          "cache_read": 0,
+          "output": 0,
+          "weighted_tokens": 0
+        },
+        "weighted_tokens": 0,
+        "cap": 0,
+        "cache_hit_rate": 0.0
+      },
+      "trees": [],
+      "delivery": []
+    },
+    {
+      "id": "01J00000000000000000000004",
+      "revision": 9,
+      "workflow": "acme/build",
+      "status": "stopped",
+      "request": "Round refunds to the cent",
+      "base_sha": "abc1234",
+      "head_commit": "def5678",
+      "route": { "nodes": [] },
+      "tasks": [],
+      "decisions": [],
+      "findings": [],
+      "sessions": [],
+      "usage": {
+        "tokens": {
+          "uncached_input": 0,
+          "cache_write": 0,
+          "cache_read": 0,
+          "output": 0,
+          "weighted_tokens": 0
+        },
+        "weighted_tokens": 0,
+        "cap": 0,
+        "cache_hit_rate": 0.0
+      },
+      "trees": [],
+      "delivery": []
+    },
+    {
+      "id": "01J00000000000000000000003",
+      "revision": 9,
+      "workflow": "retired",
+      "status": "finished",
+      "request": "Move the ledger to the shared store",
+      "base_sha": "abc1234",
+      "head_commit": "def5678",
+      "route": { "nodes": [] },
+      "tasks": [],
+      "decisions": [],
+      "findings": [],
+      "sessions": [],
+      "usage": {
+        "tokens": {
+          "uncached_input": 0,
+          "cache_write": 0,
+          "cache_read": 0,
+          "output": 0,
+          "weighted_tokens": 0
+        },
+        "weighted_tokens": 0,
+        "cap": 0,
+        "cache_hit_rate": 0.0
+      },
+      "trees": [],
+      "delivery": []
+    },
+    {
+      "id": "01J00000000000000000000002",
+      "revision": 9,
+      "workflow": "tidy",
+      "status": "finished",
+      "request": "Tidy the payment docs",
+      "base_sha": "abc1234",
+      "head_commit": "def5678",
+      "route": { "nodes": [] },
+      "tasks": [],
+      "decisions": [],
+      "findings": [],
+      "sessions": [],
+      "usage": {
+        "tokens": {
+          "uncached_input": 0,
+          "cache_write": 0,
+          "cache_read": 0,
+          "output": 0,
+          "weighted_tokens": 0
+        },
+        "weighted_tokens": 0,
+        "cap": 0,
+        "cache_hit_rate": 0.0
+      },
+      "trees": [],
+      "delivery": []
+    },
+    {
+      "id": "01J00000000000000000000001",
+      "revision": 9,
+      "workflow": "check",
+      "status": "finished",
+      "request": "Weekly check of the introduction",
+      "base_sha": "abc1234",
+      "head_commit": "def5678",
+      "route": { "nodes": [] },
+      "tasks": [],
+      "decisions": [],
+      "findings": [],
+      "sessions": [],
+      "usage": {
+        "tokens": {
+          "uncached_input": 0,
+          "cache_write": 0,
+          "cache_read": 0,
+          "output": 0,
+          "weighted_tokens": 0
+        },
+        "weighted_tokens": 0,
+        "cap": 0,
+        "cache_hit_rate": 0.0
+      },
+      "trees": [],
+      "delivery": []
+    }
+  ],
+  "workflows": [
+    {
+      "listed": {
+        "name": "acme/build",
+        "place": { "kind": "project" },
+        "description": "Builds a change across quick, direct and thorough depths, with proof",
+        "node_count": 9,
+        "inputs": [
+          {
+            "name": "request",
+            "kind": { "type": "text" },
+            "required": true,
+            "description": "What do you want to build",
+            "is_request": true
+          }
+        ]
+      },
+      "steps": [
+        { "path": "plan", "runners": ["reviewer"] },
+        { "path": "implement", "runners": ["builder"] },
+        {
+          "path": "review",
+          "runners": ["reviewer", "reviewer-alt"],
+          "locked": "This step requires multiple reviewers."
+        }
+      ],
+      "outline": {
+        "summary": "Edits in its own worktree, runs tests and asks you before opening a PR to main.",
+        "stops": [
+          { "kind": "agent", "label": "plan", "mark": "ahead" },
+          { "kind": "gate", "label": "depth", "mark": "ahead" },
+          { "kind": "undecided", "label": "steps depend on depth", "mark": "ahead" },
+          { "kind": "agent", "label": "implement", "mark": "ahead" },
+          { "kind": "agent", "label": "review", "mark": "ahead" },
+          { "kind": "command", "label": "tests", "mark": "ahead" },
+          { "kind": "gate", "label": "ship", "mark": "asks" },
+          { "kind": "pull_request", "label": "pr", "mark": "ahead" }
+        ],
+        "decisions": [
+          {
+            "gate": "depth",
+            "question": "Choose workflow depth.",
+            "recommended": true,
+            "answers": [
+              { "id": "quick", "label": "Quick" },
+              { "id": "direct", "label": "Direct" },
+              { "id": "thorough", "label": "Thorough" }
+            ]
+          },
+          {
+            "gate": "ship",
+            "question": "Ship the verified changes as a pull request?",
+            "recommended": false,
+            "answers": [
+              { "id": "ship", "label": "Ship pull request" },
+              { "id": "local", "label": "Keep on local branch" }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "listed": {
+        "name": "ship",
+        "place": { "kind": "project" },
+        "description": "Ships one change",
+        "node_count": 2,
+        "inputs": [
+          {
+            "name": "ticket",
+            "kind": { "type": "text" },
+            "required": true,
+            "description": "The ticket the change answers"
+          },
+          { "name": "branch", "kind": { "type": "text" }, "required": false, "default": "main" },
+          { "name": "confirm", "kind": { "type": "bool" }, "required": true },
+          {
+            "name": "speed",
+            "kind": { "type": "enum" },
+            "required": false,
+            "default": "slow",
+            "values": ["slow", "fast"]
+          },
+          { "name": "count", "kind": { "type": "int" }, "required": false },
+          { "name": "plan", "kind": { "type": "document", "document": "tasks" }, "required": false }
+        ]
+      },
+      "steps": [{ "path": "change", "runners": ["builder"] }],
+      "outline": {
+        "summary": "Edits in its own worktree and opens a PR to main.",
+        "stops": [
+          { "kind": "agent", "label": "change", "mark": "ahead" },
+          { "kind": "pull_request", "label": "pr", "mark": "ahead" }
+        ]
+      }
+    },
+    {
+      "listed": {
+        "name": "tidy",
+        "place": { "kind": "project" },
+        "description": "Tidies one area",
+        "node_count": 1,
+        "inputs": [
+          {
+            "name": "request",
+            "kind": { "type": "text" },
+            "required": true,
+            "description": "What to tidy",
+            "is_request": true
+          },
+          { "name": "scope", "kind": { "type": "text" }, "required": false },
+          {
+            "name": "dry",
+            "kind": { "type": "bool" },
+            "required": false,
+            "default": "true",
+            "description": "Only say what would change"
+          }
+        ]
+      },
+      "steps": [{ "path": "tidy", "runners": ["reviewer"] }],
+      "outline": {
+        "summary": "Edits in its own worktree.",
+        "stops": [{ "kind": "agent", "label": "tidy", "mark": "ahead" }]
+      }
+    },
+    {
+      "listed": {
+        "name": "check",
+        "place": { "kind": "project" },
+        "description": "Checks the project introduction and asks you to accept it",
+        "node_count": 2
+      },
+      "steps": [],
+      "outline": {
+        "summary": "Reads only, runs one command and asks you to accept the result.",
+        "stops": [
+          { "kind": "command", "label": "check", "mark": "ahead" },
+          { "kind": "gate", "label": "review", "mark": "asks" }
+        ]
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "opening_shows_the_screen_and_asks_once",
+      "rule": "Opening goes to the text, asks run.preflight once, and shows the project, the first workflow, what its run does and the recent runs.",
+      "steps": [
+        { "step": "open" },
+        { "step": "screen_open", "open": true },
+        { "step": "title_says", "words": "New run in payments-api from main" },
+        { "step": "field_focused", "field": "request" },
+        { "step": "text_reads_as", "label": "Request" },
+        { "step": "field_shows", "field": "request", "text": "" },
+        {
+          "step": "recents_show",
+          "runs": [
+            { "request": "Round refunds to the cent", "workflow": "acme/build" },
+            { "request": "Tidy the payment docs", "workflow": "tidy" },
+            { "request": "Weekly check of the introduction", "workflow": "check" }
+          ]
+        },
+        { "step": "start_says", "words": "Start run" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "acme/build", "state": "default" },
+            { "name": "Model", "label": "Default models", "state": "default" },
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" }
+          ]
+        },
+        {
+          "step": "summary_says",
+          "words": "Edits in its own worktree, runs tests and asks you before opening a PR to main."
+        },
+        {
+          "step": "stops_show",
+          "stops": ["plan", "depth", "steps depend on depth", "implement", "review", "tests", "ship", "pr"]
+        },
+        { "step": "notice_says", "words": null },
+        { "step": "nothing_sent" }
+      ]
+    },
+    {
+      "name": "typing_sends_nothing_and_leaving_a_field_asks_once",
+      "rule": "A keystroke sends nothing; leaving a field asks once with the trimmed text, and the same text asks nothing again.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report" },
+        { "step": "type", "field": "request", "text": "  Fix the crash  " },
+        { "step": "nothing_sent" },
+        { "step": "leave_field", "field": "request" },
+        { "step": "preflight_sent", "workflow": "acme/build", "request": "Fix the crash" },
+        { "step": "report" },
+        { "step": "field_shows", "field": "request", "text": "Fix the crash" },
+        { "step": "type", "field": "request", "text": " Fix the crash" },
+        { "step": "leave_field", "field": "request" },
+        { "step": "nothing_sent" },
+        { "step": "type", "field": "request", "text": "   " },
+        { "step": "leave_field", "field": "request" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report" },
+        { "step": "field_shows", "field": "request", "text": "" }
+      ]
+    },
+    {
+      "name": "a_start_takes_the_text_still_being_typed",
+      "rule": "One start action starts the run with everything the screen holds, the text of the field the person is still in included.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report" },
+        { "step": "type", "field": "request", "text": "  Tidy the docs " },
+        { "step": "start" },
+        { "step": "start_sent", "workflow": "acme/build", "request": "Tidy the docs" },
+        { "step": "run_started" },
+        { "step": "screen_open", "open": false }
+      ]
+    },
+    {
+      "name": "a_start_waits_for_no_check",
+      "rule": "A start is sent while a check is in flight: the daemon judges the start itself.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "type", "field": "request", "text": "Tidy the docs" },
+        { "step": "leave_field", "field": "request" },
+        { "step": "preflight_sent", "workflow": "acme/build", "request": "Tidy the docs" },
+        { "step": "start" },
+        { "step": "start_sent", "workflow": "acme/build", "request": "Tidy the docs" },
+        { "step": "run_started" }
+      ]
+    },
+    {
+      "name": "a_start_with_nothing_written_says_so_at_the_text",
+      "rule": "A start with no request sends nothing, says what it needs and goes to the text; writing clears the words.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report" },
+        { "step": "field_says", "field": "request", "words": null },
+        { "step": "start" },
+        { "step": "nothing_sent" },
+        { "step": "field_says", "field": "request", "words": "Write a request to start." },
+        { "step": "field_focused", "field": "request" },
+        { "step": "type", "field": "request", "text": "F" },
+        { "step": "field_says", "field": "request", "words": null },
+        { "step": "nothing_sent" }
+      ]
+    },
+    {
+      "name": "a_start_names_the_first_field_that_needs_a_value",
+      "rule": "A start goes to the first empty field that needs a value, in the order the workflow declares them, and the next start to the next one.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "ship" },
+        { "step": "preflight_sent", "workflow": "ship" },
+        { "step": "report" },
+        { "step": "start" },
+        { "step": "nothing_sent" },
+        { "step": "field_says", "field": "ticket", "words": "Fill in ticket to start." },
+        { "step": "field_says", "field": "confirm", "words": null },
+        { "step": "field_focused", "field": "ticket" },
+        { "step": "type", "field": "ticket", "text": "T-1" },
+        { "step": "field_says", "field": "ticket", "words": null },
+        { "step": "start" },
+        { "step": "preflight_sent", "workflow": "ship", "inputs": { "ticket": "T-1" } },
+        { "step": "field_says", "field": "confirm", "words": "Choose confirm to start." },
+        { "step": "field_focused", "field": "confirm" },
+        { "step": "choose", "field": "confirm", "value": "true" },
+        {
+          "step": "preflight_sent",
+          "workflow": "ship",
+          "inputs": { "confirm": "true", "ticket": "T-1" }
+        },
+        { "step": "field_says", "field": "confirm", "words": null },
+        { "step": "start" },
+        {
+          "step": "start_sent",
+          "workflow": "ship",
+          "inputs": { "confirm": "true", "ticket": "T-1" }
+        },
+        { "step": "run_started" }
+      ]
+    },
+    {
+      "name": "an_invalid_option_marks_its_pill_and_a_refused_start_goes_to_it",
+      "rule": "The engine's words about an option paint at its field and mark the Options pill, no notice repeats them, and a start refused for it goes to the field.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "ship" },
+        { "step": "preflight_sent", "workflow": "ship" },
+        { "step": "report" },
+        { "step": "choose", "field": "confirm", "value": "true" },
+        { "step": "preflight_sent", "workflow": "ship", "inputs": { "confirm": "true" } },
+        { "step": "type", "field": "ticket", "text": "T-1" },
+        { "step": "leave_field", "field": "ticket" },
+        {
+          "step": "preflight_sent",
+          "workflow": "ship",
+          "inputs": { "confirm": "true", "ticket": "T-1" }
+        },
+        { "step": "type", "field": "count", "text": "many" },
+        { "step": "leave_field", "field": "count" },
+        {
+          "step": "preflight_sent",
+          "workflow": "ship",
+          "inputs": { "confirm": "true", "count": "many", "ticket": "T-1" }
+        },
+        {
+          "step": "report",
+          "issues": [
+            {
+              "kind": { "code": "input_invalid", "input": "count", "expected": "an integer" },
+              "message": "input `count` expects an integer",
+              "fix": "provide a valid value for input `count`"
+            }
+          ]
+        },
+        { "step": "field_says", "field": "count", "words": "input `count` expects an integer" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "ship", "state": "default" },
+            { "name": "Model", "label": "gpt-6.2-sol · medium", "state": "default" },
+            { "name": "Options", "label": "1 option changed", "state": "problem" }
+          ]
+        },
+        { "step": "notice_says", "words": null },
+        { "step": "start" },
+        {
+          "step": "start_sent",
+          "workflow": "ship",
+          "inputs": { "confirm": "true", "count": "many", "ticket": "T-1" }
+        },
+        {
+          "step": "refuse_start",
+          "issues": [
+            {
+              "kind": { "code": "input_invalid", "input": "count", "expected": "an integer" },
+              "message": "input `count` expects an integer",
+              "fix": "provide a valid value for input `count`"
+            }
+          ]
+        },
+        { "step": "field_focused", "field": "count" },
+        { "step": "field_says", "field": "count", "words": "input `count` expects an integer" },
+        { "step": "type", "field": "count", "text": "3" },
+        { "step": "leave_field", "field": "count" },
+        {
+          "step": "preflight_sent",
+          "workflow": "ship",
+          "inputs": { "confirm": "true", "count": "3", "ticket": "T-1" }
+        },
+        { "step": "report" },
+        { "step": "field_says", "field": "count", "words": null },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "ship", "state": "default" },
+            { "name": "Model", "label": "gpt-6.2-sol · medium", "state": "default" },
+            { "name": "Options", "label": "1 option changed", "state": "changed" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_model_that_cannot_launch_offers_another",
+      "rule": "A model that cannot launch marks its pill, and the notice says why and offers one that can; taking it asks again and clears both.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        {
+          "step": "report",
+          "issues": [
+            {
+              "kind": {
+                "code": "provider",
+                "provider": "claude",
+                "issue": "provider_binary_not_found",
+                "binary": "claude"
+              },
+              "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
+              "fix": "install the CLI, or set `providers.claude.command` to where it is installed",
+              "remediation": { "kind": "check_providers" }
+            }
+          ],
+          "cannot_launch": {
+            "reviewer": {
+              "code": "provider_binary_not_found",
+              "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
+              "fix": "install the CLI, or set `providers.claude.command` to where it is installed"
+            }
+          }
+        },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "tidy", "state": "default" },
+            { "name": "Model", "label": "opus · high", "state": "problem" },
+            { "name": "Options", "label": "Options", "state": "default" }
+          ]
+        },
+        {
+          "step": "notice_says",
+          "words": "Claude Code is not available here. `claude` is not on PATH. Install it or use another model."
+        },
+        { "step": "ways_out", "labels": ["Use gpt-6.2-sol · medium", "Check again"] },
+        { "step": "take_way_out", "label": "Use gpt-6.2-sol · medium" },
+        { "step": "preflight_sent", "workflow": "tidy", "runners": { "tidy": "builder" } },
+        {
+          "step": "report",
+          "cannot_launch": {
+            "reviewer": {
+              "code": "provider_binary_not_found",
+              "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
+              "fix": "install the CLI, or set `providers.claude.command` to where it is installed"
+            }
+          }
+        },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "tidy", "state": "default" },
+            { "name": "Model", "label": "gpt-6.2-sol · medium", "state": "changed" },
+            { "name": "Options", "label": "Options", "state": "default" }
+          ]
+        },
+        { "step": "notice_says", "words": null }
+      ]
+    },
+    {
+      "name": "checking_again_says_it_was_checked",
+      "rule": "Check again asks the same question, and the same answer says it was checked just now; an answer without the issue clears it.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        {
+          "step": "report",
+          "issues": [
+            {
+              "kind": {
+                "code": "provider",
+                "provider": "claude",
+                "issue": "provider_binary_not_found",
+                "binary": "claude"
+              },
+              "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
+              "fix": "install the CLI, or set `providers.claude.command` to where it is installed",
+              "remediation": { "kind": "check_providers" }
+            }
+          ],
+          "cannot_launch": {
+            "reviewer": {
+              "code": "provider_binary_not_found",
+              "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
+              "fix": "install the CLI, or set `providers.claude.command` to where it is installed"
+            }
+          }
+        },
+        {
+          "step": "notice_says",
+          "words": "Claude Code is not available here. `claude` is not on PATH. Install it or use another model."
+        },
+        { "step": "take_way_out", "label": "Check again" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        {
+          "step": "report",
+          "issues": [
+            {
+              "kind": {
+                "code": "provider",
+                "provider": "claude",
+                "issue": "provider_binary_not_found",
+                "binary": "claude"
+              },
+              "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
+              "fix": "install the CLI, or set `providers.claude.command` to where it is installed",
+              "remediation": { "kind": "check_providers" }
+            }
+          ],
+          "cannot_launch": {
+            "reviewer": {
+              "code": "provider_binary_not_found",
+              "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
+              "fix": "install the CLI, or set `providers.claude.command` to where it is installed"
+            }
+          }
+        },
+        {
+          "step": "notice_says",
+          "words": "Claude Code is not available here. `claude` is not on PATH, checked just now. Install it or use another model."
+        },
+        { "step": "take_way_out", "label": "Check again" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        { "step": "report" },
+        { "step": "notice_says", "words": null },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "tidy", "state": "default" },
+            { "name": "Model", "label": "opus · high", "state": "default" },
+            { "name": "Options", "label": "Options", "state": "default" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_blocked_run_is_sent_and_its_refusal_goes_to_the_way_out",
+      "rule": "No report withholds a start: a blocked run is sent, and the refusal goes to the first way out of the notice.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        {
+          "step": "report",
+          "issues": [
+            {
+              "kind": {
+                "code": "provider",
+                "provider": "claude",
+                "issue": "provider_binary_not_found",
+                "binary": "claude"
+              },
+              "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
+              "fix": "install the CLI, or set `providers.claude.command` to where it is installed",
+              "remediation": { "kind": "check_providers" }
+            }
+          ],
+          "cannot_launch": {
+            "reviewer": {
+              "code": "provider_binary_not_found",
+              "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
+              "fix": "install the CLI, or set `providers.claude.command` to where it is installed"
+            }
+          }
+        },
+        { "step": "type", "field": "request", "text": "Tidy the docs" },
+        { "step": "start" },
+        { "step": "start_sent", "workflow": "tidy", "request": "Tidy the docs" },
+        {
+          "step": "refuse_start",
+          "issues": [
+            {
+              "kind": {
+                "code": "provider",
+                "provider": "claude",
+                "issue": "provider_binary_not_found",
+                "binary": "claude"
+              },
+              "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
+              "fix": "install the CLI, or set `providers.claude.command` to where it is installed",
+              "remediation": { "kind": "check_providers" }
+            }
+          ],
+          "cannot_launch": {
+            "reviewer": {
+              "code": "provider_binary_not_found",
+              "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
+              "fix": "install the CLI, or set `providers.claude.command` to where it is installed"
+            }
+          }
+        },
+        { "step": "screen_open", "open": true },
+        { "step": "start_says", "words": "Start run" },
+        {
+          "step": "notice_says",
+          "words": "Claude Code is not available here. `claude` is not on PATH. Install it or use another model."
+        },
+        { "step": "way_out_focused", "label": "Use gpt-6.2-sol · medium" },
+        { "step": "field_shows", "field": "request", "text": "Tidy the docs" },
+        { "step": "nothing_sent" }
+      ]
+    },
+    {
+      "name": "a_start_in_flight_holds_the_screen_still",
+      "rule": "While a start is in flight nothing a person does changes what the screen holds or sends, and the start control says so.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        { "step": "report" },
+        { "step": "type", "field": "request", "text": "Tidy the docs" },
+        { "step": "start" },
+        { "step": "start_sent", "workflow": "tidy", "request": "Tidy the docs" },
+        { "step": "start_says", "words": "Starting…" },
+        { "step": "type", "field": "request", "text": "Something else" },
+        { "step": "leave_field", "field": "request" },
+        { "step": "pick_model", "path": "tidy", "runner": "builder" },
+        { "step": "start_from", "branch": "release/2.4" },
+        { "step": "pick_workflow", "workflow": "check" },
+        { "step": "start" },
+        { "step": "nothing_sent" },
+        { "step": "field_shows", "field": "request", "text": "Tidy the docs" },
+        { "step": "title_says", "words": "New run in payments-api from main" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "tidy", "state": "default" },
+            { "name": "Model", "label": "opus · high", "state": "default" },
+            { "name": "Options", "label": "Options", "state": "default" }
+          ]
+        },
+        { "step": "start_says", "words": "Starting…" },
+        { "step": "run_started" },
+        { "step": "screen_open", "open": false }
+      ]
+    },
+    {
+      "name": "a_default_is_shown_and_never_sent",
+      "rule": "A default is shown and is in no request, whether nobody touched it, typed it back, chose it back or emptied the field.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "ship" },
+        { "step": "preflight_sent", "workflow": "ship" },
+        { "step": "report" },
+        { "step": "field_shows", "field": "branch", "text": "main" },
+        { "step": "field_shows", "field": "speed", "text": "slow" },
+        { "step": "type", "field": "branch", "text": "main" },
+        { "step": "leave_field", "field": "branch" },
+        { "step": "nothing_sent" },
+        { "step": "type", "field": "branch", "text": "dev" },
+        { "step": "leave_field", "field": "branch" },
+        { "step": "preflight_sent", "workflow": "ship", "inputs": { "branch": "dev" } },
+        { "step": "report" },
+        { "step": "field_shows", "field": "branch", "text": "dev" },
+        { "step": "type", "field": "branch", "text": " main " },
+        { "step": "leave_field", "field": "branch" },
+        { "step": "preflight_sent", "workflow": "ship" },
+        { "step": "report" },
+        { "step": "field_shows", "field": "branch", "text": "main" },
+        { "step": "type", "field": "branch", "text": "" },
+        { "step": "leave_field", "field": "branch" },
+        { "step": "nothing_sent" },
+        { "step": "field_shows", "field": "branch", "text": "main" },
+        { "step": "choose", "field": "speed", "value": "fast" },
+        { "step": "preflight_sent", "workflow": "ship", "inputs": { "speed": "fast" } },
+        { "step": "report" },
+        { "step": "field_shows", "field": "speed", "text": "fast" },
+        { "step": "choose", "field": "speed", "value": "slow" },
+        { "step": "preflight_sent", "workflow": "ship" },
+        { "step": "report" },
+        { "step": "field_shows", "field": "speed", "text": "slow" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "ship", "state": "default" },
+            { "name": "Model", "label": "gpt-6.2-sol · medium", "state": "default" },
+            { "name": "Options", "label": "Options", "state": "default" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_boolean_that_needs_a_value_starts_with_neither_choice_made",
+      "rule": "A boolean the workflow gives no default shows neither choice until the person makes one, and one action answers either.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "ship" },
+        { "step": "preflight_sent", "workflow": "ship" },
+        { "step": "report" },
+        { "step": "field_shows", "field": "confirm", "text": "" },
+        { "step": "choose", "field": "confirm", "value": "false" },
+        { "step": "preflight_sent", "workflow": "ship", "inputs": { "confirm": "false" } },
+        { "step": "report" },
+        { "step": "field_shows", "field": "confirm", "text": "false" },
+        { "step": "choose", "field": "confirm", "value": "true" },
+        { "step": "preflight_sent", "workflow": "ship", "inputs": { "confirm": "true" } },
+        { "step": "report" },
+        { "step": "field_shows", "field": "confirm", "text": "true" }
+      ]
+    },
+    {
+      "name": "picking_a_model_for_the_only_step",
+      "rule": "The model of a workflow's only step is on the pill; another is sent for that step, and the default picked back is not sent.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        { "step": "report" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "tidy", "state": "default" },
+            { "name": "Model", "label": "opus · high", "state": "default" },
+            { "name": "Options", "label": "Options", "state": "default" }
+          ]
+        },
+        { "step": "pick_model", "path": "tidy", "runner": "builder" },
+        { "step": "preflight_sent", "workflow": "tidy", "runners": { "tidy": "builder" } },
+        { "step": "report" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "tidy", "state": "default" },
+            { "name": "Model", "label": "gpt-6.2-sol · medium", "state": "changed" },
+            { "name": "Options", "label": "Options", "state": "default" }
+          ]
+        },
+        { "step": "pick_model", "path": "tidy", "runner": "reviewer" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        { "step": "report" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "tidy", "state": "default" },
+            { "name": "Model", "label": "opus · high", "state": "default" },
+            { "name": "Options", "label": "Options", "state": "default" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "picking_a_model_for_all_steps_leaves_the_locked_one",
+      "rule": "A model for all steps goes to every step that takes one, a step apart reads as changed, and picks back to the default hold nothing.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report" },
+        { "step": "pick_model", "runner": "reviewer-alt" },
+        {
+          "step": "preflight_sent",
+          "workflow": "acme/build",
+          "runners": { "implement": "reviewer-alt", "plan": "reviewer-alt" }
+        },
+        { "step": "report" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "acme/build", "state": "default" },
+            { "name": "Model", "label": "gemini-4-neon", "state": "changed" },
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" }
+          ]
+        },
+        { "step": "pick_model", "path": "plan", "runner": "reviewer" },
+        {
+          "step": "preflight_sent",
+          "workflow": "acme/build",
+          "runners": { "implement": "reviewer-alt" }
+        },
+        { "step": "report" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "acme/build", "state": "default" },
+            { "name": "Model", "label": "1 model changed", "state": "changed" },
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" }
+          ]
+        },
+        { "step": "pick_model", "path": "plan", "runner": "builder" },
+        {
+          "step": "preflight_sent",
+          "workflow": "acme/build",
+          "runners": { "implement": "reviewer-alt", "plan": "builder" }
+        },
+        { "step": "report" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "acme/build", "state": "default" },
+            { "name": "Model", "label": "2 models changed", "state": "changed" },
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" }
+          ]
+        },
+        { "step": "pick_model" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "acme/build", "state": "default" },
+            { "name": "Model", "label": "Default models", "state": "default" },
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "answers_given_early_show_on_the_pill",
+      "rule": "One answer names itself on the pill and two are counted; asking at every gate sends none, and turning it off brings them back.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report" },
+        { "step": "decide", "gate": "depth", "answer": "quick" },
+        { "step": "preflight_sent", "workflow": "acme/build", "gates": { "depth": "quick" } },
+        { "step": "report" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "acme/build", "state": "default" },
+            { "name": "Model", "label": "Default models", "state": "default" },
+            { "name": "Decisions", "label": "Depth: Quick", "state": "changed" }
+          ]
+        },
+        { "step": "decide", "gate": "ship", "answer": "local" },
+        {
+          "step": "preflight_sent",
+          "workflow": "acme/build",
+          "gates": { "depth": "quick", "ship": "local" }
+        },
+        { "step": "report" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "acme/build", "state": "default" },
+            { "name": "Model", "label": "Default models", "state": "default" },
+            { "name": "Decisions", "label": "2 decided", "state": "changed" }
+          ]
+        },
+        { "step": "ask_at_every_gate", "on": true },
+        { "step": "preflight_sent", "workflow": "acme/build", "ask_always": true },
+        { "step": "report" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "acme/build", "state": "default" },
+            { "name": "Model", "label": "Default models", "state": "default" },
+            { "name": "Decisions", "label": "Asks at every gate", "state": "changed" }
+          ]
+        },
+        { "step": "ask_at_every_gate", "on": false },
+        {
+          "step": "preflight_sent",
+          "workflow": "acme/build",
+          "gates": { "depth": "quick", "ship": "local" }
+        },
+        { "step": "report" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "acme/build", "state": "default" },
+            { "name": "Model", "label": "Default models", "state": "default" },
+            { "name": "Decisions", "label": "2 decided", "state": "changed" }
+          ]
+        },
+        { "step": "decide", "gate": "depth" },
+        { "step": "preflight_sent", "workflow": "acme/build", "gates": { "ship": "local" } },
+        { "step": "report" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "acme/build", "state": "default" },
+            { "name": "Model", "label": "Default models", "state": "default" },
+            { "name": "Decisions", "label": "1 decided", "state": "changed" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "the_title_says_where_the_run_starts_from",
+      "rule": "Another branch and the uncommitted changes show in the title and are sent; the project's own branch is not sent.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report" },
+        { "step": "start_from", "branch": "release/2.4" },
+        { "step": "preflight_sent", "workflow": "acme/build", "base": "release/2.4" },
+        { "step": "report" },
+        { "step": "title_says", "words": "New run in payments-api from release/2.4" },
+        { "step": "include_uncommitted", "on": true },
+        {
+          "step": "preflight_sent",
+          "workflow": "acme/build",
+          "base": "release/2.4",
+          "with_changes": true
+        },
+        { "step": "report" },
+        { "step": "title_says", "words": "New run in payments-api from release/2.4 + uncommitted" },
+        { "step": "start_from", "branch": "main" },
+        { "step": "preflight_sent", "workflow": "acme/build", "with_changes": true },
+        { "step": "report" },
+        { "step": "title_says", "words": "New run in payments-api from main + uncommitted" },
+        { "step": "include_uncommitted", "on": false },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report" },
+        { "step": "title_says", "words": "New run in payments-api from main" }
+      ]
+    },
+    {
+      "name": "a_workflow_that_needs_nothing_starts_at_once",
+      "rule": "A workflow with no inputs says it needs nothing, only offers to name the run, and starts with nothing written.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "check" },
+        { "step": "preflight_sent", "workflow": "check" },
+        { "step": "report" },
+        { "step": "box_says", "words": "check needs nothing from you." },
+        { "step": "box_says", "words": "Name this run" },
+        { "step": "text_reads_as", "label": null },
+        {
+          "step": "pills_show",
+          "pills": [{ "name": "Workflow", "label": "check", "state": "default" }]
+        },
+        { "step": "start" },
+        { "step": "start_sent", "workflow": "check" },
+        { "step": "run_started" }
+      ]
+    },
+    {
+      "name": "text_the_workflow_does_not_ask_for_stays",
+      "rule": "Text written before picking a workflow with no request stays and is sent: a note where agents read it, the run's name where there are none.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report" },
+        { "step": "type", "field": "request", "text": "Look at the refunds" },
+        { "step": "leave_field", "field": "request" },
+        { "step": "preflight_sent", "workflow": "acme/build", "request": "Look at the refunds" },
+        { "step": "report" },
+        { "step": "pick_workflow", "workflow": "ship" },
+        { "step": "preflight_sent", "workflow": "ship", "request": "Look at the refunds" },
+        { "step": "report" },
+        { "step": "text_reads_as", "label": "Note for the agents" },
+        { "step": "field_shows", "field": "request", "text": "Look at the refunds" },
+        { "step": "pick_workflow", "workflow": "check" },
+        { "step": "preflight_sent", "workflow": "check", "request": "Look at the refunds" },
+        { "step": "report" },
+        { "step": "text_reads_as", "label": "Run name" },
+        { "step": "field_shows", "field": "request", "text": "Look at the refunds" },
+        { "step": "start" },
+        { "step": "start_sent", "workflow": "check", "request": "Look at the refunds" },
+        { "step": "run_started" }
+      ]
+    },
+    {
+      "name": "a_recent_run_fills_the_text_and_the_workflow",
+      "rule": "Recent runs show while nothing is written; picking one takes its text and its workflow.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report" },
+        {
+          "step": "recents_show",
+          "runs": [
+            { "request": "Round refunds to the cent", "workflow": "acme/build" },
+            { "request": "Tidy the payment docs", "workflow": "tidy" },
+            { "request": "Weekly check of the introduction", "workflow": "check" }
+          ]
+        },
+        { "step": "type", "field": "request", "text": "F" },
+        { "step": "recents_show", "runs": [] },
+        { "step": "type", "field": "request", "text": "" },
+        {
+          "step": "recents_show",
+          "runs": [
+            { "request": "Round refunds to the cent", "workflow": "acme/build" },
+            { "request": "Tidy the payment docs", "workflow": "tidy" },
+            { "request": "Weekly check of the introduction", "workflow": "check" }
+          ]
+        },
+        { "step": "pick_recent", "request": "Tidy the payment docs" },
+        { "step": "preflight_sent", "workflow": "tidy", "request": "Tidy the payment docs" },
+        { "step": "report" },
+        { "step": "field_shows", "field": "request", "text": "Tidy the payment docs" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "tidy", "state": "default" },
+            { "name": "Model", "label": "opus · high", "state": "default" },
+            { "name": "Options", "label": "Options", "state": "default" }
+          ]
+        },
+        { "step": "recents_show", "runs": [] },
+        { "step": "field_focused", "field": "request" }
+      ]
+    },
+    {
+      "name": "each_workflow_keeps_its_setup_until_its_run_starts",
+      "rule": "The text is one across workflows and each workflow keeps its own setup, through leaving the screen too; a run that starts clears the text and the setup of its own workflow only.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report" },
+        { "step": "type", "field": "request", "text": "Ship it" },
+        { "step": "leave_field", "field": "request" },
+        { "step": "preflight_sent", "workflow": "acme/build", "request": "Ship it" },
+        { "step": "report" },
+        { "step": "decide", "gate": "depth", "answer": "quick" },
+        {
+          "step": "preflight_sent",
+          "workflow": "acme/build",
+          "request": "Ship it",
+          "gates": { "depth": "quick" }
+        },
+        { "step": "report" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy", "request": "Ship it" },
+        { "step": "report" },
+        { "step": "field_shows", "field": "scope", "text": "" },
+        { "step": "field_shows", "field": "request", "text": "Ship it" },
+        { "step": "type", "field": "scope", "text": "docs" },
+        { "step": "leave_field", "field": "scope" },
+        {
+          "step": "preflight_sent",
+          "workflow": "tidy",
+          "request": "Ship it",
+          "inputs": { "scope": "docs" }
+        },
+        { "step": "report" },
+        { "step": "leave" },
+        { "step": "screen_open", "open": false },
+        { "step": "come_back" },
+        { "step": "screen_open", "open": true },
+        {
+          "step": "preflight_sent",
+          "workflow": "tidy",
+          "request": "Ship it",
+          "inputs": { "scope": "docs" }
+        },
+        { "step": "report" },
+        { "step": "field_shows", "field": "scope", "text": "docs" },
+        { "step": "field_shows", "field": "request", "text": "Ship it" },
+        { "step": "pick_workflow", "workflow": "acme/build" },
+        {
+          "step": "preflight_sent",
+          "workflow": "acme/build",
+          "request": "Ship it",
+          "gates": { "depth": "quick" }
+        },
+        { "step": "report" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "acme/build", "state": "default" },
+            { "name": "Model", "label": "Default models", "state": "default" },
+            { "name": "Decisions", "label": "Depth: Quick", "state": "changed" }
+          ]
+        },
+        { "step": "start" },
+        {
+          "step": "start_sent",
+          "workflow": "acme/build",
+          "request": "Ship it",
+          "gates": { "depth": "quick" }
+        },
+        { "step": "run_started" },
+        { "step": "come_back" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report" },
+        { "step": "field_shows", "field": "request", "text": "" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "acme/build", "state": "default" },
+            { "name": "Model", "label": "Default models", "state": "default" },
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" }
+          ]
+        },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy", "inputs": { "scope": "docs" } },
+        { "step": "report" },
+        { "step": "field_shows", "field": "scope", "text": "docs" }
+      ]
+    },
+    {
+      "name": "options_turned_off_are_counted",
+      "rule": "The pill counts the options turned off, and the ones changed once any other differs from its default.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        { "step": "report" },
+        { "step": "field_shows", "field": "dry", "text": "true" },
+        { "step": "choose", "field": "dry", "value": "false" },
+        { "step": "preflight_sent", "workflow": "tidy", "inputs": { "dry": "false" } },
+        { "step": "report" },
+        { "step": "field_shows", "field": "dry", "text": "false" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "tidy", "state": "default" },
+            { "name": "Model", "label": "opus · high", "state": "default" },
+            { "name": "Options", "label": "1 option off", "state": "changed" }
+          ]
+        },
+        { "step": "type", "field": "scope", "text": "docs" },
+        { "step": "leave_field", "field": "scope" },
+        {
+          "step": "preflight_sent",
+          "workflow": "tidy",
+          "inputs": { "dry": "false", "scope": "docs" }
+        },
+        { "step": "report" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "tidy", "state": "default" },
+            { "name": "Model", "label": "opus · high", "state": "default" },
+            { "name": "Options", "label": "2 options changed", "state": "changed" }
+          ]
+        },
+        { "step": "choose", "field": "dry", "value": "true" },
+        { "step": "preflight_sent", "workflow": "tidy", "inputs": { "scope": "docs" } },
+        { "step": "report" },
+        { "step": "field_shows", "field": "dry", "text": "true" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "tidy", "state": "default" },
+            { "name": "Model", "label": "opus · high", "state": "default" },
+            { "name": "Options", "label": "1 option changed", "state": "changed" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_policy_refusal_offers_another_model_and_no_check",
+      "rule": "A model the organization's policy refuses is said in the policy's words and offers one it allows; no check is offered, since nothing on this machine changes it.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        {
+          "step": "report",
+          "issues": [
+            {
+              "kind": { "code": "policy_denied", "rule": "policy_provider_denied" },
+              "message": "provider `claude` is not allowed by organization policy (allowed: codex)",
+              "fix": "use a provider the organization policy allows"
+            }
+          ],
+          "cannot_launch": {
+            "reviewer": {
+              "code": "policy_provider_denied",
+              "message": "provider `claude` is not allowed by organization policy (allowed: codex)",
+              "fix": "use a provider the organization policy allows"
+            },
+            "reviewer-alt": {
+              "code": "policy_provider_denied",
+              "message": "provider `antigravity` is not allowed by organization policy (allowed: codex)",
+              "fix": "use a provider the organization policy allows"
+            }
+          }
+        },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "tidy", "state": "default" },
+            { "name": "Model", "label": "opus · high", "state": "problem" },
+            { "name": "Options", "label": "Options", "state": "default" }
+          ]
+        },
+        {
+          "step": "notice_says",
+          "words": "Provider `claude` is not allowed by organization policy (allowed: codex). Use a provider the organization policy allows."
+        },
+        { "step": "ways_out", "labels": ["Use gpt-6.2-sol · medium"] },
+        { "step": "take_way_out", "label": "Use gpt-6.2-sol · medium" },
+        { "step": "preflight_sent", "workflow": "tidy", "runners": { "tidy": "builder" } },
+        {
+          "step": "report",
+          "cannot_launch": {
+            "reviewer": {
+              "code": "policy_provider_denied",
+              "message": "provider `claude` is not allowed by organization policy (allowed: codex)",
+              "fix": "use a provider the organization policy allows"
+            },
+            "reviewer-alt": {
+              "code": "policy_provider_denied",
+              "message": "provider `antigravity` is not allowed by organization policy (allowed: codex)",
+              "fix": "use a provider the organization policy allows"
+            }
+          }
+        },
+        { "step": "notice_says", "words": null }
+      ]
+    },
+    {
+      "name": "a_late_answer_to_an_older_question_changes_nothing",
+      "rule": "An answer to a question the screen does not ask any more is dropped: what it shows is about what it holds.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "ship" },
+        { "step": "preflight_sent", "workflow": "ship" },
+        { "step": "report" },
+        { "step": "type", "field": "count", "text": "3" },
+        { "step": "leave_field", "field": "count" },
+        { "step": "preflight_sent", "workflow": "ship", "inputs": { "count": "3" } },
+        { "step": "type", "field": "count", "text": "many" },
+        { "step": "leave_field", "field": "count" },
+        { "step": "preflight_sent", "workflow": "ship", "inputs": { "count": "many" } },
+        {
+          "step": "report",
+          "issues": [
+            {
+              "kind": { "code": "input_invalid", "input": "count", "expected": "an integer" },
+              "message": "input `count` expects an integer",
+              "fix": "provide a valid value for input `count`"
+            }
+          ]
+        },
+        { "step": "field_says", "field": "count", "words": "input `count` expects an integer" },
+        { "step": "late_report" },
+        { "step": "field_says", "field": "count", "words": "input `count` expects an integer" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "ship", "state": "default" },
+            { "name": "Model", "label": "gpt-6.2-sol · medium", "state": "default" },
+            { "name": "Options", "label": "1 option changed", "state": "problem" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_project_that_is_not_set_up_offers_to_set_it_up",
+      "rule": "A project with no configuration says so and offers the one action that starts it.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        {
+          "step": "report",
+          "issues": [
+            {
+              "kind": { "code": "project_not_initialized" },
+              "message": "repository is not initialized (missing `.yunta/config.yaml` and no configured runners)",
+              "fix": "run `yunta init` to configure runners and commands for this repository",
+              "remediation": { "kind": "init_project" }
+            }
+          ]
+        },
+        {
+          "step": "notice_says",
+          "words": "Repository is not initialized (missing `.yunta/config.yaml` and no configured runners). Run `yunta init` to configure runners and commands for this repository."
+        },
+        { "step": "ways_out", "labels": ["Initialize project config"] }
+      ]
+    }
+  ]
+}

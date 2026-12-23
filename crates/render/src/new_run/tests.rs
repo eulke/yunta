@@ -1,0 +1,1208 @@
+//! What the script every screen runs leaves out: the words of each pill at its limits, of each
+//! notice and of the pickers, a correction, the recent runs, and answers that arrive out of
+//! step. The project, models and workflows are the script's, changed where a test says so.
+
+use yunta_protocol::views::LaunchIssueView;
+use yunta_testkit::new_run::{NewRunScript, ScriptWorkflow, Verdict};
+
+use super::*;
+
+/// The model open on one workflow, with the last question it asked and the last start it sent.
+struct Screen {
+    script: NewRunScript,
+    model: NewRun,
+    asked: Option<(Question, RunRequest)>,
+    start: Option<RunStartParams>,
+    focus: Option<Focus>,
+}
+
+impl Screen {
+    /// On the script's `workflow`, with no report yet.
+    fn on(workflow: &str) -> Self {
+        Self::changed(workflow, |_| {})
+    }
+
+    /// On the script's `workflow` with `change` made to it.
+    fn changed(workflow: &str, change: impl FnOnce(&mut ScriptWorkflow)) -> Self {
+        let mut script = script();
+        let mut workflows = script.workflows.iter_mut();
+        change(
+            workflows
+                .find(|offered| offered.listed.name == workflow)
+                .expect("the script has the workflow"),
+        );
+        let target = Target {
+            project: Some(script.project.name.clone()),
+            workspace: None,
+        };
+        let mut screen = Self::of(script, NewRun::new(target));
+        screen.act(Action::PickWorkflow(workflow.to_string()));
+        screen
+    }
+
+    /// `model`, open, with everything the script's daemon says but a report.
+    fn of(script: NewRunScript, mut model: NewRun) -> Self {
+        model.project_read(script.project.clone());
+        model.runs_listed(&script.recent_runs);
+        let listed = model.workflows_listed(script.summaries());
+        let mut screen = Self {
+            script,
+            model,
+            asked: None,
+            start: None,
+            focus: None,
+        };
+        screen.react(listed);
+        screen.act(Action::Open);
+        screen
+    }
+
+    fn act(&mut self, action: Action) {
+        let reaction = self.model.act(action);
+        self.react(reaction);
+    }
+
+    fn react(&mut self, reaction: Reaction) {
+        match reaction.send {
+            Some(Call::Preflight { question, params }) => self.asked = Some((question, params.run)),
+            Some(Call::Start(params)) => self.start = Some(*params),
+            None => {}
+        }
+        self.focus = reaction.focus.or(self.focus.take());
+    }
+
+    /// Answers the last question with `issues`, on a machine where `blocked` cannot launch.
+    fn report(&mut self, issues: Vec<PreflightIssue>, blocked: &[&str]) {
+        let (question, run) = self.asked.as_ref().expect("a question was asked");
+        let verdict = verdict(issues, blocked);
+        let report = self.script.report(run, PreflightMode::Readiness, verdict);
+        self.model.checked(*question, report);
+    }
+
+    fn write(&mut self, field: Field, text: &str) {
+        self.act(Action::Type {
+            field,
+            text: text.to_string(),
+        });
+        self.act(Action::LeaveField);
+    }
+
+    fn choose(&mut self, input: &str, value: &str) {
+        self.act(Action::Choose {
+            input: input.to_string(),
+            value: value.to_string(),
+        });
+    }
+
+    fn pick_model(&mut self, step: Option<&str>, runner: Option<&str>) {
+        self.act(Action::PickModel {
+            step: step.map(str::to_string),
+            runner: runner.map(str::to_string),
+        });
+    }
+
+    fn decide(&mut self, gate: &str, answer: Option<&str>) {
+        self.act(Action::Decide {
+            gate: gate.to_string(),
+            answer: answer.map(str::to_string),
+        });
+    }
+
+    /// What the last question asked about.
+    fn asked(&self) -> &RunRequest {
+        &self.asked.as_ref().expect("a question was asked").1
+    }
+
+    fn pill(&self, kind: PillKind) -> Option<(String, PillState)> {
+        let mut pills = self.model.pills().into_iter();
+        let pill = pills.find(|pill| pill.kind == kind)?;
+        Some((pill.label, pill.state))
+    }
+
+    /// Each sentence pair of the notice, and its ways out as they read.
+    fn notice(&self) -> (Vec<(String, String)>, Vec<String>) {
+        let notice = self.model.notice().expect("a notice shows");
+        let says = notice.says.into_iter().map(|said| (said.lead, said.text));
+        let ways_out = notice.ways_out.iter().map(ToString::to_string);
+        (says.collect(), ways_out.collect())
+    }
+
+    /// The step rows of the model picker, as `step: models` and what is picked or why not.
+    fn step_rows(&self) -> Vec<(String, String)> {
+        let Some(ModelPicker::Steps { steps, .. }) = self.model.model_picker() else {
+            panic!("the picker lists the steps");
+        };
+        let read = |models: Models| match models {
+            Models::Open { rows, changed } => {
+                let picked = rows.into_iter().find(|row| row.picked);
+                let label = picked.expect("a row is picked").label;
+                if changed {
+                    format!("{label}, changed")
+                } else {
+                    label
+                }
+            }
+            Models::Locked { label, words } => format!("{label}: {words}"),
+        };
+        let rows = steps.into_iter().map(|at| (at.step, read(at.models)));
+        rows.collect()
+    }
+}
+
+fn script() -> NewRunScript {
+    NewRunScript::load().expect("the New run script parses")
+}
+
+fn verdict(issues: Vec<PreflightIssue>, blocked: &[&str]) -> Verdict {
+    let not_found = |runner: &&str| {
+        let issue = LaunchIssueView {
+            code: "provider_binary_not_found".into(),
+            message: "its program is not on `PATH`".into(),
+            fix: "install it".into(),
+        };
+        (runner.to_string(), issue)
+    };
+    Verdict {
+        issues,
+        cannot_launch: blocked.iter().map(not_found).collect(),
+    }
+}
+
+fn issue(kind: PreflightIssueKind) -> PreflightIssue {
+    PreflightIssue {
+        kind,
+        message: "this is wrong".into(),
+        fix: "do that".into(),
+        remediation: None,
+    }
+}
+
+fn no_claude() -> PreflightIssue {
+    issue(PreflightIssueKind::Provider {
+        provider: "claude".into(),
+        issue: "provider_binary_not_found".into(),
+        binary: Some("claude".into()),
+    })
+}
+
+fn input(name: &str) -> Field {
+    Field::Input(name.to_string())
+}
+
+fn state(label: &str, state: PillState) -> Option<(String, PillState)> {
+    Some((label.to_string(), state))
+}
+
+fn pair(lead: &str, text: &str) -> (String, String) {
+    (lead.to_string(), text.to_string())
+}
+
+fn stopped_run() -> RunView {
+    let runs = script().recent_runs;
+    let mut asked = runs.into_iter().filter(|run| run.workflow == "tidy");
+    asked.next().expect("the script has a run of tidy")
+}
+
+fn correction() -> Screen {
+    let script = script();
+    let target = Target {
+        project: Some(script.project.name.clone()),
+        workspace: None,
+    };
+    let model = NewRun::correcting(target, &stopped_run(), "one-correction".into());
+    Screen::of(script, model)
+}
+
+// The pills.
+
+#[test]
+fn a_model_reads_without_the_parts_its_runner_does_not_name() {
+    for (model, effort, label) in [
+        (Some("opus"), Some("high"), "opus · high"),
+        (Some("opus"), None, "opus"),
+        (None, Some("high"), "Claude Code default"),
+        (None, None, "Claude Code default"),
+    ] {
+        let mut screen = Screen::on("tidy");
+        let mut models = screen.script.models.iter_mut();
+        let reviewer = models.find(|model| model.name == "reviewer");
+        let reviewer = reviewer.expect("the script has a reviewer");
+        reviewer.model = model.map(str::to_string);
+        reviewer.effort = effort.map(str::to_string);
+        screen.report(vec![], &[]);
+        assert_eq!(
+            screen.pill(PillKind::Model),
+            state(label, PillState::Default)
+        );
+    }
+}
+
+#[test]
+fn the_model_pill_counts_the_steps_whose_model_changed() {
+    let mut screen = Screen::changed("acme/build", |workflow| {
+        let implement = workflow.steps[1].clone();
+        workflow.steps.push(ExecutionStep {
+            path: "document".into(),
+            ..implement
+        });
+    });
+    screen.report(vec![], &[]);
+    let pill = |label| state(label, PillState::Changed);
+    assert_eq!(
+        screen.pill(PillKind::Model),
+        state("Default models", PillState::Default)
+    );
+    screen.pick_model(Some("plan"), Some("reviewer-alt"));
+    assert_eq!(screen.pill(PillKind::Model), pill("1 model changed"));
+    screen.pick_model(Some("implement"), Some("reviewer-alt"));
+    assert_eq!(screen.pill(PillKind::Model), pill("2 models changed"));
+    screen.pick_model(Some("document"), Some("reviewer-alt"));
+    assert_eq!(screen.pill(PillKind::Model), pill("gemini-4-neon"));
+}
+
+#[test]
+fn a_workflow_with_no_step_to_pick_for_has_no_model_pill_and_no_picker() {
+    let mut screen = Screen::changed("tidy", |workflow| {
+        workflow.steps[0].locked = Some("This step keeps its own.".into());
+    });
+    assert_eq!(screen.pill(PillKind::Model), None, "no report says yet");
+    screen.report(vec![], &[]);
+    assert_eq!(screen.pill(PillKind::Model), None);
+    assert_eq!(screen.model.model_picker(), None);
+}
+
+#[test]
+fn an_answer_names_itself_on_the_pill_only_under_24_characters() {
+    for (answer, label) in [
+        ("Ship pull request", "Ship: Ship pull request"),
+        ("Ship pull requests", "1 decided"),
+    ] {
+        let named = format!("Ship: {answer}").chars().count();
+        assert_eq!(named < 24, label != "1 decided", "{named} characters");
+        let mut screen = Screen::changed("acme/build", |workflow| {
+            workflow.outline.decisions[1].answers[0].label = answer.into();
+        });
+        screen.report(vec![], &[]);
+        screen.decide("ship", Some("ship"));
+        assert_eq!(
+            screen.pill(PillKind::Decisions),
+            state(label, PillState::Changed)
+        );
+    }
+}
+
+#[test]
+fn a_workflow_with_no_early_decision_has_the_pill_only_to_stop_asking_at_every_gate() {
+    let mut screen = Screen::on("check");
+    screen.report(vec![], &[]);
+    assert_eq!(screen.pill(PillKind::Decisions), None);
+    screen.act(Action::AskAtEveryGate(true));
+    assert_eq!(
+        screen.pill(PillKind::Decisions),
+        state("Asks at every gate", PillState::Changed)
+    );
+}
+
+#[test]
+fn the_options_pill_counts_what_is_off_and_what_changed() {
+    let mut screen = Screen::changed("tidy", |workflow| {
+        let mut dry = workflow.listed.inputs[2].clone();
+        dry.name = "careful".into();
+        workflow.listed.inputs.push(dry);
+    });
+    screen.report(vec![], &[]);
+    let options = |screen: &Screen| screen.pill(PillKind::Options);
+    let changed = |label| state(label, PillState::Changed);
+    assert_eq!(options(&screen), state("Options", PillState::Default));
+    screen.choose("dry", "false");
+    assert_eq!(options(&screen), changed("1 option off"));
+    screen.choose("careful", "false");
+    assert_eq!(options(&screen), changed("2 options off"));
+    screen.write(input("scope"), "docs");
+    assert_eq!(options(&screen), changed("3 options changed"));
+}
+
+#[test]
+fn a_boolean_option_turned_on_is_changed_and_not_off() {
+    let mut screen = Screen::changed("tidy", |workflow| {
+        workflow.listed.inputs[2].default = None;
+    });
+    screen.report(vec![], &[]);
+    screen.choose("dry", "true");
+    assert_eq!(
+        screen.pill(PillKind::Options),
+        state("1 option changed", PillState::Changed)
+    );
+}
+
+// The notice.
+
+/// Every kind of issue that names no field says the engine's words as sentences and offers the
+/// place its remediation names, when a screen can take the person there.
+#[test]
+fn an_issue_with_no_remedy_here_says_the_engines_words_and_where_to_settle_it() {
+    use PreflightIssueKind as Kind;
+    use RemediationAction as Place;
+    let config = |scope: &str| {
+        let kind = Kind::ConfigInvalid {
+            scope: scope.into(),
+            path: "config.yaml".into(),
+            line: None,
+            column: None,
+        };
+        (
+            kind,
+            Some(Place::EditConfig {
+                scope: scope.into(),
+            }),
+        )
+    };
+    let studio = || {
+        Some(Place::InspectWorkflow {
+            workflow: "tidy".into(),
+        })
+    };
+    let runners = || Kind::MissingRunners {
+        runners: vec!["fixer".into()],
+    };
+    let cap = Kind::ParallelRunsCap {
+        active: 4,
+        limit: 4,
+    };
+    for ((kind, remediation), way_out) in [
+        (
+            (Kind::ProjectNotInitialized, Some(Place::InitProject)),
+            Some("Initialize project config"),
+        ),
+        (config("project"), Some("Open Project Settings")),
+        (config("person"), Some("Open Person Settings")),
+        (config("organization"), None),
+        (
+            (runners(), Some(Place::CheckProviders)),
+            Some("Open Providers"),
+        ),
+        (
+            (runners(), Some(Place::RunMigrate)),
+            Some("Open Migration panel"),
+        ),
+        (
+            (
+                Kind::MissingCommands {
+                    commands: vec!["test".into()],
+                },
+                None,
+            ),
+            None,
+        ),
+        (
+            (
+                Kind::WorkflowNotFound {
+                    workflow: "tidy".into(),
+                },
+                studio(),
+            ),
+            Some("Open Workflow Studio"),
+        ),
+        (
+            (
+                Kind::WorkflowInvalid {
+                    rule: "cycle".into(),
+                },
+                studio(),
+            ),
+            Some("Open Workflow Studio"),
+        ),
+        ((cap, None), None),
+        ((Kind::BaseRefInvalid, None), None),
+        (
+            (
+                Kind::GatewayUnavailable {
+                    provider: "claude".into(),
+                },
+                None,
+            ),
+            None,
+        ),
+    ] {
+        let mut screen = Screen::on("tidy");
+        let said = format!("{kind:?}");
+        let issue = PreflightIssue {
+            remediation,
+            ..issue(kind)
+        };
+        screen.report(vec![issue], &[]);
+        let (says, ways_out) = screen.notice();
+        assert_eq!(says, [pair("This is wrong.", "Do that.")], "{said}");
+        assert_eq!(ways_out, Vec::from_iter(way_out), "{said}");
+    }
+}
+
+#[test]
+fn a_provider_that_did_not_run_says_why_in_the_engines_words() {
+    let mut screen = Screen::on("tidy");
+    let signed_out = issue(PreflightIssueKind::Provider {
+        provider: "claude".into(),
+        issue: "provider_not_signed_in".into(),
+        binary: None,
+    });
+    screen.report(vec![signed_out], &["reviewer"]);
+    let (says, ways_out) = screen.notice();
+    assert_eq!(
+        says,
+        [pair(
+            "Claude Code is not available here.",
+            "This is wrong. Do that."
+        )]
+    );
+    assert_eq!(ways_out, ["Use gpt-6.2-sol · medium", "Check again"]);
+}
+
+#[test]
+fn no_other_model_is_offered_when_none_launches_or_a_locked_step_is_stopped() {
+    let alone = pair(
+        "Claude Code is not available here.",
+        "`claude` is not on PATH. Install it.",
+    );
+    let mut none_launches = Screen::on("tidy");
+    let all = ["builder", "reviewer", "reviewer-alt"];
+    none_launches.report(vec![no_claude()], &all);
+    let mut locked = Screen::on("acme/build");
+    locked.report(vec![no_claude()], &["reviewer"]);
+    for screen in [none_launches, locked] {
+        let (says, ways_out) = screen.notice();
+        assert_eq!(says, std::slice::from_ref(&alone));
+        assert_eq!(ways_out, ["Check again"]);
+        let pill = screen.pill(PillKind::Model).expect("a model pill");
+        assert_eq!(pill.1, PillState::Problem);
+    }
+}
+
+#[test]
+fn the_model_offered_is_one_the_run_already_uses_and_goes_to_the_stopped_steps_alone() {
+    let mut screen = Screen::changed("acme/build", |workflow| {
+        workflow.steps[1].runners = vec!["reviewer-alt".into()];
+        workflow.steps.pop();
+    });
+    screen.report(vec![no_claude()], &["reviewer"]);
+    let ways_out = screen.model.notice().expect("a notice shows").ways_out;
+    let [WayOut::Here(remedy @ Remedy::UseModel { runner, .. }), _] = ways_out.as_slice() else {
+        panic!("another model comes first: {ways_out:?}");
+    };
+    assert_eq!(runner, "reviewer-alt");
+    screen.act(Action::Take(remedy.clone()));
+    let picked: Vec<&str> = screen.asked().runners.keys().map(String::as_str).collect();
+    assert_eq!(picked, ["plan"]);
+    assert_eq!(screen.model.notice(), None, "the words go with the fix");
+}
+
+#[test]
+fn choices_the_daemon_refuses_are_cleared_at_once_and_the_options_stay() {
+    let mut screen = Screen::on("tidy");
+    screen.report(vec![], &[]);
+    screen.write(input("scope"), "docs");
+    screen.pick_model(Some("tidy"), Some("builder"));
+    screen.act(Action::AskAtEveryGate(true));
+    let rule = "unknown_gate".to_string();
+    screen.report(
+        vec![issue(PreflightIssueKind::OverrideInvalid { rule })],
+        &[],
+    );
+    let (says, ways_out) = screen.notice();
+    assert_eq!(says, [pair("This is wrong.", "Do that.")]);
+    assert_eq!(ways_out, ["Clear models and decisions"]);
+    screen.act(Action::Take(Remedy::ClearModelsAndDecisions));
+    let asked = screen.asked();
+    assert!(asked.runners.is_empty() && !asked.ask_always);
+    assert_eq!(asked.inputs["scope"], "docs");
+    assert_eq!(screen.model.notice(), None);
+}
+
+#[test]
+fn several_issues_are_all_said_in_order_with_each_way_out_once() {
+    let mut screen = Screen::on("ship");
+    let base = issue(PreflightIssueKind::BaseRefInvalid);
+    let missing = issue(PreflightIssueKind::InputMissing {
+        input: "ticket".into(),
+    });
+    let codex = issue(PreflightIssueKind::Provider {
+        provider: "codex".into(),
+        issue: "provider_binary_not_found".into(),
+        binary: Some("codex".into()),
+    });
+    screen.report(vec![base, missing, codex, no_claude()], &["builder"]);
+    let (says, ways_out) = screen.notice();
+    let leads: Vec<&str> = says.iter().map(|(lead, _)| lead.as_str()).collect();
+    assert_eq!(
+        leads,
+        [
+            "This is wrong.",
+            "Codex is not available here.",
+            "Claude Code is not available here."
+        ]
+    );
+    assert_eq!(ways_out, ["Use opus · high", "Check again"]);
+    let ticket = &screen.model.fields()[0];
+    assert_eq!(ticket.words.as_deref(), Some("Fill in ticket to start."));
+}
+
+#[test]
+fn the_words_about_a_branch_go_when_another_is_picked() {
+    let mut screen = Screen::on("tidy");
+    screen.report(vec![issue(PreflightIssueKind::BaseRefInvalid)], &[]);
+    assert!(screen.model.notice().is_some());
+    screen.act(Action::StartFrom("release/2.4".into()));
+    assert_eq!(screen.model.notice(), None);
+}
+
+/// An error that is no refusal says nothing of the request, so the way out is to send it again;
+/// once the person changes the request the words are about something else.
+#[test]
+fn a_start_that_failed_says_so_and_can_be_sent_again() {
+    let mut screen = Screen::on("check");
+    screen.report(vec![], &[]);
+    screen.act(Action::Start);
+    let first = screen.start.take();
+    let error = ProtocolError::internal("the daemon lost its store; start it again");
+    let failed = screen.model.start_failed(error.clone());
+    screen.react(failed);
+    let (says, ways_out) = screen.notice();
+    assert_eq!(
+        says,
+        [pair("The daemon lost its store; start it again.", "")]
+    );
+    assert_eq!(ways_out, ["Try again"]);
+    let try_again = WayOut::Here(Remedy::TryAgain);
+    assert_eq!(screen.focus, Some(Focus::WayOut(try_again)));
+    screen.act(Action::Take(Remedy::TryAgain));
+    assert_eq!(screen.start, first, "the same start goes out");
+    assert_eq!(screen.model.notice(), None);
+    let _ = screen.model.start_failed(error);
+    screen.act(Action::IncludeUncommitted(true));
+    assert_eq!(screen.model.notice(), None);
+}
+
+#[test]
+fn a_project_with_no_workflow_says_so_and_sends_nothing() {
+    let mut script = script();
+    script.workflows.clear();
+    let mut screen = Screen::of(script, NewRun::new(Target::default()));
+    screen.act(Action::Start);
+    assert!(screen.asked.is_none() && screen.start.is_none());
+    let (says, ways_out) = screen.notice();
+    assert_eq!(
+        says,
+        [pair(
+            "No workflows are available in this repository yet.",
+            ""
+        )]
+    );
+    assert_eq!(ways_out, ["Open Workflow Studio"]);
+    assert!(matches!(screen.focus, Some(Focus::WayOut(_))));
+}
+
+// The box.
+
+#[test]
+fn a_declared_input_shows_the_control_its_kind_takes() {
+    let mut screen = Screen::changed("ship", |workflow| {
+        workflow.listed.inputs[3].required = true;
+        workflow.listed.inputs[3].default = None;
+    });
+    screen.report(vec![], &[]);
+    let read = |views: Vec<FieldView>| -> Vec<(String, Option<String>, Control)> {
+        let read = |view: FieldView| (view.label, view.description, view.control);
+        views.into_iter().map(read).collect()
+    };
+    let named = |name: &str| (name.to_string(), None::<String>);
+    let with = |(label, description), control| (label, description, control);
+    assert_eq!(
+        read(screen.model.fields()),
+        [
+            (
+                "ticket".to_string(),
+                Some("The ticket the change answers".to_string()),
+                Control::ShortText
+            ),
+            with(
+                named("confirm"),
+                Control::Choice(vec![Choice::of("true", "Yes"), Choice::of("false", "No")])
+            ),
+            with(
+                named("speed"),
+                Control::Choice(vec![Choice::of("slow", "slow"), Choice::of("fast", "fast")])
+            ),
+        ]
+    );
+    assert_eq!(
+        read(screen.model.options()),
+        [
+            with(named("branch"), Control::ShortText),
+            with(named("count"), Control::ShortText),
+            with(named("plan"), Control::LongText),
+        ]
+    );
+    screen.act(Action::PickWorkflow("tidy".into()));
+    let [_, dry] = screen.model.options().try_into().expect("two options");
+    assert_eq!(dry.label, "Only say what would change");
+    assert_eq!((dry.description, dry.control), (None, Control::Checkbox));
+}
+
+#[test]
+fn an_enum_that_needs_a_value_is_chosen_and_not_filled_in() {
+    let mut screen = Screen::changed("ship", |workflow| {
+        let mut speed = workflow.listed.inputs[3].clone();
+        speed.required = true;
+        speed.default = None;
+        workflow.listed.inputs = vec![speed];
+    });
+    screen.act(Action::Start);
+    let words = screen.model.fields()[0].words.clone();
+    assert_eq!(words.as_deref(), Some("Choose speed to start."));
+}
+
+/// The role of the text follows the workflow: what it asks for, else a note where agents read
+/// one, else the run's name.
+#[test]
+fn the_text_says_what_the_workflow_uses_it_for() {
+    let shown = |screen: &Screen| match screen.model.text_box() {
+        BoxText::Shown(text) => (text.label, text.placeholder),
+        BoxText::Offered(words) => (words, String::new()),
+    };
+    let mut screen = Screen::on("tidy");
+    assert_eq!(shown(&screen), ("Request", "What to tidy".to_string()));
+    for (workflow, offer, label, placeholder) in [
+        (
+            "ship",
+            "Add a note for the agents",
+            "Note for the agents",
+            "Anything they should know",
+        ),
+        (
+            "check",
+            "Name this run",
+            "Run name",
+            "How it appears in your runs",
+        ),
+    ] {
+        screen.act(Action::PickWorkflow(workflow.into()));
+        screen.report(vec![], &[]);
+        assert_eq!(shown(&screen), (offer, String::new()));
+        screen.act(Action::OpenText);
+        assert_eq!(shown(&screen), (label, placeholder.to_string()));
+        assert_eq!(screen.focus, Some(Focus::Field(Field::Text)));
+    }
+    let undescribed = Screen::changed("tidy", |workflow| {
+        workflow.listed.inputs[0].description = None;
+    });
+    assert_eq!(
+        shown(&undescribed).1,
+        "Describe the change or issue for this run…"
+    );
+}
+
+#[test]
+fn a_workflow_that_asks_for_a_field_goes_to_it_and_says_nothing_of_needing_nothing() {
+    let screen = Screen::on("ship");
+    assert_eq!(screen.focus, Some(Focus::Field(input("ticket"))));
+    assert_eq!(screen.model.needs_nothing(), None);
+}
+
+// The pickers.
+
+#[test]
+fn the_workflow_picker_groups_what_a_search_finds() {
+    let mut screen = Screen::on("tidy");
+    let mut listed = screen.script.summaries();
+    listed[3].place = WorkflowPlace::Person;
+    let _ = screen.model.workflows_listed(listed);
+    let read = |search: &str| -> Vec<(&str, Vec<String>)> {
+        let line = |row: WorkflowRow| {
+            let picked = if row.picked { ", picked" } else { "" };
+            format!("{}: {}{picked}", row.name, row.shape)
+        };
+        let groups = screen.model.workflow_picker(search).into_iter();
+        groups
+            .map(|at| (at.heading, at.rows.into_iter().map(line).collect()))
+            .collect()
+    };
+    let [build, ship, tidy, check] = [
+        "acme/build: 9 steps",
+        "ship: 2 steps · 2 fields",
+        "tidy: 1 step, picked",
+        "check: 2 steps · no request",
+    ]
+    .map(str::to_string);
+    let installed = ("Installed", vec![build]);
+    let yours = ("Yours", vec![check]);
+    let all = [
+        installed.clone(),
+        ("This project", vec![ship.clone(), tidy]),
+        yours.clone(),
+    ];
+    assert_eq!(read(""), all);
+    assert_eq!(read(" CHANGE "), [installed, ("This project", vec![ship])]);
+    assert_eq!(read("Accept it"), [yours]);
+    assert_eq!(read("nothing like it"), []);
+}
+
+#[test]
+fn a_workflow_not_offered_is_not_picked() {
+    let mut screen = Screen::on("tidy");
+    screen.act(Action::PickWorkflow("retired".into()));
+    assert_eq!(screen.model.workflow(), Some("tidy"));
+}
+
+#[test]
+fn the_models_of_the_only_step_say_which_is_its_own_and_which_cannot_launch() {
+    let mut screen = Screen::on("tidy");
+    screen.report(vec![], &["reviewer-alt"]);
+    let read = |screen: &Screen| -> Vec<(String, String, Option<&str>, bool)> {
+        let picker = screen.model.model_picker().expect("a picker");
+        assert_eq!(picker.heading(), "Model");
+        let ModelPicker::Step { step, rows } = picker else {
+            panic!("tidy has one step");
+        };
+        assert_eq!(step, "tidy");
+        let read = |row: ModelRow| {
+            let note = row.note.as_ref().map(ModelNote::words);
+            (row.label, row.detail, note, row.picked)
+        };
+        rows.into_iter().map(read).collect()
+    };
+    let row = |label: &str, detail: &str, note, picked| {
+        (label.to_string(), detail.to_string(), note, picked)
+    };
+    let rows = |builder, reviewer| {
+        [
+            row("gpt-6.2-sol · medium", "builder · Codex", None, builder),
+            row(
+                "opus · high",
+                "reviewer · Claude Code",
+                Some("Default"),
+                reviewer,
+            ),
+            row(
+                "gemini-4-neon",
+                "reviewer-alt · Antigravity",
+                Some("Not installed"),
+                false,
+            ),
+        ]
+    };
+    assert_eq!(read(&screen), rows(false, true));
+    screen.pick_model(Some("tidy"), Some("reviewer-alt"));
+    assert_eq!(read(&screen), rows(false, true), "it cannot launch");
+    screen.pick_model(Some("tidy"), Some("builder"));
+    screen.report(vec![], &["reviewer-alt"]);
+    assert_eq!(read(&screen), rows(true, false));
+}
+
+#[test]
+fn a_model_that_cannot_launch_says_why_in_full() {
+    for (code, words) in [
+        ("provider_binary_not_found", "Not installed"),
+        ("policy_provider_denied", "Not available"),
+    ] {
+        let mut screen = Screen::on("tidy");
+        let (question, run) = screen.asked.clone().expect("a question was asked");
+        let mut verdict = verdict(vec![], &["builder"]);
+        let mut issues = verdict.cannot_launch.values_mut();
+        issues.next().expect("one runner").code = code.into();
+        let report = screen
+            .script
+            .report(&run, PreflightMode::Readiness, verdict);
+        screen.model.checked(question, report);
+        let Some(ModelPicker::Step { rows, .. }) = screen.model.model_picker() else {
+            panic!("tidy has one step");
+        };
+        let why = "its program is not on `PATH`".to_string();
+        assert_eq!(rows[0].note, Some(ModelNote::CannotLaunch { words, why }));
+    }
+}
+
+#[test]
+fn the_models_of_several_steps_read_together_and_by_step() {
+    let mut screen = Screen::on("acme/build");
+    screen.report(vec![], &[]);
+    let all = |screen: &Screen| -> (Option<String>, bool) {
+        let picker = screen.model.model_picker().expect("a picker");
+        assert_eq!(picker.heading(), "Models");
+        let ModelPicker::Steps { all, by_step, .. } = picker else {
+            panic!("acme/build has several steps");
+        };
+        assert_eq!(all.len(), 4, "the workflow's own and three models");
+        let mut picked = all.into_iter().filter(|row| row.picked);
+        (picked.next().map(|row| row.label), by_step)
+    };
+    let review = (
+        "review".to_string(),
+        "2 reviewers: opus · high and gemini-4-neon, by design of this step.".to_string(),
+    );
+    assert_eq!(all(&screen), (Some("Workflow default".into()), false));
+    assert_eq!(
+        screen.step_rows(),
+        [
+            pair("plan", "opus · high"),
+            pair("implement", "gpt-6.2-sol · medium"),
+            review.clone()
+        ]
+    );
+    screen.pick_model(Some("plan"), Some("reviewer-alt"));
+    assert_eq!(all(&screen), (None, true));
+    assert_eq!(
+        screen.step_rows()[0],
+        pair("plan", "gemini-4-neon, changed")
+    );
+    screen.pick_model(None, Some("reviewer-alt"));
+    assert_eq!(all(&screen), (Some("gemini-4-neon".into()), false));
+    screen.pick_model(Some("review"), Some("builder"));
+    assert_eq!(screen.step_rows()[2], review, "a locked step keeps its own");
+}
+
+#[test]
+fn a_locked_step_with_one_model_says_its_own_reason() {
+    let mut screen = Screen::changed("acme/build", |workflow| {
+        workflow.steps[2].runners.pop();
+        workflow.steps[2].locked = Some("This step keeps its own model.".into());
+    });
+    screen.report(vec![], &[]);
+    let words = "opus · high: This step keeps its own model.";
+    assert_eq!(screen.step_rows()[2], pair("review", words));
+}
+
+#[test]
+fn the_decision_rows_say_who_answers_and_turn_off_under_every_gate() {
+    let mut screen = Screen::on("acme/build");
+    screen.report(vec![], &[]);
+    screen.decide("ship", Some("local"));
+    let read = |screen: &Screen| -> Vec<(String, &str, Option<String>, bool)> {
+        let rows = screen.model.decision_picker().early.into_iter();
+        rows.map(|row| (row.gate, row.unanswered, row.answer, row.off))
+            .collect()
+    };
+    let when = |screen: &Screen| {
+        let [needed, every] = screen.model.decision_picker().when_to_ask;
+        (needed.detail, needed.picked, every.picked)
+    };
+    let settles = "The agent settles what it can. You decide the rest.";
+    assert_eq!(when(&screen), (settles, true, false));
+    assert_eq!(
+        read(&screen),
+        [
+            ("depth".into(), "Agent decides", None, false),
+            ("ship".into(), "Ask me", Some("local".into()), false),
+        ]
+    );
+    screen.act(Action::AskAtEveryGate(true));
+    assert_eq!(when(&screen), (settles, false, true));
+    assert_eq!(
+        read(&screen),
+        [
+            ("depth".into(), "Ask me", None, true),
+            ("ship".into(), "Ask me", None, true),
+        ]
+    );
+    screen.decide("depth", Some("quick"));
+    screen.act(Action::AskAtEveryGate(false));
+    assert_eq!(read(&screen)[0].2, None, "no answer is taken meanwhile");
+}
+
+#[test]
+fn asking_when_needed_says_when_the_agent_settles_nothing() {
+    let mut screen = Screen::changed("acme/build", |workflow| {
+        workflow.outline.decisions.remove(0);
+    });
+    screen.report(vec![], &[]);
+    let [needed, _] = screen.model.decision_picker().when_to_ask;
+    assert_eq!(needed.detail, "Asks what you have not decided below.");
+}
+
+#[test]
+fn an_answer_the_gate_does_not_offer_is_not_taken() {
+    let mut screen = Screen::on("acme/build");
+    screen.report(vec![], &[]);
+    screen.decide("depth", Some("endless"));
+    screen.decide("retired", Some("quick"));
+    assert!(screen.asked().gates.is_empty());
+}
+
+#[test]
+fn the_branches_start_with_the_projects_own_and_the_one_checked_out() {
+    let mut screen = Screen::on("tidy");
+    let picker = |screen: &Screen| screen.model.start_from_picker().expect("a picker");
+    let rows = |picker: StartFromPicker| -> Vec<(String, Option<&str>, bool)> {
+        let rows = picker.branches.into_iter();
+        rows.map(|row| (row.branch, row.note, row.picked)).collect()
+    };
+    let [main, retries] = [
+        ("main".to_string(), Some("Project default"), true),
+        ("feature/retries".to_string(), Some("Checked out"), false),
+    ];
+    let release = ("release/2.4".to_string(), None, false);
+    assert_eq!(
+        rows(picker(&screen)),
+        [main.clone(), retries, release.clone()]
+    );
+
+    let mut project = screen.script.project.clone();
+    project.checked_out = Some("main".into());
+    project.branches.remove(0);
+    project.uncommitted_files = 1;
+    screen.model.project_read(project.clone());
+    assert_eq!(rows(picker(&screen)), [main, release]);
+    let detail = |screen: &Screen| picker(screen).uncommitted.map(|row| row.detail);
+    let one = "1 file in your checkout. Left out unless you say so.";
+    assert_eq!(detail(&screen).as_deref(), Some(one));
+
+    project.uncommitted_files = 0;
+    screen.model.project_read(project);
+    assert_eq!(detail(&screen), None);
+    screen.act(Action::IncludeUncommitted(true));
+    let none = "0 files in your checkout. Left out unless you say so.";
+    assert_eq!(
+        detail(&screen).as_deref(),
+        Some(none),
+        "it can be taken back"
+    );
+}
+
+#[test]
+fn the_title_marks_what_differs_from_the_project() {
+    let mut screen = Screen::on("tidy");
+    let changed = |screen: &Screen| screen.model.title().from_changed;
+    assert!(!changed(&screen));
+    screen.act(Action::StartFrom("release/2.4".into()));
+    assert!(changed(&screen));
+    screen.act(Action::StartFrom("main".into()));
+    assert!(!changed(&screen));
+    screen.act(Action::IncludeUncommitted(true));
+    assert!(changed(&screen));
+}
+
+// A correction.
+
+#[test]
+fn a_correction_opens_on_the_stopped_runs_request_and_workflow() {
+    let mut screen = correction();
+    screen.act(Action::PickWorkflow("check".into()));
+    let title = screen.model.title();
+    assert_eq!(
+        title.to_string(),
+        "Run a correction in payments-api from main"
+    );
+    assert_eq!(
+        title.note,
+        Some("Commit the correction before starting. The stopped run stays as it is.")
+    );
+    assert_eq!(screen.asked().workflow, "tidy");
+    let request = Some("Tidy the payment docs");
+    assert_eq!(screen.asked().request.as_deref(), request);
+    let workflow = &screen.model.pills()[0];
+    assert_eq!((workflow.label.as_str(), workflow.opens), ("tidy", false));
+    screen.write(Field::Text, "");
+    assert!(screen.model.recent_runs().is_empty());
+}
+
+#[test]
+fn a_correction_of_the_same_commit_starts_only_when_the_person_repeats_it() {
+    let mut screen = correction();
+    screen.report(vec![], &[]);
+    let same = [pair(
+        "The commit has not changed.",
+        "Commit your fix first or explicitly repeat this commit.",
+    )];
+    let ways_out = ["Repeat on the same commit", "Check again"];
+    assert_eq!(
+        screen.notice(),
+        (same.to_vec(), ways_out.map(str::to_string).to_vec())
+    );
+    screen.act(Action::Start);
+    assert_eq!(screen.start, None);
+    let repeat = WayOut::Here(Remedy::RepeatCommit);
+    assert_eq!(screen.focus, Some(Focus::WayOut(repeat)));
+    screen.act(Action::Take(Remedy::RepeatCommit));
+    assert_eq!(screen.model.notice(), None);
+    screen.act(Action::Start);
+    let start = screen.start.expect("the start is sent");
+    assert_eq!(start.corrects, Some(stopped_run().id));
+    assert_eq!(start.run.idempotency_key.as_deref(), Some("one-correction"));
+}
+
+#[test]
+fn a_correction_of_another_commit_starts_at_once() {
+    for committed_first in [true, false] {
+        let mut screen = correction();
+        screen.report(vec![], &[]);
+        if committed_first {
+            screen.act(Action::Take(Remedy::CheckAgain));
+            let (question, run) = screen.asked.clone().expect("a question was asked");
+            let mode = PreflightMode::Readiness;
+            let mut report = screen.script.report(&run, mode, Verdict::default());
+            report.base_sha = "fed9876".into();
+            screen.model.checked(question, report);
+        } else {
+            // No report says which commit this branch is at, so nothing stops the start.
+            screen.act(Action::StartFrom("release/2.4".into()));
+        }
+        assert_eq!(screen.model.notice(), None);
+        screen.act(Action::Start);
+        assert!(screen.start.is_some());
+    }
+}
+
+// The recent runs.
+
+#[test]
+fn the_recent_runs_are_the_three_newest_that_can_start_again() {
+    let mut screen = Screen::on("tidy");
+    let one = stopped_run();
+    let run = |n: usize, workflow: &str, request: Option<&str>| RunView {
+        id: RunId::parse(format!("01J0000000000000000000000{n}")).expect("a run id"),
+        workflow: workflow.into(),
+        request: request.map(str::to_string),
+        ..one.clone()
+    };
+    screen.model.runs_listed(&[
+        run(1, "check", Some("The oldest")),
+        run(2, "check", Some("Same words")),
+        run(3, "tidy", Some("Same words")),
+        run(4, "ship", Some("  Padded  ")),
+        run(5, "ship", Some("Padded")),
+        run(6, "retired", Some("Not offered")),
+        run(7, "check", Some("  ")),
+        run(8, "check", None),
+    ]);
+    let shown: Vec<(&str, &str)> = (screen.model.recent_runs().into_iter())
+        .map(|run| (run.request.as_str(), run.workflow.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("Padded", "ship"),
+            ("Same words", "tidy"),
+            ("Same words", "check")
+        ]
+    );
+}
+
+#[test]
+fn the_recent_runs_leave_once_a_field_holds_something_and_stay_for_an_option() {
+    let mut screen = Screen::on("ship");
+    screen.report(vec![], &[]);
+    let shows = |screen: &Screen| !screen.model.recent_runs().is_empty();
+    screen.write(input("count"), "3");
+    assert!(shows(&screen), "an option is not written in the box");
+    screen.act(Action::Type {
+        field: input("ticket"),
+        text: "T".into(),
+    });
+    assert!(!shows(&screen));
+}
+
+#[test]
+fn the_recent_runs_leave_while_a_start_is_in_flight() {
+    let mut screen = Screen::on("check");
+    assert!(!screen.model.recent_runs().is_empty());
+    screen.act(Action::Start);
+    assert!(screen.model.is_starting());
+    assert!(screen.model.recent_runs().is_empty());
+}
+
+// Answers out of step.
+
+#[test]
+fn workflows_that_arrive_after_the_screen_opens_ask_the_first_question() {
+    let script = script();
+    let mut model = NewRun::new(Target::default());
+    let opened = model.act(Action::Open);
+    assert_eq!(opened.send, None);
+    assert_eq!(opened.focus, Some(Focus::Field(Field::Text)));
+    let listed = model.workflows_listed(script.summaries());
+    let Some(Call::Preflight { params, .. }) = listed.send else {
+        panic!("the list is asked about: {listed:?}");
+    };
+    assert_eq!(params.run.workflow, "acme/build");
+}
+
+/// A list read again may come in another order: the workflow a person is looking at stays, and
+/// only one that is gone gives way to the first.
+#[test]
+fn a_list_read_again_keeps_the_workflow_on_screen() {
+    let mut script = script();
+    let mut screen = Screen::of(script.clone(), NewRun::new(Target::default()));
+    script.workflows.reverse();
+    let again = screen.model.workflows_listed(script.summaries());
+    assert_eq!(again, Reaction::default());
+    assert_eq!(screen.model.workflow(), Some("acme/build"));
+    script.workflows.pop();
+    let gone = screen.model.workflows_listed(script.summaries());
+    screen.react(gone);
+    assert_eq!(screen.asked().workflow, "check");
+}
+
+#[test]
+fn a_check_that_failed_is_silent_and_the_next_step_asks_again() {
+    let mut screen = Screen::on("check");
+    let (failed, run) = screen.asked.clone().expect("a question was asked");
+    screen.model.check_failed(failed);
+    assert_eq!(screen.model.notice(), None);
+    screen.act(Action::LeaveField);
+    let (again, same) = screen.asked.clone().expect("a question was asked");
+    assert!(again != failed && same == run);
+    screen.model.check_failed(failed);
+    screen.act(Action::LeaveField);
+    assert_eq!(screen.asked, Some((again, same)), "an old failure is late");
+}
+
+/// What stopped the start may be settled where a way out took the person.
+#[test]
+fn coming_back_to_the_screen_asks_again() {
+    let mut screen = Screen::on("check");
+    let (before, run) = screen.asked.clone().expect("a question was asked");
+    screen.act(Action::Leave);
+    screen.report(vec![issue(PreflightIssueKind::BaseRefInvalid)], &[]);
+    assert_eq!(screen.model.notice(), None, "nobody waits for it");
+    screen.act(Action::Open);
+    let (after, same) = screen.asked.clone().expect("a question was asked");
+    assert!(after != before && same == run);
+}
+
+#[test]
+fn a_check_answered_after_a_refusal_does_not_take_its_place() {
+    let mut screen = Screen::on("check");
+    screen.act(Action::Start);
+    let run = screen.start.take().expect("the start is sent").run;
+    let base = issue(PreflightIssueKind::BaseRefInvalid);
+    let refusal = screen.script.refusal(&run, verdict(vec![base], &[]));
+    let _ = screen.model.start_failed(refusal.expect("it is refused"));
+    screen.report(vec![], &[]);
+    assert!(screen.model.notice().is_some());
+}
+
+#[test]
+fn a_screen_of_a_workspace_names_it_in_what_it_sends() {
+    let target = Target {
+        project: Some("storefront".into()),
+        workspace: Some("payments".into()),
+    };
+    let mut screen = Screen::of(script(), NewRun::new(target));
+    screen.write(Field::Text, "Fix the crash");
+    screen.act(Action::Start);
+    let started = &screen.start.as_ref().expect("the start is sent").run;
+    for run in [screen.asked(), started] {
+        assert_eq!(run.project.as_deref(), Some("storefront"));
+        assert_eq!(run.workspace.as_deref(), Some("payments"));
+    }
+}
+
+#[test]
+fn an_answer_with_no_start_in_flight_changes_nothing() {
+    let mut screen = Screen::on("tidy");
+    screen.write(Field::Text, "Fix the crash");
+    screen.model.started();
+    assert_eq!(screen.asked().request.as_deref(), Some("Fix the crash"));
+    assert!(screen.model.is_open());
+    let late = screen.model.start_failed(ProtocolError::internal("late"));
+    assert_eq!(late, Reaction::default());
+    assert_eq!(screen.model.notice(), None);
+}

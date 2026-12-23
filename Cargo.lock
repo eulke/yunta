@@ -7338,6 +7338,7 @@ dependencies = [
  "syn 2.0.119",
  "yunta-domain",
  "yunta-protocol",
+ "yunta-testkit",
 ]
 
 [[package]]
