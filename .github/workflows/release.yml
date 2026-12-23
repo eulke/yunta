@@ -1,7 +1,7 @@
 name: Release
 
-# Publishes `v<version>` from `[workspace.package].version` in `Cargo.toml`
-# when dispatched manually and no GitHub release exists for that tag yet.
+# Merging a pull request that bumps `[workspace.package].version` in
+# `Cargo.toml` publishes `v<version>` when no GitHub release exists for it yet.
 # The GitHub release is the single source of truth; downstream channels
 # (GHCR container images, Homebrew tap, install.sh verification) consume its
 # built archives and never recompile from source.
@@ -11,6 +11,8 @@ name: Release
 # the macOS job of `canary` run side by side after `plan`; `update-tap` and the
 # macOS `install` start only after `release`, which waits for all four.
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:

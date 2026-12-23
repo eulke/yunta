@@ -8742,7 +8742,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-client"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "axum",
  "backon",
@@ -8776,7 +8776,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-desktop"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "clap",
  "directories",
@@ -8815,7 +8815,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-domain"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "brush-parser",
@@ -8847,7 +8847,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-protocol"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "jsonrpsee-types",
  "schemars 1.2.3",
@@ -8859,7 +8859,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-provider-catalog"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -8867,7 +8867,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-providers"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agent-client-protocol",
  "futures-util",
@@ -8890,7 +8890,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-render"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "dot-writer",
  "proc-macro2",
@@ -8905,7 +8905,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-sandbox"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "aho-corasick",
  "base64 0.23.1",
@@ -8941,7 +8941,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-testkit"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",

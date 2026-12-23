@@ -1,3 +1,4 @@
+import { version as clientVersion } from "../../package.json";
 import {
   type InitializeResult,
   type MethodName,
@@ -201,7 +202,7 @@ export class YuntaWebClient {
     return this.call("initialize", {
       protocol_version: PROTOCOL_VERSION,
       client_name: "yunta-web",
-      client_version: "0.1.1",
+      client_version: clientVersion,
       surface: "web",
     });
   }

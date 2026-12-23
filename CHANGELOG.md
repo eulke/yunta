@@ -2,7 +2,13 @@
 
 All notable product releases of Yunta are documented here.
 
-## Unreleased
+## 0.2.0
+
+### Reviewing work and configuring runs
+- Inbox brings decisions and failures together. The live conversation groups tool calls with their results. Corrections link back to the original run.
+- Open Studio from Workflows to edit nodes and connections, highlight related nodes and recover drafts. Health compares workflows over time.
+- Settings offers searchable fields in the web, desktop and terminal apps. Review inherited limits, change providers, order fallbacks and edit multiline commands. The CLI lists choices with `yunta config options`, and MCP exposes them through `config_edit`.
+- Before starting a run, inspect its runners, models and fallbacks. Choose a different runner for this run or return from setup with the request intact.
 
 ### Starting a run
 - One report decides a start. `run.start` is refused by the report `run.preflight` gives in `launch` mode, under the rule `preflight_blocked`, with the report as the error's `data` and the fix of the issue the refusal speaks for (the first `policy_denied`, else the first issue). What the report blocked but a raw `run.start` accepted refuses the start before a run is written: a provider that cannot launch on this machine, a gateway nothing answers, the gateway of a runner override, a base ref that does not resolve (which started at a zero commit), strict token limits no provider enforces, missing runners or commands of a called workflow, and the parallel runs cap.
@@ -60,9 +66,12 @@ All notable product releases of Yunta are documented here.
 - Client-side processes (the CLI, MCP, and the terminal UI against a server, the bridges, `yunta worker`, and `yunta login`) trust the system's roots plus `YUNTA_CA_CERT`, the remote WebSocket included.
 
 ### Releases
+- Each push to `main` starts the Release workflow. It skips publication when the GitHub release for the workspace version already exists.
 - The canary workflow installs the newest Claude Code and Codex from their authors' own installers on Linux and macOS and launches each through the built `yunta` with one turn, nightly and before every release, where the repository holds the provider's API key. A release publishes only when every provider whose key exists answered ready.
 
 ### What you change
+- **Named commands** require nonblank text. Fill in or remove any empty command before using the configuration.
+- **MCP clients** must handle a confirmation request before saving configuration or starting a paid provider check. Review the preview and resubmit the same request with its single-use token after approval.
 - **Gateways:** The top-level `gateways:` map and its `ca_bundle`, `direct_egress`, `auth`, `id`, and `path` keys are removed, and each fails as an unknown key. Set `providers.<id>.gateway` to a URL, or to a mapping with one of `url`, `env`, `file`, or `exec` plus `access` and, for an agent Yunta knows no base-URL setting for, `base_url_env`. Put the base path in the URL, the credential in the provider's `secrets` (a secret name or `VARIABLE: SECRET`), and the roots in `network.ca_bundle`.
 - **CA certificates:** `YUNTA_WEBHOOK_CA_CERT`, `YUNTA_OIDC_CA_CERT`, and `YUNTA_GATEWAY_CA_CERT` are removed, and the daemon does not read `YUNTA_CA_CERT`. Put the daemon's roots in `network.ca_bundle`.
 - **Read permissions:** A `permissions.read.deny` entry may use `*` only in its last component. A layer with any other pattern character in an entry does not parse, and the diagnostic names the entry.
