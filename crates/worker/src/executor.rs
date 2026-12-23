@@ -370,6 +370,7 @@ pub async fn execute_claimed_run_with_steering(
                     run_id: run_id.clone(),
                     session_id,
                     seq: lease_epoch,
+                    tool_call: None,
                     turn: None,
                     kind: "worker".to_string(),
                     text: preview,

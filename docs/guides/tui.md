@@ -25,6 +25,8 @@ When stdout or stdin is redirected, `--json`, `--tsv`, or `--no-tui` is supplied
 
 The footer shows what Enter opens on the selected row. The map starts on the step that needs attention. A message draft belongs to its run, agent and visit. If the visit ends, the draft stays unsent.
 
+In **Voice** or a full-screen session, press `t` to expand tool groups and inspect available commands, arguments, exit codes, durations and results. Press `t` again to fold them. Failed and unfinished tools stay visible. Previews are redacted, length-limited and temporary.
+
 Press `Esc` to return from a review or live session to the screen where you opened it. From the runs list, map, session or review, press `i` for the Inbox when you are outside a text field or confirmation. The runs list also accepts `t`. Use `3` for packs, `4` for Health and `5` for Knowledge. In Knowledge, switch tabs with `Tab`. Use `/` to search. Check the selected item carefully before using `s` to sync a source or `x` to dismiss a proposal.
 
 If a step fails, open **Failure review** to see the attempts, any recorded exit status and the workflow file. Check the named step against the base commit. A personal workflow lives under the daemon user's home directory. Retry repeats the step on the same commit. Stop keeps the history. In the Inbox or on the map, `x` asks to stop an active run and `u` asks to resume a stopped run. Press `Enter` to confirm or `Esc` to cancel.

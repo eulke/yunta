@@ -52607,6 +52607,59 @@
             "description": "Unique ULID identifier of an agent session.",
             "type": "string"
           },
+          "ToolCallView": {
+            "description": "A self-contained update for one tool in a live turn. A late subscriber can\nreceive the outcome after the start falls out of the ephemeral buffer.",
+            "properties": {
+              "arguments": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "command": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "duration_ms": {
+                "description": "Reported by the provider or measured between start and outcome by the engine.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "id": {
+                "description": "First observed voice sequence in this session. Provider identifiers stay private.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "name": {
+                "type": "string"
+              },
+              "result": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "name"
+            ],
+            "type": "object"
+          },
           "VoiceMessage": {
             "description": "Ephemeral voice or tool-activity frame emitted on `run:<id>/voice`.",
             "properties": {
@@ -52626,6 +52679,17 @@
               },
               "text": {
                 "type": "string"
+              },
+              "tool_call": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ToolCallView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Present on correlated activity frames. The kind carries the current state."
               },
               "turn": {
                 "description": "Session-local turn boundary for contiguous assistant text.",
@@ -54750,6 +54814,59 @@
             ],
             "type": "object"
           },
+          "ToolCallView": {
+            "description": "A self-contained update for one tool in a live turn. A late subscriber can\nreceive the outcome after the start falls out of the ephemeral buffer.",
+            "properties": {
+              "arguments": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "command": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "duration_ms": {
+                "description": "Reported by the provider or measured between start and outcome by the engine.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "id": {
+                "description": "First observed voice sequence in this session. Provider identifiers stay private.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "name": {
+                "type": "string"
+              },
+              "result": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "name"
+            ],
+            "type": "object"
+          },
           "TreeView": {
             "description": "Active worktree lease summary.",
             "properties": {
@@ -54818,6 +54935,17 @@
               },
               "text": {
                 "type": "string"
+              },
+              "tool_call": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ToolCallView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Present on correlated activity frames. The kind carries the current state."
               },
               "turn": {
                 "description": "Session-local turn boundary for contiguous assistant text.",

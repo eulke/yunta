@@ -1190,7 +1190,7 @@ impl Dispatcher {
     /// `run:<id>/voice` subscribers, and forwards it across PostgreSQL pods via `NOTIFY`.
     pub fn publish_voice(&self, mut msg: VoiceMessage) {
         let redactor = self.redactor();
-        msg.text = redactor.redact(&msg.text);
+        redact_voice(&mut msg, &redactor);
         if let Some(pg) = self.engine.store_arc().as_postgres() {
             if let Some(payload) = serialize_bounded_voice_notify(&self.instance_id, msg.clone()) {
                 // best-effort: fan out ephemeral voice frames across stateless API pods.
@@ -9182,13 +9182,27 @@ pub(crate) fn voice_resync() -> RpcNotification {
     .into_notification()
 }
 
+// The ring, socket broadcast and cross-pod envelope all carry the same policy-filtered fields.
+fn redact_voice(msg: &mut VoiceMessage, redactor: &SecretRedactor) {
+    msg.text = redactor.redact(&msg.text);
+    if let Some(tool) = &mut msg.tool_call {
+        tool.name = redactor.redact(&tool.name);
+        for value in [&mut tool.command, &mut tool.arguments, &mut tool.result]
+            .into_iter()
+            .flatten()
+        {
+            *value = redactor.redact(value);
+        }
+    }
+}
+
 fn publish_voice_frame(
     voice: &VoiceRing,
     events_tx: &broadcast::Sender<RpcNotification>,
     redactor: &SecretRedactor,
     mut msg: VoiceMessage,
 ) {
-    msg.text = redactor.redact(&msg.text);
+    redact_voice(&mut msg, redactor);
     push_and_broadcast_voice_frame(voice, events_tx, msg);
 }
 
@@ -10341,5 +10355,42 @@ mod run_change_tests {
 
         broadcast_run_change(&tx, &tracker, &run_at(2, true), true);
         assert_eq!(told(&mut rx), Vec::<String>::new());
+    }
+}
+
+#[cfg(test)]
+mod voice_preview_tests {
+    use super::*;
+
+    /// Reached by: `crates/server/src/cluster_runtime.rs`
+    #[test]
+    fn activity_is_redacted_before_broadcast_and_survives_the_notify_limit(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut message = VoiceMessage {
+            run_id: RunId::example(),
+            session_id: yunta_domain::id::SessionId::example(),
+            seq: 2,
+            turn: Some(1),
+            kind: "tool_error".into(),
+            text: "hidden".into(),
+            tool_call: Some(Box::new(yunta_protocol::views::ToolCallView {
+                id: 1,
+                name: "hidden".into(),
+                command: Some("run hidden".into()),
+                arguments: Some("hidden".into()),
+                result: Some("hidden💡\n".repeat(3000)),
+                ..Default::default()
+            })),
+        };
+        redact_voice(&mut message, &SecretRedactor::new(["hidden".into()]));
+        assert!(!format!("{message:?}").contains("hidden"));
+        let json = serialize_bounded_voice_notify("one", message).ok_or("activity lost")?;
+        assert!(json.len() <= yunta_store::postgres::pubsub::MAX_PG_NOTIFY_BYTES);
+        let envelope: crate::cluster_runtime::VoiceNotifyEnvelope = serde_json::from_str(&json)?;
+        let view = envelope.message.tool_call.ok_or("preview lost")?;
+        assert_eq!(view.id, 1);
+        assert_eq!(view.command.as_deref(), Some("run [REDACTED]"));
+        assert!(view.result.is_some_and(|s| s.ends_with('…')));
+        Ok(())
     }
 }

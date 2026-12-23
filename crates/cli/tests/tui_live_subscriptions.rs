@@ -243,6 +243,7 @@ nodes:
             run_id: started_id.clone(),
             session_id: SessionId::example(),
             seq: 1,
+            tool_call: None,
             turn: Some(1),
             kind: "voice".into(),
             text: "Checking repository status live".into(),
@@ -258,6 +259,41 @@ nodes:
                 .any(|v| v.text == "Checking repository status live")
         })
         .await;
+
+        for (seq, kind) in [
+            (2, "tool_started"),
+            (3, "tool_finished"),
+            (2, "tool_started"),
+        ] {
+            daemon
+                .ready_dispatcher()
+                .unwrap()
+                .publish_voice(VoiceMessage {
+                    run_id: started_id.clone(),
+                    session_id: SessionId::example(),
+                    seq,
+                    turn: Some(1),
+                    kind: kind.into(),
+                    text: "Bash".into(),
+                    tool_call: Some(Box::new(yunta_protocol::views::ToolCallView {
+                        id: 2,
+                        name: "Bash".into(),
+                        command: Some("test api".into()),
+                        result: (seq == 3).then(|| "passed".into()),
+                        ..Default::default()
+                    })),
+                });
+        }
+        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
+            a.voice
+                .iter()
+                .any(|v| v.tool_call.as_ref().and_then(|t| t.result.as_deref()) == Some("passed"))
+        })
+        .await;
+        assert_eq!(
+            app.voice.iter().filter(|m| m.tool_call.is_some()).count(),
+            1
+        );
 
         drop(engine);
         daemon.stop().await;

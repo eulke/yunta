@@ -631,6 +631,7 @@ async fn voice_isolation_resync_run_deleted_and_topics_contract() {
             run_id: run_a.id.clone(),
             session_id: SessionId::example(),
             seq: u64::try_from(i + 1).unwrap_or(1),
+            tool_call: None,
             turn: None,
             kind: "say".into(),
             text: format!("voice line {i}"),

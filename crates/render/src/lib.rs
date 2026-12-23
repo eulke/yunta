@@ -8,6 +8,7 @@
 //! Its map:
 //! - `blocks`: Ergonomic `surco-core` [`surco_core::Document`] and [`surco_core::Block`] helper builders.
 //! - `plan`: Plan review `Document` builder, proof-file helper folding, exact task finding matching, and confirmation prose formatters.
+//! - `voice`: Shared live activity labels, grouped outcomes and tool disclosures for native clients.
 //! - `views`: Human prose glossary, canonical `WorkflowGraphView` to `GraphSpec` topology converter, and `Document` builders for core protocol views and errors.
 //! - `method_views`: Protocol-wide `Document` dispatch covering every non-internal RPC method.
 //! - `stories`: Named `Stories` catalog exercising rendered pages in terminal cells and Markdown.
@@ -17,6 +18,7 @@ pub mod method_views;
 pub mod plan;
 pub mod stories;
 pub mod views;
+pub mod voice;
 
 #[cfg(test)]
 mod tests {

@@ -929,6 +929,7 @@ pub enum VoiceEntryKind {
         tool: String,
         argument: String,
         status: String,
+        duration: Option<String>,
         output: String,
     },
     SystemNotice,
@@ -942,7 +943,8 @@ pub struct VoiceEntry {
     pub text: String,
     pub expanded: bool,
     pub source: Option<yunta_domain::id::SessionId>,
-    cursor: Option<VoiceCursor>,
+    pub(crate) cursor: Option<VoiceCursor>,
+    pub(crate) group_open: Option<bool>,
 }
 
 impl VoiceEntry {
@@ -956,6 +958,7 @@ impl VoiceEntry {
             expanded: false,
             source: None,
             cursor: None,
+            group_open: None,
         }
     }
 
@@ -969,6 +972,7 @@ impl VoiceEntry {
             expanded: false,
             source: None,
             cursor: None,
+            group_open: None,
         }
     }
 
@@ -990,12 +994,14 @@ impl VoiceEntry {
                 tool: t,
                 argument: a,
                 status: status.into(),
+                duration: None,
                 output: output.into(),
             },
             text,
             expanded: false,
             source: None,
             cursor: None,
+            group_open: None,
         }
     }
 
@@ -1003,36 +1009,56 @@ impl VoiceEntry {
     #[must_use]
     pub fn from_protocol(msg: VoiceMessage) -> Self {
         let cursor = msg.cursor();
-        let mut entry = match msg.kind.as_str() {
-            "steer" | "human" => Self::steer(msg.seq, msg.text),
-            "tool" | "tool_call" | "tool_result" | "tool_error" | "tool_finished"
-            | "tool_started" => {
-                let (tool, rest) = msg.text.split_once(" (").unwrap_or((&msg.text, ""));
-                let marker = rest.split_once(')').map(|(phase, _)| phase);
-                let phase = match msg.kind.as_str() {
-                    "tool_error" => "failed",
-                    "tool_started" => "running",
-                    "tool_finished" => "finished",
-                    "tool_call" => "called",
-                    _ => match marker {
-                        Some("error") => "failed",
-                        Some("started") => "running",
-                        Some("finished") => "finished",
-                        _ => "unknown",
-                    },
-                };
-                let arg = rest.split_once("): ").map_or("", |(_, arg)| arg);
-                Self::tool(msg.seq, tool, arg, phase, msg.text.clone())
+        let mut entry = if let Some(tool) = msg.tool_call.as_deref() {
+            use yunta_render::voice::{details, duration, preview, status};
+            let state = status(&msg.kind);
+            let mut entry = Self::tool(
+                msg.seq,
+                &tool.name,
+                preview(tool),
+                state,
+                details(tool, state),
+            );
+            if let VoiceEntryKind::ToolCall {
+                duration: elapsed, ..
+            } = &mut entry.kind
+            {
+                *elapsed = tool.duration_ms.map(duration);
             }
-            "system" | "status" => Self {
-                seq: msg.seq,
-                kind: VoiceEntryKind::SystemNotice,
-                text: msg.text,
-                expanded: false,
-                source: None,
-                cursor: None,
-            },
-            _ => Self::agent(msg.seq, msg.text),
+            entry
+        } else {
+            match msg.kind.as_str() {
+                "steer" | "human" => Self::steer(msg.seq, msg.text),
+                "tool" | "tool_call" | "tool_result" | "tool_error" | "tool_finished"
+                | "tool_started" => {
+                    let (tool, rest) = msg.text.split_once(" (").unwrap_or((&msg.text, ""));
+                    let marker = rest.split_once(')').map(|(phase, _)| phase);
+                    let phase = match msg.kind.as_str() {
+                        "tool_error" => "failed",
+                        "tool_started" => "running",
+                        "tool_finished" => "finished",
+                        "tool_call" => "called",
+                        _ => match marker {
+                            Some("error") => "failed",
+                            Some("started") => "running",
+                            Some("finished") => "finished",
+                            _ => "unknown",
+                        },
+                    };
+                    let arg = rest.split_once("): ").map_or("", |(_, arg)| arg);
+                    Self::tool(msg.seq, tool, arg, phase, msg.text.clone())
+                }
+                "system" | "status" => Self {
+                    seq: msg.seq,
+                    kind: VoiceEntryKind::SystemNotice,
+                    text: msg.text,
+                    expanded: false,
+                    source: None,
+                    cursor: None,
+                    group_open: None,
+                },
+                _ => Self::agent(msg.seq, msg.text),
+            }
         };
         entry.source = Some(msg.session_id);
         entry.cursor = Some(cursor);
@@ -3725,6 +3751,22 @@ impl DesktopStore {
     pub fn append_voice_entry(&mut self, run_id: RunId, entry: VoiceEntry) {
         let stream = self.voice_streams.entry(run_id).or_default();
         if let Some(cursor) = &entry.cursor {
+            if let Some(current) = stream
+                .iter_mut()
+                .rev()
+                .find(|row| row.cursor.as_ref().is_some_and(|c| c.same_call(cursor)))
+            {
+                if current
+                    .cursor
+                    .as_ref()
+                    .is_some_and(|c| c.sequence() < cursor.sequence())
+                {
+                    current.kind = entry.kind;
+                    current.text = entry.text;
+                    current.cursor = entry.cursor;
+                }
+                return;
+            }
             if stream.iter().rev().any(|row| {
                 row.cursor
                     .as_ref()
@@ -5225,6 +5267,49 @@ pub fn format_migration_risk(risk: MigrationRisk) -> &'static str {
 mod tests {
     use super::*;
 
+    /// Reached by: `crates/render/src/voice.rs`, `crates/protocol/src/views.rs`
+    #[test]
+    fn simultaneous_tool_results_keep_the_open_row_and_do_not_consume_intervening_frames() {
+        let mut store = preview_store();
+        let run_id = RunId::example();
+        let frame = |seq, id, kind: &str| {
+            VoiceEntry::from_protocol(VoiceMessage {
+                run_id: run_id.clone(),
+                session_id: yunta_domain::id::SessionId::example(),
+                seq,
+                turn: Some(1),
+                kind: kind.into(),
+                text: "check".into(),
+                tool_call: Some(Box::new(yunta_protocol::views::ToolCallView {
+                    id,
+                    name: "Bash".into(),
+                    command: Some(format!("test {id}")),
+                    result: Some(format!("output {id}")),
+                    duration_ms: Some(860),
+                    ..Default::default()
+                })),
+            })
+        };
+        store.append_voice_entry(run_id.clone(), frame(1, 1, "tool_started"));
+        store.toggle_voice_tool_expanded(&run_id, 0);
+        for (seq, id, kind) in [
+            (2, 2, "tool_started"),
+            (4, 1, "tool_finished"),
+            (3, 2, "tool_error"),
+            (1, 1, "tool_started"),
+        ] {
+            store.append_voice_entry(run_id.clone(), frame(seq, id, kind));
+        }
+        let entries = store
+            .voice_streams
+            .get(&run_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        assert!(matches!(entries,[first,second] if first.expanded
+            && matches!(&first.kind,VoiceEntryKind::ToolCall{status,duration,output,..} if status=="finished" && duration.as_deref()==Some("860 ms") && output.contains("output 1"))
+            && matches!(&second.kind,VoiceEntryKind::ToolCall{status,output,..} if status=="failed" && output.contains("output 2"))));
+    }
+
     #[test]
     fn tool_activity_preserves_phase_and_never_assumes_success() {
         for (kind, text, expected) in [
@@ -5238,6 +5323,7 @@ mod tests {
                 run_id: RunId::example(),
                 session_id: yunta_domain::id::SessionId::example(),
                 seq: 1,
+                tool_call: None,
                 turn: Some(1),
                 kind: kind.into(),
                 text: text.into(),

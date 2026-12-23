@@ -38,6 +38,8 @@ A run with an active agent opens in **Live**. A pending review takes priority. *
 
 In **Live**, check the agent, step and visit before sending. Each conversation keeps its own draft while you switch recipients. You can write the next message while the first waits for a response. **Accepted by Yunta** confirms that Yunta accepts your request. Check the conversation for the agent’s reply. Scroll up to pause automatic following. **Interrupt turn** asks the agent to end its turn and keeps the run open.
 
+Open a tool in **Live** to inspect the command, arguments, exit code and result the provider shares. The row updates in place and shows elapsed time when available. **Incomplete** means the final status is unknown. Select a group to expand consecutive calls or collapse them while keeping the error count visible. Three or more successful calls fold automatically unless you open a tool. Previews are redacted, length-limited and available only in recent activity. A tool error can be recoverable. Follow the agent’s reply and check **Steps** for the run outcome.
+
 A finished run can have an unverified receipt. Choose **Receipt** to check the recorded evidence and download it. A mismatch can also indicate a difference in event formats. Keep the original and copy the diagnostic for the project owner. If the check is unavailable, reconnect and try again.
 
 The form holds the request and a text for each input you set to something other than its default. Leaving a field trims its text, and a text left empty or equal to the default holds nothing: the field shows the default again and the workflow applies it. Leaving a field whose text changed, or picking a choice, runs the readiness check again with what the form holds; typing alone does not.

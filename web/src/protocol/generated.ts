@@ -3263,6 +3263,16 @@ export type TokenView = {
   role: Role;
 };
 
+export type ToolCallView = {
+  arguments?: string | null | undefined;
+  command?: string | null | undefined;
+  duration_ms?: number | null | undefined;
+  exit_code?: number | null | undefined;
+  id: number;
+  name: string;
+  result?: string | null | undefined;
+};
+
 export type TreeView = {
   holder: string;
   mode: string;
@@ -3333,6 +3343,7 @@ export type VoiceMessage = {
   seq: number;
   session_id: SessionId;
   text: string;
+  tool_call?: ToolCallView | null | undefined;
   turn?: number | null | undefined;
 };
 

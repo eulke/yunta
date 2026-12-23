@@ -10,6 +10,7 @@ pub mod judge;
 pub mod prompt;
 pub mod session;
 pub mod tasks;
+mod tool_calls;
 pub(crate) mod witness;
 
 use std::collections::BTreeMap;

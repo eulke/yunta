@@ -1,20 +1,27 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { RunView } from "../../protocol/generated";
+import type { RunView, VoiceMessage } from "../../protocol/generated";
 import { RunConversation } from "./RunConversation";
 
-const { send, interrupt } = vi.hoisted(() => ({ send: vi.fn(), interrupt: vi.fn() }));
+const { send, interrupt, frames } = vi.hoisted(() => ({
+  frames: [] as VoiceMessage[],
+  send: vi.fn(),
+  interrupt: vi.fn(),
+}));
 vi.mock("../../protocol/queries", () => ({
   useRunMutations: () => ({
     steerSession: { mutateAsync: send },
     interruptSession: { mutate: interrupt, reset: vi.fn() },
   }),
-  useVoiceMessages: () => [
-    { seq: 1, kind: "voice", text: "Checking the API", session_id: "one" },
-    { seq: 1, kind: "tool_error", text: "Check browser", session_id: "two" },
-    { seq: 2, kind: "tool", text: "Retry (started): submit", session_id: "two" },
-  ],
+  useVoiceMessages: () =>
+    frames.length
+      ? frames
+      : [
+          { seq: 1, kind: "voice", text: "Checking the API", session_id: "one" },
+          { seq: 1, kind: "tool_error", text: "Check browser", session_id: "two" },
+          { seq: 2, kind: "tool", text: "Retry (started): submit", session_id: "two" },
+        ],
 }));
 
 const sessions = ["one", "two"].map((id, index) => ({
@@ -41,6 +48,7 @@ function write(value: string) {
   fireEvent.change(draft(), { target: { value } });
 }
 afterEach(() => {
+  frames.length = 0;
   cleanup();
   vi.resetAllMocks();
 });
@@ -105,4 +113,121 @@ describe("Live conversation", () => {
     );
     expect(interrupt).not.toHaveBeenCalled();
   });
+});
+
+function call(
+  seq: number,
+  id: number,
+  kind: string,
+  command: string,
+  result?: string,
+): VoiceMessage {
+  return {
+    run_id: "task",
+    session_id: "one",
+    turn: 1,
+    seq,
+    kind,
+    text: "Run command",
+    tool_call: {
+      id,
+      name: "Run command",
+      command,
+      ...(result ? { result, duration_ms: 1420 } : {}),
+    },
+  };
+}
+
+it("updates the right open call in a parallel group and keeps failures visible when folded", () => {
+  frames.push(call(1, 1, "tool_started", "test api"));
+  const view = render(panel());
+  const first = screen.getByText("test api", { selector: "summary *" }).closest("details");
+  if (!first) throw Error("Expected a call disclosure");
+  const summary = first.querySelector("summary");
+  if (!summary) throw Error("Expected a summary");
+  fireEvent.click(summary);
+  frames.push(
+    call(2, 2, "tool_started", "test web"),
+    call(3, 2, "tool_error", "test web", "Missing button"),
+  );
+  view.rerender(panel());
+  expect(screen.getByText("2 tools")).toBeTruthy();
+  expect(screen.getByText(/1 failed/)).toBeTruthy();
+  frames.push(call(4, 1, "tool_finished", "test api", "Passed"));
+  view.rerender(panel());
+  expect(screen.getAllByText("Run command")).toHaveLength(2);
+  expect(first.open).toBe(true);
+  expect(first.textContent).toContain("Passed");
+  expect(first.textContent).toContain("1.4 s");
+  expect(first.textContent).not.toContain("Missing button");
+  fireEvent.click(screen.getByText("2 tools"));
+  expect(screen.getByText(/1 failed/)).toBeTruthy();
+});
+
+it("keeps the operator between calls while the first one finishes", async () => {
+  send.mockResolvedValueOnce({ ok: true });
+  frames.push(call(1, 1, "tool_started", "test api"));
+  const view = render(panel());
+  write("Wait for me");
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  await screen.findByText(/You · Accepted by Yunta/);
+  frames.push(
+    call(2, 1, "tool_finished", "test api", "Passed"),
+    call(3, 3, "tool_started", "test web"),
+  );
+  view.rerender(panel());
+  expect(screen.queryByText("2 tools")).toBeNull();
+  const log = screen.getByRole("log").textContent ?? "";
+  expect(log.indexOf("test api")).toBeLessThan(log.indexOf("Wait for me"));
+  expect(log.indexOf("Wait for me")).toBeLessThan(log.indexOf("test web"));
+  expect(screen.getAllByText("Run command")).toHaveLength(2);
+});
+
+it("folds a successful batch and keeps separate turns and missing outcomes distinct", () => {
+  frames.push(
+    call(2, 1, "tool_finished", "test api", "Passed"),
+    call(4, 3, "tool_finished", "test ui", "Passed"),
+    call(6, 5, "tool_finished", "test db", "Passed"),
+    { ...call(7, 1, "tool_incomplete", "test api"), turn: 2 },
+  );
+  render(panel());
+  const batch = screen.getByRole("button", { name: /3 tools/ });
+  expect(batch.getAttribute("aria-expanded")).toBe("false");
+  expect(screen.getByText("Incomplete")).toBeTruthy();
+  expect(screen.getByText("No final status received.")).toBeTruthy();
+  fireEvent.click(batch);
+  expect(batch.getAttribute("aria-expanded")).toBe("true");
+  expect(screen.getAllByText("Run command")).toHaveLength(4);
+});
+
+it("keeps a terminal snapshot when a delayed start arrives and separates reused IDs by agent", () => {
+  frames.push(call(3, 1, "tool_error", "test api", "Access refused"), {
+    ...call(1, 1, "tool_started", "test cache"),
+    session_id: "two",
+  });
+  const view = render(panel());
+  frames.push(call(1, 1, "tool_started", "test api"));
+  view.rerender(panel());
+  expect(screen.getAllByText("Run command")).toHaveLength(1);
+  expect(screen.getByText("Failed")).toBeTruthy();
+  expect(screen.queryByText("Running")).toBeNull();
+  choose("two");
+  expect(screen.getByText("Running")).toBeTruthy();
+  expect(screen.queryByText("Failed")).toBeNull();
+  view.rerender(panel(false));
+  expect(screen.getByText("Incomplete")).toBeTruthy();
+});
+
+it("shows a file path in the row and retains the complete input inside", () => {
+  const args = JSON.stringify({ file_path: "src/usage.rs", offset: 26 });
+  frames.push({
+    ...call(1, 1, "tool_started", ""),
+    tool_call: { id: 1, name: "Read", arguments: args },
+  });
+  render(panel());
+  const row = screen.getByText("src/usage.rs").closest("summary");
+  if (!row) throw Error("Missing file action");
+  expect(row.textContent).not.toContain("offset");
+  fireEvent.click(row);
+  expect(screen.getByText(args)).toBeTruthy();
 });

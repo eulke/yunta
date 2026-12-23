@@ -572,6 +572,26 @@ pub struct RunChange {
     pub snapshot: RunView,
 }
 
+/// A self-contained update for one tool in a live turn. A late subscriber can
+/// receive the outcome after the start falls out of the ephemeral buffer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ToolCallView {
+    /// First observed voice sequence in this session. Provider identifiers stay private.
+    pub id: u64,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Reported by the provider or measured between start and outcome by the engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
 /// Ephemeral voice or tool-activity frame emitted on `run:<id>/voice`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VoiceMessage {
@@ -581,6 +601,9 @@ pub struct VoiceMessage {
     /// Session-local turn boundary for contiguous assistant text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<u32>,
+    /// Present on correlated activity frames. The kind carries the current state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call: Option<Box<ToolCallView>>,
     pub kind: String,
     pub text: String,
 }
@@ -593,6 +616,7 @@ pub struct VoiceCursor {
     turn: Option<u32>,
     seq: u64,
     prose: bool,
+    tool: Option<u64>,
 }
 
 impl VoiceMessage {
@@ -605,6 +629,7 @@ impl VoiceMessage {
             turn: self.turn,
             seq: self.seq,
             prose: self.kind == "voice",
+            tool: self.tool_call.as_ref().map(|v| v.id),
         }
     }
 }
@@ -614,10 +639,36 @@ impl VoiceCursor {
         self.run_id == other.run_id && self.session_id == other.session_id
     }
 
+    /// Two structured previews belong to the same call only within one agent turn.
+    #[must_use]
+    pub fn same_call(&self, other: &Self) -> bool {
+        self.groups_with(other) && self.tool == other.tool
+    }
+
+    /// Only consecutive tool rows in the same turn share a disclosure.
+    #[must_use]
+    pub fn groups_with(&self, other: &Self) -> bool {
+        self.tool.is_some()
+            && other.tool.is_some()
+            && self.same_stream(other)
+            && self.turn == other.turn
+    }
+
+    /// A stale snapshot must not replace the most recent preview.
+    #[must_use]
+    pub fn sequence(&self) -> u64 {
+        self.seq
+    }
+
     /// A subscription snapshot can repeat a frame inside a displayed row.
     #[must_use]
     pub fn covers(&self, first_seq: u64, frame: &Self) -> bool {
-        self.same_stream(frame) && (first_seq..=self.seq).contains(&frame.seq)
+        self.same_stream(frame)
+            && if self.tool.is_some() {
+                self.seq == frame.seq
+            } else {
+                (first_seq..=self.seq).contains(&frame.seq)
+            }
     }
 
     /// Tools, missing frames and turn boundaries interrupt consecutive prose.
@@ -1526,6 +1577,7 @@ mod tests {
                 run_id: RunId::example(),
                 session_id: SessionId::example(),
                 seq: 1,
+                tool_call: None,
                 turn: None,
                 kind: "voice".to_string(),
                 text: "hello".to_string(),

@@ -626,6 +626,7 @@ pub struct TuiApp {
     pub voice: VecDeque<VoiceMessage>,
     pub voice_scroll: usize,
     pub voice_tailing: bool,
+    pub voice_tools_open: bool,
     pub voice_unread_below: usize,
     pub steer_input: TextEditBuffer,
     steer_visit: Option<(RunId, yunta_domain::id::SessionId, u32)>,
@@ -769,6 +770,7 @@ impl TuiApp {
             voice: VecDeque::new(),
             voice_scroll: 0,
             voice_tailing: true,
+            voice_tools_open: false,
             voice_unread_below: 0,
             steer_input: TextEditBuffer::new(),
             steer_visit: None,
@@ -2252,7 +2254,7 @@ impl TuiApp {
         if self.run_detail_tab == RunDetailTab::Voice
             && (matches!(
                 key.code,
-                KeyCode::Char('j' | 'k' | 'G' | 'g')
+                KeyCode::Char('j' | 'k' | 'G' | 'g' | 't')
                     | KeyCode::Up
                     | KeyCode::Down
                     | KeyCode::PageUp
@@ -2558,6 +2560,7 @@ impl TuiApp {
         if self.active_run.as_ref().map(|r| &r.id) != run.as_ref().map(|r| &r.id) {
             self.steering = false;
             self.voice.clear();
+            self.voice_tools_open = false;
             self.voice_scroll = 0;
             self.voice_tailing = true;
             self.voice_unread_below = 0;
@@ -2573,8 +2576,22 @@ impl TuiApp {
         let mut rows = Vec::new();
         let mut previous = None;
         let mut row = String::new();
-        for msg in &self.voice {
+        let mut messages = self.voice.iter().peekable();
+        while let Some(msg) = messages.next() {
             let cursor = msg.cursor();
+            if msg.tool_call.is_some() {
+                if !row.is_empty() {
+                    rows.extend(crate::geometry::hard_wrap_tokens(&row, width));
+                    row.clear();
+                }
+                let mut calls = vec![msg];
+                while let Some(next) = messages.next_if(|m| cursor.groups_with(&m.cursor())) {
+                    calls.push(next);
+                }
+                self.tool_lines(&calls, width, &mut rows);
+                previous = None;
+                continue;
+            }
             if !previous
                 .as_ref()
                 .is_some_and(|prev| cursor.continues_prose(prev))
@@ -2598,6 +2615,67 @@ impl TuiApp {
         rows
     }
 
+    fn tool_lines(&self, calls: &[&VoiceMessage], width: usize, rows: &mut Vec<String>) {
+        use yunta_render::voice::{details, duration, preview, status, Group};
+        let Some(first) = calls.first() else { return };
+        let mut group = Group::default();
+        for msg in calls {
+            group.add(status(&msg.kind));
+        }
+        let agent = self
+            .active_run
+            .as_ref()
+            .filter(|r| r.sessions.len() > 1)
+            .and_then(|r| r.sessions.iter().find(|a| a.id == first.session_id))
+            .map(|a| format!("{} / visit {}  ", a.node, a.visit))
+            .unwrap_or_default();
+        if group.count > 1 {
+            rows.extend(crate::geometry::hard_wrap_tokens(
+                &format!("{agent}{}", group.summary()),
+                width,
+            ));
+        }
+        for msg in calls {
+            let Some(tool) = msg.tool_call.as_ref() else {
+                continue;
+            };
+            let state = status(&msg.kind);
+            if group.count > 1 && !self.voice_tools_open && state == "finished" {
+                continue;
+            }
+            let time = tool
+                .duration_ms
+                .map(|n| format!(" · {}", duration(n)))
+                .unwrap_or_default();
+            let prefix = if group.count > 1 { "  " } else { &agent };
+            let mut line = format!("{prefix}[{state}{time}] ");
+            if self.voice_tools_open {
+                line.push_str(&details(tool, state));
+            } else {
+                line.push_str(&tool.name);
+                let summary = preview(tool);
+                if !summary.is_empty() {
+                    line.push(' ');
+                    line.push_str(&crate::geometry::truncate_to_width(
+                        &summary,
+                        width / 2,
+                        "…",
+                    ));
+                }
+                if let Some(issue) = tool
+                    .result
+                    .as_deref()
+                    .filter(|_| state == "failed")
+                    .and_then(|s| s.lines().next())
+                {
+                    line.push_str(" · ");
+                    line.push_str(&crate::geometry::truncate_to_width(issue, width, "…"));
+                }
+            }
+            rows.extend(crate::geometry::hard_wrap_tokens(&line, width));
+        }
+    }
+
     fn voice_tail_start(&self) -> usize {
         // Both voice panes reserve a two-line header, a status bar and a border.
         let width = usize::from(self.viewport.0.saturating_sub(2)).max(1);
@@ -2614,6 +2692,10 @@ impl TuiApp {
             return self.handle_steer_input_key(key);
         }
         match key.code {
+            KeyCode::Char('t') if key.modifiers.is_empty() => {
+                self.voice_tools_open = !self.voice_tools_open;
+                UpdateOutcome::handled(Vec::new())
+            }
             KeyCode::Esc | KeyCode::Char('q' | 'h') => {
                 self.screen = self.session_origin;
                 UpdateOutcome::handled(Vec::new())
@@ -4456,10 +4538,22 @@ impl TuiApp {
                         .iter()
                         .any(|m| m.session_id == msg.session_id && m.seq == msg.seq)
                 {
-                    if self.voice.len() >= MAX_VOICE_LINES {
-                        self.voice.pop_front();
+                    let cursor = msg.cursor();
+                    if let Some(first) = self
+                        .voice
+                        .iter_mut()
+                        .find(|m| cursor.same_call(&m.cursor()))
+                    {
+                        if first.seq >= msg.seq {
+                            return effects;
+                        }
+                        *first = msg;
+                    } else {
+                        if self.voice.len() >= MAX_VOICE_LINES {
+                            self.voice.pop_front();
+                        }
+                        self.voice.push_back(msg);
                     }
-                    self.voice.push_back(msg);
                     if !self.voice_tailing {
                         self.voice_unread_below = self.voice_unread_below.saturating_add(1);
                     }
@@ -7885,6 +7979,7 @@ mod voice_tests {
             run_id: first,
             session_id: yunta_domain::id::SessionId::example(),
             seq: 1,
+            tool_call: None,
             turn: Some(1),
             kind: "voice".into(),
             text: "First run".into(),
@@ -7907,6 +8002,58 @@ mod voice_tests {
         assert_eq!(app.voice_unread_below, 0);
     }
 
+    /// Reached by: `crates/render/src/voice.rs`, `crates/protocol/src/views.rs`
+    #[test]
+    fn tool_updates_replace_in_place_and_t_reveals_the_group_in_both_live_panes() {
+        let mut app = seeded_app();
+        let run = app.runs[0].clone();
+        app.active_run = Some(run.clone());
+        for (seq, id, kind) in [
+            (1, 1, "tool_started"),
+            (2, 2, "tool_started"),
+            (3, 2, "tool_error"),
+            (4, 1, "tool_finished"),
+            (2, 2, "tool_started"),
+        ] {
+            app.apply_news(News::VoiceReceived(VoiceMessage {
+                run_id: run.id.clone(),
+                session_id: yunta_domain::id::SessionId::example(),
+                seq,
+                turn: Some(1),
+                kind: kind.into(),
+                text: "check".into(),
+                tool_call: Some(Box::new(yunta_protocol::views::ToolCallView {
+                    id,
+                    name: "Check".into(),
+                    command: Some(format!("test {id}")),
+                    result: Some(format!("output {id}")),
+                    duration_ms: Some(1100),
+                    ..Default::default()
+                })),
+            }));
+        }
+        assert_eq!(app.voice.len(), 2);
+        let summary = app.voice_lines(78).join("\n");
+        assert!(
+            summary.contains("2 tools · 1 failed")
+                && summary.contains("output 2")
+                && !summary.contains("output 1"),
+            "{summary}"
+        );
+        app.run_detail_tab = RunDetailTab::Voice;
+        let toggle = KeyEvent::plain(KeyCode::Char('t'));
+        app.handle_run_map_key(toggle);
+        let expanded = app.voice_lines(78).join("\n");
+        assert!(
+            expanded.contains("output 1")
+                && expanded.contains("test 2")
+                && expanded.contains("1.1 s"),
+            "{expanded}"
+        );
+        app.handle_live_session_key(toggle);
+        assert!(!app.voice_tools_open);
+    }
+
     #[test]
     fn voice_joins_before_wrapping_and_scrolls_by_visible_line() {
         let mut app = seeded_app();
@@ -7927,6 +8074,7 @@ mod voice_tests {
                 run_id: run.id.clone(),
                 session_id: yunta_domain::id::SessionId::example(),
                 seq,
+                tool_call: None,
                 turn: Some(turn),
                 kind: kind.into(),
                 text: text.into(),

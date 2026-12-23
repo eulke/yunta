@@ -549,6 +549,18 @@ fn render_voice_pane(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme:
     } else {
         format!(" Voice {} paused ", theme.sep())
     };
+    let title = if app.voice.iter().any(|m| m.tool_call.is_some()) {
+        format!(
+            "{title}t {} tools ",
+            if app.voice_tools_open {
+                "fold"
+            } else {
+                "expand"
+            }
+        )
+    } else {
+        title
+    };
     let block = Block::default()
         .title(truncate_to_width(
             &title,

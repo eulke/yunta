@@ -6,6 +6,8 @@ import { Button } from "../../components/ui";
 import type { RunView, VoiceMessage } from "../../protocol/generated";
 import { useRunMutations, useVoiceMessages } from "../../protocol/queries";
 
+import { callKey, conversationBlocks, ToolGroup } from "./ToolActivity";
+
 type Outgoing = {
   session: string;
   text: string;
@@ -14,7 +16,7 @@ type Outgoing = {
   state: "Sending" | "Accepted by Yunta" | "Not sent";
   error?: unknown;
 };
-function Tool({ message }: { message: VoiceMessage }) {
+function LegacyTool({ message }: { message: VoiceMessage }) {
   const parts = /^(.+?) \((started|error|finished)\)(?:: ([\s\S]*))?$/.exec(message.text);
   const phase =
     message.kind === "tool_error"
@@ -79,7 +81,7 @@ export function RunConversation({
   ];
   const selected = target ?? sessionIds[0] ?? "";
   const session = run.sessions.find((s) => s.id === selected);
-  const frames = messages.filter((m) => m.session_id === selected);
+  const frames = messages.filter((m) => m.session_id === selected).sort((a, b) => a.seq - b.seq);
   const latest = frames.at(-1);
   const canSend =
     !!session &&
@@ -92,6 +94,7 @@ export function RunConversation({
   const pending = outgoing.some((m) => m.session === selected && m.state === "Sending");
   const thread = outgoing.filter((m) => m.session === selected);
   const last = thread.at(-1);
+  const blocks = conversationBlocks(frames, new Set(thread.map((m) => m.after)));
   const latestKey = latest && `${latest.seq}:${latest.text.length}`;
   const bottom = () => {
     const box = scroller.current;
@@ -246,31 +249,48 @@ export function RunConversation({
             </p>
           )}
           {own()}
-          {frames.map((m) => (
-            <div key={m.seq} className="space-y-3">
-              {m.kind.startsWith("tool") ? (
-                <Tool message={m} />
-              ) : m.kind === "voice" ? (
-                <div>
-                  <div className="flex items-center gap-2 text-label">
-                    <Bot className="size-6 rounded-md bg-surface-subtle p-1 text-tone-accent-fg" />
-                    <strong>{session?.runner ?? "Agent"}</strong>
-                    <span className="text-ink-muted">
-                      {session?.node} · {session?.model}
-                    </span>
+          {blocks.map((block) => {
+            if (block.kind === "outgoing") return own(block.seq);
+            if (block.kind === "tools") {
+              const first = block.calls[0];
+              return first ? (
+                <ToolGroup
+                  key={callKey(first)}
+                  calls={block.calls}
+                  active={
+                    !!session?.active &&
+                    !session.parked &&
+                    !["stopped", "finished", "closed"].includes(run.status)
+                  }
+                />
+              ) : null;
+            }
+            const m = block.frame;
+            return (
+              <div key={`${selected}:${m.seq}`} className="space-y-3">
+                {m.kind.startsWith("tool") ? (
+                  <LegacyTool message={m} />
+                ) : m.kind === "voice" ? (
+                  <div>
+                    <div className="flex items-center gap-2 text-label">
+                      <Bot className="size-6 rounded-md bg-surface-subtle p-1 text-tone-accent-fg" />
+                      <strong>{session?.runner ?? "Agent"}</strong>
+                      <span className="text-ink-muted">
+                        {session?.node} · {session?.model}
+                      </span>
+                    </div>
+                    <p className="mt-1 sm:ml-8 max-w-[70ch] leading-relaxed whitespace-pre-wrap">
+                      {m.text}
+                    </p>
                   </div>
-                  <p className="mt-1 sm:ml-8 max-w-[70ch] leading-relaxed whitespace-pre-wrap">
-                    {m.text}
+                ) : (
+                  <p className="text-label text-ink-muted">
+                    {m.kind} · {m.text}
                   </p>
-                </div>
-              ) : (
-                <p className="text-label text-ink-muted">
-                  {m.kind} · {m.text}
-                </p>
-              )}
-              {own(m.seq)}
-            </div>
-          ))}
+                )}
+              </div>
+            );
+          })}
         </div>
         {unread > 0 && (
           <Button className="absolute bottom-1 right-2" onClick={bottom}>

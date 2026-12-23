@@ -277,6 +277,13 @@ fn main() -> ExitCode {
                     command,
                     disable_sandbox,
                 } => {
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "type":"assistant","session_id":session_id,
+                            "message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","id":call_id,"input":{"command":command}}]}
+                        }),
+                    );
                     let req_id = format!("req-{req_counter}");
                     req_counter += 1;
                     let input = if disable_sandbox {

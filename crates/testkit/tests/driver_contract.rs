@@ -410,6 +410,7 @@ mod unix_driver_contract {
         panic!("event stream ended before TurnEnded; saw {seen:?}");
     }
 
+    /// Reached by: `crates/providers/src/claude.rs`, `crates/providers/src/codex.rs`, `crates/providers/src/acp.rs`
     #[tokio::test]
     async fn three_turns_bridge_tool_call_permissions_and_notice_across_all_drivers() {
         for kind in ALL_KINDS {
@@ -476,6 +477,9 @@ mod unix_driver_contract {
                             call_id: "unk-1".to_string(),
                             tool: "DangerousMagic".to_string(),
                         },
+                        TurnAction::StreamedVoice {
+                            chunks: vec!["check protected-".into(), "token".into()],
+                        },
                         TurnAction::RequestCommand {
                             call_id: "cmd-bypass".to_string(),
                             command: "echo hi".to_string(),
@@ -497,7 +501,9 @@ mod unix_driver_contract {
                 &h.data_dir,
                 &format!("dc-main-{}-{}", kind.as_str(), std::process::id()),
             );
-            let mut session = h.open_with_script(kind, &script, &mark, None, &[]).await;
+            let mut session = h
+                .open_with_script(kind, &script, &mark, None, &["protected-token"])
+                .await;
 
             // Turn 1
             session
@@ -571,6 +577,32 @@ mod unix_driver_contract {
             let (ev2, stop2, txt2) = collect_until_turn_end(&mut session.events).await;
             assert_eq!(stop2, StopReason::EndTurn);
             assert!(txt2.contains("turn2-done"));
+            use yunta_providers::port::ToolPhase;
+            let mut before = String::new();
+            let mut command = None;
+            let mut output = None;
+            for event in &ev2 {
+                match event {
+                    SessionEvent::Voice { delta } if command.is_none() => before.push_str(delta),
+                    SessionEvent::ToolActivity {
+                        call_id,
+                        phase,
+                        details,
+                        ..
+                    } if call_id == "cmd-bypass" => match phase {
+                        ToolPhase::Started => command = details.command.as_deref(),
+                        ToolPhase::Finished { .. } => output = details.result.as_deref(),
+                        ToolPhase::Updated => {}
+                    },
+                    _ => {}
+                }
+            }
+            assert_eq!(command, Some("echo hi"), "{kind:?}: {ev2:?}");
+            assert!(
+                matches!(output, Some("ran" | "denied")),
+                "{kind:?}: {ev2:?}"
+            );
+            assert!(before.ends_with("check [REDACTED]"), "{kind:?}: {before:?}");
 
             // Verify allowed write persisted AND recorded; failed/denied/protected did NOT record.
             assert_eq!(
@@ -1102,7 +1134,7 @@ echo '{"type":"result","subtype":"success","usage":{"input_tokens":20859,"cache_
         );
         assert_eq!(total.weighted_tokens, 39_859);
         assert!(events.iter().any(|e| matches!(e, SessionEvent::Notice {message, ..} if message == "private scratch writable")), "{events:?}");
-        assert!(events.iter().any(|e| matches!(e, SessionEvent::ToolActivity { phase: ToolPhase::Finished { is_error: true }, detail: Some(detail), .. } if detail == "EPERM mkdir http://yunta:[REDACTED]@127.0.0.1")), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, SessionEvent::ToolActivity { phase: ToolPhase::Finished { is_error: true }, details, .. } if details.result.as_deref() == Some("EPERM mkdir http://yunta:[REDACTED]@127.0.0.1"))), "{events:?}");
     }
 
     #[tokio::test]
