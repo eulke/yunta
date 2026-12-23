@@ -1578,6 +1578,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
                         Ok(serde_json::to_value(item).unwrap())
                     }
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        outline: Default::default(),
                         execution: Default::default(),
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: Some(RunTargetView {
@@ -2992,6 +2993,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                         }
                     }
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        outline: Default::default(),
                         execution: Default::default(),
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: Some(RunTargetView {

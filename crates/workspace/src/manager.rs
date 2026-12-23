@@ -135,7 +135,7 @@ impl WorktreeManager {
         &self.worktrees_root
     }
 
-    /// Lists all local branches in `repo_root`.
+    /// Lists all local branches in `repo_root`, the one with the newest commit first.
     pub fn local_branches(&self) -> Result<Vec<String>, WorkspaceError> {
         self.git.list_local_branches(&self.repo_root)
     }

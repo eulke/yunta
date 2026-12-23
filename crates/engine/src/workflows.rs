@@ -460,6 +460,7 @@ impl WorkflowStore {
                             place: place.clone(),
                             description: wf.description.clone().unwrap_or_default(),
                             node_count: wf.nodes.len(),
+                            inputs: WorkflowInputView::declared(&wf),
                         });
                     }
                 }
@@ -500,6 +501,7 @@ impl WorkflowStore {
                             place: place.clone(),
                             description: wf.description.clone().unwrap_or_default(),
                             node_count: wf.nodes.len(),
+                            inputs: WorkflowInputView::declared(&wf),
                         });
                     }
                 }

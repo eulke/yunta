@@ -3911,11 +3911,16 @@ pub fn simulate_walk(checked: &CheckedWorkflow, opts: &WalkOptions) -> WalkTrace
             env,
             active: active_walk,
             unresolved,
-        } = crate::scheduler::resolve_conditions(checked, facts.clone(), |id, node| {
-            crate::scheduler::can_skip_advice(id, node, checked, opts.default_ask, |gate| {
-                opts.gates.contains_key(gate)
-            })
-        });
+        } = crate::scheduler::resolve_conditions(
+            checked,
+            facts.clone(),
+            |_, node, env| crate::scheduler::when_matches(node, env),
+            |id, node| {
+                crate::scheduler::can_skip_advice(id, node, checked, opts.default_ask, |gate| {
+                    opts.gates.contains_key(gate)
+                })
+            },
+        );
 
         // Evaluate `fits` on all currently standing gates before starting the next node.
         let gate_ids: Vec<NodeId> = gates.keys().cloned().collect();

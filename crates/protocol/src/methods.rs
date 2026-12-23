@@ -40,17 +40,17 @@ use yunta_domain::workspaces::{
 use crate::error::ErrorCode;
 use crate::views::{
     ConfigGetResult, DaemonStatusView, DecisionSummaryView, DecisionView, ExpectedRevision,
-    LaunchIssueView, PackSummary, Page, PreflightReport, ProjectInitView, ProviderModelCatalogView,
-    ProviderStatusView, RunView, RunnerChangeView, StatsView, SubscriptionEvent, VerifyReport,
-    WorkflowCheckView, WorkflowGraphView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
-    SUBSCRIPTION_EVENT_METHOD,
+    LaunchIssueView, PackSummary, Page, PreflightReport, ProjectInitView, ProjectView,
+    ProviderModelCatalogView, ProviderStatusView, RunView, RunnerChangeView, StatsView,
+    SubscriptionEvent, VerifyReport, WorkflowCheckView, WorkflowGraphView, WorkflowPlace,
+    WorkflowSourceView, WorkflowSummaryView, SUBSCRIPTION_EVENT_METHOD,
 };
 
 /// Current wire protocol version negotiated during `initialize`. It is `2` because a version `1`
 /// client writes `run.grant` amounts as numbers and reads `run.grant`, `decision.resolve`,
-/// `provider.status` and preflight reports in shapes this protocol does not have; a breaking
-/// wire change increments it, so such a client fails at `initialize`, not on the first call it
-/// cannot decode.
+/// `project.get`, `provider.status` and preflight reports in shapes this protocol does not have;
+/// a breaking wire change increments it, so such a client fails at `initialize`, not on the first
+/// call it cannot decode.
 pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Closed set of daemon capabilities advertised during `initialize`.
@@ -1545,7 +1545,8 @@ pub struct ProjectInitParams {
     pub project: Option<String>,
 }
 
-/// Parameters for `project.add`, `project.remove`, and `project.get`.
+/// Parameters for `project.add`, `project.remove`, and `project.get`, which without a name
+/// answers for the project of the caller.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectParams {
     #[serde(default)]
@@ -2090,9 +2091,10 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<ProjectInitParams>(),
             schema_val::<ProjectInitView>(),
         ),
-        Method::ProjectAdd | Method::ProjectRemove | Method::ProjectGet => {
+        Method::ProjectAdd | Method::ProjectRemove => {
             (schema_val::<ProjectParams>(), schema_val::<AckResult>())
         }
+        Method::ProjectGet => (schema_val::<ProjectParams>(), schema_val::<ProjectView>()),
         Method::ProjectList => (schema_val::<EmptyParams>(), schema_val::<Page<String>>()),
         Method::OrganizationList => (
             schema_val::<EmptyParams>(),

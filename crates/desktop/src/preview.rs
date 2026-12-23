@@ -103,6 +103,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         head_commit: "8c41d0f".to_string(),
         branch: Some("feature/pay-142-idempotent-retry".to_string()),
         route: RouteView {
+            stops: Vec::new(),
             nodes: vec![
                 NodeRouteView {
                     review_roles: Default::default(),
@@ -233,6 +234,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         head_commit: "b341e77".to_string(),
         branch: Some("feature/api-311-rate-limit".to_string()),
         route: RouteView {
+            stops: Vec::new(),
             nodes: vec![
                 NodeRouteView {
                     review_roles: Default::default(),
@@ -1352,6 +1354,7 @@ nodes:
         work_items,
         runs: vec![waiting_run, running_run],
         workflows: vec![WorkflowSummaryView {
+            inputs: Vec::new(),
             name: "fragua".to_string(),
             place: WorkflowPlace::Project,
             description: "Plan, gate review, task implementation, and independent verification."
@@ -1396,21 +1399,21 @@ pub(crate) fn execution(source: &str, workflow: &str) -> yunta_protocol::views::
     let Ok(layer) = parse_config(source, ConfigScope::Project) else {
         return ExecutionPlan::default();
     };
-    let choices = layer
-        .config
+    let config = &layer.config;
+    let choices = config
         .run
         .runners
-        .into_iter()
+        .iter()
         .map(|(name, r)| ExecutionRunner {
             name: name.to_string(),
             provider: r.provider.to_string(),
-            model: r.model,
-            effort: r.effort,
-            fallback: r
-                .fallback
-                .into_iter()
-                .map(|name| name.to_string())
-                .collect(),
+            provider_name: r.known_cli(config).map_or_else(
+                || r.provider.to_string(),
+                |cli| cli.profile().name.to_owned(),
+            ),
+            model: r.model.clone(),
+            effort: r.effort.clone(),
+            fallback: r.fallback.iter().map(ToString::to_string).collect(),
             warning: None,
             blocked: None,
         })
@@ -1418,6 +1421,7 @@ pub(crate) fn execution(source: &str, workflow: &str) -> yunta_protocol::views::
     let steps = ["plan", "implement"]
         .into_iter()
         .map(|path| ExecutionStep {
+            replaces: Vec::new(),
             path: path.into(),
             runners: vec!["builder".into()],
             locked: None,

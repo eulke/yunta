@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::Arc;
 use tempfile::TempDir;
 use yunta_domain::{event::Surface, id::Timestamp};
@@ -155,6 +156,142 @@ async fn fixture() -> (TempDir, Dispatcher, Value) {
         {"subject":"pay","project":"vault","access":"approve"}],
         "operations":[{"name":"reconcile","project":"vault","workflow":"review","consumers":["checkout"]}]}})).await;
     (tmp, d, consumer)
+}
+
+/// Runs `git` in `root` as a person whose commits carry `date`, so the order of branches does not
+/// depend on when the test runs.
+fn git_at(date: &str, root: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
+        .args(args)
+        .env("GIT_COMMITTER_DATE", date)
+        .env("GIT_AUTHOR_DATE", date)
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+/// A project answers with what a run can start from: where a run starts when its request names no
+/// base, its branches from the newest commit, and the files a commit does not have. A reader of
+/// the project alone learns no path of the machine, one who may not read it is refused, and a
+/// name nobody registered is not found.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/access.rs`, `crates/engine/src/engine.rs`, `crates/workspace/src/git.rs`.
+#[tokio::test]
+async fn a_project_says_what_a_run_can_start_from() {
+    let (tmp, d, _) = fixture().await;
+    let shop = tmp.path().join("shop");
+    for (branch, date) in [
+        ("alpha", "2040-01-01T00:00:00Z"),
+        ("beta", "2041-01-01T00:00:00Z"),
+    ] {
+        git_at(date, &shop, &["checkout", "-b", branch, "main"]);
+        git_at(date, &shop, &["commit", "--allow-empty", "-m", branch]);
+    }
+    std::fs::write(shop.join("README.md"), "edited").unwrap();
+    std::fs::write(shop.join("notes.txt"), "draft").unwrap();
+
+    let mut answer = json!({
+        "name": "shop",
+        "path": shop,
+        "base": "main",
+        "checked_out": "beta",
+        "branches": ["beta", "alpha", "main"],
+        "uncommitted_files": 2,
+    });
+    let named = json!({"name": "shop"});
+    assert_eq!(admin(&d, "project.get", named.clone()).await, answer);
+
+    answer.as_object_mut().unwrap().remove("path");
+    admin(&d, "project.remove", json!({"name": "default"})).await;
+    let mut unnamed = answer.clone();
+    unnamed["name"] = json!("default");
+    assert_eq!(
+        admin(&d, "project.get", json!({})).await,
+        unnamed,
+        "a remote caller learns no path of a directory nobody registered"
+    );
+    let reader = user("bob", Role::Viewer);
+    assert_eq!(rpc_ok(&d, &reader, "project.get", named).await, answer);
+    assert_eq!(
+        rpc_ok(&d, &reader, "project.get", json!({})).await,
+        answer,
+        "a reader of one project needs no name"
+    );
+    for hidden in ["mobile", "nowhere"] {
+        assert_eq!(
+            rpc(&d, &reader, "project.get", json!({"name": hidden})).await,
+            Err(ErrorCode::Forbidden)
+        );
+    }
+    assert_eq!(
+        rpc(
+            &d,
+            &user("admin", Role::Admin),
+            "project.get",
+            json!({"name": "nowhere"})
+        )
+        .await,
+        Err(ErrorCode::NotFound)
+    );
+}
+
+/// Without a name, a local caller reads the project of its checkout, registered or not. A project
+/// with no `main` starts its runs from the branch checked out, and a directory with no repository
+/// answers with what it has instead of failing.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`.
+#[tokio::test]
+async fn a_caller_reads_the_project_of_its_own_checkout() {
+    let (tmp, d) = registered_repos().await;
+    let tools = tmp.path().join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    git_at("2040-01-01T00:00:00Z", &tools, &["init", "-b", "trunk"]);
+    git_at(
+        "2040-01-01T00:00:00Z",
+        &tools,
+        &["commit", "--allow-empty", "-m", "init"],
+    );
+    let bare = tmp.path().join("scratch");
+    std::fs::create_dir_all(&bare).unwrap();
+    admin(&d, "project.add", json!({"name":"scratch","path":bare})).await;
+
+    let mut answers = Vec::new();
+    for root in [&tools, &bare] {
+        let checkout = d
+            .validate_local_project_root(root.to_str().unwrap())
+            .unwrap();
+        let response = d
+            .handle_local_with_project_root(
+                RpcRequest::new(RpcId::Number(1), "project.get", json!({})),
+                Surface::Cli,
+                Some(&checkout),
+            )
+            .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        answers.push(response.result.unwrap());
+    }
+    assert_eq!(
+        answers,
+        vec![
+            json!({
+                "name": "tools",
+                "path": tools.canonicalize().unwrap(),
+                "base": "trunk",
+                "checked_out": "trunk",
+                "branches": ["trunk"],
+                "uncommitted_files": 0,
+            }),
+            json!({
+                "name": "scratch",
+                "path": bare,
+                "base": "HEAD",
+                "branches": [],
+                "uncommitted_files": 0,
+            }),
+        ]
+    );
 }
 
 /// A stale grant, token or revision cannot expand a request or its live subscriptions.

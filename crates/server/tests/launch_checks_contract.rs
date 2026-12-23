@@ -718,7 +718,15 @@ async fn run_start_is_refused_by_the_launch_report_and_starts_no_run() {
         kinds(&report),
         vec![&PreflightIssueKind::Provider {
             provider: "claude".into(),
-            issue: "provider_binary_not_found".into()
+            issue: "provider_binary_not_found".into(),
+            binary: Some(
+                not_installed
+                    .tmp
+                    .path()
+                    .join("opt/claude")
+                    .display()
+                    .to_string()
+            ),
         }]
     );
 
@@ -1315,6 +1323,7 @@ async fn a_gateway_url_a_host_file_prints_is_checked_against_the_managed_base_ur
     let undeclared = PreflightIssueKind::Provider {
         provider: "claude".into(),
         issue: "machine_base_url_undeclared".into(),
+        binary: None,
     };
     let managed_at_another_origin = |fx: &Fixture| {
         let managed = fx
@@ -1413,6 +1422,7 @@ async fn config_check_reports_a_managed_url_past_the_builtin_gateway_while_a_lay
     let undeclared = PreflightIssueKind::Provider {
         provider: "claude".into(),
         issue: "machine_base_url_undeclared".into(),
+        binary: None,
     };
     async fn config_check(fx: &Fixture) -> WorkflowCheckView {
         serde_json::from_value(call_rpc(&fx.disp, "config.check", json!({})).await).unwrap()
@@ -2216,6 +2226,7 @@ async fn a_gateway_fault_of_a_runner_only_a_ruled_out_node_names_is_the_provider
     let the_providers = PreflightIssueKind::Provider {
         provider: "claude".into(),
         issue: "unknown_gateway_secret".into(),
+        binary: None,
     };
 
     let ruled_out = named("needs");
@@ -2288,6 +2299,7 @@ async fn a_gateway_fault_a_node_reaches_is_never_the_requests_override() {
     let the_providers = PreflightIssueKind::Provider {
         provider: "claude".into(),
         issue: "unknown_gateway_secret".into(),
+        binary: None,
     };
 
     for unused_default in ["spare", "another"] {

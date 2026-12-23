@@ -5062,6 +5062,7 @@ impl DaemonConnection {
                     if !s.workflows.iter().any(|wf| wf.name == name) {
                         if let Ok(wf) = yunta_domain::workflow::parse_workflow(&ed.saved_source) {
                             s.workflows.push(WorkflowSummaryView {
+                                inputs: Vec::new(),
                                 name: name.clone(),
                                 place: ed.place.clone(),
                                 description: wf.description.unwrap_or_default(),
@@ -6487,6 +6488,7 @@ async fn save_checked_layer(
 /// no issue, since no engine runs to judge the form.
 fn preview_readiness_report(s: &DesktopStore, workflow: String) -> PreflightReport {
     PreflightReport {
+        outline: Default::default(),
         execution: s
             .config_editors
             .get(&ConfigScope::Project)

@@ -59,7 +59,8 @@ Every `yunta` subcommand calls the daemon over JSON-RPC 2.0. Pass `--json` for s
 | `yunta daemon <status\|start\|restart\|stop\|install>` | Manage the local Unix daemon, remote HTTP listener, or user service unit |
 | `yunta login [--device]` / `yunta logout` | Authenticate via OIDC PKCE or Device Flow to a remote server |
 | `yunta token <create\|list\|revoke>` | Issue and manage scoped RBAC bearer tokens |
-| `yunta project <list\|add\|show\|remove>` | Manage registered repositories on a daemon |
+| `yunta project <list\|add\|remove>` | Manage registered repositories on a daemon |
+| `yunta project show [name]` | Show where a project lives and what its runs can start from: its base, the branch checked out, its branches, and how many files are uncommitted. Without a name, the project of the current directory |
 | `yunta pack <list\|add\|update\|remove\|audit\|new>` | Install, update, and verify SHA-256 locked workflow packs |
 | `yunta provider <list\|status\|models\|probe>` | Inspect installed provider CLIs, allowed hosts, and available models, or show how a provider would launch and prove each step (`probe <id> [--loads run\|person] [--turn]`) |
 | `yunta run <workflow> --preflight` | Check the exact target, inputs, issues and configured provider choices without starting. Repeat `--runner PATH=RUNNER` for exact paths or use `--runner default=RUNNER` for inherited steps |

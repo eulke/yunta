@@ -580,7 +580,12 @@ fn append_preflight_lines(
                 for chunk in hard_wrap_tokens(&text, inner_w) {
                     lines.push(Line::styled(chunk, theme.body()));
                 }
-                for reason in runner.blocked.iter().chain(&runner.warning) {
+                for reason in runner
+                    .blocked
+                    .iter()
+                    .map(|issue| &issue.message)
+                    .chain(&runner.warning)
+                {
                     for chunk in hard_wrap_tokens(reason, inner_w) {
                         lines.push(Line::styled(chunk, theme.tone(Tone::Warning)));
                     }

@@ -32,7 +32,8 @@ impl RunnerPicker {
             .checked_sub(1)
             .and_then(|i| plan.choices.get(i))?
             .blocked
-            .as_deref()
+            .as_ref()
+            .map(|issue| issue.message.as_str())
     }
 }
 

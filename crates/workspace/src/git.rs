@@ -858,22 +858,25 @@ impl HermeticGit {
         Ok(())
     }
 
-    /// Lists all local branch names (`refs/heads/*`) sorted lexicographically.
+    /// Lists all local branch names (`refs/heads/*`), the one with the newest commit first and
+    /// those of one commit date by name.
     pub fn list_local_branches(&self, repo: &Path) -> Result<Vec<String>, WorkspaceError> {
         let out = self.run(
             repo,
-            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+            &[
+                "for-each-ref",
+                "--sort=-committerdate",
+                "--format=%(refname:short)",
+                "refs/heads",
+            ],
         )?;
-        let mut branches: Vec<String> = out
+        Ok(out
             .stdout
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
             .map(String::from)
-            .collect();
-        branches.sort();
-        branches.dedup();
-        Ok(branches)
+            .collect())
     }
 
     /// Creates or resets a local branch pointing at `start_point` inside `repo`.

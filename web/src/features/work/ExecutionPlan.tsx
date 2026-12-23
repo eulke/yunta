@@ -97,7 +97,7 @@ function RunnerSelect({
           </option>
         ) : null}
         {visible.map((c) => {
-          const issue = c.blocked || (c.warning ? "Recent issue" : "");
+          const issue = c.blocked?.message || (c.warning ? "Recent issue" : "");
           const detail = issue ? `${describe(c)} — ${issue}` : describe(c);
           return (
             <option key={c.name} value={c.name} disabled={Boolean(c.blocked)}>
@@ -318,7 +318,9 @@ export function ExecutionPlan({
                   Fallback → {runner.fallback.map(label).join(" → ")}
                 </p>
               ) : null}
-              {runner?.blocked ? <p className="text-tone-danger-fg">{runner.blocked}</p> : null}
+              {runner?.blocked ? (
+                <p className="text-tone-danger-fg">{runner.blocked.message}</p>
+              ) : null}
               {runner?.warning ? <p className="text-tone-warning-fg">{runner.warning}</p> : null}
             </li>
           );

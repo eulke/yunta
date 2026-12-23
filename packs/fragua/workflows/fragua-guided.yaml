@@ -1,7 +1,7 @@
 version: 1
 description: Plan a verified change with separate consultation, proof and review requirements.
 inputs:
-  request: { type: text, required: true }
+  request: { type: text, required: true, description: What do you want to build }
   consult: { type: bool, default: true, description: Request a plan decision before editing }
   proof: { type: bool, default: true, description: Prepare a separate proof document }
   second: { type: bool, default: true, description: Request an additional review }

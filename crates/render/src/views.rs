@@ -1078,8 +1078,8 @@ fn with_execution(mut doc: Document, report: &PreflightReport, preview: bool) ->
             if !r.fallback.is_empty() {
                 line.push_str(&format!(" · fallback {}", r.fallback.join(" → ")));
             }
-            if let Some(reason) = &r.blocked {
-                line.push_str(&format!(" · blocked: {reason}"));
+            if let Some(issue) = &r.blocked {
+                line.push_str(&format!(" · blocked: {}", issue.message));
             }
             if let Some(warning) = &r.warning {
                 line.push_str(&format!(" · recent warning: {warning}"));
@@ -2139,7 +2139,7 @@ mod tests {
             base_sha: "abc1234".into(),
             head_commit: "def5678".into(),
             branch: None,
-            route: yunta_protocol::views::RouteView { nodes: Vec::new() },
+            route: yunta_protocol::views::RouteView::default(),
             tasks: Vec::new(),
             decisions: Vec::new(),
             findings: Vec::new(),

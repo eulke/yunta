@@ -487,6 +487,7 @@ async fn target_transport_streams_live_unix_push_and_epoch_fences_daemon_switche
                             }
                             "workflow.list" => json!({
                                 "items": [WorkflowSummaryView {
+                                    inputs: Vec::new(),
                                     name: wf.clone(),
                                     place: WorkflowPlace::Project,
                                     description: "test workflow".into(),
@@ -3780,6 +3781,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                         let wf = params["workflow"].as_str().unwrap_or("").to_string();
                         if !is_init {
                             Ok(serde_json::to_value(PreflightReport {
+                                outline: Default::default(),
                                 execution: Default::default(),
                                 mode: yunta_protocol::methods::PreflightMode::Readiness,
                                 target: None,
@@ -3810,6 +3812,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                             .unwrap())
                         } else {
                             Ok(serde_json::to_value(PreflightReport {
+                                outline: Default::default(),
                                 execution: Default::default(),
                                 mode: yunta_protocol::methods::PreflightMode::Readiness,
                                 target: None,
@@ -3852,6 +3855,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                     Method::WorkflowList => {
                         let items = if is_init {
                             vec![WorkflowSummaryView {
+                                inputs: Vec::new(),
                                 name: "yunta/fix".to_string(),
                                 place: WorkflowPlace::Project,
                                 description: "Starter fix workflow".to_string(),
@@ -4208,6 +4212,7 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
                     .unwrap()),
                     Method::WorkflowList => Ok(json!({
                         "items": [WorkflowSummaryView {
+                            inputs: Vec::new(),
                             name: "fragua".to_string(),
                             place: WorkflowPlace::Project,
                             description: "Starter workflow".to_string(),
@@ -4227,6 +4232,7 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
                         }
                         if fail_not_init.load(Ordering::Acquire) {
                             return Ok(serde_json::to_value(PreflightReport {
+                                outline: Default::default(),
                                 execution: Default::default(),
                                 mode: yunta_protocol::methods::PreflightMode::Readiness,
                                 target: None,
@@ -4245,6 +4251,7 @@ async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_an
                             .unwrap());
                         }
                         Ok(serde_json::to_value(PreflightReport {
+                            outline: Default::default(),
                             execution: Default::default(),
                             mode: yunta_protocol::methods::PreflightMode::Readiness,
                             target: None,
@@ -5071,6 +5078,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                     .unwrap()),
                     Method::WorkflowList => Ok(json!({
                         "items": [WorkflowSummaryView {
+                            inputs: Vec::new(),
                             name: "yunta/fix".to_string(),
                             place: WorkflowPlace::Project,
                             description: "Fix workflow".to_string(),
@@ -5085,6 +5093,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                     })
                     .unwrap()),
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        outline: Default::default(),
                         execution: Default::default(),
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: None,
@@ -5456,6 +5465,7 @@ async fn gpui_maintenance_recovery_checks_start_run_again_and_hydrates_backgroun
                     }
                     Method::WorkflowList => Ok(json!({
                         "items": [WorkflowSummaryView {
+                            inputs: Vec::new(),
                             name: "yunta/fix".to_string(),
                             place: WorkflowPlace::Project,
                             description: "Fix workflow".to_string(),
@@ -5464,6 +5474,7 @@ async fn gpui_maintenance_recovery_checks_start_run_again_and_hydrates_backgroun
                         "next_cursor": null
                     })),
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        outline: Default::default(),
                         execution: Default::default(),
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: None,
@@ -7344,6 +7355,7 @@ fn a_refusal_after_a_daemon_switch_asks_for_the_focus_again() {
     let refused = |store: &mut DesktopStore| {
         store.start_draft_mut().workflow = "ship".to_string();
         store.take_start_report(PreflightReport {
+            outline: Default::default(),
             execution: Default::default(),
             mode: yunta_protocol::methods::PreflightMode::Launch,
             target: None,
@@ -7479,6 +7491,7 @@ fn providers_view_renders_gateway_metadata_and_gateway_unavailable_preflight(
                         Ok(serde_json::to_value(Vec::<ProviderModelCatalogView>::new()).unwrap())
                     }
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        outline: Default::default(),
                         execution: Default::default(),
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: None,
@@ -11676,6 +11689,7 @@ fn workspace_creation_view_syncs_server_enabled_state_and_renders_all_notice_mod
                         Ok(ws)
                     }
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        outline: Default::default(),
                         execution: Default::default(),
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: None,
@@ -11919,6 +11933,7 @@ fn start_run_workspace_selection_targets_preflight_launch_and_daemon_switch(
                             "Desktop run.preflight must send mode=readiness"
                         );
                         Ok(serde_json::to_value(PreflightReport {
+                            outline: Default::default(),
                             execution: Default::default(),
                             mode: PreflightMode::Readiness,
                             target: (parsed.run.project.as_deref() == Some("docs"))

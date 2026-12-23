@@ -33,7 +33,7 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::views::{
     DaemonStatusView, DecisionSummaryView, DecisionView, MigrationApplyResult, MigrationPlanView,
-    PackSummary, Page, PreflightReport, ProjectInitView, ProviderModelCatalogView,
+    PackSummary, Page, PreflightReport, ProjectInitView, ProjectView, ProviderModelCatalogView,
     ProviderStatusView, RunView, StatsView, VerifyReport, WorkflowCheckView, WorkflowGraphView,
     WorkflowSourceView, WorkflowSummaryView,
 };
@@ -49,7 +49,7 @@ use crate::views::{
 
 pub use self::core::{
     render_config_value, render_decision_list, render_decision_resolve,
-    render_doctor_maintenance_report, render_doctor_report, render_document_shape,
+    render_doctor_maintenance_report, render_doctor_report, render_document_shape, render_project,
     render_project_init, render_project_list, render_provider_models, render_run_delete,
     render_run_events, render_run_grant, render_run_node_status, render_run_prune,
     render_workflow_save,
@@ -178,6 +178,9 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
         Method::ProjectList => serde_json::from_value::<Page<String>>(val.clone())
             .ok()
             .map(|p| render_project_list(&p.items)),
+        Method::ProjectGet => serde_json::from_value::<ProjectView>(val.clone())
+            .ok()
+            .map(|p| render_project(&p)),
         Method::OrganizationList => serde_json::from_value::<OrganizationListResult>(val.clone())
             .ok()
             .map(|res| render_organization_list(&res)),
@@ -195,7 +198,6 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
             .map(|v| render_project_init(&v)),
         Method::ProjectAdd
         | Method::ProjectRemove
-        | Method::ProjectGet
         | Method::OrganizationRemove
         | Method::TeamRemove
         | Method::DecisionMarkOpened
@@ -406,7 +408,6 @@ fn ack_heading(method: Method) -> &'static str {
         Method::OrganizationRemove => "Organization removed",
         Method::TeamRemove => "Team removed",
         Method::WorkspaceRemove => "Workspace removed",
-        Method::ProjectGet => "Project",
         Method::DecisionMarkOpened => "Review place recorded",
         Method::SessionSteer => "Message queued",
         Method::SessionInterrupt => "Interrupt sent",

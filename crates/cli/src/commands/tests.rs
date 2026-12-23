@@ -81,6 +81,7 @@ fn sample_run_view(status: RunStatus) -> RunView {
         head_commit: "abc123".into(),
         branch: None,
         route: RouteView {
+            stops: Vec::new(),
             nodes: vec![
                 NodeRouteView {
                     review_roles: Default::default(),
@@ -1217,6 +1218,7 @@ async fn a_preflight_that_reaches_no_daemon_ends_yunta_run_there() {
 #[test]
 fn draw_doc_emits_ansi_on_tty_and_plain_when_piped() {
     let doc = yunta_render::views::render_workflow_list(&[WorkflowSummaryView {
+        inputs: Vec::new(),
         name: "yunta/fix".into(),
         place: WorkflowPlace::Project,
         description: "Fix with proof".into(),
@@ -2369,6 +2371,7 @@ async fn a_blocked_preflight_and_a_refused_start_exit_with_whose_fix_it_is() {
             })
             .collect();
         PreflightReport {
+            outline: Default::default(),
             execution: Default::default(),
             target: None,
             mode: PreflightMode::Launch,
@@ -2383,6 +2386,7 @@ async fn a_blocked_preflight_and_a_refused_start_exit_with_whose_fix_it_is() {
     let provider = PreflightIssueKind::Provider {
         provider: "claude".into(),
         issue: "provider_binary_not_found".into(),
+        binary: None,
     };
     let cases: Vec<(Vec<PreflightIssueKind>, u8)> = vec![
         (Vec::new(), 0),
@@ -4077,8 +4081,9 @@ async fn run_preview_shows_one_run_bindings_and_no_balance_promise() {
     let report = json!({
         "ok":true,"mode":"launch","workflow":"ticket","base_sha":"abcd","warnings":[],"issues":[],"inputs":[],"project_initialized":true,
         "execution":{"steps":[{"path":"fix/work","runners":["cheap"]},{"path":"review","runners":["dual"],"locked":"Fixed review"}],
-        "choices":[{"name":"cheap","provider":"codex","model":"fast","effort":"medium","fallback":["spare"],"warning":"quota failure"},
-            {"name":"dual","provider":"claude","fallback":[],"blocked":"policy"}],"truncated":false}
+        "choices":[{"name":"cheap","provider":"codex","provider_name":"Codex","model":"fast","effort":"medium","fallback":["spare"],"warning":"quota failure"},
+            {"name":"dual","provider":"claude","provider_name":"Claude Code","fallback":[],
+             "blocked":{"code":"policy_provider_denied","message":"policy","fix":"Pick another provider."}}],"truncated":false}
     });
     let tx = RecordingTransport::new(report);
     let args = argv(&[

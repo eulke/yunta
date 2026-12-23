@@ -214,13 +214,24 @@ const EXECUTION: ExecutionPlan = {
     {
       name: "main",
       provider: "claude",
+      provider_name: "Claude Code",
       model: "sonnet",
       effort: "high",
       fallback: ["backup"],
       warning: "Quota exhausted recently.",
     },
-    { name: "backup", provider: "codex", fallback: [] },
-    { name: "restricted", provider: "other", fallback: [], blocked: "Unavailable by policy." },
+    { name: "backup", provider: "codex", provider_name: "Codex", fallback: [] },
+    {
+      name: "restricted",
+      provider: "other",
+      provider_name: "other",
+      fallback: [],
+      blocked: {
+        code: "policy_provider_denied",
+        message: "Unavailable by policy.",
+        fix: "Pick another provider.",
+      },
+    },
   ],
   truncated: false,
 };

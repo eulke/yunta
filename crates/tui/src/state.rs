@@ -7666,6 +7666,7 @@ pub fn seeded_app() -> TuiApp {
         head_commit: "def5678".into(),
         branch: Some("yunta/retry-backoff".into()),
         route: RouteView {
+            stops: Vec::new(),
             nodes: vec![
                 NodeRouteView {
                     review_roles: Default::default(),
@@ -7748,6 +7749,7 @@ pub fn seeded_app() -> TuiApp {
         head_commit: "4445556".into(),
         branch: Some("yunta/auth-rotation".into()),
         route: RouteView {
+            stops: Vec::new(),
             nodes: vec![NodeRouteView {
                 review_roles: Default::default(),
                 path: NodePath::parse("reproduce").unwrap_or_else(|_| NodePath::example()),
@@ -7787,7 +7789,7 @@ pub fn seeded_app() -> TuiApp {
         base_sha: "7778889".into(),
         head_commit: "7778889".into(),
         branch: Some("yunta/ledger-tests".into()),
-        route: RouteView { nodes: Vec::new() },
+        route: RouteView::default(),
         tasks: Vec::new(),
         decisions: Vec::new(),
         findings: Vec::new(),
@@ -7861,6 +7863,7 @@ pub fn seeded_app() -> TuiApp {
     app.selected_run_id = Some(run_waiting_id.clone());
     app.active_run = Some(run_waiting);
     app.workflows = vec![WorkflowSummaryView {
+        inputs: Vec::new(),
         name: "fragua".into(),
         description: "Plan, implement, and verify changes".into(),
         place: WorkflowPlace::Project,

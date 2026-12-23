@@ -1,19 +1,22 @@
 //! New-run choices use the same compiled nodes and runner resolution as launch checks.
 //! A workflow can be called at multiple paths. Keep each call site editable without
-//! expanding the graph for validation or probing unused providers.
+//! expanding the graph for validation.
+//!
+//! Every configured runner is asked whether it launches here, not only the ones the workflow
+//! uses: a person picks among all of them before any is used.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use yunta_domain::config::Config;
-use yunta_domain::id::{NodeId, NodePath, ProviderId, Timestamp};
+use yunta_domain::id::{NodeId, NodePath, ProviderId, RunnerName, Timestamp};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::workflow::Workflow;
-use yunta_protocol::views::{ExecutionPlan, ExecutionRunner, ExecutionStep};
+use yunta_protocol::views::{ExecutionPlan, ExecutionRunner, ExecutionStep, LaunchIssueView};
 
-use crate::engine::{validate_runner_override_against_policy, Engine};
-use crate::launch_check::{node_launch, seed_runner};
+use crate::engine::{validate_runner_override_against_policy, Engine, POLICY_REFUSAL_FIX};
+use crate::launch_check::{node_launch, seed_runner, LaunchCheck};
 
 /// Bound the display of a branching call graph even if it has exponentially many paths.
 const PREVIEW_LIMIT: usize = 1024;
@@ -53,19 +56,57 @@ impl QuotaNotices {
     }
 }
 
+/// The workflow a request names, then the ones it calls, with the request's picks applied. The
+/// other lists follow the order of `workflows`.
+#[derive(Default)]
+pub(crate) struct ReachedWorkflows {
+    pub(crate) workflows: Vec<Workflow>,
+    /// Each call of the workflow: its node and the position of the workflow it runs.
+    pub(crate) calls: Vec<Vec<(NodeId, usize)>>,
+    /// The runners each step has in the workflow's own file, before the request's picks.
+    pub(crate) own_runners: Vec<StepRunners>,
+}
+
+/// The runners the sessions of each step start on.
+pub(crate) type StepRunners = BTreeMap<NodeId, Vec<String>>;
+
+pub(crate) fn step_runners(workflow: &Workflow, cfg: &Config) -> StepRunners {
+    workflow
+        .nodes
+        .iter()
+        .filter_map(|(id, node)| {
+            let (runners, _) = node_launch(&node.kind, workflow, cfg)?;
+            Some((id.clone(), seeded(cfg, runners)))
+        })
+        .collect()
+}
+
+fn seeded(cfg: &Config, runners: Vec<Option<&RunnerName>>) -> Vec<String> {
+    runners
+        .into_iter()
+        .filter_map(|runner| seed_runner(cfg, runner))
+        .map(|runner| runner.to_string())
+        .collect()
+}
+
 pub(crate) fn plan(
     engine: &Engine,
-    workflows: &[Workflow],
-    calls: &[Vec<(NodeId, usize)>],
+    reached: &ReachedWorkflows,
     cfg: &Config,
     policy: Option<&OrgPolicy>,
+    check: &LaunchCheck<'_>,
     remote: bool,
 ) -> ExecutionPlan {
     let mut plan = ExecutionPlan::default();
     let mut queue = VecDeque::from([(None::<NodePath>, 0)]);
     let mut paths = 1;
+    let mut loads_in_use = Vec::new();
     while let Some((prefix, index)) = queue.pop_front() {
-        let (Some(workflow), Some(children)) = (workflows.get(index), calls.get(index)) else {
+        let (Some(workflow), Some(children), Some(own_runners)) = (
+            reached.workflows.get(index),
+            reached.calls.get(index),
+            reached.own_runners.get(index),
+        ) else {
             plan.truncated = true;
             break;
         };
@@ -75,13 +116,17 @@ pub(crate) fn plan(
                 .map_or_else(|| NodePath::from_node(id), |p| p.join(id))
         };
         for (id, node) in &workflow.nodes {
-            let Some((primary, _)) = node_launch(&node.kind, workflow, cfg) else {
+            let Some((primary, loads)) = node_launch(&node.kind, workflow, cfg) else {
                 continue;
             };
+            if !loads_in_use.contains(&loads) {
+                loads_in_use.push(loads);
+            }
             if plan.steps.len() == PREVIEW_LIMIT {
                 plan.truncated = true;
                 break;
             }
+            let own = own_runners.get(id);
             let path = path(id).to_string();
             let locked = if primary.len() > 1 {
                 Some("This step requires multiple reviewers.".into())
@@ -90,14 +135,12 @@ pub(crate) fn plan(
             } else {
                 None
             };
-            let runners = primary
-                .into_iter()
-                .filter_map(|r| seed_runner(cfg, r))
-                .map(|r| r.to_string())
-                .collect();
+            let runners = seeded(cfg, primary);
+            let replaces = own.filter(|own| **own != runners).cloned();
             plan.steps.push(ExecutionStep {
                 path,
                 runners,
+                replaces: replaces.unwrap_or_default(),
                 locked,
             });
         }
@@ -114,6 +157,7 @@ pub(crate) fn plan(
         return plan;
     }
     let now = engine.now();
+    let mut provider_issues: BTreeMap<&ProviderId, Option<LaunchIssueView>> = BTreeMap::new();
     for (name, runner) in &cfg.run.runners {
         let provider = cfg
             .host
@@ -121,16 +165,35 @@ pub(crate) fn plan(
             .ok()
             .flatten()
             .map_or(&runner.provider, |(id, _)| id);
-        let blocked = policy.and_then(|org| {
+        let refused_by_policy = policy.and_then(|org| {
             validate_runner_override_against_policy(name.as_str(), cfg, org, remote)
                 .err()
-                .map(|e| e.fix)
+                .map(|refusal| LaunchIssueView {
+                    code: refusal.rule.unwrap_or_else(|| "policy".to_owned()),
+                    message: refusal.fix,
+                    fix: POLICY_REFUSAL_FIX.to_owned(),
+                })
+        });
+        let blocked = refused_by_policy.or_else(|| {
+            provider_issues
+                .entry(&runner.provider)
+                .or_insert_with(|| {
+                    loads_in_use
+                        .iter()
+                        .flat_map(|loads| check.issues(&runner.provider, *loads))
+                        .next()
+                        .map(|issue| LaunchIssueView::for_reader(&issue, remote))
+                })
+                .clone()
         });
         let warning = engine.quota_notices.recent(engine.project_root(), provider, now)
             .then(|| "This provider reported exhausted quota in this project within the last hour. Current balance is unknown.".into());
         plan.choices.push(ExecutionRunner {
             name: name.to_string(),
             provider: provider.to_string(),
+            provider_name: runner
+                .known_cli(cfg)
+                .map_or_else(|| provider.to_string(), |cli| cli.profile().name.to_owned()),
             model: runner
                 .model
                 .clone()

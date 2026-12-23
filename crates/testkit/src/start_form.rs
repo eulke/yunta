@@ -162,6 +162,7 @@ impl StartFormScript {
         self.workflows
             .iter()
             .map(|workflow| WorkflowSummaryView {
+                inputs: Vec::new(),
                 name: workflow.name.clone(),
                 place: WorkflowPlace::Project,
                 description: workflow.description.clone(),
@@ -194,6 +195,7 @@ impl StartFormScript {
         issues: Vec<PreflightIssue>,
     ) -> PreflightReport {
         PreflightReport {
+            outline: Default::default(),
             execution: Default::default(),
             mode,
             target: None,

@@ -242,14 +242,15 @@ mod tests {
     fn one_run_picker_maps_eligible_paths_only_and_rechecks_before_launch() {
         use yunta_protocol::methods::{PreflightMode, Role};
         use yunta_protocol::views::{
-            ExecutionPlan, ExecutionRunner, ExecutionStep, PreflightReport, WorkflowPlace,
-            WorkflowSummaryView,
+            ExecutionPlan, ExecutionRunner, ExecutionStep, LaunchIssueView, PreflightReport,
+            WorkflowPlace, WorkflowSummaryView,
         };
         let mut app = seeded_app();
         app.connected_role = Some(Role::Admin);
         app.workflows = ["ticket", "other"]
             .into_iter()
             .map(|name| WorkflowSummaryView {
+                inputs: Vec::new(),
                 name: name.into(),
                 description: String::new(),
                 place: WorkflowPlace::Project,
@@ -259,6 +260,7 @@ mod tests {
         app.start_form.request = "fix this".into();
         press_code(&mut app, KeyCode::Char('s'));
         let mut report = PreflightReport {
+            outline: Default::default(),
             workflow: "ticket".into(),
             mode: PreflightMode::Readiness,
             base_sha: "abcd".into(),
@@ -271,6 +273,7 @@ mod tests {
                 steps: ["fix/work", "fix/test", "review"]
                     .into_iter()
                     .map(|p| ExecutionStep {
+                        replaces: Vec::new(),
                         path: p.into(),
                         runners: vec!["writer".into()],
                         locked: (p == "review").then(|| "Fixed reviewers".into()),
@@ -279,12 +282,17 @@ mod tests {
                 choices: ["spare", "denied", "writer"]
                     .into_iter()
                     .map(|name| ExecutionRunner {
+                        provider_name: "Codex".into(),
                         name: name.into(),
                         provider: "codex".into(),
                         model: Some("fast".into()),
                         effort: None,
                         fallback: vec!["other".into()],
-                        blocked: (name == "denied").then(|| "Policy restriction".into()),
+                        blocked: (name == "denied").then(|| LaunchIssueView {
+                            code: "policy".into(),
+                            message: "Policy restriction".into(),
+                            fix: String::new(),
+                        }),
                         warning: None,
                     })
                     .collect(),
@@ -928,6 +936,7 @@ mod tests {
             app.apply_news(News::PreflightLoaded {
                 request_id,
                 report: PreflightReport {
+                    outline: Default::default(),
                     execution: Default::default(),
                     mode: yunta_protocol::methods::PreflightMode::Readiness,
                     target: Some(target),
@@ -1965,6 +1974,7 @@ nodes:
         let mut app = seeded_app();
         app.workflows
             .push(yunta_protocol::views::WorkflowSummaryView {
+                inputs: Vec::new(),
                 name: "second-wf".into(),
                 description: "Second".into(),
                 place: yunta_protocol::views::WorkflowPlace::Project,
@@ -2441,6 +2451,7 @@ nodes:
             let pre_follow = app.apply_news(News::PreflightLoaded {
                 request_id: open_req_id,
                 report: PreflightReport {
+                    outline: Default::default(),
                     execution: Default::default(),
                     target: None,
                     workflow: "fragua".into(),
@@ -2540,6 +2551,7 @@ nodes:
             let _ = app.apply_news(News::PreflightLoaded {
                 request_id: asked_again,
                 report: PreflightReport {
+                    outline: Default::default(),
                     execution: Default::default(),
                     target: None,
                     workflow: "fragua".into(),
@@ -2596,6 +2608,7 @@ nodes:
             let _ = app.apply_news(News::PreflightLoaded {
                 request_id: open_req_id,
                 report: PreflightReport {
+                    outline: Default::default(),
                     execution: Default::default(),
                     target: None,
                     workflow: "fragua".into(),
@@ -2616,6 +2629,7 @@ nodes:
             let _ = app.apply_news(News::PreflightLoaded {
                 request_id: post_init_req_id,
                 report: PreflightReport {
+                    outline: Default::default(),
                     execution: Default::default(),
                     target: None,
                     workflow: "fragua".into(),
@@ -2677,6 +2691,7 @@ nodes:
             let follow = app.apply_news(News::PreflightLoaded {
                 request_id: req_id,
                 report: PreflightReport {
+                    outline: Default::default(),
                     execution: Default::default(),
                     target: None,
                     workflow: "fragua".into(),
@@ -2837,6 +2852,7 @@ nodes:
         let _ = admin_app.apply_news(News::PreflightLoaded {
             request_id: seq_redacted,
             report: PreflightReport {
+                outline: Default::default(),
                 execution: Default::default(),
                 target: None,
                 workflow: "fragua".into(),
@@ -2892,6 +2908,7 @@ nodes:
         let _ = admin_app.apply_news(News::PreflightLoaded {
             request_id: seq_person,
             report: PreflightReport {
+                outline: Default::default(),
                 execution: Default::default(),
                 target: None,
                 workflow: "fragua".into(),
@@ -3628,6 +3645,7 @@ nodes:
         let _ = app.apply_news(News::PreflightLoaded {
             request_id: seq,
             report: PreflightReport {
+                outline: Default::default(),
                 execution: Default::default(),
                 target: None,
                 workflow: "fragua".into(),
@@ -3851,6 +3869,7 @@ nodes:
             is_request: name == "request",
         };
         let ready = |workflow: &str, inputs: Vec<WorkflowInputView>| PreflightReport {
+            outline: Default::default(),
             execution: Default::default(),
             target: None,
             workflow: workflow.into(),
@@ -3867,6 +3886,7 @@ nodes:
         app.workflows = ["yunta/fix", "yunta/merge-repair", "yunta/fragua-guided"]
             .into_iter()
             .map(|name| WorkflowSummaryView {
+                inputs: Vec::new(),
                 name: name.into(),
                 place: WorkflowPlace::Project,
                 description: format!("{name} workflow"),
@@ -3976,6 +3996,7 @@ nodes:
         let _ = app.apply_news(News::PreflightLoaded {
             request_id: app.start_form.preflight_seq,
             report: PreflightReport {
+                outline: Default::default(),
                 execution: Default::default(),
                 issues: vec![PreflightIssue {
                     kind: PreflightIssueKind::InputInvalid {
@@ -4049,6 +4070,7 @@ nodes:
         let _ = gw_app.apply_news(News::PreflightLoaded {
             request_id: gw_app.start_form.preflight_seq,
             report: PreflightReport {
+                outline: Default::default(),
                 execution: Default::default(),
                 target: None,
                 workflow: "ship".into(),

@@ -173,8 +173,8 @@ pub trait ValueEnv {
     /// Resolves a reference to `Some(value)` if known, or `None` if not yet produced.
     fn get_ref(&self, path: &RefPath) -> Option<ExprValue>;
 
-    /// Counts open findings at `min_severity` or higher.
-    fn open_findings(&self, min_severity: FindingSeverity) -> i64;
+    /// Counts open findings at `min_severity` or higher, or `None` while nobody can say.
+    fn open_findings(&self, min_severity: FindingSeverity) -> Option<i64>;
 }
 
 /// Simple map-backed [`ValueEnv`] for evaluation and tests.
@@ -213,13 +213,13 @@ impl ValueEnv for MapValueEnv {
         None
     }
 
-    fn open_findings(&self, min_severity: FindingSeverity) -> i64 {
+    fn open_findings(&self, min_severity: FindingSeverity) -> Option<i64> {
         let count = self
             .findings
             .iter()
             .filter(|&&sev| sev >= min_severity)
             .count();
-        i64::try_from(count).unwrap_or(i64::MAX)
+        Some(i64::try_from(count).unwrap_or(i64::MAX))
     }
 }
 
@@ -1365,7 +1365,7 @@ fn eval_call(
             };
             let sev = FindingSeverity::parse(&sev_s)
                 .ok_or_else(|| ExprError::Eval(format!("unknown severity `{sev_s}`")))?;
-            Ok(Some(ExprValue::Int(env.open_findings(sev))))
+            Ok(env.open_findings(sev).map(ExprValue::Int))
         }
         "matches" => {
             let (Some(a), Some(b)) = (args.first(), args.get(1)) else {

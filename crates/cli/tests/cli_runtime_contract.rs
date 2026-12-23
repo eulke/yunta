@@ -338,7 +338,9 @@ nodes:
             engine.set_active_policy(Some(policy));
             let plan = engine.preflight(&next_run).unwrap().execution;
             let builder = plan.choices.iter().find(|r| r.name == "builder").unwrap();
-            assert_eq!(builder.blocked.as_deref(), Some(policy_words.as_str()));
+            let blocked = builder.blocked.as_ref().unwrap();
+            assert_eq!(blocked.message, policy_words);
+            assert!(blocked.code.starts_with("policy"), "{blocked:?}");
             assert!(builder.warning.is_none());
             let forbidden = refusal(
                 run_bin_async(&sock, &proj, &["--json", "decide", &run, "rebind"], &envs).await,

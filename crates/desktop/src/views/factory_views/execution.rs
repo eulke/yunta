@@ -112,7 +112,11 @@ fn runner_details(r: &ExecutionRunner, plan: &ExecutionPlan, t: &DesktopTheme) -
         details = details.child(div().text_color(t.tone_warning_fg()).child(warning.clone()));
     }
     if let Some(blocked) = &r.blocked {
-        details = details.child(div().text_color(t.tone_danger_fg()).child(blocked.clone()));
+        details = details.child(
+            div()
+                .text_color(t.tone_danger_fg())
+                .child(blocked.message.clone()),
+        );
     }
     details
 }

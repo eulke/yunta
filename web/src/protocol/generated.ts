@@ -680,6 +680,18 @@ export type DocumentShapeParams = {
 
 export type DurationSpec = number;
 
+export type EarlyAnswer = {
+  id: string;
+  label: string;
+};
+
+export type EarlyDecision = {
+  answers: Array<EarlyAnswer>;
+  gate: string;
+  question: string;
+  recommended: boolean;
+};
+
 export type EconomicsMetrics = {
   avg_weighted_tokens_per_run: number;
   cost_basis?: CostBasis | null | undefined;
@@ -1154,18 +1166,20 @@ export type ExecutionPlan = {
 };
 
 export type ExecutionRunner = {
-  blocked?: string | null | undefined;
+  blocked?: LaunchIssueView | null | undefined;
   effort?: string | null | undefined;
   fallback: Array<string>;
   model?: string | null | undefined;
   name: string;
   provider: string;
+  provider_name: string;
   warning?: string | null | undefined;
 };
 
 export type ExecutionStep = {
   locked?: string | null | undefined;
   path: string;
+  replaces?: Array<string> | undefined;
   runners: Array<string>;
 };
 
@@ -2289,6 +2303,7 @@ export type PreflightIssueKind = {
   code: "missing_commands";
   commands: Array<string>;
 } | {
+  binary?: string | null | undefined;
   code: "provider";
   issue: string;
   provider: string;
@@ -2331,6 +2346,7 @@ export type PreflightReport = {
   issues: Array<PreflightIssue>;
   mode: PreflightMode;
   ok: boolean;
+  outline?: RunOutline | undefined;
   project_initialized?: boolean | undefined;
   target?: RunTarget | null | undefined;
   warnings: Array<string>;
@@ -2424,6 +2440,15 @@ export type ProjectParams = {
   force?: boolean | undefined;
   name?: string | null | undefined;
   path?: string | null | undefined;
+};
+
+export type ProjectView = {
+  base: string;
+  branches: Array<string>;
+  checked_out?: string | null | undefined;
+  name: string;
+  path?: string | null | undefined;
+  uncommitted_files: number;
 };
 
 export type ProposedFileChange = {
@@ -2738,8 +2763,19 @@ export type RoundComparisonView = {
   part_changes: Record<string, PartDiffState>;
 };
 
+export type RouteStop = {
+  kind: RouteStopKind;
+  label: string;
+  mark: RouteStopMark;
+};
+
+export type RouteStopKind = "agent" | "command" | "gate" | "pull_request" | "call" | "undecided";
+
+export type RouteStopMark = "running" | "done" | "failed" | "ahead" | "asks" | "answered" | "waiting";
+
 export type RouteView = {
   nodes: Array<NodeRouteView>;
+  stops?: Array<RouteStop> | undefined;
 };
 
 export type RunActionParams = {
@@ -2827,6 +2863,12 @@ export type RunListParams = {
 };
 
 export type RunOutcome = "delivered" | "no_changes";
+
+export type RunOutline = {
+  decisions?: Array<EarlyDecision> | undefined;
+  stops: Array<RouteStop>;
+  summary: string;
+};
 
 export type RunPreflightParams = {
   ask_always?: boolean | undefined;
@@ -3840,6 +3882,7 @@ export type WorkflowSourceView = {
 
 export type WorkflowSummaryView = {
   description: string;
+  inputs?: Array<WorkflowInputView> | undefined;
   name: string;
   node_count: number;
   place: WorkflowPlace;
@@ -4117,7 +4160,7 @@ export interface MethodMap {
   };
   "project.get": {
     params: ProjectParams;
-    result: AckResult;
+    result: ProjectView;
     minRole: "viewer";
     errors: ProtocolErrorCode;
   };

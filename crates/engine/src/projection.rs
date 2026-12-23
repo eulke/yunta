@@ -569,7 +569,10 @@ pub fn project_run_view(
         base_sha: state.base_sha,
         head_commit: state.head_commit,
         branch: state.bound_branch,
-        route: RouteView { nodes: route_nodes },
+        route: RouteView {
+            stops: Vec::new(),
+            nodes: route_nodes,
+        },
         tasks,
         decisions: decision_summaries.into_values().collect(),
         failures,
@@ -2776,11 +2779,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
     } else if kind == DecisionKind::Failure {
         format!("How should Yunta recover from the failure in `{node}`?")
     } else {
-        gate_node_def
-            .and_then(|gate| gate.message.as_deref())
-            .map(str::trim)
-            .filter(|message| !message.is_empty())
-            .map_or_else(|| format!("Decision on {node}"), str::to_owned)
+        yunta_domain::outline::gate_question(gate_node_def, &node)
     };
 
     if let Some(round) = &previous_round {

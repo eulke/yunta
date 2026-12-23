@@ -565,8 +565,8 @@ impl ValueEnv for NamingValueEnv<'_> {
         None
     }
 
-    fn open_findings(&self, _min_severity: crate::document::FindingSeverity) -> i64 {
-        0
+    fn open_findings(&self, _min_severity: crate::document::FindingSeverity) -> Option<i64> {
+        Some(0)
     }
 }
 
