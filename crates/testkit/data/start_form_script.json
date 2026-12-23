@@ -113,21 +113,31 @@
       ]
     },
     {
-      "name": "an_edit_not_yet_committed_withholds_start",
-      "rule": "Start is offered for what the form holds: while a field holds an edit the person has not committed, the last report does not answer for it and start is not offered, and a commit that asks again withholds it until the answer.",
+      "name": "a_start_takes_the_text_still_being_typed",
+      "rule": "One start action starts the run with everything the form holds, the text of the field the person is still in included: nobody has to leave a field first.",
       "steps": [
-        { "step": "open", "workflow": "ship" },
-        { "step": "preflight_sent", "workflow": "ship", "mode": "readiness", "request": null, "inputs": {} },
+        { "step": "open", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy", "mode": "readiness", "request": null, "inputs": {} },
         { "step": "report", "mode": "readiness", "issues": [] },
-        { "step": "start_offered", "offered": true },
-        { "step": "type", "field": "ticket", "text": "T-9" },
-        { "step": "start_offered", "offered": false },
-        { "step": "nothing_sent" },
-        { "step": "commit", "field": "ticket" },
-        { "step": "preflight_sent", "workflow": "ship", "mode": "readiness", "request": null, "inputs": { "ticket": "T-9" } },
-        { "step": "start_offered", "offered": false },
+        { "step": "type", "field": "request", "text": "  Tidy the docs " },
+        { "step": "start" },
+        { "step": "start_sent", "workflow": "tidy", "request": "Tidy the docs", "inputs": {} },
+        { "step": "run_started" }
+      ]
+    },
+    {
+      "name": "a_start_waits_for_no_check",
+      "rule": "A start is sent while a readiness check is in flight: the daemon judges the start itself, so no answer to a check stands before it.",
+      "steps": [
+        { "step": "open", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy", "mode": "readiness", "request": null, "inputs": {} },
         { "step": "report", "mode": "readiness", "issues": [] },
-        { "step": "start_offered", "offered": true }
+        { "step": "type", "field": "request", "text": "Tidy the docs" },
+        { "step": "commit", "field": "request" },
+        { "step": "preflight_sent", "workflow": "tidy", "mode": "readiness", "request": "Tidy the docs", "inputs": {} },
+        { "step": "start" },
+        { "step": "start_sent", "workflow": "tidy", "request": "Tidy the docs", "inputs": {} },
+        { "step": "run_started" }
       ]
     },
     {

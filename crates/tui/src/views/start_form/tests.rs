@@ -542,7 +542,6 @@ impl<'a> Driver<'a> {
                 }
             }
             Step::Start {} => {
-                assert!(!self.typing(), "{case}: still typing");
                 let before = self.sent.len();
                 self.app.notice = None;
                 let quiet = self.paint().subtitle;
