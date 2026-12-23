@@ -111,9 +111,9 @@ On a local macOS or Linux worktree, open a login shell with **Ctrl+backtick** or
 
 Choose **New run** or press **Cmd+N** or **Ctrl+N**. If you use workspaces, choose the workspace and target project first. The form loads that project's workflows and checks readiness there. Choose a workflow or type its name. Required inputs show directly below **Request**, and optional ones group under **Workflow Inputs**, which you can show or hide.
 
-For workflows with agent steps, **Provider** shows which configured runner each step uses. A runner pairs a provider with a model. **Automatic** leaves the model choice to the provider. Check the fallback order and any recent trouble before launching.
+For workflows with agent steps, **Runner** shows which runner each step uses. Check the provider, model, reasoning effort, and fallback order under the runner name. **Automatic** leaves the model choice to the provider.
 
-- Use **Choose provider** for one step. For several steps, use **Change eligible steps** to select a runner for the group or **Review steps** to change individual steps. Locked steps explain why their runners stay fixed.
+- Use **Choose runner** for one step. For several steps, use **Change eligible steps** to select a runner for the group or **Review steps** to change individual steps. Search a long list by runner, provider, or model. Locked steps explain why their runners stay fixed.
 - Changes apply to this run only. **Use workflow defaults** removes the selection. Each change runs a fresh readiness check. When an administrator adds a missing runner through **Configure runners**, **Back to New run** restores the request and checks the saved configuration.
 - The setup check shows how the provider launches on the daemon. **Test with tokens** asks for confirmation before sending one turn, which may cost money. Neither check guarantees remaining credits or model quota.
 
@@ -133,10 +133,16 @@ Choose **Check readiness** before launch and **Check again** after resolving a r
 
 Open **Settings** with **Cmd+,** or **Ctrl+,**. **Project** follows the project in New run. **Person** applies to the local host. A remote server keeps personal configuration private. **Organization** shows the policy in read-only mode. Editing requires administrator access.
 
-1. Find a setting by name or choose a section. Inherited values come from outside the selected layer. Use **Reset** to remove an override.
-2. Pick a value or choose **Edit**. Under **Runners**, choose **Add runner**, give it a name and select a provider. Type a model or leave it blank for automatic selection. Enter fallback runner names one per line, in order.
-3. **Apply to draft** keeps the change in the editor. **Other** shows additional properties in the file. **Advanced YAML** opens the same draft for direct edits or repairs. Return to **Fields** to see the result.
+1. Find a setting by name or choose a section. With a scope tab focused, use the left and right arrows to switch layers. Unapplied fields stay with their project and scope.
+2. Pick a value or choose **Edit**. Check the inherited value, the effective result, and any restrictions the daemon reports. **Reset** or **Inherit** removes an override. Clearing a number keeps the editor open. For a time or size, type an amount and choose a unit, or enter the full value such as `1h 30m` or `16MiB`.
+3. Choose **Apply to draft** to keep a field edit. **Other** shows additional properties in the file. **Advanced YAML** opens the same draft for direct edits or repairs. Return to **Fields** to see the result.
 4. **Review changes** compares the draft with the saved layer. **Save** validates the source and checks its revision. If another writer changes the file, the draft stays available. Copy any edits you need before discarding the draft and reloading.
+
+Under **Runners**, choose **Add runner** or edit an existing runner. Select a provider, then choose **Automatic**, pick a suggested model, or enter a model ID. If you change the provider, review the pinned model and choose an effort the provider supports. **Provider default** clears the effort. Custom ACP providers accept their own effort names.
+
+Under **Fallback order**, find a runner or provider and select it to add it. Use **Up**, **Down**, and **Remove** to change the order. You can also enter a name and choose **Add name**. Check unverified references before launch. A runner takes precedence over a provider with the same name.
+
+Under **Commands**, enter a script with its line breaks. Select an environment and add secret names only. To run a command as a guard, add its name under **Guards**. For a provider or local MCP server, enter the executable separately and use **Add argument** once for each argument, including arguments that contain spaces. A provider's override executable takes precedence over its CLI or ACP program.
 
 ### Edit workflows
 

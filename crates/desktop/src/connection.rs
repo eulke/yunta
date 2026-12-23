@@ -5216,6 +5216,7 @@ impl DaemonConnection {
                             ) {
                                 if local.source == remote.source && local.values == remote.values {
                                     local.fields = remote.fields;
+                                    local.catalog = remote.catalog;
                                     editor.preview_error = None;
                                 }
                             }

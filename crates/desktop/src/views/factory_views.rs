@@ -3460,6 +3460,34 @@ impl FactoryWorkspaceView {
             .into_any_element()
     }
 
+    fn select_settings_scope(&mut self, sc: ConfigScope, cx: &mut Context<Self>) {
+        self.disarm_destructive();
+        self.settings.switch_scope(cx);
+        let needs_load = !self.store.read(cx).config_editors.contains_key(&sc);
+        self.store.update(cx, |s, cx| {
+            s.active_settings_scope = sc;
+            cx.notify();
+        });
+        if needs_load {
+            self.connection
+                .update(cx, |c, cx| c.load_config_scope(sc, cx));
+        } else if sc == ConfigScope::Project {
+            let should_preview = {
+                let s = self.store.read(cx);
+                s.is_admin()
+                    && s.init_preview.is_none()
+                    && s.maintenance_reason.is_none()
+                    && s.config_editors
+                        .get(&ConfigScope::Project)
+                        .is_some_and(|e| e.revision.is_none())
+            };
+            if should_preview {
+                self.connection
+                    .update(cx, |c, cx| c.preview_project_init(cx));
+            }
+        }
+    }
+
     fn render_settings(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
         let (
             scope,
@@ -3513,6 +3541,26 @@ impl FactoryWorkspaceView {
                     .flex_row()
                     .flex_wrap()
                     .gap(theme.space(surco_tokens::Space::Sm))
+                    .id("settings-scopes")
+                    .role(gpui::Role::TabList)
+                    .aria_label("Settings scope")
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        let all = ConfigScope::ALL;
+                        let Some(index) = all.iter().position(|sc| *sc == scope) else {
+                            return;
+                        };
+                        let next = match event.keystroke.key.as_str() {
+                            "left" => (index + all.len() - 1) % all.len(),
+                            "right" => (index + 1) % all.len(),
+                            "home" => 0,
+                            "end" => all.len() - 1,
+                            _ => return,
+                        };
+                        if let Some(&sc) = all.get(next) {
+                            this.select_settings_scope(sc, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
                     .children(ConfigScope::ALL.into_iter().map(|sc| {
                         let active = sc == scope;
                         let suffix = if sc == ConfigScope::Organization {
@@ -3533,6 +3581,14 @@ impl FactoryWorkspaceView {
                                 "settings-scope-{}",
                                 sc.api_scope()
                             )))
+                            .debug_selector(move || format!("settings-scope-{}", sc.api_scope()))
+                            .role(gpui::Role::Tab)
+                            .aria_label(sc.label())
+                            .aria_selected(active)
+                            .when(active, |b| {
+                                b.track_focus(&self.settings.scope_focus)
+                                    .focus_visible(|style| style.border_color(theme.border_focus()))
+                            })
                             .cursor_pointer()
                             .px(theme.space(surco_tokens::Space::Sm))
                             .py(theme.space(surco_tokens::Space::Xs))
@@ -3551,33 +3607,9 @@ impl FactoryWorkspaceView {
                             .text_size(theme.scaled(12.0))
                             .text_color(theme.ink_primary())
                             .child(SharedString::from(format!("{}{suffix}", sc.label())))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.disarm_destructive();
-                                this.settings.switch_scope(cx);
-                                let needs_load =
-                                    !this.store.read(cx).config_editors.contains_key(&sc);
-                                this.store.update(cx, |s, cx| {
-                                    s.active_settings_scope = sc;
-                                    cx.notify();
-                                });
-                                if needs_load {
-                                    this.connection
-                                        .update(cx, |c, cx| c.load_config_scope(sc, cx));
-                                } else if sc == ConfigScope::Project {
-                                    let should_preview = {
-                                        let s = this.store.read(cx);
-                                        s.is_admin()
-                                            && s.init_preview.is_none()
-                                            && s.maintenance_reason.is_none()
-                                            && s.config_editors
-                                                .get(&ConfigScope::Project)
-                                                .is_some_and(|e| e.revision.is_none())
-                                    };
-                                    if should_preview {
-                                        this.connection
-                                            .update(cx, |c, cx| c.preview_project_init(cx));
-                                    }
-                                }
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.settings.scope_focus.focus(window, cx);
+                                this.select_settings_scope(sc, cx);
                             }))
                     })),
             )
@@ -5383,6 +5415,30 @@ impl Render for FactoryWorkspaceView {
         div()
             .id("factory-workspace-view-root")
             .track_focus(&self.focus)
+            .when(
+                matches!(
+                    self.active_section,
+                    FactorySection::Settings | FactorySection::StartRun
+                ),
+                |root| {
+                    root.tab_group()
+                        .on_key_down(|event: &KeyDownEvent, window, cx| {
+                            let stroke = &event.keystroke;
+                            if stroke.key == "tab"
+                                && !stroke.modifiers.platform
+                                && !stroke.modifiers.control
+                                && !stroke.modifiers.alt
+                            {
+                                if stroke.modifiers.shift {
+                                    window.focus_prev(cx);
+                                } else {
+                                    window.focus_next(cx);
+                                }
+                                cx.stop_propagation();
+                            }
+                        })
+                },
+            )
             .flex_1()
             .flex()
             .flex_col()
@@ -5906,9 +5962,13 @@ pub(crate) fn small_btn(
         } else {
             theme.ink_disabled()
         })
+        .role(gpui::Role::Button)
+        .aria_label(label.to_string())
         .child(SharedString::from(label.to_string()));
     if enabled {
         btn = btn
+            .tab_index(0)
+            .focus_visible(|b| b.border_1().border_color(theme.border_focus()))
             .cursor_pointer()
             .hover(|st| st.bg(theme.control_highlight()))
             .on_click(on_click);
@@ -5940,9 +6000,13 @@ pub(super) fn primary_btn(
         } else {
             theme.ink_disabled()
         })
+        .role(gpui::Role::Button)
+        .aria_label(label.to_string())
         .child(SharedString::from(label.to_string()));
     if enabled {
         btn = btn
+            .tab_index(0)
+            .focus_visible(|b| b.border_1().border_color(theme.border_focus()))
             .cursor_pointer()
             .hover(|st| st.bg(theme.control_primary_highlight()))
             .on_click(on_click);

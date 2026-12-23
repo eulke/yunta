@@ -26,6 +26,7 @@ pub(super) struct LaunchOptions {
     context: Option<(StartDestination, String)>,
     steps: bool,
     picker: Option<Target>,
+    search: Option<Entity<TextInput>>,
     confirm_turn: Option<String>,
 }
 
@@ -51,17 +52,20 @@ impl LaunchOptions {
     }
 }
 
-fn binding(r: &ExecutionRunner) -> String {
+fn runner_description(r: &ExecutionRunner) -> String {
     let mut text = format!(
-        "{} · {}  ({})",
+        "{} · {}",
         r.provider,
-        r.model.as_deref().unwrap_or("Automatic"),
-        r.name
+        r.model.as_deref().unwrap_or("Automatic")
     );
     if let Some(effort) = &r.effort {
         text.push_str(&format!(" · {effort} effort"));
     }
     text
+}
+
+fn binding(r: &ExecutionRunner) -> String {
+    format!("{} · {}", r.name, runner_description(r))
 }
 
 fn row(t: &DesktopTheme) -> gpui::Div {
@@ -84,7 +88,7 @@ fn col(t: &DesktopTheme) -> gpui::Div {
 }
 
 fn runner_details(r: &ExecutionRunner, plan: &ExecutionPlan, t: &DesktopTheme) -> gpui::Div {
-    let mut details = col(t);
+    let mut details = col(t).child(div().text_color(t.ink_body()).child(runner_description(r)));
     if !r.fallback.is_empty() {
         let fallback = r
             .fallback
@@ -141,9 +145,10 @@ impl FactoryWorkspaceView {
             runner.map_or("*", |r| r.name.as_str())
         );
         let name = runner.map(|r| r.name.clone());
-        let label = runner
-            .map(binding)
-            .unwrap_or_else(|| "Use workflow defaults".into());
+        let label = name
+            .as_deref()
+            .unwrap_or("Use workflow defaults")
+            .to_string();
         small_btn(
             &id,
             &label,
@@ -161,6 +166,7 @@ impl FactoryWorkspaceView {
                 cx.notify();
             }),
         )
+        .when_some(runner, |btn, r| btn.aria_description(runner_description(r)))
         .debug_selector(move || id.clone())
     }
 
@@ -176,21 +182,40 @@ impl FactoryWorkspaceView {
         let open = self.execution.picker.as_ref() == Some(&target);
         let label = match (&target, open) {
             (_, true) => "Close choices",
-            (Target::All, _) if plan.steps.len() == 1 => "Choose provider",
+            (Target::All, _) if plan.steps.len() == 1 => "Choose runner",
             (Target::All, _) => "Change eligible steps",
-            (Target::Step(_), _) => "Change",
+            (Target::Step(_), _) => "Change runner",
         };
         let select = target.clone();
+        let searchable = plan.choices.len() > 5;
+        let theme = *t;
         let mut buttons = row(t).child(
             small_btn(
                 &id,
                 label,
                 true,
                 t,
-                cx.listener(move |this, event, _, cx| {
+                cx.listener(move |this, event, window, cx| {
                     if !open {
                         this.reveal_launch_options(event);
                     }
+                    this.execution.search = if !open && searchable {
+                        let search = cx.new(|cx| {
+                            TextInput::new("Find a runner, provider or model", false, theme, cx)
+                                .into_form_field("Find a runner, provider or model")
+                        });
+                        cx.subscribe(&search, |this, _, event, cx| {
+                            if matches!(event, TextInputEvent::Cancelled) {
+                                this.execution.picker = None;
+                            }
+                            cx.notify();
+                        })
+                        .detach();
+                        search.focus_handle(cx).focus(window, cx);
+                        Some(search)
+                    } else {
+                        None
+                    };
                     this.execution.picker = (!open).then(|| select.clone());
                     this.execution.confirm_turn = None;
                     cx.notify();
@@ -206,7 +231,21 @@ impl FactoryWorkspaceView {
         }
         let mut choices = col(t).child(buttons);
         if open {
+            let mut query = String::new();
+            if let Some(search) = &self.execution.search {
+                query = search.read(cx).text().trim().to_lowercase();
+                choices = choices.child(
+                    div()
+                        .debug_selector(|| "start-runner-search".into())
+                        .child(search.clone()),
+                );
+            }
+            let mut found = false;
             for r in &plan.choices {
+                if !query.is_empty() && !binding(r).to_lowercase().contains(&query) {
+                    continue;
+                }
+                found = true;
                 choices = choices.child(
                     col(t)
                         .pl(t.space(Space::Sm))
@@ -221,6 +260,9 @@ impl FactoryWorkspaceView {
                         )))
                         .child(runner_details(r, plan, t)),
                 );
+            }
+            if !found {
+                choices = choices.child("No matching runners.");
             }
         }
         choices
@@ -321,7 +363,7 @@ impl FactoryWorkspaceView {
             return None;
         }
         let mut heading = row(t)
-            .child(super::super::components::heading("Provider", 14., t))
+            .child(super::super::components::heading("Runner", 14., t))
             .child(div().text_color(t.ink_muted()).child(if custom {
                 if asked.runners.len() == 1 {
                     "This run only".into()
@@ -343,7 +385,7 @@ impl FactoryWorkspaceView {
             return Some(panel.child(if s.start_run_preflight_loading {
                 "Checking choices…"
             } else {
-                "No provider plan available. Recheck or restore the workflow defaults."
+                "No runner plan available. Recheck or restore the workflow defaults."
             }));
         };
         let checked = s.start_form_takes_edits() && s.start_run_asked.as_ref() == Some(&asked);
@@ -372,7 +414,12 @@ impl FactoryWorkspaceView {
                     .child(
                         div()
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .child(step.path.clone()),
+                            .child(step.path.clone())
+                            .child(if asked.runners.contains_key(&step.path) {
+                                " · This run only"
+                            } else {
+                                " · Workflow default"
+                            }),
                     )
                     .child(
                         names
@@ -421,14 +468,11 @@ impl FactoryWorkspaceView {
                             .child(
                                 div()
                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                    .child(binding(r)),
+                                    .child(r.name.clone()),
                             )
                             .child(div().text_color(t.ink_muted()).child(used)),
                     )
-                    .when(
-                        !r.fallback.is_empty() || r.warning.is_some() || r.blocked.is_some(),
-                        |el| el.child(runner_details(r, plan, t)),
-                    );
+                    .child(runner_details(r, plan, t));
             } else {
                 panel = panel.child(
                     div()

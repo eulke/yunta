@@ -2,8 +2,13 @@
 //! input until Apply. Only a validated patch enters the shared YAML draft.
 //! The daemon supplies effective values for display and owns the checked save.
 
+mod choices;
+mod controls;
+mod editor;
+
 use super::*;
 use crate::workspace::ConfigScopeEditorState;
+use choices::*;
 use serde_json::Value;
 use yunta_domain::config::KnownCli;
 use yunta_domain::settings::{ConfigEdit, ConfigField, ConfigForm};
@@ -17,6 +22,7 @@ fn layer(s: &DesktopStore) -> Layer {
 
 pub(super) struct Panel {
     search: Entity<TextInput>,
+    pub(super) scope_focus: FocusHandle,
     section: String,
     pub(super) advanced: bool,
     pending: BTreeMap<Layer, Editor>,
@@ -25,7 +31,10 @@ pub(super) struct Panel {
 
 impl Panel {
     pub(super) fn new(theme: DesktopTheme, cx: &mut Context<FactoryWorkspaceView>) -> Self {
-        let search = cx.new(|cx| TextInput::new("Find a setting or runner", false, theme, cx));
+        let search = cx.new(|cx| {
+            TextInput::new("Find a setting or runner", false, theme, cx)
+                .into_form_field("Find a setting or runner")
+        });
         cx.subscribe(&search, |_, field, event, cx| {
             if matches!(event, TextInputEvent::Cancelled) {
                 field.update(cx, |i, cx| i.clear(cx));
@@ -35,6 +44,7 @@ impl Panel {
         .detach();
         Self {
             search,
+            scope_focus: cx.focus_handle().tab_stop(true),
             section: "General".into(),
             advanced: false,
             pending: BTreeMap::new(),
@@ -56,10 +66,12 @@ impl Panel {
         self.search.update(cx, |i, _| i.set_theme(t));
         if let Some(editor) = self.pending.get(&key) {
             for field in &editor.fields {
-                field.input.update(cx, |i, _| {
-                    i.set_theme(t);
-                    i.set_disabled(disabled, None);
-                });
+                for input in std::iter::once(&field.input).chain(&field.arguments) {
+                    input.update(cx, |i, _| {
+                        i.set_theme(t);
+                        i.set_disabled(disabled, None);
+                    });
+                }
             }
         }
     }
@@ -96,6 +108,9 @@ fn as_text(value: &Value) -> String {
 enum Kind {
     Text,
     Number,
+    Script,
+    Program,
+    Reference(Reference),
     List,
     Toggle,
     Choice,
@@ -104,9 +119,13 @@ enum Kind {
 
 impl Kind {
     fn of(field: &ConfigField) -> Self {
+        if field.path == ["guards"] {
+            return Self::Reference(Reference::Guard);
+        }
         match field.kind.as_str() {
             "number" => Self::Number,
             "toggle" => Self::Toggle,
+            "list" if field.path.last().is_some_and(|key| key == "exec") => Self::Program,
             "list" => Self::List,
             "select" => Self::Choice,
             "json" => Self::Json,
@@ -116,6 +135,9 @@ impl Kind {
 
     fn parse(self, raw: &str) -> Result<Value, String> {
         match self {
+            Self::Number if !raw.trim().bytes().all(|b| b.is_ascii_digit()) => {
+                Err("Enter a nonnegative whole number.".into())
+            }
             Self::Number => raw
                 .trim()
                 .parse::<u64>()
@@ -156,21 +178,30 @@ impl Record {
         match self {
             Self::Runner => &[
                 ("provider", "Provider", Kind::Text),
-                ("model", "Model (leave blank for automatic)", Kind::Text),
+                ("model", "Model", Kind::Text),
                 ("effort", "Reasoning effort", Kind::Text),
-                ("fallback", "Fallback runners, in order", Kind::List),
+                (
+                    "fallback",
+                    "Fallback order",
+                    Kind::Reference(Reference::Fallback),
+                ),
             ],
             Self::Command => &[
-                ("cmd", "Command", Kind::Text),
+                ("cmd", "Command", Kind::Script),
+                ("environment", "Environment", Kind::Text),
                 ("network", "Network hosts", Kind::List),
-                ("secrets", "Secret names", Kind::List),
+                (
+                    "secrets",
+                    "Secret names",
+                    Kind::Reference(Reference::Secret),
+                ),
                 ("repeatable", "Repeatable", Kind::Toggle),
                 ("flake_sensitive", "Sensitive to flaky tests", Kind::Toggle),
             ],
             Self::Provider => &[
-                ("cli", "CLI (leave blank for ACP)", Kind::Text),
-                ("acp", "ACP command and arguments", Kind::List),
-                ("command", "Custom command and arguments", Kind::List),
+                ("cli", "Launch with", Kind::Choice),
+                ("acp", "ACP executable", Kind::Program),
+                ("command", "Override executable (optional)", Kind::Program),
                 ("hosts", "Network hosts", Kind::List),
             ],
             Self::Mcp => &[
@@ -179,9 +210,13 @@ impl Record {
                     "Server URL (leave blank for a local command)",
                     Kind::Text,
                 ),
-                ("command", "Local command and arguments", Kind::List),
+                ("command", "Local executable", Kind::Program),
                 ("hosts", "Network hosts", Kind::List),
-                ("secrets", "Secret names", Kind::List),
+                (
+                    "secrets",
+                    "Secret names",
+                    Kind::Reference(Reference::Secret),
+                ),
             ],
         }
     }
@@ -196,7 +231,7 @@ const RECORDS: [Record; 4] = [
 
 #[derive(Clone)]
 enum Editing {
-    Single(ConfigField),
+    Single(Box<ConfigField>),
     Record(Record, Option<String>),
 }
 
@@ -205,7 +240,9 @@ struct Field {
     label: String,
     input: Entity<TextInput>,
     kind: Kind,
-    original: String,
+    original: Option<Value>,
+    names: Vec<String>,
+    arguments: Vec<Entity<TextInput>>,
 }
 
 struct Editor {
@@ -213,80 +250,7 @@ struct Editor {
     source: String,
     editing: Editing,
     fields: Vec<Field>,
-}
-
-impl Editor {
-    fn changes(&self, form: &ConfigForm, cx: &App) -> Result<Vec<ConfigEdit>, String> {
-        if form.source != self.source {
-            return Err(
-                "This draft has newer changes. Copy your input before reopening the field.".into(),
-            );
-        }
-        let mut edits = Vec::new();
-        let first = self.fields.first().ok_or("Choose a field to edit.")?;
-        if let Editing::Single(field) = &self.editing {
-            let text = first.input.read(cx).text();
-            let value = first.kind.parse(text)?;
-            if Some(&value) != value_at(&form.values, &field.path) {
-                edits.push(ConfigEdit::Set {
-                    path: field.path.clone(),
-                    value,
-                });
-            }
-            return Ok(edits);
-        }
-        let Editing::Record(record, existing) = &self.editing else {
-            unreachable!()
-        };
-        let (_, group, label) = record.id();
-        let name = existing
-            .as_deref()
-            .unwrap_or_else(|| first.input.read(cx).text().trim());
-        if name.is_empty() {
-            return Err(format!("Enter a name for this {label}."));
-        }
-        let mut path = vec![group.to_string(), name.to_string()];
-        let old = value_at(&form.values, &path);
-        if existing.is_none() && old.is_some() {
-            return Err(format!("A {label} named {name} already exists."));
-        }
-        let mut new = serde_json::Map::new();
-        for field in self.fields.iter().filter(|field| field.key != "name") {
-            let raw = field.input.read(cx).text();
-            let changed = field.original != raw;
-            let direct = old.is_none_or(Value::is_string);
-            if !changed && !direct {
-                continue;
-            }
-            if direct {
-                if !raw.is_empty() {
-                    new.insert(field.key.clone(), field.kind.parse(raw)?);
-                }
-            } else {
-                path.push(field.key.clone());
-                if raw.is_empty() {
-                    edits.push(ConfigEdit::Unset { path: path.clone() });
-                } else {
-                    edits.push(ConfigEdit::Set {
-                        path: path.clone(),
-                        value: field.kind.parse(raw)?,
-                    });
-                }
-                path.pop();
-            }
-        }
-        if old.is_none_or(Value::is_string) {
-            let value = if old.is_some() && new.len() == 1 && new.contains_key("cmd") {
-                new.remove("cmd").unwrap_or_default()
-            } else {
-                Value::Object(new)
-            };
-            if old != Some(&value) {
-                edits.push(ConfigEdit::Set { path, value });
-            }
-        }
-        Ok(edits)
-    }
+    model_provider: String,
 }
 
 fn row(t: &DesktopTheme) -> gpui::Div {
@@ -321,7 +285,12 @@ fn selected(
     selected: bool,
     t: &DesktopTheme,
 ) -> gpui::Stateful<gpui::Div> {
-    btn.when(selected, |b| {
+    btn.aria_toggled(if selected {
+        gpui::Toggled::True
+    } else {
+        gpui::Toggled::False
+    })
+    .when(selected, |b| {
         b.bg(t.control_selected())
             .border_color(t.control_selected_border())
             .text_color(t.ink_primary())
@@ -378,9 +347,7 @@ impl FactoryWorkspaceView {
         let mut specs = Vec::new();
         let title = match &editing {
             Editing::Single(field) => {
-                let initial = value_at(&form.values, &field.path)
-                    .map(as_text)
-                    .unwrap_or_default();
+                let initial = value_at(&form.values, &field.path).cloned();
                 specs.push((
                     "value".into(),
                     field.label.clone(),
@@ -395,7 +362,7 @@ impl FactoryWorkspaceView {
                     .as_ref()
                     .and_then(|name| form.values.get(group)?.get(name));
                 if name.is_none() {
-                    specs.push(("name".into(), "Name".into(), Kind::Text, String::new()));
+                    specs.push(("name".into(), "Name".into(), Kind::Text, None));
                 }
                 for (field, label, kind) in record.fields() {
                     let initial = old
@@ -406,8 +373,7 @@ impl FactoryWorkspaceView {
                                 v.get(*field)
                             }
                         })
-                        .map(as_text)
-                        .unwrap_or_default();
+                        .cloned();
                     specs.push(((*field).to_string(), (*label).to_string(), *kind, initial));
                 }
                 match name {
@@ -418,49 +384,56 @@ impl FactoryWorkspaceView {
         };
         let mut fields = Vec::new();
         for (id, label, kind, original) in specs {
-            let multi = matches!(kind, Kind::List | Kind::Json) || original.contains('\n');
-            let input = cx.new(|cx| {
-                let mut input = TextInput::new(
-                    if kind == Kind::List {
-                        "One item per line"
-                    } else {
-                        &label
-                    },
-                    multi,
-                    theme,
-                    cx,
-                )
-                .with_submit_on_enter(!multi);
-                input.reset_text(original.clone(), cx);
-                input
-            });
-            let layer_key = key.clone();
-            cx.subscribe(&input, move |this, _, event, cx| {
-                if layer(this.store.read(cx)) != layer_key
-                    || this.active_section != FactorySection::Settings
-                {
-                    return;
+            let mut names = Vec::new();
+            let mut arguments = Vec::new();
+            let mut items = original
+                .as_ref()
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str);
+            let initial = match kind {
+                Kind::Reference(_) => {
+                    names.extend(items.map(String::from));
+                    String::new()
                 }
-                match event {
-                    TextInputEvent::Submitted(_) => this.apply_setting(cx),
-                    TextInputEvent::Cancelled => this.cancel_setting(cx),
-                    TextInputEvent::Changed(_) => {
-                        this.settings.error = None;
-                        cx.notify();
+                Kind::Program => {
+                    let executable = items.next().unwrap_or_default().to_string();
+                    for argument in items {
+                        arguments.push(Self::field_input(
+                            "argument",
+                            "Argument",
+                            Kind::Text,
+                            argument.to_string(),
+                            key.clone(),
+                            theme,
+                            cx,
+                        ));
                     }
-                    TextInputEvent::Left(_) => {}
+                    executable
                 }
-            })
-            .detach();
+                _ => original.as_ref().map(as_text).unwrap_or_default(),
+            };
+            let input = Self::field_input(&id, &label, kind, initial, key.clone(), theme, cx);
             fields.push(Field {
                 key: id,
                 label,
                 input,
                 kind,
                 original,
+                names,
+                arguments,
             });
         }
-        if let Some(first) = fields.first() {
+        let model_provider = fields
+            .iter()
+            .find(|field| field.key == "provider")
+            .map(|f| f.text(cx).to_string())
+            .unwrap_or_default();
+        if let Some(first) = fields.iter().find(|f| {
+            !matches!(f.kind, Kind::Choice | Kind::Toggle)
+                && (f.key != "acp" || f.original.is_some())
+        }) {
             window.focus(&first.input.focus_handle(cx), cx);
         }
         self.disarm_destructive();
@@ -471,6 +444,7 @@ impl FactoryWorkspaceView {
                 source,
                 editing,
                 fields,
+                model_provider,
             },
         );
         self.settings.error = None;
@@ -514,6 +488,10 @@ impl FactoryWorkspaceView {
         if !s.can_edit_config(scope) || ed.read_only || ed.saving {
             return;
         }
+        if edits.is_empty() {
+            self.cancel_setting(cx);
+            return;
+        }
         match scope.form(&ed.draft_source, &edits) {
             Ok(next) => {
                 self.disarm_destructive();
@@ -531,126 +509,6 @@ impl FactoryWorkspaceView {
                 cx.notify();
             }
         }
-    }
-
-    fn settings_editor(
-        &self,
-        editor: &Editor,
-        form: &ConfigForm,
-        editable: bool,
-        t: &DesktopTheme,
-        cx: &Context<Self>,
-    ) -> gpui::Div {
-        let s = self.store.read(cx);
-        let mut body = col(t)
-            .child(super::super::components::heading(
-                editor.title.clone(),
-                16.,
-                t,
-            ))
-            .child(hint("Apply updates the draft. Save writes the layer.", t));
-        let provider = editor
-            .fields
-            .iter()
-            .find(|f| f.key == "provider")
-            .map(|f| f.input.read(cx).text());
-        for field in &editor.fields {
-            let mut options = Vec::new();
-            let current = field.input.read(cx).text();
-            let mut group = col(t);
-            if !matches!(editor.editing, Editing::Single(_)) {
-                group = group.child(
-                    div()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .child(field.label.clone()),
-                );
-            }
-            if field.kind == Kind::List {
-                group = group.child(hint("One item per line", t));
-            }
-            if field.kind == Kind::Toggle {
-                options.extend(["true".into(), "false".into(), String::new()]);
-            } else {
-                let selector = format!("settings-field-{}", field.key);
-                group = group.child(
-                    div()
-                        .debug_selector(move || selector.clone())
-                        .child(field.input.clone()),
-                );
-            }
-            match field.key.as_str() {
-                "provider" | "cli" => {
-                    if field.key == "provider" {
-                        options.extend(
-                            form.values
-                                .get("providers")
-                                .and_then(Value::as_object)
-                                .into_iter()
-                                .flat_map(|m| m.keys().cloned()),
-                        );
-                        options.extend(s.providers.iter().map(|p| p.id.clone()));
-                    }
-                    options.extend(KnownCli::ALL.iter().map(|c| c.profile().id.to_string()));
-                    options.sort();
-                    options.dedup();
-                }
-                "model" => {
-                    if let Some(entry) = s
-                        .provider_models
-                        .iter()
-                        .find(|c| Some(c.provider.as_str()) == provider)
-                    {
-                        options.extend(entry.models.iter().cloned());
-                    }
-                    if options.is_empty() && !s.active_daemon.is_preview {
-                        group = group.child(row(t).child(small_btn(
-                            "settings-models",
-                            "Load available models",
-                            editable,
-                            t,
-                            cx.listener(|this, _, _, cx| {
-                                this.connection.update(cx, |c, cx| c.load_providers(cx))
-                            }),
-                        )));
-                    }
-                }
-                _ => {}
-            }
-            if !options.is_empty() {
-                let mut choices = row(t);
-                for (idx, value) in options.into_iter().enumerate() {
-                    let id = format!("settings-choice-{}-{idx}", field.key);
-                    let chosen = value == current;
-                    let label = match value.as_str() {
-                        "true" => "On",
-                        "false" => "Off",
-                        "" => "Inherit",
-                        _ => &value,
-                    }
-                    .to_string();
-                    let input = field.input.clone();
-                    let btn = small_btn(
-                        &id,
-                        &label,
-                        editable,
-                        t,
-                        cx.listener(move |this, _, _, cx| {
-                            input.update(cx, |i, cx| i.set_text(value.clone(), cx));
-                            this.settings.error = None;
-                            cx.notify();
-                        }),
-                    )
-                    .debug_selector(move || id.clone());
-                    choices = choices.child(selected(btn, chosen, t));
-                }
-                group = group.child(choices);
-            }
-            body = body.child(group);
-        }
-        if let Some(message) = &self.settings.error {
-            body = body.child(div().text_color(t.tone_danger_fg()).child(message.clone()));
-        }
-        body
     }
 
     pub(super) fn settings_edit_actions(
@@ -721,45 +579,51 @@ impl FactoryWorkspaceView {
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .child(field.label.clone()),
         );
-        let effective = field
-            .effective
-            .as_ref()
-            .filter(|resolved| value.is_none_or(|v| as_text(v) != **resolved));
-        if value.is_none() || effective.is_some() {
-            let status = match (value, effective.map(String::as_str)) {
-                (None, Some("")) => "Inherited · empty".into(),
-                (None, Some(v)) => format!("Inherited · {v}"),
-                (None, None) => "Inherited".into(),
-                (Some(_), Some(v)) => format!("Effective · {v}"),
-                _ => String::new(),
-            };
+        let rules = field.rules.as_ref();
+        let inherited = rules.and_then(|r| r.inherited.as_deref());
+        let origin = rules.and_then(|r| r.origin.as_deref());
+        let effective = field.effective.as_deref();
+        if value.is_none() {
+            let mut status = origin.map_or_else(
+                || "Inherited".into(),
+                |from| format!("Inherited from {from}"),
+            );
+            if let Some(v) = inherited.or(effective) {
+                status.push_str(&format!(" · {}", format_choice(field, v)));
+            }
             title = title.child(hint(status, t));
+        } else if let Some(raw) = inherited {
+            let source = origin.unwrap_or("Inherited");
+            title = title.child(hint(format!("{source} · {}", format_choice(field, raw)), t));
         }
-        let mut line = col(t)
+        if let Some(resolved) = effective {
+            if value.is_some_and(|v| !matches_effective(field, v, resolved))
+                || (value.is_none() && inherited.is_some_and(|v| v != resolved))
+            {
+                let label = if resolved.is_empty() && field.path == ["env", "pass"] {
+                    "No environment variables pass through".to_string()
+                } else {
+                    format!("Effective · {}", format_choice(field, resolved))
+                };
+                title = title.child(hint(label, t).text_color(t.tone_warning_fg()));
+            }
+        }
+        let line = col(t)
             .flex_initial()
             .flex_grow(1.)
             .flex_basis(t.scaled(260.))
             .gap(t.space(Space::Xxs))
-            .child(title);
-        if !field.description.is_empty() {
-            line = line.child(hint(field.description.clone(), t));
-        }
+            .child(title)
+            .children(guidance(field).into_iter().map(|text| hint(text, t)));
         let mut controls = row(t);
-        let mut options = Vec::new();
         let kind = Kind::of(field);
-        if editable && kind == Kind::Toggle {
-            options.extend([
-                ("On".to_string(), Value::Bool(true)),
-                ("Off".to_string(), Value::Bool(false)),
-            ]);
-        } else if editable && kind == Kind::Choice {
-            options.extend(
-                field
-                    .options
-                    .iter()
-                    .map(|o| (o.replace('_', " "), Value::String(o.clone()))),
-            );
-        }
+        let options = if !editable {
+            Vec::new()
+        } else if kind == Kind::Toggle {
+            vec!["true".to_string(), "false".to_string()]
+        } else {
+            field.options.clone()
+        };
         if options.is_empty() {
             if let Some(value) = value {
                 let display = if field
@@ -788,21 +652,29 @@ impl FactoryWorkspaceView {
                         true,
                         t,
                         cx.listener(move |this, _, window, cx| {
-                            this.begin_edit(Editing::Single(spec.clone()), window, cx)
+                            this.begin_edit(Editing::Single(Box::new(spec.clone())), window, cx)
                         }),
                     )
                     .debug_selector(move || id.clone()),
                 );
             }
         } else {
-            for (label, choice) in options {
+            if let Some(current) = value.filter(|v| !options.contains(&as_text(v))) {
+                controls = controls.child(hint(format!("Set here · {}", as_text(current)), t));
+            }
+            for option in options {
                 let path = field.path.clone();
-                let id = format!("settings-set-{key}-{label}");
+                let label = format_choice(field, &option);
+                let id = format!("settings-set-{key}-{option}");
+                let Ok(choice) = kind.parse(&option) else {
+                    continue;
+                };
                 let active = value == Some(&choice);
+                let reason = rules.and_then(|r| r.blocked.get(&option));
                 let button = small_btn(
                     &id,
                     &label,
-                    true,
+                    reason.is_none(),
                     t,
                     cx.listener(move |this, _, _, cx| {
                         this.patch_settings(
@@ -814,12 +686,35 @@ impl FactoryWorkspaceView {
                         );
                     }),
                 )
+                .aria_label(format!("{} · {label}", field.label))
+                .when_some(reason, |btn, message| btn.aria_description(message.clone()))
                 .debug_selector(move || id.clone());
                 controls = controls.child(selected(button, active, t));
             }
         }
-        if editable && value.is_some() {
-            controls = controls.child(self.reset_button(field.path.clone(), "Reset", t, cx));
+        if editable && (value.is_some() || kind == Kind::Toggle) {
+            if kind == Kind::Toggle {
+                let label = inherited.map_or_else(
+                    || "Inherit".into(),
+                    |v| format!("Inherit · {}", format_choice(field, v)),
+                );
+                let path = field.path.clone();
+                let id = format!("settings-reset-{key}");
+                let button = small_btn(
+                    &id,
+                    &label,
+                    true,
+                    t,
+                    cx.listener(move |this, _, _, cx| {
+                        this.patch_settings(vec![ConfigEdit::Unset { path: path.clone() }], cx);
+                    }),
+                )
+                .aria_label(format!("{} · {label}", field.label))
+                .debug_selector(move || id.clone());
+                controls = controls.child(selected(button, value.is_none(), t));
+            } else {
+                controls = controls.child(self.reset_button(field.path.clone(), "Reset", t, cx));
+            }
         }
         row(t)
             .border_t_1()
@@ -842,7 +737,12 @@ impl FactoryWorkspaceView {
         let (section, group, label) = record.id();
         let mut body = col(t);
         let mut shown = false;
-        let show_group = query.is_empty() || group.contains(query);
+        let show_group = query.is_empty()
+            || group.contains(query)
+            || record
+                .fields()
+                .iter()
+                .any(|(key, label, _)| key.contains(query) || label.to_lowercase().contains(query));
         let mut top = row(t).child(super::super::components::heading(section, 15., t));
         if editable && show_group {
             let id = format!("settings-add-{group}");
@@ -868,7 +768,10 @@ impl FactoryWorkspaceView {
                     get("provider"),
                     value["model"].as_str().unwrap_or("Automatic")
                 ),
-                Record::Command => value.as_str().unwrap_or_else(|| get("cmd")).to_owned(),
+                Record::Command => value["environment"]
+                    .as_str()
+                    .map(|name| format!("Environment · {name}"))
+                    .unwrap_or_default(),
                 Record::Provider => value["cli"].as_str().unwrap_or("ACP").to_owned(),
                 Record::Mcp => if value["url"].is_string() {
                     "Remote"
@@ -877,7 +780,16 @@ impl FactoryWorkspaceView {
                 }
                 .into(),
             };
-            if !show_group && !format!("{name} {summary}").to_lowercase().contains(query) {
+            let details = if matches!(record, Record::Runner) {
+                format!("{} {}", get("effort"), as_text(&value["fallback"]))
+            } else {
+                String::new()
+            };
+            if !show_group
+                && !format!("{name} {summary} {details}")
+                    .to_lowercase()
+                    .contains(query)
+            {
                 continue;
             }
             shown = true;
@@ -954,6 +866,8 @@ impl FactoryWorkspaceView {
         );
         let scroll = div()
             .id(SharedString::from(id))
+            .role(gpui::Role::TabPanel)
+            .aria_label(format!("{} settings", scope.label()))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -1024,13 +938,24 @@ impl FactoryWorkspaceView {
         if !is_policy {
             let mut tabs = row(t).gap(t.space(Space::Xxs));
             let mut sections = Vec::new();
-            for field in &form.fields {
-                if !sections.contains(&field.section.as_str()) {
-                    sections.push(field.section.as_str());
+            for section in form
+                .fields
+                .iter()
+                .take(1)
+                .map(|field| field.section.as_str())
+                .chain(RECORDS.iter().map(|record| record.id().0))
+                .chain(
+                    form.fields
+                        .iter()
+                        .skip(1)
+                        .map(|field| field.section.as_str()),
+                )
+                .chain(["Other"])
+            {
+                if !sections.contains(&section) {
+                    sections.push(section);
                 }
             }
-            sections.extend(RECORDS.iter().map(|r| r.id().0));
-            sections.push("Other");
             for section in sections {
                 let id = format!("settings-section-{section}");
                 let current = query.is_empty() && self.settings.section == section;
@@ -1067,6 +992,7 @@ impl FactoryWorkspaceView {
             body = body.child(tabs);
         }
         let mut results = 0;
+        let mut last_group = None;
         let other = if is_policy || !query.is_empty() || self.settings.section == "Other" {
             other_fields(form)
         } else {
@@ -1088,6 +1014,30 @@ impl FactoryWorkspaceView {
             .contains(&query)
             {
                 continue;
+            }
+            if query.is_empty() && field.section == "Limits" {
+                let group = match field.path.last().map(String::as_str) {
+                    Some(
+                        "weighted_tokens_per_run"
+                        | "weighted_tokens_per_session"
+                        | "downstream_tokens",
+                    ) => "Token budgets",
+                    Some(
+                        "parallel_sessions"
+                        | "parallel_runs"
+                        | "parallel_environments"
+                        | "max_concurrent_runs_per_repo",
+                    ) => "Concurrency",
+                    _ => match quantity(field) {
+                        Some(yunta_domain::settings::ConfigQuantity::Bytes) => "Storage",
+                        Some(yunta_domain::settings::ConfigQuantity::Duration) => "Timeouts",
+                        None => "Execution",
+                    },
+                };
+                if last_group != Some(group) {
+                    body = body.child(super::super::components::heading(group, 15., t));
+                    last_group = Some(group);
+                }
             }
             let value = value_at(&form.values, &field.path);
             body = body.child(self.field_row(field, value, editable, t, cx));
@@ -1140,6 +1090,13 @@ fn other_fields(form: &ConfigForm) -> Vec<ConfigField> {
         }
         let kind = match node {
             Value::Object(map) => {
+                if matches!(path.as_slice(), [group, _, key] if group == "providers" && key == "gateway")
+                    && !map.contains_key("access")
+                {
+                    path.push("access".into());
+                    visit(form, &Value::String("public".into()), path, out);
+                    path.pop();
+                }
                 for (name, child) in map {
                     path.push(name.clone());
                     visit(form, child, path, out);
@@ -1153,18 +1110,33 @@ fn other_fields(form: &ConfigForm) -> Vec<ConfigField> {
             Value::Bool(_) => "toggle",
             _ => "json",
         };
+        let (kind, options, description) = match path.as_slice() {
+            [group, _, gateway, property]
+                if group == "providers" && gateway == "gateway" && property == "access" =>
+            {
+                (
+                    "select",
+                    vec!["public".into(), "private".into()],
+                    "Public uses internet hosts. Private allows private networks and loopback.",
+                )
+            }
+            _ => (kind, Vec::new(), ""),
+        };
         out.push(ConfigField {
             path: path.clone(),
             label: path.join("  ›  "),
             kind: kind.into(),
             section: "Other".into(),
-            description: String::new(),
+            description: description.into(),
             effective: None,
+            options,
             rules: None,
-            options: Vec::new(),
         });
     }
     let mut fields = Vec::new();
     visit(form, &form.values, &mut Vec::new(), &mut fields);
     fields
 }
+
+#[cfg(test)]
+mod tests;

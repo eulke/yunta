@@ -1,0 +1,459 @@
+//! Exercise the form through GPUI with a local preview and a resolved draft.
+
+use super::*;
+use crate::{DaemonTarget, TargetDesktopTransport};
+use gpui::{TestAppContext, VisualTestContext};
+use serde_json::json;
+use std::sync::Arc;
+
+struct Settings {
+    ui: VisualTestContext,
+    store: Entity<DesktopStore>,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Settings {
+    fn open(cx: &mut TestAppContext, source: &str, prepare: impl FnOnce(&mut ConfigForm)) -> Self {
+        Self::open_layer(cx, ConfigScope::Project, source, prepare)
+    }
+
+    fn open_layer(
+        cx: &mut TestAppContext,
+        scope: ConfigScope,
+        source: &str,
+        prepare: impl FnOnce(&mut ConfigForm),
+    ) -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let preview = DaemonTarget::OfflinePreview.to_option();
+        let mut state = DesktopStore::new(preview.clone(), vec![preview], Default::default(), None);
+        state.open_factory_tab(FactorySection::Settings);
+        state.active_settings_scope = scope;
+        state.edit_config_draft(scope, source.to_string());
+        prepare(
+            state
+                .config_editors
+                .get_mut(&scope)
+                .unwrap()
+                .fields
+                .as_mut()
+                .unwrap(),
+        );
+        let store = cx.new(|_| state);
+        let connection = cx.new(|cx| {
+            DaemonConnection::new(
+                Arc::new(TargetDesktopTransport::new(DaemonTarget::OfflinePreview)),
+                runtime.handle().clone(),
+                store.clone(),
+                cx,
+            )
+        });
+        let window = cx.add_window(|_, cx| {
+            cx.bind_keys(crate::build_keybindings());
+            let mut view = FactoryWorkspaceView::new(store.clone(), connection, cx);
+            view.bind_section(FactorySection::Settings, cx);
+            view
+        });
+        let ui = VisualTestContext::from_window(window.into(), cx);
+        ui.simulate_resize(gpui::size(px(1190.), px(1110.)));
+        ui.run_until_parked();
+        Self {
+            ui,
+            store,
+            _runtime: runtime,
+        }
+    }
+
+    fn click(&mut self, id: &'static str) {
+        let bounds = self
+            .ui
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("Missing {id}"));
+        self.ui
+            .simulate_click(bounds.center(), gpui::Modifiers::none());
+        self.ui.run_until_parked();
+    }
+
+    fn enter(&mut self, id: &'static str, text: &str) {
+        self.click(id);
+        self.ui.simulate_keystrokes("home shift-end backspace");
+        if !text.is_empty() {
+            self.ui.simulate_input(text);
+        }
+        self.ui.run_until_parked();
+    }
+
+    fn draft(&self) -> ConfigForm {
+        self.store.read_with(&self.ui, |s, _| {
+            s.config_editors[&s.active_settings_scope]
+                .fields
+                .clone()
+                .unwrap()
+        })
+    }
+}
+
+/// A command is a script, including its indentation and blank lines. A blank script stays local.
+/// Reached by: `crates/desktop/src/views/text_input.rs`, `crates/desktop/src/views/factory_views/settings.rs`, `crates/domain/src/settings.rs`
+#[gpui::test]
+fn native_command_keeps_multiline_text_and_rejects_blank_input(cx: &mut TestAppContext) {
+    let mut s = Settings::open(cx, "version: 1\ncommands:\n  check: echo old\n", |_| {});
+    s.click("settings-section-Commands");
+    s.click("settings-edit-commands-check");
+    s.enter("settings-field-cmd", "   ");
+    s.click("settings-apply");
+    assert_eq!(s.draft().values["commands"]["check"], "echo old");
+    assert!(s.ui.debug_bounds("settings-save-btn").is_none());
+    s.enter("settings-field-cmd", "echo one");
+    s.ui.simulate_keystrokes("enter enter");
+    s.ui.simulate_input("  echo two ");
+    s.ui.run_until_parked();
+    s.click("settings-apply");
+    assert_eq!(
+        s.draft().values["commands"]["check"],
+        "echo one\n\n  echo two "
+    );
+}
+
+fn catalog(form: &mut ConfigForm) {
+    let resolved = json!({
+        "providers":[
+            {"id":"claude","cli":"claude","efforts":["low","high"]},
+            {"id":"codex","cli":"codex","efforts":["medium","adaptive"]},
+            {"id":"acp","cli":null,"efforts":[]}
+        ],
+        "runners":[
+            {"name":"builder","provider":"claude","model":"sonnet","effort":"high","fallback":["retired"]},
+            {"name":"reviewer","provider":"codex","model":"review-model","effort":null,"fallback":[]},
+            {"name":"claude","provider":"codex","model":null,"effort":null,"fallback":[]}
+        ],
+        "commands":["check","lint"],"environments":["ci"],"secrets":["CI_TOKEN"]
+    });
+    form.catalog = Some(serde_json::from_value(resolved).unwrap());
+}
+
+/// Changing providers leaves a pinned model and incompatible effort for explicit review.
+/// Alternatives keep their exact order, including a manual reference missing from this catalog.
+/// Reached by: `crates/desktop/src/views/factory_views/settings/controls.rs`, `crates/desktop/src/views/factory_views/settings/editor.rs`, `crates/desktop/src/views/factory_views/settings/choices.rs`
+#[gpui::test]
+fn native_runner_reviews_pins_and_orders_resolved_fallbacks(cx: &mut TestAppContext) {
+    let source = "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n    effort: high\n    fallback: [retired]\n";
+    let mut s = Settings::open(cx, source, catalog);
+    s.enter("settings-search", "reasoning effort");
+    s.click("settings-edit-runners-builder");
+    assert!(s.ui.debug_bounds("settings-field-effort").is_none());
+    assert!(s.ui.debug_bounds("settings-add-fallback-builder").is_none());
+    assert!(s.ui.debug_bounds("settings-choice-provider-3").is_none());
+    s.click("settings-choice-provider-1");
+    s.click("settings-apply");
+    assert_eq!(s.draft().source, source);
+    s.click("settings-choice-model-0");
+    s.click("settings-apply");
+    assert_eq!(s.draft().source, source);
+    s.click("settings-choice-effort-2");
+    s.click("settings-add-fallback-reviewer");
+    assert!(s
+        .ui
+        .debug_bounds("settings-add-fallback-reviewer")
+        .is_none());
+    s.click("settings-add-fallback-codex");
+    s.click("settings-fallback-Up-2");
+    s.click("settings-fallback-Down-0");
+    s.enter("settings-field-fallback", "builder");
+    s.click("settings-fallback-add");
+    s.click("settings-apply");
+    assert_eq!(s.draft().source, source);
+    s.enter("settings-field-fallback", "");
+    s.click("settings-apply");
+    assert_eq!(
+        s.draft().values["runners"]["builder"],
+        json!({
+            "provider":"codex","effort":"adaptive","fallback":["codex","retired","reviewer"]
+        })
+    );
+}
+
+/// A custom provider named acp needs no model. Bad names leave all other edits available.
+/// Reached by: `crates/desktop/src/views/factory_views/settings.rs`, `crates/desktop/src/views/factory_views/settings/editor.rs`
+#[gpui::test]
+fn native_custom_effort_stays_editable_and_add_preserves_name_errors(cx: &mut TestAppContext) {
+    let mut s = Settings::open(cx, "version: 1\n", catalog);
+    s.click("settings-section-Runners");
+    s.click("settings-add-runners");
+    s.enter("settings-field-name", "bad name");
+    s.click("settings-choice-provider-2");
+    s.enter("settings-field-effort", "thorough");
+    s.click("settings-apply");
+    assert!(s.ui.debug_bounds("settings-save-btn").is_none());
+    s.enter("settings-field-name", "integration");
+    s.click("settings-apply");
+    assert_eq!(
+        s.draft().values["runners"]["integration"],
+        json!({"provider":"acp","effort":"thorough"})
+    );
+}
+
+/// A blocked change keeps the previous setting. The alternative writes a YAML integer.
+/// Reached by: `crates/desktop/src/views/factory_views/settings.rs`, `crates/domain/src/settings.rs`
+#[gpui::test]
+fn native_adoption_choices_respect_blocked_options_and_number_types(cx: &mut TestAppContext) {
+    let mut s = Settings::open(cx, "version: 1\nadoption:\n  level: 1\n", |form| {
+        form.fields = vec![serde_json::from_value(json!({
+            "label":"Adoption","path":["adoption","level"],"section":"General","kind":"number",
+            "options":["0","1","2","3"],"description":"Review policy","effective":"1",
+            "rules":{"blocked":{"3":"Organization caps this project at 2."},"max":2}
+        }))
+        .unwrap()];
+    });
+    s.click("settings-set-adoption.level-3");
+    assert_eq!(s.draft().values["adoption"]["level"], 1);
+    s.click("settings-set-adoption.level-2");
+    assert_eq!(s.draft().values["adoption"]["level"], 2);
+}
+
+/// Guards accept inherited commands. Removing the old selection edits the array, not the command.
+/// Reached by: `crates/desktop/src/views/factory_views/settings/controls.rs`, `crates/domain/src/settings.rs`
+#[gpui::test]
+fn native_guard_references_use_catalog_commands(cx: &mut TestAppContext) {
+    let mut s = Settings::open(
+        cx,
+        "version: 1\ncommands:\n  check: cargo test\nguards: [check]\n",
+        |form| {
+            catalog(form);
+            let field = json!({
+                "label":"Guards", "path":["guards"], "section":"Commands",
+                "kind":"list", "options":[], "description":""
+            });
+            form.fields = vec![serde_json::from_value(field).unwrap()];
+        },
+    );
+    s.click("settings-section-Commands");
+    s.click("settings-edit-guards");
+    s.click("settings-add-value-lint");
+    s.click("settings-value-Remove-0");
+    s.click("settings-apply");
+    assert_eq!(s.draft().values["guards"], json!(["lint"]));
+    assert_eq!(s.draft().values["commands"]["check"], "cargo test");
+}
+
+/// Program arguments preserve spaces and empty strings as distinct argv entries.
+/// Reached by: `crates/desktop/src/views/factory_views/settings/controls.rs`, `crates/desktop/src/views/factory_views/settings/editor.rs`
+#[gpui::test]
+fn native_acp_program_preserves_argument_boundaries(cx: &mut TestAppContext) {
+    let mut s = Settings::open(cx, "version: 1\n", catalog);
+    s.click("settings-section-Providers");
+    s.click("settings-add-providers");
+    s.enter("settings-field-name", "test-agent");
+    s.enter("settings-field-acp", "demo --run");
+    s.click("settings-apply");
+    assert!(s.ui.debug_bounds("settings-save-btn").is_none());
+    s.enter("settings-field-acp", "demo");
+    s.click("settings-add-acp-argument");
+    s.ui.simulate_input("--run");
+    s.click("settings-add-acp-argument");
+    s.ui.simulate_input("one argument");
+    s.click("settings-add-acp-argument");
+    s.click("settings-apply");
+    assert_eq!(
+        s.draft().values["providers"]["test-agent"]["acp"],
+        json!(["demo", "--run", "one argument", ""])
+    );
+}
+
+/// Changing a credential helper leaves each argument intact, including the last empty one.
+/// Reached by: `crates/desktop/src/views/factory_views/settings.rs`, `crates/desktop/src/views/factory_views/settings/editor.rs`
+#[gpui::test]
+fn changing_the_helper_preserves_its_arguments(cx: &mut TestAppContext) {
+    let mut s = Settings::open_layer(
+        cx,
+        ConfigScope::Person,
+        "version: 1\nsecrets:\n  KEY: {exec: [helper, \"one\\ntwo\", '']}\n",
+        |_| {},
+    );
+    s.click("settings-section-Other");
+    s.click("settings-edit-secrets.KEY.exec");
+    s.enter("settings-field-value", "replacement");
+    s.click("settings-apply");
+    assert_eq!(
+        s.draft().values["secrets"]["KEY"]["exec"],
+        json!(["replacement", "one\ntwo", ""])
+    );
+}
+
+/// A typed amount keeps compound syntax. A presentation change alone is not a tighter limit.
+/// Reached by: `crates/desktop/src/views/factory_views/settings/choices.rs`, `crates/desktop/src/views/factory_views/settings/editor.rs`
+#[gpui::test]
+fn native_quantities_preserve_compounds_and_compare_magnitudes(cx: &mut TestAppContext) {
+    use yunta_domain::settings::{ConfigQuantity, FieldRules};
+    let mut s = Settings::open(cx, "version: 1\nlimits:\n  session_idle: 10m\n", |form| {
+        let mut field = form
+            .fields
+            .iter()
+            .find(|f| f.path == ["limits", "session_idle"])
+            .unwrap()
+            .clone();
+        field.rules = Some(FieldRules {
+            quantity: Some(ConfigQuantity::Bytes),
+            ..Default::default()
+        });
+        assert!(matches_effective(&field, &json!("16MiB"), "16777216"));
+        field.rules = Some(FieldRules {
+            quantity: Some(ConfigQuantity::Duration),
+            max: Some(5400),
+            ..Default::default()
+        });
+        assert!(matches_effective(&field, &json!("10m"), "600s"));
+        assert!(!matches_effective(&field, &json!("10m"), "601s"));
+        field.section = "General".into();
+        form.fields = vec![field];
+    });
+    s.click("settings-edit-limits.session_idle");
+    s.enter("settings-field-value", "2");
+    s.click("settings-unit-h");
+    s.click("settings-apply");
+    assert_eq!(s.draft().values["limits"]["session_idle"], "10m");
+    s.enter("settings-field-value", "1h 30m");
+    s.click("settings-unit-s");
+    s.click("settings-apply");
+    assert_eq!(s.draft().values["limits"]["session_idle"], "1h 30m");
+}
+
+/// Leaving an invalid field through the scope tabs preserves the text. Only an explicit
+/// reset removes an override. Zero stays a valid value where the engine permits it.
+/// Reached by: `crates/desktop/src/views/factory_views.rs`, `crates/desktop/src/views/factory_views/settings/editor.rs`, `crates/desktop/src/views/text_input.rs`
+#[gpui::test]
+fn native_limit_and_scope_navigation_preserve_unapplied_input(cx: &mut TestAppContext) {
+    let source = "version: 1\nlimits:\n  visits: 3\n";
+    let mut s = Settings::open(cx, source, |form| {
+        let field = form
+            .fields
+            .iter_mut()
+            .find(|f| f.path == ["limits", "visits"])
+            .unwrap();
+        field.rules = Some(yunta_domain::settings::FieldRules {
+            min: Some(0),
+            max: Some(100),
+            ..Default::default()
+        });
+    });
+    s.enter("settings-search", "step visits");
+    s.click("settings-edit-limits.visits");
+    for raw in ["", "1e3", "1.5", "101", "+2", "-"] {
+        s.enter("settings-field-value", raw);
+        s.click("settings-apply");
+        assert_eq!(s.draft().source, source);
+        assert!(s.ui.debug_bounds("settings-save-btn").is_none());
+    }
+    s.click("settings-scope-project");
+    s.ui.simulate_keystrokes("left");
+    s.ui.run_until_parked();
+    assert_eq!(
+        s.store
+            .read_with(&s.ui, |store, _| store.active_settings_scope),
+        ConfigScope::Person
+    );
+    s.ui.simulate_keystrokes("right");
+    s.ui.run_until_parked();
+    s.click("settings-apply");
+    assert_eq!(s.draft().source, source);
+    s.enter("settings-field-value", "0");
+    s.click("settings-apply");
+    assert_eq!(s.draft().values["limits"]["visits"], 0);
+}
+
+/// The command picker accepts only secret names and preserves an unrelated command key.
+/// Reached by: `crates/desktop/src/views/factory_views/settings/controls.rs`, `crates/desktop/src/views/factory_views/settings/choices.rs`
+#[gpui::test]
+fn native_command_selects_environment_and_secret_references(cx: &mut TestAppContext) {
+    let mut s = Settings::open(
+        cx,
+        "version: 1\ncommands:\n  check:\n    cmd: echo test\n    report: junit_xml\n",
+        catalog,
+    );
+    s.enter("settings-search", "secret names");
+    s.click("settings-edit-commands-check");
+    s.click("settings-choice-environment-1");
+    s.enter("settings-field-secrets", "bad name");
+    s.click("settings-secrets-add");
+    s.click("settings-apply");
+    assert!(s.ui.debug_bounds("settings-save-btn").is_none());
+    s.enter("settings-field-secrets", "");
+    s.click("settings-add-secrets-CI_TOKEN");
+    s.click("settings-apply");
+    assert_eq!(
+        s.draft().values["commands"]["check"],
+        json!({"cmd":"echo test","environment":"ci","secrets":["CI_TOKEN"],"report":"junit_xml"})
+    );
+}
+
+/// The name collision resolves to the configured runner. A catalog with no entries
+/// must not repopulate choices from the last saved provider list.
+/// Reached by: `crates/desktop/src/views/factory_views/settings/choices.rs`, `crates/desktop/src/connection.rs`
+#[test]
+fn native_fallback_catalog_replaces_legacy_suggestions() {
+    let mut form = ConfigScope::Project
+        .form(
+            "version: 1\nrunners:\n  removed:\n    provider: codex\n",
+            &[],
+        )
+        .unwrap();
+    form.catalog = None;
+    assert!(Reference::Fallback.choices(&form).contains_key("removed"));
+    catalog(&mut form);
+    let choices = Reference::Fallback.choices(&form);
+    assert!(!choices.contains_key("removed"));
+    assert_eq!(choices["claude"], "codex · Automatic");
+    assert!(choices.contains_key("codex"));
+    form.catalog = Some(Default::default());
+    assert!(Reference::Fallback.choices(&form).is_empty());
+}
+
+/// A manually confirmed model can follow a provider change. Clearing the effort does
+/// not clear the model. An unlisted fallback can stay in a portable project.
+/// Reached by: `crates/desktop/src/views/factory_views/settings/controls.rs`, `crates/desktop/src/views/factory_views/settings/editor.rs`
+#[gpui::test]
+fn native_runner_keeps_confirmed_model_and_manual_alternative(cx: &mut TestAppContext) {
+    let mut s = Settings::open(
+        cx,
+        "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: shared-model\n    effort: high\n",
+        catalog,
+    );
+    s.click("settings-section-Runners");
+    s.click("settings-edit-runners-builder");
+    s.click("settings-choice-provider-1");
+    s.click("settings-confirm-model");
+    s.click("settings-choice-effort-0");
+    s.enter("settings-field-fallback", "other-host");
+    s.ui.simulate_keystrokes("enter");
+    s.ui.run_until_parked();
+    s.click("settings-apply");
+    assert_eq!(
+        s.draft().values["runners"]["builder"],
+        json!({
+            "provider":"codex","model":"shared-model","fallback":["other-host"]
+        })
+    );
+}
+
+/// Launch kind changes replace only the mutually exclusive key, keeping a custom
+/// override and the user's argument list intact.
+/// Reached by: `crates/desktop/src/views/factory_views/settings.rs`, `crates/desktop/src/views/factory_views/settings/editor.rs`, `crates/domain/src/settings.rs`
+#[gpui::test]
+fn native_cli_to_acp_preserves_launch_override(cx: &mut TestAppContext) {
+    let mut s = Settings::open(
+        cx,
+        "version: 1\nproviders:\n  team:\n    cli: codex\n    command: [wrapper, 'one arg', '']\n",
+        catalog,
+    );
+    s.click("settings-section-Providers");
+    s.click("settings-edit-providers-team");
+    s.click("settings-choice-cli-0");
+    s.enter("settings-field-acp", "agent");
+    s.click("settings-apply");
+    assert_eq!(
+        s.draft().values["providers"]["team"],
+        json!({"acp":["agent"],"command":["wrapper","one arg",""]})
+    );
+}

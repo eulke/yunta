@@ -10936,7 +10936,7 @@ mod start_form_script {
     ///
     /// Reached by: `crates/desktop/src/connection.rs`, `crates/desktop/src/workspace.rs`, `crates/desktop/src/views/factory_views.rs`, `crates/desktop/src/views/factory_views/execution.rs`
     #[gpui::test]
-    fn choosing_a_provider_rechecks_only_eligible_steps_before_launch(cx: &mut TestAppContext) {
+    fn choosing_a_runner_rechecks_only_eligible_steps_before_launch(cx: &mut TestAppContext) {
         let script = StartFormScript::load().unwrap();
         let mut desk = Desk::open(cx, &script);
         let answer = |desk: &mut Desk| {
@@ -10947,7 +10947,10 @@ mod start_form_script {
                     "steps":[{"path":"check","runners":["builder"]},{"path":"review","runners":["builder"],"locked":"Review uses multiple roles."}],
                     "choices":[{"name":"alternative","provider":"claude","model":"sonnet","fallback":[]},
                         {"name":"builder","provider":"codex","fallback":["alternative"]},
-                        {"name":"restricted","provider":"codex","fallback":[],"blocked":"Disabled by policy."}],
+                        {"name":"restricted","provider":"codex","fallback":[],"blocked":"Disabled by policy."},
+                        {"name":"writer","provider":"claude","model":"opus","fallback":[]},
+                        {"name":"checker","provider":"claude","model":"haiku","fallback":[]},
+                        {"name":"reviewer","provider":"codex","fallback":[]}],
                     "truncated":false
                 })).unwrap();
                 Ok(json!(report))
@@ -10975,6 +10978,11 @@ mod start_form_script {
             .runners
             .is_empty()));
         desk.done();
+        desk.click("start-runner-search");
+        desk.cx.simulate_input("sonnet");
+        desk.settle();
+        assert!(desk.painted("start-runner-*-builder").is_none());
+        assert!(desk.painted("start-runner-*-writer").is_none());
         desk.click("start-runner-*-alternative");
         let Some(Sent::Preflight(first)) = desk.daemon.sent.lock().unwrap().pop_front() else {
             panic!("missing edited check")
