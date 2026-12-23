@@ -178,11 +178,11 @@ pub(crate) fn plan(
             provider_issues
                 .entry(&runner.provider)
                 .or_insert_with(|| {
-                    loads_in_use
-                        .iter()
-                        .flat_map(|loads| check.issues(&runner.provider, *loads))
-                        .next()
-                        .map(|issue| LaunchIssueView::for_reader(&issue, remote))
+                    // A step whose `loads` it launches under can have it.
+                    let first = |loads| check.issues(&runner.provider, loads).into_iter().next();
+                    let stops: Option<Vec<_>> = loads_in_use.iter().copied().map(first).collect();
+                    let stop = stops?.into_iter().next()?;
+                    Some(LaunchIssueView::for_reader(&stop, remote))
                 })
                 .clone()
         });

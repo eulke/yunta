@@ -2703,6 +2703,39 @@ async fn a_runner_whose_cli_is_missing_is_blocked_among_the_choices() {
     }
 }
 
+/// A runner that some step of the workflow could launch stays free among the choices, whatever
+/// keeps the `loads:` of another step from launching it: a person can pick it for the first one,
+/// and the issues of the request name the step it fails at. One that no step could launch is
+/// blocked. Here a remote caller gets no `loads: person`.
+///
+/// Reached by: `crates/engine/src/execution.rs`, `crates/engine/src/launch_check.rs`, `crates/providers/src/launch/resolve.rs`
+#[tokio::test]
+async fn a_runner_is_blocked_only_when_no_step_could_launch_it() {
+    let shared = "  work:\n    kind: agent\n    after: [entry]\n    prompt: Summarize it\n";
+    let own =
+        "  own:\n    kind: agent\n    after: [entry]\n    prompt: Sum it\n    loads: person\n";
+    let blocked = |nodes: &str| {
+        let project = "version: 1\nrunners:\n  builder: { provider: claude, model: sonnet }\n";
+        let fx = LaunchRepo::with_nodes(project, nodes);
+        let request = RunRequest {
+            workflow: "launch".into(),
+            ..Default::default()
+        };
+        let report = fx
+            .engine()
+            .preflight_for_caller_with_mode(&request, PreflightMode::Launch, true, true)
+            .unwrap();
+        let choices = report.execution.choices.into_iter();
+        choices
+            .map(|choice| choice.blocked.map(|issue| issue.code))
+            .collect::<Vec<_>>()
+    };
+    let refused = blocked(own);
+    assert!(matches!(refused.as_slice(), [Some(_)]), "{refused:?}");
+    assert_eq!(blocked(shared), [None]);
+    assert_eq!(blocked(&format!("{own}{shared}")), [None]);
+}
+
 /// A step the request gives another runner says which runners the workflow has for it, and a step
 /// the request leaves alone says nothing.
 ///
