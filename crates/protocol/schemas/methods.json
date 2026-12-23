@@ -33021,6 +33021,49 @@
       },
       "result_schema": {
         "$defs": {
+          "ConfigCatalog": {
+            "description": "References resolved against this draft. An absent catalog means resolution is unavailable.",
+            "properties": {
+              "commands": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "environments": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "providers": {
+                "items": {
+                  "$ref": "#/$defs/ConfigProviderChoice"
+                },
+                "type": "array"
+              },
+              "runners": {
+                "items": {
+                  "$ref": "#/$defs/ConfigRunnerChoice"
+                },
+                "type": "array"
+              },
+              "secrets": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "providers",
+              "runners",
+              "commands",
+              "environments",
+              "secrets"
+            ],
+            "type": "object"
+          },
           "ConfigField": {
             "properties": {
               "description": {
@@ -33050,6 +33093,16 @@
                 },
                 "type": "array"
               },
+              "rules": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FieldRules"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "section": {
                 "type": "string"
               }
@@ -33063,11 +33116,147 @@
               "options"
             ],
             "type": "object"
+          },
+          "ConfigProviderChoice": {
+            "properties": {
+              "cli": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "efforts": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "efforts"
+            ],
+            "type": "object"
+          },
+          "ConfigQuantity": {
+            "enum": [
+              "duration",
+              "bytes"
+            ],
+            "type": "string"
+          },
+          "ConfigRunnerChoice": {
+            "properties": {
+              "effort": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "fallback": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "provider",
+              "fallback"
+            ],
+            "type": "object"
+          },
+          "FieldRules": {
+            "properties": {
+              "blocked": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "impact": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "inherited": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "max": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "min": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "origin": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "quantity": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ConfigQuantity"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "zero": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Only keys present in the edited layer occur in `values`. The client can remove\nany override without copying values inherited from another layer.",
         "properties": {
+          "catalog": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ConfigCatalog"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "fields": {
             "items": {
               "$ref": "#/$defs/ConfigField"

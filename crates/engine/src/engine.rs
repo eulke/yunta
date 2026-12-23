@@ -5454,9 +5454,13 @@ impl Engine {
             &self.data_dir,
             include_person.then_some(self.person_root.as_path()),
         );
+        let policy = self.active_policy();
         yunta_domain::settings::layered_form(source, scope, edits, parents.ok(), |resolved| {
-            if let Some(policy) = self.active_policy() {
-                apply_policy_to_config(resolved, &policy);
+            if let Some(policy) = &policy {
+                apply_policy_to_config(resolved, policy);
+                let ceiling = policy.adoption_max_level;
+                resolved.run.adoption_level =
+                    Some(resolved.run.adoption_level.unwrap_or(ceiling).min(ceiling));
             }
         })
     }

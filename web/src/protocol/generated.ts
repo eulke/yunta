@@ -327,6 +327,14 @@ export type Config = {
   workspace: WorkspaceConfig;
 };
 
+export type ConfigCatalog = {
+  commands: Array<string>;
+  environments: Array<string>;
+  providers: Array<ConfigProviderChoice>;
+  runners: Array<ConfigRunnerChoice>;
+  secrets: Array<string>;
+};
+
 export type ConfigCheckParams = {
   path?: string | null | undefined;
   project?: string | null | undefined;
@@ -363,10 +371,12 @@ export type ConfigField = {
   label: string;
   options: Array<string>;
   path: Array<string>;
+  rules?: FieldRules | null | undefined;
   section: string;
 };
 
 export type ConfigForm = {
+  catalog?: ConfigCatalog | null | undefined;
   fields: Array<ConfigField>;
   source: string;
   values: unknown;
@@ -385,6 +395,22 @@ export type ConfigGetParams = {
 };
 
 export type ConfigGetResult = ConfigSourceView | Config;
+
+export type ConfigProviderChoice = {
+  cli?: string | null | undefined;
+  efforts: Array<string>;
+  id: string;
+};
+
+export type ConfigQuantity = "duration" | "bytes";
+
+export type ConfigRunnerChoice = {
+  effort?: string | null | undefined;
+  fallback: Array<string>;
+  model?: string | null | undefined;
+  name: string;
+  provider: string;
+};
 
 export type ConfigSaveParams = {
   expected: ExpectedRevision;
@@ -1220,6 +1246,17 @@ export type Failure = {
 };
 
 export type FailureKind = "criteria" | "guards" | "scope" | "protected" | "silenced" | "document" | "findings" | "notes" | "command" | "merge" | "forge" | "session" | "contested" | "cap" | "checkout" | "interrupted" | "infra" | "launch_refused";
+
+export type FieldRules = {
+  blocked?: Record<string, string> | undefined;
+  impact?: string | null | undefined;
+  inherited?: string | null | undefined;
+  max?: number | null | undefined;
+  min?: number | null | undefined;
+  origin?: string | null | undefined;
+  quantity?: ConfigQuantity | null | undefined;
+  zero?: string | null | undefined;
+};
 
 export type FinalTiebreaker = "ulid" | "fail";
 

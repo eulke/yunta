@@ -446,6 +446,12 @@ pub fn credential_secrets(
         .filter_map(|var| secrets.get(*var).map(|name| (*var, name)))
 }
 
+pub(crate) fn effort_choices(cli: KnownCli) -> impl Iterator<Item = &'static str> {
+    let levels = cli.profile().efforts;
+    let adaptive = levels.contains(&"medium") && !levels.contains(&"adaptive");
+    levels.iter().copied().chain(adaptive.then_some("adaptive"))
+}
+
 /// Validate the effort against the effective binding, preserving custom ACP values.
 pub fn validate_runner_effort(
     provider: &str,
@@ -460,14 +466,11 @@ pub fn validate_runner_effort(
         ));
     }
     if let Some(cli) = resolve_cli(provider, configured) {
-        let allowed = cli.profile().efforts;
         let normalized = trimmed.to_ascii_lowercase();
-        if allowed.contains(&normalized.as_str())
-            || (normalized == "adaptive" && allowed.contains(&"medium"))
-        {
+        if effort_choices(cli).any(|level| level == normalized) {
             Ok(normalized)
         } else {
-            let options = allowed.join(", ");
+            let options = effort_choices(cli).collect::<Vec<_>>().join(", ");
             Err((
                 format!(
                     "unsupported effort `{trimmed}` for provider `{provider}` (valid options: {options})"
@@ -1332,6 +1335,14 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
             let cmd_name = CommandName::parse(name)
                 .map_err(|e| YamlError::at("invalid-id", *kspan, e.to_string(), None))?;
             let spec = parse_command_spec(node)?;
+            if spec.cmd.trim().is_empty() {
+                return Err(YamlError::at(
+                    "empty-command",
+                    node.span,
+                    format!("Command `{name}` needs a program to run."),
+                    Some("Enter a command or remove the entry.".to_string()),
+                ));
+            }
             layer.config.run.commands.insert(cmd_name, spec);
         }
     }

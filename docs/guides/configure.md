@@ -57,6 +57,10 @@ commands:
 
 A **runner** names a role that the workflow uses. See [runner configuration](../reference/language.md#runner-configuration-model-and-effort) for model pins, reasoning effort, and fallbacks.
 
+Check the effective value before you save. If your personal settings limit parallel runs to two, requesting eight in the project still allows two. Reset the field to follow the parent. The adoption ceiling also respects organization policy. Raising it leaves each pack at its current adoption level.
+
+Enter the whole command, including any line breaks. To remove a command, delete its entry. An empty program fails validation. A valid file can still refer to a provider or environment that this machine lacks. Check readiness for the workflow before you run it.
+
 ### Choose a provider for one run
 
 Open **New run** and select a workflow. Under **Providers & models**, check the selected providers, models, and fallbacks. If a provider is unavailable, choose another configured runner for the editable steps or change individual steps. Steps that require several reviewers keep all their seats. If you need another runner, open **Configure runners**, save it, and return to your draft.

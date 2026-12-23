@@ -137,6 +137,7 @@ fn field(path: Vec<String>, section: &str, label: &str, kind: &str) -> ConfigFie
         description: String::new(),
         options,
         effective: None,
+        rules: None,
     }
 }
 

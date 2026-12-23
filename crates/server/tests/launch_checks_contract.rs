@@ -209,7 +209,23 @@ async fn rpc(disp: &Dispatcher, method: &str, params: Value) -> Result<Value, Pr
 #[tokio::test]
 async fn preview_settings_preserves_the_saved_revision_and_effective_limits() {
     let fx = launchable_fixture();
-    write(&fx,"person/config.yaml","version: 1\nlimits: { parallel_runs: 2 }\nnetwork: { upstream_proxy: 'http://private:token@example.org:8000' }\n");
+    write(
+        &fx,
+        "person/config.yaml",
+        "version: 1
+limits: { parallel_runs: 2 }
+network: { upstream_proxy: 'http://private:token@example.org:8000' }
+secrets: { BUILD_KEY: { env: PRIVATE_SOURCE } }
+",
+    );
+    save_policy(
+        &fx,
+        OrgPolicy {
+            adoption_max_level: 1,
+            ..OrgPolicy::default()
+        },
+    )
+    .await;
     let get = || call_rpc(&fx.disp, "config.get", json!({"scope":"project"}));
     let current = get().await;
     let draft = call_rpc(
@@ -217,7 +233,10 @@ async fn preview_settings_preserves_the_saved_revision_and_effective_limits() {
         "config.edit",
         json!({
             "scope":"project","source":current["source"],
-            "edits":[{"op":"set","path":["limits","parallel_runs"],"value":8}]
+            "edits":[
+                {"op":"set","path":["limits","parallel_runs"],"value":8},
+                {"op":"set","path":["adoption","level"],"value":3}
+            ]
         }),
     )
     .await;
@@ -229,7 +248,24 @@ async fn preview_settings_preserves_the_saved_revision_and_effective_limits() {
         .unwrap();
     assert!(field["description"].as_str().unwrap().contains("Personal"));
     assert_eq!(field["effective"], "2");
+    assert_eq!(field["rules"]["origin"], "Personal");
+    assert_eq!(field["rules"]["inherited"], "2");
+    assert!(field["rules"]["impact"].is_string());
+    let adoption = fields
+        .iter()
+        .find(|f| f["path"] == json!(["adoption", "level"]))
+        .unwrap();
+    assert_eq!(adoption["effective"], "1");
+    assert_eq!(adoption["rules"]["origin"], "Organization policy");
+    assert_eq!(draft["values"]["adoption"]["level"], 3);
+    assert!(draft["catalog"]["runners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["name"] == "builder"));
     assert!(!draft.to_string().contains("private:token"));
+    assert_eq!(draft["catalog"]["secrets"], json!(["BUILD_KEY"]));
+    assert!(!draft.to_string().contains("PRIVATE_SOURCE"));
     assert_eq!(get().await, current);
 
     let save = json!({"scope":"project","source":draft["source"],

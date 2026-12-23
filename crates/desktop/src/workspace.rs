@@ -578,6 +578,7 @@ impl ConfigScope {
                         source: source.into(),
                         values,
                         fields: Vec::new(),
+                        catalog: None,
                     })
                     .map_err(|e| e.to_string());
             }

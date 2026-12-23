@@ -7,6 +7,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod controls;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ConfigEdit {
@@ -21,6 +23,61 @@ pub struct ConfigForm {
     pub source: String,
     pub values: Value,
     pub fields: Vec<ConfigField>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<ConfigCatalog>,
+}
+
+/// References resolved against this draft. An absent catalog means resolution is unavailable.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigCatalog {
+    pub providers: Vec<ConfigProviderChoice>,
+    pub runners: Vec<ConfigRunnerChoice>,
+    pub commands: Vec<String>,
+    pub environments: Vec<String>,
+    pub secrets: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigProviderChoice {
+    pub id: String,
+    pub cli: Option<String>,
+    pub efforts: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigRunnerChoice {
+    pub name: String,
+    pub provider: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub fallback: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigQuantity {
+    Duration,
+    Bytes,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FieldRules {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantity: Option<ConfigQuantity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub blocked: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -33,6 +90,8 @@ pub struct ConfigField {
     pub options: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<FieldRules>,
 }
 
 /// Builds a form without touching a file. Callers keep the original revision for save.
@@ -44,6 +103,7 @@ pub fn form(
 ) -> Result<ConfigForm, String> {
     let (mut draft, _) = apply(source, scope, edits)?;
     draft.fields = fields(&draft.values, scope, effective);
+    draft.catalog = effective.map(ConfigCatalog::resolved);
     Ok(draft)
 }
 
@@ -54,14 +114,15 @@ pub fn layered_form(
     scope: ConfigScope,
     edits: &[ConfigEdit],
     parents: Option<Vec<ConfigLayer>>,
-    policy: impl FnOnce(&mut Config),
+    policy: impl Fn(&mut Config),
 ) -> Result<ConfigForm, String> {
     let Some(mut layers) = parents else {
         return form(source, scope, edits, None);
     };
     let (mut draft, layer) = apply(source, scope, edits)?;
     let mut origins = std::collections::BTreeMap::new();
-    let mut parent_fields = fields(&draft.values, scope, Some(&Config::default()));
+    let mut base = Config::default();
+    let mut parent_fields = fields(&draft.values, scope, Some(&base));
     for (index, parent) in layers.iter().enumerate() {
         let name = match parent.scope {
             Some(ConfigScope::Machine) => "Machine",
@@ -72,8 +133,8 @@ pub fn layered_form(
         let Some(prefix) = layers.get(..=index) else {
             continue;
         };
-        let combined = resolve_layers(prefix);
-        let next = fields(&draft.values, scope, Some(&combined));
+        base = resolve_layers(prefix);
+        let next = fields(&draft.values, scope, Some(&base));
         for (before, after) in parent_fields.iter().zip(&next) {
             if before.effective != after.effective {
                 origins.insert(after.path.clone(), name);
@@ -81,22 +142,50 @@ pub fn layered_form(
         }
         parent_fields = next;
     }
+    policy(&mut base);
+    let inherited = fields(&draft.values, scope, Some(&base));
+    for (before, after) in parent_fields.iter().zip(&inherited) {
+        if before.effective != after.effective {
+            origins.insert(after.path.clone(), "Organization policy");
+        }
+    }
+    let local = fields(&draft.values, scope, layer.as_ref().map(|l| &l.config));
+    let parent_count = layers.len();
     layers.extend(layer);
     let mut resolved = resolve_layers(&layers);
+    layers.truncate(parent_count);
     let requested = fields(&draft.values, scope, Some(&resolved));
     policy(&mut resolved);
     draft.fields = fields(&draft.values, scope, Some(&resolved));
-    for ((field, before), parent) in draft.fields.iter_mut().zip(requested).zip(parent_fields) {
+    draft.catalog = Some(ConfigCatalog::resolved(&resolved));
+    for ((field, before), (parent, local)) in draft
+        .fields
+        .iter_mut()
+        .zip(requested)
+        .zip(inherited.into_iter().zip(local))
+    {
+        controls::restrict_choices(field, scope, &layers, &base);
+        let overridden = field
+            .path
+            .iter()
+            .try_fold(&draft.values, |v, k| v.get(k))
+            .is_some();
+        let rules = field.rules.get_or_insert_default();
+        rules.inherited.clone_from(&parent.effective);
+        rules.origin = origins.get(&field.path).map(|s| (*s).to_string());
         if field.effective != before.effective {
+            rules.impact = Some("Organization policy changes the effective value.".into());
             field
                 .description
                 .push_str(" Organization policy changes the effective value.");
-        } else if let Some(name) = origins.get(&field.path) {
-            let overridden = field
-                .path
-                .iter()
-                .try_fold(&draft.values, |v, k| v.get(k))
-                .is_some();
+        } else if overridden && field.effective != local.effective {
+            rules.impact = Some(controls::explain_limit(
+                &field.path,
+                rules.origin.as_deref(),
+                field.effective.as_deref(),
+            ));
+        }
+        if let Some(name) = origins.get(&field.path) {
             if !overridden {
                 field
                     .description
@@ -162,6 +251,7 @@ fn apply(
             source: yaml,
             values,
             fields: Vec::new(),
+            catalog: None,
         },
         layer,
     ))
@@ -250,10 +340,12 @@ fn patch(
 
 fn fields(values: &Value, scope: ConfigScope, effective: Option<&Config>) -> Vec<ConfigField> {
     use serde_json::json;
-    use Control::{List, Number, Select, Text, Toggle};
+    use Control::{List, Number, Quantity, Select, Text, Toggle};
     enum Control {
         Text,
         Number,
+        Quantity(ConfigQuantity),
+        Adoption,
         Toggle,
         List,
         Select(&'static [&'static str]),
@@ -269,7 +361,18 @@ fn fields(values: &Value, scope: ConfigScope, effective: Option<&Config>) -> Vec
     let run = &c.run;
     let mut add =
         |section: &str, key: &str, label: &str, control: Control, description: &str, v: Value| {
+            let quantity = match &control {
+                Quantity(unit) => Some(*unit),
+                _ => None,
+            };
             let (kind, options) = match control {
+                Quantity(_) => ("text", vec![]),
+                Control::Adoption => (
+                    "number",
+                    (0..=crate::ingestion::MAX_ADOPTION_LEVEL)
+                        .map(|n| n.to_string())
+                        .collect(),
+                ),
                 Text => ("text", vec![]),
                 Number => ("number", vec![]),
                 Toggle => ("toggle", vec![]),
@@ -299,6 +402,7 @@ fn fields(values: &Value, scope: ConfigScope, effective: Option<&Config>) -> Vec
                 kind: kind.into(),
                 options,
                 effective,
+                rules: FieldRules::for_control(key, kind, quantity),
             });
         };
     add(
@@ -332,6 +436,24 @@ fn fields(values: &Value, scope: ConfigScope, effective: Option<&Config>) -> Vec
         Toggle,
         "Record usage for Health.",
         json!(run.metrics_enabled),
+    );
+    add(
+        "General",
+        "adoption.level",
+        "Adoption ceiling",
+        Control::Adoption,
+        "Limit automation for this project. Raising the ceiling does not promote a pack.",
+        json!(run
+            .adoption_level
+            .unwrap_or(crate::ingestion::MAX_ADOPTION_LEVEL)),
+    );
+    add(
+        "General",
+        "guards",
+        "Guard commands",
+        List,
+        "Choose the checks that must pass for this project.",
+        json!(run.guards),
     );
 
     let limits = &run.limits;
@@ -424,7 +546,7 @@ fn fields(values: &Value, scope: ConfigScope, effective: Option<&Config>) -> Vec
             "Limits",
             &format!("limits.{key}"),
             label,
-            Text,
+            Quantity(ConfigQuantity::Duration),
             "Use a duration such as 30s or 10m.",
             json!(duration.map(|v| format!("{}s", v.0))),
         );
@@ -442,7 +564,7 @@ fn fields(values: &Value, scope: ConfigScope, effective: Option<&Config>) -> Vec
             "Limits",
             &format!("limits.{key}"),
             label,
-            Text,
+            Quantity(ConfigQuantity::Bytes),
             "Enter bytes or a size such as 8MiB.",
             resolved.get(key).cloned().unwrap_or_default(),
         );
@@ -640,7 +762,7 @@ fn fields(values: &Value, scope: ConfigScope, effective: Option<&Config>) -> Vec
         "Delivery",
         "forge.poll",
         "Polling interval",
-        Text,
+        Quantity(ConfigQuantity::Duration),
         "Time between checks, such as 30s.",
         json!(format!("{}s", f.poll.0)),
     );
@@ -684,6 +806,139 @@ mod tests {
     }
 
     #[test]
+    fn command_edits_preserve_lines_and_reject_an_empty_program() {
+        let source = "commands:\n  check:\n    cmd: |-\n      echo one\n      echo two\n    repeatable: true\n";
+        let draft = |value: &str| {
+            form(
+                source,
+                ConfigScope::Project,
+                &[set("commands.check.cmd", json!(value))],
+                None,
+            )
+        };
+        let program = "echo first\n\necho two # done\n";
+        let changed = draft(program).unwrap();
+        let config = parse_config(&changed.source, ConfigScope::Project)
+            .unwrap()
+            .config;
+        let check = config.run.commands.values().next().unwrap();
+        assert_eq!(check.cmd, program);
+        assert!(check.repeatable);
+        assert!(draft("  ").is_err());
+        assert!(parse_config("commands: { check: '' }", ConfigScope::Project).is_err());
+    }
+
+    #[test]
+    fn choices_follow_the_draft_and_resolved_provider_not_the_saved_layer() {
+        let parent = parse_config("providers: { team: { cli: claude } }\nrunners: { peer: {provider: team, model: sonnet} }\ncommands: { check: echo }\n", ConfigScope::Person).unwrap();
+        let draft = layered_form(
+            "runners: { obsolete: {provider: codex} }\n",
+            ConfigScope::Project,
+            &[
+                ConfigEdit::Unset {
+                    path: vec!["runners".into(), "obsolete".into()],
+                },
+                set(
+                    "runners.worker",
+                    json!({"provider":"team","fallback":["peer"]}),
+                ),
+            ],
+            Some(vec![parent]),
+            |_| {},
+        )
+        .unwrap();
+        let choices = draft.catalog.unwrap();
+        assert_eq!(
+            choices
+                .runners
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            ["peer", "worker"]
+        );
+        assert_eq!(choices.commands, ["check"]);
+        let team = choices.providers.iter().find(|p| p.id == "team").unwrap();
+        assert_eq!(team.cli.as_deref(), Some("claude"));
+        assert!(team.efforts.iter().any(|e| e == "adaptive"));
+        assert!(!team.efforts.iter().any(|e| e == "ultra"));
+        for effort in &team.efforts {
+            assert!(parse_config(
+                &format!("runners: {{ builder: {{provider: claude, effort: {effort} }} }}"),
+                ConfigScope::Project
+            )
+            .is_ok());
+        }
+        assert!(draft.values.get("providers").is_none());
+    }
+
+    #[test]
+    fn controls_distinguish_equal_units_from_restrictions_and_missing_parents() {
+        let source = "limits: {session_idle: 10m, artifact_size: 16MiB, parallel_runs: 8}\npermissions: {read: {mode: open}}\nenv: {pass: [SAMPLE]}\n";
+        let draft = layered_form(source, ConfigScope::Project, &[], Some(vec![]), |_| {}).unwrap();
+        let rules = |path: &str| {
+            draft
+                .fields
+                .iter()
+                .find(|f| f.path.join(".") == path)
+                .unwrap()
+                .rules
+                .as_ref()
+                .unwrap()
+        };
+        assert_eq!(
+            rules("limits.session_idle").quantity,
+            Some(ConfigQuantity::Duration)
+        );
+        assert_eq!(
+            rules("limits.artifact_size").quantity,
+            Some(ConfigQuantity::Bytes)
+        );
+        assert_eq!(rules("limits.judgment_timeout").min, Some(1));
+        for field in draft.fields.iter().filter(|f| f.section == "Limits") {
+            if let Some(rules) = &field.rules {
+                if rules.min == Some(0) {
+                    assert!(
+                        rules.zero.is_some(),
+                        "Missing zero behavior for {:?}",
+                        field.path
+                    );
+                }
+            }
+        }
+        assert!(rules("limits.artifact_size").impact.is_none());
+        assert!(rules("limits.session_idle").impact.is_none());
+        assert!(rules("limits.parallel_runs").impact.is_some());
+        assert!(rules("env.pass").impact.is_some());
+        assert!(rules("permissions.read.mode").blocked.contains_key("open"));
+        assert!(rules("defaults.loads").blocked.contains_key("person"));
+        assert!(rules("permissions.scope_requests.mode")
+            .blocked
+            .contains_key("rules"));
+        assert_ne!(
+            rules("limits.visits").zero,
+            rules("limits.weighted_tokens_per_run").zero
+        );
+        let unknown = layered_form(source, ConfigScope::Project, &[], None, |_| {}).unwrap();
+        assert!(unknown.catalog.is_none());
+        assert!(unknown.fields.iter().all(|f| f.effective.is_none()));
+        let trusted = layered_form(
+            "permissions: {read: {mode: open}}\nproviders: {agent: {acp: [demo]}}\nrunners: {custom: {provider: agent, effort: custom-tier}}\n",
+            ConfigScope::Person, &[], Some(vec![]), |_| {}
+        ).unwrap();
+        let access = trusted
+            .fields
+            .iter()
+            .find(|f| f.path.join(".") == "permissions.read.mode")
+            .unwrap();
+        assert_eq!(access.effective.as_deref(), Some("open"));
+        assert!(!access.rules.as_ref().unwrap().blocked.contains_key("open"));
+        let acp = trusted.catalog.unwrap();
+        let custom = acp.providers.iter().find(|p| p.id == "agent").unwrap();
+        assert!(custom.cli.is_none());
+        assert!(custom.efforts.is_empty());
+    }
+
+    #[test]
     fn each_control_supplies_a_value_the_layer_accepts() {
         for scope in [ConfigScope::Project, ConfigScope::Person] {
             let initial = form("", scope, &[], Some(&Config::default())).unwrap();
@@ -722,6 +977,7 @@ mod tests {
                 for input in inputs {
                     let input = match name.as_str() {
                         "workspace.warm" => json!(["target"]),
+                        "guards" => json!(["check"]),
                         _ => input,
                     };
                     let change = set(&name, input.clone());

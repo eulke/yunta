@@ -1160,6 +1160,7 @@ fn other_fields(form: &ConfigForm) -> Vec<ConfigField> {
             section: "Other".into(),
             description: String::new(),
             effective: None,
+            rules: None,
             options: Vec::new(),
         });
     }
