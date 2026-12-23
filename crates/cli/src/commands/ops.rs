@@ -7,13 +7,12 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{DiagnoseBundle, Method};
 use yunta_protocol::views::{
-    daemon_notices, DaemonStatusView, ExpectedRevision, ProviderStatusView, WorkflowCheckView,
+    daemon_notices, DaemonStatusView, ProviderStatusView, WorkflowCheckView,
 };
 
-use super::config::{handle_field, FieldAction};
+use super::config::{handle_field, save_file, FieldAction};
 use super::{CliOutput, CommandCtx};
 use crate::cli::{
     AuditAction, ConfigAction, DaemonAction, PackAction, PolicyAction, ScheduleAction, TokenAction,
@@ -82,6 +81,7 @@ pub(super) async fn handle_config(ctx: &CommandCtx<'_>, action: Option<ConfigAct
     match action.unwrap_or(ConfigAction::Show) {
         ConfigAction::Show => ctx.exec(Method::ConfigGet, json!({})).await,
         ConfigAction::Get(field) => handle_field(ctx, field, FieldAction::Get).await,
+        ConfigAction::Options(field) => handle_field(ctx, field, FieldAction::Options).await,
         ConfigAction::Set {
             field,
             value,
@@ -116,43 +116,7 @@ pub(super) async fn handle_config(ctx: &CommandCtx<'_>, action: Option<ConfigAct
                     );
                 }
             };
-            let initial_expected = match expected {
-                Some(sha256) => ExpectedRevision::Revision { sha256 },
-                None => ExpectedRevision::Absent,
-            };
-            let first = ctx
-                .invoke(
-                    Method::ConfigSave,
-                    json!({
-                        "scope": scope.as_str(),
-                        "source": source,
-                        "expected": initial_expected,
-                    }),
-                )
-                .await;
-            match first {
-                Ok(val) => ctx.format_output(Method::ConfigSave, &val, None),
-                Err(err) if force && err.code == ErrorCode::Conflict => {
-                    let found_rev = err
-                        .data
-                        .get("found")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    let Some(sha256) = found_rev else {
-                        return ctx.render_error(&err);
-                    };
-                    ctx.exec(
-                        Method::ConfigSave,
-                        json!({
-                            "scope": scope.as_str(),
-                            "source": source,
-                            "expected": ExpectedRevision::Revision { sha256 },
-                        }),
-                    )
-                    .await
-                }
-                Err(err) => ctx.render_error(&err),
-            }
+            save_file(ctx, scope, source, expected, force).await
         }
     }
 }

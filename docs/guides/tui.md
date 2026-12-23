@@ -54,11 +54,15 @@ For a blocked start (including an unreachable provider gateway, which offers `[P
 
 ## Edit settings with the keyboard
 
-Press `S` from Inbox or Runs, or `C` on the start form. Use `Tab` to switch layers. Project and personal drafts stay separate. Organization policy is read-only. Personal settings require a local connection.
+Press `S` from Inbox or Runs, or `C` on the start form. Switch layers with `Tab`, `←` or `→`. Project and personal drafts stay separate. Organization policy is read-only. Personal settings require a local connection.
 
-- Use `j` and `k` to select a field. Its detail shows the effective value when available. `Enter` toggles a switch or opens a field. Choose with `←` and `→` or type a value, then press `Enter` to keep it in the draft. `Ctrl+U` clears text and `Esc` cancels the edit.
-- Press `+` to name a runner and enter its provider. Select the model, effort and fallback fields under that runner to customize it. Press `c` for a named command. Use `a` to add a dotted key and a JSON value. For list fields, type comma-separated entries or a JSON array of strings.
-- Use `x` to remove a local value. On a runner's provider or a command's command line, confirm removal of the whole entry with `Enter`.
+- Press `/` to search labels, paths and runner values. Use `↑` and `↓` to select a match and `Enter` to focus it. Outside search, `j` and `k` move between fields. Check the effective value and any constraint below the list.
+- Press `Enter` to edit a field. Press `Space` to toggle a local switch. In a picker, type to filter and use the arrows to choose. A blocked choice shows the reason. `Enter` keeps a value in the draft, `Ctrl+U` clears text and `Esc` cancels.
+- Press `+` to name a runner and choose its provider. In **Model**, select Automatic, choose a suggestion or type a custom ID. **Reasoning effort** follows the provider's CLI. Custom ACP profiles accept text. When you switch providers, review existing overrides before you keep or reset them.
+- Open **Fallback runners** to edit the retry order. Press `+`, find a runner or provider ID and press `Enter` to add it. Select a row with `↑` or `↓`, move it with `←` or `→`, and remove it with `x`. Press `Enter` to keep the list. Check unresolved names before launch. Guards and command secret names use the same controls. Enter only secret names.
+- Press `c` to add a command. Use `Ctrl+N` for a new line or paste a multiline command. Select its environment by name. Use `a` to add a dotted key with a JSON value.
+- Enter an exact integer for a count. For time or size, type the amount and press `Tab` to cycle units. You can also type a complete value such as `1h 30m` or `16MiB`.
+- Outside the editor, `x` removes a local override. On a runner's provider or a command's command line, confirm removal of the whole entry with `Enter`.
 - Use `y` to inspect Advanced YAML and `e` for the external editor. Invalid YAML opens in the source view for repair. An Admin saves the current draft with `w`. Yunta checks the source and the file revision before writing.
 
 ## Command palette, keymap overlay, and external editor

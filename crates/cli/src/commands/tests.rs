@@ -350,7 +350,10 @@ async fn grant_resume_config_save_and_project_send_exact_protocol_payloads() {
     )
     .await;
 
-    // `yunta config save` sends `{ scope, source, expected }`.
+    tx.responses.lock().unwrap().extend([
+        Ok(json!({"scope":"person","source":"","revision":"abc123"})),
+        Ok(json!({"source":"version: 1\n","fields":[],"values":{"version":1}})),
+    ]);
     let tmp = tempfile::TempDir::new().unwrap();
     let cfg_file = tmp.path().join("cfg.yaml");
     std::fs::write(&cfg_file, "version: 1\n").unwrap();
@@ -402,9 +405,17 @@ async fn grant_resume_config_save_and_project_send_exact_protocol_payloads() {
     assert_eq!(calls[4].1, json!({ "name": "demo" }));
     assert_eq!(calls[5].0, Method::ProjectRemove);
     assert_eq!(calls[5].1, json!({ "name": "demo" }));
-    assert_eq!(calls[6].0, Method::ConfigSave);
+    assert_eq!(calls[6], (Method::ConfigGet, json!({"scope":"person"})));
     assert_eq!(
-        calls[6].1,
+        calls[7],
+        (
+            Method::ConfigEdit,
+            json!({"scope":"person","source":"version: 1\n","edits":[]})
+        )
+    );
+    assert_eq!(calls[8].0, Method::ConfigSave);
+    assert_eq!(
+        calls[8].1,
         json!({
             "scope": "person",
             "source": "version: 1\n",
@@ -4109,4 +4120,163 @@ async fn run_preview_shows_one_run_bindings_and_no_balance_promise() {
         calls[0].1["runners"],
         json!({"default":"dual","fix/work":"cheap"})
     );
+}
+
+/// Discovery exposes only the requested key and takes effort from the resolved binding.
+/// Reached by: `crates/domain/src/settings.rs`, `crates/cli/src/cli/ops.rs`
+#[tokio::test]
+async fn config_options_use_the_draft_catalog_and_preserve_pipe_output() {
+    let read = json!({"scope":"project","source":"# sensitive\nversion: 1\n","revision":"rev"});
+    let preview = json!({
+        "source":read["source"], "values":{"commands":{"private":"secret-value"}},
+        "fields":[{"path":["defaults","loads"],"kind":"select","options":["run","person"],
+                   "section":"General","label":"Session settings","description":"Where to load settings.",
+                   "rules":{"blocked":{"person":"Project requires isolation."}}}],
+        "catalog":{
+            "providers":[{"id":"team","cli":"claude","efforts":["low","medium","adaptive"]},
+                         {"id":"custom","cli":null,"efforts":[]}],
+            "runners":[{"name":"build","provider":"team","model":null,"effort":null,"fallback":[]},
+                       {"name":"team","provider":"custom","model":null,"effort":null,"fallback":[]}],
+            "environments":["testing"],"commands":["check"],"secrets":["ONLY_NAMES"]
+        }
+    });
+    for (key, choices) in [
+        ("runners.build.effort", json!(["low", "medium", "adaptive"])),
+        ("runners.build.fallback", json!(["team", "custom"])),
+        ("defaults.loads", json!(["run"])),
+        ("commands.check.environment", json!(["testing"])),
+        ("commands.check.secrets", json!(["ONLY_NAMES"])),
+        ("guards", json!(["check"])),
+    ] {
+        let tx = RecordingTransport::with_responses(vec![Ok(read.clone()), Ok(preview.clone())]);
+        let output = run_cli_with_context(
+            &argv(&["--json", "config", "options", key]),
+            &tx,
+            StreamContext::non_tty(),
+        )
+        .await;
+        assert_eq!(output.exit_code, 0, "{output:?}");
+        let out: Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(out["options"], choices, "{out}");
+        assert!(!output.stdout.contains("sensitive") && !output.stdout.contains("secret-value"));
+        assert_eq!(
+            output.stdout.contains("ONLY_NAMES"),
+            key.ends_with("secrets")
+        );
+        if key == "defaults.loads" {
+            assert_eq!(
+                out["rules"]["blocked"]["person"],
+                "Project requires isolation."
+            );
+        }
+        assert_eq!(tx.recorded().len(), 2);
+        assert_eq!(tx.recorded()[1].1["edits"], json!([]));
+    }
+    let tx = RecordingTransport::with_responses(vec![Ok(read), Ok(preview)]);
+    let output = run_cli_with_context(
+        &argv(&["--tsv", "config", "options", "defaults.loads"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(output.stdout, "run\n");
+}
+
+/// An accepted YAML edit can still select a value blocked by the resolved policy.
+/// Reached by: `crates/domain/src/settings.rs`, `crates/cli/src/commands/config.rs`
+#[tokio::test]
+async fn config_set_rejects_a_blocked_choice_before_writing() {
+    let preview = json!({
+        "source":"# sensitive\nversion: 1\ndefaults: {loads: person}\n", "values":{"defaults":{"loads":"person"}},
+        "fields":[{"path":["defaults","loads"],"kind":"select","options":["run","person"],
+                   "section":"General","label":"Session settings","description":"","effective":"run",
+                   "rules":{"blocked":{"person":"Project requires isolation."}}}]
+    });
+    let tx = RecordingTransport::with_responses(vec![
+        Ok(json!({"scope":"project","source":"version: 1\n","revision":"rev"})),
+        Ok(preview),
+    ]);
+    let output = run_cli_with_context(
+        &argv(&["--json", "config", "set", "defaults.loads", "person"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_ne!(output.exit_code, 0);
+    assert_eq!(tx.recorded().len(), 2);
+    let printed = format!("{}{}", output.stdout, output.stderr);
+    assert!(
+        printed.contains("Project requires isolation.") && !printed.contains("sensitive"),
+        "{printed}"
+    );
+}
+
+#[tokio::test]
+async fn config_set_checks_runner_overrides_before_sending_a_save() {
+    for (key, value, message) in [
+        ("effort", json!("ultra"), "supported effort"),
+        ("fallback", json!(["build"]), "self references"),
+        ("fallback", json!(["team", "team"]), "duplicate fallbacks"),
+    ] {
+        let preview = json!({
+            "source":"# private-comment\nversion: 1\n", "fields":[],
+            "values":{"runners":{"build":{"provider":"team",(key):value}}},
+            "catalog":{"providers":[{"id":"team","cli":"claude","efforts":["high","adaptive"]}],
+                       "runners":[],"environments":[],"commands":[],"secrets":[]}
+        });
+        let tx = RecordingTransport::with_responses(vec![
+            Ok(json!({"scope":"project","source":"version: 1\n","revision":"rev"})),
+            Ok(preview),
+        ]);
+        let output = run_cli_with_context(
+            &argv(&[
+                "--json",
+                "config",
+                "set",
+                &format!("runners.build.{key}"),
+                &value.to_string(),
+            ]),
+            &tx,
+            StreamContext::non_tty(),
+        )
+        .await;
+        assert_ne!(output.exit_code, 0);
+        assert_eq!(tx.recorded().len(), 2);
+        let printed = format!("{}{}", output.stdout, output.stderr);
+        assert!(
+            printed.contains(message) && !printed.contains("private-comment"),
+            "{printed}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn config_queries_and_previews_do_not_repeat_nested_credentials() {
+    for key in [
+        "network",
+        "network.upstream_proxy",
+        "providers",
+        "providers.team.env.X",
+    ] {
+        let source = "version: 1\n";
+        let read = json!({"scope":"person","source":source});
+        let response = json!({"source":source,"fields":[], "values":{
+            "network":{"upstream_proxy":"https://user:private-value@proxy.invalid"},
+            "providers":{"team":{"env":{"X":"private-value"},"cli":"codex"}}
+        }});
+        let tx = RecordingTransport::with_responses(vec![Ok(read), Ok(response)]);
+        let result = run_cli_with_context(
+            &argv(&["--json", "config", "get", key, "--scope", "person"]),
+            &tx,
+            StreamContext::non_tty(),
+        )
+        .await;
+        assert_eq!(result.exit_code, 0);
+        let value: Value = serde_json::from_str(&result.stdout).unwrap();
+        assert!(value["value"].to_string().contains("<redacted>"));
+        assert!(!result.stdout.contains("private-value"));
+        if key == "providers" {
+            assert_eq!(value["value"]["team"]["cli"], "codex");
+        }
+    }
 }

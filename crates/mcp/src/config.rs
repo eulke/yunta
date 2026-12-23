@@ -8,8 +8,8 @@ use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 use yunta_domain::config::ConfigScope;
 use yunta_domain::id::Digest;
-use yunta_domain::settings::form;
-use yunta_protocol::methods::{ConfigSaveParams, Method, ProviderProbeParams};
+use yunta_domain::settings::{form, ConfigForm};
+use yunta_protocol::methods::{ConfigEditParams, ConfigSaveParams, Method, ProviderProbeParams};
 use yunta_protocol::views::{ConfigSourceView, ExpectedRevision};
 
 use super::{
@@ -102,9 +102,6 @@ async fn preview_settings<T: McpTransport>(
             ))
         }
     };
-    let draft = form(&save.source, scope, &[], None).map_err(|_| {
-        McpError::invalid_params("Review the draft with config_edit before saving.", None)
-    })?;
     let read = json!(yunta_protocol::methods::ConfigGetParams {
         scope: Some(save.scope.clone()),
         project: save.project.clone()
@@ -127,14 +124,40 @@ async fn preview_settings<T: McpTransport>(
             None,
         ));
     }
+    let preview = transport
+        .invoke(
+            Method::ConfigEdit,
+            json!(ConfigEditParams {
+                scope: save.scope.clone(),
+                project: save.project.clone(),
+                source: save.source.clone(),
+                edits: Vec::new()
+            }),
+        )
+        .await
+        .map_err(|_| {
+            McpError::invalid_params("Review the draft with config_edit before saving.", None)
+        })?;
+    let draft = serde_json::from_value::<ConfigForm>(preview)
+        .ok()
+        .filter(|form| form.source == save.source)
+        .ok_or_else(|| {
+            McpError::internal_error("Cannot verify this exact draft. Nothing saved.", None)
+        })?;
+    let original = form(&layer.source, scope, &[], None).ok();
+    let warnings = review_settings(
+        &draft,
+        original.as_ref().map_or(&Value::Null, |f| &f.values),
+    )
+    .map_err(|reason| McpError::invalid_params(reason, None))?;
     let target = if matches!(scope, ConfigScope::Person) {
         "personal settings"
     } else {
         save.project.as_deref().unwrap_or("the current project")
     };
-    let summary = match form(&layer.source, scope, &[], None) {
-        Err(_) => "replace unreadable settings".to_owned(),
-        Ok(original) => {
+    let summary = match original {
+        None => "replace unreadable settings".to_owned(),
+        Some(original) => {
             let mut fields = Vec::new();
             changed_keys("", &original.values, &draft.values, &mut fields);
             if fields.is_empty() {
@@ -144,10 +167,15 @@ async fn preview_settings<T: McpTransport>(
             }
         }
     };
-    Ok(format!(
+    let mut message = format!(
         "Save {} settings for {target} · {summary}. Nothing saved.",
         save.scope
-    ))
+    );
+    for warning in warnings {
+        message.push(' ');
+        message.push_str(warning);
+    }
+    Ok(message)
 }
 
 /// List paths only. A changed value may include a secret.
@@ -171,4 +199,138 @@ fn changed_keys(prefix: &str, before: &Value, after: &Value, changes: &mut Vec<S
         }
         _ => changes.push(prefix.to_owned()),
     }
+}
+
+fn nested<'a>(root: &'a Value, path: &[String]) -> Option<&'a Value> {
+    path.iter().try_fold(root, |v, k| v.get(k))
+}
+
+/// Check a non-interactive write against the daemon's preview. Existing policy
+/// conflicts can stay while the user repairs a different setting. Never return
+/// local values in a warning or in a request for confirmation.
+pub fn review_settings(draft: &ConfigForm, before: &Value) -> Result<Vec<&'static str>, String> {
+    let mut warnings = BTreeSet::new();
+    for field in &draft.fields {
+        let Some(rules) = &field.rules else { continue };
+        let Some(value) = nested(&draft.values, &field.path) else {
+            continue;
+        };
+        if nested(before, &field.path) == Some(value) {
+            continue;
+        }
+        if field.kind == "number" {
+            let amount = value
+                .as_u64()
+                .ok_or_else(|| format!("{} needs a non-negative integer.", field.label))?;
+            if rules.min.is_some_and(|min| amount < min)
+                || rules.max.is_some_and(|max| amount > max)
+            {
+                return Err(format!("{} falls outside the allowed range.", field.label));
+            }
+        }
+        let option = value
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| value.to_string());
+        if let Some(reason) = rules.blocked.get(&option) {
+            return Err(format!("{} is blocked. {reason}", field.label));
+        }
+        if rules.impact.is_some() {
+            warnings.insert("A constraint changes the effective value. Review the field rules.");
+        }
+    }
+    let catalog = draft.catalog.as_ref();
+    if let Some(runners) = draft.values.get("runners").and_then(Value::as_object) {
+        for (name, runner) in runners {
+            let previous = before.get("runners").and_then(|r| r.get(name));
+            let changed = |key: &str| previous.and_then(|r| r.get(key)) != runner.get(key);
+            if changed("provider") || changed("effort") {
+                let id = runner.get("provider").and_then(Value::as_str);
+                let provider =
+                    catalog.and_then(|c| c.providers.iter().find(|p| Some(p.id.as_str()) == id));
+                if catalog.is_some() && provider.is_none() {
+                    warnings.insert("The runner provider is unresolved.");
+                }
+                if let (Some(p), Some(effort)) =
+                    (provider, runner.get("effort").and_then(Value::as_str))
+                {
+                    if p.cli.is_some()
+                        && !p
+                            .efforts
+                            .iter()
+                            .any(|v| v.eq_ignore_ascii_case(effort.trim()))
+                    {
+                        return Err(format!(
+                            "Choose a supported effort for runner {name} or remove its override."
+                        ));
+                    }
+                }
+                if changed("provider")
+                    && previous.is_some()
+                    && !changed("model")
+                    && runner.get("model").is_some()
+                {
+                    warnings.insert(
+                        "The provider changes. Verify the existing model ID with the new provider.",
+                    );
+                }
+            }
+            if changed("fallback") {
+                let mut seen = BTreeSet::new();
+                for target in runner
+                    .get("fallback")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    if target == name || !seen.insert(target) {
+                        return Err(format!(
+                            "Remove self references and duplicate fallbacks from runner {name}."
+                        ));
+                    }
+                    if catalog.is_some_and(|c| {
+                        !c.runners.iter().any(|r| r.name == target)
+                            && !c.providers.iter().any(|p| p.id == target)
+                    }) {
+                        warnings.insert("A fallback is unresolved. Check before launch.");
+                    }
+                }
+            }
+        }
+    }
+    let Some(catalog) = catalog else {
+        return Ok(warnings.into_iter().collect());
+    };
+    if let Some(commands) = draft.values.get("commands").and_then(Value::as_object) {
+        for (name, command) in commands {
+            let env = command.get("environment");
+            if env
+                != before
+                    .get("commands")
+                    .and_then(|c| c.get(name))
+                    .and_then(|c| c.get("environment"))
+                && env
+                    .and_then(Value::as_str)
+                    .is_some_and(|env| !catalog.environments.iter().any(|v| v == env))
+            {
+                warnings.insert("A command environment is unresolved. Check before launch.");
+            }
+        }
+    }
+    if draft.values.get("guards") != before.get("guards")
+        && draft
+            .values
+            .get("guards")
+            .and_then(Value::as_array)
+            .is_some_and(|guards| {
+                guards
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|g| !catalog.commands.iter().any(|v| v == g))
+            })
+    {
+        warnings.insert("A guard command is unresolved. Check before launch.");
+    }
+    Ok(warnings.into_iter().collect())
 }

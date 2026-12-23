@@ -14,6 +14,7 @@
 //!   decoding via `ClientCore`, grapheme-safe text buffer, and `nucleo-matcher` fuzzy ranking.
 //! - [`plan_review_state`]: pure Plan Review Desk state machine with passage-keyed unsent
 //!   note drafts, per-criterion proof targets, and reflow-safe 2-step `CONFIRM` gating.
+//! - [`settings`]: CLI and TUI choices and readable field values.
 //! - [`state`]: deterministic [`TuiApp`] state machine testable headlessly against
 //!   `ratatui::backend::TestBackend`.
 //! - [`editor`]: foreground `$VISUAL`/`$EDITOR` controller with span-accurate YAML diagnostics.
@@ -32,6 +33,7 @@ pub mod intent;
 pub mod plan_review_state;
 pub mod runtime;
 pub mod secondary_state;
+pub mod settings;
 pub mod state;
 pub mod theme;
 pub mod views;
@@ -135,11 +137,12 @@ mod tests {
         assert_eq!(local(&app)["defaults"]["ask"], "always");
         press_code(&mut app, KeyCode::Char('x'));
         assert!(local(&app).get("defaults").is_none());
-        press_code(&mut app, KeyCode::Down);
-        press_code(&mut app, KeyCode::Down);
+        typed(&mut app, "/metrics.enabled");
         press_code(&mut app, KeyCode::Enter);
+        press_code(&mut app, KeyCode::Char(' '));
         assert_eq!(local(&app)["metrics"]["enabled"], false);
-        press_code(&mut app, KeyCode::Down);
+        typed(&mut app, "/limits.visits");
+        press_code(&mut app, KeyCode::Enter);
         press_code(&mut app, KeyCode::Enter);
         typed(&mut app, "bad");
         assert!(press_code(&mut app, KeyCode::Enter).is_empty());

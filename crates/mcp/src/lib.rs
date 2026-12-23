@@ -14,6 +14,8 @@
 
 mod config;
 
+pub use config::review_settings;
+
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -129,7 +131,7 @@ const CLIENT_GUIDE: &str = "Start in the intended repository. Inspect config_get
 fn guidance(name: &str) -> Option<&'static str> {
     Some(match name {
         "config_get" => "Omit scope for effective settings. For editing, specify project or person scope and retain the exact source, project and revision. Keep secrets private.",
-        "config_edit" => "Preview settings edits on the scoped config_get source without saving. A path is an array of keys. Use op=set with a typed value or op=unset to inherit. Show only affected settings, masking secrets.",
+        "config_edit" => "Use the scoped config_get source with edits=[] to discover fields, options, rules.blocked, limits and the resolved catalog. Check provider efforts by CLI and use provider_models for suggestions. Preview op=set with a typed value or op=unset to inherit. A path is an array of keys. Keep source and secrets private.",
         "config_save" => "Preview a scoped config_edit source with the original expected revision or kind=absent. Show the target and changed fields. After explicit approval repeat identical arguments with the single-use confirmation_token from -32002. Reread conflicts.",
         "provider_probe" => "Omit turn for a setup check. A turn spends tokens and never proves remaining credit. For turn=true wait for explicit approval before repeating the request with confirmation_token from -32002.",
         "project_init" => "Start with dry_run=true. Show the project root and proposed files. Apply only with consent. Preserve existing configuration.",
@@ -249,6 +251,11 @@ fn role_label(role: Role) -> &'static str {
 /// `yunta-render::method_views` and `surco-markdown`.
 #[must_use]
 pub fn render_result_markdown(method: Method, result: &Value) -> String {
+    // The caller needs the exact source in structuredContent for checked edits.
+    // Keep it out of the human summary, where comments can disclose credentials.
+    if method == Method::ConfigGet && result.get("source").is_some() {
+        return handoff(method, result).unwrap_or_default();
+    }
     let body = yunta_render::method_views::render_method_result(method, result)
         .map(|doc| surco_markdown::page(&doc))
         .unwrap_or_else(|| {
@@ -275,8 +282,8 @@ fn handoff(method: Method, result: &Value) -> Option<String> {
         Method::WorkflowCheck if result.get("ok")?.as_bool()? => "Static checks pass. Use `run_preflight` on the saved workflow with the intended target and inputs.",
         Method::WorkflowCheck => "Review the diagnostics and check the corrected source again before saving.",
         Method::WorkflowSave => "Keep the returned revision. Check the launch with `run_preflight`.",
-        Method::ConfigGet if result.get("source").is_some() => "Retain the revision. Use `config_edit` on this layer, keeping the project and scope. Keep secret values private.",
-        Method::ConfigEdit => "Review only changed settings. To save, use `config_save` with this source and the original revision. Wait for approval before confirming.",
+        Method::ConfigGet if result.get("source").is_some() => "Retain the revision. Call `config_edit` with the same source, scope, project and an empty edits array to discover choices. Keep the source private.",
+        Method::ConfigEdit => "Use `fields[].options` minus `rules.blocked`. Check ranges and effective values. Use `catalog.providers` for effort, `provider_models` for model IDs, and runner names or provider IDs for ordered fallbacks. Omit self and duplicates. Check references before launch. Review changes privately. Call `config_save` with the draft source and original revision, then wait for approval.",
         Method::ConfigSave => "Reread `config_get` and check any intended launch with `run_preflight`.",
         Method::ProviderProbe => "Review the verdict. Available credit remains unknown. Recheck the selected runner with `run_preflight`.",
         Method::RunPreflight => {
@@ -1624,6 +1631,28 @@ mod tests {
                     Method::ConfigGet => {
                         json!({"scope":"project","source":"version: 1\nlimits:\n  visits: 10\n","revision":"rev-a"})
                     }
+                    Method::ConfigEdit => {
+                        let source = params["source"].as_str().unwrap();
+                        let mut preview = yunta_domain::settings::form(
+                            source,
+                            yunta_domain::config::ConfigScope::Project,
+                            &serde_json::from_value::<Vec<_>>(params["edits"].clone()).unwrap(),
+                            None,
+                        )
+                        .unwrap();
+                        let field = preview
+                            .fields
+                            .iter_mut()
+                            .find(|f| f.path == ["defaults", "loads"])
+                            .unwrap();
+                        field.rules = Some(
+                            serde_json::from_value(
+                                json!({"blocked":{"person":"Project requires isolation."}}),
+                            )
+                            .unwrap(),
+                        );
+                        json!(preview)
+                    }
                     Method::ConfigSave => json!({"ok":true}),
                     _ => json!({"method":method.name(),"params":params}),
                 })
@@ -1661,9 +1690,40 @@ mod tests {
             json!({"scope":"project","source":"version: 1\n","edits":[{"op":"set","path":["limits","visits"],"value":18}]})
         );
         assert_eq!(
-            edit["result"]["structuredContent"]["method"], "config.edit",
+            edit["result"]["structuredContent"]["values"]["limits"]["visits"], 18,
             "{edit}"
         );
+        let discovery = call!(
+            "config_edit",
+            json!({"scope":"project","source":"# private-comment\nversion: 1\n","edits":[]})
+        );
+        let fields = discovery["result"]["structuredContent"]["fields"]
+            .as_array()
+            .unwrap();
+        let loads = fields
+            .iter()
+            .find(|f| f["path"] == json!(["defaults", "loads"]))
+            .unwrap();
+        assert_eq!(
+            loads["rules"]["blocked"]["person"],
+            "Project requires isolation."
+        );
+        let summary = discovery["result"]["content"].to_string();
+        assert!(summary.contains("rules.blocked") && !summary.contains("private-comment"));
+        let blocked = call!(
+            "config_save",
+            json!({"scope":"project","source":"# secret-value\nversion: 1\ndefaults: {loads: person}\n","expected":{"kind":"revision","sha256":"rev-a"}})
+        );
+        assert_eq!(blocked["error"]["code"], -32602, "{blocked}");
+        assert!(
+            !blocked.to_string().contains("secret-value")
+                && !blocked.to_string().contains("confirmation_token")
+        );
+        assert!(calls
+            .lock()
+            .await
+            .iter()
+            .all(|(m, _)| *m != Method::ConfigSave));
         let mut args = json!({"scope":"project","project":"docs","source":"# secret-value\nversion: 1\nlimits:\n  visits: 18\n","expected":{"kind":"revision","sha256":"rev-a"}});
         let preview = call!("config_save", args);
         assert_eq!(

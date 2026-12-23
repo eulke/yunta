@@ -290,7 +290,13 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static
         }
         ScreenId::Settings => {
             rows.extend([
-                ("Tab", "Cycle Person / Project / Organization"),
+                ("Tab / ← →", "Cycle Person / Project / Organization"),
+                ("/", "Search settings and runner values"),
+                ("+ / x / ← →", "Add, remove or move a reference in a list"),
+                (
+                    "Ctrl+N / Tab",
+                    "New command line / change a time or size unit",
+                ),
                 ("j / k / PgUp/Dn", "Move between fields or scroll YAML"),
                 ("Enter / x", "Edit a setting / remove the local override"),
                 ("← → / Enter", "Choose a value / keep it in this draft"),

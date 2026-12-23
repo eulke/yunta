@@ -801,6 +801,61 @@ printf '%s' "$TEXT" >> "$1"
         daemon.stop().await;
     }
 
+    /// The ordered list keeps the selected entry while it moves. Only a checked save writes it.
+    /// Reached by: `crates/tui/src/state/settings.rs`, `crates/tui/src/views/settings.rs`, `crates/server/src/dispatch.rs`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pty_settings_reorders_fallbacks_and_saves_the_selected_layer() {
+        let tmp = TempDir::new().unwrap();
+        let (daemon, _engine, proj, _) = setup_seeded_daemon(tmp.path()).await;
+        let sock = daemon.socket_path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let path = proj.join(".yunta/config.yaml");
+            let source = format!(
+                "{CFG_YAML}    fallback: [review, backup]\n  backup: {{provider: codex}}\n  review: {{provider: claude}}\n"
+            );
+            std::fs::write(&path, &source).unwrap();
+            let mut pty = LivePtyHarness::spawn(&sock, &proj, 60, 24, &[], &[]);
+            pty.wait_for("Inbox", |s| s.contents().contains("Inbox"));
+            pty.send(b"S");
+            pty.wait_for("project fields", |s| s.contents().contains("Base branch"));
+            pty.send(b"/runners.builder.fallback\r");
+            pty.wait_for("selected chain", |s| {
+                s.contents().contains("runners.builder.fallback")
+            });
+            pty.send(b"\r");
+            pty.wait_for("ordered targets", |s| s.contents().contains("1  review"));
+            pty.send(b"\x1b[C");
+            pty.wait_for("review moves down", |s| s.contents().contains("2  review"));
+            pty.send(b"\r");
+            pty.wait_for("unsaved draft", |s| s.contents().contains("[modified]"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+            pty.send(b"w");
+            pty.wait_for("checked save", |s| {
+                let text = s.contents();
+                text.contains("runners.builder.fallback")
+                    && !text.contains("[modified]")
+                    && !text.contains("[saving]")
+            });
+            let saved = std::fs::read_to_string(&path).unwrap();
+            let layer = yunta_domain::settings::form(
+                &saved,
+                yunta_domain::config::ConfigScope::Project,
+                &[],
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                layer.values["runners"]["builder"]["fallback"],
+                serde_json::json!(["backup", "review"])
+            );
+            pty.send(b"qq");
+            pty.wait_exit_ok();
+        })
+        .await
+        .unwrap();
+        daemon.stop().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pty_external_editor_roundtrip_shows_diagnostics_and_preserves_comments() {
         let tmp = TempDir::new().unwrap();

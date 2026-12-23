@@ -1259,6 +1259,22 @@ impl TextEditBuffer {
         self.cursor = pos + clean.len();
     }
 
+    /// Keep literal command whitespace. Reject unsafe controls as a unit so
+    /// removing them cannot join tokens or change what the shell executes.
+    pub(crate) fn insert_command(&mut self, raw: &str) -> bool {
+        let text = raw.replace("\r\n", "\n").replace('\r', "\n");
+        if text
+            .split(['\t', '\n'])
+            .any(|s| crate::geometry::sanitize_terminal_text(s) != s)
+        {
+            return false;
+        }
+        let pos = self.cursor.min(self.text.len());
+        self.text.insert_str(pos, &text);
+        self.cursor = pos + text.len();
+        true
+    }
+
     /// Deletes one extended UAX #29 grapheme cluster before the cursor.
     pub fn backspace(&mut self) {
         if self.cursor == 0 || self.text.is_empty() {

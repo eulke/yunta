@@ -41,10 +41,12 @@ A quota warning describes a recent refusal in this project. Resolve sign-in prob
 ## Preview and save settings
 
 1. Read `config_get` with `scope` set to `project` or local `person`. Keep the source and revision. Use the same project on every call.
-2. Pass the scoped source to `config_edit` with typed edits such as `[{"op":"set","path":["limits","parallel_runs"],"value":2}]`. Use `op=unset` without a value to inherit. Inspect the preview privately. Share only the relevant settings and mask secrets.
-3. An Admin calls `config_save` with the preview source and the original `expected` revision. Use `{"kind":"absent"}` for a missing file or `{"kind":"revision","sha256":"…"}` for an existing file.
+2. Call `config_edit` with the scoped source and `edits: []`. In `structuredContent`, check field options, ranges and any `rules.blocked` reasons. Use `catalog` for the draft's providers, runners, commands, environments and permitted secret names. An absent catalog means references remain unverified.
+3. Match the runner's provider to its effort choices. Use the resolved CLI with `provider_models` for suggestions, or supply a custom model ID. Order fallbacks by runner name or provider ID. Exclude the runner itself and duplicates. Review unresolved references before launch.
+4. Pass the scoped source to `config_edit` with typed edits such as `[{"op":"set","path":["limits","parallel_runs"],"value":2}]`. Use `op=unset` without a value to inherit. Inspect the preview privately. Share only the relevant settings and mask secrets.
+5. An Admin calls `config_save` with the preview source and the original `expected` revision. Use `{"kind":"absent"}` for a missing file or `{"kind":"revision","sha256":"…"}` for an existing file.
 
-Clients that save in one call must handle a confirmation step. A save or paid probe first returns `-32002`. The save preview names the changed fields and omits values that may contain secrets. Review the target and compare the original and proposed values privately, especially commands and permissions. The token binds the request to this preview. The client must obtain your approval before repeating the identical arguments with the single-use `confirmation_token`. A change requires another preview. On a file conflict, reread the layer and reapply the edits before asking again.
+Clients that save in one call must handle a confirmation step. A valid save or paid probe first returns `-32002`. Yunta checks the draft and its revision before issuing the save token. The save preview names the changed fields and omits values that may contain secrets. Review the target and compare the original and proposed values privately, especially commands and permissions. The token binds the request to this preview. The client must obtain your approval before repeating the identical arguments with the single-use `confirmation_token`. A change requires another preview. On a file conflict, reread the layer and reapply the edits before asking again.
 
 ## Try the retry backoff fix
 

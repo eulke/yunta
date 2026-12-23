@@ -43,11 +43,18 @@ Check a field in the project layer, preview a change and save it.
 
 ```sh
 yunta config get limits.parallel_runs
+yunta config options limits.parallel_runs
 yunta config set limits.parallel_runs 2 --dry-run
 yunta config set limits.parallel_runs 2
 ```
 
 Use `yunta config unset limits.parallel_runs` to inherit again. Add `--scope person` to edit personal settings locally. If another writer changes the file, review it again before retrying. Use `yunta config show` to inspect the merged configuration.
+
+Use `yunta config options runners.builder.effort` to see the levels for the runner's CLI. Replace `builder` with a runner in the selected layer. For `runners.builder.model`, suggestions leave room for a custom ID. For `runners.builder.fallback`, list the runner names or provider IDs in retry order. Preview the array with `yunta config set runners.builder.fallback '["review","codex"]' --dry-run`. Check unresolved names before launch.
+
+With `config options`, `--tsv` prints one candidate per line. `--json` includes the field rules, blocked reasons and whether choices are closed. An unavailable catalog leaves manual entry open. For a count, pass a whole number. Use units for durations such as `'1h 30m'`. A size accepts bytes or a value such as `16MiB`. Supply secret names only.
+
+`yunta config save FILE` checks the full draft against the selected layer. Supply `--expected SHA256` to replace a specific revision. With `--force`, the save uses the revision read for the preview and stops if another writer changes it.
 
 ## Recover from a failed step
 

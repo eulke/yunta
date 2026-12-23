@@ -10,10 +10,12 @@ use surco_tokens::Tone;
 
 use crate::geometry::{hard_wrap_tokens, truncate_to_width};
 use crate::intent::SettingsScope;
-use crate::state::settings::{local_value, value_text, Edit};
+use crate::settings::{display_value, field_choices, readable, rule_hints};
+use crate::state::settings::{local_value, value_text, Edit, Selection};
 use crate::state::TuiApp;
 use crate::theme::TuiTheme;
 use crate::views::{render_cockpit_header, render_status_bar};
+use yunta_domain::settings::{ConfigField, ConfigForm, ConfigQuantity};
 
 /// Renders the three-scope Settings editor screen with clamped viewport scrolling.
 pub(crate) fn render_settings(
@@ -315,10 +317,20 @@ pub(crate) fn render_settings(
     } else {
         "SETTINGS"
     };
-    let hints = if app.editing_field.is_some() {
-        "Enter keep · Esc cancel · Ctrl+U clear"
+    let hints = if let Some(edit) = &app.editing_field {
+        match edit {
+            Edit::Search(_) => "↑↓ select  Enter focus  Esc cancel",
+            Edit::Pick { .. }
+            | Edit::Order {
+                adding: Some(_), ..
+            } => "Type to filter  ↑↓ choose  Enter use  Esc back",
+            Edit::Order { .. } | Edit::Switch { .. } | Edit::Remove { .. } => {
+                "Enter confirm  Esc cancel"
+            }
+            _ => "Enter keep · Esc cancel · Ctrl+U clear",
+        }
     } else if structured && is_admin {
-        "Enter edit  x reset  w save  Tab scope  y YAML  ? keys"
+        "Enter edit  x reset  w save  Tab scope  ? keys"
     } else if cfg.fields.form.is_some() && cfg.fields.advanced && !app.editing_settings {
         "y fields  e $EDITOR  w save  Tab scope  ? keys"
     } else if app.editing_settings {
@@ -341,6 +353,37 @@ pub(crate) fn render_settings(
     render_status_bar(frame, status_area, mode, scope.as_str(), hints, theme);
 }
 
+/// Six entries leave room for the current setting, input, help and error at 60×24.
+const MENU_ROWS: usize = 6;
+
+fn window_start(at: usize, count: usize) -> usize {
+    at.saturating_sub(MENU_ROWS / 2)
+        .min(count.saturating_sub(MENU_ROWS))
+}
+
+fn reference_warning(form: &ConfigForm, field: &ConfigField) -> Option<&'static str> {
+    form.catalog.as_ref()?;
+    let value = local_value(form, &field.path)?;
+    let reference = match field.path.as_slice() {
+        [g, _, k] if g == "runners" && (k == "provider" || k == "fallback") => true,
+        [g, _, k] if g == "commands" && k == "environment" => true,
+        _ => field.path == ["guards"],
+    };
+    if !reference {
+        return None;
+    }
+    let choices = field_choices(form, &field.path, &[])?;
+    let missing = |s: &str| !choices.values.iter().any(|v| v == s);
+    (value.as_str().is_some_and(missing)
+        || value.as_array().is_some_and(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(missing)
+        }))
+    .then_some("Unresolved reference. Check before launch.")
+}
+
 fn render_fields(
     lines: &mut Vec<Line<'static>>,
     app: &TuiApp,
@@ -353,48 +396,192 @@ fn render_fields(
         return;
     };
     let mut bottom = vec![Line::default()];
-    let mut detail = field.path.join(".");
-    if let Some(value) = &field.effective {
-        detail.push_str(&format!(" · Effective: {value}"));
+    let detail = field.effective.as_ref().map_or_else(
+        || field.path.join("."),
+        |v| {
+            format!(
+                "{} · Effective: {}",
+                field.path.join("."),
+                readable(field, v)
+            )
+        },
+    );
+    for line in hard_wrap_tokens(&detail, width).into_iter().take(2) {
+        bottom.push(Line::styled(line, theme.primary()));
     }
-    bottom.push(Line::styled(
-        truncate_to_width(&detail, width, theme.ellipsis()),
-        theme.primary(),
-    ));
-    if let Some(edit) = &app.editing_field {
-        let (before, after) = app.settings_edit_line.split_at_cursor();
-        let prompt = match edit {
-            Edit::Field(f) if !f.options.is_empty() => {
-                format!("{}   ←  {before}{after}  →", edit.prompt())
+    if field.rules.is_some() {
+        let hints = rule_hints(field);
+        if !hints.is_empty() {
+            for line in hard_wrap_tokens(&hints.join(" · "), width)
+                .into_iter()
+                .take(3)
+            {
+                bottom.push(Line::styled(line, theme.muted()));
             }
-            Edit::Remove { .. } => edit.prompt(),
-            _ => format!("{} › {before}|{after}", edit.prompt()),
-        };
-        if matches!(edit,Edit::Field(f) if f.kind == "list") {
-            bottom.push(Line::styled(
-                "Comma-separated values or JSON list",
-                theme.muted(),
-            ));
         }
-        if matches!(
-            edit,
-            Edit::New {
-                group: "runners",
-                ..
-            }
-        ) {
-            let ids = app.provider_ids();
-            if !ids.is_empty() {
+    }
+    if let Some(edit) = &app.editing_field {
+        let accent = theme.tone(Tone::Accent);
+        if let Edit::Order {
+            items,
+            at,
+            adding: None,
+            field,
+        } = edit
+        {
+            let choices =
+                field_choices(form, &field.path, &app.provider_models).unwrap_or_default();
+            bottom.push(Line::styled(
+                truncate_to_width(&choices.hint, width, theme.ellipsis()),
+                accent,
+            ));
+            if items.is_empty() {
                 bottom.push(Line::styled(
-                    truncate_to_width(&ids.join(" · "), width, theme.ellipsis()),
+                    "No entries. Press + to add one.",
                     theme.muted(),
                 ));
             }
-        }
-        let mut chunks = hard_wrap_tokens(&prompt, width);
-        let skip = chunks.len().saturating_sub((height / 3).max(2));
-        for chunk in chunks.drain(skip..) {
-            bottom.push(Line::styled(chunk, theme.tone(Tone::Accent)));
+            let first = window_start(*at, items.len());
+            for (i, target) in items.iter().enumerate().skip(first).take(MENU_ROWS) {
+                let detail = choices
+                    .details
+                    .get(target)
+                    .map(String::as_str)
+                    .unwrap_or_else(|| {
+                        if form.catalog.is_some() && !choices.values.contains(target) {
+                            if field.path.last().is_some_and(|s| s == "secrets") {
+                                "Manual name"
+                            } else {
+                                "Unresolved"
+                            }
+                        } else {
+                            ""
+                        }
+                    });
+                let detail = if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {detail}")
+                };
+                let prefix = if i == *at { "›" } else { " " };
+                let row = format!("{prefix} {}  {target}{detail}", i + 1);
+                bottom.push(Line::styled(
+                    truncate_to_width(&row, width, theme.ellipsis()),
+                    if i == *at {
+                        theme.selected()
+                    } else {
+                        theme.body()
+                    },
+                ));
+            }
+            bottom.push(Line::styled("↑↓ select  ←→ move  + add  x remove", accent));
+        } else if let Edit::Switch { name, .. } = edit {
+            let runner = form.values.get("runners").and_then(|r| r.get(name));
+            let current = |k: &str| {
+                runner
+                    .and_then(|r| r.get(k))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("default")
+            };
+            let review = format!(
+                "{} Review model {} and effort {}.",
+                edit.prompt(),
+                current("model"),
+                current("effort")
+            );
+            for chunk in hard_wrap_tokens(&review, width).into_iter().take(3) {
+                bottom.push(Line::styled(chunk, theme.tone(Tone::Warning)));
+            }
+            bottom.push(Line::styled(
+                "Enter keep both · x reset both · Esc cancel",
+                accent,
+            ));
+        } else if matches!(edit, Edit::Remove { .. }) {
+            bottom.push(Line::styled(
+                truncate_to_width(&edit.prompt(), width, theme.ellipsis()),
+                accent,
+            ));
+        } else {
+            let (before, after) = app.settings_edit_line.split_at_cursor();
+            let prompt = format!("{} › {before}|{after}", edit.prompt())
+                .replace('\t', "⇥")
+                .replace('\n', "↵\n");
+            let chunks = hard_wrap_tokens(&prompt, width);
+            let cursor = chunks
+                .iter()
+                .position(|line| line.contains('|'))
+                .unwrap_or_default();
+            let max = if edit.command() { 6 } else { 2 };
+            for chunk in chunks
+                .into_iter()
+                .skip(cursor.saturating_sub(max - 1))
+                .take(max)
+            {
+                bottom.push(Line::styled(chunk, accent));
+            }
+            if let (Some(at), Some(menu)) = (edit.menu_cursor(), app.settings_menu(edit)) {
+                bottom.push(Line::styled(
+                    truncate_to_width(&menu.hint, width, theme.ellipsis()),
+                    theme.muted(),
+                ));
+                if menu.rows.is_empty() {
+                    bottom.push(Line::styled(
+                        "No matches. Type a name or change the filter.",
+                        theme.muted(),
+                    ));
+                }
+                let first = window_start(at, menu.rows.len());
+                for (i, row) in menu.rows.iter().enumerate().skip(first).take(MENU_ROWS) {
+                    let prefix = if i == at { "›" } else { " " };
+                    let style = if i == at {
+                        theme.selected()
+                    } else if matches!(row.action, Selection::Blocked(_)) {
+                        theme.muted()
+                    } else {
+                        theme.body()
+                    };
+                    bottom.push(Line::styled(
+                        truncate_to_width(
+                            &format!("{prefix} {}", row.label),
+                            width,
+                            theme.ellipsis(),
+                        ),
+                        style,
+                    ));
+                }
+                if let Some(Selection::Blocked(reason)) = menu
+                    .rows
+                    .get(at)
+                    .map(|r| &r.action)
+                    .filter(|_| fields.error.is_none())
+                {
+                    for line in hard_wrap_tokens(reason, width).into_iter().take(3) {
+                        bottom.push(Line::styled(line, theme.tone(Tone::Warning)));
+                    }
+                }
+            } else if edit.command() {
+                bottom.push(Line::styled(
+                    "Ctrl+N new line · paste keeps whitespace",
+                    theme.muted(),
+                ));
+            } else if let Edit::Field(f) = edit {
+                let hint = match f.rules.as_ref().and_then(|r| r.quantity) {
+                    Some(ConfigQuantity::Bytes) => {
+                        "Tab cycles B, KiB, MiB, GiB. Bare numbers are bytes."
+                    }
+                    Some(ConfigQuantity::Duration) => {
+                        "Tab cycles s, m, h, d. Or type a value like 1h 30m."
+                    }
+                    None if f.kind == "list" => "Comma-separated values or JSON list",
+                    _ => &f.description,
+                };
+                if !hint.is_empty() {
+                    bottom.push(Line::styled(
+                        truncate_to_width(hint, width, theme.ellipsis()),
+                        theme.muted(),
+                    ));
+                }
+            }
         }
     } else {
         let help = if field.description.is_empty() {
@@ -406,10 +593,13 @@ fn render_fields(
             truncate_to_width(help, width, theme.ellipsis()),
             theme.muted(),
         ));
+        if let Some(warning) = reference_warning(form, field) {
+            bottom.push(Line::styled(warning, theme.tone(Tone::Warning)));
+        }
         if app.is_admin() {
             bottom.push(Line::styled(
                 truncate_to_width(
-                    "+ runner   c command   a field   y Advanced YAML",
+                    "/ find   + runner   c command   a field   y YAML",
                     width,
                     theme.ellipsis(),
                 ),
@@ -444,22 +634,27 @@ fn render_fields(
         }
         let local = local_value(form, &item.path);
         let text = match local {
-            Some(value) if item.kind == "toggle" => {
-                if value.as_bool() == Some(true) {
-                    "On".into()
-                } else {
-                    "Off".into()
-                }
+            Some(value) if item.kind == "command" => value_text(value).replace('\n', " ↵ "),
+            Some(value)
+                if item.kind == "list" && value.as_array().is_some_and(|a| !a.is_empty()) =>
+            {
+                value
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(value_text)
+                    .collect::<Vec<_>>()
+                    .join(" · ")
             }
-            Some(value) => value_text(value),
+            Some(value) => readable(item, &value_text(&display_value(&item.path, value))),
             None => match item.path.as_slice() {
                 [group, _, key] if group == "runners" && key == "model" => "Automatic".into(),
                 [group, _, key] if group == "runners" && key == "fallback" => "None".into(),
                 [group, _, _] if group == "runners" || group == "commands" => "Default".into(),
-                _ => item
-                    .effective
-                    .as_ref()
-                    .map_or_else(|| "Inherited".to_owned(), |v| format!("{v} · inherited")),
+                _ => item.effective.as_ref().map_or_else(
+                    || "Inherited".to_owned(),
+                    |v| format!("{} · inherited", readable(item, v)),
+                ),
             },
         };
         let left = (width / 2).min(31);
@@ -485,6 +680,10 @@ fn render_fields(
             Span::styled(label, style),
             Span::styled(value, value_style),
         ]));
+    }
+    let room = height.saturating_sub(lines.len() + 1);
+    if bottom.len() > room {
+        bottom.drain(..bottom.len() - room);
     }
     let visible = height.saturating_sub(lines.len() + bottom.len());
     let first = selected

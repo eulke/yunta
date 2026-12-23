@@ -1202,7 +1202,7 @@ impl TuiApp {
             return UpdateOutcome::handled(Vec::new());
         }
         if self.editing_settings {
-            self.settings_edit_line.insert_paste(raw);
+            self.paste_setting(raw);
             return UpdateOutcome::handled(Vec::new());
         }
         UpdateOutcome::ignored()
@@ -3449,8 +3449,12 @@ impl TuiApp {
                 self.screen = ScreenId::Inbox;
                 UpdateOutcome::handled(Vec::new())
             }
-            KeyCode::Tab => {
-                self.settings_scope = self.settings_scope.next();
+            KeyCode::Tab | KeyCode::Right | KeyCode::BackTab | KeyCode::Left => {
+                self.settings_scope = if matches!(key.code, KeyCode::BackTab | KeyCode::Left) {
+                    self.settings_scope.next().next()
+                } else {
+                    self.settings_scope.next()
+                };
                 self.settings_scroll = 0;
                 let scope = self.settings_scope;
                 let mut effects = Vec::new();

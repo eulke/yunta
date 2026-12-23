@@ -144,6 +144,8 @@ pub enum ConfigAction {
     Show,
     /// Show one local value and its effective value when available.
     Get(ConfigKey),
+    /// List permitted values, references and constraints for one key. TSV prints one choice per line.
+    Options(ConfigKey),
     /// Set one field while keeping the other entries in this layer.
     Set {
         #[command(flatten)]
