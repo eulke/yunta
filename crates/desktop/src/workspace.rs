@@ -31,19 +31,23 @@ use yunta_protocol::methods::{
 use yunta_protocol::views::{
     ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, GrantProposalView,
     MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity, NoteDestination,
-    PackSummary, PendingMigrationView, ProjectInitView, ProviderModelCatalogView,
-    ProviderStatusView, RunView, SessionView, SubscriptionEvent, VoiceCursor, VoiceMessage,
-    WorkflowCheckView, WorkflowDiagnosticView, WorkflowPlace, WorkflowSourceView,
-    WorkflowSummaryView,
+    PackSummary, PendingMigrationView, ProjectInitView, ProviderStatusView, RunView, SessionView,
+    SubscriptionEvent, VoiceCursor, VoiceMessage, WorkflowCheckView, WorkflowDiagnosticView,
+    WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
+use yunta_render::model_picker::ModelLists;
+use yunta_render::next_model::NextModel;
 use yunta_render::plan::option_label;
+use yunta_render::project_runners::ProjectRunners;
 
 use crate::actions::PRIMARY_MOD_LABEL;
+use crate::clock::Clock;
 use crate::geometry::{
     PersistedWorkspaceGeometry, WindowGeometry, MAX_BOTTOM_DOCK_PX, MAX_LEFT_DOCK_PX,
     MAX_RIGHT_DOCK_PX, MIN_BOTTOM_DOCK_PX, MIN_LEFT_DOCK_PX, MIN_RIGHT_DOCK_PX,
 };
 use crate::new_run::{NewRuns, StartAccess};
+use crate::next_model::{NextPick, ResumeReview, StoppedPlace};
 use crate::preview::build_preview_dataset;
 use crate::theme::DesktopTheme;
 use crate::workspaces_model::{
@@ -145,7 +149,7 @@ impl FactorySection {
             Self::Settings => "Three-scope Person, Project, and Organization configuration",
             Self::Migrations => "Storage schema, projections, and configuration migrations",
             Self::Packs => "Installed workflow and prompt packs",
-            Self::Providers => "Configured provider CLIs, auto defaults, and model catalogs",
+            Self::Providers => "The CLIs that run your agents and the models each one has",
         }
     }
 
@@ -1266,6 +1270,8 @@ pub struct ArmedConfirmation {
     pub answered_questions: usize,
     pub total_questions: usize,
     pub adjustment_text: String,
+    /// The model a `retry` goes on with. Absent to go on with the one the run has.
+    pub with: Option<NextPick>,
     pub submitting: bool,
 }
 
@@ -1473,6 +1479,7 @@ pub struct PaletteItem {
 /// Shared workstation state entity observed by main and tear-off windows.
 pub struct DesktopStore {
     pub theme: DesktopTheme,
+    pub clock: Clock,
     pub last_appearance: gpui::WindowAppearance,
     pub geometry_path: Option<PathBuf>,
     pub main_window_geometry: WindowGeometry,
@@ -1506,7 +1513,8 @@ pub struct DesktopStore {
     pub workspace_admin: WorkspaceAdminState,
     pub work_inbox: WorkInboxState,
     pub runs: Vec<RunView>,
-    pub resume_review: Option<(RunId, u64, std::time::Instant)>,
+    pub resume_review: Option<ResumeReview>,
+    pub(crate) next_models: BTreeMap<StoppedPlace, NextModel>,
     pub receipt_details: Option<RunId>,
     pub workflows: Vec<WorkflowSummaryView>,
     pub open_decisions: BTreeMap<RunId, Vec<DecisionSummaryView>>,
@@ -1575,7 +1583,13 @@ pub struct DesktopStore {
     pub packs: Vec<PackSummary>,
     pub global_packs: Vec<PackSummary>,
     pub providers: Vec<ProviderStatusView>,
-    pub provider_models: Vec<ProviderModelCatalogView>,
+    /// The models the Providers page shows, and which question about them is on its way.
+    pub provider_models: ModelLists,
+    /// The runners of the project the app is on, as its configuration resolves. `None` until the
+    /// daemon says them.
+    pub(crate) project_runners: Option<ProjectRunners>,
+    /// Whether Settings opens at the runners, the next time it paints.
+    pub(crate) settings_at_runners: bool,
     /// The last probe asked for each provider, painted on its card in the Providers view.
     pub provider_probes: BTreeMap<String, ProviderProbe>,
     pub work_subtab: WorkSubtab,
@@ -1609,6 +1623,7 @@ impl DesktopStore {
 
         let mut store = Self {
             theme,
+            clock: Clock::default(),
             last_appearance: gpui::WindowAppearance::Dark,
             geometry_path,
             main_window_geometry: geom.main_window,
@@ -1651,6 +1666,7 @@ impl DesktopStore {
             work_inbox: WorkInboxState::default(),
             runs: Vec::new(),
             resume_review: None,
+            next_models: BTreeMap::new(),
             receipt_details: None,
             workflows: Vec::new(),
             open_decisions: BTreeMap::new(),
@@ -1712,7 +1728,9 @@ impl DesktopStore {
             packs: Vec::new(),
             global_packs: Vec::new(),
             providers: Vec::new(),
-            provider_models: Vec::new(),
+            provider_models: ModelLists::default(),
+            project_runners: None,
+            settings_at_runners: false,
             provider_probes: BTreeMap::new(),
             work_subtab: WorkSubtab::MergeQueue,
             work_status_filter: None,
@@ -1798,6 +1816,7 @@ impl DesktopStore {
             .into_iter()
             .map(|(scope, src)| (scope, ConfigScopeEditorState::from_source_view(scope, src)))
             .collect();
+        self.config_project = Some(crate::preview::new_run::PROJECT.to_owned());
         for scope in [
             ConfigScope::Person,
             ConfigScope::Project,
@@ -1811,8 +1830,7 @@ impl DesktopStore {
         self.merge_queue = Some(data.merge_queue);
         self.initiatives = data.initiatives;
         self.packs = data.packs;
-        self.providers = data.providers;
-        self.provider_models = data.provider_models;
+        self.providers_read(data.providers);
         self.connected_role = Some(Role::Admin);
         self.maintenance_reason = None;
         self.migration_plan = Some(data.migration_plan);
@@ -1840,6 +1858,15 @@ impl DesktopStore {
         (scope == ConfigScope::Project)
             .then(|| self.config_project.clone())
             .flatten()
+    }
+
+    /// The project of the settings on screen, by name. `None` for a layer of every project.
+    pub(crate) fn settings_project(&self) -> Option<String> {
+        let of_project = self.active_settings_scope == ConfigScope::Project;
+        of_project.then(|| {
+            let project = self.config_project.clone();
+            project.unwrap_or_else(|| "this project".to_owned())
+        })
     }
 
     pub(crate) fn sync_config_project(&mut self) {
@@ -3642,7 +3669,9 @@ impl DesktopStore {
         self.packs.clear();
         self.global_packs.clear();
         self.providers.clear();
-        self.provider_models.clear();
+        self.provider_models = ModelLists::default();
+        self.project_runners = None;
+        self.next_models.clear();
         self.provider_probes.clear();
         self.work_status_filter = None;
         self.needs_project_picker = false;
@@ -4115,6 +4144,7 @@ impl DesktopStore {
             answered_questions,
             total_questions,
             adjustment_text,
+            with: None,
             submitting: false,
         });
     }
@@ -5200,7 +5230,6 @@ mod tests {
     fn session_continuity_preserves_open_file_scroll_cursor_and_drafts_across_switches_and_pushes()
     {
         let mut store = preview_store();
-        assert_eq!(store.runs.len(), 2);
         let first_id = store.runs.first().expect("run 1").id.as_str().to_string();
         let second_id = store.runs.get(1).expect("run 2").id.as_str().to_string();
 

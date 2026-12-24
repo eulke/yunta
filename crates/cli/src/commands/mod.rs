@@ -5,6 +5,7 @@
 //! semantics.
 
 mod config;
+mod models;
 mod ops;
 mod organizations;
 mod platform;
@@ -281,9 +282,30 @@ impl<'a> CommandCtx<'a> {
         graph_format: Option<&str>,
     ) -> CliOutput {
         match self.invoke(method, params).await {
-            Ok(val) => self.format_output(method, &val, graph_format),
+            Ok(val) => self.show(method, &val, graph_format).await,
             Err(err) => self.render_error(&err),
         }
+    }
+
+    /// [`Self::format_output`], and how the run in `val` goes on when it stopped on a session.
+    pub(crate) async fn show(
+        &self,
+        method: Method,
+        val: &Value,
+        graph_format: Option<&str>,
+    ) -> CliOutput {
+        let mut out = self.format_output(method, val, graph_format);
+        if !self.flags.json && !self.flags.tsv && out.exit_code == 0 {
+            let way_on = models::way_on(self, method, val).await;
+            out.stdout.push_str(&way_on.unwrap_or_default());
+        }
+        out
+    }
+
+    /// Whether the role of this connection may call `method`, when the server says which it has.
+    pub(crate) fn can(&self, method: Method) -> bool {
+        let role = self.transport.connected_role();
+        role.is_none_or(|role| role.can_invoke(method))
     }
 
     pub(crate) fn format_output(
@@ -749,7 +771,8 @@ pub async fn execute_parsed(
             grant,
             cap,
             runner,
-        } => runs::handle_resume(&ctx, run, grant, cap, runner).await,
+            model,
+        } => runs::handle_resume(&ctx, run, grant.map(|amount| (cap, amount)), runner, model).await,
         Command::Grant {
             run,
             amount,
@@ -817,7 +840,9 @@ pub async fn execute_parsed(
         Command::Pack { action } => ops::handle_pack(&ctx, action).await,
         Command::Provider { action } => match action {
             ProviderAction::List => ctx.exec(Method::ProviderList, json!({})).await,
-            ProviderAction::Models => ctx.exec(Method::ProviderModels, json!({})).await,
+            ProviderAction::Models { refresh } => {
+                models::handle_provider_models(&ctx, refresh).await
+            }
             ProviderAction::Status => ctx.exec(Method::ProviderStatus, json!({})).await,
             ProviderAction::Probe {
                 provider,

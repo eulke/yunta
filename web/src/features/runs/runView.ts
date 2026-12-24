@@ -1,4 +1,13 @@
-import type { DecisionSummaryView, Event, RouteStop, RunView } from "../../protocol/generated";
+import type {
+  DecisionSummaryView,
+  Event,
+  NodeRouteView,
+  RouteStop,
+  RunView,
+  SeatView,
+  SessionView,
+} from "../../protocol/generated";
+import { type InUse, sessionInUse } from "../models/ModelInUse";
 export function runDecision(run: RunView, canApprove: boolean) {
   const open = run.decisions.filter((d) => d.open);
   return (canApprove ? open.find((d) => d.can_resolve !== false) : undefined) ?? open[0];
@@ -28,6 +37,39 @@ export function nextAgent(run: RunView): RouteStop | undefined {
  */
 export function onlyRunner({ runners = [] }: RouteStop): string | undefined {
   return runners.length === 1 ? runners[0] : undefined;
+}
+/** A session of a step, or the seat it takes, and the model it runs on. */
+export interface StepAgent {
+  /** Which reviewer it is. `null` when the step has one session. */
+  role: string | null;
+  model: InUse;
+}
+/**
+ * What runs the step `node`: the last session of each of its seats in this visit, and what a seat
+ * that has none yet starts with. A run whose steps say no seats has its sessions alone.
+ */
+export function agentsOf(run: RunView, { path, visits, seats = [] }: NodeRouteView): StepAgent[] {
+  const ran = run.sessions.filter(({ node, visit }) => node === path && visit === visits);
+  const last = ran.at(-1);
+  if (seats.length === 0) return last ? [{ role: null, model: sessionInUse(last) }] : [];
+  const alone = seats.length === 1;
+  const isIn = (seat: SeatView, { runner, accounting }: SessionView) =>
+    alone || (accounting?.review_role ?? runner) === seat.role;
+  return seats.map((seat) => {
+    const session = ran.findLast((each) => isIn(seat, each));
+    return {
+      role: alone ? null : seat.role,
+      model: session
+        ? sessionInUse(session)
+        : { cli: seat.cli ?? null, words: seat.model, tookOver: null },
+    };
+  });
+}
+/** The model that person talks to, as `onlyRunner` says who it is. */
+export function onlyModel(run: RunView, { label }: RouteStop): InUse | undefined {
+  const step = run.route.nodes.find(({ path }) => path === label);
+  const [agent, ...others] = step ? agentsOf(run, step) : [];
+  return others.length === 0 ? agent?.model : undefined;
 }
 /**
  * The stops as a run on its way shows them. Where the run is stands out, so a gate it has yet to

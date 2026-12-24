@@ -106,8 +106,12 @@ pub enum PackAction {
 pub enum ProviderAction {
     /// List known providers and binary status.
     List,
-    /// List default models per provider.
-    Models,
+    /// List the models of each provider, with their IDs and effort levels.
+    Models {
+        /// Ask each CLI for new models first.
+        #[arg(long)]
+        refresh: bool,
+    },
     /// Show provider binary availability and hosts.
     Status,
     /// Show how a provider would launch on this machine and prove each step, spending no

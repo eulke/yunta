@@ -52,12 +52,13 @@ const MAX_PROBE_OUTPUT_BYTES: usize = 64 * 1024;
 /// Maximum characters included from redacted stderr tails in probe check details.
 const MAX_PROBE_ERROR_DETAIL_CHARS: usize = 400;
 
-/// Result of running a one-shot confined CLI command (`--version`, `auth status`, `login status`).
-struct ConfinedOneshotOutput {
-    exit_code: Option<i32>,
-    stdout: String,
-    stderr: String,
-    timed_out: bool,
+/// Result of running a one-shot confined CLI command (`--version`, `auth status`, `login status`,
+/// `models`).
+pub(crate) struct ConfinedOneshotOutput {
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) timed_out: bool,
 }
 
 async fn read_bounded_into(
@@ -92,7 +93,7 @@ fn take_shared_utf8(shared: &Arc<Mutex<Vec<u8>>>) -> String {
         .unwrap_or_default()
 }
 
-async fn run_confined_oneshot(
+pub(crate) async fn run_confined_oneshot(
     confinement: &Confinement,
     program: &Path,
     args: &[String],
@@ -174,7 +175,7 @@ fn format_exit_status(code: Option<i32>) -> String {
     code.map_or_else(|| "signal".to_string(), |c| format!("exit {c}"))
 }
 
-fn trim_detail(text: &str) -> String {
+pub(crate) fn trim_detail(text: &str) -> String {
     let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if compact.chars().count() <= MAX_PROBE_ERROR_DETAIL_CHARS {
         compact

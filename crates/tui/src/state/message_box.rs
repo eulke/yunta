@@ -13,6 +13,7 @@ use yunta_domain::id::{RunId, SessionId};
 use yunta_domain::outline::RouteStop;
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::SessionView;
+use yunta_render::views::session_model;
 
 use super::{RunDetailTab, RunWords, TuiApp, UpdateOutcome};
 use crate::intent::{Effect, TextEditBuffer};
@@ -48,6 +49,8 @@ enum Addressee {
 pub(crate) struct Recipient {
     pub(crate) step: String,
     pub(crate) runner: Option<String>,
+    /// `Opus 5.6 · High`, once the run says it.
+    pub(crate) model: Option<String>,
     /// Which visit of the step this is, from 1.
     pub(crate) visit: u32,
 }
@@ -81,6 +84,7 @@ impl TuiApp {
         self.message_box.first = Some(Recipient {
             step: first.label.clone(),
             runner: first.only_runner().map(ToString::to_string),
+            model: self.first_model(first),
             visit: 1,
         });
         self.message_box.open = true;
@@ -164,6 +168,16 @@ impl TuiApp {
             })
     }
 
+    /// The model the one agent of `first` starts with.
+    fn first_model(&self, first: &RouteStop) -> Option<String> {
+        let mut nodes = self.active_run.as_ref()?.route.nodes.iter();
+        let node = nodes.find(|node| node.path.as_str() == first.label)?;
+        match node.seats.as_slice() {
+            [seat] => Some(seat.model.clone()),
+            _ => None,
+        }
+    }
+
     /// Whom the message goes to: the visit it is for while that visit takes messages, or the
     /// agent the run is about to start.
     pub(crate) fn recipient(&self) -> Option<Recipient> {
@@ -173,6 +187,7 @@ impl TuiApp {
         self.draft_agent().map(|session| Recipient {
             step: session.node.to_string(),
             runner: Some(session.runner.clone()),
+            model: Some(session_model(session)),
             visit: session.visit,
         })
     }

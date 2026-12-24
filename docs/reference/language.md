@@ -113,15 +113,50 @@ Set `limits.judgment_timeout` (default `10m`, e.g. `90s` or `15m`) to bound any 
 
 ## Runner configuration (`model` and `effort`)
 
-Each entry under `runners:` declares a `provider` and optional `model`, `effort`, and `fallback` list:
+A workflow names a runner and never a model. The same workflow then runs in projects that use other models, and nobody edits it when a version comes out. Three levels settle what a session runs:
 
-- Omit `model` or set `model: auto` to track the provider's default recommendation.
-- With Claude, `haiku`, `sonnet`, and `opus` track the latest release in each family; supply a full model ID to pin an exact version.
-- Named profiles under `providers:` override built-in names (`cli: claude` uses Claude families/efforts; `acp:` uses the declared command). Only the built-in Codex CLI runs a live model probe.
-- When organization policy defines `models_allow`, automatic runners fail closed (`policy_model_pin_required`) until reachable runners, fallbacks, and called workflows pin allowed models.
-- Set `effort: adaptive` on supported profiles to request low effort for narrow tasks, medium for broader tasks, and high for invariants, multi-dependency work, or integration repairs. `effort` never changes workflow routing or approvals.
+1. **The workflow** asks for a runner by its name: `runner: builder`.
+2. **The configuration** says what that name is here. Each entry under `runners:` has a `provider` and, when you want them, a `model`, an `effort` and a `fallback` list. The `model` is a rule.
+3. **The run** fixes the exact version each rule stands for when it starts, and keeps it until it ends. A version that comes out meanwhile is for the next run. The person who starts a run can [pick other models for it](cli-and-config.md#pick-the-models-of-one-run).
 
-Run `yunta provider status`, `yunta provider models`, and `yunta check --config` to verify effective runner settings, or `yunta migrate --apply --id config.project.auto_models` to upgrade starter model pins cleanly.
+```yaml
+runners:
+  builder: { provider: claude, model: opus, effort: high, fallback: [spare] }
+  spare: { provider: codex }
+  auditor: { provider: claude, model: claude-opus-5-6 }
+```
+
+| `model:` | Yunta calls it | What a new run starts with |
+| --- | --- | --- |
+| Omitted, or `auto` | `Claude Code default` | The model the CLI runs when nobody asks for one |
+| A family, `opus` | `Latest Opus` | The newest version of the family that the CLI lists and your organization allows |
+| An ID, `claude-opus-5-6` | `Opus 5.6` | That version, until someone changes the configuration |
+
+`yunta provider models` prints the families and the IDs each CLI lists:
+
+- **Claude Code** has the families `haiku`, `sonnet`, `opus` and `fable`. It takes a family by its name, so a run can start with one before Yunta has the list.
+- **Codex** has families such as `gpt-sol` and `gpt-astra`, and IDs such as `gpt-6.3-astra`.
+- **Antigravity** has families such as `gemini-neon`, and IDs such as `gemini-4-neon`.
+- **Codex and Antigravity take exact IDs only.** A start that cannot get their list refuses a family (`models_not_listed`).
+- **A provider's default** is the one its CLI has under `defaults.loads`. A step with another `loads:` runs the default of that one, so the run says `Codex default` for it until the session opens and names its model.
+- **A custom `acp:` agent** takes an ID as you write it. A name an agent does not list is not an error: the agent answers for it.
+
+A named profile under `providers:` follows the CLI it runs: `cli: claude` takes the families and the levels of Claude Code. A profile with a `gateway` also takes the place of that CLI, so a runner that writes `provider: claude` runs on it. `provider: agy`, after the program of Antigravity, is `antigravity`. Lists, sessions and organization policies have each provider by one name, the profile's or the CLI's ID, whichever of them a runner writes. Yunta asks a CLI for its models when a screen offers them or a start needs them, and a provider with a `command:` of its own only when a person looks for new models ([how lists are kept](cli-and-config.md#model-lists)).
+
+### Effort
+
+- `effort` takes one of the levels of the model: `low`, `medium`, `high`, `xhigh`, `max`, and on Codex `ultra` and `persistent`. The levels differ from one model to another. Omit it for the model's own level.
+- When the model a rule stands for lacks the level, the session runs at the model's own level and the launch report warns about it. So `effort: xhigh` keeps working when the newest version has no such level.
+- `effort: adaptive` asks for low effort in narrow tasks, medium in broader ones, and high for invariants, tasks with several dependencies and integration repairs. It needs a model with those three levels.
+- `effort` never changes the routes of a workflow or its approvals.
+
+### Fallbacks and picks
+
+- The runners in `fallback` take over in order when the account of the first one is refused, each with its own rule.
+- A model a person picks takes the place of the runner the step asks for and leaves its `fallback` list as it is. Reviewers under `independence: provider` or `independence: model` keep their own models unless the pick names their step.
+- [`models_allow`](../guides/organizations.md#allow-models) judges the exact version, whether a rule or a person chose it. A start that needs a list to know the version asks the CLI for it, and is refused when the CLI gives none (`models_not_listed`). A provider's default is refused (`policy_model_pin_required`) when the provider does not say which model it is.
+
+Run `yunta provider status` to see what each runner stands for, and `yunta check --config` to check the file. `yunta migrate --apply --id config.project.auto_models` takes out the versions an earlier starter configuration wrote.
 
 ### Provider gateways and secrets (`providers.<id>.gateway`, `providers.<id>.secrets`)
 

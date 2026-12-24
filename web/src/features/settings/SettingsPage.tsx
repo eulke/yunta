@@ -14,7 +14,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { Switch, Tabs } from "radix-ui";
-import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
 import { Button, ModalDialog, TonePill } from "../../components/ui";
@@ -48,13 +48,17 @@ import {
   useProjectInitPreview,
   useSettingsMutations,
 } from "../../protocol/queries";
+import { AllowedModels, type ModelLimits } from "../models/allowedModels";
+import { Connected } from "../models/connected";
 import { OrganizationsAndTeamsSection } from "../organizations/OrganizationsAndTeamsSection";
 import { SetupReturnTarget, usePendingSettingsGuard } from "../work/SetupReturn";
+import { OrganizationModels } from "./OrganizationModels";
 import { SettingsFields } from "./SettingsFields";
 import { ChoiceGroup, inputStyle } from "./SettingsValues";
 import { adoptionLevels, adoptionLevelToNumber, formatAdoptionLevel } from "./settingsChoices";
 import { integerError } from "./settingsQuantities";
-import { FieldValidation, samePath, useSettingsForm } from "./useSettingsForm";
+import { useRunnerSettings } from "./useRunnerSettings";
+import { type Change, FieldValidation, samePath, useSettingsForm } from "./useSettingsForm";
 import { computeLineDiff, type DiffPreviewLine } from "./yamlDiff";
 
 export type SettingsScope = "person" | "project" | "organization";
@@ -267,6 +271,17 @@ function ConfigurationEditor({
     mutations.checkConfig.reset();
     mutations.saveConfig.reset();
   };
+  const edit: Change = (...edits) => {
+    if (!canEdit || busy) return;
+    changed();
+    change(...edits);
+  };
+  const runners = useRunnerSettings(
+    scope === "project" ? (project ?? "this project") : null,
+    form,
+    edit,
+  );
+  const unfinished = !runners.settings.model.canSave();
   const loadKey = `${scope}:${effectiveProject ?? "default"}:${savedRevision ?? "absent"}:${savedSource.length}`;
   useEffect(() => {
     if (!sourceView || initializedFor === loadKey) return;
@@ -279,7 +294,7 @@ function ConfigurationEditor({
     const sameTarget = Boolean(
       initializedFor?.startsWith(`${scope}:${effectiveProject ?? "default"}:`),
     );
-    const hasLocalEdits = sameTarget && (pending || draft !== loadedSource);
+    const hasLocalEdits = sameTarget && (pending || runners.adding || draft !== loadedSource);
     if (hasLocalEdits) {
       setConflictActive(true);
       setConflictSha(savedRevision);
@@ -305,9 +320,10 @@ function ConfigurationEditor({
     loadedSource,
     conflictActive,
     pending,
+    runners.adding,
   ]);
 
-  const isDirty = initializedFor !== null && (pending || draft !== loadedSource);
+  const isDirty = initializedFor !== null && (pending || runners.adding || draft !== loadedSource);
   const latestDraftRef = useRef(draft);
   latestDraftRef.current = draft;
   useEffect(() => {
@@ -348,6 +364,41 @@ function ConfigurationEditor({
     );
   };
 
+  // What takes the whole draft waits until it holds the runner being added.
+  const [waits, setWaits] = useState<keyof typeof steps | null>(null);
+  const steps = {
+    save: () => {
+      setShowDiff(false);
+      performSave(
+        loadedRevision ? { kind: "revision", sha256: loadedRevision } : { kind: "absent" },
+      );
+    },
+    overwrite: () => {
+      mutations.saveConfig.reset();
+      setOverwriteConfirmOpen(true);
+    },
+    diff: () => setShowDiff(true),
+    validate: () => {
+      setSavedNotice(null);
+      mutations.checkConfig.mutate({
+        scope,
+        source: draft,
+        ...(effectiveProject ? { project: effectiveProject } : {}),
+      });
+    },
+    yaml: () => setAdvanced(true),
+  };
+  const takeWhole = (step: keyof typeof steps) => {
+    if (!runners.adding) return steps[step]();
+    runners.act({ kind: "create_runner" });
+    setWaits(step);
+  };
+  useEffect(() => {
+    if (waits === null || (pending && !problem)) return;
+    setWaits(null);
+    if (!problem) steps[waits]();
+  });
+
   const saveDraft = canEdit ? (
     <Button
       variant="primary"
@@ -356,15 +407,11 @@ function ConfigurationEditor({
         !isDirty ||
         busy ||
         pending ||
+        unfinished ||
         conflictActive ||
         (awaitingSavedRevision && configQuery.isFetching)
       }
-      onClick={() => {
-        setShowDiff(false);
-        performSave(
-          loadedRevision ? { kind: "revision", sha256: loadedRevision } : { kind: "absent" },
-        );
-      }}
+      onClick={() => takeWhole("save")}
     >
       <Save className="hidden h-3.5 w-3.5 sm:block" />
       <span>{mutations.saveConfig.isPending ? "Saving…" : "Save"}</span>
@@ -474,8 +521,8 @@ function ConfigurationEditor({
             size="sm"
             variant={advanced ? "secondary" : "ghost"}
             aria-pressed={advanced}
-            disabled={pending}
-            onClick={() => setAdvanced(true)}
+            disabled={pending || unfinished}
+            onClick={() => takeWhole("yaml")}
           >
             Advanced YAML
           </Button>
@@ -491,9 +538,9 @@ function ConfigurationEditor({
           <Button
             variant="secondary"
             size="sm"
-            disabled={!isDirty || pending}
+            disabled={!isDirty || pending || unfinished}
             aria-haspopup="dialog"
-            onClick={() => setShowDiff(true)}
+            onClick={() => takeWhole("diff")}
           >
             <Eye className="hidden h-3.5 w-3.5 sm:block" />
             <span>Preview diff</span>
@@ -501,15 +548,8 @@ function ConfigurationEditor({
           <Button
             variant="secondary"
             size="sm"
-            disabled={mutations.checkConfig.isPending || pending || !initializedFor}
-            onClick={() => {
-              setSavedNotice(null);
-              mutations.checkConfig.mutate({
-                scope,
-                source: draft,
-                ...(effectiveProject ? { project: effectiveProject } : {}),
-              });
-            }}
+            disabled={mutations.checkConfig.isPending || pending || unfinished || !initializedFor}
+            onClick={() => takeWhole("validate")}
           >
             <span>{mutations.checkConfig.isPending ? "Checking…" : "Validate"}</span>
           </Button>
@@ -583,6 +623,11 @@ function ConfigurationEditor({
             Checking changes…
           </p>
         ) : null}
+        {unfinished ? (
+          <p role="status" className="text-caption text-ink-muted">
+            The new runner needs a name and a model before you save.
+          </p>
+        ) : null}
         {pending && problem ? (
           <div
             role="alert"
@@ -596,7 +641,13 @@ function ConfigurationEditor({
             {issue && !incomplete.length && (!issueField || !issue.rule) ? (
               <p className="max-h-20 overflow-y-auto text-caption">{issue.message}</p>
             ) : null}
-            <Button size="sm" onClick={reset}>
+            <Button
+              size="sm"
+              onClick={() => {
+                reset();
+                runners.forget(form);
+              }}
+            >
               Undo pending edits
             </Button>
           </div>
@@ -612,6 +663,7 @@ function ConfigurationEditor({
         confirmTone="danger"
         onConfirm={() => {
           reset();
+          runners.forget(form);
           changed();
           setShowDiff(false);
           setDiscardOpen(false);
@@ -837,11 +889,8 @@ function ConfigurationEditor({
                   <Button
                     variant="primary"
                     size="sm"
-                    disabled={busy || pending}
-                    onClick={() => {
-                      mutations.saveConfig.reset();
-                      setOverwriteConfirmOpen(true);
-                    }}
+                    disabled={busy || pending || unfinished}
+                    onClick={() => takeWhole("overwrite")}
                   >
                     <span>Overwrite with my draft…</span>
                   </Button>
@@ -884,15 +933,11 @@ function ConfigurationEditor({
                 form={form}
                 focusPath={focusPath}
                 values={values}
+                runners={runners}
                 effective={effectiveConfig}
                 personal={scope === "person"}
                 canEdit={canEdit && !busy}
-                change={(...edits) => {
-                  if (canEdit && !busy) {
-                    changed();
-                    change(...edits);
-                  }
-                }}
+                change={edit}
                 workspacePreview={(branch, worktree) => (
                   <WorkspaceNamingPreviewSection
                     branchTemplate={branch ?? DEFAULT_BRANCH_TEMPLATE}
@@ -1187,6 +1232,10 @@ const policyCeilings = [
 
 type Ceiling = (typeof policyCeilings)[number]["key"];
 
+function limitsOf({ providers_allow = [], models_allow = [] }: OrgPolicy): ModelLimits {
+  return { providers_allow, models_allow };
+}
+
 function OrganizationPolicySection({
   policy,
   active,
@@ -1210,7 +1259,10 @@ function OrganizationPolicySection({
     const amount = amounts[key] ?? draft[key];
     return amount == null ? undefined : integerError(String(amount));
   };
-  const invalid = policyCeilings.some(({ key }) => errorFor(key));
+  const [allowed] = useState(() => new Connected(new AllowedModels(limitsOf(policy))));
+  useSyncExternalStore(allowed.subscribe, allowed.version);
+  const invalid =
+    allowed.model.problem() !== null || policyCeilings.some(({ key }) => errorFor(key));
   const [loadedPolicyJson, setLoadedPolicyJson] = useState<string>(() => JSON.stringify(policy));
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
@@ -1226,8 +1278,9 @@ function OrganizationPolicySection({
       setDraft(policy);
       setAmounts({});
       setLoadedPolicyJson(serverPolicyJson);
+      allowed.change((model) => model.signedRead(limitsOf(policy)));
     }
-  }, [policy, serverPolicyJson, loadedPolicyJson, draftJson, invalid]);
+  }, [policy, serverPolicyJson, loadedPolicyJson, draftJson, invalid, allowed]);
 
   useEffect(() => {
     onDirtyChange(isDirty);
@@ -1237,6 +1290,12 @@ function OrganizationPolicySection({
   const updatePolicy = (patch: Partial<OrgPolicy>) => {
     setSavedNotice(null);
     setDraft((prev) => ({ ...prev, ...patch }));
+  };
+
+  const chooseModels = (step: (model: AllowedModels) => void) => {
+    allowed.change(step);
+    const { providers_allow, models_allow } = allowed.model.limits();
+    updatePolicy({ providers_allow: [...providers_allow], models_allow: [...models_allow] });
   };
 
   return (
@@ -1282,6 +1341,8 @@ function OrganizationPolicySection({
       ) : null}
 
       {mutations.savePolicy.isError ? <ErrorBanner error={mutations.savePolicy.error} /> : null}
+
+      <OrganizationModels allowed={allowed} disabled={disabled} onChoose={chooseModels} />
 
       <div className="divide-y divide-border-subtle border-y border-border-subtle">
         <ToggleRow
@@ -1411,22 +1472,6 @@ function OrganizationPolicySection({
             {draft.network_ceiling ?? "open"}
           </dd>
         </div>
-        <div>
-          <dt className="text-caption text-ink-muted">Allowed providers</dt>
-          <dd className="font-mono text-code text-ink-primary">
-            {draft.providers_allow && draft.providers_allow.length > 0
-              ? draft.providers_allow.join(", ")
-              : "all configured"}
-          </dd>
-        </div>
-        <div>
-          <dt className="text-caption text-ink-muted">Allowed models</dt>
-          <dd className="font-mono text-code text-ink-primary">
-            {draft.models_allow && draft.models_allow.length > 0
-              ? draft.models_allow.join(", ")
-              : "all configured"}
-          </dd>
-        </div>
       </dl>
 
       <ConfirmModal
@@ -1446,6 +1491,7 @@ function OrganizationPolicySection({
             {
               onSuccess: () => {
                 setLoadedPolicyJson(JSON.stringify(savingDraft));
+                allowed.change((model) => model.signedRead(limitsOf(savingDraft)));
                 setAmounts({});
                 setConfirmOpen(false);
                 setSavedNotice("Signed organization policy activated.");

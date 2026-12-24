@@ -23,24 +23,25 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use yunta_domain::config::LoadsPolicy;
+use yunta_domain::config::{HostConfig, KnownCli, LoadsPolicy};
 use yunta_domain::event::{
     Actor, DecisionKind, DecisionResolutionHow, Event, EventBody, RunStatus, Surface,
 };
-use yunta_domain::id::{GateId, OptionId, RunnerName, SecretName, Timestamp};
+use yunta_domain::id::{GateId, OptionId, ProviderId, RunnerName, SecretName, Timestamp};
 use yunta_domain::launch::{LaunchIssue, SecretIssue};
+use yunta_domain::model::{models, ListedModel, ProviderModels};
 use yunta_domain::policy::{ExecutionMode, OrgPolicy};
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    AuditExportPage, AuditExportParams, DecisionResolveParams, PolicySaveParams, PreflightMode,
-    RunPreflightParams, RunRequest,
+    AuditExportPage, AuditExportParams, DecisionResolveParams, DecisionResolveResult,
+    PolicySaveParams, PreflightMode, Role, RunPreflightParams, RunRequest,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::views::{
-    ExecutionRunner, LaunchIssueView, PreflightIssue, PreflightIssueKind, PreflightReport,
-    ProviderStatusView, RunView, WorkflowCheckView,
+    ExecutionRunner, ExecutionStep, LaunchIssueView, PreflightIssue, PreflightIssueKind,
+    PreflightReport, ProviderStatusView, RunView, WorkflowCheckView,
 };
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
@@ -306,14 +307,15 @@ async fn preview_execution_distinguishes_two_calls_to_the_same_workflow() {
     let plan = report.execution;
     let paths: Vec<_> = plan.steps.iter().map(|s| s.path.as_str()).collect();
     assert_eq!(paths, ["left/work", "right/work"]);
-    assert!(plan
-        .steps
-        .iter()
-        .all(|s| s.runners == ["builder"] && s.locked.is_none()));
-    let alt = plan.choices.iter().find(|r| r.name == "alternate").unwrap();
-    assert_eq!(alt.provider, "codex");
+    assert!(plan.steps.iter().all(|step| asks_for(step) == ["builder"]));
+    let mut runners = plan.runners.iter();
+    let alt = runners
+        .find(|runner| runner.name.as_str() == "alternate")
+        .unwrap();
+    assert_eq!(alt.provider.as_str(), "codex");
     assert!(alt.model.is_none());
-    assert_eq!(alt.fallback, ["builder"]);
+    assert_eq!(alt.rule, "Codex default");
+    assert_eq!(alt.fallback, [RunnerName::parse("builder").unwrap()]);
     let changed = RunRequest {
         runners: BTreeMap::from([("left/work".into(), RunnerName::parse("alternate").unwrap())]),
         ..named("pair")
@@ -321,16 +323,15 @@ async fn preview_execution_distinguishes_two_calls_to_the_same_workflow() {
     let plan = preflight(&fx, &changed, PreflightMode::Launch)
         .await
         .execution;
-    assert_eq!(plan.steps[0].runners, ["alternate"]);
-    assert_eq!(plan.steps[1].runners, ["builder"]);
-    assert_eq!(
-        preflight(&fx, &named("pair"), PreflightMode::Launch)
-            .await
-            .execution
-            .steps[0]
-            .runners,
-        ["builder"]
-    );
+    assert_eq!(asks_for(&plan.steps[0]), ["alternate"]);
+    assert_eq!(asks_for(&plan.steps[1]), ["builder"]);
+    let unchanged = preflight(&fx, &named("pair"), PreflightMode::Launch).await;
+    assert_eq!(asks_for(&unchanged.execution.steps[0]), ["builder"]);
+}
+
+/// The runners of `step`, one for each session it opens.
+fn asks_for(step: &ExecutionStep) -> Vec<&str> {
+    step.seats.iter().map(|seat| seat.runner.as_str()).collect()
 }
 
 /// A one-run selection can recover from a missing CLI. The session uses the previewed
@@ -344,7 +345,7 @@ async fn preview_replaces_an_unavailable_default_for_exactly_one_run() {
     let default = named("launch");
     let blocked = preflight(&fx, &default, PreflightMode::Launch).await;
     assert!(!blocked.ok());
-    assert_eq!(blocked.execution.steps[0].runners, ["builder"]);
+    assert_eq!(asks_for(&blocked.execution.steps[0]), ["builder"]);
     let req = RunRequest {
         gates: BTreeMap::from([(
             GateId::parse("entry").unwrap(),
@@ -355,7 +356,7 @@ async fn preview_replaces_an_unavailable_default_for_exactly_one_run() {
     };
     let selected = preflight(&fx, &req, PreflightMode::Launch).await;
     assert!(selected.ok(), "{selected:#?}");
-    assert_eq!(selected.execution.steps[0].runners, ["other"]);
+    assert_eq!(asks_for(&selected.execution.steps[0]), ["other"]);
     let run: RunView =
         serde_json::from_value(call_rpc(&fx.disp, "run.start", json!(req)).await).unwrap();
     let events = fx.engine.events_for_run(&run.id).unwrap();
@@ -419,7 +420,7 @@ async fn a_gateway_that_does_not_answer_blocks_the_runners_behind_it() {
             .map(|step| choice.cannot_launch_in(step).cloned())
             .collect()
     };
-    let stops: Vec<_> = (plan.choices.iter())
+    let stops: Vec<_> = (plan.runners.iter())
         .map(|choice| (choice.name.as_str(), stops(choice)))
         .collect();
     let own = |provider: &str| LaunchIssueView {
@@ -552,7 +553,7 @@ fn bind_runners(fx: &Fixture, bound: &[(&str, &str, &str, u16)]) {
 
 /// What the choice `runner` says against the first step of `report`: a message and its fix.
 fn blocked_at(report: &PreflightReport, runner: &str) -> Option<(String, String)> {
-    let mut choices = report.execution.choices.iter();
+    let mut choices = report.execution.runners.iter();
     let choice = choices.find(|choice| choice.name.as_str() == runner);
     let stop = choice
         .unwrap()
@@ -603,6 +604,7 @@ async fn launch_refusal(engine: &Engine) -> Vec<Said> {
                 option: OptionId::parse("go").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -2646,4 +2648,195 @@ async fn a_missing_runner_is_said_once_and_the_requests_unused_override_after_it
         "{report:#?}"
     );
     assert_eq!(err.code, ErrorCode::Invalid, "{err:?}");
+}
+
+/// `provider` lists `ids`, each with the levels Low and High.
+fn offer(fx: &Fixture, provider: &str, ids: &[&str]) {
+    let cli = KnownCli::from_id(provider);
+    let listed = ids.iter().map(|id| ListedModel {
+        id: (*id).to_owned(),
+        efforts: Some(vec!["low".into(), "high".into()]),
+        ..ListedModel::default()
+    });
+    let offered = ProviderModels {
+        cli,
+        default_model: None,
+        models: models(cli, listed.collect()),
+    };
+    let provider = ProviderId::parse(provider).unwrap();
+    fx.engine
+        .record_models(&HostConfig::default(), &provider, offered);
+}
+
+/// `ship` with its inputs and `picks` for its sessions, each as a person writes one.
+fn ship_with(picks: &[&str]) -> RunRequest {
+    RunRequest {
+        models: picks.iter().map(|pick| pick.parse().unwrap()).collect(),
+        ..ship(&[])
+    }
+}
+
+/// A model a request picks and no session can run is in the launch report like any other
+/// refusal: a step or a runner the run does not have, a model nobody lists, one several
+/// providers list, the newest version of a provider with no list, and a level the model lacks.
+///
+/// Reached by: `crates/engine/src/model_picks.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn every_pick_the_start_refuses_is_in_the_launch_report() {
+    let fx = launchable_fixture();
+    offer(&fx, "claude", &["claude-sonnet-5", "claude-opus-5-6"]);
+    for (picks, rule) in [
+        (&["absent=claude-opus-5-6"][..], "unknown_node"),
+        (&["@absent=claude-opus-5-6"], "unknown_runner"),
+        (&["absent/claude-opus-5-6"], "unknown_provider"),
+        (&["claude-opus-5-6:max"], "effort_not_offered"),
+        (&["opsu"], "unknown_model"),
+        (
+            &["claude-opus-5-6", "claude-sonnet-5"],
+            "model_picked_twice",
+        ),
+        (&["codex/gpt-astra"], "models_not_listed"),
+    ] {
+        let said = |kind: &PreflightIssueKind| matches!(kind, PreflightIssueKind::OverrideInvalid { rule: said } if said == rule);
+        refused_alike(&fx, &ship_with(picks), rule, said).await;
+    }
+}
+
+/// A teammate who may start runs on the server picks among the models the organization allows,
+/// and no other: the report says it, and the start is refused with nothing written.
+///
+/// Reached by: `crates/domain/src/policy.rs`, `crates/engine/src/model_picks.rs`, `crates/server/src/policy.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_remote_runner_cannot_pick_a_model_the_policy_refuses() {
+    let fx = launchable_fixture();
+    offer(&fx, "claude", &["claude-sonnet-5", "claude-opus-5-6"]);
+    save_policy(
+        &fx,
+        OrgPolicy {
+            models_allow: vec!["claude/sonnet".into()],
+            ..OrgPolicy::default()
+        },
+    )
+    .await;
+    let teammate =
+        AuthContext::remote_principal("bob".into(), Role::Runner, Some("default".into()));
+    let ask = |method: &'static str, model: &str| {
+        let request = RpcRequest::new(RpcId::Number(1), method, json!(ship_with(&[model])));
+        fx.disp.handle_with_auth(request, Surface::Web, &teammate)
+    };
+    let report = ask("run.preflight", "claude-opus-5-6").await;
+    let report: PreflightReport = serde_json::from_value(report.result.unwrap()).unwrap();
+    let denied = PreflightIssueKind::PolicyDenied {
+        rule: "policy_model_denied".into(),
+    };
+    assert_eq!(kinds(&report), [&denied], "{report:#?}");
+    let refused = ask("run.start", "claude-opus-5-6").await;
+    let refused = refused.error.expect("the policy refuses the model").data;
+    assert_eq!(PreflightReport::of_refusal(&refused), Some(report));
+    assert!(fx.engine.list_runs().unwrap().is_empty());
+
+    let started = ask("run.start", "claude-sonnet-5").await;
+    assert!(started.error.is_none(), "{:?}", started.error);
+}
+
+/// `run.start`, `decision.resolve` and `run.resume` each take a model, and the run opens its
+/// session with it. The answer to a decision says which one it goes on with.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/live_models.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_model_goes_with_a_start_an_answer_and_a_resume() {
+    let fx = launchable_fixture();
+    offer(
+        &fx,
+        "claude",
+        &["claude-sonnet-5", "claude-opus-5-6", "claude-haiku-5-5"],
+    );
+    let quota = ProtocolTestMode::QuotaExhaustedFirst { fail_count: 2 };
+    let factory = ProtocolTestProvider::factory(quota, TestProviderTrace::new());
+    fx.engine.set_provider_factory(factory);
+    let request = RunRequest {
+        gates: BTreeMap::from([(
+            GateId::parse("entry").unwrap(),
+            OptionId::parse("go").unwrap(),
+        )]),
+        ..ship_with(&["claude-opus-5-6"])
+    };
+    let run: RunView =
+        serde_json::from_value(call_rpc(&fx.disp, "run.start", json!(request)).await).unwrap();
+    let answer = |run: &RunView, option: &str, model: Option<&str>| {
+        let decision = run.decisions.iter().find(|decision| decision.open);
+        json!({
+            "run_id": run.id,
+            "decision_id": decision.expect("the run waits on its failure").id,
+            "option": option,
+            "model": model.map(|id| json!({ "model": id })),
+        })
+    };
+    let retry = answer(&run, "retry", Some("claude-haiku-5-5"));
+    let answered: DecisionResolveResult =
+        serde_json::from_value(call_rpc(&fx.disp, "decision.resolve", retry).await).unwrap();
+    let goes_on_with = answered.picked.map(|model| model.to_string());
+    assert_eq!(goes_on_with.as_deref(), Some("Haiku 5.5"));
+    let stop = answer(&answered.run, "stop", None);
+    call_rpc(&fx.disp, "decision.resolve", stop).await;
+    let resume = json!({ "run_id": run.id, "model": { "model": "claude-sonnet-5" } });
+    let done: RunView =
+        serde_json::from_value(call_rpc(&fx.disp, "run.resume", resume).await).unwrap();
+    assert_eq!(done.status, RunStatus::Finished, "{done:#?}");
+    let ran: Vec<_> = done.sessions.iter().map(|each| &each.model_name).collect();
+    assert_eq!(ran, ["Opus 5.6", "Haiku 5.5", "Sonnet 5"]);
+}
+
+/// A run a schedule starts is judged by the version its configuration's rule stands for that
+/// day, and opens its session with that version: nobody is there to change a version the
+/// organization does not allow yet.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/policy.rs`, `crates/engine/src/launches.rs`, `crates/engine/src/model_lists.rs`
+#[tokio::test]
+async fn a_schedule_is_judged_by_the_version_its_run_fixes() {
+    let fx = launchable_fixture();
+    write(
+        &fx,
+        "repo/.yunta/workflows/nightly.yaml",
+        "version: 1\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  work:\n    kind: agent\n    runner: builder\n    prompt: Summarize the repository\n    outputs:\n      summary: text\n",
+    );
+    offer(&fx, "claude", &["claude-sonnet-5", "claude-sonnet-4-6"]);
+    let nightly = json!({
+        "name": "nightly",
+        "workflow": "nightly",
+        "cron": "0 3 * * *",
+        "overlap": "allow",
+        "catchup": "skip",
+    });
+    call_rpc(&fx.disp, "schedule.set", nightly).await;
+    let night = 1_780_000_000_000;
+    let day = 86_400_000;
+    let allow = |model: &str| OrgPolicy {
+        models_allow: vec![model.to_owned()],
+        ..OrgPolicy::default()
+    };
+
+    let fire = |at: i64| {
+        fx.disp
+            .fire_schedule_slot("nightly", at, Actor::engine(), false)
+    };
+    save_policy(&fx, allow("claude-haiku-4-5")).await;
+    let refused = fire(night).await.expect_err("no Sonnet is allowed");
+    assert_eq!(refused.rule.as_deref(), Some("policy_model_denied"));
+    assert!(
+        format!("{refused:?}").contains("`claude-sonnet-5`"),
+        "{refused:?}"
+    );
+    assert!(fx.engine.list_runs().unwrap().is_empty());
+
+    for (nights, allowed, runs) in [
+        (1, "claude-sonnet-4-6", "Sonnet 4.6"),
+        (2, "claude-sonnet-5", "Sonnet 5"),
+    ] {
+        save_policy(&fx, allow(allowed)).await;
+        let fired = fire(night + nights * day).await.unwrap();
+        let run = fx.engine.get_run(&fired.run_id.expect("it fired")).unwrap();
+        let ran: Vec<_> = run.sessions.iter().map(|each| &each.model_name).collect();
+        assert_eq!(ran, [runs]);
+    }
 }

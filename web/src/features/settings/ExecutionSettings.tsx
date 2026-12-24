@@ -1,8 +1,7 @@
-import { Bot, ChevronRight, Cpu, Plus, Terminal, Trash2 } from "lucide-react";
+import { ChevronRight, Cpu, Plus, Terminal, Trash2 } from "lucide-react";
 import { useId, useRef, useState } from "react";
 import { Button, ModalDialog } from "../../components/ui";
 import type { Config, ConfigCatalog } from "../../protocol/generated";
-import { useProviderModels, useProviders } from "../../protocol/queries";
 import {
   AcpInput,
   CommandFields,
@@ -10,18 +9,10 @@ import {
   cliOptions,
   ProviderFields,
 } from "./ExecutionFields";
-import { ModelInput, ProviderSelect, RunnerControls, type RunnerOptions } from "./RunnerControls";
 import { inputStyle } from "./SettingsValues";
 import { at, type Change, record } from "./useSettingsForm";
 
 export const groups = {
-  runners: {
-    title: "Runners",
-    label: "runner",
-    icon: Bot,
-    intro:
-      "Pair a provider and a model, then choose a fallback order. Workflows refer to runners by name.",
-  },
   providers: {
     title: "Providers",
     label: "provider",
@@ -45,14 +36,12 @@ function commandPreview(program: string) {
 
 function AddEntry({
   group,
-  options,
   entries,
   onAdd,
   onCloseAutoFocus,
   close,
 }: {
   group: Group;
-  options: RunnerOptions;
   entries: Record<string, unknown>;
   onAdd: (name: string, value: unknown) => void;
   onCloseAutoFocus: (event: Event) => void;
@@ -60,7 +49,6 @@ function AddEntry({
 }) {
   const [name, setName] = useState("");
   const [choice, setChoice] = useState("");
-  const [modelProvider, setModelProvider] = useState("");
   const [text, setText] = useState("");
   const [args, setArgs] = useState<string[]>([]);
   const id = useId();
@@ -71,23 +59,14 @@ function AddEntry({
       ? "Start with a lowercase letter. Use up to 48 lowercase letters, numbers or hyphens."
       : "";
   const acp = group === "providers" && choice === "acp";
-  const reviewModel = group === "runners" && Boolean(text.trim()) && modelProvider !== choice;
   const disabled =
     !key ||
-    reviewModel ||
     Boolean(problem) ||
     (group === "commands" ? !text.trim() : !choice) ||
     (acp && !args[0]?.trim());
   const add = () => {
     if (disabled) return;
-    const value =
-      group === "runners"
-        ? { provider: choice, ...(text.trim() ? { model: text.trim() } : {}) }
-        : group === "commands"
-          ? { cmd: text }
-          : acp
-            ? { acp: args }
-            : { cli: choice };
+    const value = group === "commands" ? { cmd: text } : acp ? { acp: args } : { cli: choice };
     onAdd(key, value);
   };
   return (
@@ -131,32 +110,7 @@ function AddEntry({
             {problem || "Use a short name, such as check-build."}
           </p>
         </div>
-        {group === "runners" ? (
-          <>
-            <ProviderSelect options={options} value={choice} choose={setChoice} />
-            <ModelInput
-              adding
-              options={options}
-              provider={choice}
-              value={text}
-              choose={(value) => {
-                setText(value);
-                setModelProvider(choice);
-              }}
-            />
-            {reviewModel ? (
-              <div className="space-y-2 text-caption">
-                <p role="alert" className="text-tone-warning-fg [overflow-wrap:anywhere]">
-                  Check that {choice} supports {text}. Keep this ID, edit it or use the automatic
-                  model.
-                </p>
-                <Button size="sm" onClick={() => setModelProvider(choice)}>
-                  Keep model ID
-                </Button>
-              </div>
-            ) : null}
-          </>
-        ) : group === "commands" ? (
+        {group === "commands" ? (
           <CommandInput value={text} onChange={setText} />
         ) : (
           <>
@@ -213,19 +167,8 @@ export function ExecutionSettings({
   const [expanded, expand] = useState<string | null>(null);
   const items = record(at(values, [group]));
   const { title, label, icon: Icon, intro } = groups[group];
-  const catalogs = useProviderModels(false);
-  const status = useProviders(group === "runners" && canEdit && Boolean(catalog));
-  const options: RunnerOptions = {
-    catalog,
-    models: catalogs.data,
-    status: status.data,
-    providers:
-      catalog?.providers.map((p) => p.id) ??
-      Array.from(new Set([...Object.keys(record(at(values, ["providers"]))), ...cliOptions])),
-  };
   const resolved = catalog
     ? {
-        runners: catalog.runners.map((r) => r.name),
         providers: catalog.providers.filter((p) => !cliOptions.includes(p.id)).map((p) => p.id),
         commands: catalog.commands,
       }[group]
@@ -233,13 +176,7 @@ export function ExecutionSettings({
   const saved = resolved.filter((name) => !Object.hasOwn(items, name));
   const entries = Object.entries(items);
   const term = query.trim().toLowerCase();
-  const matches = term
-    ? entries.filter(([name, spec]) =>
-        [name, ...(group === "runners" ? [record(spec).model, record(spec).provider] : [])].some(
-          (v) => typeof v === "string" && v.toLowerCase().includes(term),
-        ),
-      )
-    : [];
+  const matches = term ? entries.filter(([name]) => name.toLowerCase().includes(term)) : [];
   const visible = matches.length ? matches : entries;
   const active =
     term && !matches.some(([name]) => name === expanded)
@@ -263,25 +200,6 @@ export function ExecutionSettings({
         ) : null}
       </div>
       <p className="text-ink-muted">{intro}</p>
-      {group === "runners" && canEdit ? (
-        <div className="flex flex-wrap items-center gap-2 text-caption">
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={catalogs.isFetching}
-            onClick={() => void catalogs.refetch()}
-          >
-            {catalogs.isFetching ? "Looking up models…" : "Discover models"}
-          </Button>
-          <span className="text-ink-muted">
-            {catalogs.isError
-              ? "Discovery failed. Enter a model ID manually."
-              : catalogs.data
-                ? "Suggestions appear in the model field."
-                : "Ask the daemon for model suggestions."}
-          </span>
-        </div>
-      ) : null}
       {group === "providers" && !personal ? (
         <p className="text-caption text-ink-muted">
           Only trusted settings can define gateways and what a provider loads. Use Person for those
@@ -292,7 +210,6 @@ export function ExecutionSettings({
         <AddEntry
           group={group}
           entries={items}
-          options={options}
           close={() => setAdding(false)}
           onCloseAutoFocus={(event) => {
             if (!focusNewRow.current) return;
@@ -315,13 +232,10 @@ export function ExecutionSettings({
       {visible.map(([name, spec]) => {
         const path = [group, name];
         const data = record(spec);
-        const provider = String(data.provider ?? "");
         const summary =
-          group === "runners"
-            ? `${provider} · ${data.model ?? "Automatic"}`
-            : group === "commands"
-              ? commandPreview(typeof spec === "string" ? spec : String(data.cmd ?? ""))
-              : String(data.cli ?? "ACP");
+          group === "commands"
+            ? commandPreview(typeof spec === "string" ? spec : String(data.cmd ?? ""))
+            : String(data.cli ?? "ACP");
         return (
           <div key={name} className="min-w-0 rounded-lg border border-border-subtle">
             <button
@@ -345,9 +259,7 @@ export function ExecutionSettings({
                 disabled={!canEdit}
                 className="min-w-0 divide-y divide-border-subtle border-t border-border-subtle px-3"
               >
-                {group === "runners" ? (
-                  <RunnerControls options={options} name={name} values={values} change={change} />
-                ) : group === "providers" ? (
+                {group === "providers" ? (
                   <ProviderFields path={path} values={values} change={change} personal={personal} />
                 ) : (
                   <CommandFields values={values} path={path} change={change} catalog={catalog} />
@@ -375,19 +287,11 @@ export function ExecutionSettings({
           <p className="font-medium">
             {catalog ? "Inherited from other layers" : "Also in the saved configuration"}
           </p>
-          {saved.map((name) => {
-            const runner =
-              group === "runners"
-                ? (catalog?.runners.find((item) => item.name === name) ??
-                  effective?.runners?.[name])
-                : undefined;
-            return (
-              <p key={name} className="[overflow-wrap:anywhere]">
-                {name}
-                {runner ? ` · ${runner.provider} · ${runner.model ?? "Automatic"}` : ""}
-              </p>
-            );
-          })}
+          {saved.map((name) => (
+            <p key={name} className="[overflow-wrap:anywhere]">
+              {name}
+            </p>
+          ))}
         </div>
       ) : null}
     </div>

@@ -1,16 +1,10 @@
 import { ChevronDown } from "lucide-react";
 import type { ComponentProps } from "react";
+import { Picker, PickerList, RadioRow, RadioRows } from "../../components/Picker";
 import type { ProjectChoices } from "../../components/projectChoices";
 import type { Draft } from "./draft";
 import { projectLabel, projectsToPick } from "./newRun";
-import {
-  type OpenPicker,
-  Picker,
-  PickerList,
-  type PickerName,
-  RadioRow,
-  RadioRows,
-} from "./Picker";
+import type { OpenPicker, PickerName } from "./openPicker";
 import { StartFromPicker } from "./StartFromPicker";
 
 /** The screen's title, whose project and branch open what they can change to. */

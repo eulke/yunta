@@ -4,30 +4,19 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConfigCatalog } from "../../protocol/generated";
 import { ExecutionSettings, type Group } from "./ExecutionSettings";
 
-vi.mock("../../protocol/queries", () => ({
-  useProviders: () => ({ data: [{ id: "claude", available: true }] }),
-  useProviderModels: () => ({
-    data: [{ provider: "claude", models: ["opus", "sonnet"], supports_auto: true }],
-  }),
-}));
-
-const runners = {
-  builder: { provider: "claude", model: "sonnet", effort: "high", fallback: ["peer", "codex"] },
-  peer: { provider: "codex" },
-};
 const catalog: ConfigCatalog = {
   providers: [
     { id: "claude", cli: "claude", efforts: ["low", "high"] },
     { id: "codex", cli: "codex", efforts: ["medium"] },
     { id: "acp", cli: null, efforts: [] },
   ],
-  runners: Object.entries(runners).map(([name, r]) => ({ name, fallback: [], ...r })),
+  runners: [],
   environments: ["dev"],
   secrets: ["TEST_KEY"],
   commands: ["lint"],
 };
 
-function open(group: Group, values: unknown = { runners }) {
+function open(group: Group, values: unknown) {
   const change = vi.fn();
   render(
     <ExecutionSettings
@@ -45,46 +34,23 @@ function open(group: Group, values: unknown = { runners }) {
 afterEach(cleanup);
 
 describe("Execution settings", () => {
-  it("keeps an invalid name in the modal and shares discovered models with the new runner", () => {
-    const change = open("runners");
-    fireEvent.click(screen.getByRole("button", { name: "Add runner" }));
+  it("keeps an invalid name in the modal until it is a good one", () => {
+    const change = open("providers", {});
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
     const dialog = within(screen.getByRole("dialog"));
     const name = dialog.getByLabelText("Name");
-    fireEvent.change(name, { target: { value: "My Runner" } });
-    fireEvent.change(dialog.getByLabelText("Provider"), { target: { value: "claude" } });
-    const model = dialog.getByLabelText("Model (optional)") as HTMLInputElement;
-    expect(Array.from(model.list?.options ?? [], (o) => o.value)).toContain("opus");
+    fireEvent.change(name, { target: { value: "My Provider" } });
+    fireEvent.change(dialog.getByLabelText("Launch with"), { target: { value: "claude" } });
     const add = dialog.getByRole("button", { name: "Add to draft" });
     fireEvent.click(add);
     expect(change).not.toHaveBeenCalled();
     expect(name.getAttribute("aria-invalid")).toBe("true");
-    fireEvent.change(name, { target: { value: "new-runner" } });
-    fireEvent.change(dialog.getByLabelText("Provider"), { target: { value: "acp" } });
+    fireEvent.change(name, { target: { value: "new-provider" } });
     fireEvent.click(add);
     expect(change).toHaveBeenCalledWith({
       op: "set",
-      path: ["runners", "new-runner"],
-      value: { provider: "acp" },
-    });
-  });
-  it("asks before assigning a model ID to a different provider during creation", () => {
-    const change = open("runners");
-    fireEvent.click(screen.getByRole("button", { name: "Add runner" }));
-    const dialog = within(screen.getByRole("dialog"));
-    fireEvent.change(dialog.getByLabelText("Name"), { target: { value: "secondary" } });
-    const provider = dialog.getByLabelText("Provider");
-    fireEvent.change(provider, { target: { value: "claude" } });
-    fireEvent.change(dialog.getByLabelText("Model (optional)"), { target: { value: "sonnet" } });
-    fireEvent.change(provider, { target: { value: "codex" } });
-    const add = dialog.getByRole("button", { name: "Add to draft" });
-    fireEvent.click(add);
-    expect(change).not.toHaveBeenCalled();
-    fireEvent.click(dialog.getByRole("button", { name: "Keep model ID" }));
-    fireEvent.click(add);
-    expect(change).toHaveBeenCalledWith({
-      op: "set",
-      path: ["runners", "secondary"],
-      value: { provider: "codex", model: "sonnet" },
+      path: ["providers", "new-provider"],
+      value: { cli: "claude" },
     });
   });
   it("preserves spaces in an executable path and separates ACP arguments", () => {
@@ -103,32 +69,6 @@ describe("Execution settings", () => {
       op: "set",
       path: ["providers", "local"],
       value: { acp: ["/My Tools/demo", "--run", "a b"] },
-    });
-  });
-  it("changes provider and resets incompatible choices only after review", () => {
-    const change = open("runners");
-    fireEvent.click(screen.getByRole("button", { name: /builder/ }));
-    const effort = screen.getByLabelText("Reasoning effort") as HTMLSelectElement;
-    expect(Array.from(effort.options, (o) => o.value)).toEqual(["", "low", "high"]);
-    fireEvent.change(screen.getByLabelText("Provider"), { target: { value: "codex" } });
-    expect(change).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Use automatic model" }));
-    expect(change).toHaveBeenCalledWith(
-      { op: "set", path: ["runners", "builder", "provider"], value: "codex" },
-      { op: "unset", path: ["runners", "builder", "effort"] },
-      { op: "unset", path: ["runners", "builder", "model"] },
-    );
-  });
-  it("excludes used references and changes priority without sending an empty reference", () => {
-    const change = open("runners");
-    fireEvent.click(screen.getByRole("button", { name: /builder/ }));
-    const add = screen.getByLabelText("Add fallback") as HTMLSelectElement;
-    expect(Array.from(add.options, (o) => o.value)).toEqual(["", "claude", "acp"]);
-    fireEvent.click(screen.getByRole("button", { name: "Move codex up" }));
-    expect(change).toHaveBeenCalledWith({
-      op: "set",
-      path: ["runners", "builder", "fallback"],
-      value: ["codex", "peer"],
     });
   });
   it.each(["echo one\necho two", { cmd: "echo one\necho two", environment: "missing" }])(

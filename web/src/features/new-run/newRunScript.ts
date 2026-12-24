@@ -1,43 +1,63 @@
 // The New run screen's script, `crates/testkit/data/new_run_script.json`, read for the suites that
 // run it: a project, the workflows and models it offers, and the cases every New run screen runs.
+// How it states a model picker comes from `../models/pickerScript`, which both scripts share.
 // `yunta_testkit::new_run` reads the same file for the Rust suites and says what each step means.
 //
 // Not a fake daemon: nothing here judges a value. Each report a case gives is one the engine gives
 // for what the screen sent, in the engine's own words.
 
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { YuntaRpcError } from "../../protocol/client";
 import {
+  type ExactModel,
+  type ExecutionProvider,
   type ExecutionRunner,
   type ExecutionStep,
+  type KnownCli,
+  type ModelPick,
   PREFLIGHT_REFUSAL_RULE,
   type PreflightIssue,
   type PreflightIssueKind,
   type PreflightMode,
   type PreflightReport,
   type ProjectView,
+  type ProviderModelsView,
   type RunOutline,
   type RunRequest,
   type RunView,
   type WorkflowSummaryView,
 } from "../../protocol/generated";
+import {
+  type CaseLists,
+  changedLists,
+  type ListChange,
+  type ListsStep,
+  type PersonStep,
+  readScript,
+  type ShownList,
+  type ShownStep,
+} from "../models/pickerScript";
 import type { PillState } from "./newRun";
 
 /** The field name a step uses for the text of the run. */
 export const REQUEST_FIELD = "request";
 
+type Blocked = NonNullable<ExecutionProvider["blocked"]>;
+
 /** What the daemon says of a request. */
 export interface Verdict {
   /** What stops it: none when it can start. */
   issues?: PreflightIssue[];
-  /** The runners that cannot launch, each with why under the `loads` of a step. */
-  cannot_launch?: Record<string, NonNullable<ExecutionRunner["blocked"]>>;
-  /** The runners the configuration does not declare, which leaves them out of the choices. */
+  /**
+   * The providers no session starts on, each with why under the `loads` of a step. The runners of
+   * one, and the ones that fall back to those, do not launch either.
+   */
+  cannot_launch?: Record<string, Blocked>;
+  /** The runners the configuration does not declare, which the report leaves out. */
   not_declared?: string[];
-  /** The runners whose provider ran out of quota lately, each with what is said of it. */
-  ran_out?: Record<string, string>;
+  /** The model a runner stands for, where it is not the script's: none when no list says it. */
+  stands_for?: Record<string, ExactModel | null>;
+  /** The providers whose account ran out of quota lately, each with how long ago. */
+  ran_out_ms_ago?: Record<string, number>;
   /** The run has more steps than the report lists. */
   truncated?: boolean;
   warnings?: string[];
@@ -48,7 +68,7 @@ export interface Sent {
   workflow: string;
   request?: string;
   inputs?: Record<string, string>;
-  runners?: Record<string, string>;
+  models?: ModelPick[];
   gates?: Record<string, string>;
   ask_always?: boolean;
   base?: string;
@@ -61,14 +81,48 @@ export interface ShownPill {
   state: PillState;
 }
 
+/** The model's pill: how it reads, and what a reader who sees no mark is told. */
+export interface ShownModelPill {
+  label: string;
+  /** What a terminal reads after the label. The mark says it here. */
+  provider?: string;
+  marks: KnownCli[];
+  spoken: string;
+  state: PillState;
+}
+
+/** The rows of a run in its model picker. */
+export interface ShownStepModels {
+  /** What the row over the others reads. */
+  all?: string;
+  rows: { steps: string; model: string; changed?: boolean; stop?: string }[];
+  keep?: string;
+  back_to_defaults?: boolean;
+}
+
+/** The models of one row, or of the one step of the run. */
+export interface ShownModels extends ShownList {
+  title: string;
+  goes_back?: boolean;
+  by_step?: boolean;
+}
+
 export type Step =
+  | PersonStep
+  | ListsStep
+  | ShownStep
   // What the person does.
   | { step: "open" }
   | { step: "type"; field: string; text: string }
   | { step: "leave_field"; field: string }
   | { step: "choose"; field: string; value: string }
   | { step: "pick_workflow"; workflow: string }
-  | { step: "pick_model"; path?: string | null; runner?: string | null }
+  | { step: "open_models" }
+  | { step: "enter_models"; row: string }
+  | { step: "back_to_steps" }
+  | { step: "choose_by_step" }
+  | { step: "back_to_defaults" }
+  | { step: "close_models" }
   | { step: "decide"; gate: string; answer?: string | null }
   | { step: "ask_at_every_gate"; on: boolean }
   | { step: "start_from"; branch: string }
@@ -95,6 +149,10 @@ export type Step =
   | { step: "box_says"; words: string }
   | { step: "title_says"; words: string }
   | { step: "pills_show"; pills: ShownPill[] }
+  | ({ step: "model_pill_shows" } & ShownModelPill)
+  | ({ step: "step_models_show" } & ShownStepModels)
+  | ({ step: "models_show" } & ShownModels)
+  | { step: "models_open"; open: boolean }
   | { step: "summary_says"; words: string }
   | { step: "stops_show"; stops: string[] }
   | { step: "warnings_show"; words: string[] }
@@ -108,14 +166,19 @@ export interface ScriptCase {
   name: string;
   /** The rule it proves, in a sentence. */
   rule: string;
+  lists?: CaseLists;
   steps: Step[];
 }
 
 interface Script {
   /** What `project.get` answers. Every request the screen sends names this project. */
   project: ProjectView;
-  /** The models every report offers, all of which launch unless a `Verdict` says otherwise. */
-  models: ExecutionRunner[];
+  /** The moment every case happens at. */
+  now: number;
+  /** What `provider.models` answers, in the order the daemon gives the providers. */
+  lists: ProviderModelsView[];
+  /** The runners every report lists, all of which launch unless a `Verdict` says otherwise. */
+  runners: ExecutionRunner[];
   /** What `run.list` answers. */
   recent_runs: RunView[];
   /** In the order `workflow.list` gives them; the first is the one a screen opens on. */
@@ -123,15 +186,7 @@ interface Script {
   cases: ScriptCase[];
 }
 
-export const SCRIPT = JSON.parse(
-  readFileSync(
-    join(
-      dirname(fileURLToPath(import.meta.url)),
-      "../../../../crates/testkit/data/new_run_script.json",
-    ),
-    "utf8",
-  ),
-) as Script;
+export const SCRIPT = readScript("new_run_script.json") as Script;
 
 /** The base commit every report the script gives names. */
 const BASE_SHA = "abc1234";
@@ -149,25 +204,25 @@ export function scriptSummaries(): WorkflowSummaryView[] {
   return SCRIPT.workflows.map((workflow) => workflow.listed);
 }
 
+/** What `provider.models` answers in a case that says `lists`, with `changes` on top of its own. */
+export function scriptLists(
+  lists?: CaseLists,
+  changes?: Record<string, ListChange>,
+): ProviderModelsView[] {
+  return changedLists(SCRIPT.lists, SCRIPT.now, lists?.changes, changes);
+}
+
 /** The request the daemon receives when a screen sends exactly `sent`. */
 export function requestOf(sent: Sent): RunRequest {
   const { workflow, ...held } = sent;
   return { workflow, project: SCRIPT.project.name, ...held } as RunRequest;
 }
 
-/** The report the daemon answers `run` with in `mode`, with the models `run` picks. */
+/** The report the daemon answers `run` with in `mode`, which a test can change as its own. */
 export function reportOf(run: RunRequest, mode: PreflightMode, verdict: Verdict): PreflightReport {
-  const workflow = SCRIPT.workflows.find((candidate) => candidate.listed.name === run.workflow);
-  const steps = (workflow?.steps ?? []).map((step) => {
-    const picked = run.runners?.[step.path];
-    return picked ? { ...step, replaces: step.runners, runners: [picked] } : step;
-  });
-  const declared = SCRIPT.models.filter((model) => !verdict.not_declared?.includes(model.name));
-  const choices = declared.map((model) => {
-    const blocked = verdict.cannot_launch?.[model.name];
-    const warning = verdict.ran_out?.[model.name];
-    return { ...model, ...(blocked ? { blocked } : {}), ...(warning ? { warning } : {}) };
-  });
+  const listed = SCRIPT.workflows.find((candidate) => candidate.listed.name === run.workflow);
+  const workflow = listed && structuredClone(listed);
+  const steps = workflow?.steps ?? [];
   const issues = verdict.issues ?? [];
   return {
     mode,
@@ -180,11 +235,55 @@ export function reportOf(run: RunRequest, mode: PreflightMode, verdict: Verdict)
     inputs: workflow?.listed.inputs ?? [],
     execution: {
       steps,
-      choices: steps.length > 0 ? choices : [],
+      runners: steps.length > 0 ? reportedRunners(verdict) : [],
+      providers: steps.length > 0 ? reportedProviders(verdict) : [],
       truncated: verdict.truncated ?? false,
     },
     ...(workflow ? { outline: workflow.outline } : {}),
   };
+}
+
+/**
+ * The runners a report lists. One on a provider that cannot launch cannot either, and neither does
+ * one that falls back to it, which says so with the code of its own.
+ */
+function reportedRunners(verdict: Verdict): ExecutionRunner[] {
+  const blocked = (runner?: ExecutionRunner): Blocked =>
+    (runner && verdict.cannot_launch?.[runner.provider]) ?? {};
+  return SCRIPT.runners
+    .filter((runner) => !verdict.not_declared?.includes(runner.name))
+    .map((runner) => {
+      const stops: Blocked = { ...blocked(runner) };
+      for (const name of runner.fallback) {
+        const next = blocked(SCRIPT.runners.find((each) => each.name === name));
+        for (const loads of ["run", "person"] as const) {
+          const issue = next[loads];
+          if (issue) {
+            stops[loads] ??= {
+              code: "fallback_cannot_launch",
+              message: `its fallback cannot launch: ${issue.message}`,
+              fix: issue.fix,
+            };
+          }
+        }
+      }
+      const { stands_for = {} } = verdict;
+      const model = runner.name in stands_for ? stands_for[runner.name] : runner.model;
+      return { ...runner, model, blocked: stops };
+    });
+}
+
+function reportedProviders(verdict: Verdict): ExecutionProvider[] {
+  return SCRIPT.lists.map(({ provider, provider_name, cli }) => {
+    const ago = verdict.ran_out_ms_ago?.[provider];
+    return {
+      id: provider,
+      name: provider_name,
+      cli,
+      blocked: verdict.cannot_launch?.[provider] ?? {},
+      out_of_quota_at: ago === undefined ? null : SCRIPT.now - ago,
+    };
+  });
 }
 
 /** The error the daemon refuses a start of `run` with: its launch report as data. */

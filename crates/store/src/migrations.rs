@@ -2526,6 +2526,7 @@ mod tests {
                         spend_project: Some("payments".into()),
                         ask_always: false,
                         runner_overrides: std::collections::BTreeMap::new(),
+                        models: Default::default(),
                         merge_repair_item_id: None,
                         workflow_pack: None,
                         workflow_pack_digest: None,

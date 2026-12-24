@@ -8,23 +8,35 @@
 
 import { describe, expect, it } from "vitest";
 import type { ProjectChoice } from "../../components/projectChoices";
-import type { PreflightReport, RunRequest, RunView } from "../../protocol/generated";
+import type { ModelRefresh, PreflightReport, RunRequest, RunView } from "../../protocol/generated";
+import { shownRows } from "../models/modelPicker";
+import {
+  actionOf,
+  bare,
+  type CaseLists,
+  type ListChange,
+  type PersonStep,
+  pickedRows,
+  runSteps,
+  shownDock,
+  shownSection,
+} from "../models/pickerScript";
 import {
   type Action,
   type Call,
   type Field,
   type FieldView,
   type Focus,
-  type ModelNote,
-  type ModelRow,
+  type ModelsAction,
   NewRun,
-  nameAmong,
   PILL_NAMES,
   projectLabel,
   projectsToPick,
   type Question,
   type Reaction,
+  type RowModels,
   type StepModels,
+  type StepRow,
   TEXT,
   titleText,
   type WayOut,
@@ -38,6 +50,7 @@ import {
   SCRIPT,
   type ScriptCase,
   type Step,
+  scriptLists,
   scriptSummaries,
   type Verdict,
 } from "./newRunScript";
@@ -53,10 +66,14 @@ class Screen {
   readonly sent: Call[] = [];
   /** Every `run.preflight`, oldest first. */
   readonly asked: { question: Question; run: RunRequest }[] = [];
+  /** The `provider.models` no `models_asked` step took yet, oldest first. */
+  readonly modelsAsked: ModelRefresh[] = [];
+  /** The newest one, until it is answered. */
+  private listing: ModelRefresh | null = null;
   starting: RunRequest | null = null;
   focus: Focus | null = null;
 
-  constructor() {
+  constructor(private readonly lists: CaseLists = {}) {
     this.model.projectRead(SCRIPT.project);
     this.model.runsListed(SCRIPT.recent_runs);
     this.react(this.model.workflowsListed(scriptSummaries()));
@@ -67,15 +84,34 @@ class Screen {
   }
 
   react({ send, focus }: Reaction) {
-    if (send) {
-      this.sent.push(send);
-    }
-    if (send?.kind === "preflight") {
-      this.asked.push({ question: send.question, run: send.params });
-    } else if (send) {
-      this.starting = send.params;
-    }
     this.focus = focus ?? this.focus;
+    for (const call of send) {
+      if (call.kind === "list_models") {
+        this.listing = call.refresh;
+        if (this.lists.by_step) {
+          this.modelsAsked.push(call.refresh);
+        } else {
+          this.listModels();
+        }
+        continue;
+      }
+      this.sent.push(call);
+      if (call.kind === "preflight") {
+        this.asked.push({ question: call.question, run: call.params });
+      } else {
+        this.starting = call.params;
+      }
+    }
+  }
+
+  /** Answers the newest `provider.models`. */
+  private listModels(changes?: Record<string, ListChange>) {
+    const { listing } = this;
+    if (listing === null) {
+      throw new Error("no provider.models to answer");
+    }
+    this.listing = null;
+    this.react(this.model.modelsListed(listing, scriptLists(this.lists, changes)));
   }
 
   take(step: Step) {
@@ -109,8 +145,21 @@ class Screen {
         expect(rows.map((row) => row.name)).toContain(step.workflow);
         return this.act({ kind: "pick_workflow", workflow: step.workflow });
       }
-      case "pick_model":
-        return this.pickModel(step.path ?? null, step.runner ?? null);
+      case "open_models":
+        return this.models({ kind: "open" });
+      case "close_models":
+        return this.models({ kind: "close" });
+      case "enter_models":
+        return this.models({ kind: "enter", sessions: this.stepRow(step.row).sessions });
+      case "back_to_steps":
+        expect(this.row().goesBack, "there are rows to go back to").toBe(true);
+        return this.models({ kind: "back" });
+      case "choose_by_step":
+        expect(this.row().byStep, "it is offered").toBe(true);
+        return this.models({ kind: "choose_by_step" });
+      case "back_to_defaults":
+        expect(this.steps().backToDefaults, "it is offered").toBe(true);
+        return this.models({ kind: "back_to_defaults" });
       case "decide": {
         const row = this.model.decisionPicker().early.find((early) => early.gate === step.gate);
         expect(row?.off, "the picker offers the gate").toBe(false);
@@ -170,8 +219,12 @@ class Screen {
             : { kind: "start", params: { ...run, return_after_commit: true } },
         );
       }
+      case "models_listed":
+        return this.listModels(step.changes);
+      case "models_asked":
+        return expect(this.modelsAsked.shift()).toBe(step.refresh);
       case "nothing_sent":
-        return expect(this.sent).toEqual([]);
+        return this.nothingSent();
       case "field_shows":
         return expect(this.at(step.field).text).toBe(step.text);
       case "field_says":
@@ -199,12 +252,61 @@ class Screen {
             .pills()
             .map(({ kind, label, state }) => ({ name: PILL_NAMES[kind], label, state })),
         ).toEqual(step.pills);
+      case "model_pill_shows": {
+        const { step: _step, provider: _inTheMark, ...stated } = step;
+        const pill = this.model.pills().find((each) => each.kind === "model");
+        const { label, marks, spoken, state } = pill ?? {};
+        return expect(bare({ label, marks, spoken, state })).toEqual(bare(stated));
+      }
+      case "models_open":
+        return expect(this.model.modelPicker(SCRIPT.now) !== null).toBe(step.open);
+      case "step_models_show": {
+        const { step: _step, ...stated } = step;
+        const { all, rows, keep, backToDefaults } = this.steps();
+        const shown = {
+          all: all?.reads,
+          rows: rows.map(({ label, reads, changed, stop }) => ({
+            steps: label,
+            model: reads,
+            changed,
+            stop,
+          })),
+          keep,
+          back_to_defaults: backToDefaults,
+        };
+        return expect(bare(shown)).toEqual(bare(stated));
+      }
+      case "models_show": {
+        const { step: _step, ...stated } = step;
+        const { title, goesBack, byStep, models } = this.row();
+        const shown = {
+          title,
+          goes_back: goesBack,
+          by_step: byStep,
+          sections: models.sections.map(shownSection),
+          no_match: models.noMatch,
+        };
+        return expect(bare(shown)).toEqual(bare(stated));
+      }
+      case "picked_model_is": {
+        const picked = [{ provider: step.provider, model: step.model }];
+        return expect(pickedRows(this.row().models.sections)).toEqual(picked);
+      }
+      case "dock_shows": {
+        const { step: _step, ...stated } = step;
+        return expect(shownDock(this.row().models.dock)).toEqual(bare(stated));
+      }
+      case "models_footer_says": {
+        const picker = this.picker();
+        const { scope, checked } = (picker.kind === "steps" ? picker : picker.models).footer;
+        return expect({ scope, checked }).toEqual({ scope: step.scope, checked: step.checked });
+      }
       case "summary_says":
         return expect(this.model.outline()?.summary).toBe(step.words);
       case "stops_show":
         return expect(this.model.outline()?.stops.map((stop) => stop.label)).toEqual(step.stops);
       case "warnings_show":
-        return expect(this.model.warnings()).toEqual(step.words);
+        return expect(this.model.warnings(SCRIPT.now)).toEqual(step.words);
       case "notice_says": {
         const said = this.model.notice()?.says.flatMap(({ lead, text }) => [lead, text]);
         return expect(said?.filter(Boolean).join(" ") ?? null).toBe(step.words ?? null);
@@ -217,28 +319,60 @@ class Screen {
         return expect(this.model.startLabel()).toBe(step.words);
       case "screen_open":
         return expect(this.model.isOpen()).toBe(step.open);
-      default: {
-        const unknown: never = step;
-        throw new Error(`no step ${JSON.stringify(unknown)}`);
-      }
+      default:
+        this.inPicker(step);
+        if (step.step === "enter_in_search") {
+          this.models({ kind: "close" });
+        }
     }
   }
 
-  pickModel(path: string | null, runner: string | null) {
-    const free = (rows: ReadonlyArray<ModelRow>) =>
-      rows.filter((row) => row.note?.kind !== "cannot_launch").map((row) => row.runner);
-    const picker = this.model.modelPicker();
-    let offered: (string | null)[] = [];
-    if (picker?.kind === "step") {
-      offered = path === null || path === picker.step ? free(picker.rows) : [];
-    } else if (path === null) {
-      offered = free(picker?.all ?? []);
-    } else {
-      const models = picker?.steps.find((step) => step.step === path)?.models;
-      offered = models?.kind === "open" ? free(models.rows) : [];
+  models(action: ModelsAction) {
+    this.act({ kind: "models", action });
+  }
+
+  /** What a person does in the list of models on screen. */
+  inPicker(step: PersonStep) {
+    const { sections, dock } = this.row().models;
+    this.models({ kind: "picker", action: actionOf(step, sections, dock) });
+  }
+
+  picker() {
+    const picker = this.model.modelPicker(SCRIPT.now);
+    if (!picker) {
+      throw new Error("the model picker is closed");
     }
-    expect(offered).toContain(runner);
-    this.act({ kind: "pick_model", step: path, runner });
+    return picker;
+  }
+
+  steps(): StepModels {
+    const picker = this.picker();
+    if (picker.kind !== "steps") {
+      throw new Error(`the picker is on \`${picker.title}\``);
+    }
+    return picker;
+  }
+
+  row(): RowModels {
+    const picker = this.picker();
+    if (picker.kind !== "models") {
+      throw new Error("the picker is on the steps");
+    }
+    return picker;
+  }
+
+  /** The row of the model picker that reads `label`. */
+  stepRow(label: string): StepRow {
+    const { all, rows } = this.steps();
+    const row = [...(all ? [all] : []), ...rows].find((each) => each.label === label);
+    if (!row) {
+      throw new Error(`the picker has no row ${label}`);
+    }
+    return row;
+  }
+
+  nothingSent() {
+    expect([this.sent, this.modelsAsked]).toEqual([[], []]);
   }
 
   answer(at: number, verdict: Verdict) {
@@ -288,19 +422,10 @@ class Screen {
   }
 }
 
-function run(scriptCase: ScriptCase) {
-  const screen = new Screen();
-  for (const [index, step] of scriptCase.steps.entries()) {
-    try {
-      screen.take(step);
-    } catch (failure) {
-      if (failure instanceof Error) {
-        failure.message = `step ${index + 1} ${JSON.stringify(step)}: ${failure.message}`;
-      }
-      throw failure;
-    }
-  }
-  expect(screen.sent, "the case ends with requests it does not state").toEqual([]);
+async function run(scriptCase: ScriptCase) {
+  const screen = new Screen(scriptCase.lists);
+  await runSteps(scriptCase.steps, (step) => screen.take(step));
+  screen.nothingSent();
 }
 
 describe("the New run model runs the script", () => {
@@ -336,6 +461,19 @@ function correction(): NewRun {
   return opened(NewRun.correcting(TARGET, STOPPED, "key"));
 }
 
+/** The question or the start `reaction` asks for, if any. */
+function sentBy({ send }: Reaction): Exclude<Call, { kind: "list_models" }> | null {
+  return send.find((call) => call.kind !== "list_models") ?? null;
+}
+
+function questionOf(reaction: Reaction): Extract<Call, { kind: "preflight" }> {
+  const call = sentBy(reaction);
+  if (call?.kind !== "preflight") {
+    throw new Error(`expected a question, got ${JSON.stringify(reaction)}`);
+  }
+  return call;
+}
+
 const NO_COMMIT = {
   kind: { code: "base_ref_invalid" },
   message: "no such branch",
@@ -352,10 +490,7 @@ function answerTo(
   baseSha: string | null = "abc1234",
   target?: PreflightReport["target"],
 ): Reaction {
-  if (reaction.send?.kind !== "preflight") {
-    throw new Error(`expected a question, got ${JSON.stringify(reaction)}`);
-  }
-  const { question, params } = reaction.send;
+  const { question, params } = questionOf(reaction);
   return model.checked(question, {
     ...reportOf(params, "readiness", baseSha === null ? { issues: [NO_COMMIT] } : {}),
     base_sha: baseSha,
@@ -428,7 +563,7 @@ describe("a project with no workflow", () => {
     model.workflowsListed([]);
     model.act({ kind: "open" });
     const { send, focus } = model.act({ kind: "start" });
-    expect(send).toBeNull();
+    expect(send).toEqual([]);
     expect(focus?.kind).toBe("way_out");
     const notice = model.notice();
     expect(notice?.says).toEqual([{ lead, text }]);
@@ -438,7 +573,7 @@ describe("a project with no workflow", () => {
 
 describe("a correction", () => {
   it("starts from the stopped run's request and holds its workflow", () => {
-    const model = opened(NewRun.correcting(TARGET, STOPPED, "key"));
+    const model = correction();
     expect(titleText(model.title())).toBe("Run a correction in payments-api from main");
     expect(model.title().note).toBe(
       "Commit the correction before starting. The stopped run stays as it is.",
@@ -455,7 +590,7 @@ describe("a correction", () => {
     const withheld = answerTo(model, model.act({ kind: "start" }));
     expect(model.notice()?.says[0]?.lead).toBe("The commit has not changed.");
     expect(withheld).toEqual({
-      send: null,
+      send: [],
       focus: {
         kind: "way_out",
         wayOut: { at: "here", remedy: { kind: "repeat_commit" } },
@@ -463,11 +598,11 @@ describe("a correction", () => {
     });
     const start = model.act({ kind: "take", remedy: { kind: "repeat_commit" } });
     expect(model.notice()).toBeNull();
-    expect(start.send?.kind).toBe("start");
-    expect(start.send?.params).toMatchObject({ corrects: STOPPED.id, idempotency_key: "key" });
+    expect(sentBy(start)?.kind).toBe("start");
+    expect(sentBy(start)?.params).toMatchObject({ corrects: STOPPED.id, idempotency_key: "key" });
     model.startFailed({ fix: "try again later" });
     const again = model.act({ kind: "take", remedy: { kind: "try_again" } });
-    expect(again.send?.params).toEqual(start.send?.params);
+    expect(sentBy(again)?.params).toEqual(sentBy(start)?.params);
   });
 
   // The project's branch can move between the question and the press, so what repeats a commit
@@ -476,14 +611,14 @@ describe("a correction", () => {
     const model = correction();
     answerTo(model, model.act({ kind: "start" }));
     const repeat = model.act({ kind: "take", remedy: { kind: "repeat_commit" } });
-    expect(repeat.send?.params).toMatchObject({ base: STOPPED.base_sha });
+    expect(sentBy(repeat)?.params).toMatchObject({ base: STOPPED.base_sha });
     model.startFailed({ fix: "try again later" });
     const title = model.title();
     expect(titleText(title)).toBe("Run a correction in payments-api from the same commit");
     expect(title.fromChanged).toBe(true);
     model.act({ kind: "start_from", branch: "main" });
     const asks = model.act({ kind: "start" });
-    expect(answerTo(model, asks).send, "it asks before it repeats it again").toBeNull();
+    expect(sentBy(answerTo(model, asks)), "it asks before it repeats it again").toBeNull();
     expect(model.notice()?.says[0]?.lead).toBe("The commit has not changed.");
   });
 
@@ -502,11 +637,11 @@ describe("a correction", () => {
         expect(model.notice(), "the fix is not in yet").not.toBeNull();
       }
       const asks = model.act({ kind: "start" });
-      expect(asks.send?.kind).toBe("preflight");
+      expect(sentBy(asks)?.kind).toBe("preflight");
       expect(model.isStarting()).toBe(true);
       expect(model.startLabel()).toBe("Starting…");
       const start = answerTo(model, asks, "def5678");
-      expect(start.send?.params).toMatchObject({ corrects: STOPPED.id, base: "def5678" });
+      expect(sentBy(start)?.params).toMatchObject({ corrects: STOPPED.id, base: "def5678" });
       expect(model.notice()).toBeNull();
       model.startFailed({ fix: "try again later" });
       expect(titleText(model.title())).toBe("Run a correction in payments-api from main");
@@ -521,20 +656,21 @@ describe("a correction", () => {
     model.act({ kind: "include_uncommitted", on: true });
     expect(model.notice()).toBeNull();
     const start = model.act({ kind: "start" });
-    expect(start.send?.kind).toBe("start");
-    expect(start.send?.params).toMatchObject({ with_changes: true });
+    expect(sentBy(start)?.kind).toBe("start");
+    expect(sentBy(start)?.params).toMatchObject({ with_changes: true });
   });
 
   it("says why it could not learn its commit, and can be sent again", () => {
     const model = correction();
     const asks = model.act({ kind: "start" });
-    if (asks.send?.kind !== "preflight") throw new Error("the start asks");
-    const failed = model.checkFailed(asks.send.question, { fix: "the daemon is shutting down" });
+    const failed = model.checkFailed(questionOf(asks).question, {
+      fix: "the daemon is shutting down",
+    });
     expect(model.notice()?.says).toEqual([{ lead: "The daemon is shutting down.", text: "" }]);
     const wayOut: WayOut = { at: "here", remedy: { kind: "try_again" } };
-    expect(failed).toEqual({ send: null, focus: { kind: "way_out", wayOut } });
+    expect(failed).toEqual({ send: [], focus: { kind: "way_out", wayOut } });
     const again = model.act({ kind: "take", remedy: { kind: "try_again" } });
-    expect(answerTo(model, again, "def5678").send?.kind).toBe("start");
+    expect(sentBy(answerTo(model, again, "def5678"))?.kind).toBe("start");
   });
 
   // A person who leaves meanwhile finds the run started, or the words that stopped it.
@@ -546,7 +682,7 @@ describe("a correction", () => {
       const model = correction();
       const asks = model.act({ kind: "start" });
       model.act({ kind: "leave" });
-      expect(answerTo(model, asks, commit).send?.kind === "start").toBe(starts);
+      expect(sentBy(answerTo(model, asks, commit))?.kind === "start").toBe(starts);
       model.act({ kind: "open" });
       expect(model.notice() === null).toBe(starts);
     }
@@ -571,13 +707,13 @@ describe("a correction", () => {
     });
     const elsewhere = model.act({ kind: "start" });
     expect(answerTo(model, elsewhere, "def5678", targetIn("shop-storefront"))).toEqual({
-      send: null,
+      send: [],
       focus: { kind: "way_out", wayOut: checkAgain },
     });
     const back = model.act({ kind: "start" });
     const start = answerTo(model, back, "def5678", targetIn("shop-payments"));
     expect(model.notice()).toBeNull();
-    expect(start.send?.kind).toBe("start");
+    expect(sentBy(start)?.kind).toBe("start");
   });
 });
 
@@ -588,7 +724,7 @@ describe("a branch that is gone", () => {
     model.act({ kind: "pick_workflow", workflow: "release" });
     answerTo(model, model.act({ kind: "start_from", branch: "fix" }), null);
     const sent = model.act({ kind: "start" });
-    expect(sent.send).toMatchObject({ kind: "start", params: { base: "fix" } });
+    expect(sentBy(sent)).toMatchObject({ kind: "start", params: { base: "fix" } });
   });
 
   // A correction starts from a commit the screen compared with the stopped run's, and a branch can
@@ -597,10 +733,10 @@ describe("a branch that is gone", () => {
     const model = correction();
     answerTo(model, model.act({ kind: "start_from", branch: "fix" }), null);
     const kept = answerTo(model, model.act({ kind: "start" }), null);
-    expect(kept).toEqual({ send: null, focus: null });
+    expect(kept).toEqual({ send: [], focus: null });
     expect(model.notice()?.says).toHaveLength(1);
     const sent = answerTo(model, model.act({ kind: "start" }), "fed9876");
-    expect(sent.send).toMatchObject({ kind: "start", params: { base: "fed9876" } });
+    expect(sentBy(sent)).toMatchObject({ kind: "start", params: { base: "fed9876" } });
   });
 });
 
@@ -658,266 +794,365 @@ describe("a choice", () => {
 });
 
 describe("the models", () => {
-  const NOT_AVAILABLE = { code: "person_loads_from_remote", message: "not here", fix: "" };
-
   type Plan = NonNullable<PreflightReport["execution"]>;
+  type Blocked = NonNullable<Plan["providers"][number]["blocked"]>;
 
-  /** The model with `workflow` picked and `verdict` on it, whose plan is as `change` leaves it. */
-  function on(workflow: string, verdict: Verdict, change: (plan: Plan) => void = () => {}): NewRun {
-    const model = opened(NewRun.of(TARGET));
-    model.act({ kind: "pick_workflow", workflow });
-    const { send } = model.act({ kind: "take", remedy: { kind: "check_again" } });
-    if (send?.kind !== "preflight") throw new Error("it checks again");
-    const report = reportOf(send.params, "readiness", verdict);
-    if (!report.execution) throw new Error("the report has a plan");
-    change(report.execution);
-    model.checked(send.question, report);
-    return model;
+  const NOT_INSTALLED = {
+    code: "provider_binary_not_found",
+    message: "its program is not on `PATH`",
+    fix: "install it",
+  };
+
+  /** A verdict that finds `issues`, on a machine where no session of `providers` starts. */
+  function verdict(providers: string[], issues: Verdict["issues"] = [], stop = NOT_INSTALLED) {
+    const blocked: [string, Blocked][] = providers.map((id) => [id, { run: stop }]);
+    return { issues, cannot_launch: Object.fromEntries(blocked) } satisfies Verdict;
   }
 
-  /** The step or the runner at `at`, which the script has. */
-  function had<T>(all: readonly T[], at: number): T {
+  /** A New run on `workflow`, whose reports have their plan as `change` leaves it. */
+  class OnWorkflow {
+    readonly model = NewRun.of(TARGET);
+    private asked: Extract<Call, { kind: "preflight" }> | null = null;
+
+    constructor(
+      workflow: string,
+      private readonly change: (plan: Plan) => void = () => {},
+      private readonly lists = SCRIPT.lists,
+    ) {
+      this.model.projectRead(SCRIPT.project);
+      this.react(this.model.workflowsListed(scriptSummaries()));
+      this.act({ kind: "open" });
+      this.act({ kind: "pick_workflow", workflow });
+    }
+
+    act(action: Action) {
+      this.react(this.model.act(action));
+    }
+
+    private react({ send }: Reaction) {
+      for (const call of send) {
+        if (call.kind === "list_models") {
+          this.react(this.model.modelsListed(call.refresh, this.lists));
+        } else if (call.kind === "preflight") {
+          this.asked = call;
+        }
+      }
+    }
+
+    report(said: Verdict = {}): this {
+      if (!this.asked) throw new Error("no question to answer");
+      const report = reportOf(this.asked.params, "readiness", said);
+      if (!report.execution) throw new Error("the report has a plan");
+      this.change(report.execution);
+      this.react(this.model.checked(this.asked.question, report));
+      return this;
+    }
+
+    /** What the last question picks, as `step runner: model effort`. */
+    picks() {
+      return (this.asked?.params.models ?? []).map(({ step, runner, model, effort }) => {
+        const whose = [step, runner].filter(Boolean).join(" ");
+        return [`${whose}: ${model}`, effort].filter(Boolean).join(" ");
+      });
+    }
+
+    pill() {
+      const pill = this.model.pills().find((each) => each.kind === "model");
+      return pill && [pill.label, pill.state];
+    }
+
+    waysOut() {
+      return this.model.notice()?.waysOut.map(wayOutLabel);
+    }
+
+    openRow(label: string): RowModels {
+      const { all, rows } = this.steps();
+      const row = had([...(all ? [all] : []), ...rows].filter((each) => each.label === label));
+      this.act({ kind: "models", action: { kind: "enter", sessions: row.sessions } });
+      const picker = this.model.modelPicker(SCRIPT.now);
+      if (picker?.kind !== "models") throw new Error("the picker lists no models");
+      return picker;
+    }
+
+    steps(): StepModels {
+      this.act({ kind: "models", action: { kind: "open" } });
+      const picker = this.model.modelPicker(SCRIPT.now);
+      if (picker?.kind !== "steps") throw new Error("the picker lists no steps");
+      return picker;
+    }
+
+    pick(row: string, model: string) {
+      const rows = this.openRow(row).models.sections.flatMap(shownRows);
+      const { picks } = had(rows.filter((each) => each.label === model));
+      this.act({ kind: "models", action: { kind: "picker", action: { kind: "pick", picks } } });
+      this.act({ kind: "models", action: { kind: "close" } });
+    }
+
+    /** The rows of the picker: their steps, what they run with and why they cannot start. */
+    rows() {
+      return this.steps().rows.map(({ label, reads, changed, stop }) => [
+        label,
+        `${reads}${changed ? ", changed" : ""}${stop ? `: ${stop}` : ""}`,
+      ]);
+    }
+  }
+
+  /** The item at `at`, which there is. */
+  function had<T>(all: readonly T[], at = 0): T {
     const one = all[at];
-    if (one === undefined) throw new Error(`the script has no ${at}`);
+    if (one === undefined) throw new Error(`there is no ${at}`);
     return one;
   }
 
-  function stepsOf(model: NewRun): ReadonlyArray<StepModels> {
-    const picker = model.modelPicker();
-    if (picker?.kind !== "steps") throw new Error("the workflow has several steps");
-    return picker.steps;
-  }
+  // A provider that has not said which version a rule stands for leaves the words of the rule.
+  it.each([
+    ["Latest Opus", "high", "Latest Opus · High"],
+    ["Latest Opus", null, "Latest Opus"],
+    ["Claude Code default", "xhigh", "Claude Code default · Extra high"],
+    ["Claude Code default", null, "Claude Code default"],
+  ])("reads as its rule while nobody knows its version: %s, %s", (rule, effort, label) => {
+    const run = new OnWorkflow("tidy", ({ runners }) => {
+      runners[1] = { ...had(runners, 1), rule, effort, model: null };
+    });
+    expect(run.report().pill()).toEqual([label, "default"]);
+  });
 
-  const blocked = (rows: ReadonlyArray<ModelRow>) =>
-    rows.filter((row) => row.note?.kind === "cannot_launch").map((row) => row.runner);
+  // A review changes nothing in the project, so its steps do not make its model the main one, nor
+  // do they when they are more than the others.
+  it("name on the pill the one of most steps with one session", () => {
+    const run = new OnWorkflow("acme/build", ({ steps }) => {
+      const like = (at: number, path: string) => ({ ...had(steps, at), path });
+      steps.push(like(2, "review-again"), like(2, "review-more"), like(1, "document"));
+    });
+    expect(run.report().pill()).toEqual(["GPT 6.2 Sol and 2 more", "default"]);
+    run.pick("implement, document", "Gemini 4 Neon");
+    expect(run.pill()).toEqual(["Gemini 4 Neon and 2 more", "changed"]);
+  });
 
-  const AFTER = "Falls back to opus · high, then gpt-6.2-sol · medium";
+  it("have no pill and no picker in a run with no agent", () => {
+    const run = new OnWorkflow("check");
+    expect(run.pill(), "no report says yet").toBeUndefined();
+    run.report();
+    expect(run.pill()).toBeUndefined();
+    run.act({ kind: "models", action: { kind: "open" } });
+    expect(run.model.modelPicker(SCRIPT.now)).toBeNull();
+  });
 
-  // A launch that is refused ends there, and no other model is tried.
-  it("say what takes over from them, unless they cannot launch", () => {
-    const details = (verdict: Verdict) => {
-      const picker = on("tidy", verdict).modelPicker();
-      return picker?.kind === "step" && picker.rows.map((row) => row.detail);
+  const NO_CLAUDE = {
+    kind: { code: "provider", provider: "claude", issue: "provider_binary_not_found" },
+    message: "this is wrong",
+    fix: "do that",
+  } as PreflightReport["issues"][number];
+
+  // It stops the models behind it alone, as a program that is not installed does.
+  it("offer another one and to check again when a gateway does not answer", () => {
+    const issue = { ...NO_CLAUDE, kind: { code: "gateway_unavailable", provider: "claude" } };
+    const run = new OnWorkflow("tidy").report(
+      verdict(["claude"], [issue as PreflightReport["issues"][number]]),
+    );
+    expect(run.model.notice()?.says).toEqual([{ lead: "This is wrong.", text: "Do that." }]);
+    expect(run.waysOut()).toEqual(["Use GPT 6.2 Sol", "Check again"]);
+  });
+
+  // Reviewers the configuration gives one model are wrong before a person picks any. What the
+  // person writes in a field stays when the models are cleared, so it gives nothing to clear.
+  it("are not offered to clear while a person chose none", () => {
+    const kind = { code: "override_invalid", rule: "reviewers_share_model" };
+    const issue = { ...NO_CLAUDE, kind } as PreflightReport["issues"][number];
+    const run = new OnWorkflow("tidy");
+    run.act({ kind: "type", field: { kind: "input", name: "scope" }, text: "docs" });
+    run.act({ kind: "leave_field" });
+    run.report({ issues: [issue] });
+    expect(run.model.notice()?.says).toEqual([{ lead: "This is wrong.", text: "Do that." }]);
+    expect(run.waysOut()).toEqual([]);
+  });
+
+  // Nothing is offered that a pick would not settle: no provider launches, or what stops a step is
+  // a fallback of its runner.
+  it.each([
+    ["tidy", ["claude", "codex", "antigravity"]],
+    ["acme/build", ["claude"]],
+  ])("offer no other one when none starts the run: %s without %s", (workflow, providers) => {
+    const run = new OnWorkflow(workflow).report(verdict(providers, [NO_CLAUDE]));
+    expect(run.waysOut()).toEqual(["Check again"]);
+    expect(run.pill()?.[1]).toBe("problem");
+  });
+
+  // When no runner launches, the first provider that can gives its default, or the next one the
+  // organization allows.
+  it.each([
+    [["fixer", "reviewer", "builder"], "", "Use GPT 6.2 Sol"],
+    [["reviewer"], "", "Use GPT 6.3 Astra"],
+    [["reviewer"], "gpt-6.3-astra", "Use GPT 6.2 Sol"],
+  ])("offer the one of a runner, else the first of a provider: %s", (names, refused, offered) => {
+    const lists = SCRIPT.lists.map((list, at) =>
+      at === 1 ? { ...list, refused: [refused] } : list,
+    );
+    const declared = (plan: Plan) => {
+      plan.runners = plan.runners.filter(({ name }) => names.includes(name));
     };
-    const others = ["builder · Codex", "reviewer · Claude Code"];
-    expect(details({})).toEqual([...others, `reviewer-alt · Antigravity. ${AFTER}`]);
-    const cannot_launch = { "reviewer-alt": { run: NOT_AVAILABLE } };
-    expect(details({ cannot_launch })).toEqual([...others, "reviewer-alt · Antigravity"]);
+    const run = new OnWorkflow("tidy", declared, lists).report(verdict(["claude"], [NO_CLAUDE]));
+    expect(run.waysOut()).toEqual([offered, "Check again"]);
   });
 
   it.each([
     ["provider_binary_not_found", "Not installed"],
-    ["policy_provider_denied", "Not available"],
+    ["provider_login_missing", "Not signed in"],
+    ["policy_provider_denied", "Not allowed by your organization"],
     ["fallback_cannot_launch", "Fallback not available"],
-  ])("that cannot launch say why in full: %s", (code, words) => {
-    const stop = { code, message: "its program is not on `PATH`", fix: "" };
-    const picker = on("tidy", { cannot_launch: { builder: { run: stop } } }).modelPicker();
-    expect(picker?.kind === "step" && picker.rows[0]?.note).toEqual({
-      kind: "cannot_launch",
-      words,
-      why: "Its program is not on `PATH`.",
-    });
+    ["person_loads_from_remote", "Its program is not on `PATH`."],
+  ])("say in a few words why a step cannot start: %s", (code, words) => {
+    const run = new OnWorkflow("acme/build");
+    run.report(verdict(["codex"], [], { ...NOT_INSTALLED, code }));
+    expect(run.rows()[1]).toEqual(["implement", `GPT 6.2 Sol · Medium: ${words}`]);
   });
 
-  // The control of a step has room for its model alone.
-  it.each<[string, Verdict, string]>([
-    ["what takes over from it", {}, AFTER],
-    [
-      "that its provider ran out of quota",
-      { ran_out: { "reviewer-alt": "It ran out" } },
-      `Quota warning. ${AFTER}`,
-    ],
-    [
-      "that it cannot launch",
-      { cannot_launch: { "reviewer-alt": { run: NOT_AVAILABLE } } },
-      "Not available",
-    ],
-  ])("say under their step %s", (_, verdict, words) => {
-    const model = on("release", {});
-    const { send } = model.act({ kind: "pick_model", step: "notes", runner: "reviewer-alt" });
-    if (send?.kind !== "preflight") throw new Error("the pick asks about the workflow");
-    model.checked(send.question, reportOf(send.params, "readiness", verdict));
-    expect(stepsOf(model).map((step) => step.models.words)).toEqual([words, ""]);
-  });
-
-  it("go by their provider and effort while nobody named them", () => {
-    const model = on("tidy", {}, ({ choices }) => {
-      choices[0] = { ...had(choices, 0), model: null, effort: null };
-      choices[1] = { ...had(choices, 1), model: null, effort: "low" };
-    });
-    const picker = model.modelPicker();
-    expect(picker?.kind === "step" && picker.rows.map((row) => row.label)).toEqual([
-      "Codex default",
-      "Claude Code default · low",
-      "gemini-4-neon",
+  // A picked model takes the place of the runner's and leaves its fallbacks, which the daemon still
+  // has to launch.
+  it("picked for a step do not settle its fallback", () => {
+    const run = new OnWorkflow("deep").report(verdict(["codex"]));
+    run.pick("plan, implement", "Sonnet 5.6");
+    run.pick("fix", "Sonnet 5.6");
+    const sonnet = "Sonnet 5.6 · Medium, changed";
+    expect(
+      run
+        .report(verdict(["codex"]))
+        .rows()
+        .slice(0, 2),
+    ).toEqual([
+      ["plan, implement", sonnet],
+      ["fix", `${sonnet}: Fallback not available`],
     ]);
   });
 
-  // A list that opens from a control has no room for the detail of a row.
-  it("say in a short list their mark and what tells them from the rest", () => {
-    const row = (runner: string, label: string, note: ModelNote | null = null, picked = false) => ({
-      runner,
-      label,
-      detail: "",
-      note,
-      picked,
+  // A runner can be the first reviewer of one step and the second of another.
+  it("say in their row which reviewer it is in each step", () => {
+    const run = new OnWorkflow("acme/build", ({ steps }) => {
+      const review = had(steps, 2);
+      steps.push({ ...review, path: "review-again", seats: review.seats.toReversed() });
     });
-    const ranOut: ModelNote = { kind: "ran_out", words: "Quota warning", why: "It ran out." };
-    const byDefault: ModelNote = { kind: "default", words: "Default", why: null };
-    const names = (rows: ReadonlyArray<ModelRow>) => rows.map((each) => nameAmong(each, rows));
-    const rows = [
-      row("builder", "gpt-6.2-sol"),
-      row("reviewer", "opus", ranOut),
-      row("triage", "haiku", byDefault),
-      row("fixer", "gpt-6.2-sol", ranOut),
-    ];
-    expect(names(rows)).toEqual([
-      "gpt-6.2-sol · builder",
-      "opus · Quota warning",
-      "haiku",
-      "gpt-6.2-sol · fixer · Quota warning",
-    ]);
-    const inForce = rows.map((each) => ({ ...each, picked: each.runner === "fixer" }));
-    expect(names(inForce)[3]).toBe("gpt-6.2-sol");
-  });
-
-  it("say once what a provider refused, however many steps use them", () => {
-    const ranOut = { reviewer: "Claude Code ran out", builder: "Codex ran out" };
-    expect(on("release", { ran_out: ranOut }).warnings()).toEqual(["Claude Code ran out"]);
-  });
-
-  it("are marked in the steps they cannot launch in, and for all steps when it is all", () => {
-    const cannot_launch = {
-      builder: { run: NOT_AVAILABLE },
-      reviewer: { person: NOT_AVAILABLE },
-      "reviewer-alt": { run: NOT_AVAILABLE, person: NOT_AVAILABLE },
-    };
-    const model = on("release", { cannot_launch });
-    const rows = stepsOf(model).map(({ models }) => (models.kind === "open" ? models.rows : []));
-    expect(rows.map(blocked)).toEqual([
-      ["builder", "reviewer-alt"],
-      ["reviewer", "reviewer-alt"],
-    ]);
-    const picker = model.modelPicker();
-    expect(picker?.kind === "steps" && blocked(picker.all)).toEqual(["reviewer-alt"]);
-  });
-
-  // A pick for all steps leaves the ones that cannot have it as they are, and says so first.
-  it("say for all steps which ones a pick leaves as they are", () => {
-    const cannot_launch = {
-      builder: { run: NOT_AVAILABLE },
-      reviewer: { person: NOT_AVAILABLE },
-    };
-    const model = on("release", { cannot_launch });
-    const picker = model.modelPicker();
-    if (picker?.kind !== "steps") throw new Error("the workflow has several steps");
-    const note = (step: string): ModelNote => ({
-      kind: "some_steps",
-      words: "Not in every step",
-      why: `Not here. \`${step}\` keeps its model.`,
-    });
-    expect(picker.all.map((row) => row.note)).toEqual([
-      null,
-      note("notes"),
-      note("publish/announce"),
-      null,
-    ]);
-    expect(picker.all.map((row) => nameAmong(row, picker.all))).toContain(
-      "gpt-6.2-sol · medium · Not in every step",
-    );
-    model.act({ kind: "pick_model", step: null, runner: "builder" });
-    expect(stepsOf(model).map(({ models }) => models.kind === "open" && models.changed)).toEqual([
-      false,
-      true,
+    expect(
+      run
+        .report()
+        .rows()
+        .map(([label]) => label),
+    ).toEqual([
+      "plan, review, review-again (second reviewer)",
+      "implement",
+      "review (second reviewer), review-again",
     ]);
   });
 
-  it("count for all steps the ones a pick leaves as they are when they are several", () => {
-    const cannot_launch = { builder: { run: NOT_AVAILABLE } };
-    const model = on("release", { cannot_launch }, ({ steps }) => {
-      steps.push({ ...had(steps, 0), path: "index" });
+  it("say so when the reviewers must differ in provider", () => {
+    const run = new OnWorkflow("deep", ({ steps }) => {
+      steps[3] = { ...had(steps, 3), distinct: "provider" };
+      steps.push({ ...had(steps, 3), path: "audit-again" });
     });
-    const picker = model.modelPicker();
-    expect(picker?.kind === "steps" && picker.all[1]?.note?.why).toBe(
-      "Not here. 2 steps keep their models.",
+    expect(run.report().steps().keep).toBe(
+      "audit and audit-again keep their own models: their reviewers must not share a provider.",
     );
+    const { sections } = run.openRow("audit, audit-again, second reviewer").models;
+    const uses = "reviewer runs on Claude Code, and this step asks for different providers";
+    const reasons = had(sections).rows.map((row) => row.forbidden);
+    expect(reasons).toEqual([uses, uses, uses]);
+    expect(had(sections, 1).rows.map((row) => row.forbidden)).toEqual([null, null]);
   });
 
-  // A locked step has no list to open, so what a list would say of its models stands under it.
-  it("say under a locked step what a person should know of each of them", () => {
-    const ran_out = { reviewer: "It ran out", "reviewer-alt": "It ran out" };
-    const cannot_launch = { "reviewer-alt": { run: NOT_AVAILABLE } };
-    const design = "opus · high and gemini-4-neon, by design of this step.";
-    const words = (verdict: Verdict) => stepsOf(on("acme/build", verdict))[2]?.models.words;
-    expect(words({})).toBe(`${design} gemini-4-neon: ${AFTER}`);
-    expect(words({ ran_out })).toBe(
-      `${design} opus · high: Quota warning. gemini-4-neon: Quota warning. ${AFTER}`,
-    );
-    expect(words({ cannot_launch })).toBe(`${design} gemini-4-neon: Not available`);
+  // A model for all steps reaches the work of a runner that also reviews beside others that must
+  // differ, so that review has a row of its own. A pick for the rest leaves it as it was.
+  it("have a row for the review of a runner that works in other steps too", () => {
+    const run = new OnWorkflow("deep", ({ steps }) => {
+      const audit = had(steps, 3);
+      const seats = [{ role: "builder", runner: "builder" }, had(audit.seats, 1)];
+      steps[3] = { ...audit, seats };
+    });
+    run.report().pick("All steps", "Sonnet 5.6");
+    const sonnet = "Sonnet 5.6 · Medium, changed";
+    expect(run.rows()).toEqual([
+      ["plan, implement", sonnet],
+      ["audit", "GPT 6.2 Sol · Medium"],
+      ["fix", sonnet],
+      ["audit, second reviewer", "Antigravity default"],
+    ]);
+    expect(run.picks()).toEqual([": claude-sonnet-5-6"]);
+
+    run.pick("fix", "Haiku 5.5");
+    expect(run.picks()).toEqual([
+      "plan builder: claude-sonnet-5-6",
+      "implement builder: claude-sonnet-5-6",
+      "fixer: claude-haiku-5-5",
+    ]);
+    run.pick("audit", "Opus 5.6");
+    expect(run.picks()).toEqual([
+      "builder: claude-sonnet-5-6",
+      "fixer: claude-haiku-5-5",
+      "audit builder: claude-opus-5-6",
+    ]);
   });
 
-  // A model picked there starts the run. A step locked on one takes no pick.
-  it("name the runner nobody declared in its step and take a model in its place", () => {
-    const lacks = (runner: string): Verdict => ({
-      issues: [{ kind: { code: "missing_runners", runners: [runner] }, message: "no", fix: "" }],
-      not_declared: [runner],
-    });
-    const model = on("release", lacks("reviewer"));
-    const reads = () =>
-      stepsOf(model).map(({ models }) => [
-        models.kind === "open" && models.rows.find((row) => row.picked)?.label,
-        models.words,
-      ]);
-    const lacking = ["reviewer", "Not declared"];
-    expect(reads()).toEqual([lacking, lacking]);
-    model.act({ kind: "pick_model", step: "notes", runner: "reviewer" });
-    expect(reads(), "it cannot be picked").toEqual([lacking, lacking]);
-    const [notes] = stepsOf(model);
-    expect(notes?.models.kind === "open" && notes.models.rows[0]?.note).toEqual({
-      kind: "cannot_launch",
-      words: "Not declared",
-      why: "The configuration declares no runner `reviewer`.",
-    });
-    model.act({ kind: "pick_model", step: "notes", runner: "builder" });
-    expect(reads()).toEqual([["gpt-6.2-sol · medium", ""], lacking]);
-
-    const locked = on("acme/build", lacks("reviewer-alt"));
-    expect(stepsOf(locked)[2]?.models.words).toBe(
-      "opus · high and reviewer-alt, by design of this step. reviewer-alt: Not declared",
-    );
-    expect(locked.notice()?.waysOut).toEqual([]);
+  // What a person set for a workflow goes out with the first question about it, before a report
+  // says which steps it has.
+  it("of a workflow come back with it", () => {
+    const run = new OnWorkflow("acme/build").report();
+    run.pick("plan, review", "Sonnet 5.6");
+    const picked = ["reviewer: claude-sonnet-5-6"];
+    expect(run.picks()).toEqual(picked);
+    run.act({ kind: "pick_workflow", workflow: "tidy" });
+    expect(run.picks(), "tidy has none of its own").toEqual([]);
+    run.act({ kind: "pick_workflow", workflow: "acme/build" });
+    expect(run.picks()).toEqual(picked);
   });
 
-  // Two runners of one model read the same, so each says its name.
-  it("tell apart under a locked step two runners of one model", () => {
-    const model = on("acme/build", {}, ({ choices }) => {
-      const { model: name, effort } = had(choices, 1);
-      choices[2] = { ...had(choices, 2), model: name ?? null, effort: effort ?? null };
+  // Each session is named by itself where a pick for the runner would reach the reviewer in
+  // another row.
+  it("leave the second reviewer of a step as it was when the first is picked", () => {
+    const run = new OnWorkflow("twins", ({ steps }) => {
+      const seats = [{ role: "reviewer", runner: "reviewer" }];
+      steps.push({ ...had(steps), path: "tidy", seats });
     });
-    const [one, other] = ["opus · high · reviewer", "opus · high · reviewer-alt"];
-    expect(stepsOf(model)[2]?.models.words).toBe(
-      `${one} and ${other}, by design of this step. ${other}: ${AFTER}`,
-    );
+    run.report().pick("review, tidy", "Sonnet 5.6");
+    expect(run.picks()).toEqual([
+      "review review-1: claude-sonnet-5-6",
+      "tidy reviewer: claude-sonnet-5-6",
+    ]);
+    run.pick("review, second reviewer", "Haiku 5.5");
+    expect(run.picks()).toEqual([
+      "reviewer: claude-sonnet-5-6",
+      "review review-2: claude-haiku-5-5",
+    ]);
   });
 
+  // The provider that takes over is the first fallback on another account that has quota.
   it.each([
-    ["reviewer", "opus · high", "This step keeps its own model."],
-    ["reviewer-alt", "gemini-4-neon", `This step keeps its own model. ${AFTER}`],
-  ])("say why a step locked on one keeps it: %s", (runner, label, words) => {
-    const model = on("acme/build", {}, ({ steps }) => {
-      const locked = "This step keeps its own model.";
-      steps[2] = { ...had(steps, 2), runners: [runner], locked };
+    [[], ["claude"], "the run stops and asks you"],
+    [["fixer"], ["claude"], "the run stops and asks you"],
+    [["fixer", "builder"], ["claude"], "tidy goes on with GPT 6.2 Sol"],
+    [["builder"], ["claude", "codex"], "the run stops and asks you"],
+    [["builder", "reviewer-alt"], ["claude", "codex"], "tidy goes on with Antigravity default"],
+  ])("name the fallback that still has quota: %s without %s", (fallback, spent, next) => {
+    const run = new OnWorkflow("tidy", ({ runners }) => {
+      runners[1] = { ...had(runners, 1), fallback };
     });
-    expect(stepsOf(model)[2]?.models).toEqual({ kind: "locked", label, words });
+    run.report({ ran_out_ms_ago: Object.fromEntries(spent.map((id) => [id, 0])) });
+    expect(run.model.warnings(SCRIPT.now)).toEqual([
+      `Claude Code ran out of quota just now. If it still has none, ${next}.`,
+    ]);
   });
 
-  // The control of the step reads the model alone, and a list tells the two apart by their runner.
-  it("say under their step the runner in force while another has the same model", () => {
-    const model = on("release", {}, ({ choices }) => {
-      choices.push({ ...had(choices, 0), name: "fixer" });
-    });
-    model.act({ kind: "pick_model", step: "notes", runner: "builder" });
-    expect(stepsOf(model).map((step) => step.models.words)).toEqual(["builder · Codex", ""]);
+  // Coming back asks again, and until then the picker works with what the report says.
+  it("are asked for again on the way back when a question about them fails", () => {
+    const model = NewRun.of(TARGET);
+    const asked = ({ send }: Reaction) =>
+      send.flatMap((call) => (call.kind === "list_models" ? [call.refresh] : []));
+    model.workflowsListed(scriptSummaries());
+    expect(asked(model.act({ kind: "open" }))).toEqual(["never"]);
+    model.modelsUnlisted("never");
+    model.act({ kind: "leave" });
+    expect(asked(model.act({ kind: "open" }))).toEqual(["never"]);
+    expect(asked(model.modelsListed("never", SCRIPT.lists))).toEqual(["when_old"]);
+    model.modelsUnlisted("when_old");
+    model.act({ kind: "leave" });
+    expect(asked(model.act({ kind: "open" }))).toEqual(["when_old"]);
   });
 });
 
@@ -926,42 +1161,22 @@ describe("asking at every gate", () => {
   // route folds that call with the steps that wait on the same one.
   it.each([false, true])("is on offer where a called workflow has agents, folded: %s", (folded) => {
     const model = opened(NewRun.of(TARGET));
-    const { send } = model.act({ kind: "pick_workflow", workflow: "release" });
-    if (send?.kind !== "preflight") throw new Error("the pick asks about the workflow");
-    const report = reportOf(send.params, "readiness", {});
+    const asks = questionOf(model.act({ kind: "pick_workflow", workflow: "release" }));
+    const report = reportOf(asks.params, "readiness", {});
     const call = report.outline?.stops[1];
     expect(call?.kind).toBe("call");
     if (call && folded) call.kind = "undecided";
-    model.checked(send.question, report);
+    model.checked(asks.question, report);
     const pill = model.pills().find((each) => each.kind === "decisions");
     expect(pill).toMatchObject({ label: "Asks when needed", state: "default" });
   });
 
   it("is on offer for a run too long to list, since the rest may call one", () => {
     const model = opened(NewRun.of(TARGET));
-    const { send } = model.act({ kind: "pick_workflow", workflow: "tidy" });
-    if (send?.kind !== "preflight") throw new Error("the pick asks about the workflow");
-    model.checked(send.question, reportOf(send.params, "readiness", { truncated: true }));
+    const asks = questionOf(model.act({ kind: "pick_workflow", workflow: "tidy" }));
+    model.checked(asks.question, reportOf(asks.params, "readiness", { truncated: true }));
     const pill = model.pills().find((each) => each.kind === "decisions");
     expect(pill).toMatchObject({ label: "Asks when needed", state: "default" });
-  });
-});
-
-describe("a gateway that does not answer", () => {
-  // It stops the models behind it alone, as a program that is not installed does.
-  it("offers another model and to check again", () => {
-    const model = opened(NewRun.of(TARGET));
-    const { send } = model.act({ kind: "pick_workflow", workflow: "tidy" });
-    if (send?.kind !== "preflight") throw new Error("the pick asks about the workflow");
-    const stop = { code: "gateway_unavailable", message: "nothing answers", fix: "start it" };
-    const issue = { ...stop, kind: { code: "gateway_unavailable", provider: "claude" } } as const;
-    const verdict: Verdict = { issues: [issue], cannot_launch: { reviewer: { run: stop } } };
-    model.checked(send.question, reportOf(send.params, "readiness", verdict));
-    expect(model.notice()?.says).toEqual([{ lead: "Nothing answers.", text: "Start it." }]);
-    expect(model.notice()?.waysOut.map(wayOutLabel)).toEqual([
-      "Use gpt-6.2-sol · medium",
-      "Check again",
-    ]);
   });
 });
 
@@ -999,20 +1214,20 @@ describe("what the daemon answers", () => {
     model.startFailed({ fix: "the daemon is in maintenance" });
     expect(model.notice()).not.toBeNull();
     const again = model.act({ kind: "take", remedy: { kind: "check_again" } });
-    expect(again.send?.kind).toBe("preflight");
+    expect(sentBy(again)?.kind).toBe("preflight");
     expect(model.notice()).toBeNull();
   });
 
   it("asks again on the way back when a refusal landed with nobody on the screen", () => {
     const model = opened(NewRun.of(TARGET));
     model.act({ kind: "type", field: TEXT, text: "Fix it" });
-    const start = model.act({ kind: "start" });
-    if (start.send?.kind !== "start") {
+    const start = sentBy(model.act({ kind: "start" }));
+    if (start?.kind !== "start") {
       throw new Error("nothing was started");
     }
     model.act({ kind: "leave" });
-    model.startFailed(refusalOf(start.send.params, { issues: [NO_COMMIT] }));
-    expect(model.act({ kind: "open" }).send?.kind).toBe("preflight");
+    model.startFailed(refusalOf(start.params, { issues: [NO_COMMIT] }));
+    expect(sentBy(model.act({ kind: "open" }))?.kind).toBe("preflight");
   });
 
   // A person who writes before the list arrives has seen no workflow, so no press starts one for
@@ -1022,10 +1237,10 @@ describe("what the daemon answers", () => {
     model.act({ kind: "open" });
     model.act({ kind: "type", field: TEXT, text: "Round refunds" });
     expect(model.awaitsWorkflows()).toBe(true);
-    expect(model.act({ kind: "start" })).toEqual({ send: null, focus: null });
+    expect(model.act({ kind: "start" })).toEqual({ send: [], focus: null });
     model.workflowsListed(scriptSummaries());
     expect(model.awaitsWorkflows()).toBe(false);
-    expect(model.act({ kind: "start" }).send?.kind).toBe("start");
+    expect(sentBy(model.act({ kind: "start" }))?.kind).toBe("start");
     expect(NewRun.correcting(TARGET, STOPPED, "key").awaitsWorkflows()).toBe(false);
   });
 
@@ -1042,11 +1257,12 @@ describe("what the daemon answers", () => {
     const model = NewRun.of(TARGET);
     model.workflowsListed(scriptSummaries());
     const first = model.act({ kind: "open" });
-    expect(model.act({ kind: "leave_field" }).send).toBeNull();
-    if (first.send?.kind !== "preflight") throw new Error("opening asks");
-    const silent = model.checkFailed(first.send.question, { fix: "the daemon is shutting down" });
-    expect(silent).toEqual({ send: null, focus: null });
+    expect(sentBy(model.act({ kind: "leave_field" }))).toBeNull();
+    const silent = model.checkFailed(questionOf(first).question, {
+      fix: "the daemon is shutting down",
+    });
+    expect(silent).toEqual({ send: [], focus: null });
     expect(model.notice()).toBeNull();
-    expect(model.act({ kind: "leave_field" }).send?.kind).toBe("preflight");
+    expect(sentBy(model.act({ kind: "leave_field" }))?.kind).toBe("preflight");
   });
 });

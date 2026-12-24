@@ -229,8 +229,9 @@ jobs:
       run: cargo xtask web
     - name: install Chromium and run live Playwright E2E against yunta daemon
       run: >-
-        cargo build --bin yunta --locked && (cd web && npx playwright install
-        --with-deps chromium) && ./scripts/run-web-e2e.sh
+        cargo build -p yunta -p yunta-testkit --bin yunta --bin fake-claude --bin
+        fake-codex --locked && (cd web && npx playwright install --with-deps chromium) &&
+        ./scripts/run-web-e2e.sh
     - name: verify manual examples with the CLI and workflow simulator
       run: ./scripts/check-manual.sh
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

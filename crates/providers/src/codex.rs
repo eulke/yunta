@@ -552,7 +552,13 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                                     })
                                     .unwrap_or("codex turn failed");
                                 let redacted = redactor.redact(err_msg);
-                                let cause = classify_provider_error(&redacted);
+                                let named = turn.pointer("/error/codexErrorInfo");
+                                let cause = match named.and_then(Value::as_str) {
+                                    Some("modelNotFound") => SessionFailureCause::RefusedModel {
+                                        message: redacted.clone(),
+                                    },
+                                    _ => classify_provider_error(&redacted),
+                                };
                                 // best-effort: emit failed turn end.
                                 let _ = tx_bg
                                     .send(SessionEvent::TurnEnded {
@@ -564,13 +570,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                                         response_text,
                                     })
                                     .await;
-                                if matches!(
-                                    cause,
-                                    SessionFailureCause::QuotaExhausted { .. }
-                                        | SessionFailureCause::Limit { .. }
-                                        | SessionFailureCause::RefusedAuthentication { .. }
-                                ) && !terminal_bg.swap(true, Ordering::SeqCst)
-                                {
+                                if cause.is_refusal() && !terminal_bg.swap(true, Ordering::SeqCst) {
                                     // best-effort: emit terminal failure classification.
                                     let _ = tx_bg
                                         .send(SessionEvent::Ended(SessionEnd::Failed(cause)))
@@ -697,6 +697,10 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
             map.insert("threadId".to_string(), json!(handle));
             map.insert("cwd".to_string(), json!(spec.tree.to_string_lossy()));
             map.insert("approvalPolicy".to_string(), json!("on-request"));
+            // Without it the thread goes on with the model it began with.
+            if let Some(model) = &spec.model {
+                map.insert("model".to_string(), json!(model));
+            }
             if let Some(ref effort) = spec.effort {
                 map.insert("effort".to_string(), json!(effort));
             }

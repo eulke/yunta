@@ -18,8 +18,10 @@ use serde::Serialize;
 use serde_json::json;
 use yunta_domain::id::RunId;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_protocol::methods::{Method, ProjectParams, RunPreflightParams, RunStartParams};
-use yunta_protocol::views::{PreflightReport, ProjectView, RunView};
+use yunta_protocol::methods::{
+    Method, ModelRefresh, ProjectParams, RunPreflightParams, RunStartParams,
+};
+use yunta_protocol::views::{PreflightReport, ProjectView, ProviderModelsView, RunView};
 use yunta_render::new_run::{Action, Call, Question, Reaction, Remedy};
 
 use super::{daemon_switched_err, DaemonConnection};
@@ -127,13 +129,50 @@ impl DaemonConnection {
                 cx.notify();
             });
         }
-        match send {
-            Some(Call::Preflight { question, params }) => {
-                self.check_new_run(place.clone(), question, *params, cx);
+        for call in send {
+            match call {
+                Call::Preflight { question, params } => {
+                    self.check_new_run(place.clone(), question, *params, cx);
+                }
+                Call::Start(params) => self.start_new_run(place.clone(), *params, cx),
+                Call::ListModels(params) => {
+                    self.list_new_run_models(place.clone(), params.refresh, cx);
+                }
             }
-            Some(Call::Start(params)) => self.start_new_run(place.clone(), *params, cx),
-            None => {}
         }
+    }
+
+    fn list_new_run_models(
+        &self,
+        place: NewRunPlace,
+        refresh: ModelRefresh,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_on_daemon(&place, cx) {
+            self.take_new_run_models(&place, refresh, None, cx);
+            return;
+        }
+        let connection = cx.weak_entity();
+        self.list_models(refresh, cx, move |lists, cx| {
+            // best-effort: the connection lives as long as the app.
+            let _ = connection.update(cx, |conn, cx| {
+                conn.take_new_run_models(&place, refresh, lists, cx);
+            });
+        });
+    }
+
+    fn take_new_run_models(
+        &self,
+        place: &NewRunPlace,
+        refresh: ModelRefresh,
+        lists: Option<Vec<ProviderModelsView>>,
+        cx: &mut Context<Self>,
+    ) {
+        let reaction = self.store.update(cx, |s, cx| {
+            cx.notify();
+            s.new_run_models_listed(place, refresh, lists)
+        });
+        self.follow_new_run(place, reaction, cx);
     }
 
     fn check_new_run(
@@ -154,7 +193,7 @@ impl DaemonConnection {
             self.take_new_run_check(&place, question, Ok(report), cx);
             return;
         }
-        let answer = self.ask_for_new_run::<PreflightReport, _>(Method::RunPreflight, params);
+        let answer = self.ask::<PreflightReport, _>(Method::RunPreflight, params);
         cx.spawn(async move |conn, cx| {
             let answer = answer.await;
             // best-effort: the connection lives as long as the app.
@@ -200,7 +239,7 @@ impl DaemonConnection {
             self.refuse_new_run(&place, error, cx);
             return;
         }
-        let answer = self.ask_for_new_run::<RunView, _>(Method::RunStart, params);
+        let answer = self.ask::<RunView, _>(Method::RunStart, params);
         cx.spawn(async move |conn, cx| {
             let answer = answer.await;
             // best-effort: the connection lives as long as the app.
@@ -267,7 +306,7 @@ impl DaemonConnection {
             path: None,
             force: false,
         };
-        let answer = self.ask_for_new_run::<ProjectView, _>(Method::ProjectGet, params);
+        let answer = self.ask::<ProjectView, _>(Method::ProjectGet, params);
         cx.spawn(async move |conn, cx| {
             // A project that cannot be read leaves the title without its branches, and the check
             // of the same project says why.
@@ -305,8 +344,8 @@ impl DaemonConnection {
     }
 
     /// Sends `method` to the daemon the app is on. What it returns waits for the answer, and for
-    /// a person to let go of the box.
-    fn ask_for_new_run<T: DeserializeOwned + Send + 'static, P: Serialize>(
+    /// a person to let go of the box of New run.
+    pub(super) fn ask<T: DeserializeOwned + Send + 'static, P: Serialize>(
         &self,
         method: Method,
         params: P,

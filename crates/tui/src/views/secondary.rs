@@ -3,6 +3,8 @@
 //! (sources, search, learning proposals), Packs, Providers, Daemon status, and
 //! external `$EDITOR` diagnostics / CAS conflict recovery.
 
+use std::collections::BTreeMap;
+
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -12,14 +14,17 @@ use yunta_domain::knowledge::KnowledgeSourceKind;
 use yunta_domain::learning::LearningProposalStatus;
 use yunta_protocol::methods::{ProbeRowTone, ProbeStepState, ProviderProbeResult};
 use yunta_protocol::views::{
-    DaemonNoticeTone, ModelDiscoverySource, ProviderModelCatalogView, ProviderStatusView,
+    DaemonNoticeTone, ModelListSource, ProviderModelsView, ProviderStatusView, RunnerModelView,
 };
+use yunta_render::views::{by_family, default_model_words, runner_model_words};
+use yunta_render::words::time_ago;
 
 use crate::editor::format_diagnostic_snippet;
-use crate::geometry::{hard_wrap_tokens, pad_to_width, truncate_to_width};
+use crate::geometry::{display_width, hard_wrap_tokens, pad_to_width, truncate_to_width};
 use crate::state::{HealthMetricRow, KnowledgeTab, ProviderProbe, TuiApp};
 use crate::theme::TuiTheme;
 use crate::views::runs::compute_cursor_span;
+use crate::views::text_box::wrapped;
 use crate::views::{render_cockpit_header, render_status_bar};
 
 /// Number of vertical amplitude levels per Braille column (dots 7, 3, 2, 1 on left; 8, 6, 5, 4 on right).
@@ -959,7 +964,7 @@ fn render_pack_detail(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &T
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-/// Renders the Providers health, binary availability, and truthful model discovery catalog view.
+/// Renders the Providers screen: whether each starts, its models and the runners it plays.
 pub(crate) fn render_providers(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -996,7 +1001,7 @@ pub(crate) fn render_providers(
             render_providers_list(frame, left, app, &ids, theme);
         }
         if let Some(&right) = split.get(1) {
-            render_provider_catalog_detail(frame, right, app, &ids, theme);
+            render_provider_detail(frame, right, app, &ids, theme);
         }
     } else {
         let list_h = PROVIDERS_STACKED_LIST_ROWS.min(body_area.height.saturating_sub(4).max(3));
@@ -1008,7 +1013,7 @@ pub(crate) fn render_providers(
             render_providers_list(frame, top, app, &ids, theme);
         }
         if let Some(&bottom) = split.get(1) {
-            render_provider_catalog_detail(frame, bottom, app, &ids, theme);
+            render_provider_detail(frame, bottom, app, &ids, theme);
         }
     }
 
@@ -1017,7 +1022,7 @@ pub(crate) fn render_providers(
         status_area,
         "NORMAL",
         "Providers",
-        "j/k provider | J/K scroll | p probe | T test turn | r refresh | 1-8/M views | : palette | ? keys",
+        "j/k provider | J/K scroll | r look for new models | p probe | T test turn | : palette | ? keys",
         theme,
     );
 }
@@ -1057,24 +1062,22 @@ fn render_providers_list(
             let is_sel = idx == sel;
             let cursor = if is_sel { theme.cursor_glyph() } else { " " };
             let status: Option<&ProviderStatusView> = app.providers.iter().find(|p| &p.id == id);
-            let catalog: Option<&ProviderModelCatalogView> =
-                app.provider_models.iter().find(|c| &c.provider == id);
             let avail_tag = match status {
                 Some(p) if p.available => "ready",
                 Some(_) => "missing",
                 None => "catalog",
             };
-            let auto_tag = if catalog.is_some_and(|c| c.supports_auto) {
-                " [auto]"
-            } else {
-                ""
-            };
-            let src_tag = catalog.map_or_else(String::new, |c| {
-                format!(" [{}]", model_source_label(c.source))
+            let models = models_of(app, id).map_or_else(String::new, |list| {
+                match (list.models.len(), list.out_of_quota_at) {
+                    (_, Some(_)) => "out of quota".to_owned(),
+                    (0, None) => "no list of models".to_owned(),
+                    (1, None) => "1 model".to_owned(),
+                    (count, None) => format!("{count} models"),
+                }
             });
             let row = format!(
-                "{cursor} {:<9} [{avail_tag:<7}]{auto_tag}{src_tag}",
-                truncate_to_width(id, 9, theme.ellipsis()),
+                "{cursor} {:<11} [{avail_tag:<7}] {models}",
+                truncate_to_width(id, 11, theme.ellipsis()),
             );
             let style = if is_sel {
                 theme.selected()
@@ -1156,7 +1159,7 @@ fn probe_result_rows(
         .collect()
 }
 
-fn render_provider_catalog_detail(
+fn render_provider_detail(
     frame: &mut Frame<'_>,
     area: Rect,
     app: &mut TuiApp,
@@ -1191,7 +1194,6 @@ fn render_provider_catalog_detail(
     };
 
     let status = app.providers.iter().find(|p| &p.id == id);
-    let catalog = app.provider_models.iter().find(|c| &c.provider == id);
 
     if let Some(p) = status {
         let avail = if p.available { "ready" } else { "missing" };
@@ -1269,88 +1271,9 @@ fn render_provider_catalog_detail(
     ));
     lines.push(Line::default());
 
-    if let Some(cat) = catalog {
-        let auto_badge = if cat.supports_auto {
-            "Auto (provider default)"
-        } else {
-            "Explicit model required"
-        };
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(&format!("Mode: {auto_badge}"), inner_w, theme.ellipsis()),
-            if cat.supports_auto {
-                theme.tone(Tone::Success)
-            } else {
-                theme.tone(Tone::Warning)
-            },
-        )));
-        let src_label = model_source_label(cat.source);
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(&format!("Source: {src_label}"), inner_w, theme.ellipsis()),
-            theme.tone(model_source_tone(cat.source)),
-        )));
-        if let Some(def) = &cat.default_model {
-            lines.push(Line::from(Span::styled(
-                truncate_to_width(&format!("Default model: {def}"), inner_w, theme.ellipsis()),
-                theme.body(),
-            )));
-        }
-        if let Some(note) = &cat.note {
-            for chunk in hard_wrap_tokens(&format!("Note: {note}"), inner_w) {
-                lines.push(Line::from(Span::styled(chunk, theme.muted())));
-            }
-        }
-        lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(
-                &format!("Models ({}) [{src_label}]:", cat.models.len()),
-                inner_w,
-                theme.ellipsis(),
-            ),
-            theme.primary(),
-        )));
-        if cat.models.is_empty() {
-            lines.push(Line::from(Span::styled(
-                truncate_to_width(
-                    &format!("  (no models listed; source: {src_label})"),
-                    inner_w,
-                    theme.ellipsis(),
-                ),
-                theme.muted(),
-            )));
-        } else {
-            for model in &cat.models {
-                lines.push(Line::from(Span::styled(
-                    truncate_to_width(
-                        &format!("  {model} [{src_label}]"),
-                        inner_w,
-                        theme.ellipsis(),
-                    ),
-                    theme.body(),
-                )));
-            }
-        }
-    } else if let Some(err) = &app.provider_models_error {
-        for chunk in hard_wrap_tokens(&format!("Model catalog unavailable: {err}"), inner_w) {
-            lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Warning))));
-        }
-    } else if !app.provider_models_loaded {
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(
-                "Loading provider model catalog...",
-                inner_w,
-                theme.ellipsis(),
-            ),
-            theme.muted(),
-        )));
-    } else {
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(
-                "Model catalog unavailable for this provider.",
-                inner_w,
-                theme.ellipsis(),
-            ),
-            theme.muted(),
-        )));
+    lines.extend(provider_model_lines(app, id, inner_w, theme));
+    if let Some(runners) = status.map(|status| &status.runner_models) {
+        lines.extend(provider_runner_lines(runners, inner_w, theme));
     }
 
     let total = lines.len();
@@ -1381,22 +1304,123 @@ fn render_provider_catalog_detail(
     frame.render_widget(Paragraph::new(visible).block(block), area);
 }
 
-fn model_source_label(source: ModelDiscoverySource) -> &'static str {
-    match source {
-        ModelDiscoverySource::Live => "live",
-        ModelDiscoverySource::Observed => "observed",
-        ModelDiscoverySource::RollingAliases => "rolling_aliases",
-        ModelDiscoverySource::Unavailable => "unavailable",
-    }
+/// What `provider` offers, when its list came.
+fn models_of<'a>(app: &'a TuiApp, provider: &str) -> Option<&'a ProviderModelsView> {
+    let mut lists = app.model_lists.providers().iter();
+    lists.find(|list| list.provider.as_str() == provider)
 }
 
-fn model_source_tone(source: ModelDiscoverySource) -> Tone {
-    match source {
-        ModelDiscoverySource::Live => Tone::Success,
-        ModelDiscoverySource::Observed => Tone::Info,
-        ModelDiscoverySource::RollingAliases => Tone::Accent,
-        ModelDiscoverySource::Unavailable => Tone::Warning,
+/// What a provider runs by default, when that was asked and its models by family.
+fn provider_model_lines(
+    app: &TuiApp,
+    provider: &str,
+    width: usize,
+    theme: &TuiTheme,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut push = |text: &str, style| {
+        for chunk in wrapped(&theme.words(text), width) {
+            lines.push(Line::styled(chunk, style));
+        }
+    };
+    let checking = app.model_lists.is_checking();
+    let Some(list) = models_of(app, provider) else {
+        match &app.model_lists_error {
+            Some(error) => push(
+                &format!("Can't read its models: {error}"),
+                theme.tone(Tone::Warning),
+            ),
+            None if checking => push("Asking for its models…", theme.muted()),
+            None => push("No list of its models.", theme.muted()),
+        }
+        return lines;
+    };
+    push(&list.provider_name, theme.primary());
+    push(&default_model_words(list), theme.body());
+    let from = match list.source {
+        ModelListSource::Observed => ", from the sessions that ran",
+        ModelListSource::Live | ModelListSource::Unavailable => "",
+    };
+    let checked = match list.checked_at {
+        _ if checking => "Checking…".to_owned(),
+        Some(at) => format!("Checked {}{from}", time_ago(at, app.now)),
+        None => "Not checked yet".to_owned(),
+    };
+    push(
+        &format!("{checked} · r looks for new models"),
+        theme.muted(),
+    );
+    if let Some(at) = list.out_of_quota_at {
+        let words = format!("Ran out of quota {}", time_ago(at, app.now));
+        push(&words, theme.tone(Tone::Warning));
     }
+    if let Some(note) = &list.note {
+        push(note, theme.tone(Tone::Warning));
+    } else if list.models.is_empty() {
+        push("No list of its models.", theme.muted());
+    }
+    if let Some(error) = &app.model_lists_error {
+        push(
+            &format!("Can't look for new ones: {error}"),
+            theme.tone(Tone::Warning),
+        );
+    }
+    if list.models.is_empty() {
+        return lines;
+    }
+
+    lines.push(Line::default());
+    let families = by_family(&list.models);
+    let names = families
+        .iter()
+        .map(|(family, _)| display_width(&family.name));
+    // Two cells apart a family and its versions read as columns.
+    let column = (names.max().unwrap_or(0) + 2).min(width / 2);
+    for (family, versions) in families {
+        let versions = versions.into_iter().map(|model| {
+            // A model whose name has no version is its family.
+            let version = model.version.as_ref();
+            let version = version.map_or_else(|| "one version".to_owned(), ToString::to_string);
+            if list.refused.contains(&model.id) {
+                format!("{version} (not allowed)")
+            } else {
+                version
+            }
+        });
+        let versions = versions.collect::<Vec<_>>().join(", ");
+        for (at, row) in wrapped(&versions, width - column).into_iter().enumerate() {
+            let name = if at == 0 { family.name.as_str() } else { "" };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    pad_to_width(name, column, theme.ellipsis()),
+                    theme.primary(),
+                ),
+                Span::styled(row, theme.body()),
+            ]));
+        }
+    }
+    lines
+}
+
+/// What the runners of a provider say about their models, and what each is today.
+fn provider_runner_lines(
+    runners: &BTreeMap<String, RunnerModelView>,
+    width: usize,
+    theme: &TuiTheme,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if runners.is_empty() {
+        return lines;
+    }
+    lines.push(Line::default());
+    lines.push(Line::styled("Runners", theme.primary()));
+    for (name, model) in runners {
+        let words = theme.words(&format!("{name}: {}", runner_model_words(model)));
+        for chunk in wrapped(&words, width) {
+            lines.push(Line::styled(chunk, theme.body()));
+        }
+    }
+    lines
 }
 
 /// Renders the Daemon runtime status view.

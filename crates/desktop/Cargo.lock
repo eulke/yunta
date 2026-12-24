@@ -8871,6 +8871,7 @@ name = "yunta-providers"
 version = "0.2.0"
 dependencies = [
  "agent-client-protocol",
+ "const-hex",
  "futures-util",
  "globset",
  "jsonrpsee-types",

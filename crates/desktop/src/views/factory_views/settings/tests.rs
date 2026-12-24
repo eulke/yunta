@@ -50,9 +50,9 @@ impl Settings {
                 cx,
             )
         });
-        let window = cx.add_window(|_, cx| {
+        let window = cx.add_window(|window, cx| {
             cx.bind_keys(crate::build_keybindings());
-            let mut view = FactoryWorkspaceView::new(store.clone(), connection, cx);
+            let mut view = FactoryWorkspaceView::new(store.clone(), connection, window, cx);
             view.bind_section(FactorySection::Settings, cx);
             view
         });
@@ -119,80 +119,10 @@ fn native_command_keeps_multiline_text_and_rejects_blank_input(cx: &mut TestAppC
 
 fn catalog(form: &mut ConfigForm) {
     let resolved = json!({
-        "providers":[
-            {"id":"claude","cli":"claude","efforts":["low","high"]},
-            {"id":"codex","cli":"codex","efforts":["medium","adaptive"]},
-            {"id":"acp","cli":null,"efforts":[]}
-        ],
-        "runners":[
-            {"name":"builder","provider":"claude","model":"sonnet","effort":"high","fallback":["retired"]},
-            {"name":"reviewer","provider":"codex","model":"review-model","effort":null,"fallback":[]},
-            {"name":"claude","provider":"codex","model":null,"effort":null,"fallback":[]}
-        ],
+        "providers":[],"runners":[],
         "commands":["check","lint"],"environments":["ci"],"secrets":["CI_TOKEN"]
     });
     form.catalog = Some(serde_json::from_value(resolved).unwrap());
-}
-
-/// Changing providers leaves a pinned model and incompatible effort for explicit review.
-/// Alternatives keep their exact order, including a manual reference missing from this catalog.
-/// Reached by: `crates/desktop/src/views/factory_views/settings/controls.rs`, `crates/desktop/src/views/factory_views/settings/editor.rs`, `crates/desktop/src/views/factory_views/settings/choices.rs`
-#[gpui::test]
-fn native_runner_reviews_pins_and_orders_resolved_fallbacks(cx: &mut TestAppContext) {
-    let source = "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n    effort: high\n    fallback: [retired]\n";
-    let mut s = Settings::open(cx, source, catalog);
-    s.enter("settings-search", "reasoning effort");
-    s.click("settings-edit-runners-builder");
-    assert!(s.ui.debug_bounds("settings-field-effort").is_none());
-    assert!(s.ui.debug_bounds("settings-add-fallback-builder").is_none());
-    assert!(s.ui.debug_bounds("settings-choice-provider-3").is_none());
-    s.click("settings-choice-provider-1");
-    s.click("settings-apply");
-    assert_eq!(s.draft().source, source);
-    s.click("settings-choice-model-0");
-    s.click("settings-apply");
-    assert_eq!(s.draft().source, source);
-    s.click("settings-choice-effort-2");
-    s.click("settings-add-fallback-reviewer");
-    assert!(s
-        .ui
-        .debug_bounds("settings-add-fallback-reviewer")
-        .is_none());
-    s.click("settings-add-fallback-codex");
-    s.click("settings-fallback-Up-2");
-    s.click("settings-fallback-Down-0");
-    s.enter("settings-field-fallback", "builder");
-    s.click("settings-fallback-add");
-    s.click("settings-apply");
-    assert_eq!(s.draft().source, source);
-    s.enter("settings-field-fallback", "");
-    s.click("settings-apply");
-    assert_eq!(
-        s.draft().values["runners"]["builder"],
-        json!({
-            "provider":"codex","effort":"adaptive","fallback":["codex","retired","reviewer"]
-        })
-    );
-}
-
-/// A custom provider named acp needs no model. Bad names leave all other edits available.
-/// Reached by: `crates/desktop/src/views/factory_views/settings.rs`, `crates/desktop/src/views/factory_views/settings/editor.rs`
-#[gpui::test]
-fn native_custom_effort_stays_editable_and_add_preserves_name_errors(cx: &mut TestAppContext) {
-    let mut s = Settings::open(cx, "version: 1\n", catalog);
-    s.click("settings-section-Runners");
-    s.click("settings-add-runners");
-    s.enter("settings-field-name", "bad name");
-    s.click("settings-choice-provider-2");
-    s.enter("settings-field-effort", "thorough");
-    s.click("settings-apply");
-    assert!(s.ui.debug_bounds("settings-save-btn").is_none());
-    s.enter("settings-field-name", "integration");
-    s.click("settings-apply");
-    assert_eq!(
-        s.draft().values["runners"]["integration"],
-        json!({"provider":"acp","effort":"thorough"})
-    );
 }
 
 /// A blocked change keeps the previous setting. The alternative writes a YAML integer.
@@ -385,55 +315,6 @@ fn native_command_selects_environment_and_secret_references(cx: &mut TestAppCont
     assert_eq!(
         s.draft().values["commands"]["check"],
         json!({"cmd":"echo test","environment":"ci","secrets":["CI_TOKEN"],"report":"junit_xml"})
-    );
-}
-
-/// The name collision resolves to the configured runner. A catalog with no entries
-/// must not repopulate choices from the last saved provider list.
-/// Reached by: `crates/desktop/src/views/factory_views/settings/choices.rs`, `crates/desktop/src/connection.rs`
-#[test]
-fn native_fallback_catalog_replaces_legacy_suggestions() {
-    let mut form = ConfigScope::Project
-        .form(
-            "version: 1\nrunners:\n  removed:\n    provider: codex\n",
-            &[],
-        )
-        .unwrap();
-    form.catalog = None;
-    assert!(Reference::Fallback.choices(&form).contains_key("removed"));
-    catalog(&mut form);
-    let choices = Reference::Fallback.choices(&form);
-    assert!(!choices.contains_key("removed"));
-    assert_eq!(choices["claude"], "codex · Automatic");
-    assert!(choices.contains_key("codex"));
-    form.catalog = Some(Default::default());
-    assert!(Reference::Fallback.choices(&form).is_empty());
-}
-
-/// A manually confirmed model can follow a provider change. Clearing the effort does
-/// not clear the model. An unlisted fallback can stay in a portable project.
-/// Reached by: `crates/desktop/src/views/factory_views/settings/controls.rs`, `crates/desktop/src/views/factory_views/settings/editor.rs`
-#[gpui::test]
-fn native_runner_keeps_confirmed_model_and_manual_alternative(cx: &mut TestAppContext) {
-    let mut s = Settings::open(
-        cx,
-        "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: shared-model\n    effort: high\n",
-        catalog,
-    );
-    s.click("settings-section-Runners");
-    s.click("settings-edit-runners-builder");
-    s.click("settings-choice-provider-1");
-    s.click("settings-confirm-model");
-    s.click("settings-choice-effort-0");
-    s.enter("settings-field-fallback", "other-host");
-    s.ui.simulate_keystrokes("enter");
-    s.ui.run_until_parked();
-    s.click("settings-apply");
-    assert_eq!(
-        s.draft().values["runners"]["builder"],
-        json!({
-            "provider":"codex","model":"shared-model","fallback":["other-host"]
-        })
     );
 }
 

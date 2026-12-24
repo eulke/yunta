@@ -37,15 +37,14 @@ export function buildIsolatedEnv(opts: {
       cleanEnv[key] = value;
     }
   }
-  const pathVal = opts.extraPathDir
-    ? `${opts.extraPathDir}${path.delimiter}${cleanEnv.PATH ?? ""}`
-    : cleanEnv.PATH;
+  // Without the machine's own `PATH`: the daemon asks each CLI it finds there for its models.
+  const dirs = [opts.extraPathDir, "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
   return {
     ...cleanEnv,
     HOME: opts.homeDir,
     YUNTA_SOCKET: opts.sockPath,
     YUNTA_WEB_DIST: WEB_DIST,
-    ...(pathVal ? { PATH: pathVal } : {}),
+    PATH: dirs.filter(Boolean).join(path.delimiter),
     ...(opts.noBrowser ? { YUNTA_NO_BROWSER: "1" } : {}),
   };
 }

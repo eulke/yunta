@@ -264,7 +264,9 @@ impl<'a> Route<'a> {
                         _ => None,
                     },
                     decided_by: deciders.get(id).copied().filter(|_| !on_the_way),
-                    runners: node.session_runners(&plan.workflow.defaults),
+                    runners: (node.seats(&plan.workflow.defaults).into_iter())
+                        .map(|seat| seat.runner)
+                        .collect(),
                 })
             })
             .collect();
@@ -958,6 +960,7 @@ nodes:
                 spend_project: None,
                 ask_always: request.ask_always,
                 runner_overrides: BTreeMap::new(),
+                models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,

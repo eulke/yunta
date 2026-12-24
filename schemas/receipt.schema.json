@@ -237,6 +237,10 @@
         "model": {
           "type": "string"
         },
+        "model_name": {
+          "description": "What people call the model: `Opus 5.6`.",
+          "type": "string"
+        },
         "provider": {
           "$ref": "#/$defs/ProviderId"
         },
@@ -248,6 +252,7 @@
       "required": [
         "provider",
         "model",
+        "model_name",
         "sandbox",
         "launch"
       ],

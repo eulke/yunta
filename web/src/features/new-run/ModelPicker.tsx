@@ -1,123 +1,169 @@
-import { Lock } from "lucide-react";
-import { useId } from "react";
+import { ChevronLeft, ChevronRight } from "lucide-react";
+import { useLayoutEffect, useRef } from "react";
+import { PickerList } from "../../components/Picker";
+import { Words } from "../../components/Words";
+import { ModelList, ModelsFooter } from "../models/ModelList";
+import { providerName, spokenModel } from "../models/model";
+import { ProviderMark } from "../models/ProviderMark";
 import type { Draft } from "./draft";
 import {
-  CHOSEN_BY_STEP,
-  MODELS_SCOPE,
-  type ModelRow,
+  BACK_TO_DEFAULTS,
+  CHOOSE_BY_STEP,
   type ModelPicker as Models,
-  modelPickerHeading,
-  nameAmong,
+  type ModelsAction,
   type StepModels,
+  type StepRow,
 } from "./newRun";
-import { PickerList, RadioRow, RadioRows, SelectOf } from "./Picker";
 
-/** The value of the option that stands for models picked step by step. No runner has a space. */
-const BY_STEP = "by step";
+/** The heading of the rows of a run. One row alone goes by the name of its pill. */
+export const MODELS = "Models";
 
-/** The models of the run: the rows of its only step, or a list for each step. */
-export function ModelPicker({
-  draft,
-  models,
-  onPicked,
-}: {
-  draft: Draft;
-  models: Models;
-  /** The model of the only step was picked, which leaves nothing else to pick. */
-  onPicked: () => void;
-}) {
-  const pick = (step: string | null, runner: string | null) =>
-    draft.act({ kind: "pick_model", step, runner });
-  const heading = modelPickerHeading(models);
+/**
+ * The model of each step of the run: the rows of a run with several, and the models of the row a
+ * person goes into.
+ */
+export function ModelPicker({ draft, picker }: { draft: Draft; picker: Models }) {
+  /** The row the person was in last, by its label. */
+  const left = useRef<string | null>(null);
+  const act = (action: ModelsAction) => draft.act({ kind: "models", action });
+  if (picker.kind === "steps") {
+    return <Steps steps={picker} left={left.current} act={act} />;
+  }
+  const { title, goesBack, byStep, models } = picker;
+  left.current = title;
   return (
     <>
-      <h3>{heading}</h3>
-      <PickerList>
-        {models.kind === "step" ? (
-          <RadioRows label={heading}>
-            {models.rows.map(({ runner, label, detail, note, picked }) => (
-              <RadioRow
-                key={runner}
-                label={label}
-                detail={detail}
-                note={note?.words}
-                why={note?.why}
-                off={note?.kind === "cannot_launch"}
-                picked={picked}
-                onPick={() => {
-                  pick(models.step, runner);
-                  onPicked();
-                }}
-              />
-            ))}
-          </RadioRows>
-        ) : (
-          <>
-            <div className="picker-set">
-              <span>All steps</span>
-              <SelectOf
-                label="Model for all steps"
-                value={models.byStep ? BY_STEP : pickedOf(models.all)}
-                changed={!models.all.some((row) => row.runner === null && row.picked)}
-                choices={[
-                  ...(models.byStep ? [{ value: BY_STEP, label: CHOSEN_BY_STEP }] : []),
-                  ...choicesOf(models.all),
-                ]}
-                onPick={(runner) => pick(null, runner || null)}
-              />
-            </div>
-            <hr />
-            {models.steps.map((step) => (
-              <StepRow key={step.step} step={step} onPick={(runner) => pick(step.step, runner)} />
-            ))}
-          </>
-        )}
-      </PickerList>
-      <p className="picker-end">{MODELS_SCOPE}</p>
+      {goesBack || byStep ? (
+        <div className="picker-back">
+          {goesBack ? (
+            <button
+              type="button"
+              className="picker-icon"
+              aria-label="Back to every step"
+              onClick={() => act({ kind: "back" })}
+            >
+              <ChevronLeft aria-hidden />
+            </button>
+          ) : null}
+          <h3>{title}</h3>
+          {byStep ? (
+            <button
+              type="button"
+              className="picker-link"
+              onClick={() => act({ kind: "choose_by_step" })}
+            >
+              {CHOOSE_BY_STEP}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      <ModelList
+        key={title}
+        view={models}
+        slide={goesBack ? "in" : undefined}
+        onAct={(action) => act({ kind: "picker", action })}
+        onDone={() => act({ kind: "close" })}
+      />
+      <ModelsFooter
+        footer={models.footer}
+        onLook={() => act({ kind: "picker", action: { kind: "look_for_new" } })}
+      />
     </>
   );
 }
 
-function StepRow({
-  step: { step, models },
-  onPick,
+function Steps({
+  steps: { all, rows, keep, backToDefaults, footer },
+  left,
+  act,
 }: {
-  step: StepModels;
-  onPick: (runner: string) => void;
+  steps: StepModels;
+  /** The label of the row the person comes back from. */
+  left: string | null;
+  act: (action: ModelsAction) => void;
 }) {
-  const words = useId();
+  const list = useRef<HTMLDivElement>(null);
+  // The control in focus can go with the step it takes: the way back, or the defaults once they
+  // are in force. A row split by step leaves its first one in its place.
+  useLayoutEffect(() => {
+    if (document.activeElement !== document.body) return;
+    const shown = [...(list.current?.querySelectorAll<HTMLElement>("[data-steps]") ?? [])];
+    const called = (label?: string | null) => shown.find((row) => row.dataset.steps === label);
+    const row = called(left) ?? called(left?.split(", ")[0]) ?? shown[0];
+    row?.focus({ preventScroll: true });
+    row?.scrollIntoView?.({ block: "nearest" });
+  });
+  const enter = ({ sessions }: StepRow) => act({ kind: "enter", sessions });
   return (
-    <div className="picker-set">
-      <span>{step}</span>
-      {models.kind === "open" ? (
-        <SelectOf
-          label={`Model for ${step}`}
-          value={pickedOf(models.rows)}
-          changed={models.changed}
-          describedBy={models.words ? words : undefined}
-          choices={choicesOf(models.rows)}
-          onPick={onPick}
-        />
+    <>
+      <h3>{MODELS}</h3>
+      <PickerList data-slide={left === null ? undefined : "out"}>
+        <div ref={list}>
+          {all ? (
+            <>
+              <Step row={all} onEnter={() => enter(all)} />
+              {keep ? <p className="step-keep">{keep}</p> : null}
+              <hr />
+            </>
+          ) : null}
+          {rows.map((row) => (
+            <Step key={row.label} row={row} onEnter={() => enter(row)} />
+          ))}
+        </div>
+      </PickerList>
+      {backToDefaults ? (
+        <footer className="picker-foot">
+          <span>{footer.scope}</span>
+          <button
+            type="button"
+            className="picker-link"
+            onClick={() => act({ kind: "back_to_defaults" })}
+          >
+            {BACK_TO_DEFAULTS}
+          </button>
+        </footer>
       ) : (
-        <span className="picker-locked">
-          <Lock aria-hidden />
-          {models.label}
-        </span>
+        <ModelsFooter
+          footer={footer}
+          onLook={() => act({ kind: "picker", action: { kind: "look_for_new" } })}
+        />
       )}
-      {models.words ? <small id={words}>{models.words}</small> : null}
-    </div>
+    </>
   );
 }
 
-/** The values of a list for `rows`: their runners, and nothing for the workflow's own. */
-function choicesOf(rows: readonly ModelRow[]) {
-  return rows.map((row) => ({
-    value: row.runner ?? "",
-    label: nameAmong(row, rows),
-    disabled: row.note?.kind === "cannot_launch",
-  }));
-}
-
-function pickedOf(rows: readonly ModelRow[]): string {
-  return rows.find((row) => row.picked)?.runner ?? "";
+/** Some steps and their model, which opens to change it. */
+function Step({
+  row: { label, model, reads, changed, stop },
+  onEnter,
+}: {
+  row: StepRow;
+  onEnter: () => void;
+}) {
+  const provider = model && providerName(model.model.provider, model.cli);
+  const runs = model && provider ? spokenModel(model, provider) : reads;
+  const spoken = [runs, changed ? "changed" : null, stop];
+  return (
+    <button
+      type="button"
+      className="step-row"
+      data-steps={label}
+      data-changed={changed}
+      data-picked={model !== null}
+      aria-label={`${label}: ${spoken.filter(Boolean).join(", ").replaceAll("`", "")}`}
+      onClick={onEnter}
+    >
+      <span>{label}</span>
+      <b>
+        {model ? <ProviderMark cli={model.cli} /> : null}
+        {reads}
+      </b>
+      <ChevronRight aria-hidden />
+      {stop ? (
+        <em>
+          <Words of={stop} />
+        </em>
+      ) : null}
+    </button>
+  );
 }

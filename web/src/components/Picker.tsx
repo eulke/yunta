@@ -1,27 +1,31 @@
 import { Check, ChevronDown } from "lucide-react";
 import { Dialog, Popover } from "radix-ui";
-import { type KeyboardEvent, type ReactNode, useCallback, useEffect, useRef } from "react";
-import { useNarrowScreen } from "../../lib/useNarrowScreen";
-import type { PillKind } from "./newRun";
+import {
+  type ComponentProps,
+  type KeyboardEvent,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+} from "react";
+import { useKeyboardInset } from "../lib/keyboardInset";
+import { useNarrowScreen } from "../lib/useNarrowScreen";
 import { Words } from "./Words";
+import "./picker.css";
 
-export type PickerName = PillKind | "project" | "start_from";
-
-/** The picker that is open, and the id of the control it puts the person in over its first one. */
-export interface OpenPicker {
-  readonly name: PickerName;
-  readonly startAt?: string | undefined;
-}
-
-/** What a picker puts the person in: the search, else what is picked, else its first control. */
+/**
+ * What a picker puts the person in: the search of a list they came to find something in, else what
+ * is picked, else where Tab enters its list, else its first control.
+ */
 const FIRST_CONTROLS = [
   "[role=combobox]",
   "[role=radio][aria-checked=true]",
+  "[role=radio][tabindex='0']",
   "button, select:not(:disabled), input, textarea",
 ];
 
 /**
- * What a pill or a part of the title opens: beside it, or from the bottom edge of a narrow screen.
+ * What a control opens to pick something: beside it, or from the bottom edge of a narrow screen.
  * Closing gives the focus back to `trigger`, unless what was picked took it elsewhere.
  */
 export function Picker({
@@ -29,6 +33,9 @@ export function Picker({
   trigger,
   open,
   onOpenChange,
+  sheetTitle,
+  onEscape,
+  staysOn,
   startAt,
   children,
 }: {
@@ -36,6 +43,18 @@ export function Picker({
   trigger: ReactNode;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /**
+   * What its sheet is headed with, beside the button that closes it. A picker that a pick closes
+   * goes without.
+   */
+  sheetTitle?: string | undefined;
+  /** Takes Escape before it closes the picker. False leaves it to close. */
+  onEscape?: (() => boolean) | undefined;
+  /**
+   * Whether a press on a control outside it leaves it open: one that takes what is picked as it
+   * is, and closes it by itself.
+   */
+  staysOn?: ((control: Element) => boolean) | undefined;
   /** The id of the control to put the person in, over the first one. */
   startAt?: string | undefined;
   children: ReactNode;
@@ -52,6 +71,12 @@ export function Picker({
       const control = at ?? first.find((found) => found) ?? content.current;
       if (control instanceof HTMLElement) control.focus({ preventScroll: at === null });
     },
+    onEscapeKeyDown: (event: Event) => {
+      if (onEscape?.()) event.preventDefault();
+    },
+    onPointerDownOutside: (event: Event) => {
+      if (event.target instanceof Element && staysOn?.(event.target)) event.preventDefault();
+    },
     onCloseAutoFocus: (event: Event) => {
       if (document.activeElement && document.activeElement !== document.body) {
         event.preventDefault();
@@ -64,8 +89,15 @@ export function Picker({
         <Dialog.Trigger asChild>{trigger}</Dialog.Trigger>
         <Dialog.Portal>
           <Dialog.Content {...shared} aria-describedby={undefined} className="picker picker-sheet">
-            <Dialog.Title className="sr-only">{label}</Dialog.Title>
-            {children}
+            {sheetTitle === undefined ? (
+              <Dialog.Title className="sr-only">{label}</Dialog.Title>
+            ) : (
+              <header className="picker-sheet-head">
+                <Dialog.Title>{sheetTitle}</Dialog.Title>
+                <Dialog.Close>Done</Dialog.Close>
+              </header>
+            )}
+            <OverKeyboard>{children}</OverKeyboard>
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
@@ -90,16 +122,14 @@ export function Picker({
   );
 }
 
+/** What a sheet holds, which the on-screen keyboard lifts while it is open. */
+function OverKeyboard({ children }: { children: ReactNode }) {
+  useKeyboardInset();
+  return children;
+}
+
 /** The part of a picker that scrolls. It fades at the bottom while more is under the edge. */
-export function PickerList({
-  children,
-  ...rest
-}: {
-  children: ReactNode;
-  id?: string;
-  role?: "listbox";
-  "aria-label"?: string;
-}) {
+export function PickerList({ children, ...rest }: Omit<ComponentProps<"div">, "ref">) {
   const list = useRef<HTMLDivElement>(null);
   const mark = useCallback(() => {
     const box = list.current;

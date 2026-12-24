@@ -791,7 +791,8 @@ pub enum ProviderIssue {
     },
     /// The project layer redefines a provider a trusted layer binds to a gateway.
     ProjectBypassesGateway { provider: String },
-    /// The organization policy's `providers.allow` leaves the provider out.
+    /// The organization's policy leaves the provider out: `allowed` is the list that does, of
+    /// providers or of models.
     ProviderNotAllowed {
         provider: String,
         allowed: Vec<String>,

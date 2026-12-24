@@ -341,6 +341,40 @@ impl TuiTheme {
         }
     }
 
+    /// What goes before the title of a list that has another to go back to (`‹` or `<`).
+    #[must_use]
+    pub const fn back_glyph(&self) -> &'static str {
+        match self.glyphs {
+            GlyphSet::Unicode => "‹",
+            GlyphSet::Ascii => "<",
+        }
+    }
+
+    /// The keys that go up and down, as the key bar names them.
+    #[must_use]
+    pub const fn up_down_keys(&self) -> &'static str {
+        match self.glyphs {
+            GlyphSet::Unicode => "↑↓",
+            GlyphSet::Ascii => "Up/Down",
+        }
+    }
+
+    #[must_use]
+    pub const fn down_key(&self) -> &'static str {
+        match self.glyphs {
+            GlyphSet::Unicode => "↓",
+            GlyphSet::Ascii => "Down",
+        }
+    }
+
+    #[must_use]
+    pub const fn left_right_keys(&self) -> &'static str {
+        match self.glyphs {
+            GlyphSet::Unicode => "←→",
+            GlyphSet::Ascii => "Left/Right",
+        }
+    }
+
     /// What joins two stops of a route (`──` or `--`).
     #[must_use]
     pub const fn route_link(&self) -> &'static str {
@@ -355,7 +389,10 @@ impl TuiTheme {
     pub fn words(&self, text: &str) -> String {
         match self.glyphs {
             GlyphSet::Unicode => text.to_string(),
-            GlyphSet::Ascii => text.replace('·', self.sep()).replace('…', self.ellipsis()),
+            GlyphSet::Ascii => text
+                .replace('·', self.sep())
+                .replace('…', self.ellipsis())
+                .replace(['“', '”'], "\""),
         }
     }
 

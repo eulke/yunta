@@ -324,7 +324,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "install Chromium and run live Playwright E2E against yunta daemon",
-                run: "cargo build --bin yunta --locked && (cd web && npx playwright install --with-deps chromium) && ./scripts/run-web-e2e.sh",
+                run: "cargo build -p yunta -p yunta-testkit --bin yunta --bin fake-claude --bin fake-codex --locked && (cd web && npx playwright install --with-deps chromium) && ./scripts/run-web-e2e.sh",
                 env: &[],
                 portable: false,
             },

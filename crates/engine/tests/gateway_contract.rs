@@ -160,6 +160,7 @@ runners:
                 project: None,
                 base: None,
                 runners: BTreeMap::new(),
+                models: Vec::new(),
                 gates: BTreeMap::new(),
                 ask_always: false,
                 with_changes: false,
@@ -236,6 +237,7 @@ runners:
                 project: None,
                 base: None,
                 runners: BTreeMap::new(),
+                models: Vec::new(),
                 gates: BTreeMap::new(),
                 ask_always: false,
                 with_changes: false,
@@ -313,6 +315,7 @@ nodes:
                 project: None,
                 base: None,
                 runners: BTreeMap::new(),
+                models: Vec::new(),
                 gates: BTreeMap::new(),
                 ask_always: false,
                 with_changes: false,
@@ -329,6 +332,7 @@ nodes:
             run_id: run.id.clone(),
             grant_tokens: None,
             runner_override: Some(RunnerName::parse("totally-unknown").unwrap()),
+            model: None,
             delegated_actor: None,
         })
         .expect_err("unknown runner override must fail validate_resume_run");
@@ -340,6 +344,7 @@ nodes:
             run_id: run.id,
             grant_tokens: None,
             runner_override: Some(RunnerName::parse("claude").unwrap()),
+            model: None,
             delegated_actor: None,
         })
         .expect_err("ambiguous bare CLI runner override must fail validate_resume_run");
@@ -608,6 +613,7 @@ async fn resume_run_validates_gateways_even_without_runner_override_or_org_polic
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
                 runner_overrides: BTreeMap::new(),
+                models: Default::default(),
                 ask_always: false,
                 work_item_fingerprint: None,
                 effective_level: None,
@@ -639,6 +645,7 @@ async fn resume_run_validates_gateways_even_without_runner_override_or_org_polic
                 run_id,
                 grant_tokens: None,
                 runner_override: None,
+                model: None,
                 delegated_actor: None,
             },
             yunta_domain::event::Actor::engine(),
@@ -652,8 +659,7 @@ async fn resume_run_validates_gateways_even_without_runner_override_or_org_polic
 }
 
 #[tokio::test]
-async fn box_run_with_provider_honors_providers_allow_with_models_allow_and_remote_builtin_redaction(
-) {
+async fn box_run_with_provider_honors_who_the_policy_leaves_out_and_remote_builtin_redaction() {
     let tmp = TempDir::new().unwrap();
     let project = tmp.path().join("project");
     let person = tmp.path().join("person");
@@ -747,26 +753,32 @@ providers:
         "remote provider.status must redact built-in loopback gateway origin: {remote_gw:?}"
     );
 
-    // Clear built-in hook and enforce `OrgPolicy` with BOTH `providers_allow` and `models_allow`:
+    // Clear built-in hook and limit the models, with the names of the providers and without:
     // `box.run --provider claude-corp` must succeed (NOT fail with `policy_model_pin_required`),
-    // while an excluded provider must fail with `policy_provider_denied`.
+    // while a provider that the names or the entries leave out must fail with
+    // `policy_provider_denied`.
     engine.set_builtin_gateway_info_hook(Arc::new(|| None));
-    engine.set_active_policy(Some(OrgPolicy {
-        providers_allow: vec!["claude-corp".to_string()],
-        models_allow: vec!["claude-sonnet-4-6".to_string()],
-        ..OrgPolicy::default()
-    }));
-    let allowed = engine
-        .box_run_with_provider(&["true".to_string()], Some("claude-corp"), true, false)
-        .await
-        .expect("box.run --provider allowed under providers_allow even when models_allow is set");
-    assert_eq!(allowed.exit_code, Some(0));
+    for (names, entry) in [
+        (vec!["claude-corp".to_string()], "claude-sonnet-4-6"),
+        (Vec::new(), "claude/claude-sonnet-4-6"),
+    ] {
+        engine.set_active_policy(Some(OrgPolicy {
+            providers_allow: names,
+            models_allow: vec![entry.to_string()],
+            ..OrgPolicy::default()
+        }));
+        let allowed = engine
+            .box_run_with_provider(&["true".to_string()], Some("claude-corp"), true, false)
+            .await
+            .expect("box.run --provider of an allowed provider runs whichever its models are");
+        assert_eq!(allowed.exit_code, Some(0));
 
-    let denied = engine
-        .box_run_with_provider(&["true".to_string()], Some("codex"), true, false)
-        .await
-        .expect_err("box.run --provider excluded from providers_allow must fail");
-    assert_eq!(denied.rule.as_deref(), Some("policy_provider_denied"));
+        let denied = engine
+            .box_run_with_provider(&["true".to_string()], Some("codex"), true, false)
+            .await
+            .expect_err("box.run --provider of a provider left out must fail");
+        assert_eq!(denied.rule.as_deref(), Some("policy_provider_denied"));
+    }
 }
 
 /// `box.run --provider` runs no CLI, so only the provider's network can refuse it: a provider

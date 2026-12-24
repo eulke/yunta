@@ -47,7 +47,10 @@ pub fn sample_rebind_decision() -> DecisionView {
     let mut view = sample_plan_review_decision();
     view.kind = DecisionKind::Failure;
     view.node = NodePath::parse("builder").unwrap_or_else(|_| NodePath::example());
-    view.question = "builder failed: the provider account's quota is exhausted".into();
+    view.question =
+        "Claude Code ran out of quota\nThe builder step was using Opus 5.6, and builder \
+                     has no fallback. Wait and retry, or go on with another model."
+            .into();
     view.menu = vec![
         entry("retry", Some(yunta_domain::drift::RETRY_AS_IT_WAS_LABEL)),
         entry("rebind", Some(yunta_domain::drift::REBIND_LABEL)),
@@ -64,8 +67,8 @@ pub fn sample_rebind_decision() -> DecisionView {
         heading: yunta_domain::drift::heading(Some(ConfigScope::Project)),
         runners: vec![RunnerChangeView {
             runner: RunnerName::parse("builder").unwrap_or_else(|_| RunnerName::example()),
-            from: Some("claude / opus".into()),
-            to: "antigravity / gemini-4-neon".into(),
+            from: Some("Latest Opus on Claude Code".into()),
+            to: "Gemini Neon on Antigravity".into(),
         }],
         kept: yunta_domain::drift::kept(&["commands".into(), "guards".into()], true),
     });
@@ -162,7 +165,7 @@ fn verifies_total() {
             visit: 1,
             session_id: None,
             runner: Some("builder".into()),
-            model: Some("gpt-5.3-codex".into()),
+            model: Some("GPT 6.2 Sol".into()),
         },
     );
 
@@ -284,6 +287,7 @@ fn verifies_total() {
         operation_inputs: BTreeMap::new(),
         launch_issues: Vec::new(),
         config_drift: None,
+        stopped_on: None,
     }
 }
 
@@ -296,6 +300,7 @@ pub fn all_stories() -> Vec<Story> {
         revision: 4,
         workflow: "fragua".into(),
         project: None,
+        stopped_on: None,
         status: RunStatus::Waiting,
         stop_reason: None,
         outcome: None,
@@ -308,6 +313,7 @@ pub fn all_stories() -> Vec<Story> {
             nodes: vec![
                 NodeRouteView {
                     review_roles: Default::default(),
+                    seats: Vec::new(),
                     path: NodePath::parse("plan").unwrap_or_else(|_| NodePath::example()),
                     kind: "agent".into(),
                     in_walk: true,
@@ -318,6 +324,7 @@ pub fn all_stories() -> Vec<Story> {
                 },
                 NodeRouteView {
                     review_roles: Default::default(),
+                    seats: Vec::new(),
                     path: NodePath::parse("approve-plan").unwrap_or_else(|_| NodePath::example()),
                     kind: "gate".into(),
                     in_walk: true,

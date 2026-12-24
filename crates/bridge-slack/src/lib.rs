@@ -54,6 +54,7 @@ use yunta_domain::ingestion::{
     ContentTrust, WorkItemCallback, WorkItemEnvelope, WorkItemPayload, WorkItemPriority,
     WorkItemSource, WorkItemTarget, WorkItemTriggerActor,
 };
+use yunta_domain::model::ModelPick;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     DecisionGetParams, DecisionResolveParams, DecisionResolveResult, DelegatedActor,
@@ -1110,13 +1111,31 @@ async fn prepare_slack_public_event(
 
 type OpenedPlacesMap = Arc<Mutex<BTreeMap<(String, DecisionId), BTreeSet<String>>>>;
 
+/// What a person answers a decision with, before they confirm it.
+#[derive(Debug, Clone)]
+struct Answer {
+    option: OptionId,
+    text: Option<String>,
+    model: Option<ModelPick>,
+}
+
+impl Answer {
+    /// A button and a shortcut say an option and nothing else.
+    const fn of(option: OptionId) -> Self {
+        Self {
+            option,
+            text: None,
+            model: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PendingSlackConfirm {
     actor_id: String,
     run_id: RunId,
     decision_id: DecisionId,
-    option: OptionId,
-    text: Option<String>,
+    answer: Answer,
     review_rev: u64,
     note_count: usize,
     opened_at_ms: i64,
@@ -2694,6 +2713,7 @@ async fn handle_slack_commands(
             option,
             text,
             decision,
+            model,
         } => {
             let run_id = match resolve_slack_target_run(
                 &state,
@@ -2728,8 +2748,11 @@ async fn handle_slack_commands(
                 form.user_id,
                 run_id,
                 decision_id,
-                option,
-                text,
+                Answer {
+                    option,
+                    text,
+                    model,
+                },
                 Some(trigger_id.to_string()),
                 "slash",
             )
@@ -2982,8 +3005,7 @@ async fn handle_slack_message_shortcut(
         payload.user.id,
         run_id,
         decision_id,
-        option,
-        None,
+        Answer::of(option),
         Some(trigger_id.to_string()),
         "shortcut",
     )
@@ -3076,25 +3098,23 @@ async fn handle_slack_block_action(
         payload.user.id,
         run_id,
         decision_id,
-        option,
-        None,
+        Answer::of(option),
         payload.trigger_id,
         action_suffix,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn open_slack_confirmation_modal(
     state: &SlackServerState,
     user_id: String,
     run_id: RunId,
     decision_id: DecisionId,
-    option: OptionId,
-    text: Option<String>,
+    answer: Answer,
     trigger_id: Option<String>,
     action_suffix: &str,
 ) -> Response {
+    let option = &answer.option;
     let click_ms = (state.now_ms)();
     let debounce_key = (user_id.clone(), decision_id.clone(), option.clone());
     {
@@ -3179,7 +3199,7 @@ async fn open_slack_confirmation_modal(
     if !decision
         .menu
         .iter()
-        .any(|entry| entry.offered && entry.option == option)
+        .any(|entry| entry.offered && entry.option == *option)
     {
         state.in_flight_opens.lock().await.remove(&debounce_key);
         return map_err_response(ProtocolError::invalid(
@@ -3225,7 +3245,8 @@ async fn open_slack_confirmation_modal(
     };
     let modal = build_confirmation_modal(
         &decision,
-        &option,
+        option,
+        answer.model.as_ref(),
         run.revision,
         &actor_opened,
         &private_metadata,
@@ -3264,8 +3285,7 @@ async fn open_slack_confirmation_modal(
                 actor_id: user_id,
                 run_id: run_id.clone(),
                 decision_id: decision_id.clone(),
-                option: option.clone(),
-                text,
+                answer,
                 review_rev: run.revision,
                 note_count: decision.notes.len(),
                 opened_at_ms: lock_start_ms,
@@ -3336,7 +3356,7 @@ async fn handle_slack_view_submission(
     if pending.actor_id != payload.user.id
         || pending.run_id != meta.run_id
         || pending.decision_id != meta.decision_id
-        || pending.option != meta.option
+        || pending.answer.option != meta.option
     {
         return view_submission_error_response(
             "Confirmation submission does not match the actor or option that opened this modal (confirmation_actor_mismatch).",
@@ -3421,9 +3441,10 @@ async fn handle_slack_view_submission(
     let resolve_params = DecisionResolveParams {
         run_id: pending.run_id.clone(),
         decision_id: pending.decision_id.clone(),
-        option: pending.option.clone(),
-        text: modal_note.or(pending.text.clone()),
+        option: pending.answer.option.clone(),
+        text: modal_note.or(pending.answer.text.clone()),
         answers: BTreeMap::new(),
+        model: pending.answer.model.clone(),
         delegated_actor: Some(delegated),
         expected_revision: Some(pending.review_rev),
     };
@@ -3621,6 +3642,7 @@ mod tests {
                 worker_recovery: None,
                 work_item_fingerprint: Some("slack:C-REC:1700000000.000100".into()),
                 project: None,
+                stopped_on: None,
             })
             .unwrap()
         };
@@ -3792,6 +3814,7 @@ mod tests {
                 worker_recovery: None,
                 work_item_fingerprint: Some(fp.into()),
                 project: None,
+                stopped_on: None,
             })
             .unwrap()
         };
@@ -4488,6 +4511,7 @@ mod tests {
                 worker_recovery: None,
                 work_item_fingerprint: Some(fp.into()),
                 project: None,
+                stopped_on: None,
             })
             .unwrap()
         };
@@ -4796,6 +4820,7 @@ mod tests {
                 worker_recovery: None,
                 work_item_fingerprint: Some(fp.into()),
                 project: None,
+                stopped_on: None,
             })
             .unwrap()
         };
@@ -6059,6 +6084,7 @@ mod tests {
                 worker_recovery: None,
                 work_item_fingerprint: fp.map(ToString::to_string),
                 project: None,
+                stopped_on: None,
             })
             .unwrap()
         };
@@ -6314,6 +6340,7 @@ mod tests {
                 worker_recovery: None,
                 work_item_fingerprint: fp.map(ToString::to_string),
                 project: None,
+                stopped_on: None,
             })
             .unwrap()
         };

@@ -861,6 +861,10 @@ mod tests {
         assert_eq!(team.cli.as_deref(), Some("claude"));
         assert!(team.efforts.iter().any(|e| e == "adaptive"));
         assert!(!team.efforts.iter().any(|e| e == "ultra"));
+        for (written, id) in [("team", "team"), ("codex", "codex"), ("agy", "antigravity")] {
+            assert_eq!(choices.provider(written).unwrap().id, id);
+        }
+        assert!(choices.provider("nobody").is_none());
         for effort in &team.efforts {
             assert!(parse_config(
                 &format!("runners: {{ builder: {{provider: claude, effort: {effort} }} }}"),

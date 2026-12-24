@@ -17,14 +17,15 @@ use yunta_domain::event::{
     CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, RunOutcome, RunStatus,
     StopReason,
 };
-use yunta_domain::id::{Digest, NodePath, RunId};
+use yunta_domain::id::{Digest, NodePath, ProviderId, RunId, RunnerName};
+use yunta_domain::model::{name_of, Model, ModelFamily};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{
-    DaemonNoticeTone, DaemonStatusView, ExecutionRunner, ExecutionStep, LaunchIssueView,
+    DaemonNoticeTone, DaemonStatusView, Distinct, ExecutionRunner, ExecutionStep, LaunchIssueView,
     MigrationApplyResult, MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity,
-    PackSummary, PreflightReport, ProviderStatusView, RunTargetView, RunView, StatsView,
-    VerifyReport, WorkflowCheckView, WorkflowGraphView, WorkflowInputKind, WorkflowInputView,
-    WorkflowSourceView, WorkflowSummaryView,
+    PackSummary, PreflightReport, ProviderModelsView, ProviderStatusView, RunTargetView, RunView,
+    RunnerModelView, SessionView, StatsView, VerifyReport, WorkflowCheckView, WorkflowGraphView,
+    WorkflowInputKind, WorkflowInputView, WorkflowSourceView, WorkflowSummaryView,
 };
 
 use crate::blocks::{
@@ -32,6 +33,7 @@ use crate::blocks::{
     note, problem_callout, prose, ribbon_doc, section, section_toned, table_block, titled_doc,
 };
 use crate::method_views::workflow_place_label;
+use crate::words::at_effort;
 
 pub use crate::method_views::{
     render_doctor_maintenance_report, render_doctor_report, render_method_result,
@@ -301,11 +303,6 @@ pub fn render_run_status(run: &RunView) -> Document {
         .iter()
         .filter_map(|s| {
             let a = s.accounting.as_ref()?;
-            let label = a
-                .task
-                .as_ref()
-                .or(a.review_role.as_ref())
-                .map_or(s.node.as_str(), String::as_str);
             let status = if a.uncertain {
                 "uncertain"
             } else if a.reviewed_commit.as_ref() == Some(&run.head_commit) {
@@ -318,26 +315,25 @@ pub fn render_run_status(run: &RunView) -> Document {
                 "closed"
             };
             Some(TableRow::new(vec![
-                cell_strong(label),
-                cell_plain(&s.model),
+                cell_strong(session_label(s)),
+                cell_plain(at_effort(&s.model_name, s.effort.as_deref())),
                 cell_plain(a.tokens.weighted_tokens.to_string()),
                 cell_plain(status),
             ]))
         })
         .collect();
     if !sessions.is_empty() {
-        doc = doc.with(section(
-            "Sessions",
-            vec![table_block(
-                vec![
-                    col_left("Task or role"),
-                    col_left("Model"),
-                    col_right("Weighted"),
-                    col_left("State"),
-                ],
-                sessions,
-            )],
-        ));
+        let mut blocks = vec![table_block(
+            vec![
+                col_left("Task or role"),
+                col_left("Model"),
+                col_right("Weighted"),
+                col_left("State"),
+            ],
+            sessions,
+        )];
+        blocks.extend(takeovers(&run.sessions, session_label));
+        doc = doc.with(section("Sessions", blocks));
     }
     if !run.route.nodes.is_empty() {
         let rows: Vec<TableRow> = run
@@ -1034,60 +1030,80 @@ fn preflight_header(report: &PreflightReport) -> Document {
     titled_doc(format!("Preflight: {}", report.workflow)).with(kv_block(rows))
 }
 
-/// Attach the resolved run plan. A launch summary only lists selected runners
-/// while a deliberate preview also shows other configured choices.
+/// Attach the resolved run plan. A launch summary only lists the runners the run uses, while a
+/// deliberate preview also shows the project's others.
 fn with_execution(mut doc: Document, report: &PreflightReport, preview: bool) -> Document {
     let plan = &report.execution;
     if plan.steps.is_empty() && !plan.truncated {
         return doc;
     }
-    let mut selected = BTreeSet::new();
+    let runner = |name: &RunnerName| plan.runners.iter().find(|runner| runner.name == *name);
     let steps: Vec<_> = plan
         .steps
         .iter()
         .map(|step| {
-            selected.extend(&step.runners);
-            let mut line = if step.runners.is_empty() {
-                "unresolved".to_owned()
-            } else {
-                step.runners.join(" + ")
-            };
-            if let Some(reason) = &step.locked {
-                line.push_str(&format!(" · fixed ({reason})"));
-            }
-            kv(&step.path, line)
+            let seats: Vec<String> = step
+                .seats
+                .iter()
+                .map(|seat| match (&seat.picked, runner(&seat.runner)) {
+                    (Some(picked), _) => format!("{picked} (picked for {})", seat.role),
+                    (None, Some(runner)) => format!("{} ({})", starts_with(runner), seat.role),
+                    (None, None) => format!("{} is not declared", seat.runner),
+                })
+                .collect();
+            let apart = step.distinct.map_or("", |distinct| match distinct {
+                Distinct::Model => " · must not share a model",
+                Distinct::Provider => " · must not share a provider",
+            });
+            kv(step.path.as_str(), format!("{}{apart}", seats.join(" + ")))
         })
         .collect();
     if !steps.is_empty() {
-        doc = doc.with(section("Runners for this run", vec![kv_block(steps)]));
+        doc = doc.with(section("Models for this run", vec![kv_block(steps)]));
     }
-    let choices: Vec<_> = plan
-        .choices
+    let used = |runner: &ExecutionRunner| {
+        let mut seats = plan.steps.iter().flat_map(|step| &step.seats);
+        seats.any(|seat| seat.runner == runner.name)
+    };
+    let provider = |id: &ProviderId| plan.providers.iter().find(|provider| provider.id == *id);
+    let runners: Vec<_> = plan
+        .runners
         .iter()
-        .filter(|r| preview || selected.contains(&r.name))
-        .map(|r| {
-            let mut line = format!(
-                "{} · {}",
-                r.provider,
-                r.model.as_deref().unwrap_or("Automatic")
-            );
-            if let Some(effort) = &r.effort {
-                line.push_str(&format!(" · effort {effort}"));
+        .filter(|runner| preview || used(runner))
+        .map(|each| {
+            let on = provider(&each.provider);
+            let name = on.map_or(each.provider.as_str(), |on| on.name.as_str());
+            // The rule of a default says the provider already.
+            let on_it = if each.rule == format!("{name} default") {
+                String::new()
+            } else {
+                format!(" on {name}")
+            };
+            let mut line = match &each.model {
+                Some(model) if model.name == each.rule => format!("{model}{on_it}"),
+                Some(model) => format!("{}{on_it} ({model})", each.rule),
+                None => format!("{}{on_it}, version not reported", starts_with(each)),
+            };
+            if !each.fallback.is_empty() {
+                let next: Vec<String> = (each.fallback.iter())
+                    .map(|next| match runner(next) {
+                        Some(runner) => format!("{next} ({})", starts_with(runner)),
+                        None => next.to_string(),
+                    })
+                    .collect();
+                line.push_str(&format!(" · if it can't run: {}", next.join(", then ")));
             }
-            if !r.fallback.is_empty() {
-                line.push_str(&format!(" · fallback {}", r.fallback.join(" → ")));
-            }
-            if let Some(issue) = what_stops(r, &plan.steps) {
+            if let Some(issue) = what_stops(each, &plan.steps) {
                 line.push_str(&format!(" · blocked: {}", issue.message));
             }
-            if let Some(warning) = &r.warning {
-                line.push_str(&format!(" · recent warning: {warning}"));
+            if on.is_some_and(|on| on.out_of_quota_at.is_some()) {
+                line.push_str(&format!(" · {name} ran out of quota lately"));
             }
-            kv(&r.name, line)
+            kv(each.name.as_str(), line)
         })
         .collect();
-    if !choices.is_empty() {
-        doc = doc.with(section("Providers and models", vec![kv_block(choices)]));
+    if !runners.is_empty() {
+        doc = doc.with(section("Runners", vec![kv_block(runners)]));
     }
     if plan.truncated {
         doc = doc.with(note(
@@ -1099,19 +1115,68 @@ fn with_execution(mut doc: Document, report: &PreflightReport, preview: bool) ->
     ))
 }
 
+/// The model a session of `runner` starts with: `Opus 5.6 · High`, or its rule while no list says
+/// the version.
+fn starts_with(runner: &ExecutionRunner) -> String {
+    match &runner.model {
+        Some(model) => model.to_string(),
+        None => at_effort(&runner.rule, runner.effort.as_deref()),
+    }
+}
+
 /// Why the run cannot launch `runner`: what stops it in a step that starts on it, or in all of
 /// `steps` when none does.
 fn what_stops<'a>(
     runner: &'a ExecutionRunner,
     steps: &[ExecutionStep],
 ) -> Option<&'a LaunchIssueView> {
-    let starts = |step: &&ExecutionStep| step.runners.contains(&runner.name);
+    let starts = |step: &&ExecutionStep| {
+        let mut own = step.seats.iter().filter(|seat| seat.picked.is_none());
+        own.any(|seat| seat.runner == runner.name)
+    };
     let mut starting = steps.iter().filter(starts).peekable();
     if starting.peek().is_some() {
         starting.find_map(|step| runner.cannot_launch_in(step))
     } else {
         runner.cannot_launch_in_any(steps)
     }
+}
+
+/// What a session is for, in a word: its task, its review role, or else its step.
+fn session_label(session: &SessionView) -> &str {
+    let own = session.accounting.as_ref();
+    let own = own.and_then(|own| own.task.as_ref().or(own.review_role.as_ref()));
+    own.map_or(session.node.as_str(), String::as_str)
+}
+
+/// The lines under a table of `sessions` that say why a fallback's runs its model, each after
+/// its `label`. A cell has no room for the reason, and a table cuts what does not fit.
+pub(crate) fn takeovers<'a>(
+    sessions: impl IntoIterator<Item = &'a SessionView>,
+    label: impl Fn(&SessionView) -> &str,
+) -> Vec<Block> {
+    let mut lines: Vec<String> = Vec::new();
+    for session in sessions {
+        let line = format!("{}: {}", label(session), session_model(session));
+        if session.took_over.is_some() && !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines.into_iter().map(note).collect()
+}
+
+/// The model a session runs: `Opus 5.6 · High`, and for a fallback's what it runs in place of:
+/// `GPT 6.2 Sol · Medium, because Haiku 5.5 ran out of quota`.
+#[must_use]
+pub fn session_model(session: &SessionView) -> String {
+    let mut words = at_effort(&session.model_name, session.effort.as_deref());
+    if let Some(took_over) = &session.took_over {
+        words.push_str(&format!(
+            ", because {} {}",
+            took_over.from, took_over.because
+        ));
+    }
+    words
 }
 
 /// Summarize the current launch in an interactive terminal.
@@ -1498,7 +1563,7 @@ pub fn render_receipt_pr_document(
             .map(|s| {
                 TableRow::new(vec![
                     cell_strong(s.provider.as_str()),
-                    cell_plain(&s.model),
+                    cell_plain(&s.model_name),
                     cell_plain(&s.sandbox),
                     cell_plain(s.launch.summary()),
                 ])
@@ -1848,7 +1913,6 @@ pub fn render_provider_list(providers: &[ProviderStatusView]) -> Document {
 }
 
 fn provider_status_blocks(providers: &[ProviderStatusView]) -> Vec<Block> {
-    use yunta_domain::config::ModelSelection;
     let mut blocks = vec![provider_status_table(providers)];
     for provider in providers {
         // What stops a session of the provider, in the launch value's own words.
@@ -1858,20 +1922,60 @@ fn provider_status_blocks(providers: &[ProviderStatusView]) -> Vec<Block> {
                 Some(&issue.fix),
             ));
         }
-        for (runner, selection) in &provider.runner_models {
-            let description = match selection {
-                ModelSelection::Auto => "auto (provider default)".to_string(),
-                ModelSelection::FamilyAlias { model } => format!("{model} (latest in family)"),
-                ModelSelection::ExplicitPin {
-                    model,
-                    starter_inherited_pin: true,
-                } => format!("{model} (fixed pin matching a starter template)"),
-                ModelSelection::ExplicitPin { model, .. } => format!("{model} (fixed pin)"),
-            };
-            blocks.push(prose(format!("{runner} on {}: {description}", provider.id)));
+        for (runner, model) in &provider.runner_models {
+            let words = runner_model_words(model);
+            blocks.push(prose(format!("{runner} on {}: {words}", provider.id)));
         }
     }
     blocks
+}
+
+/// What a provider runs when nobody chooses: `Runs Opus 5.6 by default`.
+#[must_use]
+pub fn default_model_words(list: &ProviderModelsView) -> String {
+    match default_model_name(list) {
+        Some(name) => format!("Runs {name} by default"),
+        None => "Doesn't say its default".to_owned(),
+    }
+}
+
+/// What people call the model a provider runs when nobody chooses, whether it lists it or not.
+/// `None` when it does not say which one.
+pub(crate) fn default_model_name(list: &ProviderModelsView) -> Option<String> {
+    let id = list.default_model.as_ref()?;
+    let listed = list.models.iter().find(|model| model.id == *id);
+    Some(listed.map_or_else(|| name_of(list.cli, id), |model| model.name.clone()))
+}
+
+/// `models` by family, each family where its first model is.
+#[must_use]
+pub fn by_family(models: &[Model]) -> Vec<(&ModelFamily, Vec<&Model>)> {
+    let mut families: Vec<(&ModelFamily, Vec<&Model>)> = Vec::new();
+    for model in models {
+        let mut known = families.iter_mut();
+        match known.find(|(family, _)| family.id == model.family.id) {
+            Some((_, versions)) => versions.push(model),
+            None => families.push((&model.family, vec![model])),
+        }
+    }
+    families
+}
+
+/// What a runner says about its model and what that is today: `Latest Opus (Opus 5.6 · High)`.
+#[must_use]
+pub fn runner_model_words(model: &RunnerModelView) -> String {
+    let mut words = match &model.today {
+        Some(today) if today.name == model.label => today.to_string(),
+        Some(today) => format!("{} ({today})", model.label),
+        None => format!("{}, version not reported", model.label),
+    };
+    if let Some(newer) = &model.newer {
+        words.push_str(&format!(", {newer} is out"));
+    }
+    if model.from_starter {
+        words.push_str(", as a starter template wrote it");
+    }
+    words
 }
 
 /// Names which gateway a provider's traffic goes through: the server's built-in one, or the one
@@ -2048,7 +2152,47 @@ pub const fn error_code_label(code: ErrorCode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yunta_protocol::views::{GraphEdgeView, GraphNodeView};
+    use yunta_domain::config::KnownCli;
+    use yunta_domain::model::{models, ListedModel};
+    use yunta_protocol::views::{GraphEdgeView, GraphNodeView, ModelListSource};
+
+    #[test]
+    fn a_provider_says_the_model_it_runs_by_default_and_its_versions_by_family() {
+        let cli = Some(KnownCli::Claude);
+        let listed = |id: &str| ListedModel {
+            id: id.to_owned(),
+            ..ListedModel::default()
+        };
+        let ids = ["claude-opus-5-6", "claude-haiku-5-5", "claude-opus-5-5"];
+        let mut list = ProviderModelsView {
+            provider: "claude".parse().unwrap(),
+            provider_name: "Claude Code".to_owned(),
+            aliases: Vec::new(),
+            cli,
+            source: ModelListSource::Live,
+            default_model: Some("claude-opus-5-6".to_owned()),
+            models: models(cli, ids.map(listed).to_vec()),
+            refused: Vec::new(),
+            checked_at: None,
+            out_of_quota_at: None,
+            note: None,
+        };
+        assert_eq!(default_model_words(&list), "Runs Opus 5.6 by default");
+        list.default_model = Some("claude-saga-6".to_owned());
+        assert_eq!(default_model_words(&list), "Runs Saga 6 by default");
+        list.default_model = None;
+        assert_eq!(default_model_words(&list), "Doesn't say its default");
+        let families: Vec<(&str, Vec<&str>)> = by_family(&list.models)
+            .into_iter()
+            .map(|(family, versions)| {
+                let names = versions.iter().map(|model| model.name.as_str());
+                (family.name.as_str(), names.collect())
+            })
+            .collect();
+        let opus = families.iter().find(|(family, _)| *family == "Opus");
+        assert_eq!(opus, Some(&("Opus", vec!["Opus 5.6", "Opus 5.5"])));
+        assert_eq!(families.len(), 2);
+    }
 
     #[test]
     fn format_graph_dot_and_mermaid_escape_special_chars_and_reserved_ids() {
@@ -2146,6 +2290,7 @@ mod tests {
             revision: 1,
             workflow: "ship".into(),
             project: None,
+            stopped_on: None,
             status: RunStatus::Running,
             stop_reason: None,
             outcome: None,

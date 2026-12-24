@@ -14,7 +14,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use serde_json::json;
@@ -31,8 +31,17 @@ use yunta_protocol::views::{DaemonStatusView, RunView};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::socket::{DaemonLock, LocalDaemon};
 
+/// The program under test, already started once. macOS assesses a program at its first start, and
+/// cargo writes a new copy at each build: that start alone can outlast the five seconds a client
+/// waits for its daemon. A person's client is `yunta` itself, so it has always started before.
 fn yunta_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_yunta"))
+    static STARTED: Once = Once::new();
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_yunta"));
+    STARTED.call_once(|| {
+        let first = Command::new(&bin).arg("--version").output();
+        assert!(first.expect("start `yunta` once").status.success());
+    });
+    bin
 }
 
 async fn wait_for_daemon_ready(sock: &Path, child: &mut std::process::Child, label: &str) {
@@ -441,6 +450,7 @@ async fn daemon_restart_parks_and_resumes_running_run() {
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    models: Vec::new(),
                     idempotency_key: None,
                     project: None,
                 },
@@ -959,6 +969,7 @@ async fn stale_build_handoff_respects_exe_path_and_active_clients() {
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    models: Vec::new(),
                     idempotency_key: None,
                     project: None,
                 },

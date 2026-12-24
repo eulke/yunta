@@ -1,9 +1,10 @@
 //! Pickers read the current preview on every keystroke. A reference list owns
 //! its rows until Enter applies the whole sequence as one edit.
 
+use super::runners::RunnerLine;
 use super::*;
 use crate::settings::{field_choices, readable, Choices};
-use yunta_domain::id::{CommandName, RunnerName, SecretName};
+use yunta_domain::id::{CommandName, SecretName};
 
 pub(crate) struct Menu {
     pub rows: Vec<Row>,
@@ -52,16 +53,14 @@ impl Edit {
     }
 }
 
-fn field_results(form: &ConfigForm, query: &str) -> Menu {
+fn field_results(fields: &Fields, form: &ConfigForm, query: &str) -> Menu {
     let terms = query.split_whitespace().collect::<Vec<_>>();
     let mut rows = Vec::new();
     for (at, field) in form.fields.iter().enumerate() {
         let path = field.path.join(".");
-        // Search only public runner attributes, never command bodies or credentials.
-        let value = match field.path.as_slice() {
-            [group, _, _] if group == "runners" => local_value(form, &field.path)
-                .map(value_text)
-                .unwrap_or_default(),
+        // Search only what the table of runners says, never command bodies or credentials.
+        let value = match runner_line(field) {
+            Some(RunnerLine::Runner(runner)) => fields.runners.said(&runner),
             _ => String::new(),
         };
         let text = format!("{} {} {path} {value}", field.section, field.label).to_lowercase();
@@ -78,26 +77,18 @@ fn field_results(form: &ConfigForm, query: &str) -> Menu {
     }
 }
 
-fn is_self(path: &[String], target: &str) -> bool {
-    matches!(path,[g,name,k] if g=="runners" && k=="fallback" && name==target)
-}
-
 pub(super) fn ordered(path: &[String]) -> bool {
-    matches!(path,[g,_,k] if (g=="runners" && k=="fallback") || (g=="commands" && k=="secrets"))
-        || path == ["guards"]
+    matches!(path,[g,_,k] if g=="commands" && k=="secrets") || path == ["guards"]
 }
 
 impl TuiApp {
     pub(crate) fn settings_menu(&self, edit: &Edit) -> Option<Menu> {
-        let form = self
-            .config_state(self.settings_scope)
-            .fields
-            .form
-            .as_ref()?;
+        let fields = &self.config_state(self.settings_scope).fields;
+        let form = fields.form.as_ref()?;
         let text = self.settings_edit_line.as_str().trim();
         let query = text.to_lowercase();
         let (field, existing) = match edit {
-            Edit::Search(_) => return Some(field_results(form, &query)),
+            Edit::Search(_) => return Some(field_results(fields, form, &query)),
             Edit::Pick { field, .. } => (field, &[][..]),
             Edit::Order {
                 field,
@@ -112,12 +103,12 @@ impl TuiApp {
             .iter()
             .find(|f| f.path == field.path)
             .unwrap_or(field);
-        let choices = field_choices(form, &field.path, &self.provider_models)?;
+        let choices = field_choices(form, &field.path, &[])?;
         let mut rows = Vec::new();
-        if is_self(&field.path, text) || existing.iter().any(|item| item == text) {
+        if existing.iter().any(|item| item == text) {
             return Some(Menu {
                 rows,
-                hint: "Choose a different name. Self and duplicates are excluded.".into(),
+                hint: "Choose a different name. Duplicates are excluded.".into(),
             });
         }
         for value in &choices.values {
@@ -156,7 +147,6 @@ impl TuiApp {
         }
         if !choices.closed && !text.is_empty() && !choices.values.iter().any(|v| v == text) {
             let note = match field.path.as_slice() {
-                [g, _, k] if g == "runners" && k == "model" => "Custom ID",
                 [g, _, k] if g == "commands" && k == "secrets" => "Manual name",
                 _ if form.catalog.is_some() => "Unresolved",
                 _ => "Manual entry",
@@ -168,7 +158,7 @@ impl TuiApp {
         }
         if query.is_empty()
             && matches!(edit, Edit::Pick { .. })
-            && !matches!(field.path.as_slice(), [g, _, k] if (g == "runners" && matches!(k.as_str(),"provider"|"model")) || (g == "providers" && k=="cli"))
+            && !matches!(field.path.as_slice(), [g, _, k] if g == "providers" && k=="cli")
         {
             let inherited = current.rules.as_ref().and_then(|r| r.inherited.as_deref());
             let label = inherited.map_or_else(
@@ -186,11 +176,7 @@ impl TuiApp {
         })
     }
 
-    pub(super) fn order_key(
-        &mut self,
-        key: KeyEvent,
-        mut edit: Edit,
-    ) -> Result<Option<Effect>, String> {
+    pub(super) fn order_key(&mut self, key: KeyEvent, mut edit: Edit) -> Edited {
         let Edit::Order {
             field,
             items,
@@ -198,12 +184,12 @@ impl TuiApp {
             adding,
         } = &mut edit
         else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         match key.code {
             KeyCode::Esc => {
                 self.close_setting();
-                return Ok(None);
+                return Ok(Vec::new());
             }
             KeyCode::Enter => {
                 if items.is_empty()
@@ -216,14 +202,14 @@ impl TuiApp {
                         .is_none()
                 {
                     self.close_setting();
-                    return Ok(None);
+                    return Ok(Vec::new());
                 }
                 if items
                     .iter()
                     .enumerate()
-                    .any(|(i, v)| is_self(&field.path, v) || items.iter().take(i).any(|s| s == v))
+                    .any(|(i, v)| items.iter().take(i).any(|s| s == v))
                 {
-                    return Err("Remove self references and duplicates before applying.".into());
+                    return Err("Remove duplicates before applying.".into());
                 }
                 return self.apply_setting(ConfigEdit::Set {
                     path: field.path.clone(),
@@ -253,10 +239,10 @@ impl TuiApp {
             _ => {}
         }
         self.editing_field = Some(edit);
-        Ok(None)
+        Ok(Vec::new())
     }
 
-    pub(super) fn choose(&mut self, mut edit: Edit) -> Result<Option<Effect>, String> {
+    pub(super) fn choose(&mut self, mut edit: Edit) -> Edited {
         let at = edit.menu_cursor().unwrap_or_default();
         let row = self
             .settings_menu(&edit)
@@ -266,12 +252,12 @@ impl TuiApp {
             Selection::Focus(index) => {
                 self.close_setting();
                 self.config_state_mut(self.settings_scope).fields.cursor = index;
-                Ok(None)
+                Ok(Vec::new())
             }
             Selection::Blocked(reason) => Err(reason),
             Selection::Reset => {
                 let Edit::Pick { field, .. } = edit else {
-                    return Ok(None);
+                    return Ok(Vec::new());
                 };
                 self.apply_setting(ConfigEdit::Unset { path: field.path })
             }
@@ -287,10 +273,6 @@ impl TuiApp {
                             SecretName::parse(&value)
                                 .map_err(|_| "Use a secret name such as CI_TOKEN.")?;
                         }
-                        [g, _, _] if g == "runners" => {
-                            RunnerName::parse(&value)
-                                .map_err(|_| "Use a runner name or provider ID such as review.")?;
-                        }
                         _ => {
                             CommandName::parse(&value)
                                 .map_err(|_| "Use a command name such as check.")?;
@@ -300,45 +282,17 @@ impl TuiApp {
                     items.push(value);
                     *adding = None;
                     self.open_setting(edit, String::new());
-                    Ok(None)
+                    Ok(Vec::new())
                 }
                 Edit::Pick { field, .. } => {
-                    if let Some(name) = self.provider_change(&field.path, &value) {
-                        self.open_setting(
-                            Edit::Switch {
-                                name,
-                                provider: value,
-                            },
-                            String::new(),
-                        );
-                        return Ok(None);
-                    }
                     let value = typed_value(field, &value)?;
                     self.apply_setting(ConfigEdit::Set {
                         path: field.path.clone(),
                         value,
                     })
                 }
-                _ => Ok(None),
+                _ => Ok(Vec::new()),
             },
         }
-    }
-
-    fn provider_change(&self, path: &[String], value: &str) -> Option<String> {
-        let [group, name, key] = path else {
-            return None;
-        };
-        if group != "runners" || key != "provider" {
-            return None;
-        }
-        let form = self
-            .config_state(self.settings_scope)
-            .fields
-            .form
-            .as_ref()?;
-        let runner = form.values.get(group)?.get(name)?;
-        (runner.get(key).and_then(Value::as_str) != Some(value)
-            && (runner.get("model").is_some() || runner.get("effort").is_some()))
-        .then(|| name.clone())
     }
 }

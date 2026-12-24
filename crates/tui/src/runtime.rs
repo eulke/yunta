@@ -11,7 +11,7 @@
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::future::BoxFuture;
 use ratatui::Terminal;
@@ -20,6 +20,7 @@ use surco_cli::ColorWhen;
 use surco_tty::{KeyCode, RawOptions, RawTerminal, Reader, TtyEvent};
 use tokio::sync::{broadcast, mpsc};
 use yunta_client::core::ClientCore;
+use yunta_domain::id::Timestamp;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{Method, Role};
 use yunta_protocol::rpc::RpcNotification;
@@ -1114,7 +1115,10 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
             (Effect::LoadMigrationPlan | Effect::ApplyMigrations { .. }, _) => {
                 News::MigrationFailed(err)
             }
-            (Effect::GetProviderModels, _) => News::ProviderModelsFailed(err),
+            (Effect::GetProviderModels { refresh }, _) => News::ProviderModelsFailed {
+                refresh: *refresh,
+                error: err,
+            },
             (Effect::ProbeProvider { provider, .. }, _) => News::ProviderProbeFailed {
                 provider: provider.clone(),
                 error: err,
@@ -1253,8 +1257,8 @@ pub fn run_tui_with_options<T: TuiTransport + 'static>(
     let boot = app.bootstrap();
     performer.dispatch_all(boot, &news_tx);
 
-    let result = match terminal.draw(|frame| render_frame(frame, &mut app, &theme)) {
-        Ok(_) => runtime.block_on(event_loop(
+    let result = match paint(&mut terminal, &mut app, &theme) {
+        Ok(()) => runtime.block_on(event_loop(
             &mut terminal,
             &reader,
             &mut app,
@@ -1271,6 +1275,19 @@ pub fn run_tui_with_options<T: TuiTransport + 'static>(
     drop(terminal);
     drop(raw);
     result
+}
+
+/// Paints a frame, which says how long ago things happened against the time it is painted at.
+fn paint(
+    terminal: &mut Terminal<SurcoTtyBackend<&mut RawTerminal>>,
+    app: &mut TuiApp,
+    theme: &TuiTheme,
+) -> io::Result<()> {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    let millis = since.unwrap_or_default().as_millis();
+    app.now = Timestamp::from_millis(i64::try_from(millis).unwrap_or(i64::MAX));
+    terminal.draw(|frame| render_frame(frame, app, theme))?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1320,13 +1337,13 @@ async fn event_loop<T: TuiTransport + 'static>(
                         return Ok(exit);
                     }
                     pending_redraw_deadline = None;
-                    terminal.draw(|frame| render_frame(frame, app, theme))?;
+                    paint(terminal, app, theme)?;
                 }
                 () = tokio::time::sleep_until(deadline) => {
                     let now = tokio::time::Instant::now();
                     if pending_redraw_deadline.is_some_and(|d| d <= now) {
                         pending_redraw_deadline = None;
-                        terminal.draw(|frame| render_frame(frame, app, theme))?;
+                        paint(terminal, app, theme)?;
                     }
                     if maintenance_poll_deadline.is_some_and(|d| d <= now) {
                         maintenance_poll_deadline = if app.is_in_maintenance() && app.connection.connected {
@@ -1348,7 +1365,7 @@ async fn event_loop<T: TuiTransport + 'static>(
                         performer.dispatch_all(follow_up, news_tx);
                         if run_pending_editor(terminal, reader, app, performer, news_tx)? {
                             pending_redraw_deadline = None;
-                            terminal.draw(|frame| render_frame(frame, app, theme))?;
+                            paint(terminal, app, theme)?;
                         } else if pending_redraw_deadline.is_none() {
                             pending_redraw_deadline = Some(tokio::time::Instant::now() + coalesce);
                         }
@@ -1367,14 +1384,14 @@ async fn event_loop<T: TuiTransport + 'static>(
                     )? {
                         return Ok(exit);
                     }
-                    terminal.draw(|frame| render_frame(frame, app, theme))?;
+                    paint(terminal, app, theme)?;
                 }
                 maybe_news = news_rx.recv() => {
                     if let Some(news) = maybe_news {
                         let follow_up = app.apply_news(news);
                         performer.dispatch_all(follow_up, news_tx);
                         if run_pending_editor(terminal, reader, app, performer, news_tx)? {
-                            terminal.draw(|frame| render_frame(frame, app, theme))?;
+                            paint(terminal, app, theme)?;
                         } else {
                             pending_redraw_deadline = Some(tokio::time::Instant::now() + coalesce);
                         }

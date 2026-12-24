@@ -11,14 +11,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use surco_tokens::Tone;
 use yunta_domain::document::{FindingSeverity, Part, QuestionType, TaskCriterion, TaskItem};
-use yunta_protocol::views::DecisionView;
+use yunta_protocol::views::{DecisionView, RunView};
 use yunta_render::plan::{
     author_note_label, build_change_code_highlighted, build_proof_code_highlighted,
     finding_relates_to_task, format_confirm_amount_prompt, format_confirm_footer_status,
@@ -34,8 +34,10 @@ use crate::plan_review_state::{
     ConfirmState, PlanPlace, PlanPlaceKind, PlanReviewState, CHOICE_PAGE_SIZE, PLAN_RAIL_MAX_WIDTH,
     PLAN_RAIL_MIN_COLS, PLAN_RAIL_MIN_WIDTH,
 };
+use crate::state::next_model::RETRY;
 use crate::state::TuiApp;
 use crate::theme::TuiTheme;
+use crate::views::next_model::{goes_on_line, paint_picker};
 use crate::views::render_status_bar;
 
 /// Percentage of terminal width allocated to the side Places rail on wide terminals.
@@ -80,7 +82,7 @@ pub(crate) fn render_plan_review(
     } else {
         HEADER_ROWS_NARROW
     };
-    let footer_h = compute_footer_height(pr, area.width, area.height);
+    let footer_h = compute_footer_height(app, pr, area.width, area.height);
 
     let vertical = Layout::default()
         .direction(Direction::Vertical)
@@ -159,12 +161,29 @@ pub(crate) fn render_plan_review(
             "1-9 choose  Tab place  w file  p proof  v range  n note  ? keys  Esc back".into()
         }
     } else {
-        "1-9 choose  j/k scroll  ? keys  Esc back".into()
+        let model = if app.going_on().is_some() {
+            "  o model"
+        } else {
+            ""
+        };
+        format!("1-9 choose{model}  j/k scroll  ? keys  Esc back")
     };
     render_status_bar(frame, status_area, mode, "", &hints, theme);
+    let picks_at = Position::new(footer_area.x, footer_area.y);
+    paint_picker(frame, app, picks_at, area, theme);
 }
 
-fn compute_footer_height(pr: &PlanReviewState, total_width: u16, total_height: u16) -> u16 {
+/// Whether the confirmation opens the stopped session again, so it says with which model.
+fn retries(confirm: &ConfirmState) -> bool {
+    confirm.entry.option.as_str() == RETRY
+}
+
+fn compute_footer_height(
+    app: &TuiApp,
+    pr: &PlanReviewState,
+    total_width: u16,
+    total_height: u16,
+) -> u16 {
     let max_footer = total_height.saturating_sub(10).max(DECISION_BAR_MIN_ROWS);
     if pr.note_draft.is_some() {
         return NOTE_COMPOSER_ROWS.min(max_footer);
@@ -176,7 +195,10 @@ fn compute_footer_height(pr: &PlanReviewState, total_width: u16, total_height: u
         let rows = confirm
             .visible_rows
             .saturating_add(4)
-            .saturating_add(refusal_rows);
+            .saturating_add(refusal_rows)
+            .saturating_add(usize::from(
+                retries(confirm) && app.goes_on_with().is_some(),
+            ));
         return u16::try_from(rows).unwrap_or(6).min(max_footer);
     }
     let extra_err = usize::from(pr.validation_error.is_some());
@@ -256,11 +278,7 @@ fn render_header(
             }
         )
     };
-    let r1_text = if let Some(run) = app
-        .active_run
-        .as_ref()
-        .filter(|run| run.id == pr.decision.run)
-    {
+    let r1_text = if let Some(run) = run_on_display(app, &pr.decision) {
         let target = if let Some(target) = &run.target {
             let mut label = super::compact_target(target);
             if let Some(item) = &target.work_item {
@@ -280,7 +298,8 @@ fn render_header(
             theme.sep()
         )
     } else {
-        format!("{} {} {pan_badge}", pr.decision.question, theme.sep())
+        let asks = pr.decision.question.lines().next().unwrap_or_default();
+        format!("{asks} {} {pan_badge}", theme.sep())
     };
     let r1 = Line::from(Span::styled(
         truncate_to_width(&r1_text, w, theme.ellipsis()),
@@ -524,6 +543,20 @@ fn push_wrapped(
     }
 }
 
+/// The run on display, when `decision` is about it. The header then says which run it is, and
+/// what the decision asks otherwise.
+fn run_on_display<'a>(app: &'a TuiApp, decision: &DecisionView) -> Option<&'a RunView> {
+    let run = app.active_run.as_ref();
+    run.filter(|run| run.id == decision.run)
+}
+
+/// Leaves a blank row after what `lines` has, if it has not one already.
+fn leave_gap(lines: &mut Vec<Line<'static>>) {
+    if lines.last().is_some_and(|last| last.width() > 0) {
+        lines.push(Line::default());
+    }
+}
+
 fn build_the_change_lines(
     app: &TuiApp,
     pr: &PlanReviewState,
@@ -533,13 +566,17 @@ fn build_the_change_lines(
     let mut lines = Vec::new();
     let dec = &pr.decision;
 
-    if dec.kind == yunta_domain::event::DecisionKind::Failure {
-        if let Some(run) = app
-            .active_run
-            .as_ref()
-            .filter(|run| run.id == dec.run)
-            .or_else(|| app.runs.iter().find(|run| run.id == dec.run))
-        {
+    let failed = dec.kind == yunta_domain::event::DecisionKind::Failure;
+    if failed {
+        let on_display = run_on_display(app, dec);
+        // Its first line is in the header, unless the header says the run.
+        let in_header = usize::from(on_display.is_none());
+        for line in dec.question.lines().skip(in_header) {
+            push_wrapped(&mut lines, line, width, theme.body());
+        }
+        lines.extend(goes_on_line(app, width, theme));
+        leave_gap(&mut lines);
+        if let Some(run) = on_display.or_else(|| app.runs.iter().find(|run| run.id == dec.run)) {
             for failure in run
                 .failures
                 .iter()
@@ -565,10 +602,10 @@ fn build_the_change_lines(
             };
             push_wrapped(
                 &mut lines,
-                &format!(
+                &theme.words(&format!(
                     "Inspect {} in {scope} · .yunta/workflows/{}.yaml",
                     dec.node, run.workflow
-                ),
+                )),
                 width,
                 theme.body(),
             );
@@ -594,7 +631,7 @@ fn build_the_change_lines(
                 }
             }
         }
-        lines.push(Line::default());
+        leave_gap(&mut lines);
     }
     if let Some(rec) = &dec.recommendation {
         push_wrapped(
@@ -705,9 +742,11 @@ fn build_the_change_lines(
             );
         }
     } else {
-        push_wrapped(&mut lines, &dec.question, width, theme.body());
+        if !failed {
+            push_wrapped(&mut lines, &dec.question, width, theme.body());
+        }
         for issue in &dec.launch_issues {
-            lines.push(Line::default());
+            leave_gap(&mut lines);
             push_wrapped(
                 &mut lines,
                 &format!("{} ({})", issue.message, issue.code),
@@ -724,7 +763,7 @@ fn build_the_change_lines(
     }
 
     if let Some(drift) = &dec.config_drift {
-        lines.push(Line::default());
+        leave_gap(&mut lines);
         push_wrapped(&mut lines, &drift.heading, width, theme.tone(Tone::Warning));
         for change in &drift.runners {
             push_wrapped(
@@ -1638,6 +1677,9 @@ fn render_confirm_footer(
         )));
     }
 
+    if retries(confirm) {
+        lines.extend(goes_on_line(app, inner_w, theme));
+    }
     let (before, after) = confirm.answer_text.split_at_cursor();
     let field_prompt = if confirm.entry.grant.is_some() {
         format_confirm_amount_prompt(&confirm.entry, before, after)

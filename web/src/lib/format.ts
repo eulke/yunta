@@ -42,7 +42,7 @@ export function formatRecordedOption(menu: readonly DecisionMenuEntry[], option:
   return menu.find((entry) => entry.option === option)?.label || option;
 }
 
-/** One runner a `rebind` would apply: `runners.builder  claude / opus -> codex / gpt-5.3-codex`. */
+/** One runner a `rebind` would apply: `runners.builder  Latest Opus on Claude Code -> GPT 6.2 Sol on Codex`. */
 export function formatRunnerChange(change: RunnerChangeView): string {
   return `runners.${change.runner}  ${change.from ?? "(not in this run)"} -> ${change.to}`;
 }

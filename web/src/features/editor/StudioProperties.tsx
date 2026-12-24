@@ -2,6 +2,7 @@ import { X } from "lucide-react";
 import type { ReactNode } from "react";
 import { Button } from "../../components/ui";
 import type { WasmGraphNode, WorkflowEditOp } from "../../lib/domainWasm";
+import { hasRunner } from "./RunnerFields";
 
 const labels: Record<string, string> = {
   run: "Command",
@@ -25,7 +26,6 @@ const choices: Record<string, string[]> = {
 const lists = new Set([
   "shows",
   "context",
-  "runners",
   "skills",
   "criteria",
   "secrets",
@@ -34,10 +34,11 @@ const lists = new Set([
   "allows_protected_proposal",
   "approvers",
 ]);
+const RUNNER_KEYS = new Set(["runner", "runners"]);
 const mappings = new Set(["attributes", "outputs", "inputs", "gates", "defaults"]);
 const flags = new Set(["standby", "invariant", "draft", "repeatable"]);
 const mainFields: Record<string, string[]> = {
-  agent: ["runner", "runners", "prompt"],
+  agent: ["prompt"],
   tasks: ["plan", "concurrency", "prompt"],
   gate: ["message"],
   command: ["run", "script"],
@@ -53,6 +54,7 @@ export type PropertyDraft = { kind: "property"; key: string; value: string };
 export type ApplyEdit = (edit: WorkflowEditOp, then?: WorkflowEditOp) => boolean;
 
 export function StudioProperties({
+  runners,
   connections,
   node,
   properties,
@@ -62,6 +64,8 @@ export function StudioProperties({
   setDraft,
   apply,
 }: {
+  /** Who runs it, which is chosen among the runners of the project. */
+  runners: ReactNode;
   connections: ReactNode;
   node: WasmGraphNode | null;
   properties: [string, string | null][];
@@ -72,12 +76,13 @@ export function StudioProperties({
   apply: ApplyEdit;
 }) {
   const id = node?.id ?? null;
-  const keys = new Map(properties);
+  const fields = properties.filter(([key]) => !node || !hasRunner(node) || !RUNNER_KEYS.has(key));
+  const keys = new Map(fields);
   const first = mainFields[node?.kind ?? ""] ?? [];
-  const existing = properties.filter(([, value]) => value !== null).map(([key]) => key);
+  const existing = fields.filter(([, value]) => value !== null).map(([key]) => key);
   const primary = first.filter((key) => existing.includes(key));
   const remaining = existing.filter((key) => !primary.includes(key));
-  const absent = properties.filter(([, value]) => value === null).map(([key]) => key);
+  const absent = fields.filter(([, value]) => value === null).map(([key]) => key);
   const adding = draft && absent.includes(draft.key) ? draft.key : null;
   const field = (key: string) => {
     const name = propertyName(key);
@@ -200,8 +205,11 @@ export function StudioProperties({
 
   return (
     <>
-      {primary.length > 0 && (
-        <section className="studio-primary space-y-3">{primary.map(field)}</section>
+      {(runners || primary.length > 0) && (
+        <section className="studio-primary space-y-3">
+          {runners}
+          {primary.map(field)}
+        </section>
       )}
       {connections}
       <section className="space-y-3">

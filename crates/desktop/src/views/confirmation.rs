@@ -233,6 +233,7 @@ impl ConfirmationSheet {
                 arm.option,
                 text,
                 answers,
+                arm.with.map(|with| with.pick),
                 arm.expected_run_revision,
                 cx,
             );
@@ -1326,6 +1327,7 @@ impl Render for ConfirmationSheet {
                                     .child(
                                         div()
                                             .id("confirm-sign-btn")
+                                            .debug_selector(|| "confirm-sign-btn".into())
                                             .cursor_pointer()
                                             .px(theme.space(Space::Md))
                                             .py(theme.space(Space::Xs))

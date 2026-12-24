@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use yunta_contract::tools::SessionNodeKind;
 use yunta_domain::check::CheckedWorkflow;
-use yunta_domain::config::{Config, KnownCli, ProviderLookupError, RunConfig};
+use yunta_domain::config::{Config, LoadsPolicy, ProviderLookupError, RunConfig};
 use yunta_domain::document::{DocumentKind, SpecDocument, TaskItem, TasksDocument};
 use yunta_domain::event::{Event, EventBody, NoteKey};
 use yunta_domain::expr::{eval_expr, extract_template_spans, Expr, ExprValue, MapValueEnv};
@@ -16,9 +16,11 @@ use yunta_domain::fold::RunState;
 use yunta_domain::id::{
     DecisionId, GateId, NodePath, OptionId, ProviderId, RunId, RunnerName, SessionId, TaskId,
 };
+use yunta_domain::model::{Candidate, RunModels};
 use yunta_domain::scheduler::value_env_for_node;
 use yunta_domain::workflow::{
-    NodeKind, OutputType, PermissionsMode, PromptSource, ReadKind, ReadSpec, ScopeSpec, SkillRef,
+    NodeKind, OutputType, PermissionsMode, PromptSource, ReadKind, ReadSpec, ScopeSpec, Seat,
+    SkillRef,
 };
 use yunta_exec::command::run_confined_command;
 use yunta_exec::prompt::{compile_visit_prompt, HandoverDigest, PromptLayers};
@@ -37,6 +39,7 @@ use crate::exec_loop::{
     DEFAULT_INLINE_LIMIT_BYTES, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::projection::decision_diff_files;
+use crate::reach::default_seat;
 use crate::tools::session_handler::{CarriedNoteInfo, PlanDraft};
 use crate::tools::validate::is_safe_tree_relative_path;
 use crate::workflows::WorkflowStore;
@@ -52,15 +55,23 @@ pub(crate) struct ResolvedRunner {
     pub(crate) provider_id: ProviderId,
     pub(crate) kind: ProviderKind,
     pub(crate) declaration: ProviderDeclaration,
+    /// The ID the CLI is asked for: the version a person picked or the run fixed, or the rule as
+    /// the configuration writes it when no list resolved it.
     pub(crate) model: Option<String>,
+    /// What people call the version, when the run fixed it.
+    pub(crate) model_name: Option<String>,
     pub(crate) effort: Option<String>,
 }
 
+/// The runners a session of `node` that loads `loads` tries, in order. `named` is the seat the
+/// workflow gives it; without one it takes the first configured runner, or the default CLI.
 pub(crate) fn resolve_runner_chain(
     config: &Config,
+    models: &RunModels,
     events: &[Event],
     node: &NodePath,
-    node_runner: Option<&RunnerName>,
+    loads: LoadsPolicy,
+    named: Option<&Seat>,
 ) -> Result<Vec<ResolvedRunner>, ProtocolError> {
     // Only the interrupted visit owns a resume override. A newer resume
     // without a runner clears it even if an older resume names one.
@@ -78,85 +89,31 @@ pub(crate) fn resolve_runner_chain(
             (owner == Some(node)).then(|| name.clone())
         });
 
-    let mut names: Vec<RunnerName> = Vec::new();
-    if let Some(ov) = resume_override {
-        names.push(ov);
+    let mut seats: Vec<Seat> = resume_override.map(Seat::alone).into_iter().collect();
+    seats.extend(named.cloned());
+    let of_nobody = seats.is_empty();
+    if of_nobody {
+        seats.extend(default_seat(&config.run));
     }
-    if let Some(primary) = node_runner {
-        if !names.contains(primary) {
-            names.push(primary.clone());
-        }
-    }
-    let mut seeded_default_runner = false;
-    if names.is_empty() {
-        if let Some(first) = config.run.runners.keys().next() {
-            names.push(first.clone());
+    let candidates = models.candidates_of(&config.run, loads, node, &seats);
+    let resolved = candidates.into_iter().map(|candidate| {
+        let is_default_cli = of_nobody && !config.run.runners.contains_key(&candidate.runner);
+        let name = if is_default_cli {
+            "default"
         } else {
-            let default_rn = RunnerName::parse(KnownCli::DEFAULT.profile().id).map_err(|err| {
-                ProtocolError::invalid(
-                    "unknown_provider",
-                    format!("default provider identifier is invalid: {err}"),
-                )
-            })?;
-            names.push(default_rn);
-            seeded_default_runner = true;
-        }
-    }
-
-    // Expand `fallback` chains without cycles.
-    let mut expanded = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut queue = std::collections::VecDeque::from(names);
-    while let Some(rn) = queue.pop_front() {
-        if !seen.insert(rn.clone()) {
-            continue;
-        }
-        if let Some(rc) = config.run.runners.get(&rn) {
-            for fb in &rc.fallback {
-                if !seen.contains(fb) {
-                    queue.push_back(fb.clone());
-                }
-            }
-            expanded.push(resolve_single_runner(
-                rn.as_str(),
-                &rc.provider,
-                rc.model.clone(),
-                rc.effort.clone(),
-                config,
-            )?);
-        } else {
-            let pid = ProviderId::parse(rn.as_str()).map_err(|_| {
-                ProtocolError::invalid(
-                    "unknown_provider",
-                    format!(
-                        "runner `{rn}` is not a configured runner or valid provider identifier"
-                    ),
-                )
-            })?;
-            let display_name = if seeded_default_runner {
-                "default"
-            } else {
-                rn.as_str()
-            };
-            expanded.push(resolve_single_runner(
-                display_name,
-                &pid,
-                None,
-                None,
-                config,
-            )?);
-        }
-    }
-    Ok(expanded)
+            candidate.runner.as_str()
+        };
+        resolve_single_runner(name, &candidate, config)
+    });
+    resolved.collect()
 }
 
 fn resolve_single_runner(
     name: &str,
-    provider_id: &ProviderId,
-    model: Option<String>,
-    effort: Option<String>,
+    candidate: &Candidate,
     config: &Config,
 ) -> Result<ResolvedRunner, ProtocolError> {
+    let provider_id = &candidate.provider;
     let resolved = config
         .host.resolve_provider_config(provider_id)
         .map_err(|err| match err {
@@ -174,7 +131,7 @@ fn resolve_single_runner(
         })?;
     let (canonical_id, pcfg) = match resolved {
         Some((cid, cfg)) => (cid.clone(), Some(cfg)),
-        None => (provider_id.clone(), None),
+        None => (config.host.launches_as(provider_id), None),
     };
     let decl = ProviderDeclaration::resolve_checked(canonical_id.as_str(), pcfg)
         .map_err(|msg| ProtocolError::invalid("unknown_provider", msg))?;
@@ -184,8 +141,9 @@ fn resolve_single_runner(
         provider_id: canonical_id,
         kind,
         declaration: decl,
-        model,
-        effort,
+        model: candidate.model.clone(),
+        model_name: candidate.name.clone(),
+        effort: candidate.effort.clone(),
     })
 }
 
@@ -3306,7 +3264,7 @@ pub(crate) fn collect_note_answers_from_log(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yunta_domain::config::ProviderConfig;
+    use yunta_domain::config::{KnownCli, ProviderConfig};
 
     #[test]
     fn task_context_preserves_dependencies_without_copying_every_assignment() {
@@ -3367,7 +3325,14 @@ runners:
 "#,
         )
         .unwrap();
+        let models = RunModels::default();
+        let seat = |runner: &str| Seat::alone(RunnerName::parse(runner).unwrap());
         let node = NodePath::parse("build").unwrap();
+        let chain = |events: &[Event], runner: &str| {
+            let seat = seat(runner);
+            let loads = config.run.default_loads;
+            resolve_runner_chain(&config, &models, events, &node, loads, Some(&seat)).unwrap()
+        };
         let mut simple = TasksDocument::example().tasks[0].clone();
         simple.invariants.clear();
         simple.unproven = None;
@@ -3390,8 +3355,7 @@ runners:
                 Some("adaptive"),
             ),
         ] {
-            let runner = RunnerName::parse(name).unwrap();
-            let chain = resolve_runner_chain(&config, &[], &node, Some(&runner)).unwrap();
+            let chain = chain(&[], name);
             assert_eq!(
                 task_effort(&chain[0], Some(&simple), false).as_deref(),
                 narrow,
@@ -3439,13 +3403,7 @@ runners:
                 },
             ),
         ];
-        let chain = resolve_runner_chain(
-            &config,
-            &events,
-            &node,
-            Some(&RunnerName::parse("native").unwrap()),
-        )
-        .unwrap();
+        let chain = chain(&events, "native");
         assert_eq!(
             task_effort(&chain[0], Some(&complex), false).as_deref(),
             Some("medium")
@@ -3502,12 +3460,12 @@ nodes:
                 .config;
                 let runner = cfg.run.runners.values().next().unwrap();
                 assert_eq!(runner.effort.as_deref(), Some("Custom"));
-                assert!(matches!(
-                    runner.model_selection(&cfg),
-                    yunta_domain::config::ModelSelection::ExplicitPin { .. }
-                ));
-                let resolved =
-                    resolve_single_runner("dev", &runner.provider, None, None, &cfg).unwrap();
+                let dev = RunnerName::parse("dev").unwrap();
+                let models = RunModels::default();
+                let candidates =
+                    models.candidates_without_picks(&cfg.run, cfg.run.default_loads, &dev);
+                let resolved = resolve_single_runner("dev", &candidates[0], &cfg).unwrap();
+                assert_eq!(resolved.model.as_deref(), Some("haiku"));
                 assert_eq!(resolved.kind, ProviderKind::Acp);
                 assert_eq!(resolved.declaration.builtin, None);
                 assert_eq!(resolved.declaration.binary, "custom");
@@ -3536,7 +3494,10 @@ nodes:
                 source_scope: None,
             },
         );
-        let resolved = resolve_single_runner("custom", &pid, None, None, &cfg).unwrap();
+        let runner = RunnerName::parse("my-acp").unwrap();
+        let models = RunModels::default();
+        let candidates = models.candidates_without_picks(&cfg.run, cfg.run.default_loads, &runner);
+        let resolved = resolve_single_runner("my-acp", &candidates[0], &cfg).unwrap();
         assert_eq!(resolved.kind, ProviderKind::Acp);
         assert_eq!(resolved.declaration.id, "my-acp");
         assert_eq!(resolved.declaration.binary, "my-agent");
@@ -3589,6 +3550,9 @@ nodes:
                 provider: ProviderId::parse("test").unwrap(),
                 model: "auto".into(),
                 requested_model: None,
+                model_name: None,
+                cli: None,
+                effort: None,
                 runner_name: None,
                 resume_handle: None,
                 launch: yunta_domain::launch::SessionLaunch::example(),
@@ -3688,6 +3652,9 @@ nodes:
                     provider: pid.clone(),
                     model: "sonnet".into(),
                     requested_model: None,
+                    model_name: None,
+                    cli: None,
+                    effort: None,
                     runner_name: None,
                     resume_handle: Some("handle-reopen".into()),
                     launch: yunta_domain::launch::SessionLaunch::example(),
@@ -3736,6 +3703,9 @@ nodes:
                     provider: pid.clone(),
                     model: "sonnet".into(),
                     requested_model: None,
+                    model_name: None,
+                    cli: None,
+                    effort: None,
                     runner_name: None,
                     resume_handle: Some("handle-q".into()),
                     launch: yunta_domain::launch::SessionLaunch::example(),
@@ -3850,6 +3820,9 @@ nodes:
                     provider: pid.clone(),
                     model: "sonnet".into(),
                     requested_model: None,
+                    model_name: None,
+                    cli: None,
+                    effort: None,
                     runner_name: None,
                     resume_handle: Some("handle-t2".into()),
                     launch: yunta_domain::launch::SessionLaunch::example(),

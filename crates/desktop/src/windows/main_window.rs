@@ -37,13 +37,14 @@ use crate::views::canvas::WorkflowCanvasView;
 use crate::views::confirmation::ConfirmationSheet;
 use crate::views::diff_and_plan::{FileInspectorView, PlanReviewView};
 use crate::views::factory_views::FactoryWorkspaceView;
+use crate::views::going_on::GoingOnView;
 use crate::views::new_run::NewRunView;
 use crate::views::palette::PaletteOverlay;
 use crate::views::session_view::AgentDockView;
 use crate::views::talk::MessageBoxView;
 use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::windows::tearoff::{
-    execute_canonical_tear_off, follow_lost_focus, render_tab_body, TabViewHosts,
+    execute_canonical_tear_off, follow_lost_focus, render_tab_body, walk_controls, TabViewHosts,
 };
 use crate::workspace::{
     DesktopStore, EditorTab, FactorySection, FocusedPane, ProjectEntry, TabKind, WindowOrigin,
@@ -170,6 +171,8 @@ pub struct MainWindow {
     split_new_run: Entity<NewRunView>,
     message_box: Entity<MessageBoxView>,
     split_message_box: Entity<MessageBoxView>,
+    going_on: Entity<GoingOnView>,
+    split_going_on: Entity<GoingOnView>,
     files_scroll: UniformListScrollHandle,
     tab_scroll: gpui::ScrollHandle,
     revealed_tab: Option<(String, usize, gpui::Pixels)>,
@@ -235,7 +238,7 @@ impl MainWindow {
         let workflow_canvas =
             cx.new(|cx| WorkflowCanvasView::new(store.clone(), connection.clone(), cx));
         let factory_view = cx.new(|cx| {
-            FactoryWorkspaceView::new(store.clone(), connection.clone(), cx)
+            FactoryWorkspaceView::new(store.clone(), connection.clone(), window, cx)
                 .with_confirmation(confirmation.clone(), WindowOrigin::Main)
         });
         let split_plan_review = cx.new(|cx| {
@@ -251,7 +254,7 @@ impl MainWindow {
         let split_workflow_canvas =
             cx.new(|cx| WorkflowCanvasView::new(store.clone(), connection.clone(), cx));
         let split_factory_view = cx.new(|cx| {
-            FactoryWorkspaceView::new(store.clone(), connection.clone(), cx)
+            FactoryWorkspaceView::new(store.clone(), connection.clone(), window, cx)
                 .with_confirmation(confirmation.clone(), WindowOrigin::Main)
         });
         let new_run = cx.new(|cx| NewRunView::new(store.clone(), connection.clone(), window, cx));
@@ -260,6 +263,20 @@ impl MainWindow {
         let message_box = cx.new(|cx| MessageBoxView::new(store.clone(), connection.clone(), cx));
         let split_message_box =
             cx.new(|cx| MessageBoxView::new(store.clone(), connection.clone(), cx));
+        let [going_on, split_going_on] = std::array::from_fn(|_| {
+            cx.new(|cx| {
+                let (store, connection) = (store.clone(), connection.clone());
+                let confirmation = Some(confirmation.clone());
+                GoingOnView::new(
+                    store,
+                    connection,
+                    confirmation,
+                    WindowOrigin::Main,
+                    window,
+                    cx,
+                )
+            })
+        });
         cx.on_focus_lost(window, |this, window, cx| {
             let panes = this.panes(cx);
             let dock = this.agent_dock.read(cx).message_box().clone();
@@ -448,6 +465,8 @@ impl MainWindow {
             split_new_run,
             message_box,
             split_message_box,
+            going_on,
+            split_going_on,
             files_scroll: UniformListScrollHandle::new(),
             tab_scroll: gpui::ScrollHandle::new(),
             revealed_tab: None,
@@ -2050,6 +2069,7 @@ impl MainWindow {
             factory_view: &self.factory_view,
             new_run: &self.new_run,
             message_box: &self.message_box,
+            going_on: &self.going_on,
         };
         let (is_unconfigured, is_remote_daemon, is_preview_daemon, needs_picker, maintenance_msg) = {
             let s = self.store.read(cx);
@@ -2356,6 +2376,7 @@ impl MainWindow {
                 factory_view: &self.split_factory_view,
                 new_run: &self.split_new_run,
                 message_box: &self.split_message_box,
+                going_on: &self.split_going_on,
             };
             div()
                 .flex_1()
@@ -2986,6 +3007,9 @@ impl Render for MainWindow {
             .on_mouse_move(cx.listener(Self::handle_dock_drag_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_dock_drag_end))
             .on_key_down(cx.listener(Self::handle_workspace_key_down))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                walk_controls(&this.store, event, window, cx);
+            }))
             .on_action(
                 cx.listener(|this, _: &OpenInbox, window, cx| this.show_inbox(None, window, cx)),
             )

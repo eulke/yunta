@@ -371,6 +371,7 @@ nodes:
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    models: Vec::new(),
                     idempotency_key: None,
                     project: None,
                 },

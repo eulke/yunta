@@ -39,7 +39,8 @@ import {
   useRunTopicSubscription,
   useWorkspaceAccess,
 } from "../../protocol/queries";
-import { failureDetail, recoveryEffect } from "../inbox/inbox";
+import { failureDetail, failureWords, recoveryEffect } from "../inbox/inbox";
+import { modelWords } from "../models/model";
 import { DecisionBar } from "./DecisionBar";
 import {
   buildDecisionPlaces,
@@ -659,6 +660,8 @@ export function DecisionDeskPage({
     decision.question.split("\n")[0] ||
     decision.node;
 
+  const failed = failureWords(decision.question);
+
   return (
     <div className="flex h-[calc(100dvh-52px)] lg:h-[calc(100dvh-58px)] flex-col overflow-hidden bg-surface-base">
       {/* Top context strip */}
@@ -788,8 +791,10 @@ export function DecisionDeskPage({
               ))
             ) : (
               <span className="text-tone-success-fg">
-                Recorded {formatRecordedOption(decision.menu, decision.resolved_option)} for{" "}
-                {decision.kind} · {decision.id.slice(-6)}
+                Recorded {formatRecordedOption(decision.menu, decision.resolved_option)}
+                {answered?.picked
+                  ? ` with ${modelWords(answered.picked)}`
+                  : ` for ${decision.kind} · ${decision.id.slice(-6)}`}
               </span>
             )}
             {decision.kind === "failure" &&
@@ -916,45 +921,54 @@ export function DecisionDeskPage({
                     <ErrorBanner error={mutations.addNote.error} />
                   ) : null}
 
-                  {activePlaceId === "overview" && decision.kind === "failure" && run ? (
+                  {activePlaceId === "overview" && decision.kind === "failure" ? (
                     <section className="space-y-3 [overflow-wrap:anywhere]">
-                      <h2 className="font-semibold text-title2">{decision.node} failed</h2>
-                      <p className="text-label text-ink-muted">Commit {run.base_sha}</p>
-                      <ol className="divide-y divide-border-subtle">
-                        {run.failures
-                          ?.filter((f) => f.node === decision.node)
-                          .map((f) => (
-                            <li className="py-2 text-body" key={`${f.visit}-${f.at}`}>
-                              Attempt {f.visit} · {f.kind.replaceAll("_", " ")}
-                              {f.exit_code != null ? ` · Exit ${f.exit_code}` : ""} ·{" "}
-                              {new Date(f.at).toLocaleString()}
-                            </li>
-                          ))}
-                      </ol>
-                      <p className="text-label text-ink-muted">
-                        Raw output is not included in this review. Inspect {decision.node} in{" "}
-                        {run.workflow} at the commit above.
-                      </p>
-                      <Link
-                        className="inline-flex min-h-10 items-center text-tone-accent-fg underline"
-                        to="/runs/$runId"
-                        params={{ runId }}
-                        search={{ tab: "events" }}
-                      >
-                        Inspect run events
-                      </Link>
-                      {decision.open ? (
-                        <div className="space-y-2">
-                          <h3 className="font-semibold">What happens next</h3>
-                          {decision.menu
-                            .filter((m) => m.offered)
-                            .map((m) => (
-                              <p className="text-body" key={m.option}>
-                                <strong>{m.label ?? m.option}</strong> ·{" "}
-                                {recoveryEffect(m.option, run.status === "stopped")}
-                              </p>
-                            ))}
-                        </div>
+                      <h2 className="font-semibold text-title2">
+                        {failed.heading === title ? `${decision.node} failed` : failed.heading}
+                      </h2>
+                      {failed.text === "" ? null : (
+                        <p className="whitespace-pre-line text-body">{failed.text}</p>
+                      )}
+                      {run ? (
+                        <>
+                          <p className="text-label text-ink-muted">Commit {run.base_sha}</p>
+                          <ol className="divide-y divide-border-subtle">
+                            {run.failures
+                              ?.filter((f) => f.node === decision.node)
+                              .map((f) => (
+                                <li className="py-2 text-body" key={`${f.visit}-${f.at}`}>
+                                  Attempt {f.visit} · {f.kind.replaceAll("_", " ")}
+                                  {f.exit_code != null ? ` · Exit ${f.exit_code}` : ""} ·{" "}
+                                  {new Date(f.at).toLocaleString()}
+                                </li>
+                              ))}
+                          </ol>
+                          <p className="text-label text-ink-muted">
+                            Raw output is not included in this review. Inspect {decision.node} in{" "}
+                            {run.workflow} at the commit above.
+                          </p>
+                          <Link
+                            className="inline-flex min-h-10 items-center text-tone-accent-fg underline"
+                            to="/runs/$runId"
+                            params={{ runId }}
+                            search={{ tab: "events" }}
+                          >
+                            Inspect run events
+                          </Link>
+                          {decision.open ? (
+                            <div className="space-y-2">
+                              <h3 className="font-semibold">What happens next</h3>
+                              {decision.menu
+                                .filter((m) => m.offered)
+                                .map((m) => (
+                                  <p className="text-body" key={m.option}>
+                                    <strong>{m.label ?? m.option}</strong> ·{" "}
+                                    {recoveryEffect(m.option, run.status === "stopped")}
+                                  </p>
+                                ))}
+                            </div>
+                          ) : null}
+                        </>
                       ) : null}
                     </section>
                   ) : null}
@@ -1167,7 +1181,7 @@ export function DecisionDeskPage({
             onReadAgain={() =>
               decisionQuery.refetch().then((read) => (read.isError ? undefined : read.data))
             }
-            onResolve={(option, text) => {
+            onResolve={(option, text, model) => {
               if (run?.revision === undefined) {
                 return;
               }
@@ -1183,6 +1197,7 @@ export function DecisionDeskPage({
                   text,
                   expected_revision: run.revision,
                   ...(answersPayload ? { answers: answersPayload } : {}),
+                  ...(model ? { model } : {}),
                 },
                 {
                   onSuccess: () => {

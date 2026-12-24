@@ -44,39 +44,6 @@ DATA_DIR="$TMP_ROOT/data"
 SOCK_PATH="$TMP_ROOT/yunta.sock"
 mkdir -p "$HOME_DIR" "$REPO_DIR/.yunta/workflows" "$DATA_DIR"
 
-# Keep both the unavailable default and the optional test session independent
-# of any provider logins on the machine running the browser.
-export YUNTA_E2E_TEST_PROVIDER=0
-mkdir -p "$TMP_ROOT/bin"
-if [ "${1:-}" = "--with-test-provider" ]; then
-  shift
-  DOUBLE="$ROOT/target/debug/fake-codex"
-  if [ ! -x "$DOUBLE" ]; then
-    echo "Build the provider double with cargo build --locked --bin fake-codex first." >&2
-    exit 1
-  fi
-  export YUNTA_E2E_TEST_PROVIDER=1
-  mkdir -p "$HOME_DIR/.codex"
-  cat > "$HOME_DIR/.codex/auth.json" <<'EOF'
-{"auth_mode":"chatgpt","tokens":{"id_token":"test.fixture.fake","access_token":"fixture-only","refresh_token":"fixture-only","account_id":"fixture"}}
-EOF
-  cat > "$TMP_ROOT/turn.json" <<'EOF'
-{
-  "session_id": "fixture-codex",
-  "resolved_model": "gpt-5.3-codex",
-  "available_models": ["gpt-5.3-codex"],
-  "turns": [[
-    {"action":"call_bridge_tool","tool":"submit","arg":"{\"output\":\"summary\",\"value\":\"Summary from the configured runner\"}"}
-  ]]
-}
-EOF
-  cat > "$TMP_ROOT/bin/codex" <<EOF
-#!/bin/sh
-exec "$DOUBLE" --script "$TMP_ROOT/turn.json" "\$@"
-EOF
-  chmod +x "$TMP_ROOT/bin/codex"
-fi
-
 # Seed a tiny clean git repository with a changed file and commented workflow.
 git -C "$REPO_DIR" init -q -b main
 git -C "$REPO_DIR" config user.email "e2e@yunta.local"
@@ -95,20 +62,6 @@ limits:
   visits: 3
 runners:
   builder: { provider: claude, model: sonnet }
-  alternate: { provider: codex }
-EOF
-cat > "$REPO_DIR/.yunta/workflows/e2e-provider.yaml" <<'EOF'
-version: 1
-description: Preview a provider choice
-defaults:
-  runner: builder
-  on_failure: { "*": ask }
-nodes:
-  write:
-    kind: agent
-    prompt: Summarize the repository
-    outputs:
-      summary: text
 EOF
 cat > "$REPO_DIR/.yunta/workflows/e2e-cap.yaml" <<'EOF'
 version: 1
@@ -186,11 +139,12 @@ git -C "$REPO_DIR" commit -q -m "initial commit"
 PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 BASE_URL="http://127.0.0.1:$PORT"
 
-# Start real yunta daemon bound to loopback HTTP + Unix socket serving target/web-dist.
+# Start real yunta daemon bound to loopback HTTP + Unix socket serving target/web-dist. Its PATH
+# holds no provider CLI, so nothing here depends on a login of the machine running the browser.
 (
   cd "$REPO_DIR"
   exec env \
-    PATH="$TMP_ROOT/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+    PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
     HOME="$HOME_DIR" \
     YUNTA_SOCKET="$SOCK_PATH" \
     YUNTA_WEB_DIST="$WEB_DIST" \

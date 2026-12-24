@@ -5,7 +5,10 @@
 //! Never references internal engine run-state types or folds raw events.
 
 pub(crate) mod message_box;
+pub(crate) mod model_lists;
+pub(crate) mod model_picker;
 pub(crate) mod new_run;
+pub(crate) mod next_model;
 pub(crate) mod settings;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -13,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseKind};
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{Event, RunStatus};
-use yunta_domain::id::{DecisionId, RunId, RunnerName};
+use yunta_domain::id::{DecisionId, RunId, Timestamp};
 use yunta_domain::initiative::InitiativeView;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -21,9 +24,10 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::views::{
     DaemonStatusView, MigrationDomain, MigrationSeverity, PackSummary, PendingMigrationView,
-    ProjectInitView, ProviderModelCatalogView, ProviderStatusView, RunView, VoiceMessage,
-    WorkflowGraphView, WorkflowSummaryView,
+    ProjectInitView, ProviderStatusView, RunView, VoiceMessage, WorkflowGraphView,
+    WorkflowSummaryView,
 };
+use yunta_render::model_picker::ModelLists;
 use yunta_render::plan::{applied_lines, format_plan_review_message, PlanReviewMessage};
 use yunta_render::views::ordered_runs;
 
@@ -305,6 +309,8 @@ pub struct TuiApp {
     pub initial_view: InitialView,
     pub bootstrapped: bool,
     pub viewport: (u16, u16),
+    /// The moment the screen is painted at, which the loop sets before each frame.
+    pub now: Timestamp,
     pub target_label: String,
     pub terminal_focused: bool,
     pub focus_explicitly_lost: bool,
@@ -341,7 +347,6 @@ pub struct TuiApp {
     pub dag_scroll: usize,
     pub receipt_scroll: usize,
     pub events_scroll: usize,
-    pub runner_override: Option<String>,
 
     pub voice: VecDeque<VoiceMessage>,
     pub voice_scroll: usize,
@@ -349,6 +354,8 @@ pub struct TuiApp {
     pub voice_tools_open: bool,
     pub voice_unread_below: usize,
     pub(crate) message_box: message_box::MessageBox,
+    /// The stopped session a person can go on from, with the model it goes on with.
+    going_on: Option<next_model::GoingOn>,
     /// The width and the rows the conversation had when it was last painted.
     pub(crate) voice_pane: Option<(usize, usize)>,
 
@@ -369,9 +376,10 @@ pub struct TuiApp {
     /// The first line of the preview on display in the confirmation.
     pub starter_config_scroll: usize,
     pub providers: Vec<ProviderStatusView>,
-    pub provider_models: Vec<ProviderModelCatalogView>,
-    pub provider_models_loaded: bool,
-    pub provider_models_error: Option<String>,
+    /// The models of each provider, as Providers shows them.
+    pub model_lists: ModelLists,
+    /// Why the last question about them got no answer.
+    pub model_lists_error: Option<String>,
     pub selected_provider: usize,
     pub providers_detail_scroll: usize,
     /// The last probe asked for each provider, painted in the provider's detail pane.
@@ -421,6 +429,8 @@ pub struct TuiApp {
     pub editing_settings: bool,
     pub(crate) editing_field: Option<settings::Edit>,
     pub settings_scroll: usize,
+    /// The layer whose runners are on display.
+    runners_shown: Option<SettingsScope>,
 
     pub lifecycle_confirm: Option<LifecycleConfirm>,
     pub last_prune_preview: Option<RunPruneResult>,
@@ -458,6 +468,7 @@ impl TuiApp {
             initial_view: initial,
             bootstrapped: false,
             viewport: (DEFAULT_VIEWPORT_COLS, DEFAULT_VIEWPORT_ROWS),
+            now: Timestamp(0),
             target_label: "local".to_string(),
             terminal_focused: false,
             focus_explicitly_lost: false,
@@ -488,13 +499,13 @@ impl TuiApp {
             dag_scroll: 0,
             receipt_scroll: 0,
             events_scroll: 0,
-            runner_override: None,
             voice: VecDeque::new(),
             voice_scroll: 0,
             voice_tailing: true,
             voice_tools_open: false,
             voice_unread_below: 0,
             message_box: message_box::MessageBox::default(),
+            going_on: None,
             voice_pane: None,
             plan_review: None,
             draft_reviews: BTreeMap::new(),
@@ -507,9 +518,8 @@ impl TuiApp {
             init_applying: false,
             starter_config_scroll: 0,
             providers: Vec::new(),
-            provider_models: Vec::new(),
-            provider_models_loaded: false,
-            provider_models_error: None,
+            model_lists: ModelLists::default(),
+            model_lists_error: None,
             selected_provider: 0,
             providers_detail_scroll: 0,
             provider_probes: BTreeMap::new(),
@@ -551,6 +561,7 @@ impl TuiApp {
             editing_settings: false,
             editing_field: None,
             settings_scroll: 0,
+            runners_shown: None,
             lifecycle_confirm: None,
             last_prune_preview: None,
             notice: None,
@@ -573,10 +584,10 @@ impl TuiApp {
             Effect::GetProject { project: None },
             Effect::ListWorkflows { project: None },
             Effect::GetProviderStatus,
-            Effect::GetProviderModels,
             Effect::GetMergeQueueStatus,
             Effect::ListInitiatives,
         ];
+        effects.extend(self.model_lists_wanted());
         match &self.initial_view {
             InitialView::Inbox | InitialView::Runs => {}
             InitialView::Run(id) | InitialView::Decide(id) => {
@@ -621,9 +632,10 @@ impl TuiApp {
                 ids.push(p.id.clone());
             }
         }
-        for c in &self.provider_models {
-            if !ids.contains(&c.provider) {
-                ids.push(c.provider.clone());
+        for list in self.model_lists.providers() {
+            let id = list.provider.as_str();
+            if !ids.iter().any(|known| known == id) {
+                ids.push(id.to_string());
             }
         }
         ids
@@ -807,6 +819,12 @@ impl TuiApp {
             self.palette.selected = 0;
             return UpdateOutcome::handled(Vec::new());
         }
+        if self.picks_next_model() {
+            return self.paste_in_next_model(raw);
+        }
+        if self.chooses_for_a_runner() {
+            return self.paste_in_runner_view(raw);
+        }
         if self.screen == ScreenId::PlanReview {
             if let Some(pr) = &mut self.plan_review {
                 if let Some(draft) = &mut pr.note_draft {
@@ -877,9 +895,10 @@ impl TuiApp {
     /// Handles one decoded terminal key event with explicit `is_repeat` flag.
     pub fn handle_key(&mut self, key: KeyEvent, is_repeat: bool) -> UpdateOutcome {
         let from = self.screen;
-        let outcome = self.handle_key_on_screen(key, is_repeat);
+        let mut outcome = self.handle_key_on_screen(key, is_repeat);
         self.awaited_decision = None;
         self.leave_screen(from);
+        outcome.effects.extend(self.follow_display());
         outcome
     }
 
@@ -1073,6 +1092,13 @@ impl TuiApp {
             };
         }
 
+        if self.picks_next_model() {
+            return self.handle_next_model_key(key);
+        }
+        if self.chooses_for_a_runner() {
+            return self.handle_runner_view_key(key);
+        }
+
         // Command palette (`:` / `Ctrl+K`) and `?` contextual keymap overlays intercept first.
         if self.palette.open {
             return self.handle_palette_key(key);
@@ -1188,6 +1214,8 @@ impl TuiApp {
             || self.editing_settings
             || self.knowledge.searching
             || self.new_run_takes_keys()
+            || self.picks_next_model()
+            || self.chooses_for_a_runner()
             || (self.screen == ScreenId::Migrations && self.migrations.confirm.is_some())
             || (self.screen == ScreenId::EditorDiagnostics
                 && self
@@ -1215,7 +1243,10 @@ impl TuiApp {
             self.show_help = false;
             return true;
         }
-        if self.lifecycle_confirm.take().is_some() {
+        if self.lifecycle_confirm.take().is_some()
+            || self.close_next_model()
+            || self.close_runner_view()
+        {
             return true;
         }
         if self.migrations.confirm.take().is_some() {
@@ -1944,18 +1975,7 @@ impl TuiApp {
             KeyCode::Char('!') if self.session_control(Method::SessionInterrupt) => {
                 self.session_action(true)
             }
-            KeyCode::Char('o') => {
-                let ids = self.available_runner_overrides();
-                self.runner_override = match (&self.runner_override, ids.is_empty()) {
-                    (_, true) => None,
-                    (None, false) => ids.first().cloned(),
-                    (Some(cur), false) => ids
-                        .iter()
-                        .position(|id| id == cur)
-                        .and_then(|idx| ids.get(idx + 1).cloned()),
-                };
-                UpdateOutcome::handled(Vec::new())
-            }
+            KeyCode::Char('o') => self.open_next_model(),
             KeyCode::Char('u') => self.confirm_run_control(run, false),
             KeyCode::Char('C') => self.correct_run(&run),
             KeyCode::Char('g') => {
@@ -2167,6 +2187,7 @@ impl TuiApp {
                 }
                 UpdateOutcome::handled(Vec::new())
             }
+            KeyCode::Char('o') if key.modifiers.is_empty() => self.open_next_model(),
             KeyCode::Char('m') if self.session_control(Method::SessionSteer) => {
                 self.session_action(false)
             }
@@ -2297,6 +2318,7 @@ impl TuiApp {
             .as_ref()
             .is_some_and(|pr| self.can_answer(&pr.decision));
         let can_note = can_decide && self.can(Method::DecisionNote);
+        let next_pick = self.next_pick();
 
         let Some(pr) = &mut self.plan_review else {
             self.screen = ScreenId::RunMap;
@@ -2433,10 +2455,17 @@ impl TuiApp {
                     UpdateOutcome::handled(Vec::new())
                 }
                 KeyCode::Enter => {
-                    let effects = pr
+                    let mut effects: Vec<Effect> = pr
                         .commit_confirm(is_repeat, terminal_focused, connected && can_decide)
                         .into_iter()
                         .collect();
+                    for effect in &mut effects {
+                        if let Effect::ResolveDecision { option, model, .. } = effect {
+                            *model = next_pick
+                                .clone()
+                                .filter(|_| option.as_str() == next_model::RETRY);
+                        }
+                    }
                     UpdateOutcome::handled(effects)
                 }
                 KeyCode::Down => {
@@ -2664,6 +2693,7 @@ impl TuiApp {
                 pr.begin_note();
                 UpdateOutcome::handled(Vec::new())
             }
+            KeyCode::Char('o') if key.modifiers.is_empty() => self.open_next_model(),
             KeyCode::Char(d @ ('1'..='9' | 'a' | 'x')) => {
                 let digit = if d.is_ascii_digit() {
                     usize::from(u8::try_from(d).unwrap_or(b'1') - b'0')
@@ -2878,8 +2908,7 @@ impl TuiApp {
                     ));
                     return UpdateOutcome::handled(Vec::new());
                 }
-                let cfg = self.config_state(scope);
-                if !cfg.loaded {
+                if !self.config_state(scope).loaded {
                     return UpdateOutcome::handled(vec![
                         self.fetch_effect_for_settings_scope(scope)
                     ]);
@@ -2890,6 +2919,14 @@ impl TuiApp {
                     );
                     return UpdateOutcome::handled(Vec::new());
                 }
+                let mut effects = match self.write_new_runner() {
+                    Ok(effects) => effects,
+                    Err(lacks) => {
+                        self.notice = Some(lacks);
+                        return UpdateOutcome::handled(Vec::new());
+                    }
+                };
+                let cfg = self.config_state(scope);
                 let source = if cfg.source.trim().is_empty() {
                     "version: 1\n".to_string()
                 } else {
@@ -2898,11 +2935,12 @@ impl TuiApp {
                 let expected_revision = cfg.revision.clone();
                 self.config_state_mut(scope).saving = true;
                 self.previous_screen_before_editor = ScreenId::Settings;
-                UpdateOutcome::handled(vec![Effect::CheckConfig {
+                effects.push(Effect::CheckConfig {
                     scope,
                     source,
                     expected_revision,
-                }])
+                });
+                UpdateOutcome::handled(effects)
             }
             KeyCode::Char('I') => {
                 if self.settings_scope != SettingsScope::Project {
@@ -2978,9 +3016,16 @@ impl TuiApp {
     /// Applies one daemon [`News`] response or live push event, returning any follow-up effects.
     pub fn apply_news(&mut self, news: News) -> Vec<Effect> {
         let from = self.screen;
-        let effects = self.take_news(news);
+        let mut effects = self.take_news(news);
         self.leave_screen(from);
+        effects.extend(self.follow_display());
         effects
+    }
+
+    /// Asks for what the screen on display shows now and it did not a step or an answer ago.
+    fn follow_display(&mut self) -> Vec<Effect> {
+        let session = self.follow_stopped_session();
+        session.into_iter().chain(self.follow_runners()).collect()
     }
 
     fn take_news(&mut self, news: News) -> Vec<Effect> {
@@ -3146,24 +3191,16 @@ impl TuiApp {
                 self.migrations.error = Some(err.clone());
                 self.last_error = Some(err);
             }
-            News::ProviderModelsLoaded(catalogs) => {
-                self.provider_models_loaded = true;
-                self.provider_models_error = None;
-                self.provider_models = catalogs;
-                let total = self.provider_ids().len();
-                if total == 0 {
-                    self.selected_provider = 0;
-                } else {
-                    self.selected_provider = self.selected_provider.min(total - 1);
-                }
+            News::ProviderModelsLoaded { refresh, lists } => {
+                effects.extend(self.take_model_lists(refresh, &lists));
             }
-            News::ProviderModelsFailed(err) => {
-                if !(err.code == ErrorCode::Unavailable
-                    && err.rule.as_deref() == Some("migration_required"))
-                {
-                    self.provider_models_loaded = true;
-                    self.provider_models_error = Some(err.fix.clone());
-                    self.last_error = Some(err);
+            News::ProviderModelsFailed { refresh, error } => {
+                self.model_lists_failed(refresh);
+                let migrates = error.code == ErrorCode::Unavailable
+                    && error.rule.as_deref() == Some("migration_required");
+                if !migrates {
+                    self.model_lists_error = Some(error.fix.clone());
+                    self.last_error = Some(error);
                 }
             }
             News::ProviderProbed { provider, result } => {
@@ -3938,12 +3975,15 @@ impl TuiApp {
             }
             News::ProvidersLoaded(providers) => {
                 self.providers = providers;
-                let total = self.provider_ids().len();
-                if total == 0 {
-                    self.selected_provider = 0;
-                } else {
-                    self.selected_provider = self.selected_provider.min(total - 1);
+                if let Some(on) = &mut self.going_on {
+                    on.next.providers_read(&self.providers);
                 }
+                for cfg in [&mut self.person_config, &mut self.project_config] {
+                    let runners = &mut cfg.fields.runners.settings;
+                    runners.providers_read(&self.providers);
+                }
+                let last = self.provider_ids().len().saturating_sub(1);
+                self.selected_provider = self.selected_provider.min(last);
             }
             News::MergeQueueLoaded(mq) => {
                 self.merge_queue = Some(mq);
@@ -4736,7 +4776,7 @@ impl TuiApp {
                 vec![Effect::ListKnowledgeSources, Effect::ListLearningProposals]
             }
             ScreenId::Packs => self.list_packs_effects(),
-            ScreenId::Providers => vec![Effect::GetProviderStatus, Effect::GetProviderModels],
+            ScreenId::Providers => self.read_providers(),
             ScreenId::Daemon | ScreenId::Migrations => {
                 vec![Effect::GetDaemonStatus, Effect::LoadMigrationPlan]
             }
@@ -4781,16 +4821,17 @@ impl TuiApp {
         }])
     }
 
-    fn workspace_refresh_effects(&self) -> Vec<Effect> {
-        vec![
+    fn workspace_refresh_effects(&mut self) -> Vec<Effect> {
+        let mut effects = vec![
             Effect::ListRuns { all: true },
             Effect::GetProject { project: None },
             Effect::ListWorkflows { project: None },
             Effect::GetProviderStatus,
-            Effect::GetProviderModels,
             Effect::GetMergeQueueStatus,
             Effect::ListInitiatives,
-        ]
+        ];
+        effects.extend(self.model_lists_wanted());
+        effects
     }
 
     /// Whether something over the screen takes the keys, so the text cursor is not the screen's.
@@ -4866,17 +4907,20 @@ impl TuiApp {
         let (action, detail, effect) = match (stop, run.status) {
             (true, RunStatus::Running | RunStatus::Waiting) => (
                 "Stop",
-                "End this attempt and keep its history.",
+                "End this attempt and keep its history.".to_string(),
                 Effect::StopRun {
                     run_id: run.id.clone(),
                 },
             ),
             (false, RunStatus::Stopped) => (
-                "Resume",
-                "Continue this run on the same base.",
+                self.go_on_word(&run),
+                match self.goes_on_with() {
+                    Some(model) => format!("Continue this run on the same base with {model}."),
+                    None => "Continue this run on the same base.".to_string(),
+                },
                 Effect::ResumeRun {
                     run_id: run.id.clone(),
-                    runner: self.runner_override.clone(),
+                    model: self.next_pick(),
                 },
             ),
             _ => {
@@ -4930,48 +4974,6 @@ impl TuiApp {
                 }
             }
         }
-    }
-
-    fn available_runner_overrides(&self) -> Vec<String> {
-        let mut names = Vec::new();
-        for src in [&self.project_config.source, &self.person_config.source] {
-            let mut in_runners = false;
-            let mut runner_indent: Option<usize> = None;
-            for raw in src.lines() {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    continue;
-                }
-                let indent = raw.len().saturating_sub(raw.trim_start().len());
-                if indent == 0 {
-                    in_runners = trimmed == "runners:" || trimmed.starts_with("runners: ");
-                    runner_indent = None;
-                    continue;
-                }
-                if !in_runners {
-                    continue;
-                }
-                let target_indent = *runner_indent.get_or_insert(indent);
-                if indent == target_indent {
-                    if let Some((key, _)) = trimmed.split_once(':') {
-                        let candidate = key.trim().trim_matches(['"', '\'']);
-                        if RunnerName::parse(candidate).is_ok()
-                            && !names.iter().any(|n| n == candidate)
-                        {
-                            names.push(candidate.to_string());
-                        }
-                    }
-                }
-            }
-        }
-        if names.is_empty() {
-            for p in &self.providers {
-                if RunnerName::parse(&p.id).is_ok() && !names.contains(&p.id) {
-                    names.push(p.id.clone());
-                }
-            }
-        }
-        names
     }
 
     fn navigate_to_settings(&mut self) {
@@ -5319,7 +5321,7 @@ impl TuiApp {
                         Effect::LoadMigrationPlan,
                     ]);
                 }
-                UpdateOutcome::handled(vec![Effect::GetProviderStatus, Effect::GetProviderModels])
+                UpdateOutcome::handled(self.read_providers())
             }
             '8' => {
                 self.screen = ScreenId::Daemon;
@@ -5874,7 +5876,8 @@ impl TuiApp {
                         Effect::LoadMigrationPlan,
                     ]);
                 }
-                let mut effs = vec![Effect::GetProviderStatus, Effect::GetProviderModels];
+                let mut effs = vec![Effect::GetProviderStatus];
+                effs.extend(self.look_for_new_models());
                 if self.connection.resyncing || !self.connection.connected {
                     effs.push(Effect::ListRuns { all: true });
                 }
@@ -6376,6 +6379,7 @@ pub fn seeded_app() -> TuiApp {
         revision: 4,
         workflow: "fragua".into(),
         project: None,
+        stopped_on: None,
         status: RunStatus::Waiting,
         stop_reason: None,
         outcome: None,
@@ -6388,6 +6392,7 @@ pub fn seeded_app() -> TuiApp {
             nodes: vec![
                 NodeRouteView {
                     review_roles: Default::default(),
+                    seats: Vec::new(),
                     path: NodePath::parse("plan").unwrap_or_else(|_| NodePath::example()),
                     kind: "agent".into(),
                     in_walk: true,
@@ -6398,6 +6403,7 @@ pub fn seeded_app() -> TuiApp {
                 },
                 NodeRouteView {
                     review_roles: Default::default(),
+                    seats: Vec::new(),
                     path: NodePath::parse("approve-plan").unwrap_or_else(|_| NodePath::example()),
                     kind: "gate".into(),
                     in_walk: true,
@@ -6408,6 +6414,7 @@ pub fn seeded_app() -> TuiApp {
                 },
                 NodeRouteView {
                     review_roles: Default::default(),
+                    seats: Vec::new(),
                     path: NodePath::parse("implement").unwrap_or_else(|_| NodePath::example()),
                     kind: "tasks".into(),
                     in_walk: true,
@@ -6459,6 +6466,7 @@ pub fn seeded_app() -> TuiApp {
         revision: 3,
         workflow: "bugfix-repro".into(),
         project: None,
+        stopped_on: None,
         status: RunStatus::Running,
         stop_reason: None,
         outcome: None,
@@ -6470,6 +6478,7 @@ pub fn seeded_app() -> TuiApp {
             stops: Vec::new(),
             nodes: vec![NodeRouteView {
                 review_roles: Default::default(),
+                seats: Vec::new(),
                 path: NodePath::parse("reproduce").unwrap_or_else(|_| NodePath::example()),
                 kind: "agent".into(),
                 in_walk: true,
@@ -6500,6 +6509,7 @@ pub fn seeded_app() -> TuiApp {
         revision: 2,
         workflow: "test-coverage".into(),
         project: None,
+        stopped_on: None,
         status: RunStatus::Stopped,
         stop_reason: Some(yunta_domain::event::StopReason::Person),
         outcome: None,
@@ -6668,6 +6678,7 @@ mod decision_receipt_tests {
                 run: receipt,
                 rebound: Vec::new(),
                 granted: None,
+                picked: None,
             },
         });
         assert_eq!(app.active_run.as_ref(), Some(&latest));
@@ -6697,6 +6708,7 @@ mod decision_receipt_tests {
                 run: answer,
                 rebound: Vec::new(),
                 granted: None,
+                picked: None,
             },
         });
         assert_eq!(app.active_run.as_ref(), Some(&latest));
@@ -6708,6 +6720,7 @@ mod decision_receipt_tests {
                 run: latest,
                 rebound: Vec::new(),
                 granted: None,
+                picked: None,
             },
         });
         assert_eq!(app.active_run.as_ref(), Some(&other));
@@ -6729,6 +6742,7 @@ mod decision_receipt_tests {
                 run: receipt,
                 rebound: Vec::new(),
                 granted: None,
+                picked: None,
             },
         });
         assert_eq!(app.screen, ScreenId::PlanReview);
@@ -6756,7 +6770,11 @@ mod voice_tests {
                 accounting: None,
                 runner: "test".into(),
                 provider: "test".into(),
+                cli: None,
                 model: "test".into(),
+                model_name: "Test".into(),
+                effort: None,
+                took_over: None,
                 backend: yunta_domain::launch::SandboxBackend::External,
             })
             .collect();
@@ -7268,6 +7286,7 @@ mod voice_tests {
                 run: delayed_run,
                 rebound: Vec::new(),
                 granted: None,
+                picked: None,
             },
         });
         assert_eq!(

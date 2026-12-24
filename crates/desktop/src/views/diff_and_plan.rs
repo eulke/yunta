@@ -39,12 +39,14 @@ use yunta_render::plan::{option_label, runner_change_line};
 use super::components::{heading, plural, run_identity, stage_name, stages, Icon};
 use crate::actions::PRIMARY_MOD_LABEL;
 use crate::connection::DaemonConnection;
+use crate::next_model::StoppedPlace;
 use crate::syntax::{
     build_diff_rows_from_decision_lines, highlight_lines, to_split_rows, DiffLineKind, DiffRow,
     LanguageId, SplitDiffCell, SplitDiffRow, SyntaxSpan,
 };
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::confirmation::ConfirmationSheet;
+use crate::views::going_on::GoingOnView;
 use crate::views::render_operation_inputs_card;
 use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::workspace::{
@@ -174,6 +176,8 @@ pub struct PlanReviewView {
     focus: FocusHandle,
     diff_scroll: UniformListScrollHandle,
     note_input: Entity<TextInput>,
+    /// Another model for the session a decision is about, once a decision shows one.
+    going_on: Option<Entity<GoingOnView>>,
     question_inputs: BTreeMap<(RunId, DecisionId, String), Entity<TextInput>>,
     active_place: PlanPlace,
     last_store_place: PlanPlace,
@@ -297,6 +301,7 @@ impl PlanReviewView {
             focus: cx.focus_handle(),
             diff_scroll: UniformListScrollHandle::new(),
             note_input,
+            going_on: None,
             question_inputs: BTreeMap::new(),
             active_place: initial_place,
             last_store_place: initial_place,
@@ -466,7 +471,37 @@ impl PlanReviewView {
             .collect()
     }
 
+    /// How to go on with another model from the session `decision` is about.
+    fn going_on(
+        &mut self,
+        decision: &DecisionId,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<GoingOnView>> {
+        let loaded = self.store.read(cx).loaded_decisions.get(decision);
+        loaded?.stopped_on.as_ref()?;
+        let view = self.going_on.get_or_insert_with(|| {
+            cx.new(|cx| {
+                GoingOnView::new(
+                    self.store.clone(),
+                    self.connection.clone(),
+                    self.confirmation.clone(),
+                    self.origin,
+                    window,
+                    cx,
+                )
+            })
+        });
+        let place = StoppedPlace::Decision(decision.clone());
+        view.update(cx, |view, cx| view.show(place, cx));
+        view.read(cx).offers(cx).then(|| view.clone())
+    }
+
     fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        let going_on = self.going_on.as_ref();
+        if going_on.is_some_and(|view| view.read(cx).is_picking(cx)) {
+            return true;
+        }
         if self.note_input.read(cx).focus_handle(cx).is_focused(window) {
             return true;
         }
@@ -994,6 +1029,7 @@ impl Render for PlanReviewView {
             self.ensure_diff_cache(f, &dec, store_ref);
         }
 
+        let going_on = self.going_on(&decision_id, window, cx);
         let s = self.store.read(cx);
         let width = super::components::pane_width(s, self.origin, window) / theme.zoom;
         let compact = width < 680. || f32::from(window.viewport_size().height) / theme.zoom < 560.;
@@ -1335,7 +1371,7 @@ impl Render for PlanReviewView {
                 );
             }
         }
-        actions = actions.child(status).child(menu_buttons);
+        actions = actions.child(status).child(menu_buttons).children(going_on);
         let evidence = div()
             .flex_1()
             .min_w_0()

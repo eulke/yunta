@@ -179,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_create_runner_command_and_extend_command_shorthand() {
+    fn settings_create_a_command_and_extend_command_shorthand() {
         let mut app = seeded_app();
         app.connected_role = Some(yunta_protocol::methods::Role::Admin);
         app.screen = ScreenId::Settings;
@@ -190,26 +190,17 @@ mod tests {
             revision: Some("rev".into()),
             req_id: 0,
         });
-        for (shortcut, name, value) in [('+', "writer", "codex"), ('c', "lint", "cargo clippy")] {
-            press_code(&mut app, KeyCode::Char(shortcut));
-            typed(&mut app, name);
-            press_code(&mut app, KeyCode::Enter);
-            typed(&mut app, value);
-            let effects = press_code(&mut app, KeyCode::Enter);
-            assert!(
-                matches!(effects.as_slice(), [Effect::PreviewSettings { .. }]),
-                "{:?}",
-                app.project_config.fields.error
-            );
-        }
-        press_code(&mut app, KeyCode::Home);
-        let named = assert_exact_grid_geometry(&mut app, 60, 24, &TuiTheme::plain_unicode());
+        press_code(&mut app, KeyCode::Char('c'));
+        typed(&mut app, "lint");
+        press_code(&mut app, KeyCode::Enter);
+        typed(&mut app, "cargo clippy");
+        let effects = press_code(&mut app, KeyCode::Enter);
         assert!(
-            named
-                .lines()
-                .any(|line| line.contains("Model") && line.contains("Automatic")),
-            "{named}"
+            matches!(effects.as_slice(), [Effect::PreviewSettings { .. }]),
+            "{:?}",
+            app.project_config.fields.error
         );
+        press_code(&mut app, KeyCode::Home);
         let path = ["commands", "test", "repeatable"];
         for _ in 0..30 {
             if app.project_config.fields.selected().unwrap().path == path {
@@ -222,7 +213,6 @@ mod tests {
         press_code(&mut app, KeyCode::Right);
         press_code(&mut app, KeyCode::Enter);
         let values = &app.project_config.fields.form.as_ref().unwrap().values;
-        assert_eq!(values["runners"]["writer"]["provider"], "codex");
         assert_eq!(values["commands"]["lint"]["cmd"], "cargo clippy");
         assert_eq!(values["commands"]["test"]["cmd"], "cargo test");
         assert_eq!(values["commands"]["test"]["repeatable"], true);
@@ -588,6 +578,15 @@ mod tests {
                 txt.is_ascii(),
                 "ASCII fallback on {screen:?} must emit only ASCII characters; found non-ASCII in:\n{txt}"
             );
+        }
+
+        let mut failed = reviewing_its_run(live_change_view("failure"));
+        failed.active_run = Some(failed.runs[0].clone());
+        for screen in [ScreenId::PlanReview, ScreenId::Runs, ScreenId::Settings] {
+            failed.screen = screen;
+            failed.notice = Some("Draft updated · w saves this layer.".into());
+            let txt = assert_exact_grid_geometry(&mut failed, 80, 24, &ascii_theme);
+            assert!(txt.is_ascii(), "{screen:?} with a notice:\n{txt}");
         }
     }
 
@@ -2647,122 +2646,122 @@ nodes:
         assert!(app.migrations.confirm.is_none());
     }
 
+    /// Reached by: `crates/render/src/views.rs`, `crates/testkit/data/model_picker_script.json`
+    #[cfg(unix)]
     #[test]
-    fn providers_view_renders_live_observed_rolling_aliases_and_unavailable_catalogs_at_all_sizes()
-    {
-        use yunta_protocol::views::{
-            ModelDiscoverySource, ProviderModelCatalogView, ProviderStatusView,
+    fn providers_says_each_list_by_family_and_why_there_is_none() {
+        use yunta_domain::model::{ModelFamily, ModelRule};
+        use yunta_protocol::methods::ModelRefresh;
+        use yunta_protocol::views::RunnerModelView;
+        use yunta_testkit::model_picker::{CaseLists, ListChange, ModelPickerScript};
+
+        let script = ModelPickerScript::load().expect("the model picker script parses");
+        let not_installed = yunta_protocol::views::LaunchIssueView {
+            code: "provider_binary_not_found".into(),
+            message: "`codex` is not on `PATH`".into(),
+            fix: "install the CLI".into(),
+        };
+        let mut statuses = script.statuses(&[("codex".to_string(), not_installed)].into());
+        let latest = RunnerModelView {
+            rule: ModelRule::Latest {
+                family: ModelFamily {
+                    id: "opus".into(),
+                    name: "Opus".into(),
+                },
+            },
+            label: "Latest Opus".into(),
+            today: None,
+            newer: None,
+            from_starter: false,
+        };
+        statuses[0].runner_models = [("builder".to_string(), latest)].into();
+        let changes = CaseLists {
+            changes: [
+                (
+                    "claude".to_string(),
+                    ListChange {
+                        refused: Some(vec!["claude-sonnet-5-6".into()]),
+                        ran_out_ms_ago: Some(20 * 60 * 1000),
+                        ..ListChange::default()
+                    },
+                ),
+                (
+                    "codex".to_string(),
+                    ListChange {
+                        missing: true,
+                        note: Some("Codex did not answer in time.".into()),
+                        ..ListChange::default()
+                    },
+                ),
+            ]
+            .into(),
+            ..CaseLists::default()
         };
 
-        let uni = TuiTheme::plain_unicode();
-        let asc = TuiTheme::plain_ascii();
-
         let mut app = seeded_app();
-        app.handle_key(KeyEvent::plain(KeyCode::Char('7')), false);
-        assert_eq!(app.screen, ScreenId::Providers);
+        app.now = script.now;
+        let asked = app.handle_key(KeyEvent::plain(KeyCode::Char('7')), false);
+        let never = Effect::GetProviderModels {
+            refresh: ModelRefresh::Never,
+        };
+        assert!(asked.effects.contains(&never), "{:?}", asked.effects);
+        let _ = app.apply_news(News::ProvidersLoaded(statuses));
+        let lists = script.listed(&changes, &Default::default());
+        let listed = |app: &mut TuiApp, refresh| {
+            app.apply_news(News::ProviderModelsLoaded {
+                refresh,
+                lists: lists.clone(),
+            })
+        };
+        let next = listed(&mut app, ModelRefresh::Never);
+        let when_old = Effect::GetProviderModels {
+            refresh: ModelRefresh::WhenOld,
+        };
+        assert_eq!(next, [when_old]);
+        assert_eq!(listed(&mut app, ModelRefresh::WhenOld), []);
 
-        let _ = app.apply_news(News::ProvidersLoaded(vec![
-            ProviderStatusView {
-                id: "codex".into(),
-                binary: "codex".into(),
-                available: true,
-                hosts: vec!["api.openai.com".into()],
-                loopback_ipc: false,
-                runner_models: Default::default(),
-                gateway: None,
-                issues: Vec::new(),
-            },
-            ProviderStatusView {
-                id: "acp".into(),
-                binary: "agy".into(),
-                available: true,
-                hosts: Vec::new(),
-                loopback_ipc: true,
-                runner_models: Default::default(),
-                gateway: None,
-                issues: Vec::new(),
-            },
-            ProviderStatusView {
-                id: "claude".into(),
-                binary: "claude".into(),
-                available: true,
-                hosts: vec!["api.anthropic.com".into()],
-                loopback_ipc: false,
-                runner_models: Default::default(),
-                gateway: None,
-                issues: Vec::new(),
-            },
-            ProviderStatusView {
-                id: "custom".into(),
-                binary: "custom-cli".into(),
-                available: false,
-                hosts: Vec::new(),
-                loopback_ipc: false,
-                runner_models: Default::default(),
-                gateway: None,
-                issues: Vec::new(),
-            },
-        ]));
-        let _ = app.apply_news(News::ProviderModelsLoaded(vec![
-            ProviderModelCatalogView {
-                provider: "codex".into(),
-                source: ModelDiscoverySource::Live,
-                supports_auto: true,
-                default_model: Some("codex-default".into()),
-                models: vec!["codex-default".into(), "codex-mini".into()],
-                note: Some("Discovered inside confined read-only probe.".into()),
-            },
-            ProviderModelCatalogView {
-                provider: "acp".into(),
-                source: ModelDiscoverySource::Observed,
-                supports_auto: true,
-                default_model: Some("acp-observed-model".into()),
-                models: vec!["acp-observed-model".into()],
-                note: Some("Passively observed from completed sessions.".into()),
-            },
-            ProviderModelCatalogView {
-                provider: "claude".into(),
-                source: ModelDiscoverySource::RollingAliases,
-                supports_auto: true,
-                default_model: Some("sonnet".into()),
-                models: vec!["sonnet".into(), "opus".into(), "haiku".into()],
-                note: Some("Rolling CLI aliases resolve to current models.".into()),
-            },
-            ProviderModelCatalogView {
-                provider: "custom".into(),
-                source: ModelDiscoverySource::Unavailable,
-                supports_auto: false,
-                default_model: None,
-                models: Vec::new(),
-                note: Some("Binary not found in PATH.".into()),
-            },
-        ]));
-
-        let expected = [
-            ("live", "Auto (provider default)", "codex-default"),
-            ("observed", "Auto (provider default)", "acp-observed-model"),
-            ("rolling_aliases", "Auto (provider default)", "sonnet"),
-            ("unavailable", "Explicit model required", "Binary not found"),
+        let expected: [&[&str]; 3] = [
+            &[
+                "Runs Opus 5.6 by default",
+                "Checked 2 min ago",
+                "Ran out of quota 20 min ago",
+                "Opus    5.6, 5.5",
+                "Sonnet  5.6 (not allowed)",
+                "builder: Latest Opus",
+            ],
+            &["Doesn't say its default", "Codex did not answer in time."],
+            &["Doesn't say its default", "Checked 2 hours ago"],
         ];
-
-        for (cols, rows) in [(60_u16, 24_u16), (80_u16, 24_u16), (120_u16, 35_u16)] {
+        for (cols, rows) in [(60_u16, 24_u16), (99_u16, 60_u16), (120_u16, 35_u16)] {
             app.selected_provider = 0;
-            for (idx, (src, mode, needle)) in expected.iter().enumerate() {
-                if idx > 0 {
-                    app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
+            for (at, needles) in expected.iter().enumerate() {
+                if at > 0 {
+                    press_code(&mut app, KeyCode::Char('j'));
                 }
-                let rendered = assert_exact_grid_geometry(&mut app, cols, rows, &uni);
-                assert!(
-                    rendered.contains(src) && rendered.contains(mode) && rendered.contains(needle),
-                    "Providers catalog #{idx} missing ({src}, {mode}, {needle}) at {cols}x{rows}:\n{rendered}"
-                );
-                let asc_rendered = assert_exact_grid_geometry(&mut app, cols, rows, &asc);
-                assert!(
-                    asc_rendered.is_ascii(),
-                    "Providers ASCII mode leaked non-ASCII at {cols}x{rows}"
-                );
+                // On a short terminal the rest of the list is a page away.
+                let mut painted = String::new();
+                for _ in 0..4 {
+                    let uni = TuiTheme::plain_unicode();
+                    painted += &assert_exact_grid_geometry(&mut app, cols, rows, &uni);
+                    press_code(&mut app, KeyCode::PageDown);
+                }
+                for needle in *needles {
+                    assert!(
+                        painted.contains(needle),
+                        "{needle:?} is not on the screen at {cols}x{rows}:\n{painted}"
+                    );
+                }
+                let ascii =
+                    assert_exact_grid_geometry(&mut app, cols, rows, &TuiTheme::plain_ascii());
+                assert!(ascii.is_ascii(), "{ascii}");
             }
         }
+
+        let looks = press_code(&mut app, KeyCode::Char('r'));
+        let now = Effect::GetProviderModels {
+            refresh: ModelRefresh::Now,
+        };
+        assert!(looks.contains(&now), "{looks:?}");
     }
 
     #[test]
@@ -3266,6 +3265,7 @@ nodes:
             operation_inputs: inputs,
             launch_issues: Vec::new(),
             config_drift: None,
+            stopped_on: None,
         };
 
         let mut app = seeded_app();
@@ -3351,6 +3351,8 @@ nodes:
         app.on_resize(160, 40);
         app.plan_review = Some(PlanReviewState::new(view, 4, app.viewport));
         app.screen = ScreenId::PlanReview;
+        // What arrives with it brings the session it stopped on display.
+        let _ = app.apply_news(News::ProvidersLoaded(app.providers.clone()));
         app
     }
 
@@ -3431,7 +3433,6 @@ nodes:
                 .position(|row| row.contains(needle))
                 .unwrap_or_else(|| panic!("{needle:?} is not on the screen:\n{text}"))
         };
-        assert!(row_of(&failure.question) < row_of(&drift.heading));
         assert!(row_of(&drift.heading) < row_of("1. retry as it was"));
         assert!(text.contains("2. apply the new runner from here"));
         assert!(
@@ -3452,6 +3453,46 @@ nodes:
         );
     }
 
+    /// A failed step says its question once: the header has the first line of it, and the page
+    /// starts with the rest and the model the retry goes on with. While the run is on display the
+    /// header says the run, so the page has the whole question.
+    #[test]
+    fn a_failed_step_says_its_question_once_and_first() {
+        let failure = live_change_view("failure");
+        let mut asked = failure.question.lines();
+        let (happened, ask) = (asked.next().unwrap(), asked.next().unwrap());
+        assert_eq!(asked.next(), None);
+        for run_is_open in [false, true] {
+            let mut app = if run_is_open {
+                let mut app = reviewing_its_run(failure.clone());
+                app.active_run = Some(app.runs[0].clone());
+                app
+            } else {
+                reviewing(failure.clone())
+            };
+            let text = paint(&mut app);
+            let rows: Vec<&str> = text.lines().collect();
+            let row_of = |words: &str| {
+                let at = rows.iter().enumerate();
+                let mut at = at.filter(|(_, row)| row.contains(words)).map(|(at, _)| at);
+                let first = at.next();
+                assert_eq!(at.next(), None, "{words:?} is there twice:\n{text}");
+                first.unwrap_or_else(|| panic!("{words:?} is not there:\n{text}"))
+            };
+            let page = row_of("failed step");
+            let expected: &[&str] = if run_is_open {
+                &[happened, ask, "Goes on with Opus 5.6 · High"]
+            } else {
+                assert!(row_of(happened) < page, "the header says it:\n{text}");
+                &[ask, "Goes on with Opus 5.6 · High"]
+            };
+            for (at, words) in expected.iter().enumerate() {
+                assert_eq!(row_of(words), page + 1 + at, "{words:?}:\n{text}");
+            }
+            assert!(row_of("Command output unavailable") > row_of("Goes on with"));
+        }
+    }
+
     /// The screen holds none of the engine's sentences: a heading, a sentence, a label, a
     /// proposal and a missing `from` it has never seen read as the view gives them.
     #[test]
@@ -3468,7 +3509,7 @@ nodes:
             "Zq heading no screen holds:",
             "Zq sentence no screen holds.",
             "2. zq label no screen holds",
-            "runners.builder  (not in this run) -> antigravity / gemini-4-neon",
+            "runners.builder  (not in this run) -> Gemini Neon on Antigravity",
         ] {
             assert!(
                 text.contains(words),
@@ -3668,6 +3709,7 @@ nodes:
                     run,
                     rebound,
                     granted,
+                    picked: None,
                 },
             });
             assert_eq!(app.screen, ScreenId::RunMap);
@@ -3688,18 +3730,18 @@ nodes:
 
         let edited_again = RunnerChangeView {
             runner: yunta_domain::id::RunnerName::parse("builder").unwrap(),
-            from: Some("claude / opus".into()),
-            to: "zq / a runner the decision never showed".into(),
+            from: Some("Latest Opus on Claude Code".into()),
+            to: "zq a model the decision never showed".into(),
         };
         let mut app = answer(&failure, '2', "rebind", vec![edited_again], None);
         let text = paint(&mut app);
         assert!(
             text.contains(
-                "applied runners.builder  claude / opus -> zq / a runner the decision never showed"
+                "applied runners.builder  Latest Opus on Claude Code -> zq a model the decision never showed"
             ),
             "{text}"
         );
-        assert!(!text.contains("antigravity / gemini-4-neon"), "{text}");
+        assert!(!text.contains("Gemini Neon on Antigravity"), "{text}");
 
         let cap = live_change_view("cap");
         let granted = live_change_lines("cap", "after_grant");
@@ -3792,17 +3834,18 @@ nodes:
             resolved: DecisionResolveResult {
                 run,
                 rebound: vec![
-                    runner_change("builder", Some("claude / opus"), "codex / gpt-5.3-codex"),
-                    runner_change("reviewer", None, "zq / zq-1"),
+                    runner_change("builder", Some("Latest Opus on Claude Code"), "zq on Codex"),
+                    runner_change("reviewer", None, "zq-1 on zq"),
                 ],
                 granted: Some("zq granted node sort 7m 30s more of wall time".into()),
+                picked: None,
             },
         });
         assert_eq!(app.screen, ScreenId::RunMap);
         let text = paint(&mut app);
         for line in [
-            "applied runners.builder  claude / opus -> codex / gpt-5.3-codex",
-            "applied runners.reviewer  (not in this run) -> zq / zq-1",
+            "applied runners.builder  Latest Opus on Claude Code -> zq on Codex",
+            "applied runners.reviewer  (not in this run) -> zq-1 on zq",
             "zq granted node sort 7m 30s more of wall time",
         ] {
             assert!(
@@ -3832,10 +3875,11 @@ nodes:
                     run,
                     rebound: (1..=runners)
                         .map(|n| {
-                            runner_change(&format!("seat{n}"), Some("claude / opus"), "zq / zq-1")
+                            runner_change(&format!("seat{n}"), Some("Latest Opus"), "zq-1 on zq")
                         })
                         .collect(),
                     granted: None,
+                    picked: None,
                 },
             });
             render_app_to_text(&mut app, 60, 24, &TuiTheme::plain_unicode())
@@ -3843,7 +3887,7 @@ nodes:
 
         let fits = screen_after_applying(7);
         for n in 1..=7 {
-            let row = format!("applied runners.seat{n}  claude / opus -> zq / zq-1");
+            let row = format!("applied runners.seat{n}  Latest Opus -> zq-1 on zq");
             assert!(fits.contains(&row), "{row:?} is not on the screen:\n{fits}");
         }
 
@@ -3874,7 +3918,7 @@ nodes:
             resolved_option(&confirm_after_reading(&mut app)).0,
             "rebind"
         );
-        let words = "zq runners.builder names claude / opus again, so there is nothing to rebind";
+        let words = "zq runners.builder names Latest Opus again, so there is nothing to rebind";
         let follow = app.apply_news(News::DecisionResolveFailed {
             run_id: failure.run.clone(),
             decision_id: failure.id.clone(),
@@ -3892,7 +3936,7 @@ nodes:
         assert!(armed(&app).is_none(), "the fresh view withholds rebind");
         let text = paint(&mut app);
         assert!(text.contains(words), "{text}");
-        assert!(!text.contains("claude / opus -> antigravity"), "{text}");
+        assert!(!text.contains("-> Gemini Neon on Antigravity"), "{text}");
         assert!(app
             .handle_key(KeyEvent::plain(KeyCode::Enter), false)
             .effects
@@ -4098,7 +4142,7 @@ nodes:
         stale.config_drift = None;
         stale.menu[1].offered = false;
         stale.menu[1].not_offered_reason = Some("zq nothing to apply".into());
-        let drift_row = "runners.builder  claude / opus -> antigravity / gemini-4-neon";
+        let drift_row = "runners.builder  Latest Opus on Claude Code -> Gemini Neon on Antigravity";
         // Each read returns what the decision says when the daemon serves it: before the edit, or
         // after. Two reads in flight land newest first.
         let reads_in = |effects: Vec<Effect>, view: &yunta_protocol::views::DecisionView| {

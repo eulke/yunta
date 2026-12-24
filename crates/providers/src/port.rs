@@ -220,6 +220,9 @@ pub enum SessionFailureCause {
     QuotaExhausted { message: String },
     /// Credentials missing, expired, or rejected (`401`/`403`).
     RefusedAuthentication { message: String },
+    /// The provider does not run the model the session asked for: it does not exist, or the
+    /// account has no access to it.
+    RefusedModel { message: String },
     /// Malformed protocol frame or unexpected provider error.
     ProtocolError { message: String },
     /// Child process exited abnormally or was killed.
@@ -235,6 +238,21 @@ pub enum SessionFailureCause {
         used: u64,
         limit: u64,
     },
+}
+
+impl SessionFailureCause {
+    /// Whether the provider refused the account or the model. The session has no later turn: the
+    /// same request meets the same answer until something outside it changes.
+    #[must_use]
+    pub fn is_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::QuotaExhausted { .. }
+                | Self::Limit { .. }
+                | Self::RefusedAuthentication { .. }
+                | Self::RefusedModel { .. }
+        )
+    }
 }
 
 /// Terminal outcome of a closed session.
@@ -499,6 +517,12 @@ pub trait ProviderRuntime: Send + Sync {
 /// keeping account quota exhaustion distinct from transient rate limits.
 pub fn classify_provider_error(raw: &str) -> SessionFailureCause {
     let lower = raw.to_ascii_lowercase();
+    // First, because the refused model's own ID can hold the digits of a status below.
+    if lower.contains("model_not_found") || lower.contains("issue with the selected model") {
+        return SessionFailureCause::RefusedModel {
+            message: raw.to_string(),
+        };
+    }
     if lower.contains("insufficient_quota")
         || lower.contains("quota_exhausted")
         || lower.contains("quota exceeded")
@@ -635,6 +659,16 @@ mod tests {
             classify_provider_error("401 Unauthorized: invalid api key"),
             SessionFailureCause::RefusedAuthentication { .. }
         ));
+        for refusal in [
+            "There's an issue with the selected model (opus-0401). It may not exist or you may \
+             not have access to it.",
+            r#"{"error":{"code":"model_not_found","message":"No such model"}}"#,
+        ] {
+            assert!(matches!(
+                classify_provider_error(refusal),
+                SessionFailureCause::RefusedModel { .. }
+            ));
+        }
     }
 
     #[test]

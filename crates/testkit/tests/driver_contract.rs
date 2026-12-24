@@ -17,15 +17,19 @@ mod unix_driver_contract {
     use std::sync::{Arc, OnceLock};
 
     use tempfile::TempDir;
-    use yunta_domain::config::{Config, ConfigScope, LoadsPolicy, ProviderConfig, SecretSource};
+    use yunta_domain::config::{
+        Config, ConfigScope, KnownCli, LoadsPolicy, ProviderConfig, SecretSource,
+    };
     use yunta_domain::id::{ProviderId, SecretName};
     use yunta_domain::launch::SandboxBackend;
+    use yunta_domain::model::{Model, ProviderModels};
     use yunta_providers::declaration::{builtin_declarations, ProviderDeclaration, ProviderKind};
     use yunta_providers::driver_for_kind;
     use yunta_providers::launch::{
         check_provider, derive_launch, resolve_provider, LaunchSite, ProviderLaunch,
         ProviderRequest, ResolvedProvider, StateAccess,
     };
+    use yunta_providers::model_list::{list_models, NoList};
     use yunta_providers::port::{
         DefaultPolicyBroker, PermissionDecision, Session, SessionEnd, SessionEvent,
         SessionFailureCause, SessionSpec, StopReason, Turn,
@@ -38,7 +42,8 @@ mod unix_driver_contract {
     };
     use yunta_sandbox::host_paths::HostPaths;
     use yunta_sandbox::process::{sample_marked_processes, ProcessMark};
-    use yunta_testkit::script::{DoubleScript, TurnAction};
+    use yunta_testkit::models::DoubleModel;
+    use yunta_testkit::script::{list_refusal, DoubleScript, ModelListAnswer, TurnAction};
     use yunta_testkit::tool_server::TestToolServer;
 
     const ALL_KINDS: [ProviderKind; 3] =
@@ -2391,14 +2396,14 @@ done
                     ProviderKind::Codex => "gpt-5.4-codex",
                     ProviderKind::Acp => "gemini-3.0-pro",
                 };
-                let available = vec![expected_model.to_string(), "secondary-model".to_string()];
+                let available = [expected_model, "secondary-model"];
                 let script = DoubleScript {
                     session_id: format!("auto-effort-{}-{}", effort, kind.as_str()),
                     supports_load_session: true,
                     expect_no_model: true,
                     expect_effort: Some(effort.to_string()),
                     resolved_model: Some(expected_model.to_string()),
-                    available_models: available.clone(),
+                    models: available.map(|id| DoubleModel::new(id, id, &[])).to_vec(),
                     turns: vec![vec![TurnAction::Voice {
                         text: "auto-ok".to_string(),
                     }]],
@@ -2528,6 +2533,115 @@ done
         }
     }
 
+    /// An exact model and level reach every CLI as they are written, on a new session and on a
+    /// resumed one.
+    #[tokio::test]
+    async fn the_exact_model_and_effort_reach_every_cli() {
+        for kind in ALL_KINDS {
+            for resumed in [None, Some("conversation-1")] {
+                let h = Harness::new().await;
+                let script = DoubleScript {
+                    session_id: "conversation-1".to_string(),
+                    expect_resume_id: resumed.map(str::to_string),
+                    expect_model: Some("maker-model-9-1".to_string()),
+                    expect_effort: Some("high".to_string()),
+                    turns: vec![vec![TurnAction::Voice {
+                        text: "as asked".to_string(),
+                    }]],
+                    ..DoubleScript::default()
+                };
+                let mark = ProcessMark::new(
+                    &h.data_dir,
+                    &format!(
+                        "dc-exact-{}-{}-{}",
+                        kind.as_str(),
+                        resumed.is_some(),
+                        std::process::id()
+                    ),
+                );
+                let mut session = h
+                    .open_with_options(
+                        kind,
+                        &script,
+                        &mark,
+                        resumed.map(str::to_string),
+                        &[],
+                        &BTreeMap::new(),
+                        script.expect_model.clone(),
+                        script.expect_effort.clone(),
+                    )
+                    .await;
+                let turn = Turn {
+                    id: "exact".into(),
+                    prompt: "go".into(),
+                };
+                session.control.send(turn).await.unwrap();
+                let (_, stop, text) = collect_until_turn_end(&mut session.events).await;
+                assert_eq!(stop, StopReason::EndTurn, "{kind:?}, resumed {resumed:?}");
+                assert_eq!(text, "as asked", "{kind:?}, resumed {resumed:?}");
+                session.control.close().await.unwrap();
+            }
+        }
+    }
+
+    /// A model the provider does not run ends the session with that cause, whatever the CLI calls
+    /// it, and an ACP agent does not go on with another of the models it lists.
+    #[tokio::test]
+    async fn a_refused_model_ends_the_session_as_one_across_all_drivers() {
+        for kind in ALL_KINDS {
+            let h = Harness::new().await;
+            let script = DoubleScript {
+                session_id: "refused".to_string(),
+                models: vec![DoubleModel::new("maker-model-9-1", "Model 9.1", &[])],
+                turns: vec![vec![TurnAction::RefuseModel]],
+                ..DoubleScript::default()
+            };
+            let mark = ProcessMark::new(
+                &h.data_dir,
+                &format!("dc-refused-{}-{}", kind.as_str(), std::process::id()),
+            );
+            let mut session = h
+                .open_with_options(
+                    kind,
+                    &script,
+                    &mark,
+                    None,
+                    &[],
+                    &BTreeMap::new(),
+                    Some("no-such-model".to_string()),
+                    None,
+                )
+                .await;
+            // best-effort: an agent that refused the model is gone, and its events say so.
+            let _ = session
+                .control
+                .send(Turn {
+                    id: "refused".into(),
+                    prompt: "go".into(),
+                })
+                .await;
+            let mut ends = Vec::new();
+            while let Some(event) = session.events.recv().await {
+                if let SessionEvent::Ended(end) = event {
+                    ends.push(end);
+                    break;
+                }
+            }
+            assert!(
+                matches!(
+                    ends.as_slice(),
+                    [SessionEnd::Failed(SessionFailureCause::RefusedModel { .. })]
+                ),
+                "{kind:?}: {ends:?}"
+            );
+            session.control.close().await.unwrap();
+            assert!(
+                sample_marked_processes(&mark).process_count == 0,
+                "{kind:?}"
+            );
+        }
+    }
+
     /// The box model discovery builds before the provider on the account `host_paths`: its home
     /// hidden but for `readable`, `unreadable` hidden inside what is readable, no network.
     fn discovery_box(
@@ -2581,28 +2695,34 @@ done
         }
     }
 
-    /// What model discovery asks of the Codex on `host_paths`'s `PATH`: the value resolves it
-    /// read-only under `loads: run`, on a key Yunta hands it as `providers.codex.secrets` does,
-    /// derives its launch into `conf` with `args` after the program, and `model/list` runs
-    /// through that launch.
-    async fn discover_codex(
+    /// Asks the `cli` on `host_paths`'s `PATH` for its models within `bound`, as the daemon does:
+    /// the value resolves it read-only under `loads: run`, with `args` after the program, and the
+    /// question runs through the launch derived into `conf`. Codex gets a key Yunta hands it, as
+    /// `providers.codex.secrets` does.
+    async fn ask_for_models(
+        cli: KnownCli,
         host_paths: &HostPaths,
         args: Vec<String>,
         mut conf: Confinement,
         root: &std::path::Path,
         process_mark: &ProcessMark,
-    ) -> yunta_providers::discovery::DiscoveredProviderModels {
-        let provider = ProviderId::parse("codex").unwrap();
-        let secret = SecretName::parse("DISCOVERY_KEY").unwrap();
-        let mut command = vec!["codex".to_string()];
+        bound: std::time::Duration,
+    ) -> Result<ProviderModels, NoList> {
+        let provider = ProviderId::parse(cli.profile().id).unwrap();
+        let secret = SecretName::parse("LISTING_KEY").unwrap();
+        let credential = cli.profile().credential_env.first();
+        let mut command = vec![cli.profile().binary.to_string()];
         command.extend(args);
         let pcfg = ProviderConfig {
-            cli: Some(yunta_domain::config::KnownCli::Codex),
+            cli: Some(cli),
             acp: Vec::new(),
             command,
             hosts: Vec::new(),
             env: BTreeMap::new(),
-            secrets: BTreeMap::from([("OPENAI_API_KEY".to_string(), secret.clone())]),
+            secrets: credential
+                .map(|name| ((*name).to_string(), secret.clone()))
+                .into_iter()
+                .collect(),
             gateway: None,
             loads: None,
             source_scope: Some(ConfigScope::Person),
@@ -2611,10 +2731,11 @@ done
         config
             .host
             .secrets
-            .insert(secret, SecretSource::Env("DISCOVERY_KEY".to_string()));
+            .insert(secret, SecretSource::Env("LISTING_KEY".to_string()));
         config.host.providers.insert(provider.clone(), pcfg);
-        conf.env
-            .insert("OPENAI_API_KEY".to_string(), "discovery-key".to_string());
+        if let Some(name) = credential {
+            conf.env.insert((*name).to_string(), "listing-key".into());
+        }
         let data_dir = root.join("data");
         let conversation_dir = root.join("conversation");
         std::fs::create_dir_all(&data_dir).unwrap();
@@ -2642,19 +2763,140 @@ done
             },
         )
         .unwrap();
-        yunta_providers::discovery::list_codex_models(
-            &launch,
-            process_mark,
-            &SecretRedactor::default(),
-        )
-        .await
+        let redactor = SecretRedactor::default();
+        list_models(cli, &launch, process_mark, &redactor, bound).await
+    }
+
+    /// Two minutes for a double that does answer. Not the bound a CLI gets: macOS assesses a
+    /// program just compiled on its first start, which can take longer than that alone.
+    const A_FIRST_START: std::time::Duration = std::time::Duration::from_secs(120);
+
+    /// Asks a double of `cli` that follows `script` for its models. A program of the CLI's name on
+    /// the account's `PATH` starts the double, because `agy models` drops a session's arguments.
+    async fn ask_double(
+        cli: KnownCli,
+        script: &DoubleScript,
+        bound: std::time::Duration,
+    ) -> Result<ProviderModels, NoList> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let bin = home.join(".local/bin");
+        let dir = tmp.path().join("scratch");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = tmp.path().join("script.json");
+        std::fs::write(&script_path, serde_json::to_string(script).unwrap()).unwrap();
+        let double = double_binary(cli.profile().kind);
+        let program = bin.join(cli.profile().binary);
+        let starts = format!(
+            "#!/bin/sh\nexec '{}' --script '{}' \"$@\"\n",
+            double.display(),
+            script_path.display()
+        );
+        std::fs::write(&program, starts).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let host_paths = HostPaths {
+            path_var: format!("{}:/usr/bin:/bin", bin.display()),
+            home: home.clone(),
+            system_root: home.join("system-root"),
+            administrator_uid: 0,
+        };
+        let mark = ProcessMark::new(tmp.path(), &format!("dc-list-{}", std::process::id()));
+        let readable = vec![script_path, double];
+        let conf = discovery_box(&host_paths, &dir, readable, Vec::new(), &mark);
+        let asked = ask_for_models(cli, &host_paths, Vec::new(), conf, &dir, &mark, bound).await;
+        assert!(
+            sample_marked_processes(&mark).process_count == 0,
+            "{cli:?} left a process behind"
+        );
+        asked
+    }
+
+    /// Every CLI offers the same three models, and each answer reads as what a person picks from:
+    /// the newest of each family first, with its levels, and what a session runs by default when
+    /// the CLI says it.
+    #[tokio::test]
+    async fn each_cli_lists_its_models_in_the_box_of_a_session() {
+        for &cli in KnownCli::ALL {
+            let (prefix, family) = match cli {
+                KnownCli::Claude => ("claude-", "opus"),
+                KnownCli::Codex => ("gpt-", "astra"),
+                KnownCli::Antigravity => ("gemini-", "neon"),
+            };
+            let id = |version: &str| match cli {
+                KnownCli::Claude => format!("{prefix}{family}-{version}"),
+                KnownCli::Codex | KnownCli::Antigravity => format!("{prefix}{version}-{family}"),
+            };
+            let models = vec![
+                DoubleModel::new(&id("9-1"), "Nine 9.1", &["low", "high"]).by_default(Some("high")),
+                DoubleModel::new(&id("9-2"), "Nine 9.2", &["low", "medium", "high"]).newest(),
+                DoubleModel::new(&id("9-0"), "Nine 9.0", &[]),
+            ];
+            let script = DoubleScript {
+                models,
+                ..DoubleScript::default()
+            };
+            let offered = ask_double(cli, &script, A_FIRST_START).await;
+            let offered = offered.unwrap_or_else(|why| panic!("{cli:?} gave no list: {why}"));
+
+            assert_eq!(offered.cli, Some(cli));
+            let read = |model: &Model| {
+                let name = model.name.clone();
+                (
+                    model.id.clone(),
+                    name,
+                    model.latest,
+                    model.efforts.clone().unwrap().join(" "),
+                )
+            };
+            assert_eq!(
+                offered.models.iter().map(read).collect::<Vec<_>>(),
+                [
+                    (id("9-2"), "Nine 9.2".into(), true, "low medium high".into()),
+                    (id("9-1"), "Nine 9.1".into(), false, "low high".into()),
+                    (id("9-0"), "Nine 9.0".into(), false, String::new()),
+                ],
+                "{cli:?}"
+            );
+            // Antigravity never says what a session runs by default.
+            let says = cli != KnownCli::Antigravity;
+            assert_eq!(offered.default_model, says.then(|| id("9-1")), "{cli:?}");
+            let default_effort = offered.models[1].default_effort.as_deref();
+            assert_eq!(default_effort, says.then_some("high"), "{cli:?}");
+        }
+    }
+
+    /// A CLI that refuses says why in its words, without the account it names. One that offers
+    /// nothing and one that never answers are not lists either, and none leaves a process.
+    #[tokio::test]
+    async fn a_cli_with_no_list_says_why_and_names_no_account() {
+        for &cli in KnownCli::ALL {
+            let answers = |model_list: ModelListAnswer| DoubleScript {
+                model_list,
+                ..DoubleScript::default()
+            };
+            let refused = ask_double(cli, &answers(ModelListAnswer::Refuses), A_FIRST_START).await;
+            let Err(NoList::Failed(why)) = refused else {
+                panic!("{cli:?} must refuse: {refused:?}");
+            };
+            assert!(list_refusal().contains('@') && !why.contains('@'), "{why}");
+            assert!(why.contains("log in again"), "{cli:?}: {why}");
+
+            let nothing = ask_double(cli, &answers(ModelListAnswer::Models), A_FIRST_START).await;
+            assert_eq!(nothing, Err(NoList::Empty), "{cli:?}");
+
+            // The bound is short because the double answers at no time, however long it is given.
+            let bound = std::time::Duration::from_millis(300);
+            let hung = ask_double(cli, &answers(ModelListAnswer::Hangs), bound).await;
+            assert_eq!(hung, Err(NoList::TooSlow), "{cli:?}");
+        }
     }
 
     #[tokio::test]
-    async fn confined_codex_model_list_discovery_honors_home_toolchain_config_toml_and_negative_cache(
-    ) {
+    async fn codex_lists_its_models_from_a_home_toolchain_and_reads_its_built_config() {
         use std::os::unix::fs::symlink;
-        use yunta_providers::discovery::{DiscoverySource, ModelDiscoveryCache};
 
         let tmp = TempDir::new().unwrap();
         let fake_home = tmp.path().join("home");
@@ -2689,8 +2931,10 @@ done
         let ok_script_path = script_dir.join("codex-list-ok.json");
         let ok_script = DoubleScript {
             session_id: "disc-1".to_string(),
-            resolved_model: Some("gpt-5.4-codex".to_string()),
-            available_models: vec!["gpt-5.4-codex".to_string(), "gpt-5.4-mini".to_string()],
+            models: vec![
+                DoubleModel::new("gpt-5.4-codex", "GPT-5.4-Codex", &[]).by_default(None),
+                DoubleModel::new("gpt-5.4-mini", "GPT-5.4-Mini", &[]),
+            ],
             expect_codex_config_readable: true,
             ..DoubleScript::default()
         };
@@ -2703,7 +2947,8 @@ done
         let ok_dir = tmp.path().join("disc-ok");
         std::fs::create_dir_all(&ok_dir).unwrap();
         let mark = ProcessMark::new(tmp.path(), &format!("dc-disc-ok-{}", std::process::id()));
-        let ok_catalog = discover_codex(
+        let offered = ask_for_models(
+            KnownCli::Codex,
             &host_paths,
             vec![
                 "--script".to_string(),
@@ -2718,95 +2963,22 @@ done
             ),
             &ok_dir,
             &mark,
+            A_FIRST_START,
         )
-        .await;
-        assert_eq!(
-            ok_catalog.source,
-            DiscoverySource::Live,
-            "confined Codex discovery must succeed via $HOME toolchain symlink and read its built home's config.toml: {ok_catalog:?}"
-        );
-        assert_eq!(ok_catalog.default_model.as_deref(), Some("gpt-5.4-codex"));
-        assert_eq!(
-            ok_catalog.models,
-            vec!["gpt-5.4-codex".to_string(), "gpt-5.4-mini".to_string()]
-        );
-
-        // Verify negative caching when `model/list` returns an error.
-        let fail_script_path = script_dir.join("codex-list-fail.json");
-        let fail_script = DoubleScript {
-            session_id: "disc-fail".to_string(),
-            model_list_fail: true,
-            ..DoubleScript::default()
-        };
-        std::fs::write(
-            &fail_script_path,
-            serde_json::to_string_pretty(&fail_script).unwrap(),
-        )
-        .unwrap();
-
-        let fail_dir = tmp.path().join("disc-fail");
-        std::fs::create_dir_all(&fail_dir).unwrap();
-        let fail_mark =
-            ProcessMark::new(tmp.path(), &format!("dc-disc-fail-{}", std::process::id()));
-        let fail_catalog = discover_codex(
-            &host_paths,
-            vec![
-                "--script".to_string(),
-                fail_script_path.to_string_lossy().into_owned(),
-            ],
-            discovery_box(
-                &host_paths,
-                &fail_dir,
-                vec![fail_script_path],
-                Vec::new(),
-                &fail_mark,
-            ),
-            &fail_dir,
-            &fail_mark,
-        )
-        .await;
-        assert_eq!(fail_catalog.source, DiscoverySource::Unavailable);
-        assert!(fail_catalog.note.is_some());
-        let cache = ModelDiscoveryCache::new();
-        let t0 = std::time::Instant::now();
-        let fp = yunta_providers::discovery::binary_fingerprint(
-            std::path::Path::new("codex"),
-            &host_paths.path_var,
-        );
-        assert!(fp.is_some());
-        cache.insert_live_at("codex", fp.clone(), fail_catalog.clone(), t0);
-        let cached = cache
-            .get_live_at(
-                "codex",
-                fp.as_ref(),
-                t0 + std::time::Duration::from_secs(
-                    yunta_providers::discovery::MODEL_DISCOVERY_NEG_CACHE_TTL_SECS - 1,
-                ),
-            )
-            .expect("failed Codex probe must be negative-cached within 30s TTL");
-        assert_eq!(cached.source, DiscoverySource::Unavailable);
-        assert!(
-            cache
-                .get_live_at(
-                    "codex",
-                    fp.as_ref(),
-                    t0 + std::time::Duration::from_secs(
-                        yunta_providers::discovery::MODEL_DISCOVERY_NEG_CACHE_TTL_SECS
-                    ),
-                )
-                .is_none(),
-            "negative cache entry must expire after 30s TTL"
-        );
-        assert!(
-            cache.get_live_at("codex", None, t0).is_none(),
-            "binary fingerprint mismatch must invalidate cached entry"
-        );
+        .await
+        .expect("Codex must start through the home toolchain's symlink and read its built home's config.toml");
+        assert_eq!(offered.default_model.as_deref(), Some("gpt-5.4-codex"));
+        let ids: Vec<&str> = offered
+            .models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect();
+        assert_eq!(ids, ["gpt-5.4-codex", "gpt-5.4-mini"]);
     }
 
     #[tokio::test]
     async fn confined_codex_discovery_executes_authentic_volta_shim_layout_inside_os_sandbox() {
         use std::os::unix::fs::{symlink, PermissionsExt as _};
-        use yunta_providers::discovery::DiscoverySource;
 
         let tmp = TempDir::new().unwrap();
         let fake_home = tmp.path().join("home");
@@ -2857,8 +3029,7 @@ exec "$target" "$@"
         let script_path = tmp.path().join("volta-codex.json");
         let script = DoubleScript {
             session_id: "volta-disc".to_string(),
-            resolved_model: Some("gpt-volta-auto".to_string()),
-            available_models: vec!["gpt-volta-auto".to_string()],
+            models: vec![DoubleModel::new("gpt-volta-auto", "Auto", &[]).by_default(None)],
             ..DoubleScript::default()
         };
         std::fs::write(&script_path, serde_json::to_string_pretty(&script).unwrap()).unwrap();
@@ -2872,7 +3043,8 @@ exec "$target" "$@"
         let dir = tmp.path().join("disc");
         std::fs::create_dir_all(&dir).unwrap();
         let mark = ProcessMark::new(tmp.path(), &format!("dc-disc-volta-{}", std::process::id()));
-        let catalog = discover_codex(
+        let offered = ask_for_models(
+            KnownCli::Codex,
             &host_paths,
             vec![
                 "--script".to_string(),
@@ -2887,21 +3059,17 @@ exec "$target" "$@"
             ),
             &dir,
             &mark,
+            A_FIRST_START,
         )
-        .await;
-        assert_eq!(
-            catalog.source,
-            DiscoverySource::Live,
-            "authentic Volta shim layout must resolve argv[0] and read ~/.volta/tools inside OS sandbox: {catalog:?}"
-        );
-        assert_eq!(catalog.default_model.as_deref(), Some("gpt-volta-auto"));
+        .await
+        .expect("authentic Volta shim layout must resolve argv[0] and read ~/.volta/tools inside OS sandbox");
+        assert_eq!(offered.default_model.as_deref(), Some("gpt-volta-auto"));
     }
 
     #[tokio::test]
     async fn confined_codex_discovery_runs_mise_shim_and_enforces_nested_read_deny_under_read_allow(
     ) {
         use std::os::unix::fs::{symlink, PermissionsExt as _};
-        use yunta_providers::discovery::DiscoverySource;
 
         let tmp = TempDir::new().unwrap();
         let fake_home = tmp.path().join("home");
@@ -2963,8 +3131,7 @@ exec "$target" "$@"
         let script_path = tmp.path().join("mise-codex.json");
         let script = DoubleScript {
             session_id: "mise-disc".to_string(),
-            resolved_model: Some("gpt-mise-auto".to_string()),
-            available_models: vec!["gpt-mise-auto".to_string()],
+            models: vec![DoubleModel::new("gpt-mise-auto", "Auto", &[]).by_default(None)],
             ..DoubleScript::default()
         };
         std::fs::write(&script_path, serde_json::to_string_pretty(&script).unwrap()).unwrap();
@@ -2978,7 +3145,8 @@ exec "$target" "$@"
         let dir = tmp.path().join("disc");
         std::fs::create_dir_all(&dir).unwrap();
         let mark = ProcessMark::new(tmp.path(), &format!("dc-disc-mise-{}", std::process::id()));
-        let catalog = discover_codex(
+        let offered = ask_for_models(
+            KnownCli::Codex,
             &host_paths,
             vec![
                 "--script".to_string(),
@@ -2993,14 +3161,11 @@ exec "$target" "$@"
             ),
             &dir,
             &mark,
+            A_FIRST_START,
         )
-        .await;
-        assert_eq!(
-            catalog.source,
-            DiscoverySource::Live,
-            "mise shim must read ~/.config/mise/config.toml and enforce nested read_deny inside OS sandbox: {catalog:?}"
-        );
-        assert_eq!(catalog.default_model.as_deref(), Some("gpt-mise-auto"));
+        .await
+        .expect("mise shim must read ~/.config/mise/config.toml and enforce nested read_deny inside OS sandbox");
+        assert_eq!(offered.default_model.as_deref(), Some("gpt-mise-auto"));
     }
 
     #[tokio::test]

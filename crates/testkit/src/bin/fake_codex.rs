@@ -5,7 +5,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use serde_json::{json, Value};
-use yunta_testkit::script::{find_script_arg, invoke_bridge_tool, load_script, TurnAction};
+use yunta_testkit::models::{codex_config, codex_model_list};
+use yunta_testkit::script::{
+    find_script_arg, hang, invoke_bridge_tool, list_refusal, load_script, ModelListAnswer,
+    TurnAction,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -74,16 +78,20 @@ fn main() -> ExitCode {
             }
             "model/list" => {
                 if let Some(req_id) = id {
-                    if script.model_list_fail {
-                        emit(
-                            &mut stdout,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "error": { "code": -32000, "message": "model/list failed by script" }
-                            }),
-                        );
-                        continue;
+                    match script.model_list {
+                        ModelListAnswer::Models => {}
+                        ModelListAnswer::Refuses => {
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": { "code": -32000, "message": list_refusal() }
+                                }),
+                            );
+                            continue;
+                        }
+                        ModelListAnswer::Hangs => hang(),
                     }
                     if script.expect_codex_config_readable {
                         let cfg_path = std::env::var("CODEX_HOME")
@@ -108,31 +116,38 @@ fn main() -> ExitCode {
                             continue;
                         }
                     }
-                    let data: Vec<Value> = script
-                        .available_models
-                        .iter()
-                        .map(|m| {
-                            let is_default = script
-                                .resolved_model
-                                .as_deref()
-                                .is_some_and(|d| d == m.as_str());
-                            json!({ "id": m, "isDefault": is_default })
-                        })
-                        .collect();
                     emit(
                         &mut stdout,
                         &json!({
                             "jsonrpc": "2.0",
                             "id": req_id,
-                            "result": {
-                                "data": data,
-                                "defaultModel": script.resolved_model,
-                            }
+                            "result": codex_model_list(&script.models),
+                        }),
+                    );
+                }
+            }
+            "config/read" => {
+                if let Some(req_id) = id {
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": codex_config(&script.models),
                         }),
                     );
                 }
             }
             "thread/start" => {
+                if let Some(expected) = &script.expect_model {
+                    let got = params.get("model").and_then(Value::as_str);
+                    if got != Some(expected.as_str()) {
+                        eprintln!(
+                            "fake-codex: expected thread/start model `{expected}`, got {got:?}"
+                        );
+                        return ExitCode::from(5);
+                    }
+                }
                 if script.expect_no_model && params.get("model").is_some() {
                     eprintln!(
                         "fake-codex: expected thread/start without `model`, got `{}`",
@@ -158,6 +173,15 @@ fn main() -> ExitCode {
                 }
             }
             "thread/resume" => {
+                if let Some(expected) = &script.expect_model {
+                    let got = params.get("model").and_then(Value::as_str);
+                    if got != Some(expected.as_str()) {
+                        eprintln!(
+                            "fake-codex: expected thread/resume model `{expected}`, got {got:?}"
+                        );
+                        return ExitCode::from(5);
+                    }
+                }
                 if script.expect_no_model && params.get("model").is_some() {
                     eprintln!(
                         "fake-codex: expected thread/resume without `model`, got `{}`",
@@ -241,6 +265,7 @@ fn main() -> ExitCode {
 
                 let mut interrupted = false;
                 let mut failed_msg: Option<String> = None;
+                let mut error_info = Value::Null;
 
                 for action in actions {
                     match action {
@@ -647,6 +672,10 @@ fn main() -> ExitCode {
                         TurnAction::FailTurn { message } => {
                             failed_msg = Some(message);
                         }
+                        TurnAction::RefuseModel => {
+                            failed_msg = Some("It is not a model you can use.".to_string());
+                            error_info = json!("modelNotFound");
+                        }
                         TurnAction::ExitWithCode { code, stderr } => {
                             if !stderr.is_empty() {
                                 eprintln!("{stderr}");
@@ -666,7 +695,7 @@ fn main() -> ExitCode {
                                 "turn": {
                                     "id": server_turn_id,
                                     "status": "failed",
-                                    "error": { "message": err_msg }
+                                    "error": { "message": err_msg, "codexErrorInfo": error_info }
                                 }
                             }
                         }),

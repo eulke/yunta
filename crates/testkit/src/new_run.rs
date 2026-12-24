@@ -11,7 +11,11 @@
 //! `*_sent` step takes the oldest one not yet taken, and a case ends with none left, so every
 //! request a case causes is one it states. A daemon step answers the newest request of its
 //! method, except [`Step::LateReport`]. The driver answers every other request the screen makes
-//! from [`NewRunScript`], the way the daemon would, and no step mentions them.
+//! from [`NewRunScript`], the way the daemon would, and no step mentions them. `provider.models`
+//! is one of those, answered at once, except in a case that says [`CaseLists::by_step`].
+//!
+//! A model goes by the words a person reads: its provider's name and its own. The screen paints at
+//! the moment [`NewRunScript::now`].
 //!
 //! A step a person does is what the person does, whether or not the screen takes it: while a
 //! `run.start` is in flight the screen holds still, and a case says so by doing the step and then
@@ -24,14 +28,18 @@
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
-use yunta_domain::config::LoadsPolicy;
-use yunta_domain::id::{GateId, OptionId, RunnerName};
+use yunta_domain::config::{KnownCli, LoadsPolicy};
+use yunta_domain::id::{GateId, OptionId, Timestamp};
+use yunta_domain::model::{ExactModel, ModelPick};
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::{PreflightMode, RunRequest};
+use yunta_protocol::methods::{ModelRefresh, PreflightMode, RunRequest};
 use yunta_protocol::views::{
-    ExecutionPlan, ExecutionRunner, ExecutionStep, LaunchIssueView, PreflightIssue,
-    PreflightReport, ProjectView, RunOutline, RunView, WorkflowSummaryView,
+    ExecutionPlan, ExecutionProvider, ExecutionRunner, ExecutionStep, LaunchIssueView,
+    PreflightIssue, PreflightReport, ProjectView, ProviderModelsView, RunOutline, RunView,
+    WorkflowSummaryView,
 };
+
+use crate::model_picker::{CaseLists, ListChange, ShownDock, ShownSection};
 
 /// The field name a step uses for the text of the run. Only the input the request fills has it
 /// for its own name.
@@ -46,8 +54,12 @@ const BASE_SHA: &str = "abc1234";
 pub struct NewRunScript {
     /// What `project.get` answers. Every request the screen sends names this project.
     pub project: ProjectView,
-    /// The models every report offers, all of which launch unless a [`Verdict`] says otherwise.
-    pub models: Vec<ExecutionRunner>,
+    /// The moment every case happens at.
+    pub now: Timestamp,
+    /// What `provider.models` answers, in the order the daemon gives the providers.
+    pub lists: Vec<ProviderModelsView>,
+    /// The runners the project declares, all of which launch unless a [`Verdict`] says otherwise.
+    pub runners: Vec<ExecutionRunner>,
     /// What `run.list` answers.
     pub recent_runs: Vec<RunView>,
     /// In the order `workflow.list` gives them; the first is the one a screen opens on.
@@ -72,6 +84,8 @@ pub struct ScriptWorkflow {
 pub struct ScriptCase {
     pub name: String,
     pub rule: String,
+    #[serde(default)]
+    pub lists: CaseLists,
     pub steps: Vec<Step>,
 }
 
@@ -103,12 +117,46 @@ pub enum Step {
     PickWorkflow {
         workflow: String,
     },
-    /// Picks `runner` for the step at `path`, or for all steps at once when it names none. No
-    /// runner is the workflow's default.
-    PickModel {
-        path: Option<String>,
-        runner: Option<String>,
+    /// Opens the model picker from its pill.
+    OpenModels {},
+    /// Goes into the models of the row that reads `row`, in the list of steps.
+    EnterModels {
+        row: String,
     },
+    /// Goes back from the models to the list of steps.
+    BackToSteps {},
+    /// Splits the row on screen into one for each of its steps.
+    ChooseByStep {},
+    BackToDefaults {},
+    /// Picks the row that reads `model` under `provider`.
+    PickModel {
+        provider: String,
+        model: String,
+    },
+    /// Steps to the next model of the list, as its arrow key does.
+    NextModel {},
+    PreviousModel {},
+    /// Makes the text of the search `text`.
+    SearchModels {
+        text: String,
+    },
+    /// Presses Enter in the search, which takes its first match and closes the picker.
+    EnterInSearch {},
+    /// Opens the older versions of `provider`, or closes them.
+    FoldOlder {
+        provider: String,
+    },
+    /// Takes the effort level that reads `level`.
+    TakeEffort {
+        level: String,
+    },
+    /// Steps to the next effort level, as its arrow key does.
+    RaiseEffort {},
+    LowerEffort {},
+    /// Takes the action beside the levels that gives the model's own back.
+    TakeOwnEffort {},
+    LookForModels {},
+    CloseModels {},
     /// Gives `gate` the answer with id `answer`, or takes it back when it names none.
     Decide {
         gate: String,
@@ -149,6 +197,12 @@ pub enum Step {
     RefuseStart(Verdict),
     /// Answers the newest `run.start` with the run it started.
     RunStarted {},
+    /// Answers the newest `provider.models` with [`NewRunScript::lists`], as the case changes them
+    /// and then as `changes` does.
+    ModelsListed {
+        #[serde(default)]
+        changes: BTreeMap<String, ListChange>,
+    },
 
     // What the screen sent and shows.
     /// The oldest request not yet taken is a `run.preflight` in readiness mode for exactly this.
@@ -159,6 +213,11 @@ pub enum Step {
     /// where it takes a `run.start`, so a screen that asks for the answer at the run's end fails
     /// every case that starts a run.
     StartSent(Sent),
+    /// The oldest `provider.models` not yet taken asks with `refresh`. Only in a case whose lists
+    /// come by step.
+    ModelsAsked {
+        refresh: ModelRefresh,
+    },
     /// Every request the screen sent is taken.
     NothingSent {},
     /// `field` shows `text`: its text, its default while the person has not set it, the value
@@ -195,6 +254,28 @@ pub enum Step {
     /// The pills, all of them and in order.
     PillsShow {
         pills: Vec<ShownPill>,
+    },
+    /// All of the model pill: what [`Self::PillsShow`] leaves out too.
+    ModelPillShows(ShownModelPill),
+    /// The model picker is open, or closed.
+    ModelsOpen {
+        open: bool,
+    },
+    /// The model picker lists the steps, with exactly this.
+    StepModelsShow(ShownStepModels),
+    /// The model picker lists the models of a row, with exactly this.
+    ModelsShow(ShownModels),
+    /// The one row picked in the models on screen.
+    PickedModelIs {
+        provider: String,
+        model: String,
+    },
+    /// What stands under the models.
+    DockShows(ShownDock),
+    /// The last line of the model picker: how far a pick reaches, and when the lists came.
+    ModelsFooterSays {
+        scope: String,
+        checked: String,
     },
     /// The sentence that says what the run does.
     SummarySays {
@@ -237,12 +318,16 @@ pub enum Step {
 pub struct Verdict {
     /// What stops it: none when it can start.
     pub issues: Vec<PreflightIssue>,
-    /// The runners that cannot launch, each with why under the `loads` of a step.
+    /// The providers no session starts on, each with why under the `loads` of a step. It stops
+    /// the runners of the provider, and the ones that fall back to one of those.
     pub cannot_launch: BTreeMap<String, BTreeMap<LoadsPolicy, LaunchIssueView>>,
-    /// The runners the configuration does not declare, which leaves them out of the choices.
+    /// The runners the configuration does not declare.
     pub not_declared: Vec<String>,
-    /// The runners whose provider ran out of quota lately, each with what is said of it.
-    pub ran_out: BTreeMap<String, String>,
+    /// The version a runner stands for, where it is not the one of [`NewRunScript::runners`].
+    /// None when the daemon does not know it yet.
+    pub stands_for: BTreeMap<String, Option<ExactModel>>,
+    /// How many milliseconds ago each provider ran out of quota.
+    pub ran_out_ms_ago: BTreeMap<String, i64>,
     /// The run has more steps than the report lists.
     pub truncated: bool,
     pub warnings: Vec<String>,
@@ -255,7 +340,7 @@ pub struct Sent {
     pub workflow: String,
     pub request: Option<String>,
     pub inputs: BTreeMap<String, String>,
-    pub runners: BTreeMap<String, RunnerName>,
+    pub models: Vec<ModelPick>,
     pub gates: BTreeMap<GateId, OptionId>,
     pub ask_always: bool,
     pub base: Option<String>,
@@ -276,6 +361,71 @@ pub enum ShownPillState {
     Default,
     Changed,
     Problem,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownModelPill {
+    /// `Opus 5.6 · High`.
+    pub label: String,
+    /// The provider's name, apart from the label.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// The CLIs whose marks it draws, in order. A screen that draws none is not asked.
+    pub marks: Vec<KnownCli>,
+    /// What a screen reader says.
+    pub spoken: String,
+    pub state: ShownPillState,
+}
+
+/// The model picker on the steps of the run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownStepModels {
+    /// What the row for all steps reads, when there is one.
+    #[serde(default)]
+    pub all: Option<String>,
+    /// The other rows, all of them and in order.
+    pub rows: Vec<ShownStepRow>,
+    /// Which steps the row for all of them leaves as they are.
+    #[serde(default)]
+    pub keep: Option<String>,
+    /// Whether going back to the defaults is offered.
+    #[serde(default)]
+    pub back_to_defaults: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownStepRow {
+    /// `plan, implement`.
+    pub steps: String,
+    /// `Opus 5.6 · High`.
+    pub model: String,
+    #[serde(default)]
+    pub changed: bool,
+    /// Why it cannot start.
+    #[serde(default)]
+    pub stop: Option<String>,
+}
+
+/// The model picker on the models of one row.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownModels {
+    pub title: String,
+    /// Whether going back to the steps is offered.
+    #[serde(default)]
+    pub goes_back: bool,
+    /// Whether splitting the row by step is offered.
+    #[serde(default)]
+    pub by_step: bool,
+    /// The providers, all of them and in order.
+    #[serde(default)]
+    pub sections: Vec<ShownSection>,
+    /// What it says in their place when the search finds nothing.
+    #[serde(default)]
+    pub no_match: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -319,7 +469,8 @@ impl NewRunScript {
             workflow: sent.workflow,
             request: sent.request,
             inputs: sent.inputs,
-            runners: sent.runners,
+            runners: BTreeMap::new(),
+            models: sent.models,
             gates: sent.gates,
             ask_always: sent.ask_always,
             base: sent.base,
@@ -331,8 +482,19 @@ impl NewRunScript {
         }
     }
 
+    /// What `provider.models` answers in `case`, with `changes` on top of its own.
+    #[must_use]
+    pub fn listed(
+        &self,
+        case: &CaseLists,
+        changes: &BTreeMap<String, ListChange>,
+    ) -> Vec<ProviderModelsView> {
+        case.answer(&self.lists, changes, self.now)
+    }
+
     /// The report the daemon answers `run` with in `mode`: `verdict`, and what the workflow
-    /// declares, does and starts its steps on, with the models `run` picks.
+    /// declares, does and starts its steps on. It says nothing of the models `run` picks, which a
+    /// screen holds itself.
     #[must_use]
     pub fn report(
         &self,
@@ -341,29 +503,11 @@ impl NewRunScript {
         verdict: Verdict,
     ) -> PreflightReport {
         let workflow = self.workflow(&run.workflow);
-        let steps: Vec<ExecutionStep> = workflow
-            .into_iter()
-            .flat_map(|workflow| workflow.steps.iter().cloned())
-            .map(|step| match run.runners.get(&step.path) {
-                Some(picked) => ExecutionStep {
-                    replaces: step.runners,
-                    runners: vec![picked.to_string()],
-                    ..step
-                },
-                None => step,
-            })
-            .collect();
-        let choices = if steps.is_empty() {
-            Vec::new()
+        let steps = workflow.map_or_else(Vec::new, |workflow| workflow.steps.clone());
+        let (runners, providers) = if steps.is_empty() {
+            (Vec::new(), Vec::new())
         } else {
-            let mut choices = self.models.clone();
-            choices.retain(|choice| !verdict.not_declared.contains(&choice.name));
-            for choice in &mut choices {
-                let blocked = verdict.cannot_launch.get(&choice.name);
-                choice.blocked = blocked.cloned().unwrap_or_default();
-                choice.warning = verdict.ran_out.get(&choice.name).cloned();
-            }
-            choices
+            (self.reported_runners(&verdict), self.providers(&verdict))
         };
         PreflightReport {
             outline: workflow
@@ -371,7 +515,8 @@ impl NewRunScript {
                 .unwrap_or_default(),
             execution: ExecutionPlan {
                 steps,
-                choices,
+                runners,
+                providers,
                 truncated: verdict.truncated,
             },
             mode,
@@ -385,6 +530,52 @@ impl NewRunScript {
                 .map(|found| found.listed.inputs.clone())
                 .unwrap_or_default(),
         }
+    }
+
+    fn reported_runners(&self, verdict: &Verdict) -> Vec<ExecutionRunner> {
+        let blocked = |runner: &ExecutionRunner| {
+            let blocked = verdict.cannot_launch.get(runner.provider.as_str());
+            blocked.cloned().unwrap_or_default()
+        };
+        let mut runners = self.runners.clone();
+        for runner in &mut runners {
+            runner.blocked = blocked(runner);
+            for name in &runner.fallback {
+                let fallback = self.runners.iter().find(|each| each.name == *name);
+                for (loads, issue) in fallback.map(blocked).unwrap_or_default() {
+                    let through = LaunchIssueView {
+                        code: "fallback_cannot_launch".into(),
+                        message: format!("its fallback cannot launch: {}", issue.message),
+                        fix: issue.fix,
+                    };
+                    runner.blocked.entry(loads).or_insert(through);
+                }
+            }
+            if let Some(model) = verdict.stands_for.get(runner.name.as_str()) {
+                runner.model.clone_from(model);
+            }
+        }
+        let declared = |runner: &ExecutionRunner| {
+            let mut missing = verdict.not_declared.iter();
+            !missing.any(|name| name == runner.name.as_str())
+        };
+        runners.retain(declared);
+        runners
+    }
+
+    fn providers(&self, verdict: &Verdict) -> Vec<ExecutionProvider> {
+        let provider = |list: &ProviderModelsView| {
+            let id = list.provider.as_str();
+            let ran_out = verdict.ran_out_ms_ago.get(id);
+            ExecutionProvider {
+                id: list.provider.clone(),
+                name: list.provider_name.clone(),
+                cli: list.cli,
+                blocked: verdict.cannot_launch.get(id).cloned().unwrap_or_default(),
+                out_of_quota_at: ran_out.map(|ago| self.now.saturating_add_millis(-ago)),
+            }
+        };
+        self.lists.iter().map(provider).collect()
     }
 
     /// The error the daemon refuses a start of `run` with: `None` when `verdict` has no issue,
@@ -405,13 +596,19 @@ mod tests {
     fn the_script_names_only_what_it_declares() {
         let script = NewRunScript::load().expect("the New run script parses");
         assert!(!script.cases.is_empty());
-        let model = |name: &str| script.models.iter().any(|model| model.name == name);
-        let models_of = |verdict: &Verdict| {
-            let mut named = (verdict.cannot_launch.keys())
-                .chain(verdict.ran_out.keys())
-                .chain(&verdict.not_declared);
-            named.all(|name| model(name))
+        let runner = |name: &str| script.runners.iter().any(|each| each.name.as_str() == name);
+        let provider = |id: &String| script.lists.iter().any(|list| list.provider.as_str() == id);
+        let known = |verdict: &Verdict| {
+            let mut runners = verdict.not_declared.iter().chain(verdict.stands_for.keys());
+            let mut providers = (verdict.cannot_launch.keys()).chain(verdict.ran_out_ms_ago.keys());
+            runners.all(|name| runner(name)) && providers.all(provider)
         };
+        for each in &script.runners {
+            assert!(provider(&each.provider.to_string()), "{}", each.name);
+            for next in &each.fallback {
+                assert!(runner(next.as_str()), "{}: no runner `{next}`", each.name);
+            }
+        }
         for workflow in &script.workflows {
             let name = &workflow.listed.name;
             for input in &workflow.listed.inputs {
@@ -420,13 +617,14 @@ mod tests {
                     "{name}: `{REQUEST_FIELD}` names the text of the run, so no other input does"
                 );
             }
-            let started = workflow.steps.iter().flat_map(|step| &step.runners);
-            let taking_over = script.models.iter().flat_map(|model| &model.fallback);
-            for runner in started.chain(taking_over) {
-                assert!(model(runner), "{name}: no model `{runner}`");
+            for seat in workflow.steps.iter().flat_map(|step| &step.seats) {
+                let asked = &seat.runner;
+                assert!(runner(asked.as_str()), "{name}: no runner `{asked}`");
             }
         }
         for case in &script.cases {
+            assert!(case.lists.changes.keys().all(provider), "{}", case.name);
+            let listed = script.listed(&case.lists, &BTreeMap::new());
             let mut on = script.workflows.first();
             let mut start_in_flight = false;
             for step in &case.steps {
@@ -452,7 +650,7 @@ mod tests {
                     Step::RunStarted {} => start_in_flight = false,
                     Step::RefuseStart(verdict) => {
                         start_in_flight = false;
-                        assert!(models_of(verdict), "{at}");
+                        assert!(known(verdict), "{at}");
                     }
                     Step::Type { field, .. }
                     | Step::LeaveField { field }
@@ -464,16 +662,15 @@ mod tests {
                             || declared.listed.inputs.iter().any(|i| &i.name == field),
                         "{at}"
                     ),
-                    Step::PickModel { path, runner } => {
-                        assert!(runner.as_deref().is_none_or(model), "{at}");
-                        assert!(
-                            path.is_none()
-                                || declared
-                                    .steps
-                                    .iter()
-                                    .any(|s| Some(&s.path) == path.as_ref()),
-                            "{at}"
-                        );
+                    Step::PickModel { provider, .. }
+                    | Step::PickedModelIs { provider, .. }
+                    | Step::FoldOlder { provider } => assert!(
+                        listed.iter().any(|list| list.provider_name == *provider),
+                        "{at}"
+                    ),
+                    Step::ModelsAsked { .. } => assert!(case.lists.by_step, "{at}"),
+                    Step::ModelsListed { changes } => {
+                        assert!(case.lists.by_step && changes.keys().all(provider), "{at}");
                     }
                     Step::Decide { gate, answer } => {
                         let mut decisions = declared.outline.decisions.iter();
@@ -491,7 +688,7 @@ mod tests {
                         assert!(script.project.branches.contains(branch), "{at}");
                     }
                     Step::Report(verdict) | Step::LateReport(verdict) => {
-                        assert!(models_of(verdict), "{at}");
+                        assert!(known(verdict), "{at}");
                     }
                     _ => {}
                 }
@@ -515,27 +712,5 @@ mod tests {
             ..Sent::default()
         };
         assert_eq!(read, Step::StartSent(sent));
-    }
-
-    /// A report says of a step both the model a request picks and the workflow's own, so a
-    /// screen can offer the default back.
-    #[test]
-    fn a_report_says_the_pick_of_a_step_and_what_it_replaces() {
-        let script = NewRunScript::load().expect("the New run script parses");
-        let run = script.request(&Sent {
-            workflow: "tidy".into(),
-            runners: BTreeMap::from([(
-                "tidy".to_string(),
-                RunnerName::parse("builder").expect("a runner name"),
-            )]),
-            ..Sent::default()
-        });
-        let report = script.report(&run, PreflightMode::Readiness, Verdict::default());
-        let [step] = report.execution.steps.as_slice() else {
-            panic!("tidy has one step");
-        };
-        assert_eq!(step.runners, ["builder"]);
-        assert_eq!(step.replaces, ["reviewer"]);
-        assert!(report.ok());
     }
 }

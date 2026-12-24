@@ -1,25 +1,30 @@
-//! New-run choices use the same compiled nodes and runner resolution as launch checks.
-//! A workflow can be called at multiple paths. Keep each call site editable without
-//! expanding the graph for validation.
+//! What each session of a request runs with, for a person to change before it starts.
 //!
-//! Every configured runner is asked whether it launches here, not only the ones the workflow
-//! uses: a person picks among all of them before any is used.
+//! The plan reads the same compiled nodes, seats and launch checks as the checks of a launch.
+//! A workflow can be called at several paths, so each call site is a step of its own; the checks
+//! never expand that graph. `reach` holds both readings.
+//!
+//! Every configured runner and every provider is asked whether it launches here, not only the
+//! ones the workflow uses: a person picks among all of them before any is used.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use yunta_domain::config::{Config, LoadsPolicy, RunnerConfig};
-use yunta_domain::id::{NodeId, NodePath, ProviderId, RunnerName, Timestamp};
+use yunta_domain::config::{provider_name, Config, HostConfig, LoadsPolicy, RunnerConfig};
+use yunta_domain::id::{ProviderId, RunnerName, Timestamp};
+use yunta_domain::model::{ExactModel, RunModels};
 use yunta_domain::policy::OrgPolicy;
-use yunta_domain::workflow::Workflow;
-use yunta_protocol::views::{ExecutionPlan, ExecutionRunner, ExecutionStep, LaunchIssueView};
+use yunta_domain::workflow::Seat;
+use yunta_protocol::views::{
+    ExecutionPlan, ExecutionProvider, ExecutionRunner, ExecutionSeat, ExecutionStep,
+    LaunchIssueView,
+};
 
-use crate::engine::{validate_runner_override_against_policy, Engine, POLICY_REFUSAL_FIX};
-use crate::launch_check::{node_launch, runner_providers, seed_runner, LaunchCheck};
-
-/// Bound the display of a branching call graph even if it has exponentially many paths.
-const PREVIEW_LIMIT: usize = 1024;
+use crate::engine::{provider_bindings, validate_launches_against_policy, POLICY_REFUSAL_FIX};
+use crate::launch_check::{runner_providers, LaunchCheck};
+use crate::model_picks::{launches_judged, Providers};
+use crate::reach::{Place, ReachedWorkflows};
 
 /// An hour covers a retry after a refusal without treating yesterday's result as current.
 const NOTICE_MS: i64 = 60 * 60 * 1000;
@@ -27,220 +32,193 @@ const NOTICE_MS: i64 = 60 * 60 * 1000;
 /// Keep at most the last 128 project and provider pairs across a long-lived daemon.
 const NOTICE_LIMIT: usize = 128;
 
+/// The providers whose accounts ran out of quota lately, each as it launches
+/// ([`HostConfig::launches_as`]): a runner that writes an alias and the row of its provider are
+/// one.
 #[derive(Default)]
 pub(crate) struct QuotaNotices(Mutex<VecDeque<(PathBuf, ProviderId, Timestamp)>>);
 
 impl QuotaNotices {
-    pub(crate) fn exhausted(&self, project: &Path, provider: &ProviderId, now: Timestamp) {
+    pub(crate) fn exhausted(
+        &self,
+        project: &Path,
+        host: &HostConfig,
+        provider: &ProviderId,
+        now: Timestamp,
+    ) {
+        let provider = host.launches_as(provider);
         if let Ok(mut notices) = self.0.lock() {
-            notices.retain(|(root, id, _)| root != project || id != provider);
-            notices.push_front((project.to_owned(), provider.clone(), now));
+            notices.retain(|(root, id, _)| root != project || *id != provider);
+            notices.push_front((project.to_owned(), provider, now));
             notices.truncate(NOTICE_LIMIT);
         }
     }
 
-    pub(crate) fn succeeded(&self, project: &Path, provider: &ProviderId) {
+    pub(crate) fn succeeded(&self, project: &Path, host: &HostConfig, provider: &ProviderId) {
+        let provider = host.launches_as(provider);
         if let Ok(mut notices) = self.0.lock() {
-            notices.retain(|(root, id, _)| root != project || id != provider);
+            notices.retain(|(root, id, _)| root != project || *id != provider);
         }
     }
 
-    fn recent(&self, project: &Path, provider: &ProviderId, now: Timestamp) -> bool {
-        self.0.lock().is_ok_and(|notices| {
-            notices.iter().any(|(root, id, at)| {
-                root == project
-                    && id == provider
-                    && (0..NOTICE_MS).contains(&now.as_millis().saturating_sub(at.as_millis()))
-            })
-        })
+    /// When `provider`, the ID of a [`ProviderBinding`](crate::engine::ProviderBinding), last
+    /// refused a session of `project`, if that is still news.
+    pub(crate) fn recent(
+        &self,
+        project: &Path,
+        provider: &ProviderId,
+        now: Timestamp,
+    ) -> Option<Timestamp> {
+        let notices = self.0.lock().ok()?;
+        let mut of_provider = notices.iter().filter(|(root, id, at)| {
+            root == project
+                && id == provider
+                && (0..NOTICE_MS).contains(&now.as_millis().saturating_sub(at.as_millis()))
+        });
+        of_provider.next().map(|(_, _, at)| *at)
     }
 }
 
-/// The workflow a request names, then the ones it calls, with the request's picks applied. The
-/// other lists follow the order of `workflows`.
-#[derive(Default)]
-pub(crate) struct ReachedWorkflows {
-    pub(crate) workflows: Vec<Workflow>,
-    /// Each call of the workflow: its node and the position of the workflow it runs.
-    pub(crate) calls: Vec<Vec<(NodeId, usize)>>,
-    /// The runners each step has in the workflow's own file, before the request's picks.
-    pub(crate) own_runners: Vec<StepRunners>,
-}
-
-/// The runners the sessions of each step start on.
-pub(crate) type StepRunners = BTreeMap<NodeId, Vec<String>>;
-
-pub(crate) fn step_runners(workflow: &Workflow, cfg: &Config) -> StepRunners {
-    workflow
-        .nodes
-        .iter()
-        .filter_map(|(id, node)| {
-            let (runners, _) = node_launch(&node.kind, workflow, cfg)?;
-            Some((id.clone(), seeded(cfg, runners)))
-        })
-        .collect()
-}
-
-fn seeded(cfg: &Config, runners: Vec<Option<&RunnerName>>) -> Vec<String> {
-    runners
-        .into_iter()
-        .filter_map(|runner| seed_runner(cfg, runner))
-        .map(|runner| runner.to_string())
-        .collect()
+/// What a request runs with, and who reads it.
+pub(crate) struct Request<'a> {
+    pub(crate) config: &'a Config,
+    pub(crate) providers: &'a Providers<'a>,
+    /// What its runners stand for and what people pick for the run.
+    pub(crate) models: &'a RunModels,
+    pub(crate) policy: Option<&'a OrgPolicy>,
+    /// When a provider last ran out of quota, if that is recent.
+    pub(crate) ran_out: &'a dyn Fn(&ProviderId) -> Option<Timestamp>,
+    pub(crate) remote: bool,
 }
 
 pub(crate) fn plan(
-    engine: &Engine,
     reached: &ReachedWorkflows,
-    cfg: &Config,
-    policy: Option<&OrgPolicy>,
+    request: &Request<'_>,
     check: &LaunchCheck<'_>,
-    remote: bool,
 ) -> ExecutionPlan {
-    let mut plan = ExecutionPlan::default();
-    let mut queue = VecDeque::from([(None::<NodePath>, 0)]);
-    let mut paths = 1;
-    let mut loads_in_use = BTreeSet::new();
-    while let Some((prefix, index)) = queue.pop_front() {
-        let (Some(workflow), Some(children), Some(own_runners)) = (
-            reached.workflows.get(index),
-            reached.calls.get(index),
-            reached.own_runners.get(index),
-        ) else {
-            plan.truncated = true;
-            break;
-        };
-        let path = |id: &NodeId| {
-            prefix
-                .as_ref()
-                .map_or_else(|| NodePath::from_node(id), |p| p.join(id))
-        };
-        for (id, node) in &workflow.nodes {
-            let Some((primary, loads)) = node_launch(&node.kind, workflow, cfg) else {
-                continue;
-            };
-            loads_in_use.insert(loads);
-            if plan.steps.len() == PREVIEW_LIMIT {
-                plan.truncated = true;
-                break;
-            }
-            let own = own_runners.get(id);
-            let path = path(id).to_string();
-            let locked = if primary.len() > 1 {
-                Some("This step requires multiple reviewers.".into())
-            } else if path == "default" {
-                Some("This name controls the workflow default. Edit the step in Studio.".into())
-            } else {
-                None
-            };
-            let runners = seeded(cfg, primary);
-            let replaces = own.filter(|own| **own != runners).cloned();
-            plan.steps.push(ExecutionStep {
-                path,
-                runners,
-                replaces: replaces.unwrap_or_default(),
-                locked,
-                loads,
-            });
-        }
-        for (id, child) in children {
-            if paths == PREVIEW_LIMIT {
-                plan.truncated = true;
-                break;
-            }
-            paths += 1;
-            queue.push_back((Some(path(id)), *child));
-        }
-    }
+    let mut plan = steps(reached, request);
     if plan.steps.is_empty() {
         return plan;
     }
-    let now = engine.now();
-    let mut provider_issues: BTreeMap<(ProviderId, LoadsPolicy), Option<LaunchIssueView>> =
-        BTreeMap::new();
-    for (name, runner) in &cfg.run.runners {
-        let provider = cfg
-            .host
-            .resolve_provider_config(&runner.provider)
-            .ok()
-            .flatten()
-            .map_or(&runner.provider, |(id, _)| id);
-        let refused_by_policy = policy.and_then(|org| {
-            validate_runner_override_against_policy(name.as_str(), cfg, org, remote)
-                .err()
-                .map(|refusal| LaunchIssueView {
-                    code: refusal.rule.unwrap_or_else(|| "policy".to_owned()),
-                    message: refusal.fix,
-                    fix: POLICY_REFUSAL_FIX.to_owned(),
-                })
-        });
-        let providers = runner_providers(cfg, Some(name));
-        let mut provider_stop = |id: &ProviderId, loads| {
-            let stop = provider_issues
-                .entry((id.clone(), loads))
-                .or_insert_with(|| {
-                    let stop = check.issues(id, loads).into_iter().next()?;
-                    Some(LaunchIssueView::for_reader(&stop, remote))
-                })
-                .clone()?;
-            Some(stop_through(runner, id, stop))
+    let cfg = request.config;
+    let loads: BTreeSet<LoadsPolicy> = plan.steps.iter().map(|step| step.loads).collect();
+    let mut found: BTreeMap<(ProviderId, LoadsPolicy), Option<LaunchIssueView>> = BTreeMap::new();
+    let mut stop = |id: &ProviderId, loads| {
+        let first = || {
+            let stop = check.issues(id, loads).into_iter().next()?;
+            Some(LaunchIssueView::for_reader(&stop, request.remote))
         };
-        let blocked = loads_in_use
-            .iter()
-            .filter_map(|&loads| {
-                let refused = refused_by_policy.clone();
-                let stop = refused
-                    .or_else(|| (providers.iter()).find_map(|id| provider_stop(id, loads)))?;
-                Some((loads, stop))
+        found
+            .entry((id.clone(), loads))
+            .or_insert_with(first)
+            .clone()
+    };
+    for binding in provider_bindings(&cfg.host) {
+        plan.providers.push(ExecutionProvider {
+            name: provider_name(&binding.id, binding.cli),
+            cli: binding.cli,
+            blocked: (loads.iter())
+                .filter_map(|&loads| Some((loads, stop(&binding.id, loads)?)))
+                .collect(),
+            out_of_quota_at: (request.ran_out)(&binding.id),
+            id: binding.id,
+        });
+    }
+    let sessions = reached.sessions(cfg, request.models);
+    let candidates = sessions.iter().flat_map(|session| &session.candidates);
+    let unsaid = candidates.filter(|start| start.name.is_none());
+    let unsaid: BTreeSet<&RunnerName> = unsaid.map(|start| &start.runner).collect();
+    for (name, runner) in &cfg.run.runners {
+        let refused_by_policy = |loads| {
+            let org = request.policy?;
+            let launches = (request.models).candidates_without_picks(&cfg.run, loads, name);
+            let judged = launches_judged(launches, request.providers, org);
+            let refusal = validate_launches_against_policy(&judged, cfg, org, request.remote);
+            let refusal = refusal.err()?;
+            Some(LaunchIssueView {
+                code: refusal.rule.unwrap_or_else(|| "policy".to_owned()),
+                message: refusal.fix,
+                fix: POLICY_REFUSAL_FIX.to_owned(),
             })
-            .collect();
-        let provider_name = runner
-            .known_cli(cfg)
-            .map_or_else(|| provider.to_string(), |cli| cli.profile().name.to_owned());
-        let warning = engine
-            .quota_notices
-            .recent(engine.project_root(), provider, now)
-            .then(|| {
-                format!(
-                    "{provider_name} reported exhausted quota in this project within the last hour. Current balance is unknown."
-                )
-            });
-        plan.choices.push(ExecutionRunner {
-            name: name.to_string(),
-            provider: provider.to_string(),
-            provider_name,
-            model: runner
-                .model
-                .clone()
-                .filter(|m| !m.eq_ignore_ascii_case("auto")),
+        };
+        let providers = runner_providers(cfg, name);
+        let mut stop_at = |loads| {
+            let mut through = |id| Some(stop_through(runner, id, stop(id, loads)?));
+            refused_by_policy(loads).or_else(|| providers.iter().find_map(&mut through))
+        };
+        let model = request.models.runners.get(name);
+        plan.runners.push(ExecutionRunner {
+            name: name.clone(),
+            provider: cfg.host.launches_as(&runner.provider),
+            rule: request.providers.rule_of(runner),
+            model: (model.filter(|_| !unsaid.contains(name)))
+                .map(|model| by_its_list(&cfg.host, model)),
             effort: runner.effort.clone(),
-            fallback: runner.fallback.iter().map(ToString::to_string).collect(),
-            blocked,
-            warning,
+            fallback: runner.fallback.clone(),
+            blocked: (loads.iter())
+                .filter_map(|&loads| Some((loads, stop_at(loads)?)))
+                .collect(),
         });
     }
     plan
 }
 
-/// Blocks the choices whose provider, or one they fall back to, `stop` names a reason against
-/// under the settings a step loads: what only a dial of a gateway finds. A choice [`plan`] blocked
-/// keeps the reason it has.
-pub(crate) fn block_choices(
+/// `model`, which a run fixed for a runner as it writes its provider, under the name the list of
+/// that provider has.
+pub(crate) fn by_its_list(host: &HostConfig, model: &ExactModel) -> ExactModel {
+    ExactModel {
+        provider: host.launches_as(&model.provider),
+        ..model.clone()
+    }
+}
+
+fn steps(reached: &ReachedWorkflows, request: &Request<'_>) -> ExecutionPlan {
+    let (places, truncated) = reached.places(&request.config.run);
+    let step = |place: Place| {
+        let seat = |seat: &Seat| ExecutionSeat {
+            role: seat.role.clone(),
+            runner: seat.runner.clone(),
+            picked: request.models.picked_for(&place.path, seat).cloned(),
+        };
+        ExecutionStep {
+            seats: place.seats.iter().map(seat).collect(),
+            distinct: place.distinct,
+            loads: place.loads,
+            path: place.path,
+        }
+    };
+    ExecutionPlan {
+        steps: places.into_iter().map(step).collect(),
+        truncated,
+        ..ExecutionPlan::default()
+    }
+}
+
+/// Blocks the providers `stop` names a reason against under the settings a step loads, and the
+/// runners that launch on one or fall back to one: what only a dial of a gateway finds. What
+/// [`plan`] blocked keeps the reason it has.
+pub(crate) fn block(
     plan: &mut ExecutionPlan,
     cfg: &Config,
     stop: impl Fn(&ProviderId, LoadsPolicy) -> Option<LaunchIssueView>,
 ) {
-    let loads_in_use: BTreeSet<LoadsPolicy> = plan.steps.iter().map(|step| step.loads).collect();
-    for (name, runner) in &cfg.run.runners {
-        let mut choices = plan.choices.iter_mut();
-        let Some(choice) = choices.find(|choice| choice.name == name.as_str()) else {
+    let loads: BTreeSet<LoadsPolicy> = plan.steps.iter().map(|step| step.loads).collect();
+    for provider in &mut plan.providers {
+        for loads in &loads {
+            if let Some(stop) = stop(&provider.id, *loads) {
+                provider.blocked.entry(*loads).or_insert(stop);
+            }
+        }
+    }
+    for runner in &mut plan.runners {
+        let Some(definition) = cfg.run.runners.get(&runner.name) else {
             continue;
         };
-        let providers = runner_providers(cfg, Some(name));
-        for loads in &loads_in_use {
-            let through = |id| Some(stop_through(runner, id, stop(id, *loads)?));
+        let providers = runner_providers(cfg, &runner.name);
+        for loads in &loads {
+            let through = |id| Some(stop_through(definition, id, stop(id, *loads)?));
             if let Some(stop) = providers.iter().find_map(through) {
-                choice.blocked.entry(*loads).or_insert(stop);
+                runner.blocked.entry(*loads).or_insert(stop);
             }
         }
     }
@@ -270,17 +248,22 @@ mod tests {
     #[test]
     fn quota_warnings_expire_and_clear_on_success_only_in_the_same_project() {
         let notices = QuotaNotices::default();
+        let host = HostConfig::default();
         let repo = Path::new("one");
         let other = Path::new("two");
-        let id = ProviderId::parse("codex").unwrap();
+        let id = |text| ProviderId::parse(text).unwrap();
+        let antigravity = id("antigravity");
+        let recent = |project, provider: &ProviderId, at| {
+            notices.recent(project, provider, Timestamp::from_millis(at))
+        };
         let now = Timestamp::from_millis(0);
-        notices.exhausted(repo, &id, now);
-        notices.succeeded(other, &id);
-        assert!(notices.recent(repo, &id, now));
-        assert!(!notices.recent(other, &id, now));
-        assert!(!notices.recent(repo, &ProviderId::parse("claude").unwrap(), now));
-        assert!(!notices.recent(repo, &id, Timestamp::from_millis(NOTICE_MS)));
-        notices.succeeded(repo, &id);
-        assert!(!notices.recent(repo, &id, now));
+        notices.exhausted(repo, &host, &id("agy"), now);
+        notices.succeeded(other, &host, &antigravity);
+        assert_eq!(recent(repo, &antigravity, 0), Some(now), "an alias");
+        assert_eq!(recent(other, &antigravity, 0), None);
+        assert_eq!(recent(repo, &id("claude"), 0), None);
+        assert_eq!(recent(repo, &antigravity, NOTICE_MS), None);
+        notices.succeeded(repo, &host, &id("agy"));
+        assert_eq!(recent(repo, &antigravity, 0), None);
     }
 }

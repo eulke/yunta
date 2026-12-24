@@ -4,10 +4,13 @@
 //! projects, and sample worktree files) so the workstation renders every dock,
 //! tab, switcher preview, and confirmation flow without a live daemon.
 
+pub(crate) mod models;
 pub(crate) mod new_run;
+mod stopped;
 
 use std::collections::BTreeMap;
 
+use yunta_domain::config::KnownCli;
 use yunta_domain::document::{
     FindingSeverity, PackManifest, Part, Passage, PlanChoice, QuestionItem, QuestionType,
     QuestionsDocument, TaskChange, TaskCriterion, TaskItem, TasksDocument, TokenTotals,
@@ -34,10 +37,10 @@ use yunta_domain::workspaces::{
 use yunta_protocol::methods::MergeQueueStatusView;
 use yunta_protocol::views::{
     BaseCriterionView, ConfigSourceView, DecisionMenuEntry, DecisionSummaryView, DecisionView,
-    DocumentDelivererView, FindingView, MigrationPlanView, ModelDiscoverySource, NodeRouteView,
-    NoteDestination, NoteState, NoteView, PackSummary, PartDiffState, ProviderModelCatalogView,
-    ProviderStatusView, RecommendationView, RoundComparisonView, RouteView, RunView, SessionView,
-    TaskView, TreeView, UsageView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
+    DocumentDelivererView, FindingView, MigrationPlanView, NodeRouteView, NoteDestination,
+    NoteState, NoteView, PackSummary, PartDiffState, ProviderStatusView, RecommendationView,
+    RoundComparisonView, RouteView, RunView, SessionView, TaskView, TookOverView, TreeView,
+    UsageView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
 
 use crate::workspace::{
@@ -67,7 +70,6 @@ pub struct PreviewDataset {
     pub initiatives: Vec<InitiativeView>,
     pub packs: Vec<PackSummary>,
     pub providers: Vec<ProviderStatusView>,
-    pub provider_models: Vec<ProviderModelCatalogView>,
     pub migration_plan: MigrationPlanView,
 }
 
@@ -98,6 +100,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         revision: 4,
         workflow: "fragua".to_string(),
         project: Some(new_run::PROJECT.to_string()),
+        stopped_on: None,
         status: RunStatus::Waiting,
         stop_reason: None,
         outcome: None,
@@ -115,6 +118,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             nodes: vec![
                 NodeRouteView {
                     review_roles: Default::default(),
+                    seats: vec![models::seat("builder")],
                     path: node_plan.clone(),
                     kind: "agent".to_string(),
                     in_walk: true,
@@ -125,6 +129,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                 },
                 NodeRouteView {
                     review_roles: Default::default(),
+                    seats: Vec::new(),
                     path: node_gate.clone(),
                     kind: "gate".to_string(),
                     in_walk: true,
@@ -135,6 +140,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                 },
                 NodeRouteView {
                     review_roles: Default::default(),
+                    seats: vec![models::seat("builder")],
                     path: node_impl.clone(),
                     kind: "tasks".to_string(),
                     in_walk: true,
@@ -145,6 +151,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                 },
                 NodeRouteView {
                     review_roles: Default::default(),
+                    seats: Vec::new(),
                     path: node_verify.clone(),
                     kind: "check".to_string(),
                     in_walk: true,
@@ -195,9 +202,13 @@ pub fn build_preview_dataset() -> PreviewDataset {
             id: sess_plan.clone(),
             node: node_plan.clone(),
             visit: 2,
-            runner: "claude".to_string(),
+            runner: "builder".to_string(),
             provider: "claude".to_string(),
-            model: "opus".to_string(),
+            cli: Some(KnownCli::Claude),
+            model: "claude-opus-5-6".to_string(),
+            model_name: "Opus 5.6".to_string(),
+            effort: Some("high".to_string()),
+            took_over: None,
             active: false,
             parked: true,
             backend: yunta_domain::launch::SandboxBackend::Seatbelt,
@@ -234,6 +245,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         revision: 2,
         workflow: "fragua".to_string(),
         project: Some(new_run::PROJECT.to_string()),
+        stopped_on: None,
         status: RunStatus::Running,
         stop_reason: None,
         outcome: None,
@@ -249,6 +261,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             nodes: vec![
                 NodeRouteView {
                     review_roles: Default::default(),
+                    seats: vec![models::seat("builder")],
                     path: node_plan.clone(),
                     kind: "agent".to_string(),
                     in_walk: true,
@@ -259,6 +272,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                 },
                 NodeRouteView {
                     review_roles: Default::default(),
+                    seats: vec![models::seat("builder")],
                     path: node_impl.clone(),
                     kind: "tasks".to_string(),
                     in_walk: true,
@@ -283,9 +297,16 @@ pub fn build_preview_dataset() -> PreviewDataset {
             id: sess_impl.clone(),
             node: node_impl.clone(),
             visit: 1,
-            runner: "claude".to_string(),
-            provider: "claude".to_string(),
-            model: "sonnet".to_string(),
+            runner: "reviewer".to_string(),
+            provider: "codex".to_string(),
+            cli: Some(KnownCli::Codex),
+            model: "gpt-6.3-astra".to_string(),
+            model_name: "GPT 6.3 Astra".to_string(),
+            effort: Some("medium".to_string()),
+            took_over: Some(TookOverView {
+                from: "Opus 5.6".to_string(),
+                because: "ran out of quota".to_string(),
+            }),
             active: true,
             parked: false,
             backend: yunta_domain::launch::SandboxBackend::Seatbelt,
@@ -419,8 +440,8 @@ pub fn build_preview_dataset() -> PreviewDataset {
             node: node_plan.clone(),
             visit: 2,
             session_id: Some(sess_plan.clone()),
-            runner: Some("claude".to_string()),
-            model: Some("opus".to_string()),
+            runner: Some("builder".to_string()),
+            model: Some("Opus 5.6".to_string()),
         },
     );
 
@@ -582,10 +603,13 @@ pub fn build_preview_dataset() -> PreviewDataset {
         operation_inputs: BTreeMap::new(),
         launch_issues: Vec::new(),
         config_drift: None,
+        stopped_on: None,
     };
 
     let mut decisions = BTreeMap::new();
     decisions.insert(dec_plan, decision_view);
+    let question = stopped::question();
+    decisions.insert(question.id.clone(), question);
 
     let mut voice = BTreeMap::new();
     let said_by = |agent: &SessionId, entries: Vec<VoiceEntry>| -> Vec<VoiceEntry> {
@@ -733,7 +757,7 @@ nodes:
         ConfigScope::Project,
         ConfigSourceView {
             scope: "project".to_string(),
-            source: "# Project repository policy\nversion: 1\nproject:\n  base: main\nlimits:\n  weighted_tokens_per_run: 1000000\nrunners:\n  builder:\n    provider: codex\n  reviewer:\n    provider: claude\ncommands:\n  test:\n    cmd: cargo test\n".to_string(),
+            source: models::PROJECT_CONFIG.to_string(),
             revision: Some("rev-project-preview".to_string()),
         },
     );
@@ -938,66 +962,6 @@ nodes:
         source: "bundled".to_string(),
         manifest: PackManifest::example(),
     }];
-
-    let providers = vec![
-        ProviderStatusView {
-            id: "claude".to_string(),
-            binary: "claude".to_string(),
-            available: true,
-            hosts: vec!["api.anthropic.com".to_string()],
-            loopback_ipc: false,
-            runner_models: Default::default(),
-            gateway: None,
-            issues: Vec::new(),
-        },
-        ProviderStatusView {
-            id: "codex".to_string(),
-            binary: "codex".to_string(),
-            available: true,
-            hosts: vec!["api.openai.com".to_string()],
-            loopback_ipc: true,
-            runner_models: Default::default(),
-            gateway: None,
-            issues: Vec::new(),
-        },
-    ];
-
-    let provider_models = vec![
-        ProviderModelCatalogView {
-            provider: "claude".to_string(),
-            source: ModelDiscoverySource::RollingAliases,
-            supports_auto: true,
-            default_model: None,
-            models: vec![
-                "sonnet".to_string(),
-                "opus".to_string(),
-                "haiku".to_string(),
-            ],
-            note: Some(
-                "Uses Claude CLI rolling aliases; omit model in config to follow the provider default."
-                    .to_string(),
-            ),
-        },
-        ProviderModelCatalogView {
-            provider: "codex".to_string(),
-            source: ModelDiscoverySource::Live,
-            supports_auto: true,
-            default_model: Some("codex-auto".to_string()),
-            models: vec!["codex-auto".to_string()],
-            note: None,
-        },
-        ProviderModelCatalogView {
-            provider: "acp".to_string(),
-            source: ModelDiscoverySource::Observed,
-            supports_auto: true,
-            default_model: None,
-            models: Vec::new(),
-            note: Some(
-                "Models are recorded passively from confined sessions without spawning extra handshakes."
-                    .to_string(),
-            ),
-        },
-    ];
 
     let migration_plan = MigrationPlanView {
         ready: true,
@@ -1373,7 +1337,10 @@ nodes:
         workspaces,
         workspace_workflows,
         work_items,
-        runs: vec![waiting_run, running_run],
+        runs: [waiting_run, running_run]
+            .into_iter()
+            .chain(stopped::runs())
+            .collect(),
         workflows: new_run::workflows(),
         workflow_sources: vec![WorkflowSourceView {
             name: "fragua".to_string(),
@@ -1397,8 +1364,7 @@ nodes:
         merge_queue,
         initiatives,
         packs,
-        providers,
-        provider_models,
+        providers: models::statuses(),
         migration_plan,
     }
 }

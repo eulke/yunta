@@ -4,16 +4,17 @@
 use serde_json::Value;
 use surco_core::{Block, Document, IconKind, KeyValueRow, RichText, TableRow};
 use surco_tokens::Tone;
-use yunta_domain::config::Config;
+use yunta_domain::config::{provider_name, Config, RunnerConfig};
 use yunta_domain::event::Event;
+use yunta_domain::model::{effort_name, Model, ModelRule, ProviderModels};
 use yunta_protocol::methods::{
     readiness_verdict, DecisionResolveResult, RunDeleteResult, RunGrantResult, RunPruneResult,
     WorkflowSaveResult,
 };
 use yunta_protocol::views::{
-    ConfigSourceView, DaemonStatusView, DecisionSummaryView, MigrationPlanView,
-    ModelDiscoverySource, NodeRouteView, ProjectInitView, ProjectView, ProviderModelCatalogView,
-    ProviderStatusView, RunView, WorkflowCheckView,
+    ConfigSourceView, DaemonStatusView, DecisionSummaryView, MigrationPlanView, ModelListSource,
+    NodeRouteView, ProjectInitView, ProjectView, ProviderModelsView, ProviderStatusView, RunView,
+    WorkflowCheckView,
 };
 
 use super::labels::{ask_policy_label, read_mode_label, workflow_place_label};
@@ -25,9 +26,10 @@ use crate::blocks::{
 };
 use crate::plan::applied_lines;
 use crate::views::{
-    daemon_notice_blocks, daemon_status_rows, decision_kind_label, node_status_tone,
-    render_run_status,
+    by_family, daemon_notice_blocks, daemon_status_rows, decision_kind_label, default_model_name,
+    node_status_tone, render_run_status, takeovers,
 };
+use crate::words::at_effort;
 
 /// Renders registered projects (`yunta project list`).
 #[must_use]
@@ -119,7 +121,8 @@ pub fn render_run_grant(res: &RunGrantResult) -> Document {
 
 /// Renders `decision.resolve` result (`yunta decide`): the run, with what the answer applied
 /// right under its header and before its details, each runner `rebind` applied
-/// (`applied runners.builder  claude / opus -> codex / gpt-5.3-codex`) and what `grant` raised.
+/// (`applied runners.builder  Latest Opus on Claude Code -> GPT 6.2 Sol on Codex`) and what
+/// `grant` raised.
 #[must_use]
 pub fn render_decision_resolve(res: &DecisionResolveResult) -> Document {
     let mut doc = render_run_status(&res.run);
@@ -344,6 +347,14 @@ pub fn render_run_node_status(run: &RunView, node: &NodeRouteView) -> Document {
     if let Some(parked) = &node.parked_by {
         rows.push(kv_code("parked by", parked.as_str()));
     }
+    rows.extend(node.seats.iter().map(|seat| {
+        let picked = if seat.picked {
+            ", picked for this run"
+        } else {
+            ""
+        };
+        kv(seat.role.as_str(), format!("{}{picked}", seat.model))
+    }));
     doc = doc.with(kv_block(rows));
 
     let sessions: Vec<_> = run
@@ -353,7 +364,7 @@ pub fn render_run_node_status(run: &RunView, node: &NodeRouteView) -> Document {
         .collect();
     if !sessions.is_empty() {
         let srows = sessions
-            .into_iter()
+            .iter()
             .map(|s| {
                 let state = if s.parked {
                     "parked"
@@ -366,22 +377,23 @@ pub fn render_run_node_status(run: &RunView, node: &NodeRouteView) -> Document {
                     cell_strong(s.id.as_str()),
                     cell_plain(&s.runner),
                     cell_plain(&s.provider),
+                    cell_plain(at_effort(&s.model_name, s.effort.as_deref())),
                     cell_plain(state),
                 ])
             })
             .collect();
-        doc = doc.with(section(
-            "Sessions",
-            vec![table_block(
-                vec![
-                    col_left("Session"),
-                    col_left("Runner"),
-                    col_left("Provider"),
-                    col_left("State"),
-                ],
-                srows,
-            )],
-        ));
+        let mut blocks = vec![table_block(
+            vec![
+                col_left("Session"),
+                col_left("Runner"),
+                col_left("Provider"),
+                col_left("Model"),
+                col_left("State"),
+            ],
+            srows,
+        )];
+        blocks.extend(takeovers(sessions, |session| session.runner.as_str()));
+        doc = doc.with(section("Sessions", blocks));
     }
 
     let decisions: Vec<_> = run
@@ -517,57 +529,95 @@ pub fn render_project_init(view: &ProjectInitView) -> Document {
     doc
 }
 
-/// Renders provider model catalogs (`yunta provider models`).
+/// Renders the models each provider offers (`yunta provider models`), by family, the newest of
+/// each first, with what a person writes to pick one: a family, an ID, a level.
 #[must_use]
-pub fn render_provider_models(catalogs: &[ProviderModelCatalogView]) -> Document {
-    if catalogs.is_empty() {
-        return titled_doc("Provider models").with(prose("No provider models registered."));
+pub fn render_provider_models(lists: &[ProviderModelsView]) -> Document {
+    if lists.is_empty() {
+        return titled_doc("Provider models").with(prose("No providers configured."));
     }
-    let rows = catalogs
+    lists
         .iter()
-        .map(|cat| {
-            let source_label = match cat.source {
-                ModelDiscoverySource::Live => "live",
-                ModelDiscoverySource::Observed => "observed",
-                ModelDiscoverySource::RollingAliases => "rolling aliases",
-                ModelDiscoverySource::Unavailable => "unavailable",
-            };
-            let source_tone = match cat.source {
-                ModelDiscoverySource::Live
-                | ModelDiscoverySource::Observed
-                | ModelDiscoverySource::RollingAliases => Tone::Success,
-                ModelDiscoverySource::Unavailable => Tone::Muted,
-            };
-            let models_text = if cat.models.is_empty() {
-                "none".to_string()
-            } else {
-                cat.models.join(", ")
-            };
-            TableRow::new(vec![
-                cell_strong(&cat.provider),
-                cell_toned(source_tone, source_label),
-                cell_plain(if cat.supports_auto { "yes" } else { "no" }),
-                cell_plain(cat.default_model.as_deref().unwrap_or("auto")),
-                cell_plain(models_text),
-            ])
+        .fold(titled_doc("Provider models"), |doc, list| {
+            doc.with(section(&list.provider_name, provider_models_blocks(list)))
         })
-        .collect();
-    let mut doc = titled_doc("Provider models").with(table_block(
-        vec![
-            col_left("Provider"),
-            col_left("Source"),
-            col_left("Auto"),
-            col_left("Default"),
-            col_left("Models"),
-        ],
-        rows,
-    ));
-    for cat in catalogs {
-        if let Some(note_text) = &cat.note {
-            doc = doc.with(note(format!("{}: {note_text}", cat.provider)));
-        }
+}
+
+fn provider_models_blocks(list: &ProviderModelsView) -> Vec<Block> {
+    let default = default_model_name(list).unwrap_or_else(|| "not reported".to_owned());
+    let mut facts = vec![
+        kv_code("provider", list.provider.as_str()),
+        kv("default", default),
+    ];
+    let families = by_family(&list.models);
+    if !families.is_empty() {
+        let words: Vec<_> = families.iter().map(|(each, _)| each.id.as_str()).collect();
+        facts.push(kv("families", words.join(", ")));
     }
-    doc
+    if let Some(at) = list.checked_at {
+        let from = match list.source {
+            ModelListSource::Observed => ", from the sessions that ran",
+            ModelListSource::Live | ModelListSource::Unavailable => "",
+        };
+        let at = format_utc_timestamp_ms(at.as_millis());
+        facts.push(kv("checked", format!("{at}{from}")));
+    }
+    if let Some(at) = list.out_of_quota_at {
+        facts.push(kv(
+            "ran out of quota",
+            format_utc_timestamp_ms(at.as_millis()),
+        ));
+    }
+    let mut blocks = vec![kv_block(facts)];
+    let row = |(at, model): (usize, &&Model)| {
+        let efforts = match model.efforts.as_deref() {
+            None => "unknown".to_owned(),
+            Some([]) => "none".to_owned(),
+            Some(levels) => levels.join(", "),
+        };
+        let name = if list.refused.contains(&model.id) {
+            format!("{} (not allowed)", model.name)
+        } else {
+            model.name.clone()
+        };
+        let newest = at == 0;
+        TableRow::new(vec![
+            if newest {
+                cell_strong(name)
+            } else {
+                cell_plain(name)
+            },
+            cell_plain(&model.id),
+            cell_plain(efforts),
+        ])
+    };
+    let rows: Vec<TableRow> = families
+        .iter()
+        .flat_map(|(_, versions)| versions.iter().enumerate().map(row))
+        .collect();
+    if !rows.is_empty() {
+        blocks.push(table_block(
+            vec![col_left("Model"), col_left("ID"), col_left("Effort")],
+            rows,
+        ));
+    }
+    if let Some(words) = &list.note {
+        blocks.push(note(words));
+    } else if list.models.is_empty() {
+        blocks.push(note("No list of its models."));
+    }
+    blocks
+}
+
+/// What the configuration of a runner says about its model, in words. The document has no list
+/// beside it, so it says the rule and never which version that is.
+fn rule_in_words(runner: &RunnerConfig, cfg: &Config) -> String {
+    let cli = runner.known_cli(cfg);
+    let unlisted = ProviderModels {
+        cli,
+        ..ProviderModels::default()
+    };
+    ModelRule::read(runner.model.as_deref(), &unlisted).label(&provider_name(&runner.provider, cli))
 }
 
 /// Renders resolved configuration (`yunta config show`) or raw scoped source (`yunta config show --scope ...`).
@@ -625,8 +675,12 @@ pub fn render_config_value(val: &Value) -> Document {
                 TableRow::new(vec![
                     cell_strong(name.as_str()),
                     cell_plain(runner.provider.as_str()),
-                    cell_plain(runner.model.as_deref().unwrap_or("auto")),
-                    cell_toned(Tone::Muted, runner.effort.as_deref().unwrap_or("default")),
+                    cell_plain(rule_in_words(runner, &cfg)),
+                    cell_toned(
+                        Tone::Muted,
+                        (runner.effort.as_deref())
+                            .map_or_else(|| "Model default".to_owned(), effort_name),
+                    ),
                 ])
             })
             .collect();

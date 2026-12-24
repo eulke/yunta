@@ -1,6 +1,6 @@
+import { PickerList, RadioRow, RadioRows, SelectOf } from "../../components/Picker";
 import type { Draft } from "./draft";
 import { DECIDE_EARLY } from "./newRun";
-import { PickerList, RadioRow, RadioRows, SelectOf } from "./Picker";
 
 /** When the run asks, and the gates a person can answer before it starts. */
 export function DecisionPicker({ draft }: { draft: Draft }) {

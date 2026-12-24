@@ -1529,6 +1529,7 @@ impl PlanReviewState {
             option,
             text,
             answers,
+            model: None,
             expected_revision: Some(self.review_rev),
         })
     }

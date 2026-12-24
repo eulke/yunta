@@ -50,14 +50,6 @@ pub enum SkillDelivery {
     PromptFallback,
 }
 
-/// Model sources available without running a user-supplied command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Discovery {
-    Observed,
-    Families(&'static [&'static str]),
-    CodexAppServer,
-}
-
 /// A state file the CLI replaces atomically: it writes a sibling temporary file and renames it
 /// over `target`. Not `state`: nothing else in the file's directory becomes writable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,10 +239,17 @@ pub struct CliProfile {
     pub args: &'static [&'static str],
     pub kind: ProviderKind,
     pub minimum_version: (u64, u64, u64),
+    /// The start every model ID of the CLI has, which a family's name leaves out. Empty when they
+    /// share none.
+    pub model_prefix: &'static str,
+    /// Whether the CLI takes a family's name, as `opus`, and runs its newest version.
+    pub takes_families: bool,
+    /// The levels its models take, weakest first: what a model nobody listed is read with. A
+    /// listed model says its own.
     pub efforts: &'static [&'static str],
-    pub discovery: Discovery,
-    pub supports_auto: bool,
     pub hosts: &'static [&'static str],
+    /// What it reaches besides `hosts` when it is asked for its models. No session gets them.
+    pub list_hosts: &'static [&'static str],
     /// Literal paths the CLI writes; no entry is a pattern.
     pub state: &'static [&'static str],
     pub replaceable: &'static [ReplaceableState],
@@ -310,25 +309,19 @@ pub struct CliProfile {
 }
 
 impl CliProfile {
-    /// Require a concrete model for a family request. Pins must match exactly.
+    /// Whether a session asked for `requested` runs it when it reports `observed`: the same ID,
+    /// or a version of the family it names.
     pub fn confirms_model(&self, requested: &str, observed: &str) -> bool {
-        if self.families().contains(&requested) {
-            observed
-                .strip_prefix(self.id)
-                .and_then(|s| s.strip_prefix('-'))
-                .and_then(|s| s.strip_prefix(requested))
-                .and_then(|s| s.strip_prefix('-'))
-                .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
-        } else {
-            requested == observed
-        }
-    }
-
-    pub fn families(&self) -> &'static [&'static str] {
-        match self.discovery {
-            Discovery::Families(names) => names,
-            Discovery::Observed | Discovery::CodexAppServer => &[],
-        }
+        let names_a_family =
+            self.takes_families && !requested.contains(|c: char| c.is_ascii_digit());
+        let is_version = |rest: &str| rest.starts_with(|c: char| c.is_ascii_digit());
+        requested == observed
+            || names_a_family
+                && observed
+                    .strip_prefix(self.model_prefix)
+                    .and_then(|rest| rest.strip_prefix(requested))
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .is_some_and(is_version)
     }
 
     /// The API Yunta's built-in gateway's upstream must speak to serve this CLI: the CLI's own,

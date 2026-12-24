@@ -488,6 +488,7 @@ nodes:
                 option: OptionId::parse("adjust").unwrap(),
                 text: Some("Please tighten".into()),
                 answers: BTreeMap::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -512,6 +513,7 @@ nodes:
                 option: OptionId::parse("go").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -643,6 +645,7 @@ nodes:
         option: OptionId::parse("accept").unwrap(),
         text: Some("The tests pass".into()),
         answers: BTreeMap::new(),
+        model: None,
         delegated_actor: None,
         expected_revision: Some(run.revision),
     };

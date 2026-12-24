@@ -31,6 +31,8 @@ Press `Esc` to return from a review or live session to the screen where you open
 
 If a step fails, open **Failure review** to see the attempts, any recorded exit status and the workflow file. Check the named step against the base commit. A personal workflow lives under the daemon user's home directory. Retry repeats the step on the same commit. Stop keeps the history. In the Inbox or on the map, `x` asks to stop an active run and `u` asks to resume a stopped run. Press `Enter` to confirm or `Esc` to cancel.
 
+When a session cannot go on, because its account is out of quota or its provider refuses the model, the map and the failure review say **Goes on with** and a model that can start. Press `o` to pick another model or effort, then `u` on the map or `1` in the review. The key bar says what `u` does: retry, resume or continue with the model you picked. The model applies from that step on, in that run. A run you stop in the middle of a session offers the same.
+
 To use a committed fix, open the stopped run in the same project and press `C`. The screen keeps the original workflow, project and workspace, and fills in the request. Press `Enter` to start a separate run from the new base, or `Esc` to return without starting one. If the commit has not changed, nothing starts. Commit your fix and press `Ctrl+S`, or take **Repeat on the same commit** to test the same base. From a shell, use `yunta run <workflow> --corrects <stopped-run-id>`. The command looks up the original project and workspace. A workspace correction gets a new work item.
 
 The same key can do different things on another screen. Press `?` for the active shortcuts.
@@ -42,7 +44,7 @@ Press `s` from Inbox or Runs, write what the run is for and press `Enter`. The t
 `Tab` goes through the options under the text, and the arrows move among neighbours. `Enter` opens one, `Enter` again picks a row and `Esc` closes it:
 
 - The **workflow** comes first. Press `/` while the text is empty to go straight to the list, then type to find one. `Ctrl+O` edits the YAML of the workflow on the cursor. Some workflows ask for other values instead of a request, and their fields take its place. Text they do not ask for stays as a note for the agents.
-- The **model** applies to all steps, or to one step, for this run only. A locked step keeps the one it has, and so does a step that cannot launch your choice. **Workflow default** undoes a choice. A model with a fallback names what takes over when its provider refuses the account.
+- The **model** says the exact version the run starts with, such as `Opus 5.6 · High`. Open it to [choose another](#choose-the-models-of-a-run) for this run only.
 - **Decisions** answers a gate before the run reaches it. With **Ask at every gate**, nothing passes without you. That includes the workflows the run calls, whose gates the list does not show.
 - **Options** holds the values the workflow does not require. A value left at its default is not sent, so the workflow applies its own.
 
@@ -53,7 +55,17 @@ An option shows when there is something to choose. The line under the box says w
 - The run's screen opens as soon as the daemon accepts the request. `Esc` leaves New run meanwhile, and the run starts all the same.
 - While `yunta tui` runs, leaving the screen keeps the text and what you chose for each workflow. A start clears the text and the choices for its workflow.
 
-A warning beside a model describes a past refusal and cannot confirm the current balance. In Providers (`7`), press `p` to check a provider's setup, or `T` to send it one paid test turn after you confirm.
+In Providers (`7`), press `p` to check a provider's setup, or `T` to send it one paid test turn after you confirm. Each provider shows its models by family, the one it runs by default and when its list was checked. Press `r` to look for new models.
+
+### Choose the models of a run
+
+Open the model with `Enter`. Each provider lists the newest version of each family, and `Enter` on **older versions** opens the rest. Move with `↑` and `↓`, change the effort with `←` and `→`, and press `Enter` when you are done. Press `/` to find a model by its name, its ID or its provider, and `r` to look for new ones.
+
+- When the steps use different runners, the panel starts with **All steps** and a row for each runner, with the steps that share it. Open **All steps** to pick one model for the whole run, or a row to change only its steps. In the list, `c` splits a row that covers several steps and `d` goes back to the defaults.
+- Reviewers that must differ keep their own rows, even when their runner also works in other steps. A model another reviewer uses cannot be picked for them.
+- A provider that cannot start says why under its name, such as **Not signed in**, and its models cannot be picked. The last line of a provider counts the models your organization does not allow, and a search finds each one with that reason.
+- **Ran out of quota** beside a provider describes a past refusal, and its models can still be picked. The warning over the steps says which ones would go on with another model and where the run would stop.
+- **Workflow default** marks what the workflow runs without a choice.
 
 ## Edit settings with the keyboard
 
@@ -61,11 +73,13 @@ Press `S` from Inbox or Runs. Switch layers with `Tab`, `←` or `→`. Project 
 
 - Press `/` to search labels, paths and runner values. Use `↑` and `↓` to select a match and `Enter` to focus it. Outside search, `j` and `k` move between fields. Check the effective value and any constraint below the list.
 - Press `Enter` to edit a field. Press `Space` to toggle a local switch. In a picker, type to filter and use the arrows to choose. A blocked choice shows the reason. `Enter` keeps a value in the draft, `Ctrl+U` clears text and `Esc` cancels.
-- Press `+` to name a runner and choose its provider. In **Model**, select Automatic, choose a suggestion or type a custom ID. **Reasoning effort** follows the provider's CLI. Custom ACP profiles accept text. When you switch providers, review existing overrides before you keep or reset them.
-- Open **Fallback runners** to edit the retry order. Press `+`, find a runner or provider ID and press `Enter` to add it. Select a row with `↑` or `↓`, move it with `←` or `→`, and remove it with `x`. Press `Enter` to keep the list. Check unresolved names before launch. Guards and command secret names use the same controls. Enter only secret names.
+- Under **Runners**, each row says what a runner uses, the version it stands for and what takes over **If it can't run**. Press `Enter` on its model to change it. `Tab` moves between **Latest version**, where a family such as **Opus** moves to each new version your organization allows and **Default** leaves the choice to the CLI, and **Fixed version**, which stays on one until you change it. A fixed version also takes an ID you type. `←` and `→` change the effort.
+- Press `→` on a runner and `Enter` to choose what takes over, in order, when its provider refuses the account. In that list, `←` and `→` move a runner and `x` removes it. With nothing in the list, the run stops and waits for you.
+- Press `+` to add a runner: write its name, then choose its model. `x` removes one after you confirm, and says which runners fall back to it.
+- Guards and command secret names are lists too. Press `+` to add a name, move it with `←` or `→` and remove it with `x`. Enter only secret names.
 - Press `c` to add a command. Use `Ctrl+N` for a new line or paste a multiline command. Select its environment by name. Use `a` to add a dotted key with a JSON value.
 - Enter an exact integer for a count. For time or size, type the amount and press `Tab` to cycle units. You can also type a complete value such as `1h 30m` or `16MiB`.
-- Outside the editor, `x` removes a local override. On a runner's provider or a command's command line, confirm removal of the whole entry with `Enter`.
+- Outside the editor, `x` removes a local override. On a command's command line, confirm removal of the whole entry with `Enter`.
 - Use `y` to inspect Advanced YAML and `e` for the external editor. Invalid YAML opens in the source view for repair. An Admin saves the current draft with `w`. Yunta checks the source and the file revision before writing.
 
 ## Command palette, keymap overlay, and external editor
@@ -95,16 +109,17 @@ Choose an option with `1` through `9`. Outside questions, `a` selects approve or
 A failure or cap decision reads in the engine's words, the same as `yunta decide <run-id>` prints them. The options show their labels alone, because a number key chooses here:
 
 ```text
-builder failed: the provider account's quota is exhausted
+Claude Code ran out of quota
+The builder step was using Opus 5.6, and builder has no fallback. Wait and retry, or go on with another model.
 
 Your .yunta/config.yaml changed since this run started:
-  runners.builder  claude / opus -> codex / gpt-5.3-codex
+  runners.builder  Latest Opus on Claude Code -> GPT 6.3 Astra on Codex
 
 1. retry as it was | 2. apply the new runner from here | 3. stop
 ```
 
 - The review reads the decision again when the terminal window regains focus. Edit your configuration in another window, come back, and the change shows without a restart. Pressing an option the decision withholds, such as `rebind` before anything changed, says why and reads the decision again; if the fresh decision offers it and you have not opened another confirmation meanwhile, the confirmation opens. If that read fails, the press is forgotten.
-- After `rebind`, the run screen says what the engine applied, which is what your configuration gave when you answered, one line per runner: `applied runners.builder  claude / opus -> codex / gpt-5.3-codex`. After `grant`, it says what the engine granted: `granted node sort 7m 30s more of wall time`. These lines show under that run's header alone, and go when you leave the run's screens.
+- After `rebind`, the run screen says what the engine applied, which is what your configuration gave when you answered, one line per runner: `applied runners.builder  Latest Opus on Claude Code -> GPT 6.3 Astra on Codex`. After a retry with another model, it says `goes on with GPT 6.3 Astra · Low`. After `grant`, it says what the engine granted: `granted node sort 7m 30s more of wall time`. These lines show under that run's header alone, and go when you leave the run's screens.
 - A cap decision's `grant` opens with the proposed amount in its field, such as `grant this node 7m 30s more: 7m 30s`. Press `Enter` to grant it, or press `Ctrl+U`, type another amount in the same notation as `yunta grant` takes, and press `Enter`. An empty field grants the proposal.
 - When the engine refuses your answer, such as an amount it cannot read or a runner the organization forbids, its words show in the confirmation, your text stays in the field and the decision stays open. The review reads the decision again: if the decision changed, such as the option no longer being on offer, the confirmation closes and the engine's words stay on the review's message line. A refusal that arrives after you left the review shows on the screen you are on.
 

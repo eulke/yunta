@@ -32,7 +32,7 @@ async function capture(page: Page, project: string, step: string) {
   ).toBeLessThanOrEqual(1);
 }
 
-test("edits command lines and a runner in the same draft, saves the exact values and reopens them", async ({
+test("edits command lines and what takes over from a runner in the same draft, saves the exact values and reopens them", async ({
   page,
 }, info) => {
   test.setTimeout(60_000);
@@ -93,28 +93,17 @@ runners:
     await expect(save).toBeEnabled();
     await capture(page, info.project.name, "command");
     await category(page, "Runners");
-    await page.getByRole("button", { name: /builder.*claude/ }).click();
-    const effort = page.getByLabel("Reasoning effort", { exact: true });
-    await expect(effort).toHaveValue("high");
-    await expect(effort.locator('option[value="ultra"]')).toHaveCount(0);
-    const fallback = page.getByLabel("Add fallback");
-    await expect(fallback.locator('option[value="builder"],option[value="peer"]')).toHaveCount(0);
+    const order = page.getByRole("button", { name: /^If builder can't run: / });
+    await expect(order).toHaveAccessibleName("If builder can't run: peer, then backup");
+    await order.click();
     const move = page.getByRole("button", { name: "Move backup up" });
     await move.press("Enter");
     await expect(move).toBeDisabled();
     await expect(move).toBeFocused();
-    await page.getByRole("combobox", { name: "Provider", exact: true }).selectOption("codex");
-    const dialog = page.getByRole("dialog", { name: "Switch to codex?" });
-    await expect(dialog).toContainText("sonnet");
-    await capture(page, info.project.name, "review");
-    await dialog.getByRole("button", { name: "Cancel" }).click();
-    await expect(page.getByLabel("Model", { exact: true })).toHaveValue("sonnet");
-    await page.getByRole("combobox", { name: "Provider", exact: true }).selectOption("codex");
-    await dialog.getByRole("button", { name: "Use automatic model" }).click();
-    await expect(save).toBeEnabled();
-    await expect(page.getByLabel("Model", { exact: true })).toHaveValue("");
-    await fallback.scrollIntoViewIfNeeded();
     await capture(page, info.project.name, "order");
+    await page.keyboard.press("Escape");
+    await expect(order).toHaveAccessibleName("If builder can't run: backup, then peer");
+    await expect(save).toBeEnabled();
     await category(page, "Limits");
     const visits = page.getByLabel("Step visits", { exact: true });
     await expect(visits).toHaveValue("3");
@@ -152,8 +141,7 @@ runners:
     await category(page, "Limits");
     await expect(visits).toHaveValue("4");
     await category(page, "Runners");
-    await page.getByRole("button", { name: /builder.*codex.*Automatic/ }).click();
-    await expect(page.getByRole("button", { name: "Move backup up" })).toBeDisabled();
+    await expect(order).toHaveAccessibleName("If builder can't run: backup, then peer");
     await category(page, "Commands");
     await page.getByRole("button", { name: /lint.*echo/ }).click();
     await expect(cmd).toHaveValue(script);

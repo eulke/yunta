@@ -14,9 +14,11 @@ use gpui::{
 use yunta_domain::event::RunStatus;
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::RunView;
+use yunta_render::views::session_model;
 
 use crate::connection::DaemonConnection;
 use crate::theme::{mono_font_family, DesktopTheme};
+use crate::views::components::agent_mark;
 use crate::views::talk::MessageBoxView;
 use crate::workspace::{DesktopStore, FocusedPane, Recipient, VoiceEntry, VoiceEntryKind};
 use yunta_render::voice::Group;
@@ -210,8 +212,7 @@ impl Render for AgentDockView {
             || "Live".into(),
             |a| format!("{} · visit {}", a.node, a.visit),
         );
-        let model_caption =
-            active_agent.map_or_else(|| "No agent selected".into(), |a| a.model.clone());
+        let model_caption = active_agent.map_or_else(|| "No agent selected".into(), session_model);
 
         let conn_interrupt = self.connection.clone();
         let run_for_interrupt = active_run.as_ref().map(|r| r.id.clone());
@@ -243,6 +244,10 @@ impl Render for AgentDockView {
                                 theme.ink_body()
                             })
                             .child(SharedString::from(header_title)),
+                    )
+                    .children(
+                        active_agent
+                            .map(|agent| agent_mark(agent.cli, &theme, 14., theme.ink_muted())),
                     )
                     .child(
                         div()

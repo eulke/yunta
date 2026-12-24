@@ -1,39 +1,17 @@
-//! Model discovery, the observed-model cache, and the location of a provider's binary.
+//! Where a provider's binary is: what `PATH` finds, what it resolves to, the directories of the
+//! person's home it needs to read, and which version of it is installed.
 //!
-//! A Codex catalog comes from the CLI itself: [`list_codex_models`] runs `app-server --stdio`
-//! and asks `model/list`, under the launch a session of the same provider gets
-//! ([`crate::launch::derive_launch`] on a read-only [`crate::launch::ResolvedProvider`]): the same
-//! box, home, grants, credential and proxy, so discovery reaches what a session reaches and
-//! nothing else. It builds no confinement or proxy of its own. Antigravity and ACP agents never
-//! get an unrequested `session/new`: their models are observed from real sessions. A CLI with
-//! rolling aliases reports its declared families, plus any concrete default a session observed.
+//! A version manager (Volta, mise, asdf) puts a shim on `PATH` that finds the real program by the
+//! name it was called with. So the path that was found is the one to launch, and the target it
+//! resolves to is only read.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::UNIX_EPOCH;
 
-use futures_util::StreamExt;
-use serde_json::{json, Value};
-use yunta_domain::config::KnownCli;
-use yunta_sandbox::confinement::{canonicalize_best_effort, matches_read_deny, wrap_command};
-use yunta_sandbox::env::SecretRedactor;
+use sha2::{Digest, Sha256};
+use yunta_sandbox::confinement::{canonicalize_best_effort, matches_read_deny};
 use yunta_sandbox::host_paths::HostPaths;
-use yunta_sandbox::process::{ConfinedChild, ProcessMark};
-
-use crate::launch::{write_launch_files, ProviderLaunch};
-use crate::transport::{
-    bounded_line_reader, parse_jsonrpc_line, IncomingJsonRpc, JsonRpcClient, StdioWriter,
-};
-
-/// 3 s wall-clock cap keeps interactive doctor and model-picker calls responsive while giving local Codex startup enough headroom.
-pub const MODEL_DISCOVERY_TIMEOUT_MS: u64 = 3_000;
-
-/// 5-minute positive cache TTL balances fresh provider catalog visibility against avoiding repeated confined CLI spawns.
-pub const MODEL_DISCOVERY_CACHE_TTL_SECS: u64 = 300;
-
-/// 30 s negative cache TTL dampens spawn storms after a failed probe while recovering promptly once a user installs or logs into Codex.
-pub const MODEL_DISCOVERY_NEG_CACHE_TTL_SECS: u64 = 30;
 
 /// 256-byte prefix matches typical kernel interpreter line limits so shebang inspection never scans full binaries.
 const MAX_SHEBANG_BYTES: usize = 256;
@@ -94,33 +72,6 @@ impl ResolvedProviderBinary {
     }
 }
 
-/// How one provider's model catalog was obtained (mirrors protocol `ModelDiscoverySource`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DiscoverySource {
-    Live,
-    Observed,
-    RollingAliases,
-    Unavailable,
-}
-
-/// Discovered model capabilities and catalog for one provider.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiscoveredProviderModels {
-    pub source: DiscoverySource,
-    pub default_model: Option<String>,
-    pub models: Vec<String>,
-    pub note: Option<String>,
-}
-
-/// Binary launch + canonical path and modification timestamps used to invalidate cached discovery entries when a CLI upgrades.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BinaryFingerprint {
-    pub launch_path: PathBuf,
-    pub launch_modified: Option<SystemTime>,
-    pub canonical_path: PathBuf,
-    pub canonical_modified: Option<SystemTime>,
-}
-
 /// Resolves `program` against `path_var`, preserving the located `launch_path` for shim managers
 /// (Volta, mise, asdf) while collecting its canonical symlink target and tight `$HOME`-resident
 /// toolchain directories (such as `~/.local/bin`, `~/.cargo/bin`, `~/.nvm/versions/node/<ver>`).
@@ -155,24 +106,26 @@ pub fn resolve_provider_binary(
     })
 }
 
-/// Computes a lightweight [`BinaryFingerprint`] for `binary` against `path_var` covering both
-/// the located shim/launch path and its canonical target so upgrades always invalidate the cache.
+/// A digest of the installed version of `program`: it changes when the shim `path_var` finds, or
+/// the program it leads to, is another file or was written again. `None` when nothing is found.
+/// It names no path, so it can be kept in a file.
 #[must_use]
-pub fn binary_fingerprint(program: &Path, path_var: &str) -> Option<BinaryFingerprint> {
+pub fn installed_version(program: &Path, path_var: &str) -> Option<String> {
     let located = locate_binary(program, path_var)?;
     let canonical = canonicalize_best_effort(&located);
-    let launch_modified = std::fs::symlink_metadata(&located)
-        .ok()
-        .and_then(|m| m.modified().ok());
-    let canonical_modified = std::fs::metadata(&canonical)
-        .ok()
-        .and_then(|m| m.modified().ok());
-    Some(BinaryFingerprint {
-        launch_path: located,
-        launch_modified,
-        canonical_path: canonical,
-        canonical_modified,
-    })
+    let files = [
+        (&located, std::fs::symlink_metadata(&located)),
+        (&canonical, std::fs::metadata(&canonical)),
+    ];
+    let mut version = Sha256::new();
+    for (path, file) in files {
+        version.update(path.as_os_str().as_encoded_bytes());
+        version.update([0]);
+        let written = file.and_then(|file| file.modified()).ok();
+        let written = written.and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+        version.update(written.map_or(0, |at| at.as_nanos()).to_be_bytes());
+    }
+    Some(const_hex::encode(version.finalize()))
 }
 
 fn locate_binary(program: &Path, path_var: &str) -> Option<PathBuf> {
@@ -393,388 +346,6 @@ fn collect_home_toolchain_dir(
             && !canon_home.starts_with(&dir)
         {
             out.insert(dir);
-        }
-    }
-}
-
-/// The live probe runs for the canonical Codex profile or a named `cli: codex` profile that
-/// does not override the executable via `command:` or `acp:`.
-pub fn codex_probe_profile(
-    provider: &str,
-    cli: Option<KnownCli>,
-) -> Option<&'static yunta_provider_catalog::CliProfile> {
-    codex_probe_profile_for_config(provider, cli, None)
-}
-
-/// Variant of [`codex_probe_profile`] accepting optional [`yunta_domain::config::ProviderConfig`]
-/// so named `cli: codex` gateway profiles with an empty `launch_command()` also run confined
-/// live model discovery.
-pub fn codex_probe_profile_for_config(
-    provider: &str,
-    cli: Option<KnownCli>,
-    configured: Option<&yunta_domain::config::ProviderConfig>,
-) -> Option<&'static yunta_provider_catalog::CliProfile> {
-    let profile = cli?.profile();
-    if profile.discovery != yunta_provider_catalog::Discovery::CodexAppServer {
-        return None;
-    }
-    let allowed = profile.id == provider
-        || configured.is_some_and(|cfg| cfg.cli == cli && cfg.launch_command().is_empty());
-    allowed.then_some(profile)
-}
-
-/// Passive discovery never launches a configured command. Family names come
-/// from the same profile that classifies runner selections.
-pub fn passive_catalog(
-    cli: Option<KnownCli>,
-    (default_model, mut models): (Option<String>, Vec<String>),
-) -> DiscoveredProviderModels {
-    let families = cli.map_or(&[][..], |c| c.profile().families());
-    let (source, note) = if !families.is_empty() {
-        models = families.iter().map(|s| (*s).to_string()).collect();
-        (DiscoverySource::RollingAliases, None)
-    } else if default_model.is_some() || !models.is_empty() {
-        (DiscoverySource::Observed, None)
-    } else {
-        let note = if cli.is_some_and(|c| {
-            c.profile().discovery == yunta_provider_catalog::Discovery::CodexAppServer
-        }) {
-            "models are observed automatically when a Codex session opens"
-        } else {
-            "models are observed automatically when an ACP session opens"
-        };
-        (DiscoverySource::Unavailable, Some(note.to_string()))
-    };
-    DiscoveredProviderModels {
-        source,
-        default_model,
-        models,
-        note,
-    }
-}
-
-/// Asks one Codex launch for its models: `app-server --stdio` under the launch's confinement,
-/// then `initialize` and `model/list` over JSON-RPC, within `MODEL_DISCOVERY_TIMEOUT_MS`. It
-/// writes the launch's files first and removes the private ones once the process ends.
-/// `process_mark` is the mark the launch's box carries, which the sweep of the process's
-/// descendants finds. A failure is the catalog's note, with `redactor` applied.
-pub async fn list_codex_models(
-    launch: &ProviderLaunch,
-    process_mark: &ProcessMark,
-    redactor: &SecretRedactor,
-) -> DiscoveredProviderModels {
-    let unavailable = |note: &str| DiscoveredProviderModels {
-        source: DiscoverySource::Unavailable,
-        default_model: None,
-        models: Vec::new(),
-        note: Some(redactor.redact(note)),
-    };
-    let private_files = match write_launch_files(&launch.files).await {
-        Ok(files) => files,
-        Err(err) => {
-            return unavailable(&format!(
-                "cannot write the files of the codex discovery launch: {err}"
-            ))
-        }
-    };
-    let listed = query_model_list(launch, process_mark).await;
-    private_files.remove_now();
-    match listed {
-        Ok((models, default_model)) if !models.is_empty() => DiscoveredProviderModels {
-            source: DiscoverySource::Live,
-            default_model,
-            models,
-            note: None,
-        },
-        Ok(_) => unavailable("codex returned an empty model list"),
-        Err(err) => unavailable(&err),
-    }
-}
-
-async fn query_model_list(
-    launch: &ProviderLaunch,
-    process_mark: &ProcessMark,
-) -> Result<(Vec<String>, Option<String>), String> {
-    let args = launch.args(["app-server".to_string(), "--stdio".to_string()]);
-    let wrapped = wrap_command(&launch.confinement, &launch.program, &args)
-        .map_err(|e| format!("confined codex discovery unavailable: {e}"))?;
-    let mut confined = ConfinedChild::spawn(wrapped, process_mark.clone())
-        .map_err(|e| format!("failed to spawn confined codex discovery: {e}"))?;
-
-    let stdin = confined
-        .child
-        .stdin
-        .take()
-        .ok_or_else(|| "codex discovery child missing stdin".to_string())?;
-    let stdout = confined
-        .child
-        .stdout
-        .take()
-        .ok_or_else(|| "codex discovery child missing stdout".to_string())?;
-    let stderr_drain = confined.child.stderr.take().map(|mut stderr| {
-        tokio::spawn(async move {
-            // best-effort: drain stderr so verbose Codex diagnostics never block the pipe.
-            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-        })
-    });
-
-    let writer = StdioWriter::new(stdin);
-    let rpc = JsonRpcClient::new(writer.clone(), "codex-discovery");
-    let rpc_reader = rpc.clone();
-
-    let reader_task = tokio::spawn(async move {
-        let mut lines = bounded_line_reader(stdout);
-        while let Some(Ok(line)) = lines.next().await {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(IncomingJsonRpc::Response { id, outcome }) = parse_jsonrpc_line(trimmed) {
-                rpc_reader.resolve_response(&id, outcome);
-            }
-        }
-        rpc_reader.fail_all_pending("codex discovery stdout closed");
-    });
-
-    let timeout = Duration::from_millis(MODEL_DISCOVERY_TIMEOUT_MS);
-    let listed = tokio::time::timeout(timeout, async {
-        rpc.call(
-            "initialize",
-            json!({
-                "clientInfo": {
-                    "name": "yunta",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            }),
-            timeout,
-        )
-        .await
-        .map_err(|e| format!("codex initialize failed: {e}"))?;
-        rpc.notify("initialized", json!({}))
-            .await
-            .map_err(|e| format!("codex initialized notify failed: {e}"))?;
-        let resp = rpc
-            .call("model/list", json!({}), timeout)
-            .await
-            .map_err(|e| format!("codex model/list failed: {e}"))?;
-        Ok::<_, String>(parse_codex_model_list_response(&resp))
-    })
-    .await;
-
-    rpc.close_stdin().await;
-    reader_task.abort();
-    if let Some(task) = stderr_drain {
-        task.abort();
-    }
-    confined.terminate_and_sweep().await;
-
-    listed.unwrap_or_else(|_| {
-        Err(format!(
-            "codex model/list timed out after {MODEL_DISCOVERY_TIMEOUT_MS}ms"
-        ))
-    })
-}
-
-/// Parses Codex `model/list` JSON-RPC response payloads into `(models, default_model)`.
-#[must_use]
-pub fn parse_codex_model_list_response(resp: &Value) -> (Vec<String>, Option<String>) {
-    let items = resp
-        .get("data")
-        .or_else(|| resp.get("models"))
-        .and_then(Value::as_array)
-        .or_else(|| resp.as_array());
-    let mut models = Vec::new();
-    let mut default_model: Option<String> = resp
-        .get("defaultModel")
-        .or_else(|| resp.get("default_model"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-
-    if let Some(arr) = items {
-        for entry in arr {
-            if let Some(id) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                if !models.iter().any(|m| m == id) {
-                    models.push(id.to_string());
-                }
-            } else if let Some(obj) = entry.as_object() {
-                if obj.get("hidden").and_then(Value::as_bool) == Some(true) {
-                    continue;
-                }
-                let id = obj
-                    .get("id")
-                    .or_else(|| obj.get("model"))
-                    .or_else(|| obj.get("name"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if let Some(id) = id {
-                    if !models.iter().any(|m| m == id) {
-                        models.push(id.to_string());
-                    }
-                    let is_def = obj
-                        .get("isDefault")
-                        .or_else(|| obj.get("is_default"))
-                        .or_else(|| obj.get("default"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    if is_def && default_model.is_none() {
-                        default_model = Some(id.to_string());
-                    }
-                }
-            }
-        }
-    }
-    (models, default_model)
-}
-
-#[derive(Debug, Clone)]
-struct CachedDiscoveryEntry {
-    cached_at: Instant,
-    fingerprint: Option<BinaryFingerprint>,
-    is_negative: bool,
-    catalog: DiscoveredProviderModels,
-}
-
-#[derive(Debug, Clone, Default)]
-struct ObservedProviderModels {
-    default_model: Option<String>,
-    models: BTreeSet<String>,
-}
-
-/// Cache keyed by the effective profile name. The caller resolves bare aliases
-/// with the session configuration so a named ACP profile stays independent.
-#[derive(Debug, Default)]
-pub struct ModelDiscoveryCache {
-    live_cache: Mutex<BTreeMap<String, CachedDiscoveryEntry>>,
-    observed: Mutex<BTreeMap<String, ObservedProviderModels>>,
-}
-
-impl ModelDiscoveryCache {
-    /// Creates an empty discovery and observation cache.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Records a concrete resolved model and optional candidate list observed from a real confined session.
-    ///
-    /// Only updates `default_model` when `is_auto` is `true` so sessions with an explicit pinned
-    /// model do not overwrite the provider's observed automatic default.
-    pub fn record_observed(
-        &self,
-        provider: &str,
-        resolved_model: Option<&str>,
-        is_auto: bool,
-        available_models: &[String],
-    ) {
-        let Ok(mut guard) = self.observed.lock() else {
-            return;
-        };
-        let key = provider.to_string();
-        let entry = guard.entry(key).or_default();
-        if let Some(m) = resolved_model.map(str::trim).filter(|s| !s.is_empty()) {
-            if is_auto {
-                entry.default_model = Some(m.to_string());
-            }
-            entry.models.insert(m.to_string());
-        }
-        for m in available_models {
-            let trimmed = m.trim();
-            if !trimmed.is_empty() {
-                entry.models.insert(trimmed.to_string());
-            }
-        }
-    }
-
-    /// Returns passively observed `(default_model, sorted_models)` for `provider`.
-    #[must_use]
-    pub fn observed_for(&self, provider: &str) -> (Option<String>, Vec<String>) {
-        self.observed
-            .lock()
-            .ok()
-            .and_then(|g| {
-                g.get(provider)
-                    .map(|o| (o.default_model.clone(), o.models.iter().cloned().collect()))
-            })
-            .unwrap_or_else(|| (None, Vec::new()))
-    }
-
-    /// Looks up a fresh cached live-discovery entry for `provider` matching `current_fp`.
-    #[must_use]
-    pub fn get_live(
-        &self,
-        provider: &str,
-        current_fp: Option<&BinaryFingerprint>,
-    ) -> Option<DiscoveredProviderModels> {
-        self.get_live_at(provider, current_fp, Instant::now())
-    }
-
-    /// Looks up a cached live-discovery entry evaluated against an explicit monotonic `now`
-    /// instant (used directly by unit tests to verify TTL boundaries without sleeps).
-    #[must_use]
-    pub fn get_live_at(
-        &self,
-        provider: &str,
-        current_fp: Option<&BinaryFingerprint>,
-        now: Instant,
-    ) -> Option<DiscoveredProviderModels> {
-        let guard = self.live_cache.lock().ok()?;
-        let entry = guard.get(provider)?;
-        if entry.fingerprint.as_ref() != current_fp {
-            return None;
-        }
-        let ttl = if entry.is_negative {
-            Duration::from_secs(MODEL_DISCOVERY_NEG_CACHE_TTL_SECS)
-        } else {
-            Duration::from_secs(MODEL_DISCOVERY_CACHE_TTL_SECS)
-        };
-        if now.saturating_duration_since(entry.cached_at) >= ttl {
-            return None;
-        }
-        Some(entry.catalog.clone())
-    }
-
-    /// Returns any previously cached live-discovery entry (even if expired) without spawning a probe.
-    #[must_use]
-    pub fn get_cached_any(&self, provider: &str) -> Option<DiscoveredProviderModels> {
-        self.live_cache
-            .lock()
-            .ok()
-            .and_then(|g| g.get(provider).map(|e| e.catalog.clone()))
-    }
-
-    /// Stores a live-discovery result (positive or negative) keyed by `provider` and `fingerprint`.
-    pub fn insert_live(
-        &self,
-        provider: &str,
-        fingerprint: Option<BinaryFingerprint>,
-        catalog: DiscoveredProviderModels,
-    ) {
-        self.insert_live_at(provider, fingerprint, catalog, Instant::now());
-    }
-
-    /// Stores a live-discovery result stamped with an explicit monotonic `now` instant.
-    pub fn insert_live_at(
-        &self,
-        provider: &str,
-        fingerprint: Option<BinaryFingerprint>,
-        catalog: DiscoveredProviderModels,
-        now: Instant,
-    ) {
-        let key = provider.to_string();
-        let is_negative = catalog.source == DiscoverySource::Unavailable;
-        if let Ok(mut guard) = self.live_cache.lock() {
-            guard.insert(
-                key,
-                CachedDiscoveryEntry {
-                    cached_at: now,
-                    fingerprint,
-                    is_negative,
-                    catalog,
-                },
-            );
         }
     }
 }
@@ -1021,110 +592,37 @@ mod tests {
         );
     }
 
+    /// An upgrade in place and a shim that leads to another program are both another version.
+    #[cfg(unix)]
     #[test]
-    fn discovery_cache_honors_positive_and_negative_ttls_fingerprint_and_auto_only_default() {
-        let cache = ModelDiscoveryCache::new();
-        let t0 = Instant::now();
-        let fp1 = BinaryFingerprint {
-            launch_path: PathBuf::from("/bin/codex"),
-            launch_modified: None,
-            canonical_path: PathBuf::from("/opt/codex-1"),
-            canonical_modified: None,
-        };
-        let fp2 = BinaryFingerprint {
-            launch_path: PathBuf::from("/bin/codex"),
-            launch_modified: None,
-            canonical_path: PathBuf::from("/opt/codex-2"),
-            canonical_modified: None,
-        };
+    fn an_upgrade_is_another_version() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
 
-        let live = DiscoveredProviderModels {
-            source: DiscoverySource::Live,
-            default_model: Some("gpt-5.4-codex".to_string()),
-            models: vec!["gpt-5.4-codex".to_string()],
-            note: None,
+        let dir = tempfile::tempdir().unwrap();
+        let program = |name: &str, seconds: u64| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let written = UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(written).unwrap();
+            path
         };
-        cache.insert_live_at("codex", Some(fp1.clone()), live, t0);
-        assert!(cache
-            .get_live_at(
-                "codex",
-                Some(&fp1),
-                t0 + Duration::from_secs(MODEL_DISCOVERY_CACHE_TTL_SECS - 1)
-            )
-            .is_some());
-        assert!(cache
-            .get_live_at(
-                "codex",
-                Some(&fp1),
-                t0 + Duration::from_secs(MODEL_DISCOVERY_CACHE_TTL_SECS)
-            )
-            .is_none());
-        assert!(
-            cache.get_live_at("codex", Some(&fp2), t0).is_none(),
-            "binary fingerprint change must invalidate cache immediately"
-        );
+        let path_var = dir.path().join("bin").to_string_lossy().into_owned();
+        std::fs::create_dir(&path_var).unwrap();
+        let version = || installed_version(Path::new("codex"), &path_var);
+        assert_eq!(version(), None);
 
-        let neg = DiscoveredProviderModels {
-            source: DiscoverySource::Unavailable,
-            default_model: None,
-            models: Vec::new(),
-            note: Some("failed".to_string()),
-        };
-        cache.insert_live_at("codex", Some(fp1.clone()), neg, t0);
-        assert!(cache
-            .get_live_at(
-                "codex",
-                Some(&fp1),
-                t0 + Duration::from_secs(MODEL_DISCOVERY_NEG_CACHE_TTL_SECS - 1)
-            )
-            .is_some());
-        assert!(cache
-            .get_live_at(
-                "codex",
-                Some(&fp1),
-                t0 + Duration::from_secs(MODEL_DISCOVERY_NEG_CACHE_TTL_SECS)
-            )
-            .is_none());
-
-        // Pinned sessions add to observed models without overwriting observed automatic default.
-        cache.record_observed("agy", Some("custom-agent"), true, &[]);
-        cache.record_observed("antigravity", Some("gemini-pro-auto"), true, &[]);
-        cache.record_observed("antigravity", Some("gemini-pinned-special"), false, &[]);
-        let (def, models) = cache.observed_for("antigravity");
-        assert_eq!(def.as_deref(), Some("gemini-pro-auto"));
-        assert!(!models.contains(&"custom-agent".to_string()));
-        assert!(models.contains(&"gemini-pro-auto".to_string()));
-        assert!(models.contains(&"gemini-pinned-special".to_string()));
-    }
-
-    #[test]
-    fn a_named_codex_profile_is_discovered_live_unless_its_command_overrides_the_binary() {
-        let named_codex = yunta_domain::config::ProviderConfig {
-            cli: Some(KnownCli::Codex),
-            acp: Vec::new(),
-            command: Vec::new(),
-            hosts: Vec::new(),
-            env: BTreeMap::new(),
-            secrets: BTreeMap::new(),
-            gateway: None,
-            loads: None,
-            source_scope: None,
-        };
-        assert!(codex_probe_profile_for_config(
-            "codex-corp",
-            Some(KnownCli::Codex),
-            Some(&named_codex)
-        )
-        .is_some());
-        let custom_cmd_codex = yunta_domain::config::ProviderConfig {
-            command: vec!["/usr/local/bin/my-codex".into()],
-            ..named_codex
-        };
-        assert!(codex_probe_profile_for_config(
-            "codex-corp",
-            Some(KnownCli::Codex),
-            Some(&custom_cmd_codex)
-        )
-        .is_none());
+        let shim = Path::new(&path_var).join("codex");
+        symlink(program("codex-1", 1_000), &shim).unwrap();
+        let first = version().unwrap();
+        assert_eq!(version().as_ref(), Some(&first));
+        program("codex-1", 2_000);
+        let rewritten = version().unwrap();
+        assert_ne!(rewritten, first);
+        std::fs::remove_file(&shim).unwrap();
+        symlink(program("codex-2", 2_000), &shim).unwrap();
+        assert_ne!(version().unwrap(), rewritten);
+        assert!(!rewritten.contains("codex"));
     }
 }

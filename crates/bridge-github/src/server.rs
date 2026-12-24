@@ -1573,6 +1573,7 @@ mod tests {
             worker_recovery: None,
             work_item_fingerprint: Some(format!("github:acme/app#{issue}")),
             project: None,
+            stopped_on: None,
         }
     }
 

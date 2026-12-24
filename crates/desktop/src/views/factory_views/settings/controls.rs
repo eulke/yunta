@@ -22,7 +22,6 @@ impl FactoryWorkspaceView {
         let Some(editor) = self.active_editor(cx) else {
             return;
         };
-        let owner = editor.owner(cx).to_string();
         let Some(field) = editor.fields.iter_mut().find(|field| field.key == key) else {
             return;
         };
@@ -32,7 +31,7 @@ impl FactoryWorkspaceView {
         let items = &mut field.names;
         match op {
             ListEdit::Add(name) => {
-                if let Err(reason) = reference.validate(&name, &owner, items) {
+                if let Err(reason) = reference.validate(&name, items) {
                     self.settings.error = Some(reason.into());
                     cx.notify();
                     return;
@@ -90,9 +89,6 @@ impl FactoryWorkspaceView {
                 TextInputEvent::Submitted(_) => this.apply_setting(cx),
                 TextInputEvent::Cancelled => this.cancel_setting(cx),
                 TextInputEvent::Changed(_) => {
-                    if key == "model" {
-                        this.confirm_model(cx);
-                    }
                     this.settings.error = None;
                     cx.notify();
                 }
@@ -112,10 +108,6 @@ impl FactoryWorkspaceView {
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> gpui::Div {
-        let Some(editor) = self.settings.pending.get(&layer(self.store.read(cx))) else {
-            return col(t);
-        };
-        let owner = editor.owner(cx);
         let choices = reference.choices(form);
         let search = field.text(cx);
         let mut body = col(t).gap(t.space(Space::Xs));
@@ -125,9 +117,7 @@ impl FactoryWorkspaceView {
                 t,
             ));
         }
-        if reference == Reference::Fallback {
-            body = body.child(hint("Yunta tries these alternatives in order.", t));
-        } else if reference == Reference::Secret {
+        if reference == Reference::Secret {
             body = body.child(hint("Use names only. Never enter secret values.", t));
         }
         for (index, name) in field.names.iter().enumerate() {
@@ -135,16 +125,11 @@ impl FactoryWorkspaceView {
             let mut line = row(t)
                 .max_w(t.scaled(550.))
                 .child(format!("{position}. {name}"));
-            if let Some(detail) = choices.get(name) {
-                if !detail.is_empty() {
-                    line = line.child(hint(detail.clone(), t));
-                }
-            } else {
+            if !choices.contains(name) {
                 line = line.child(warning("Unverified reference", t));
             }
-            if let Err(reason) =
-                reference.validate(name, owner, field.names.get(..index).unwrap_or_default())
-            {
+            let before = field.names.get(..index).unwrap_or_default();
+            if let Err(reason) = reference.validate(name, before) {
                 line = line.child(warning(reason, t));
             }
             line = line.child(div().flex_1());
@@ -200,9 +185,9 @@ impl FactoryWorkspaceView {
         );
         body = body.child(actions);
         if !search.is_empty() {
-            if let Err(reason) = reference.validate(search, owner, &field.names) {
+            if let Err(reason) = reference.validate(search, &field.names) {
                 body = body.child(warning(reason, t));
-            } else if !choices.contains_key(search) {
+            } else if !choices.contains(search) {
                 body = body.child(hint(
                     "A manual name can stay in the draft. Check it before launch.",
                     t,
@@ -212,17 +197,14 @@ impl FactoryWorkspaceView {
         let query = search.to_lowercase();
         let mut candidates = row(t);
         let mut found = false;
-        for (name, detail) in choices {
-            if reference.validate(&name, owner, &field.names).is_err()
-                || !format!("{name} {detail}").to_lowercase().contains(&query)
+        for name in choices {
+            // A space typed after a whole name still finds it.
+            if reference.validate(&name, &field.names).is_err()
+                || !format!("{name} ").to_lowercase().contains(&query)
             {
                 continue;
             }
-            let label = if detail.is_empty() {
-                name.clone()
-            } else {
-                format!("{name} · {detail}")
-            };
+            let label = name.clone();
             let id = format!("settings-add-{}-{name}", field.key);
             let key = field.key.clone();
             let input = field.input.clone();
@@ -338,34 +320,6 @@ impl FactoryWorkspaceView {
         )
     }
 
-    fn confirm_model(&mut self, cx: &App) {
-        if let Some(editor) = self.active_editor(cx) {
-            editor.model_provider = editor.text("provider", cx).to_string();
-        }
-    }
-
-    fn review_model(&self, t: &DesktopTheme, editable: bool, cx: &Context<Self>) -> gpui::Div {
-        row(t)
-            .child(warning(
-                "The provider changed. Choose Automatic, another model or confirm the pinned ID.",
-                t,
-            ))
-            .child(
-                small_btn(
-                    "settings-confirm-model",
-                    "Keep model ID",
-                    editable,
-                    t,
-                    cx.listener(|this, _, _, cx| {
-                        this.confirm_model(cx);
-                        this.settings.error = None;
-                        cx.notify();
-                    }),
-                )
-                .debug_selector(|| "settings-confirm-model".into()),
-            )
-    }
-
     fn quantity_controls(
         &self,
         field: &Field,
@@ -428,14 +382,8 @@ impl FactoryWorkspaceView {
         let mut choices = row(t);
         for (idx, value) in options.into_iter().enumerate() {
             let id = format!("settings-choice-{key}-{idx}");
-            let chosen = current == value
-                || (key == "effort" && value.eq_ignore_ascii_case(current.trim()))
-                || (key == "model"
-                    && value.is_empty()
-                    && current.trim().eq_ignore_ascii_case("auto"));
+            let chosen = current == value;
             let label = match (key, value.as_str()) {
-                ("model", "") => "Automatic",
-                ("effort", "") => "Provider default",
                 ("environment", "") => "Default",
                 ("cli", "") => "ACP",
                 (_, "") => "Inherit",
@@ -445,7 +393,6 @@ impl FactoryWorkspaceView {
             }
             .to_owned();
             let input = field.input.clone();
-            let model = key == "model";
             let btn = small_btn(
                 &id,
                 &label,
@@ -453,9 +400,6 @@ impl FactoryWorkspaceView {
                 t,
                 cx.listener(move |this, _, _, cx| {
                     input.update(cx, |i, cx| i.set_text(value.clone(), cx));
-                    if model {
-                        this.confirm_model(cx);
-                    }
                     this.settings.error = None;
                     cx.notify();
                 }),
@@ -475,7 +419,6 @@ impl FactoryWorkspaceView {
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> gpui::Div {
-        let s = self.store.read(cx);
         let mut body = col(t).child(
             row(t)
                 .child(crate::views::components::heading(
@@ -488,14 +431,9 @@ impl FactoryWorkspaceView {
         if let Some(message) = &self.settings.error {
             body = body.child(div().text_color(t.tone_danger_fg()).child(message.clone()));
         }
-        let id = editor.text("provider", cx);
-        let resolved = provider(form, id);
         for field in &editor.fields {
             let key = field.key.as_str();
-            let mut group = if field.kind == Kind::Toggle
-                || key == "cli"
-                || (key == "effort" && resolved.is_some_and(|p| p.cli.is_some()))
-            {
+            let mut group = if field.kind == Kind::Toggle || key == "cli" {
                 row(t).gap(t.space(Space::Sm))
             } else {
                 col(t).gap(t.space(Space::Xs))
@@ -534,102 +472,10 @@ impl FactoryWorkspaceView {
                         t,
                     ))
                 }
-                "provider" => {
-                    options = providers(form);
-                    if !current.is_empty() && form.catalog.is_some() && resolved.is_none() {
-                        group = group.child(warning(
-                            "Provider missing from this draft. Check the ID before launch.",
-                            t,
-                        ));
-                    }
-                }
                 "cli" => {
                     show_input = false;
                     options.push(String::new());
                     options.extend(KnownCli::ALL.iter().map(|c| c.profile().id.to_owned()));
-                }
-                "model" => {
-                    options.push(String::new());
-                    let models = if form.catalog.is_some() && resolved.is_none() {
-                        None
-                    } else {
-                        let cli = resolved.and_then(|p| p.cli.as_deref());
-                        s.provider_models
-                            .iter()
-                            .find(|c| c.provider == id)
-                            .or_else(|| {
-                                s.provider_models
-                                    .iter()
-                                    .find(|c| Some(c.provider.as_str()) == cli)
-                            })
-                    };
-                    if let Some(models) = models {
-                        let source = match models.source {
-                            ModelDiscoverySource::RollingAliases => "Rolling aliases",
-                            ModelDiscoverySource::Live => "Discovered models",
-                            ModelDiscoverySource::Observed => "Observed models",
-                            ModelDiscoverySource::Unavailable => "Model list unavailable",
-                        };
-                        group = group.child(hint(
-                            format!("{source} · You can also enter a model ID."),
-                            t,
-                        ));
-                        let query = current.trim().to_lowercase();
-                        let filter = !query.is_empty()
-                            && query != "auto"
-                            && !editor.needs_review(cx)
-                            && !models.models.iter().any(|m| m.eq_ignore_ascii_case(&query));
-                        options.extend(
-                            models
-                                .models
-                                .iter()
-                                .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("auto"))
-                                .filter(|m| !filter || m.to_lowercase().contains(&query))
-                                .cloned(),
-                        );
-                        if filter && options.len() == 1 {
-                            group = group.child(hint(
-                                "Manual model ID. Check that the provider accepts it.",
-                                t,
-                            ));
-                        }
-                    }
-                    if models.is_none_or(|entry| entry.models.is_empty())
-                        && !id.is_empty()
-                        && !s.active_daemon.is_preview
-                    {
-                        group = group.child(row(t).child(small_btn(
-                            "settings-models",
-                            "Load available models",
-                            editable,
-                            t,
-                            cx.listener(|this, _, _, cx| {
-                                this.connection.update(cx, |c, cx| c.load_providers(cx))
-                            }),
-                        )));
-                    }
-                    if editor.needs_review(cx) {
-                        group = group.child(self.review_model(t, editable, cx));
-                    }
-                }
-                "effort" => {
-                    options.push(String::new());
-                    if let Some(p) = resolved.filter(|p| p.cli.is_some()) {
-                        show_input = false;
-                        options.extend(p.efforts.iter().cloned());
-                        if let Some(reason) = editor.effort_error(form, cx) {
-                            group = group.child(warning(format!("{current} · {reason}"), t));
-                        }
-                    } else {
-                        group = group.child(hint(
-                            if resolved.is_some() {
-                                "Custom ACP effort"
-                            } else {
-                                "No resolved effort list. Enter a value or use the default."
-                            },
-                            t,
-                        ));
-                    }
                 }
                 "environment" => {
                     options.push(String::new());

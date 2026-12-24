@@ -6,8 +6,9 @@ import { Button } from "../../components/ui";
 import { GrowingText, WritingBox } from "../../components/WritingBox";
 import type { RunView, VoiceMessage } from "../../protocol/generated";
 import { useRunMutations, useVoiceMessages } from "../../protocol/queries";
+import { ModelInUse, sessionInUse } from "../models/ModelInUse";
 import { MESSAGE_FIELD } from "./runPage";
-import { nextAgent, onlyRunner } from "./runView";
+import { nextAgent, onlyModel, onlyRunner } from "./runView";
 import { callKey, conversationBlocks, ToolGroup } from "./ToolActivity";
 import "./RunConversation.css";
 
@@ -89,6 +90,7 @@ export function RunConversation({
   const awaited = selected === FIRST_SESSION ? nextAgent(run) : undefined;
   const session = run.sessions.find((s) => s.id === selected);
   const runner = session?.runner ?? (awaited && onlyRunner(awaited));
+  const model = session ? sessionInUse(session) : awaited && onlyModel(run, awaited);
   const frames = messages.filter((m) => m.session_id === selected).sort((a, b) => a.seq - b.seq);
   const latest = frames.at(-1);
   const canSend =
@@ -248,6 +250,11 @@ export function RunConversation({
             {awaited?.label}
           </p>
         )}
+        {model ? (
+          <p className="mr-auto text-label text-ink-muted">
+            <ModelInUse of={model} />
+          </p>
+        ) : null}
         <span className="text-caption text-ink-muted">
           {active.length} live · Recent activity only
         </span>
@@ -302,7 +309,7 @@ export function RunConversation({
                       <Bot className="size-6 rounded-md bg-surface-subtle p-1 text-tone-accent-fg" />
                       <strong>{session?.runner ?? "Agent"}</strong>
                       <span className="text-ink-muted">
-                        {session?.node} · {session?.model}
+                        {session?.node} · {session?.model_name}
                       </span>
                     </div>
                     <p className="mt-1 sm:ml-8 max-w-[70ch] leading-relaxed whitespace-pre-wrap">

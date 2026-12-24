@@ -3,8 +3,9 @@
 //! Its map:
 //!
 //! - `declaration`: Declarative [`declaration::ProviderDeclaration`] profiles bound to the built-in CLI registry.
-//! - `discovery`: Confined Codex model catalog discovery, passive ACP/Claude model caches, and provider binary canonicalization.
+//! - `binary`: Where a provider's binary is, what of the home it needs to read, and which version is installed.
 //! - `launch`: [`launch::resolve_provider`] and [`launch::derive_launch`], the one way a provider CLI's launch is decided and derived.
+//! - `model_list`: [`model_list::list_models`], what a CLI says it offers: its models, their effort levels and its default.
 //! - `machine`: [`machine::read_machine_settings`], what this machine's managed settings impose on a CLI, and the issue an undeclared base URL among them raises.
 //! - `activity`: Redaction, text boundaries and bounded input and result previews for live tools.
 //! - `port`: [`port::ProviderRuntime`], [`port::Session`], [`port::SessionEvent`], [`port::PolicyBroker`], and error classification.
@@ -18,13 +19,14 @@
 
 pub mod acp;
 mod activity;
+pub mod binary;
 pub mod claude;
 pub mod codex;
 pub mod codex_config;
 pub mod declaration;
-pub mod discovery;
 pub mod launch;
 pub mod machine;
+pub mod model_list;
 pub mod port;
 pub mod probe;
 pub mod skills;

@@ -1947,15 +1947,19 @@ impl Dispatcher {
         let project = item.project.as_deref().ok_or_else(denied)?;
         let target = self.engine_for_project(project)?;
         let report = target.validate_config_for_start(false, true)?;
-        let runners =
-            self.referenced_runners_for_workflow(&target, &item.workflow, &report.effective, false);
-        self.policy.check_run_start_for_project_with_runners(
+        let launched = RunRequest {
+            workflow: item.workflow.clone(),
+            ..RunRequest::default()
+        };
+        self.check_unattended_start(
             project,
+            &target,
             &report.effective,
-            runners.as_deref(),
+            &launched,
+            false,
             auth.remote,
-            now_epoch_ms(),
-        )?;
+        )
+        .await?;
         let mut actor = Actor::person(&caller.auth.actor_id, surface);
         if caller.channel.is_some() {
             actor.relayed_by = Some(auth.actor_id.clone());

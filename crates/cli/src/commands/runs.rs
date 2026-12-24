@@ -1,7 +1,7 @@
 //! Run lifecycle, live status following, decision notes/resolution, session
 //! steering, event stream, and browser open handlers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::time::Duration;
 
@@ -10,12 +10,18 @@ use surco_cli::{LiveRegion, TerminalEnv};
 use surco_core::{Block, Document, RichText};
 use surco_tokens::Tone;
 use yunta_domain::document::{split_lines, Part, Passage, QuestionType};
-use yunta_domain::event::{DecisionKind, RunStatus, StopReason};
+use yunta_domain::event::{CapKind, DecisionKind, RunStatus, StopReason};
+use yunta_domain::model::ModelPick;
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::Method;
-use yunta_protocol::views::{DecisionSummaryView, DecisionView, Page, PreflightReport, RunView};
+use yunta_protocol::methods::{
+    DecisionResolveResult, Method, ProviderModelsParams, RunGrantResult,
+};
+use yunta_protocol::views::{
+    DecisionSummaryView, DecisionView, NodeRouteView, Page, PreflightReport, RunView, SessionView,
+};
+use yunta_render::views::session_model;
 
-use super::{parse_note_address, preflight_exit_code, CliOutput, CommandCtx};
+use super::{models, parse_note_address, preflight_exit_code, CliOutput, CommandCtx};
 use crate::cli::{AskArg, DecideArgs, EventsAction, EventsArgs, RunArgs};
 
 /// Fallback polling cadence when the active transport does not support push subscriptions.
@@ -45,8 +51,6 @@ enum FollowResult {
 
 /// Run mutations that also report what the engine applied wrap the run in a result.
 pub(super) fn run_from_result(method: Method, val: &Value) -> Option<RunView> {
-    use yunta_protocol::methods::{DecisionResolveResult, RunGrantResult};
-
     match method {
         Method::RunGrant => serde_json::from_value::<RunGrantResult>(val.clone())
             .ok()
@@ -180,9 +184,14 @@ pub(super) fn terminal_summary(
         } else {
             theme.node_glyph(state)
         };
+        let models = models_of(&run, node);
+        let models = models.map_or_else(String::new, |models| format!(" {sep} {models}"));
         line(
             node_status_tone(state),
-            format!("  {glyph}  {:<14}  {state}{visit}", node.path.as_str()),
+            format!(
+                "  {glyph}  {:<14}  {state}{visit}{models}",
+                node.path.as_str()
+            ),
         );
     }
     if let Some(reason) = &run.stop_reason {
@@ -217,13 +226,8 @@ pub(super) fn terminal_summary(
         );
     }
     let open: Vec<_> = run.decisions.iter().filter(|d| d.open).collect();
-    let can = |method| {
-        ctx.transport
-            .connected_role()
-            .is_none_or(|r| r.can_invoke(method))
-    };
     if !open.is_empty() {
-        if open.iter().all(|d| d.can_resolve == Some(false)) || !can(Method::DecisionResolve) {
+        if open.iter().all(|d| d.can_resolve == Some(false)) || !ctx.can(Method::DecisionResolve) {
             line(
                 Tone::Warning,
                 "Read only. Ask an authorized approver to review.".into(),
@@ -249,24 +253,41 @@ pub(super) fn terminal_summary(
         }
     } else if run.status == RunStatus::Stopped {
         line(Tone::Accent, format!("  yunta events {id}"));
-        if can(Method::RunResume) {
+        if ctx.can(Method::RunResume) {
             line(
                 Tone::Default,
                 format!("Resume on the same base with yunta resume {id}"),
             );
         }
-        if can(Method::RunStart) {
+        if ctx.can(Method::RunStart) {
             line(
                 Tone::Default,
                 format!("For a committed fix, use --corrects {id} on a new run."),
             );
         }
-    } else if run.receipt.is_some() && can(Method::RunVerify) {
+    } else if run.receipt.is_some() && ctx.can(Method::RunVerify) {
         line(Tone::Accent, format!("  yunta verify {id}"));
     } else if run.status == RunStatus::Running {
         line(Tone::Accent, format!("  yunta status {id} --follow"));
     }
     Some(out)
+}
+
+/// The models of `node` in words: what its sessions ran on this visit, or what the run fixed for
+/// them before the first one opens. A step with one session at a time says the last.
+fn models_of(run: &RunView, node: &NodeRouteView) -> Option<String> {
+    let of_visit =
+        |session: &&SessionView| session.node == node.path && session.visit == node.visits;
+    let ran = run.sessions.iter().filter(of_visit).map(session_model);
+    let mut models: Vec<String> = ran.collect();
+    if models.is_empty() {
+        models.extend(node.seats.iter().map(|seat| seat.model.clone()));
+    } else if node.seats.len() < 2 {
+        models.drain(..models.len() - 1);
+    }
+    let mut seen = BTreeSet::new();
+    models.retain(|model| seen.insert(model.clone()));
+    (!models.is_empty()).then(|| models.join(", "))
 }
 
 pub(super) fn append_next_command(
@@ -275,11 +296,6 @@ pub(super) fn append_next_command(
     val: &Value,
     out: &mut String,
 ) {
-    let can = |m| {
-        ctx.transport
-            .connected_role()
-            .is_none_or(|role| role.can_invoke(m))
-    };
     match method {
         Method::RunStart
         | Method::RunGet
@@ -300,7 +316,7 @@ pub(super) fn append_next_command(
                     }
                     out.push('\n');
                 }
-            } else if run.receipt.is_some() && can(Method::RunVerify) {
+            } else if run.receipt.is_some() && ctx.can(Method::RunVerify) {
                 out.push_str(&format!("Verify the run receipt with yunta verify {id}\n"));
             } else if run.status == RunStatus::Running {
                 out.push_str(&format!(
@@ -382,22 +398,21 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
         "base": args.base,
         "with_changes": args.with_changes,
         "runners": runners,
+        "models": args.models,
         "idempotency_key": args.idempotency_key,
     });
 
     if args.preflight {
-        let result = match ctx.invoke(Method::RunPreflight, req).await {
+        let result = match preflight(ctx, req, &args.models).await {
             Ok(value) => value,
             Err(err) => return ctx.render_error(&err),
         };
         let mut out = ctx.format_output(Method::RunPreflight, &result, None);
         if !ctx.flags.json && !ctx.flags.tsv {
-            if result
-                .pointer("/execution/steps")
-                .and_then(Value::as_array)
-                .is_some_and(|steps| !steps.is_empty())
-            {
-                out.stdout.push_str("For this run only, repeat --runner PATH=RUNNER per editable step or use --runner default=RUNNER for inherited steps. Recheck with --preflight. Configure runners with yunta config set.\n");
+            let steps = result.pointer("/execution/steps").and_then(Value::as_array);
+            let last = steps.and_then(|steps| steps.last());
+            if let Some(step) = last.and_then(|step| step.pointer("/path")?.as_str()) {
+                out.stdout.push_str(&format!("Pick models for this run only with --model, as opus:high for every step or {step}=codex/gpt-6.3-astra for one. List them with yunta provider models. To use another configured runner, repeat --runner PATH=RUNNER or use --runner default=RUNNER.\n"));
             }
             if out.exit_code == 0 {
                 out.stdout.push_str("No run started. Review the target and warnings, then repeat without --preflight to launch.\n");
@@ -405,32 +420,27 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
         }
         return out;
     }
+    let mut checked: Option<PreflightReport> = None;
     if !ctx.flags.json && !ctx.flags.tsv {
         match ctx.invoke(Method::RunPreflight, req.clone()).await {
             Err(err) if yunta_client::reached_no_daemon(&err) => return ctx.render_error(&err),
             Err(_) => {}
-            Ok(val) => {
-                if let Some(preflight) =
-                    serde_json::from_value::<PreflightReport>(val)
-                        .ok()
-                        .filter(|p| {
-                            p.ok()
-                                && (!p.warnings.is_empty()
-                                    || (ctx.human_terminal()
-                                        && (!p.execution.steps.is_empty()
-                                            || p.execution.truncated)))
-                        })
-                {
-                    let doc = if ctx.human_terminal() {
-                        yunta_render::views::render_launch_plan(&preflight)
-                    } else {
-                        yunta_render::views::render_preflight_warnings(&preflight)
-                    };
-                    let report = ctx.draw(&doc, true);
-                    // best-effort: a closed diagnostics stream does not prevent startup.
-                    let _ = io::stderr().write_all(report.as_bytes());
-                }
-            }
+            Ok(val) => checked = serde_json::from_value(val).ok(),
+        }
+        if let Some(preflight) = checked.as_ref().filter(|p| {
+            p.ok()
+                && (!p.warnings.is_empty()
+                    || (ctx.human_terminal()
+                        && (!p.execution.steps.is_empty() || p.execution.truncated)))
+        }) {
+            let doc = if ctx.human_terminal() {
+                yunta_render::views::render_launch_plan(preflight)
+            } else {
+                yunta_render::views::render_preflight_warnings(preflight)
+            };
+            let report = ctx.draw(&doc, true);
+            // best-effort: a closed diagnostics stream does not prevent startup.
+            let _ = io::stderr().write_all(report.as_bytes());
         }
     }
 
@@ -443,13 +453,15 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
         }
         params.insert("return_after_commit".into(), Value::Bool(true));
     }
-    let start_val = match ctx.invoke(Method::RunStart, req).await {
+    let asked = models::Asked::by_a_start(checked.as_ref(), &args.models);
+    let started = models::saying_who_is_asked(ctx, asked, ctx.invoke(Method::RunStart, req));
+    let start_val = match started.await {
         Ok(v) => v,
         Err(err) => return start_refused(ctx, &err),
     };
 
     if args.detach {
-        return ctx.format_output(Method::RunStart, &start_val, None);
+        return ctx.show(Method::RunStart, &start_val, None).await;
     }
 
     let settled = match follow_until_settled(ctx, start_val).await {
@@ -457,10 +469,26 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
         Ok(FollowResult::Interrupted) => return CliOutput::err(String::new(), EXIT_SIGINT),
         Err(err) => return ctx.render_error(&err),
     };
-    settled_exit(
-        ctx.format_output(Method::RunStart, &settled, None),
-        &settled,
-    )
+    settled_exit(ctx.show(Method::RunStart, &settled, None).await, &settled)
+}
+
+/// The launch report of `req`. A start asks the CLIs for a list it lacks and this check does not,
+/// so when a pick needs one the command asks first and checks again.
+async fn preflight(
+    ctx: &CommandCtx<'_>,
+    req: Value,
+    picks: &[ModelPick],
+) -> Result<Value, ProtocolError> {
+    let result = ctx.invoke(Method::RunPreflight, req.clone()).await?;
+    let report = serde_json::from_value::<PreflightReport>(result.clone()).ok();
+    let Some(report) = report.filter(PreflightReport::lacks_a_list) else {
+        return Ok(result);
+    };
+    let asked = models::Asked::by_a_start(Some(&report), picks);
+    let old = json!(ProviderModelsParams::default());
+    let listed = models::saying_who_is_asked(ctx, asked, ctx.invoke(Method::ProviderModels, old));
+    listed.await?;
+    ctx.invoke(Method::RunPreflight, req).await
 }
 
 /// What `yunta run` prints when `run.start` fails: a refusal that carries its launch report
@@ -507,7 +535,7 @@ pub(super) async fn handle_status(
     };
 
     let Some(node_filter) = node else {
-        let out = ctx.format_output(Method::RunGet, &current, None);
+        let out = ctx.show(Method::RunGet, &current, None).await;
         return if follow {
             settled_exit(out, &current)
         } else {
@@ -834,9 +862,9 @@ pub(super) async fn handle_say(
 pub(super) async fn handle_resume(
     ctx: &CommandCtx<'_>,
     run: String,
-    grant: Option<String>,
-    cap: yunta_domain::event::CapKind,
+    grant: Option<(CapKind, String)>,
     runner: Option<String>,
+    model: Option<ModelPick>,
 ) -> CliOutput {
     // Validate `--runner` up front so an invalid runner name never commits a
     // partial `GrantRecorded` before `run.resume` rejects the parameter.
@@ -849,24 +877,46 @@ pub(super) async fn handle_resume(
             return ctx.render_error(&proto);
         }
     }
-    if let Some(amount) = grant {
-        if let Err(err) = ctx
-            .invoke(
-                Method::RunGrant,
-                json!({ "run_id": run, "cap": cap, "amount": amount }),
-            )
-            .await
-        {
-            return ctx.render_error(&err);
+    // The daemon refuses a runner and a model together. It answers that before anything is granted.
+    let refused = runner.is_some() && model.is_some();
+    let mut granted = None;
+    if let Some((cap, amount)) = grant.filter(|_| !refused) {
+        let params = json!({ "run_id": run, "cap": cap, "amount": amount });
+        match ctx.invoke(Method::RunGrant, params).await {
+            Ok(answer) => granted = serde_json::from_value::<RunGrantResult>(answer).ok(),
+            Err(err) => return ctx.render_error(&err),
         }
     }
     // `RunGrant` already recorded the cap grant above, so `grant_tokens` stays `null`
     // to prevent double-granting tokens inside `Engine::resume_run`.
-    ctx.exec(
-        Method::RunResume,
-        json!({ "run_id": run, "grant_tokens": Value::Null, "runner_override": runner }),
-    )
-    .await
+    let params = json!({ "run_id": run, "grant_tokens": Value::Null, "runner_override": runner });
+    match go_on(ctx, Method::RunResume, params, model).await {
+        Ok(output) => output,
+        Err(mut err) => {
+            if let Some(RunGrantResult { granted, .. }) = granted {
+                err.fix = format!(
+                    "{}. This command {granted}, and that stands: try again without --grant.",
+                    err.fix.trim_end_matches('.')
+                );
+            }
+            ctx.render_error(&err)
+        }
+    }
+}
+
+/// Sends `method`, which takes a run on, with `model` in its `params` when a person picks one.
+async fn go_on(
+    ctx: &CommandCtx<'_>,
+    method: Method,
+    mut params: Value,
+    model: Option<ModelPick>,
+) -> Result<CliOutput, ProtocolError> {
+    if let (Some(params), Some(model)) = (params.as_object_mut(), &model) {
+        params.insert("model".into(), json!(model));
+    }
+    let asked = models::Asked::by_a_start(None, model.as_slice());
+    let answer = models::saying_who_is_asked(ctx, asked, ctx.invoke(method, params)).await?;
+    Ok(ctx.show(method, &answer, None).await)
 }
 
 pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> CliOutput {
@@ -1108,20 +1158,19 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
 
     if let Some(opt) = args.option {
         let interactive = ctx.stream.stdout_tty && !ctx.flags.json && !ctx.flags.tsv;
-        let mut output = ctx
-            .exec(
-                Method::DecisionResolve,
-                json!({
-                    "run_id": canonical_run,
-                    "decision_id": target_decision,
-                    "option": opt,
-                    "text": args.text,
-                    "answers": answers,
-                    "return_after_commit": interactive,
-                    "supports_criterion_scopes": true,
-                }),
-            )
-            .await;
+        let params = json!({
+            "run_id": canonical_run,
+            "decision_id": target_decision,
+            "option": opt,
+            "text": args.text,
+            "answers": answers,
+            "return_after_commit": interactive,
+            "supports_criterion_scopes": true,
+        });
+        let mut output = match go_on(ctx, Method::DecisionResolve, params, args.model).await {
+            Ok(output) => output,
+            Err(err) => return ctx.render_error(&err),
+        };
         if interactive && output.exit_code == 0 {
             output
                 .stdout
@@ -1244,10 +1293,7 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
     };
     let may_answer = decision.open
         && summary.is_some_and(|d| d.open && d.can_resolve != Some(false))
-        && ctx
-            .transport
-            .connected_role()
-            .is_none_or(|role| role.can_invoke(Method::DecisionResolve));
+        && ctx.can(Method::DecisionResolve);
     if decision.kind == DecisionKind::Failure {
         if let Some(attempt) = snapshot
             .as_ref()
@@ -1268,15 +1314,16 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
         }
         if may_answer && offered("retry") {
             out.stdout.push_str("Retry repeats the step on the same commit. To use a fix, commit it and start a new run.\n");
+            if let Some(stopped) = &decision.stopped_on {
+                let retry = format!("yunta decide {id} retry --decision {}", decision.id);
+                let way_on = models::goes_on_with_another(ctx, stopped, &retry).await;
+                out.stdout.push_str(&way_on);
+            }
         }
         if may_answer && offered("stop") {
             out.stdout
                 .push_str("Stop ends this attempt and keeps its history.\n");
-            if ctx
-                .transport
-                .connected_role()
-                .is_none_or(|role| role.can_invoke(Method::RunStart))
-            {
+            if ctx.can(Method::RunStart) {
                 if let Some(run) = snapshot.as_ref().filter(|r| {
                     !r.workflow.starts_with('-')
                         && !r.workflow.is_empty()
@@ -1808,6 +1855,7 @@ mod tests {
             operation_inputs: BTreeMap::new(),
             launch_issues: Vec::new(),
             config_drift: None,
+            stopped_on: None,
         }
     }
 
