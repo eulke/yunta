@@ -55,10 +55,11 @@ use yunta_protocol::methods::{
     LearningSignalsResult, LearningTriggerParams, LearningTriggerResult, MetricsExportResult,
     MetricsFlakyResult, PreflightMode, RunDeleteParams, RunDeleteResult, RunGrantParams,
     RunGrantResult, RunPruneParams, RunPruneResult, RunRequest, RunResumeParams, RunStartParams,
-    SessionMessageParams, WorkspacePreviewParams,
+    RunVoiceParams, SessionMessageParams, WorkspacePreviewParams,
 };
+use yunta_protocol::thread::RunPlan;
 use yunta_protocol::views::{
-    DecisionView, GrantProposalView, LaunchIssueView, ModelDiscoverySource, PreflightIssue,
+    DecisionView, GrantProposalView, LaunchIssueView, ModelDiscoverySource, Page, PreflightIssue,
     PreflightIssueKind, PreflightReport, ProjectInitView, ProjectView, ProviderGatewayStatusView,
     ProviderModelCatalogView, ProviderStatusView, RemediationAction, RunOutline, RunView,
     RunnerChangeView, StatsView, VerifyReport, VoiceMessage, WorkflowInputView,
@@ -92,9 +93,10 @@ use crate::merge_queue::QueueJudgment;
 use crate::packs::PackManager;
 use crate::projection::{
     compute_stats, decision_diff_files, load_questions_document_for_decision,
-    project_decision_view, project_run_view, verify_run_receipt,
+    project_decision_view, project_run_plan, project_run_view, verify_run_receipt,
 };
 use crate::rag::{RagBroker, RagQueryContext, RagQueryResult};
+use crate::recent::Recent;
 use crate::workflows::{sha256_hex, WorkflowStore};
 
 /// A complete check set and the validated configuration used to resolve it.
@@ -855,6 +857,9 @@ enum OperationContractInputMode {
 
 /// Maximum blob size accepted for engine-stored documents and notes (4 MiB).
 const DEFAULT_MAX_OBJECT_BYTES: u64 = MAX_STORED_OUTPUT_BYTES;
+
+/// Room for the plans and answers of a few hundred runs, which every list of runs reads (8 MiB).
+const RECENT_BLOB_BYTES: usize = 8 * 1024 * 1024;
 
 /// Default confined command timeout in seconds for `command` nodes and `box.run`.
 const COMMAND_NODE_TIMEOUT_SECS: u64 = DEFAULT_CMD_TIMEOUT_SECS;
@@ -1713,6 +1718,8 @@ pub struct Engine {
     external_sandbox: bool,
     remote_mode: Arc<std::sync::atomic::AtomicBool>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) recent_diffs: Arc<crate::changes::RecentDiffs>,
+    recent_blobs: Arc<Recent<Digest, Vec<u8>>>,
 }
 
 enum SteeringTarget {
@@ -1920,6 +1927,8 @@ impl Engine {
             external_sandbox,
             remote_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            recent_diffs: Arc::new(crate::changes::recent_diffs()),
+            recent_blobs: Arc::new(Recent::within(RECENT_BLOB_BYTES)),
         })
     }
 
@@ -2026,6 +2035,8 @@ impl Engine {
             external_sandbox: self.external_sandbox,
             remote_mode: Arc::clone(&self.remote_mode),
             shutting_down: Arc::clone(&self.shutting_down),
+            recent_diffs: Arc::clone(&self.recent_diffs),
+            recent_blobs: Arc::clone(&self.recent_blobs),
         })
     }
 
@@ -2267,7 +2278,7 @@ impl Engine {
             .unwrap_or_else(|_| default_provider_factory())
     }
 
-    /// Emits an ephemeral [`VoiceMessage`] to the registered voice sink, if any.
+    /// Shows a [`VoiceMessage`] to whoever follows the run live. Keeping it is the turn loop's.
     pub(crate) fn emit_voice(&self, msg: VoiceMessage) {
         let sink = self.voice_sink.lock().ok().and_then(|g| g.clone());
         if let Some(f) = sink {
@@ -2297,6 +2308,11 @@ impl Engine {
             remote_mode: Arc::clone(&self.remote_mode),
             shutting_down: Arc::clone(&self.shutting_down),
         }
+    }
+
+    /// What one session of a run said and did, as kept: a page of it, the latest by default.
+    pub fn run_voice(&self, params: &RunVoiceParams) -> Result<Page<VoiceMessage>, ProtocolError> {
+        crate::voice::page(&self.store, params)
     }
 
     /// Returns the current clock timestamp.
@@ -3284,6 +3300,19 @@ impl Engine {
     /// Returns the content-addressed blob store.
     pub fn blobs(&self) -> &Arc<BlobBackend> {
         &self.blobs
+    }
+
+    /// What an event names by its digest, from memory when it was read lately. `None` when it is
+    /// gone.
+    pub(crate) fn recent_blob(&self, digest: &Digest) -> Option<Vec<u8>> {
+        self.recent_blobs
+            .get(digest.clone(), |digest| {
+                let bytes = self.blobs.get(digest)?;
+                let size = bytes.len();
+                Ok::<_, StoreError>((bytes, size))
+            })
+            .ok()
+            .map(|bytes| bytes.as_ref().clone())
     }
 
     /// Returns the workspace manager owning hermetic Git operations and worktrees.
@@ -12527,7 +12556,8 @@ impl Engine {
                     _ => None,
                 })
             });
-        let mut view = project_run_view(run_id, &events, wf, req);
+        let mut view =
+            project_run_view(run_id, &events, wf, req, &|digest| self.recent_blob(digest));
         if let Some(original) = &view.corrects {
             if self
                 .store_arc()
@@ -12676,6 +12706,16 @@ impl Engine {
         verify
             .receipt
             .ok_or_else(|| ProtocolError::not_found("receipt", run_id.as_str()))
+    }
+
+    /// A plan accepted in `run_id` with every check it promises, whether or not a gate shows it.
+    pub fn run_plan(&self, run_id: &RunId, document: &Digest) -> Result<RunPlan, ProtocolError> {
+        let events = self.events_for_run(run_id)?;
+        if events.is_empty() {
+            return Err(ProtocolError::not_found("run", run_id.as_str()));
+        }
+        project_run_plan(document, &events, &|digest| self.recent_blob(digest))
+            .ok_or_else(|| ProtocolError::not_found("plan", document.as_str()))
     }
 
     /// Verifies receipt integrity for `run_id`.

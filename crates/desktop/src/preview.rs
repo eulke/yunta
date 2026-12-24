@@ -1407,6 +1407,7 @@ fn stop(kind: RouteStopKind, label: &str, mark: RouteStopMark) -> RouteStop {
     RouteStop {
         kind,
         label: label.to_string(),
+        node: NodePath::parse(label).ok(),
         mark,
         runners: Vec::new(),
     }

@@ -3696,6 +3696,7 @@ nodes:
             &events,
             Some(&checked.workflow),
             None,
+            &|_| None,
         );
         let tasks: Vec<_> = run
             .tasks

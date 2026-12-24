@@ -5024,6 +5024,7 @@ mod tests {
                 run_id: run_id.clone(),
                 session_id: yunta_domain::id::SessionId::example(),
                 seq,
+                at: yunta_domain::id::Timestamp::example(),
                 turn: Some(1),
                 kind: kind.into(),
                 text: "check".into(),
@@ -5070,6 +5071,7 @@ mod tests {
                 run_id: RunId::example(),
                 session_id: yunta_domain::id::SessionId::example(),
                 seq: 1,
+                at: yunta_domain::id::Timestamp::example(),
                 tool_call: None,
                 turn: Some(1),
                 kind: kind.into(),
@@ -5133,6 +5135,7 @@ mod tests {
         run.route.stops = vec![RouteStop {
             kind: yunta_domain::outline::RouteStopKind::Agent,
             label: "fix".into(),
+            node: yunta_domain::id::NodePath::parse("fix").ok(),
             mark: yunta_domain::outline::RouteStopMark::Ahead,
             runners: Vec::new(),
         }];

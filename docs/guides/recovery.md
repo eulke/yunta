@@ -58,7 +58,7 @@ yunta migrate --postgres-url "$YUNTA_POSTGRES_URL" --apply
 
 ## Rebuild projections from the event log
 
-If a crash interrupts writes, rebuild derived tables (`runs`, `run_snapshots`, `decisions`, and run `object_refs`) deterministically from the immutable event log:
+If a crash interrupts writes, rebuild derived tables (`runs`, `run_snapshots`, `decisions`, and run `object_refs`) deterministically from the immutable event log. What agents said is a record of its own: a rebuild leaves it as it is, and a backup holds it.
 
 ```sh
 yunta doctor --rebuild

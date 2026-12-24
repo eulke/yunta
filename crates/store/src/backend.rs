@@ -1392,6 +1392,20 @@ impl ControlStore {
         dispatch_store!(self, opened_places_for_actor(actor_key, decision_id))
     }
 
+    pub fn keep_voice(&self, records: &[crate::voice::VoiceRecord]) -> Result<(), StoreError> {
+        dispatch_store!(self, keep_voice(records))
+    }
+
+    pub fn voice_before(
+        &self,
+        run: &RunId,
+        session: &yunta_domain::id::SessionId,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<crate::voice::VoiceRecord>, StoreError> {
+        dispatch_store!(self, voice_before(run, session, before, limit))
+    }
+
     pub fn upsert_web_sessions(
         &self,
         rows: &[crate::server_state::PersistedWebSessionRow],

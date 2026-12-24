@@ -9,11 +9,13 @@ use serde_json::{json, Value};
 use surco_cli::{LiveRegion, TerminalEnv};
 use surco_core::{Block, Document, RichText};
 use surco_tokens::Tone;
-use yunta_domain::document::{split_lines, Part, Passage, QuestionType};
-use yunta_domain::event::{DecisionKind, RunStatus, StopReason};
+use yunta_domain::document::{split_lines, DocumentKind, Part, Passage, QuestionType};
+use yunta_domain::event::{DecisionKind, Event, EventBody, RunStatus, StopReason};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::Method;
-use yunta_protocol::views::{DecisionSummaryView, DecisionView, Page, PreflightReport, RunView};
+use yunta_protocol::views::{
+    DecisionSummaryView, DecisionView, Page, PreflightReport, RunView, VoiceMessage,
+};
 
 use super::{parse_note_address, preflight_exit_code, CliOutput, CommandCtx};
 use crate::cli::{AskArg, DecideArgs, EventsAction, EventsArgs, RunArgs};
@@ -801,6 +803,120 @@ fn extract_run_topic_snapshot(
         }
         _ => None,
     }
+}
+
+/// Reads a run, what the agents of one of its steps said, or its plan.
+pub(super) async fn handle_read(
+    ctx: &CommandCtx<'_>,
+    run: String,
+    step: Option<String>,
+    plan: bool,
+) -> CliOutput {
+    let read = if let Some(step) = step {
+        read_step(ctx, &run, &step).await
+    } else if plan {
+        read_plan(ctx, &run).await
+    } else {
+        return ctx.exec(Method::RunThread, json!({ "run_id": run })).await;
+    };
+    read.unwrap_or_else(|err| ctx.render_error(&err))
+}
+
+/// Everything the agents of `step` said in its last visit. A visit has more than one session when
+/// a fallback took over or its tasks ran at the same time.
+async fn read_step(
+    ctx: &CommandCtx<'_>,
+    run: &str,
+    step: &str,
+) -> Result<CliOutput, ProtocolError> {
+    let view: RunView = decoded(ctx.invoke(Method::RunGet, json!({ "run_id": run })).await?)?;
+    if view
+        .route
+        .nodes
+        .iter()
+        .all(|node| node.path.as_str() != step)
+    {
+        return Err(ProtocolError::not_found("step", step));
+    }
+    let of_step = || view.sessions.iter().filter(|s| s.node.as_str() == step);
+    let last_visit = of_step().map(|session| session.visit).max();
+    let mut said: Vec<VoiceMessage> = Vec::new();
+    for session in of_step().filter(|session| Some(session.visit) == last_visit) {
+        let mut before: Option<String> = None;
+        let mut heard: Vec<VoiceMessage> = Vec::new();
+        loop {
+            let params = json!({ "run_id": view.id, "session_id": session.id, "before": before });
+            let page: Page<VoiceMessage> = decoded(ctx.invoke(Method::RunVoice, params).await?)?;
+            heard.splice(..0, page.items);
+            before = page.next_cursor;
+            if before.is_none() {
+                break;
+            }
+        }
+        said.append(&mut heard);
+    }
+    if ctx.flags.json || ctx.flags.tsv {
+        let page = json!({ "items": said });
+        return Ok(ctx.format_output(Method::RunVoice, &page, None));
+    }
+    let doc = yunta_render::method_views::render_run_voice(&said, &view.sessions);
+    Ok(CliOutput::ok(ctx.draw(&doc, false)))
+}
+
+/// The plan the run follows: the last one a step wrote.
+async fn read_plan(ctx: &CommandCtx<'_>, run: &str) -> Result<CliOutput, ProtocolError> {
+    let events: Page<Event> = decoded(
+        ctx.invoke(Method::RunEvents, json!({ "run_id": run }))
+            .await?,
+    )?;
+    let current = events
+        .items
+        .iter()
+        .rev()
+        .find_map(|event| match &event.body {
+            EventBody::DocumentAccepted {
+                doc_kind: DocumentKind::Tasks,
+                digest,
+                ..
+            } => Some(digest),
+            _ => None,
+        });
+    let Some(document) = current else {
+        return Err(ProtocolError::refused(
+            "run_without_plan",
+            "This run has no plan yet.",
+        ));
+    };
+    Ok(ctx
+        .exec(
+            Method::RunPlan,
+            json!({ "run_id": run, "document": document }),
+        )
+        .await)
+}
+
+fn decoded<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, ProtocolError> {
+    serde_json::from_value(value).map_err(|err| {
+        ProtocolError::internal(format!("the daemon answered in an unknown shape: {err}"))
+    })
+}
+
+pub(super) async fn handle_ask(
+    ctx: &CommandCtx<'_>,
+    run: String,
+    question: Vec<String>,
+) -> CliOutput {
+    let question = question.join(" ");
+    if question.trim().is_empty() {
+        return ctx
+            .exec(Method::SideChatGet, json!({ "run_id": run }))
+            .await;
+    }
+    ctx.exec(
+        Method::SideChatAsk,
+        json!({ "run_id": run, "question": question }),
+    )
+    .await
 }
 
 pub(super) async fn handle_say(

@@ -38,19 +38,21 @@ use yunta_domain::workspaces::{
 };
 
 use crate::error::ErrorCode;
+use crate::side_chat::{RunReference, SideChat};
+use crate::thread::{RunChanges, RunPlan, RunThread};
 use crate::views::{
     ConfigGetResult, DaemonStatusView, DecisionSummaryView, DecisionView, ExpectedRevision,
     LaunchIssueView, PackSummary, Page, PreflightReport, ProjectInitView, ProjectView,
     ProviderModelCatalogView, ProviderStatusView, RunView, RunnerChangeView, StatsView,
-    SubscriptionEvent, VerifyReport, WorkflowCheckView, WorkflowGraphView, WorkflowPlace,
-    WorkflowSourceView, WorkflowSummaryView, SUBSCRIPTION_EVENT_METHOD,
+    SubscriptionEvent, VerifyReport, VoiceMessage, WorkflowCheckView, WorkflowGraphView,
+    WorkflowPlace, WorkflowSourceView, WorkflowSummaryView, SUBSCRIPTION_EVENT_METHOD,
 };
 
-/// Current wire protocol version negotiated during `initialize`. It is `3` because a version `2`
-/// client reads `project.get` and the runners of a preflight report in shapes this protocol does
-/// not have; a breaking wire change increments it, so such a client fails at `initialize`, not on
-/// the first call it cannot decode.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// Current wire protocol version negotiated during `initialize`. It is `4` because a version `3`
+/// peer sends and reads voice frames that do not say when they were spoken, which this protocol
+/// requires; a breaking wire change increments it, so such a peer fails at `initialize`, not on
+/// the first frame it cannot decode.
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Closed set of daemon capabilities advertised during `initialize`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -162,595 +164,221 @@ impl Role {
     }
 }
 
-/// Closed set of protocol methods supported by the local daemon and clients.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-pub enum Method {
+/// Declares [`Method`] from one table of `Variant => "wire.name"` rows, so the variant, its wire
+/// name and its place in [`Method::ALL`] cannot disagree. A method missing from the list would
+/// compile, answer `unknown_method`, and skip the authorization that starts by finding it there.
+macro_rules! method_table {
+    ($($variant:ident => $name:literal,)+) => {
+        /// Closed set of protocol methods supported by the local daemon and clients.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+        pub enum Method {
+            $(#[serde(rename = $name)] $variant,)+
+        }
+
+        impl Method {
+            /// Every method, in the order of the table.
+            pub const ALL: &'static [Method] = &[$(Self::$variant,)+];
+
+            /// Wire method name (`"run.start"`, `"decision.note"`, etc.).
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)+
+                }
+            }
+        }
+    };
+}
+
+method_table! {
     // Transport (internal)
-    #[serde(rename = "initialize")]
-    Initialize,
-    #[serde(rename = "subscribe")]
-    Subscribe,
-    #[serde(rename = "unsubscribe")]
-    Unsubscribe,
+    Initialize => "initialize",
+    Subscribe => "subscribe",
+    Unsubscribe => "unsubscribe",
 
     // Project
-    #[serde(rename = "project.init")]
-    ProjectInit,
-    #[serde(rename = "project.list")]
-    ProjectList,
-    #[serde(rename = "project.add")]
-    ProjectAdd,
-    #[serde(rename = "project.remove")]
-    ProjectRemove,
-    #[serde(rename = "project.get")]
-    ProjectGet,
+    ProjectInit => "project.init",
+    ProjectList => "project.list",
+    ProjectAdd => "project.add",
+    ProjectRemove => "project.remove",
+    ProjectGet => "project.get",
 
     // Organizations and teams
-    #[serde(rename = "organization.list")]
-    OrganizationList,
-    #[serde(rename = "organization.save")]
-    OrganizationSave,
-    #[serde(rename = "organization.remove")]
-    OrganizationRemove,
-    #[serde(rename = "team.list")]
-    TeamList,
-    #[serde(rename = "team.save")]
-    TeamSave,
-    #[serde(rename = "team.remove")]
-    TeamRemove,
+    OrganizationList => "organization.list",
+    OrganizationSave => "organization.save",
+    OrganizationRemove => "organization.remove",
+    TeamList => "team.list",
+    TeamSave => "team.save",
+    TeamRemove => "team.remove",
 
     // Workflows
-    #[serde(rename = "workflow.list")]
-    WorkflowList,
-    #[serde(rename = "workflow.get")]
-    WorkflowGet,
-    #[serde(rename = "workflow.check")]
-    WorkflowCheck,
-    #[serde(rename = "workflow.graph")]
-    WorkflowGraph,
-    #[serde(rename = "workflow.save")]
-    WorkflowSave,
-    #[serde(rename = "document.shape")]
-    DocumentShape,
+    WorkflowList => "workflow.list",
+    WorkflowGet => "workflow.get",
+    WorkflowCheck => "workflow.check",
+    WorkflowGraph => "workflow.graph",
+    WorkflowSave => "workflow.save",
+    DocumentShape => "document.shape",
 
     // Runs
-    #[serde(rename = "run.preflight")]
-    RunPreflight,
-    #[serde(rename = "run.start")]
-    RunStart,
-    #[serde(rename = "run.get")]
-    RunGet,
-    #[serde(rename = "run.list")]
-    RunList,
-    #[serde(rename = "run.stop")]
-    RunStop,
-    #[serde(rename = "run.resume")]
-    RunResume,
-    #[serde(rename = "run.close")]
-    RunClose,
-    #[serde(rename = "run.delete")]
-    RunDelete,
-    #[serde(rename = "run.prune")]
-    RunPrune,
-    #[serde(rename = "run.grant")]
-    RunGrant,
-    #[serde(rename = "run.sync")]
-    RunSync,
-    #[serde(rename = "run.events")]
-    RunEvents,
-    #[serde(rename = "run.receipt")]
-    RunReceipt,
-    #[serde(rename = "run.stats")]
-    RunStats,
-    #[serde(rename = "run.verify")]
-    RunVerify,
+    RunPreflight => "run.preflight",
+    RunStart => "run.start",
+    RunGet => "run.get",
+    RunList => "run.list",
+    RunStop => "run.stop",
+    RunResume => "run.resume",
+    RunClose => "run.close",
+    RunDelete => "run.delete",
+    RunPrune => "run.prune",
+    RunGrant => "run.grant",
+    RunSync => "run.sync",
+    RunEvents => "run.events",
+    RunReceipt => "run.receipt",
+    RunStats => "run.stats",
+    RunVerify => "run.verify",
+    RunThread => "run.thread",
+    RunVoice => "run.voice",
+    RunPlan => "run.plan",
+    RunChanges => "run.changes",
 
     // Decisions
-    #[serde(rename = "decision.list")]
-    DecisionList,
-    #[serde(rename = "decision.get")]
-    DecisionGet,
-    #[serde(rename = "decision.note")]
-    DecisionNote,
-    #[serde(rename = "decision.resolve")]
-    DecisionResolve,
-    #[serde(rename = "decision.mark_opened")]
-    DecisionMarkOpened,
+    DecisionList => "decision.list",
+    DecisionGet => "decision.get",
+    DecisionNote => "decision.note",
+    DecisionResolve => "decision.resolve",
+    DecisionMarkOpened => "decision.mark_opened",
 
     // Sessions
-    #[serde(rename = "session.steer")]
-    SessionSteer,
-    #[serde(rename = "session.interrupt")]
-    SessionInterrupt,
+    SessionSteer => "session.steer",
+    SessionInterrupt => "session.interrupt",
+
+    // A person's own questions about a run
+    SideChatGet => "side_chat.get",
+    SideChatAsk => "side_chat.ask",
+    SideChatStop => "side_chat.stop",
 
     // Packs
-    #[serde(rename = "pack.add")]
-    PackAdd,
-    #[serde(rename = "pack.update")]
-    PackUpdate,
-    #[serde(rename = "pack.remove")]
-    PackRemove,
-    #[serde(rename = "pack.list")]
-    PackList,
-    #[serde(rename = "pack.audit")]
-    PackAudit,
-    #[serde(rename = "pack.new")]
-    PackNew,
+    PackAdd => "pack.add",
+    PackUpdate => "pack.update",
+    PackRemove => "pack.remove",
+    PackList => "pack.list",
+    PackAudit => "pack.audit",
+    PackNew => "pack.new",
 
     // Providers and config
-    #[serde(rename = "provider.list")]
-    ProviderList,
-    #[serde(rename = "provider.models")]
-    ProviderModels,
-    #[serde(rename = "provider.status")]
-    ProviderStatus,
-    #[serde(rename = "provider.probe")]
-    ProviderProbe,
-    #[serde(rename = "config.get")]
-    ConfigGet,
-    #[serde(rename = "config.edit")]
-    ConfigEdit,
-    #[serde(rename = "config.check")]
-    ConfigCheck,
-    #[serde(rename = "config.save")]
-    ConfigSave,
+    ProviderList => "provider.list",
+    ProviderModels => "provider.models",
+    ProviderStatus => "provider.status",
+    ProviderProbe => "provider.probe",
+    ConfigGet => "config.get",
+    ConfigEdit => "config.edit",
+    ConfigCheck => "config.check",
+    ConfigSave => "config.save",
 
     // Daemon
-    #[serde(rename = "daemon.status")]
-    DaemonStatus,
-    #[serde(rename = "daemon.restart")]
-    DaemonRestart,
-    #[serde(rename = "daemon.stop")]
-    DaemonStop,
-    #[serde(rename = "daemon.gc")]
-    DaemonGc,
-    #[serde(rename = "daemon.rebuild")]
-    DaemonRebuild,
-    #[serde(rename = "daemon.backup")]
-    DaemonBackup,
-    #[serde(rename = "daemon.diagnose")]
-    DaemonDiagnose,
-    #[serde(rename = "migration.plan")]
-    MigrationPlan,
-    #[serde(rename = "migration.apply")]
-    MigrationApply,
-    #[serde(rename = "box.run")]
-    BoxRun,
+    DaemonStatus => "daemon.status",
+    DaemonRestart => "daemon.restart",
+    DaemonStop => "daemon.stop",
+    DaemonGc => "daemon.gc",
+    DaemonRebuild => "daemon.rebuild",
+    DaemonBackup => "daemon.backup",
+    DaemonDiagnose => "daemon.diagnose",
+    MigrationPlan => "migration.plan",
+    MigrationApply => "migration.apply",
+    BoxRun => "box.run",
 
     // Tokens
-    #[serde(rename = "token.create")]
-    TokenCreate,
-    #[serde(rename = "token.list")]
-    TokenList,
-    #[serde(rename = "token.revoke")]
-    TokenRevoke,
+    TokenCreate => "token.create",
+    TokenList => "token.list",
+    TokenRevoke => "token.revoke",
 
     // Schedules
-    #[serde(rename = "schedule.list")]
-    ScheduleList,
-    #[serde(rename = "schedule.set")]
-    ScheduleSet,
-    #[serde(rename = "schedule.remove")]
-    ScheduleRemove,
-    #[serde(rename = "schedule.fire")]
-    ScheduleFire,
+    ScheduleList => "schedule.list",
+    ScheduleSet => "schedule.set",
+    ScheduleRemove => "schedule.remove",
+    ScheduleFire => "schedule.fire",
 
     // Public events and webhooks
-    #[serde(rename = "events.since")]
-    EventsSince,
-    #[serde(rename = "events.ack")]
-    EventsAck,
-    #[serde(rename = "webhook.list")]
-    WebhookList,
-    #[serde(rename = "webhook.set")]
-    WebhookSet,
-    #[serde(rename = "webhook.remove")]
-    WebhookRemove,
+    EventsSince => "events.since",
+    EventsAck => "events.ack",
+    WebhookList => "webhook.list",
+    WebhookSet => "webhook.set",
+    WebhookRemove => "webhook.remove",
 
     // Organization policy and audit
-    #[serde(rename = "policy.status")]
-    PolicyStatus,
-    #[serde(rename = "policy.save")]
-    PolicySave,
-    #[serde(rename = "audit.export")]
-    AuditExport,
+    PolicyStatus => "policy.status",
+    PolicySave => "policy.save",
+    AuditExport => "audit.export",
 
     // Workspace naming and federated knowledge
-    #[serde(rename = "workspace.preview")]
-    WorkspacePreview,
-    #[serde(rename = "workspace.workflows")]
-    WorkspaceWorkflows,
-    #[serde(rename = "work.diagnose")]
-    WorkDiagnose,
-    #[serde(rename = "work.respond")]
-    WorkRespond,
-    #[serde(rename = "work.submit")]
-    WorkSubmit,
-    #[serde(rename = "work.list")]
-    WorkList,
-    #[serde(rename = "workspace.remove")]
-    WorkspaceRemove,
-    #[serde(rename = "workspace.save")]
-    WorkspaceSave,
-    #[serde(rename = "workspace.enabled")]
-    WorkspaceEnabled,
-    #[serde(rename = "workspace.list")]
-    WorkspaceList,
-    #[serde(rename = "knowledge.sources")]
-    KnowledgeSources,
-    #[serde(rename = "knowledge.resolve")]
-    KnowledgeResolve,
-    #[serde(rename = "knowledge.search")]
-    KnowledgeSearch,
-    #[serde(rename = "knowledge.get")]
-    KnowledgeGet,
-    #[serde(rename = "knowledge.sync")]
-    KnowledgeSync,
+    WorkspacePreview => "workspace.preview",
+    WorkspaceWorkflows => "workspace.workflows",
+    WorkDiagnose => "work.diagnose",
+    WorkRespond => "work.respond",
+    WorkSubmit => "work.submit",
+    WorkList => "work.list",
+    WorkspaceRemove => "workspace.remove",
+    WorkspaceSave => "workspace.save",
+    WorkspaceEnabled => "workspace.enabled",
+    WorkspaceList => "workspace.list",
+    KnowledgeSources => "knowledge.sources",
+    KnowledgeResolve => "knowledge.resolve",
+    KnowledgeSearch => "knowledge.search",
+    KnowledgeGet => "knowledge.get",
+    KnowledgeSync => "knowledge.sync",
 
     // Bidirectional ingestion and gradual adoption
-    #[serde(rename = "ingestion.submit")]
-    IngestionSubmit,
-    #[serde(rename = "adoption.status")]
-    AdoptionStatus,
-    #[serde(rename = "adoption.promote")]
-    AdoptionPromote,
+    IngestionSubmit => "ingestion.submit",
+    AdoptionStatus => "adoption.status",
+    AdoptionPromote => "adoption.promote",
 
     // Toggleable organization metrics
-    #[serde(rename = "metrics.summary")]
-    MetricsSummary,
-    #[serde(rename = "metrics.flaky")]
-    MetricsFlaky,
-    #[serde(rename = "metrics.export")]
-    MetricsExport,
+    MetricsSummary => "metrics.summary",
+    MetricsFlaky => "metrics.flaky",
+    MetricsExport => "metrics.export",
 
     // Continuous learning loop
-    #[serde(rename = "learning.signals")]
-    LearningSignals,
-    #[serde(rename = "learning.proposals")]
-    LearningProposals,
-    #[serde(rename = "learning.dismiss")]
-    LearningDismiss,
-    #[serde(rename = "learning.trigger")]
-    LearningTrigger,
-    #[serde(rename = "learning.purge_run")]
-    LearningPurgeRun,
-    #[serde(rename = "learning.purge_actor")]
-    LearningPurgeActor,
+    LearningSignals => "learning.signals",
+    LearningProposals => "learning.proposals",
+    LearningDismiss => "learning.dismiss",
+    LearningTrigger => "learning.trigger",
+    LearningPurgeRun => "learning.purge_run",
+    LearningPurgeActor => "learning.purge_actor",
 
     // PR-only merge queue
-    #[serde(rename = "merge_queue.enqueue")]
-    MergeQueueEnqueue,
-    #[serde(rename = "merge_queue.status")]
-    MergeQueueStatus,
-    #[serde(rename = "merge_queue.pause")]
-    MergeQueuePause,
-    #[serde(rename = "merge_queue.resume")]
-    MergeQueueResume,
-    #[serde(rename = "merge_queue.evict")]
-    MergeQueueEvict,
-    #[serde(rename = "merge_queue.verify")]
-    MergeQueueVerify,
+    MergeQueueEnqueue => "merge_queue.enqueue",
+    MergeQueueStatus => "merge_queue.status",
+    MergeQueuePause => "merge_queue.pause",
+    MergeQueueResume => "merge_queue.resume",
+    MergeQueueEvict => "merge_queue.evict",
+    MergeQueueVerify => "merge_queue.verify",
 
     // Multi-repo initiatives and deployment status
-    #[serde(rename = "initiative.define")]
-    InitiativeDefine,
-    #[serde(rename = "initiative.check")]
-    InitiativeCheck,
-    #[serde(rename = "initiative.start")]
-    InitiativeStart,
-    #[serde(rename = "initiative.get")]
-    InitiativeGet,
-    #[serde(rename = "initiative.list")]
-    InitiativeList,
-    #[serde(rename = "initiative.pause")]
-    InitiativePause,
-    #[serde(rename = "initiative.resume")]
-    InitiativeResume,
-    #[serde(rename = "initiative.abort")]
-    InitiativeAbort,
-    #[serde(rename = "deployment.status")]
-    DeploymentStatus,
+    InitiativeDefine => "initiative.define",
+    InitiativeCheck => "initiative.check",
+    InitiativeStart => "initiative.start",
+    InitiativeGet => "initiative.get",
+    InitiativeList => "initiative.list",
+    InitiativePause => "initiative.pause",
+    InitiativeResume => "initiative.resume",
+    InitiativeAbort => "initiative.abort",
+    DeploymentStatus => "deployment.status",
 
     // Internal worker pool & presigned blob RPCs (never exposed as CLI/MCP tools)
-    #[serde(rename = "worker.register")]
-    WorkerRegister,
-    #[serde(rename = "worker.claim")]
-    WorkerClaim,
-    #[serde(rename = "worker.heartbeat")]
-    WorkerHeartbeat,
-    #[serde(rename = "worker.append_events")]
-    WorkerAppendEvents,
-    #[serde(rename = "worker.voice_stream")]
-    WorkerVoiceStream,
-    #[serde(rename = "worker.control_stream")]
-    WorkerControlStream,
-    #[serde(rename = "worker.release")]
-    WorkerRelease,
-    #[serde(rename = "blob.presign_put")]
-    BlobPresignPut,
-    #[serde(rename = "blob.presign_get")]
-    BlobPresignGet,
+    WorkerRegister => "worker.register",
+    WorkerClaim => "worker.claim",
+    WorkerHeartbeat => "worker.heartbeat",
+    WorkerAppendEvents => "worker.append_events",
+    WorkerVoiceStream => "worker.voice_stream",
+    WorkerControlStream => "worker.control_stream",
+    WorkerRelease => "worker.release",
+    BlobPresignPut => "blob.presign_put",
+    BlobPresignGet => "blob.presign_get",
 }
 
 impl Method {
-    /// Complete ordered list of every method in [`Method`].
-    pub const ALL: &'static [Method] = &[
-        Self::Initialize,
-        Self::Subscribe,
-        Self::Unsubscribe,
-        Self::ProjectInit,
-        Self::ProjectList,
-        Self::ProjectAdd,
-        Self::ProjectRemove,
-        Self::ProjectGet,
-        Self::OrganizationList,
-        Self::OrganizationSave,
-        Self::OrganizationRemove,
-        Self::TeamList,
-        Self::TeamSave,
-        Self::TeamRemove,
-        Self::WorkflowList,
-        Self::WorkflowGet,
-        Self::WorkflowCheck,
-        Self::WorkflowGraph,
-        Self::WorkflowSave,
-        Self::DocumentShape,
-        Self::RunPreflight,
-        Self::RunStart,
-        Self::RunGet,
-        Self::RunList,
-        Self::RunStop,
-        Self::RunResume,
-        Self::RunClose,
-        Self::RunDelete,
-        Self::RunPrune,
-        Self::RunGrant,
-        Self::RunSync,
-        Self::RunEvents,
-        Self::RunReceipt,
-        Self::RunStats,
-        Self::RunVerify,
-        Self::DecisionList,
-        Self::DecisionGet,
-        Self::DecisionNote,
-        Self::DecisionResolve,
-        Self::DecisionMarkOpened,
-        Self::SessionSteer,
-        Self::SessionInterrupt,
-        Self::PackAdd,
-        Self::PackUpdate,
-        Self::PackRemove,
-        Self::PackList,
-        Self::PackAudit,
-        Self::PackNew,
-        Self::ProviderList,
-        Self::ProviderModels,
-        Self::ProviderStatus,
-        Self::ProviderProbe,
-        Self::ConfigGet,
-        Self::ConfigEdit,
-        Self::ConfigCheck,
-        Self::ConfigSave,
-        Self::DaemonStatus,
-        Self::DaemonRestart,
-        Self::DaemonStop,
-        Self::DaemonGc,
-        Self::DaemonRebuild,
-        Self::DaemonBackup,
-        Self::DaemonDiagnose,
-        Self::MigrationPlan,
-        Self::MigrationApply,
-        Self::BoxRun,
-        Self::TokenCreate,
-        Self::TokenList,
-        Self::TokenRevoke,
-        Self::ScheduleList,
-        Self::ScheduleSet,
-        Self::ScheduleRemove,
-        Self::ScheduleFire,
-        Self::EventsSince,
-        Self::EventsAck,
-        Self::WebhookList,
-        Self::WebhookSet,
-        Self::WebhookRemove,
-        Self::PolicyStatus,
-        Self::PolicySave,
-        Self::AuditExport,
-        Self::WorkspacePreview,
-        Self::WorkspaceWorkflows,
-        Self::WorkDiagnose,
-        Self::WorkRespond,
-        Self::WorkSubmit,
-        Self::WorkList,
-        Self::WorkspaceRemove,
-        Self::WorkspaceSave,
-        Self::WorkspaceEnabled,
-        Self::WorkspaceList,
-        Self::KnowledgeSources,
-        Self::KnowledgeResolve,
-        Self::KnowledgeSearch,
-        Self::KnowledgeGet,
-        Self::KnowledgeSync,
-        Self::IngestionSubmit,
-        Self::AdoptionStatus,
-        Self::AdoptionPromote,
-        Self::MetricsSummary,
-        Self::MetricsFlaky,
-        Self::MetricsExport,
-        Self::LearningSignals,
-        Self::LearningProposals,
-        Self::LearningDismiss,
-        Self::LearningTrigger,
-        Self::LearningPurgeRun,
-        Self::LearningPurgeActor,
-        Self::MergeQueueEnqueue,
-        Self::MergeQueueStatus,
-        Self::MergeQueuePause,
-        Self::MergeQueueResume,
-        Self::MergeQueueEvict,
-        Self::MergeQueueVerify,
-        Self::InitiativeDefine,
-        Self::InitiativeCheck,
-        Self::InitiativeStart,
-        Self::InitiativeGet,
-        Self::InitiativeList,
-        Self::InitiativePause,
-        Self::InitiativeResume,
-        Self::InitiativeAbort,
-        Self::DeploymentStatus,
-        Self::WorkerRegister,
-        Self::WorkerClaim,
-        Self::WorkerHeartbeat,
-        Self::WorkerAppendEvents,
-        Self::WorkerVoiceStream,
-        Self::WorkerControlStream,
-        Self::WorkerRelease,
-        Self::BlobPresignPut,
-        Self::BlobPresignGet,
-    ];
-
     /// Resolves a wire method name (`"run.start"`, etc.) to its closed [`Method`].
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|m| m.name() == name)
-    }
-
-    /// Wire method name (`"run.start"`, `"decision.note"`, etc.).
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Initialize => "initialize",
-            Self::Subscribe => "subscribe",
-            Self::Unsubscribe => "unsubscribe",
-            Self::ProjectInit => "project.init",
-            Self::ProjectList => "project.list",
-            Self::ProjectAdd => "project.add",
-            Self::ProjectRemove => "project.remove",
-            Self::ProjectGet => "project.get",
-            Self::OrganizationList => "organization.list",
-            Self::OrganizationSave => "organization.save",
-            Self::OrganizationRemove => "organization.remove",
-            Self::TeamList => "team.list",
-            Self::TeamSave => "team.save",
-            Self::TeamRemove => "team.remove",
-            Self::WorkflowList => "workflow.list",
-            Self::WorkflowGet => "workflow.get",
-            Self::WorkflowCheck => "workflow.check",
-            Self::WorkflowGraph => "workflow.graph",
-            Self::WorkflowSave => "workflow.save",
-            Self::DocumentShape => "document.shape",
-            Self::RunPreflight => "run.preflight",
-            Self::RunStart => "run.start",
-            Self::RunGet => "run.get",
-            Self::RunList => "run.list",
-            Self::RunStop => "run.stop",
-            Self::RunResume => "run.resume",
-            Self::RunClose => "run.close",
-            Self::RunDelete => "run.delete",
-            Self::RunPrune => "run.prune",
-            Self::RunGrant => "run.grant",
-            Self::RunSync => "run.sync",
-            Self::RunEvents => "run.events",
-            Self::RunReceipt => "run.receipt",
-            Self::RunStats => "run.stats",
-            Self::RunVerify => "run.verify",
-            Self::DecisionList => "decision.list",
-            Self::DecisionGet => "decision.get",
-            Self::DecisionNote => "decision.note",
-            Self::DecisionResolve => "decision.resolve",
-            Self::DecisionMarkOpened => "decision.mark_opened",
-            Self::SessionSteer => "session.steer",
-            Self::SessionInterrupt => "session.interrupt",
-            Self::PackAdd => "pack.add",
-            Self::PackUpdate => "pack.update",
-            Self::PackRemove => "pack.remove",
-            Self::PackList => "pack.list",
-            Self::PackAudit => "pack.audit",
-            Self::PackNew => "pack.new",
-            Self::ProviderList => "provider.list",
-            Self::ProviderModels => "provider.models",
-            Self::ProviderStatus => "provider.status",
-            Self::ProviderProbe => "provider.probe",
-            Self::ConfigGet => "config.get",
-            Self::ConfigEdit => "config.edit",
-            Self::ConfigCheck => "config.check",
-            Self::ConfigSave => "config.save",
-            Self::DaemonStatus => "daemon.status",
-            Self::DaemonRestart => "daemon.restart",
-            Self::DaemonStop => "daemon.stop",
-            Self::DaemonGc => "daemon.gc",
-            Self::DaemonRebuild => "daemon.rebuild",
-            Self::DaemonBackup => "daemon.backup",
-            Self::DaemonDiagnose => "daemon.diagnose",
-            Self::MigrationPlan => "migration.plan",
-            Self::MigrationApply => "migration.apply",
-            Self::BoxRun => "box.run",
-            Self::TokenCreate => "token.create",
-            Self::TokenList => "token.list",
-            Self::TokenRevoke => "token.revoke",
-            Self::ScheduleList => "schedule.list",
-            Self::ScheduleSet => "schedule.set",
-            Self::ScheduleRemove => "schedule.remove",
-            Self::ScheduleFire => "schedule.fire",
-            Self::EventsSince => "events.since",
-            Self::EventsAck => "events.ack",
-            Self::WebhookList => "webhook.list",
-            Self::WebhookSet => "webhook.set",
-            Self::WebhookRemove => "webhook.remove",
-            Self::PolicyStatus => "policy.status",
-            Self::PolicySave => "policy.save",
-            Self::AuditExport => "audit.export",
-            Self::WorkspaceList => "workspace.list",
-            Self::WorkspaceEnabled => "workspace.enabled",
-            Self::WorkspaceSave => "workspace.save",
-            Self::WorkspaceRemove => "workspace.remove",
-            Self::WorkList => "work.list",
-            Self::WorkSubmit => "work.submit",
-            Self::WorkRespond => "work.respond",
-            Self::WorkspacePreview => "workspace.preview",
-            Self::WorkspaceWorkflows => "workspace.workflows",
-            Self::WorkDiagnose => "work.diagnose",
-            Self::KnowledgeSources => "knowledge.sources",
-            Self::KnowledgeResolve => "knowledge.resolve",
-            Self::KnowledgeSearch => "knowledge.search",
-            Self::KnowledgeGet => "knowledge.get",
-            Self::KnowledgeSync => "knowledge.sync",
-            Self::IngestionSubmit => "ingestion.submit",
-            Self::AdoptionStatus => "adoption.status",
-            Self::AdoptionPromote => "adoption.promote",
-            Self::MetricsSummary => "metrics.summary",
-            Self::MetricsFlaky => "metrics.flaky",
-            Self::MetricsExport => "metrics.export",
-            Self::LearningSignals => "learning.signals",
-            Self::LearningProposals => "learning.proposals",
-            Self::LearningDismiss => "learning.dismiss",
-            Self::LearningTrigger => "learning.trigger",
-            Self::LearningPurgeRun => "learning.purge_run",
-            Self::LearningPurgeActor => "learning.purge_actor",
-            Self::MergeQueueEnqueue => "merge_queue.enqueue",
-            Self::MergeQueueStatus => "merge_queue.status",
-            Self::MergeQueuePause => "merge_queue.pause",
-            Self::MergeQueueResume => "merge_queue.resume",
-            Self::MergeQueueEvict => "merge_queue.evict",
-            Self::MergeQueueVerify => "merge_queue.verify",
-            Self::InitiativeDefine => "initiative.define",
-            Self::InitiativeCheck => "initiative.check",
-            Self::InitiativeStart => "initiative.start",
-            Self::InitiativeGet => "initiative.get",
-            Self::InitiativeList => "initiative.list",
-            Self::InitiativePause => "initiative.pause",
-            Self::InitiativeResume => "initiative.resume",
-            Self::InitiativeAbort => "initiative.abort",
-            Self::DeploymentStatus => "deployment.status",
-            Self::WorkerRegister => "worker.register",
-            Self::WorkerClaim => "worker.claim",
-            Self::WorkerHeartbeat => "worker.heartbeat",
-            Self::WorkerAppendEvents => "worker.append_events",
-            Self::WorkerVoiceStream => "worker.voice_stream",
-            Self::WorkerControlStream => "worker.control_stream",
-            Self::WorkerRelease => "worker.release",
-            Self::BlobPresignPut => "blob.presign_put",
-            Self::BlobPresignGet => "blob.presign_get",
-        }
     }
 
     /// MCP tool name (`"."` replaced by `"_"`).
@@ -803,6 +431,11 @@ impl Method {
             | Self::RunReceipt
             | Self::RunStats
             | Self::RunVerify
+            | Self::RunThread
+            | Self::RunVoice
+            | Self::RunPlan
+            | Self::RunChanges
+            | Self::SideChatGet
             | Self::DecisionList
             | Self::DecisionGet
             | Self::DecisionMarkOpened
@@ -851,6 +484,8 @@ impl Method {
             | Self::RunSync
             | Self::SessionSteer
             | Self::SessionInterrupt
+            | Self::SideChatAsk
+            | Self::SideChatStop
             | Self::ScheduleFire
             | Self::EventsAck
             | Self::IngestionSubmit
@@ -981,6 +616,10 @@ impl Method {
             | Self::RunReceipt
             | Self::RunStats
             | Self::RunVerify
+            | Self::RunThread
+            | Self::RunVoice
+            | Self::RunPlan
+            | Self::RunChanges
             | Self::DecisionList
             | Self::DecisionGet
             | Self::DecisionNote
@@ -988,6 +627,9 @@ impl Method {
             | Self::DecisionMarkOpened
             | Self::SessionSteer
             | Self::SessionInterrupt
+            | Self::SideChatGet
+            | Self::SideChatAsk
+            | Self::SideChatStop
             | Self::PackRemove
             | Self::PackList
             | Self::PackAudit
@@ -1189,7 +831,7 @@ pub struct RunStartParams {
     pub return_after_commit: bool,
 }
 
-/// Parameters for `run.get`, `run.sync`, `run.receipt`, `run.verify`.
+/// Parameters for a method that takes one run and nothing else.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunIdParams {
     pub run_id: RunId,
@@ -1205,6 +847,58 @@ pub struct RunEventsParams {
     /// Maximum number of events to return in this page (`None` returns all remaining events).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
+}
+
+/// Parameters for `run.voice`: a page of what one session said and did, the latest by default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunVoiceParams {
+    pub run_id: RunId,
+    /// Required because a frame's `seq` orders the frames of one session, never those of two.
+    pub session_id: SessionId,
+    /// The `next_cursor` of the page read before: reads what came earlier than that page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    /// The most messages in the page. Without it, 200.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// Parameters for `run.plan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunPlanParams {
+    pub run_id: RunId,
+    /// The digest of a plan a step of this run wrote.
+    pub document: Digest,
+}
+
+/// Parameters for `run.changes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunChangesParams {
+    pub run_id: RunId,
+    /// The file whose lines come with the answer. Without it, every file comes with its counts
+    /// and no lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// Parameters for `side_chat.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SideChatGetParams {
+    pub run_id: RunId,
+    /// The `mark` of the chat the caller has: answers as soon as the chat differs from it, or
+    /// after 20 seconds. Without it, answers at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+/// Parameters for `side_chat.ask`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SideChatAskParams {
+    pub run_id: RunId,
+    pub question: String,
+    /// What the question is about, when the person asks from a place of the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<RunReference>,
 }
 
 /// Parameters for `run.stop` and `run.close`, carrying an optional bridge-relayed actor.
@@ -2152,6 +1846,16 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         ),
         Method::RunEvents => (schema_val::<RunEventsParams>(), schema_val::<Page<Event>>()),
         Method::RunReceipt => (schema_val::<RunIdParams>(), schema_val::<Receipt>()),
+        Method::RunThread => (schema_val::<RunIdParams>(), schema_val::<RunThread>()),
+        Method::RunVoice => (
+            schema_val::<RunVoiceParams>(),
+            schema_val::<Page<VoiceMessage>>(),
+        ),
+        Method::RunPlan => (schema_val::<RunPlanParams>(), schema_val::<RunPlan>()),
+        Method::RunChanges => (schema_val::<RunChangesParams>(), schema_val::<RunChanges>()),
+        Method::SideChatGet => (schema_val::<SideChatGetParams>(), schema_val::<SideChat>()),
+        Method::SideChatAsk => (schema_val::<SideChatAskParams>(), schema_val::<SideChat>()),
+        Method::SideChatStop => (schema_val::<RunIdParams>(), schema_val::<SideChat>()),
         Method::RunStats => (schema_val::<RunStatsParams>(), schema_val::<StatsView>()),
         Method::RunVerify => (schema_val::<RunIdParams>(), schema_val::<VerifyReport>()),
         Method::DecisionList => (

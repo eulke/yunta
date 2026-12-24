@@ -27,7 +27,7 @@ pub(crate) const PRE_MIGRATE_BACKUP_MODE: u32 = 0o600;
 const PRIVATE_BACKUP_DIR_MODE: u32 = 0o700;
 
 /// Current SQLite schema version supported by this build.
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 12;
 
 /// Current derived-projection format version stored in `meta.projection_version`. Two, because
 /// a stored run snapshot keys its grants by cap and node, and a snapshot that keyed them by cap
@@ -567,6 +567,17 @@ pub(crate) const WORKSPACE_EVENTS_SQL: &str = "CREATE TABLE IF NOT EXISTS worksp
     PRIMARY KEY (stream, revision)
 );";
 
+pub(crate) const RUN_VOICE_SQL: &str = "CREATE TABLE IF NOT EXISTS run_voice (
+    run_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    first_seq BIGINT NOT NULL,
+    seq BIGINT NOT NULL,
+    at BIGINT NOT NULL,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (run_id, session_id, first_seq)
+);";
+
 const MIGRATION_SQL_PARTS: &[&[&str]] = &[
     &[MIGRATION_1_SQL],
     &[MIGRATION_2_SQL],
@@ -593,6 +604,7 @@ const MIGRATION_SQL_PARTS: &[&[&str]] = &[
     ],
     &[MIGRATION_10_SQL],
     &[WORKSPACE_EVENTS_SQL],
+    &[RUN_VOICE_SQL],
 ];
 
 /// Returns the ordered forward-only SQLite [`Migrations`] bundle.
@@ -613,6 +625,7 @@ pub fn sqlite_migrations() -> Migrations<'static> {
         ),
         M::up_with_hook("", add_gateway_reservation_column),
         M::up(WORKSPACE_EVENTS_SQL),
+        M::up(RUN_VOICE_SQL),
     ])
 }
 
@@ -2009,6 +2022,7 @@ mod tests {
             "c521da1705ec2ac35bb9735aafede16a36819263a1d18cf906e27ad7df132a00",
             "a7bd28bda48db47b49bf276ca18d66a05a68561ab2b77a1682b731a73f1a553f",
             "668d719194f81f67ed317403eeed9a6a61d1657829a4e8ffea663fb9f228a7c1",
+            "251ae1c27cfd9c7f2ef4ffec16c6dca8f71c8393e515e07831e7314e601ad567",
         ];
         assert_eq!(MIGRATION_SQL_PARTS.len(), expected.len());
         assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());

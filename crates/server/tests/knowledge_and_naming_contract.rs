@@ -560,7 +560,7 @@ async fn workspace_preview_custom_branch_and_manual_rename_rebind_replay_cleanly
         vec![("feature/PAY-42-renamed".to_string(), run_id.clone())]
     );
     let events = store.events_for_run(&run_id).unwrap();
-    let view = yunta_engine::projection::project_run_view(&run_id, &events, None, None);
+    let view = yunta_engine::projection::project_run_view(&run_id, &events, None, None, &|_| None);
     assert_eq!(view.branch.as_deref(), Some("feature/PAY-42-renamed"));
 }
 

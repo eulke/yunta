@@ -30,7 +30,7 @@ mod tests {
     use surco_tokens::Theme;
     use yunta_domain::document::{Part, Passage};
     use yunta_domain::id::TaskId;
-    use yunta_protocol::views::{NoteState, NoteView};
+    use yunta_protocol::views::{DecisionView, NoteState, NoteView};
 
     use crate::plan::{
         build_change_code, fold_proof_file, render_decision, CodeRow, DEFAULT_CHANGE_CUT,
@@ -81,7 +81,7 @@ mod tests {
         use yunta_domain::grant::{cap_stop, granted, GrantProposal};
         use yunta_domain::id::NodePath;
         use yunta_protocol::methods::Method;
-        use yunta_protocol::views::{DecisionView, GrantProposalView};
+        use yunta_protocol::views::GrantProposalView;
 
         use crate::method_views::render_method_result;
         use crate::plan::{applied_lines, runner_change_line};
@@ -211,6 +211,28 @@ mod tests {
         let output = plain_terminal(120, GlyphSet::Unicode).draw(&doc);
         assert!(output.contains("test -f required"));
         assert!(output.contains("spec:global-flag:t1"));
+    }
+
+    #[test]
+    fn a_check_that_has_not_run_on_the_base_is_not_counted_as_passing_there() {
+        let page = |view: &DecisionView| {
+            plain_terminal(120, GlyphSet::Unicode).draw(&render_decision(view))
+        };
+        let mut view = sample_plan_review_decision();
+        let judged = page(&view);
+        assert!(judged.contains("red on base"), "{judged}");
+        assert!(!judged.contains("not run on the base"), "{judged}");
+
+        for check in &mut view.base_criteria {
+            check.base_status = "pending".into();
+        }
+        let ahead = page(&view);
+        let count = view.base_criteria.len();
+        assert!(
+            ahead.contains(&format!("{count} not run on the base")),
+            "{ahead}"
+        );
+        assert!(!ahead.contains("0 red on base"), "{ahead}");
     }
 
     #[test]

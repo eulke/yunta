@@ -118,6 +118,7 @@ mod tests {
             label: label.to_string(),
             mark,
             runners: Vec::new(),
+            node: None,
         }
     }
 

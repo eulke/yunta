@@ -4,16 +4,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use yunta_domain::document::{
-    DocumentKind, QuestionsDocument, Receipt, RecommendationDocument, SpecDocument, TasksDocument,
+    DocumentKind, QuestionsDocument, Receipt, RecommendationDocument, SpecDocument, TaskItem,
+    TasksDocument,
 };
 use yunta_domain::event::{
-    CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, NoteKey, RunOutcome,
+    CriterionJudgment, CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, NoteKey,
+    RunOutcome,
 };
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::grant::GrantProposal;
-use yunta_domain::id::{DecisionId, Digest, GateId, NodePath, OptionId, RunId, SessionId, TaskId};
+use yunta_domain::id::{
+    DecisionId, Digest, FindingId, GateId, NodePath, OptionId, RunId, SessionId, TaskId,
+};
 use yunta_domain::workflow::{NodeKind, Workflow};
 use yunta_protocol::error::ProtocolError;
+use yunta_protocol::thread::RunPlan;
 use yunta_protocol::views::{
     BaseCriterionView, DecisionMenuEntry, DecisionSummaryView, DecisionView, DeliveryView,
     DocumentDelivererView, FindingView, GrantProposalView, NodeRouteView, NoteAnswerView, NoteView,
@@ -22,8 +27,116 @@ use yunta_protocol::views::{
 };
 use yunta_store::traits::BlobStore;
 
-use crate::notes::{compare_passage_across_rounds, derive_note_state, route_note_for_option};
+use crate::notes::{
+    compare_passage_across_rounds, derive_note_state, parse_unified_diff_lines,
+    route_note_for_option,
+};
+use crate::tools::validate::validate_spec_against_plan;
 use crate::workflows::sha256_hex;
+
+/// Reads what an event names by its digest. `None` when it is gone.
+pub type ReadBlob<'a> = &'a dyn Fn(&Digest) -> Option<Vec<u8>>;
+
+/// The findings of a run, in the order their reviewers posted them.
+#[derive(Default)]
+struct Findings(Vec<FindingView>);
+
+impl Findings {
+    fn hear(&mut self, body: &EventBody, read: ReadBlob<'_>) {
+        match body {
+            EventBody::FindingPosted {
+                id,
+                severity,
+                title,
+                location,
+                ..
+            } => {
+                self.0.retain(|known| known.id != id.as_str());
+                self.0.push(FindingView {
+                    id: id.to_string(),
+                    severity: *severity,
+                    summary: title.clone(),
+                    location: Some(location.to_string()),
+                    settled: false,
+                    proposed_criterion: None,
+                    answer: None,
+                });
+            }
+            EventBody::FindingAnswered { id, answer, .. } => {
+                if let Some(finding) = self.known(id) {
+                    finding.answer = read(answer).and_then(|text| String::from_utf8(text).ok());
+                }
+            }
+            EventBody::FindingSettled { id, .. } | EventBody::FindingWithdrawn { id, .. } => {
+                if let Some(finding) = self.known(id) {
+                    finding.settled = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn known(&mut self, id: &FindingId) -> Option<&mut FindingView> {
+        self.0.iter_mut().find(|known| known.id == id.as_str())
+    }
+}
+
+/// The plans of a run and the steps that build them, for what each task is called.
+#[derive(Default)]
+struct TaskPlans {
+    by_step: BTreeMap<NodePath, Digest>,
+    /// Oldest first.
+    accepted: Vec<Digest>,
+}
+
+impl TaskPlans {
+    fn hear(&mut self, body: &EventBody) {
+        match body {
+            // The step that accepts it also builds it when it plans its own tasks.
+            EventBody::DocumentAccepted {
+                node,
+                doc_kind: DocumentKind::Tasks,
+                digest,
+                ..
+            } => {
+                self.by_step.insert(node.clone(), digest.clone());
+                self.accepted.push(digest.clone());
+            }
+            EventBody::TaskClosed {
+                node,
+                plan_digest: Some(digest),
+                ..
+            } => {
+                self.by_step.insert(node.clone(), digest.clone());
+            }
+            _ => {}
+        }
+    }
+
+    /// Names each task with the title of the plan its step builds. A step inside a called
+    /// workflow says which plan that is only when its first task closes: until then the last
+    /// plan that knows the task names it.
+    fn name(&self, tasks: &mut BTreeMap<(String, NodePath), TaskView>, read: ReadBlob<'_>) {
+        let mut titles: BTreeMap<&Digest, BTreeMap<String, String>> = BTreeMap::new();
+        for ((id, step), task) in tasks {
+            let plans = self.by_step.get(step).into_iter();
+            for digest in plans.chain(self.accepted.iter().rev()) {
+                let known = titles.entry(digest).or_insert_with(|| {
+                    read(digest)
+                        .and_then(|bytes| serde_json::from_slice::<TasksDocument>(&bytes).ok())
+                        .into_iter()
+                        .flat_map(|plan| plan.tasks)
+                        .map(|task| (task.id.to_string(), task.title))
+                        .collect()
+                });
+                if let Some(title) = known.get(id) {
+                    task.title.clone_from(title);
+                    break;
+                }
+            }
+        }
+    }
+}
 
 /// Folds `events` into a [`RunView`] snapshot using optional `workflow` metadata.
 pub fn project_run_view(
@@ -31,11 +144,13 @@ pub fn project_run_view(
     events: &[Event],
     workflow: Option<&Workflow>,
     request_text: Option<String>,
+    read: ReadBlob<'_>,
 ) -> RunView {
     let mut state = RunState::default();
     let mut sessions_map: BTreeMap<SessionId, SessionView> = BTreeMap::new();
     let mut decision_summaries: BTreeMap<DecisionId, DecisionSummaryView> = BTreeMap::new();
-    let mut findings_map: BTreeMap<String, FindingView> = BTreeMap::new();
+    let mut findings = Findings::default();
+    let mut plans = TaskPlans::default();
     let mut session_tasks = BTreeMap::new();
     let mut tasks_map: BTreeMap<(String, NodePath), TaskView> = BTreeMap::new();
     // Only a referenced task document queues work. A self-planned node closes
@@ -68,6 +183,8 @@ pub fn project_run_view(
         if duplicate {
             continue;
         }
+        findings.hear(&ev.body, read);
+        plans.hear(&ev.body);
         match &ev.body {
             EventBody::SessionOpened {
                 session,
@@ -213,30 +330,6 @@ pub fn project_run_view(
                     summary.resolved_option = Some(option.clone());
                 }
             }
-            EventBody::FindingPosted {
-                id,
-                severity,
-                title,
-                ..
-            } => {
-                findings_map.insert(
-                    id.to_string(),
-                    FindingView {
-                        id: id.to_string(),
-                        severity: *severity,
-                        summary: title.clone(),
-                        location: None,
-                        settled: false,
-                        proposed_criterion: None,
-                        answer: None,
-                    },
-                );
-            }
-            EventBody::FindingSettled { id, .. } | EventBody::FindingWithdrawn { id, .. } => {
-                if let Some(f) = findings_map.get_mut(id.as_str()) {
-                    f.settled = true;
-                }
-            }
             EventBody::NodeFinished { node, outputs, .. } => {
                 for (key, value) in outputs {
                     let source = format!("nodes.{node}.{key}");
@@ -246,8 +339,15 @@ pub fn project_run_view(
                     let Some(ids) = value.get("tasks").and_then(|v| v.as_array()) else {
                         continue;
                     };
+                    let plan = value
+                        .get("digest")
+                        .and_then(|v| v.as_str())
+                        .and_then(|digest| Digest::parse(digest).ok());
                     for owner in owners {
                         tasks_map.retain(|(_, path), _| path != owner);
+                        if let Some(plan) = &plan {
+                            plans.by_step.insert(owner.clone(), plan.clone());
+                        }
                         for id in ids.iter().filter_map(|v| v.as_str()) {
                             tasks_map.insert(
                                 (id.to_owned(), owner.clone()),
@@ -346,12 +446,18 @@ pub fn project_run_view(
             EventBody::TreeReleased { lease_id, .. } => {
                 trees_map.remove(lease_id.as_str());
             }
-            EventBody::PullRequestOpened { url, number, .. } => {
+            EventBody::PullRequestOpened {
+                url,
+                number,
+                head_branch,
+                base_branch,
+                ..
+            } => {
                 pr_view = Some(PullRequestView {
                     number: *number,
                     url: url.clone(),
-                    head_branch: String::new(),
-                    base_branch: "main".to_string(),
+                    head_branch: head_branch.clone(),
+                    base_branch: base_branch.clone(),
                     state: "open".to_string(),
                 });
             }
@@ -409,6 +515,7 @@ pub fn project_run_view(
         session.active = state.active_sessions.contains_key(&session.id);
         session.parked = state.parked_sessions.contains_key(&session.id);
     }
+    plans.name(&mut tasks_map, read);
     let mut seen = BTreeSet::new();
     let mut shared = BTreeSet::new();
     for (id, _) in tasks_map.keys() {
@@ -577,7 +684,7 @@ pub fn project_run_view(
         decisions: decision_summaries.into_values().collect(),
         failures,
         corrects: state.corrects,
-        findings: findings_map.into_values().collect(),
+        findings: findings.0,
         sessions: sessions_map.into_values().collect(),
         usage,
         trees: trees_map.into_values().collect(),
@@ -639,48 +746,13 @@ impl ShownSlotDocs {
         multiple_specs: bool,
         out: &mut Vec<BaseCriterionView>,
     ) {
-        use yunta_domain::document::TaskCriterion;
         if multiple_plans {
-            if let Some(plan) = &self.plan {
-                for task in &plan.tasks {
-                    for (index, c) in task.criteria.iter().enumerate() {
-                        let (command, proves, files, guard) = match c {
-                            TaskCriterion::Cmd {
-                                cmd,
-                                proves,
-                                proof,
-                                guard,
-                                ..
-                            } => (cmd.clone(), proves, proof.clone(), *guard),
-                            TaskCriterion::Run {
-                                run,
-                                proves,
-                                proof,
-                                guard,
-                                ..
-                            } => (format!("run {run}"), proves, proof.clone(), *guard),
-                            TaskCriterion::Gone {
-                                gone,
-                                in_glob,
-                                proves,
-                            } => (
-                                format!("Remove {gone} from {in_glob}"),
-                                proves,
-                                Vec::new(),
-                                false,
-                            ),
-                        };
-                        out.push(BaseCriterionView {
-                            task_id: task.id.to_string(),
-                            criterion_id: format!("shown:{slot}/task:{}:c{}", task.id, index + 1),
-                            proves: format!("{} · {proves}", task.title),
-                            command,
-                            is_guard: guard,
-                            base_status: "pending".into(),
-                            proof_files: files,
-                        });
-                    }
-                }
+            for task in self.plan.iter().flat_map(|plan| &plan.tasks) {
+                out.extend(criteria_of(task).map(|criterion| BaseCriterionView {
+                    criterion_id: format!("shown:{slot}/{}", criterion.criterion_id),
+                    proves: format!("{} · {}", task.title, criterion.proves),
+                    ..criterion
+                }));
             }
         }
         for mut check in self.checks.iter().cloned() {
@@ -690,6 +762,154 @@ impl ShownSlotDocs {
             out.push(check);
         }
     }
+}
+
+/// What a task promises, as its plan wrote it and before anybody judged it.
+fn criteria_of(task: &TaskItem) -> impl Iterator<Item = BaseCriterionView> + '_ {
+    use yunta_domain::document::TaskCriterion;
+    task.criteria.iter().enumerate().map(|(index, criterion)| {
+        let (command, proves, files, guard) = match criterion {
+            TaskCriterion::Cmd {
+                cmd,
+                proves,
+                proof,
+                guard,
+                ..
+            } => (cmd.clone(), proves, proof.clone(), *guard),
+            TaskCriterion::Run {
+                run,
+                proves,
+                proof,
+                guard,
+                ..
+            } => (format!("run {run}"), proves, proof.clone(), *guard),
+            TaskCriterion::Gone {
+                gone,
+                in_glob,
+                proves,
+            } => (
+                format!("Remove {gone} from {in_glob}"),
+                proves,
+                Vec::new(),
+                false,
+            ),
+        };
+        BaseCriterionView {
+            task_id: task.id.to_string(),
+            criterion_id: format!("task:{}:c{}", task.id, index + 1),
+            proves: proves.clone(),
+            command,
+            is_guard: guard,
+            base_status: "pending".into(),
+            proof_files: files,
+        }
+    })
+}
+
+/// What a check said of the base commit.
+fn base_status(verdict: &CriterionVerdict) -> &'static str {
+    match verdict {
+        CriterionVerdict::Green => "green",
+        CriterionVerdict::Red { .. } => "red",
+        CriterionVerdict::Skipped { .. } => "skipped",
+        CriterionVerdict::NoResult { .. } => "no_result",
+    }
+}
+
+/// A plan accepted in the run, every check it promises, and the proofs written for it, whether
+/// or not a gate shows it.
+///
+/// A check is `pending` until the engine judges it on the base commit, which it does when an
+/// agent ends the work of its task: the log holds nothing about it before that.
+pub(crate) fn project_run_plan(
+    document: &Digest,
+    events: &[Event],
+    read: ReadBlob<'_>,
+) -> Option<RunPlan> {
+    let plan: TasksDocument = events
+        .iter()
+        .any(|ev| {
+            matches!(&ev.body, EventBody::DocumentAccepted { doc_kind: DocumentKind::Tasks, digest, .. }
+                if digest == document)
+        })
+        .then(|| read(document))
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())?;
+    let spec =
+        |digest: &Digest| -> Option<SpecDocument> { serde_json::from_slice(&read(digest)?).ok() };
+
+    // Where the plan comes from, and whether the last plan from there is this one: a proof
+    // belongs to the plan its author saw.
+    let mut outputs = BTreeSet::new();
+    let mut stands = false;
+    let mut proof: Option<SpecDocument> = None;
+    let mut judged: BTreeMap<(&NodePath, &TaskId), &[CriterionJudgment]> = BTreeMap::new();
+    let mut on_base = BTreeMap::new();
+    for ev in events {
+        match &ev.body {
+            EventBody::DocumentAccepted {
+                node,
+                output,
+                doc_kind: DocumentKind::Tasks,
+                digest,
+                ..
+            } => {
+                if digest == document {
+                    outputs.insert((node, output));
+                    stands = true;
+                } else if outputs.contains(&(node, output)) {
+                    stands = false;
+                }
+            }
+            EventBody::DocumentAccepted {
+                doc_kind: DocumentKind::Spec,
+                digest,
+                ..
+            } if stands => {
+                proof = spec(digest)
+                    .filter(|proof| validate_spec_against_plan(proof, &plan).is_ok())
+                    .or(proof);
+            }
+            EventBody::CriteriaJudged {
+                node,
+                task: Some(task),
+                results,
+                ..
+            } if results.iter().any(|r| r.phase == CriterionPhase::Proof) => {
+                judged.insert((node, task), results);
+            }
+            EventBody::TaskClosed {
+                node,
+                task,
+                plan_digest: Some(digest),
+                spec_digest,
+                ..
+            } if digest == document => {
+                proof = spec_digest.as_ref().and_then(spec).or(proof);
+                for result in judged.remove(&(node, task)).into_iter().flatten() {
+                    on_base.insert(result.name.as_str(), base_status(&result.verdict));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut documents = ShownSlotDocs::default();
+    for (task, tests) in proof.iter().flat_map(|spec| &spec.tasks) {
+        documents.add_proof(task, tests);
+    }
+    let mut base_criteria: Vec<_> = plan.tasks.iter().flat_map(criteria_of).collect();
+    base_criteria.append(&mut documents.checks);
+    for check in &mut base_criteria {
+        if let Some(status) = on_base.get(check.criterion_id.as_str()) {
+            check.base_status = (*status).into();
+        }
+    }
+    Some(RunPlan {
+        plan,
+        base_criteria,
+        proof_files: documents.proof_files,
+    })
 }
 
 /// Companion slot context returned alongside [`DecisionView`] so note validation,
@@ -796,8 +1016,6 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         Digest,
         BTreeMap<String, yunta_domain::event::CallInputDocument>,
     )> = Vec::new();
-    let mut node_diff_digests: BTreeMap<NodePath, Digest> = BTreeMap::new();
-    let mut target_diff_digest: Option<Digest> = None;
     let mut document_deliverers: BTreeMap<String, DocumentDelivererView> = BTreeMap::new();
     let mut base_criteria: Vec<BaseCriterionView> = Vec::new();
     let mut notes_by_decision: BTreeMap<DecisionId, BTreeMap<NoteKey, Digest>> = BTreeMap::new();
@@ -820,11 +1038,13 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         OptionId,
         Option<String>,
     )> = Vec::new();
-    let mut findings: Vec<FindingView> = Vec::new();
+    let mut findings = Findings::default();
+    let read = |digest: &Digest| blobs.get(digest).ok();
     let mut route_rounds_by_node: BTreeMap<NodePath, u32> = BTreeMap::new();
     let mut run_finished = false;
 
     for ev in events {
+        findings.hear(&ev.body, &read);
         match &ev.body {
             EventBody::CallEntered {
                 node,
@@ -832,7 +1052,6 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 input_documents,
                 ..
             } => {
-                node_diff_digests.retain(|p, _| p != node && p.strip_prefix(node).is_none());
                 call_entries.push((
                     ev.seq.get(),
                     node.clone(),
@@ -921,17 +1140,8 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                     }
                 }
             }
-            EventBody::NodeStarted {
-                node,
-                run_changed_digest,
-                ..
-            } => {
+            EventBody::NodeStarted { node, .. } => {
                 infrastructure.remove(node);
-                if let Some(d) = run_changed_digest {
-                    node_diff_digests.insert(node.clone(), d.clone());
-                } else {
-                    node_diff_digests.remove(node);
-                }
             }
             EventBody::DocumentAccepted {
                 node,
@@ -961,12 +1171,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                             proves: r.name.clone(),
                             command: String::new(),
                             is_guard: !r.red_on_base,
-                            base_status: match &r.verdict {
-                                CriterionVerdict::Green => "green".to_string(),
-                                CriterionVerdict::Red { .. } => "red".to_string(),
-                                CriterionVerdict::Skipped { .. } => "skipped".to_string(),
-                                CriterionVerdict::NoResult { .. } => "no_result".to_string(),
-                            },
+                            base_status: base_status(&r.verdict).into(),
                             proof_files: Vec::new(),
                         });
                     }
@@ -974,27 +1179,6 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             }
             EventBody::TaskStarted { node, task, .. } => {
                 started_tasks_history.push((ev.seq.get(), node.clone(), task.clone()));
-            }
-            EventBody::FindingPosted {
-                id,
-                severity,
-                title,
-                ..
-            } => {
-                findings.push(FindingView {
-                    id: id.to_string(),
-                    severity: *severity,
-                    summary: title.clone(),
-                    location: None,
-                    settled: false,
-                    proposed_criterion: None,
-                    answer: None,
-                });
-            }
-            EventBody::FindingSettled { id, .. } | EventBody::FindingWithdrawn { id, .. } => {
-                if let Some(f) = findings.iter_mut().find(|x| x.id == id.as_str()) {
-                    f.settled = true;
-                }
             }
             EventBody::ScopeRequested {
                 decision,
@@ -1143,7 +1327,6 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                     target_node = Some(node.clone());
                     target_opened_seq = ev.seq.get();
                     raw_menu = menu.clone();
-                    target_diff_digest = node_diff_digests.get(node).cloned();
                     open = true;
                 }
             }
@@ -2228,11 +2411,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         }
     }
 
-    let diff_files: BTreeMap<String, Vec<(usize, String)>> = target_diff_digest
-        .as_ref()
-        .and_then(|d| blobs.get(d).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let diff_files = decision_diff_files(decision_id, events, blobs);
 
     let recommendation_doc: Option<RecommendationDocument> = latest_recommendation_digest
         .as_ref()
@@ -2290,7 +2469,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
     });
     let open_finding_counts: BTreeMap<String, usize> = if gate_shows_findings {
         let mut counts = BTreeMap::new();
-        for f in &findings {
+        for f in &findings.0 {
             if !f.settled {
                 let sev = match f.severity {
                     yunta_domain::document::FindingSeverity::Blocking => "blocking",
@@ -2809,7 +2988,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             base_criteria,
             proof_files,
             diff_files,
-            findings,
+            findings: findings.0,
             notes,
             previous_round,
             resolved_option,
@@ -2876,40 +3055,64 @@ pub(crate) fn load_questions_document_for_decision<B: BlobStore>(
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Decodes the stored per-file diff lines captured when `decision_id`'s gate opened.
-pub fn decision_diff_files<B: BlobStore>(
-    decision_id: &DecisionId,
-    events: &[Event],
-    blobs: &B,
-) -> BTreeMap<String, Vec<(usize, String)>> {
-    let mut node_diff_digests: BTreeMap<NodePath, Digest> = BTreeMap::new();
-    let mut target_digest: Option<Digest> = None;
+/// What a gate stored when it opened: the diff between the run's base and `commit`, its head then.
+pub(crate) struct GateDiff<'a> {
+    decision: &'a DecisionId,
+    pub(crate) commit: Option<&'a str>,
+    /// The blob with the unified diff, as git wrote it.
+    pub(crate) diff: &'a Digest,
+}
+
+/// The diffs the gates of a run stored, in the order they opened.
+pub(crate) fn gate_diffs(events: &[Event]) -> Vec<GateDiff<'_>> {
+    let mut opening: BTreeMap<&NodePath, &Digest> = BTreeMap::new();
+    let mut stored = Vec::new();
     for ev in events {
         match &ev.body {
             EventBody::CallEntered { node, .. } => {
-                node_diff_digests.retain(|p, _| p != node && p.strip_prefix(node).is_none());
+                opening.retain(|path, _| *path != node && path.strip_prefix(node).is_none());
             }
             EventBody::NodeStarted {
                 node,
                 run_changed_digest,
                 ..
             } => {
-                if let Some(d) = run_changed_digest {
-                    node_diff_digests.insert(node.clone(), d.clone());
-                } else {
-                    node_diff_digests.remove(node);
+                opening.remove(node);
+                if let Some(diff) = run_changed_digest {
+                    opening.insert(node, diff);
                 }
             }
-            EventBody::DecisionOpened { decision, node, .. } if decision == decision_id => {
-                target_digest = node_diff_digests.get(node).cloned();
+            EventBody::DecisionOpened {
+                decision,
+                node,
+                commit,
+                ..
+            } => {
+                if let Some(diff) = opening.get(node) {
+                    stored.push(GateDiff {
+                        decision,
+                        commit: commit.as_deref(),
+                        diff,
+                    });
+                }
             }
             _ => {}
         }
     }
-    target_digest
-        .as_ref()
-        .and_then(|d| blobs.get(d).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok())
+    stored
+}
+
+/// The lines of the changed files as `decision_id`'s gate showed them, for the notes on them.
+pub fn decision_diff_files<B: BlobStore>(
+    decision_id: &DecisionId,
+    events: &[Event],
+    blobs: &B,
+) -> BTreeMap<String, Vec<(usize, String)>> {
+    gate_diffs(events)
+        .iter()
+        .find(|gate| gate.decision == decision_id)
+        .and_then(|gate| blobs.get(gate.diff).ok())
+        .map(|unified| parse_unified_diff_lines(&String::from_utf8_lossy(&unified)))
         .unwrap_or_default()
 }
 
@@ -3119,7 +3322,7 @@ pub fn compute_stats(runs: &[RunView]) -> StatsView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yunta_domain::document::TaskCriterion;
+    use yunta_domain::document::{FindingLocation, TaskCriterion};
     use yunta_domain::event::{Actor, DecisionOption};
     use yunta_domain::id::{OptionId, OutputName, Seq, Timestamp};
     use yunta_domain::workflow::parse_workflow;
@@ -3144,7 +3347,8 @@ mod tests {
             },
         };
         let events = [failed(1, Some(Timestamp(2))), failed(2, None)];
-        let read = serde_json::to_value(project_run_view(&id, &events, None, None)).unwrap();
+        let read =
+            serde_json::to_value(project_run_view(&id, &events, None, None, &|_| None)).unwrap();
         assert_eq!(
             read["failures"],
             serde_json::json!([
@@ -3155,6 +3359,173 @@ mod tests {
         assert!(!read
             .to_string()
             .contains(&Digest::of_bytes(b"private test detail").to_string()));
+    }
+
+    /// The log of a run, from the bodies of its events.
+    fn log_of(bodies: Vec<serde_json::Value>) -> Vec<Event> {
+        bodies
+            .into_iter()
+            .zip(1..)
+            .map(|(body, seq)| Event {
+                run: RunId::example(),
+                seq: Seq::new(seq).unwrap(),
+                at: Timestamp::from_millis(0),
+                actor: Actor::engine(),
+                body: serde_json::from_value(body).unwrap(),
+            })
+            .collect()
+    }
+
+    /// The documents of a run, by digest.
+    #[derive(Default)]
+    struct Documents(BTreeMap<Digest, Vec<u8>>);
+
+    impl Documents {
+        fn keep(&mut self, document: serde_json::Value) -> Digest {
+            let bytes = serde_json::to_vec(&document).unwrap();
+            let digest = Digest::of_bytes(&bytes);
+            self.0.insert(digest.clone(), bytes);
+            digest
+        }
+
+        fn plan(&mut self, summary: &str) -> Digest {
+            self.keep(serde_json::json!({
+                "summary": summary,
+                "tasks": [{
+                    "id": "cap", "title": "Cap the wait", "scope": ["src/**", "tests/**"],
+                    "criteria": [{ "cmd": "test cap", "proves": "the wait has a cap" }],
+                }],
+            }))
+        }
+
+        fn proof(&mut self) -> Digest {
+            self.keep(serde_json::json!({ "tasks": { "cap": {
+                "files": [{ "path": "tests/cap.rs", "content": "assert!(cap() < 60);" }],
+                "tests": [{ "cmd": "test overflow", "proves": "it never overflows" }],
+            }}}))
+        }
+
+        fn read(&self) -> impl Fn(&Digest) -> Option<Vec<u8>> + '_ {
+            |digest| self.0.get(digest).cloned()
+        }
+    }
+
+    fn accepted(node: &str, kind: &str, digest: &Digest) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "document_accepted", "node": node, "visit": 1, "output": kind,
+            "doc_kind": kind, "digest": digest,
+        })
+    }
+
+    #[test]
+    fn a_plan_says_what_each_check_said_of_the_base_once_its_task_ends() {
+        let mut documents = Documents::default();
+        let (plan, proof) = (documents.plan("Cap it"), documents.proof());
+        let judged = |name: &str, verdict: serde_json::Value| {
+            serde_json::json!({
+                "name": name, "verdict": verdict, "duration_ms": 1, "reused": false,
+                "phase": "proof",
+            })
+        };
+        let proof_check = crate::exec_loop::closing::proof_checks(
+            &TaskId::parse("cap").unwrap(),
+            &serde_json::from_slice::<SpecDocument>(&documents.0[&proof])
+                .unwrap()
+                .tasks[&TaskId::parse("cap").unwrap()],
+        )
+        .next()
+        .unwrap()
+        .id;
+        let events = log_of(vec![
+            accepted("plan", "tasks", &plan),
+            accepted("spec", "spec", &proof),
+            serde_json::json!({
+                "kind": "criteria_judged", "step": "01J00000000000000000000021", "node": "build", "task": "cap",
+                "results": [
+                    judged("task:cap:c1", serde_json::json!({ "status": "red", "exit_code": 1 })),
+                    judged(&proof_check, serde_json::json!({ "status": "green" })),
+                ],
+            }),
+            serde_json::json!({
+                "kind": "task_closed", "node": "build", "task": "cap", "passed": true,
+                "plan_digest": plan, "spec_digest": proof,
+            }),
+        ]);
+        let read = documents.read();
+        let said = |events: &[Event]| -> Vec<(String, String)> {
+            let shown = project_run_plan(&plan, events, &read).unwrap();
+            assert_eq!(
+                shown.proof_files.keys().collect::<Vec<_>>(),
+                ["tests/cap.rs"]
+            );
+            let checks = shown.base_criteria.into_iter();
+            checks
+                .map(|check| (check.proves, check.base_status))
+                .collect()
+        };
+        let rows = |cap: &str, overflow: &str| {
+            [
+                ("the wait has a cap".to_string(), cap.to_string()),
+                ("it never overflows".to_string(), overflow.to_string()),
+            ]
+        };
+        assert_eq!(said(&events[..3]), rows("pending", "pending"));
+        assert_eq!(said(&events), rows("red", "green"));
+    }
+
+    #[test]
+    fn a_plan_keeps_the_proofs_its_author_wrote_for_it_and_no_later_ones() {
+        let mut documents = Documents::default();
+        let (first, second) = (documents.plan("Cap it"), documents.plan("Cap it at 60 s"));
+        let proof = documents.proof();
+        let other = documents.keep(serde_json::json!({ "summary": "No plan of this run" }));
+        let events = log_of(vec![
+            accepted("plan", "tasks", &first),
+            accepted("plan", "tasks", &second),
+            accepted("spec", "spec", &proof),
+        ]);
+        let read = documents.read();
+        let shown = |digest: &Digest| project_run_plan(digest, &events, &read);
+        let replaced = shown(&first).unwrap();
+        assert_eq!(replaced.plan.summary, "Cap it");
+        assert!(replaced.proof_files.is_empty());
+        assert_eq!(shown(&second).unwrap().proof_files.len(), 1);
+        assert_eq!(shown(&proof), None, "a proof is not a plan");
+        assert_eq!(shown(&other), None, "no step of the run wrote it");
+    }
+
+    #[test]
+    fn a_run_names_its_tasks_and_where_each_finding_is() {
+        let mut documents = Documents::default();
+        let plan = documents.plan("Cap it");
+        let answer = Digest::of_bytes(b"Capped at a minute.");
+        documents
+            .0
+            .insert(answer.clone(), b"Capped at a minute.".to_vec());
+        let events = log_of(vec![
+            accepted("plan", "tasks", &plan),
+            serde_json::json!({
+                "kind": "task_started", "node": "build", "task": "cap", "attempt": 1,
+                "base_commit": "abc1234",
+            }),
+            serde_json::json!({
+                "kind": "finding_posted", "id": FindingId::example(), "node": "review", "severity": "major",
+                "title": "The wait has no cap",
+                "location": FindingLocation::Tree { path: "src/retry.rs".into(), line: Some(8) },
+            }),
+            serde_json::json!({
+                "kind": "finding_answered", "id": FindingId::example(), "session": SessionId::example(),
+                "answer": answer,
+            }),
+        ]);
+        let view = project_run_view(&RunId::example(), &events, None, None, &documents.read());
+        let titles: Vec<_> = view.tasks.iter().map(|task| task.title.as_str()).collect();
+        assert_eq!(titles, ["Cap the wait"]);
+        let [finding] = view.findings.as_slice() else {
+            panic!("{:?}", view.findings);
+        };
+        assert_eq!(finding.location.as_deref(), Some("src/retry.rs:8"));
+        assert_eq!(finding.answer.as_deref(), Some("Capped at a minute."));
     }
 
     #[test]

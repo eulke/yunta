@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use tokio::time::Instant;
 use yunta_domain::event::TurnMetrics;
-use yunta_domain::id::{RunId, SessionId};
+use yunta_domain::id::{RunId, SessionId, Timestamp};
 use yunta_protocol::views::{ToolCallView, VoiceMessage};
 use yunta_providers::port::{ToolDetails, ToolPhase};
 use yunta_sandbox::env::SecretRedactor;
@@ -119,6 +119,7 @@ impl Update {
         session: &SessionId,
         turn: u32,
         seq: u64,
+        at: Timestamp,
     ) -> VoiceMessage {
         let mut text = format!("{} ({})", self.view.name, self.phase);
         if self.phase == "error" {
@@ -131,6 +132,7 @@ impl Update {
             run_id: run.clone(),
             session_id: session.clone(),
             seq,
+            at,
             turn: Some(turn),
             kind: format!("tool_{}", self.phase),
             text,

@@ -332,6 +332,29 @@ pub enum FindingLocation {
     },
 }
 
+/// As a person writes it: `src/parse.rs:42`, or the address of a passage, `4-6@task:parser`.
+impl fmt::Display for FindingLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tree { path, line: None } => f.write_str(path),
+            Self::Tree {
+                path,
+                line: Some(line),
+            } => write!(f, "{path}:{line}"),
+            Self::Document {
+                part,
+                passage: None,
+                ..
+            } => write!(f, "{part}"),
+            Self::Document {
+                part,
+                passage: Some(passage),
+                ..
+            } => write!(f, "{passage}@{part}"),
+        }
+    }
+}
+
 /// One review finding posted by a read-only reviewer session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

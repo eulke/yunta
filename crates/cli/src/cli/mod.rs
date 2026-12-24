@@ -212,6 +212,35 @@ pub enum Command {
         node: Option<String>,
     },
 
+    /// Read a run, one of its steps, or its plan.
+    Read {
+        /// Run id or unique suffix.
+        run: String,
+        /// Read what the agents of this step said and did in its last visit.
+        #[arg(long, value_name = "NODE", conflicts_with = "plan")]
+        step: Option<String>,
+        /// Read the plan the run follows, with its proofs.
+        #[arg(long)]
+        plan: bool,
+    },
+
+    /// Show the files a run changed.
+    Changes {
+        /// Run id or unique suffix.
+        run: String,
+        /// Show the changed lines of this file.
+        path: Option<String>,
+    },
+
+    /// Ask about a run without touching it.
+    Ask {
+        /// Run id or unique suffix.
+        run: String,
+        /// The question. Without it, shows what you asked before.
+        #[arg(value_name = "QUESTION")]
+        question: Vec<String>,
+    },
+
     /// Inspect, annotate, or resolve a waiting decision.
     Decide(DecideArgs),
 

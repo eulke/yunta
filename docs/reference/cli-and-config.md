@@ -28,6 +28,8 @@ Every `yunta` subcommand calls the daemon over JSON-RPC 2.0. Pass `--json` for s
 | `yunta graph <workflow\|--run <id>> [--format mermaid]` | Render a workflow dependency graph (`diagram`, `mermaid`, `dot`, `json`) |
 | `yunta run <workflow> [request]` | Start a run and follow it until it finishes, stops, or waits for a decision (`--input KEY=VAL`, `--gate GATE=OPT`, `--ask always`, `--base REF`, `--with-changes`, `--runner PATH=RUNNER`); it follows from the start's answer, given as soon as the run exists, so a terminal shows the run's progress while its nodes run, and `Ctrl+C` stops following (exit `130`) while the daemon drives the run on; `--detach` prints that answer, usually `running`, and returns. Unless `--json` or `--tsv` is set, the command asks the preflight first, with `--detach` too, to report warnings and, in a terminal, the selected providers. A followed run the engine failed to drive and stopped exits `1` in every output mode; the run's text view names the stop (`engine fault`) and `--json` carries `stop_reason` |
 | `yunta status <run-id> [--follow] [--node <path>]` | Show run status, live map, or a specific node; `--follow` waits until the run settles and exits as `yunta run` does: `3` when it waits for a decision, `1` when the engine failed to drive it |
+| `yunta read <run-id> --step <node>` / `yunta read <run-id> --plan` | Read what the agents of a step said and did in its last visit, or the plan the run follows with its proofs |
+| `yunta changes <run-id> [path]` | List the files a run changed with how many lines each, or show the changed lines of one file |
 | `yunta decide <run-id> [option]` | Inspect a waiting gate, attach inline notes (`--note PART TEXT`), or resolve an option (`--text`) |
 | `yunta say <run-id> [message] [--interrupt]` | Steer or interrupt a live provider session |
 | `yunta open [run-id]` | Open the local web workspace (or a specific run) in a browser |
@@ -93,7 +95,7 @@ Yunta merges up to four YAML layers from highest trust to lowest. Lower layers c
 4. **Project layer** (`.yunta/config.yaml`, committed in Git) — shared `runners`, `commands`, `workspace` paths/templates, and project-narrowed limits.
 
 > [!WARNING]
-> Project-scope `.yunta/config.yaml` is untrusted repository content. Yunta rejects `pricing:`, `providers.<id>.gateway`, `providers.<id>.loads`, `secrets:` source bindings (`env`, `file`, `exec`), `forge.token`, `network.upstream_proxy`, `network.ca_bundle`, `sandbox: external`, and `knowledge.sources` with `kind: local` inside project YAML fail-closed.
+> Project-scope `.yunta/config.yaml` is untrusted repository content. Yunta rejects `pricing:`, `providers.<id>.gateway`, `providers.<id>.loads`, `secrets:` source bindings (`env`, `file`, `exec`), `forge.token`, `network.upstream_proxy`, `network.ca_bundle`, `side_chat.runner`, `sandbox: external`, and `knowledge.sources` with `kind: local` inside project YAML fail-closed.
 
 ### Common `.yunta/config.yaml` keys
 
@@ -114,6 +116,16 @@ limits:
   judgment_timeout: 10m
   downstream_tokens: 100000
 ```
+
+### Side chat keys
+
+`side_chat` sets whether questions about a run are answered and what they may cost. No run freezes these keys, so a change applies to the next question.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `side_chat.enabled` | `true` | Whether questions are answered. A layer that says `false` decides for every layer under it. |
+| `side_chat.runner` | the provider the run already uses, on its light choice | The runner that answers. A project file cannot set it, because it would send what a run holds to a provider of its choice. |
+| `side_chat.weighted_tokens_per_day` | `1000000` | What one person may spend on questions in 24 hours, in all runs. A lower layer can only reduce it. `0` sets no ceiling of its own. |
 
 ## Key environment variables
 

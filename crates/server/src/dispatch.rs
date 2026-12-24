@@ -58,11 +58,12 @@ use yunta_protocol::methods::{
     LearningPurgeActorParams, LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams,
     MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams,
     MetricsSummaryParams, PackParams, PolicySaveParams, PreflightMode, ProjectInitParams,
-    ProjectParams, RunActionParams, RunDeleteParams, RunEventsParams, RunGrantParams, RunIdParams,
-    RunListParams, RunPreflightParams, RunPruneParams, RunRequest, RunResumeParams, RunStartParams,
-    RunStatsParams, ScheduleCatchup, ScheduleFireParams, ScheduleFireResult, ScheduleListParams,
-    ScheduleNameParams, ScheduleSetParams, SessionMessageParams, SubscribeParams, SubscribeResult,
-    TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams,
+    ProjectParams, RunActionParams, RunChangesParams, RunDeleteParams, RunEventsParams,
+    RunGrantParams, RunIdParams, RunListParams, RunPlanParams, RunPreflightParams, RunPruneParams,
+    RunRequest, RunResumeParams, RunStartParams, RunStatsParams, RunVoiceParams, ScheduleCatchup,
+    ScheduleFireParams, ScheduleFireResult, ScheduleListParams, ScheduleNameParams,
+    ScheduleSetParams, SessionMessageParams, SideChatAskParams, SideChatGetParams, SubscribeParams,
+    SubscribeResult, TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams,
     WorkerAppendEventsParams, WorkerClaimParams, WorkerControlStreamParams, WorkerHeartbeatParams,
     WorkerRegisterParams, WorkerReleaseParams, WorkerVoiceStreamParams, WorkflowCheckParams,
     WorkflowGetParams, WorkflowGraphParams, WorkflowListParams, WorkflowSaveParams,
@@ -98,6 +99,7 @@ use crate::oidc::OidcVerifier;
 use crate::outbox::{OutboxHub, WebhookWorkerConfig};
 use crate::policy::PolicyManager;
 use crate::schedules::ScheduleStore;
+use crate::topic::Topic;
 use crate::voice::VoiceRing;
 
 /// Default poll interval in seconds for the background cron scheduler worker.
@@ -1186,8 +1188,8 @@ impl Dispatcher {
         Ok(())
     }
 
-    /// Stores an ephemeral voice frame in the ring buffer, broadcasts it to local
-    /// `run:<id>/voice` subscribers, and forwards it across PostgreSQL pods via `NOTIFY`.
+    /// Shows a frame to whoever follows the run live: it goes in the ring, to the subscribers of
+    /// `run:<id>/voice`, and to the other PostgreSQL pods via `NOTIFY`. The engine keeps it.
     pub fn publish_voice(&self, mut msg: VoiceMessage) {
         let redactor = self.redactor();
         redact_voice(&mut msg, &redactor);
@@ -1873,6 +1875,13 @@ impl Dispatcher {
                 | "run.receipt"
                 | "run.stats"
                 | "run.verify"
+                | "run.thread"
+                | "run.voice"
+                | "run.plan"
+                | "run.changes"
+                | "side_chat.get"
+                | "side_chat.ask"
+                | "side_chat.stop"
                 | "decision.list"
                 | "decision.get"
                 | "decision.note"
@@ -2081,8 +2090,9 @@ impl Dispatcher {
             }
             "subscribe" => {
                 let p: SubscribeParams = parse_params(params)?;
-                authorize_subscription_topic(auth, &p.topic)?;
-                self.authorize_subscription_project_scope(auth, &p.topic)?;
+                let topic = Topic::parse(&p.topic)?;
+                auth.authorize(topic.read_by())?;
+                self.authorize_topic_run(auth, &topic)?;
                 to_val(SubscribeResult {
                     subscription_id: format!("sub-{}", p.topic),
                     topic: p.topic,
@@ -2970,6 +2980,69 @@ impl Dispatcher {
                     None
                 };
                 to_val(Page { items, next_cursor })
+            }
+            "run.voice" => {
+                let p: RunVoiceParams = parse_params(params)?;
+                let eng = self.engine_for_run_store_backed_authorized(
+                    auth,
+                    &p.run_id,
+                    "read what the agents of run said in",
+                )?;
+                let mut page = eng.run_voice(&p)?;
+                let redactor = self.redactor();
+                for message in &mut page.items {
+                    redact_voice(message, &redactor);
+                }
+                to_val(page)
+            }
+            "run.plan" => {
+                let p: RunPlanParams = parse_params(params)?;
+                let eng = self.engine_for_run_store_backed_authorized(
+                    auth,
+                    &p.run_id,
+                    "read plan of run",
+                )?;
+                to_val(eng.run_plan(&p.run_id, &p.document)?)
+            }
+            "run.changes" => {
+                let p: RunChangesParams = parse_params(params)?;
+                let eng = self.engine_for_run_store_backed_authorized(
+                    auth,
+                    &p.run_id,
+                    "read changes of run",
+                )?;
+                let mut changes = tokio::task::spawn_blocking(move || {
+                    eng.run_changes(&p.run_id, p.path.as_deref())
+                })
+                .await
+                .map_err(|e| ProtocolError::internal(e.to_string()))??;
+                let redactor = self.redactor();
+                for line in changes.files.iter_mut().flat_map(|file| &mut file.lines) {
+                    line.text = redactor.redact(&line.text);
+                }
+                to_val(changes)
+            }
+            "run.thread" => {
+                let p: RunIdParams = parse_params(params)?;
+                self.engine_for_run_store_backed_authorized(auth, &p.run_id, "read run")?;
+                Err(ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("run_thread_unavailable"),
+                    "This daemon cannot show a run as a thread yet. `yunta status <run>` shows where it is.",
+                ))
+            }
+            "side_chat.get" | "side_chat.ask" | "side_chat.stop" => {
+                let run_id = match method {
+                    "side_chat.get" => parse_params::<SideChatGetParams>(params)?.run_id,
+                    "side_chat.ask" => parse_params::<SideChatAskParams>(params)?.run_id,
+                    _ => parse_params::<RunIdParams>(params)?.run_id,
+                };
+                self.engine_for_run_store_backed_authorized(auth, &run_id, "ask about run")?;
+                Err(ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("side_chat_unavailable"),
+                    "This daemon cannot answer questions about a run yet. `yunta status <run>` shows where it is.",
+                ))
             }
             "run.receipt" => {
                 let p: RunIdParams = parse_params(params)?;
@@ -8879,44 +8952,26 @@ self.engine.person_root(),
         require_initiative_spec_project_access(auth, &spec, action)
     }
 
-    fn authorize_subscription_project_scope(
-        &self,
-        auth: &AuthContext,
-        topic: &str,
-    ) -> Result<(), ProtocolError> {
-        let catalog = self.catalog()?;
-        let raw_id = if let Some(rest) = topic
-            .strip_prefix("run:")
-            .and_then(|r| r.strip_suffix("/voice"))
-        {
-            Some(rest)
-        } else {
-            topic.strip_prefix("run:").filter(|r| !r.contains('/'))
+    /// Refuses a topic of a run this caller cannot read.
+    fn authorize_topic_run(&self, auth: &AuthContext, topic: &Topic) -> Result<(), ProtocolError> {
+        let Some(run_id) = topic.run() else {
+            return Ok(());
         };
-        if let Some(id_str) = raw_id {
-            let Ok(run_id) = RunId::parse(id_str) else {
-                return Err(ProtocolError::invalid(
-                    "invalid_run_id",
-                    format!("invalid run id `{id_str}` in subscription topic `{topic}`"),
-                ));
-            };
-            if !self.run_visible(&catalog, auth, &run_id) {
-                return Err(workspaces::denied());
-            }
-            let Some(scoped) = auth.project.as_deref() else {
-                return Ok(());
-            };
-            if !self.run_belongs_to_project(&run_id, scoped) {
-                return Err(ProtocolError::new(
+        if !self.run_visible(&self.catalog()?, auth, run_id) {
+            return Err(workspaces::denied());
+        }
+        match auth.project.as_deref() {
+            Some(scoped) if !self.run_belongs_to_project(run_id, scoped) => {
+                Err(ProtocolError::new(
                     ErrorCode::Forbidden,
                     Some("project_scope_denied"),
                     format!(
                         "token is scoped to project `{scoped}`; cannot subscribe to run `{run_id}`"
                     ),
-                ));
+                ))
             }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Filters a live subscription push notification against `subscribed` topics and
@@ -9436,79 +9491,56 @@ fn parse_params<T: DeserializeOwned>(val: Value) -> Result<T, ProtocolError> {
         .map_err(|e| ProtocolError::invalid("invalid_params", format!("invalid parameters: {e}")))
 }
 
-/// Builds initial snapshot notifications emitted right after a client subscribes
-/// to `run:<id>` or `run:<id>/voice` on either Unix sockets or WebSockets,
-/// enforcing `auth.project` tenant scope before returning any snapshot or voice frames.
+/// What a client is told right after it subscribes, on Unix sockets and WebSockets alike: the run
+/// as it is when it is newer than the one the client has, or the last frames of its agents.
+/// Nothing for a run the caller cannot read.
 pub(crate) fn build_initial_subscription_frames(
     dispatcher: &Dispatcher,
     auth: &AuthContext,
     sub: &SubscribeParams,
 ) -> Vec<RpcNotification> {
-    let mut frames = Vec::new();
-    if dispatcher
-        .authorize_subscription_project_scope(auth, &sub.topic)
-        .is_err()
-    {
-        return frames;
+    use yunta_protocol::views::SubscriptionEvent;
+
+    let Ok(topic) = Topic::parse(&sub.topic) else {
+        return Vec::new();
+    };
+    if dispatcher.authorize_topic_run(auth, &topic).is_err() {
+        return Vec::new();
     }
-    if let Some(raw_id) = sub
-        .topic
-        .strip_prefix("run:")
-        .and_then(|rest| rest.strip_suffix("/voice"))
-    {
-        if let Ok(run_id) = RunId::parse(raw_id) {
-            if auth
-                .project
-                .as_deref()
-                .is_some_and(|scoped| !dispatcher.run_belongs_to_project(&run_id, scoped))
-            {
-                return frames;
-            }
-            for msg in dispatcher.voice().snapshot(&run_id) {
-                frames.push(
-                    yunta_protocol::views::SubscriptionEvent::RunVoice {
-                        topic: sub.topic.clone(),
-                        run_id: run_id.clone(),
-                        message: msg,
-                    }
-                    .into_notification(),
-                );
-            }
-        }
-    } else if let Some(raw_id) = sub.topic.strip_prefix("run:") {
-        if !raw_id.contains('/') {
-            if let Ok(run_id) = RunId::parse(raw_id) {
-                if auth
-                    .project
-                    .as_deref()
-                    .is_some_and(|scoped| !dispatcher.run_belongs_to_project(&run_id, scoped))
-                {
-                    return frames;
+    match topic {
+        Topic::Voice(run_id) => dispatcher
+            .voice()
+            .snapshot(&run_id)
+            .into_iter()
+            .map(|message| {
+                SubscriptionEvent::RunVoice {
+                    topic: sub.topic.clone(),
+                    run_id: run_id.clone(),
+                    message,
                 }
-                let run_opt = dispatcher
-                    .engine_for_run_store_backed(&run_id)
-                    .ok()
-                    .and_then(|eng| eng.get_run(&run_id).ok());
-                if let Some(run) = run_opt {
-                    if sub.since_revision.is_none_or(|since| run.revision > since) {
-                        let change = RunChange {
-                            run_id: run.id.clone(),
-                            revision: run.revision,
-                            snapshot: run,
-                        };
-                        frames.push(
-                            yunta_protocol::views::SubscriptionEvent::RunChanged {
-                                topic: sub.topic.clone(),
-                                change: Box::new(change),
-                            }
-                            .into_notification(),
-                        );
-                    }
+                .into_notification()
+            })
+            .collect(),
+        Topic::Run(run_id) => dispatcher
+            .engine_for_run_store_backed(&run_id)
+            .ok()
+            .and_then(|eng| eng.get_run(&run_id).ok())
+            .filter(|run| sub.since_revision.is_none_or(|since| run.revision > since))
+            .map(|run| {
+                SubscriptionEvent::RunChanged {
+                    topic: sub.topic.clone(),
+                    change: Box::new(RunChange {
+                        run_id: run.id.clone(),
+                        revision: run.revision,
+                        snapshot: run,
+                    }),
                 }
-            }
-        }
+                .into_notification()
+            })
+            .into_iter()
+            .collect(),
+        Topic::Runs | Topic::Decisions | Topic::MergeQueue | Topic::Initiatives => Vec::new(),
     }
-    frames
 }
 
 /// Returns `true` when `notif` matches one of the topics currently tracked in `subscribed`.
@@ -9535,8 +9567,8 @@ pub(crate) fn notification_matches(subscribed: &HashSet<String>, notif: &RpcNoti
     if topic == "*" || subscribed.contains(topic) {
         return true;
     }
-    // `runs` receives state changes for every run topic (`run:<id>`, excluding `/voice`).
-    topic.starts_with("run:") && !topic.ends_with("/voice") && subscribed.contains("runs")
+    // Whoever follows `runs` hears of the state of each run, not of what its agents say.
+    subscribed.contains("runs") && matches!(Topic::parse(topic), Ok(Topic::Run(_)))
 }
 
 fn enforce_token_project_scope(
@@ -9559,29 +9591,6 @@ fn enforce_token_project_scope(
         }
     }
     Ok(())
-}
-
-pub(crate) fn authorize_subscription_topic(
-    auth: &AuthContext,
-    topic: &str,
-) -> Result<(), ProtocolError> {
-    use yunta_protocol::methods::Method;
-
-    let required = if topic == "runs" || topic.starts_with("run:") {
-        Method::RunGet
-    } else if topic == "decisions" {
-        Method::DecisionList
-    } else if topic == "merge_queue" {
-        Method::MergeQueueStatus
-    } else if topic == "initiatives" {
-        Method::InitiativeList
-    } else {
-        return Err(ProtocolError::invalid(
-            "unknown_topic",
-            format!("unknown subscription topic `{topic}`"),
-        ));
-    };
-    auth.authorize(required)
 }
 
 pub(crate) fn validate_local_project_root_path(raw: &str) -> Result<PathBuf, ProtocolError> {
@@ -10433,6 +10442,7 @@ mod voice_preview_tests {
             run_id: RunId::example(),
             session_id: yunta_domain::id::SessionId::example(),
             seq: 2,
+            at: yunta_domain::id::Timestamp::example(),
             turn: Some(1),
             kind: "tool_error".into(),
             text: "hidden".into(),

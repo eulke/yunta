@@ -912,6 +912,184 @@ fn payments_target() -> yunta_protocol::views::RunTargetView {
     .expect("recorded workspace target")
 }
 
+/// A step's agents are read by the step's name, whole, whatever the number of sessions its last
+/// visit took, and the plan by no name at all.
+///
+/// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/method_views/reading.rs`
+#[tokio::test]
+async fn reading_a_run_finds_the_sessions_of_a_step_and_its_current_plan() {
+    let session = |id: u128, visit: u32, runner: &str| {
+        json!({
+            "id": yunta_domain::id::SessionId::from_parts(1_700_000_000_000, id),
+            "node": "plan", "visit": visit, "runner": runner, "provider": "claude",
+            "model": "opus", "active": false, "parked": false, "backend": "external",
+        })
+    };
+    let mut run = json!(sample_run_view(RunStatus::Running));
+    run["sessions"] = json!([
+        session(1, 1, "first-visit"),
+        session(2, 2, "planner"),
+        session(3, 2, "fallback"),
+    ]);
+    let id_of = |index: usize| run["sessions"][index]["id"].clone();
+    let said = |index: usize, seq: u64, text: &str| {
+        json!({
+            "run_id": run["id"], "session_id": id_of(index), "seq": seq,
+            "at": 1_700_000_000_000_u64 + index as u64 * 1_000 + seq, "kind": "agent", "text": text,
+        })
+    };
+    let tool = json!({
+        "run_id": run["id"], "session_id": id_of(2), "seq": 9, "at": 1_700_000_003_000_u64,
+        "kind": "tool_error", "text": "Bash",
+        "tool_call": { "id": 9, "name": "Bash", "command": "cargo test", "exit_code": 101 },
+    });
+    let pages = || {
+        vec![
+            Ok(run.clone()),
+            Ok(json!({ "items": [said(1, 5, "Then I cap it.")], "next_cursor": "5" })),
+            Ok(json!({ "items": [said(1, 1, "First I read it.")] })),
+            Ok(json!({ "items": [said(2, 2, "I take over."), tool.clone()] })),
+        ]
+    };
+    let id = run["id"].as_str().unwrap();
+    let tx = RecordingTransport::with_responses(pages());
+    let args = argv(&["read", id, "--step", "plan"]);
+    let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    let mut rest = out.stdout.as_str();
+    for words in [
+        "planner · opus",
+        "First I read it.",
+        "Then I cap it.",
+        "fallback · opus",
+        "I take over.",
+        "Bash  cargo test  failed, exit 101",
+    ] {
+        let Some((_, after)) = rest.split_once(words) else {
+            panic!("{words:?} is missing or out of order:\n{}", out.stdout);
+        };
+        rest = after;
+    }
+    let asked: Vec<_> = tx.recorded().into_iter().skip(1).collect();
+    assert!(asked.iter().all(|(method, _)| *method == Method::RunVoice));
+    let of = |index: usize| {
+        (
+            asked[index].1["session_id"].clone(),
+            asked[index].1["before"].clone(),
+        )
+    };
+    assert_eq!(of(0), (id_of(1), Value::Null));
+    assert_eq!(of(1), (id_of(1), json!("5")));
+    assert_eq!(of(2), (id_of(2), Value::Null));
+
+    let tx = RecordingTransport::with_responses(pages());
+    let args = argv(&["--json", "read", id, "--step", "plan"]);
+    let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    let page: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(page["items"].as_array().unwrap().len(), 4);
+
+    let tx = RecordingTransport::with_responses(vec![Ok(run.clone())]);
+    let args = argv(&["read", id, "--step", "nowhere"]);
+    let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    assert_eq!(out.exit_code, 1);
+    assert!(out.stderr.contains("nowhere"), "{}", out.stderr);
+
+    let digest = |name: &str| yunta_domain::id::Digest::of_bytes(name.as_bytes());
+    let accepted = |seq: u64, kind: &str, document: &str| {
+        json!({
+            "run": run["id"], "seq": seq, "at": seq,
+            "actor": yunta_domain::event::Actor::engine(),
+            "body": {
+                "kind": "document_accepted", "node": "plan", "visit": 1, "output": "tasks",
+                "doc_kind": kind, "digest": digest(document),
+            },
+        })
+    };
+    let events = json!({ "items": [
+        accepted(1, "tasks", "replaced"),
+        accepted(2, "tasks", "current"),
+        accepted(3, "findings", "review"),
+    ]});
+    let tx = RecordingTransport::with_responses(vec![Ok(events), Ok(json!({}))]);
+    run_cli_with_context(
+        &argv(&["read", id, "--plan"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    let (method, params) = tx.recorded().remove(1);
+    assert_eq!(method, Method::RunPlan);
+    assert_eq!(params["document"], json!(digest("current")));
+
+    let tx = RecordingTransport::with_responses(vec![Ok(json!({ "items": [] }))]);
+    let args = argv(&["read", id, "--plan"]);
+    let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    assert_eq!(out.exit_code, 1);
+    assert!(out.stderr.contains("no plan yet"), "{}", out.stderr);
+}
+
+/// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/method_views/reading.rs`
+#[tokio::test]
+async fn changes_and_questions_go_to_the_daemon_as_they_were_typed() {
+    let id = RunId::example();
+    let line = |kind: &str, old: Value, new: Value, text: &str| json!({ "kind": kind, "old": old, "new": new, "text": text });
+    let changes = json!({
+        "base": "aaa", "head": "bbb",
+        "files": [
+            { "path": "src/new.rs", "previous_path": "src/old.rs", "added": 1, "removed": 1,
+              "lines": [
+                line("removed", json!(4), Value::Null, "sleep(1)"),
+                line("added", Value::Null, json!(4), "sleep(2)"),
+              ], "cut": 7 },
+            { "path": "logo.png", "added": 0, "removed": 0, "lines": [], "cut": 0 },
+        ],
+    });
+    let tx = RecordingTransport::with_responses(vec![Ok(changes)]);
+    let args = argv(&["changes", id.as_str(), "src/new.rs"]);
+    let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    for words in [
+        "src/old.rs -> src/new.rs",
+        "logo.png",
+        "sleep(1)",
+        "sleep(2)",
+        "7 more changed lines are not shown",
+    ] {
+        assert!(out.stdout.contains(words), "{words}\n{}", out.stdout);
+    }
+    assert_eq!(
+        tx.recorded(),
+        [(
+            Method::RunChanges,
+            json!({ "run_id": id, "path": "src/new.rs" })
+        )]
+    );
+
+    let gone = json!({ "base": "aaa", "head": "bbb", "files": [], "unavailable": "It is gone." });
+    let tx = RecordingTransport::with_responses(vec![Ok(gone)]);
+    let args = argv(&["changes", id.as_str()]);
+    let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    assert!(out.stdout.contains("It is gone."), "{}", out.stdout);
+
+    let tx = RecordingTransport::new(json!({}));
+    for typed in [
+        &["ask", id.as_str()][..],
+        &["ask", id.as_str(), "why", "did it", "stop?"],
+    ] {
+        run_cli_with_context(&argv(typed), &tx, StreamContext::non_tty()).await;
+    }
+    assert_eq!(
+        tx.recorded(),
+        [
+            (Method::SideChatGet, json!({ "run_id": id })),
+            (
+                Method::SideChatAsk,
+                json!({ "run_id": id, "question": "why did it stop?" })
+            ),
+        ]
+    );
+}
+
 /// A correction checks and starts the original workflow in the same workspace. The daemon
 /// assigns the new work item only at launch.
 /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/cli/src/cli/runs.rs`

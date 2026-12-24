@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use yunta_domain::config::LoadsPolicy;
-use yunta_domain::id::{ProjectId, RunnerName};
+use yunta_domain::id::{NodePath, ProjectId, RunnerName};
 use yunta_domain::outline::{
     EarlyAnswer, EarlyDecision, RouteStop, RouteStopKind as Kind, RouteStopMark as Mark, RunOutline,
 };
@@ -375,6 +375,7 @@ fn outline(run: &RunRequest, execution: &ExecutionPlan) -> RunOutline {
                     Some(answer) => format!("{label}: {}", answer.label),
                     None => label.to_string(),
                 },
+                node: NodePath::parse(label).ok(),
                 mark: match (kind, given) {
                     (Kind::Gate, Some(_)) => Mark::Answered,
                     (Kind::Gate, None) if run.ask_always || !recommended => Mark::Asks,

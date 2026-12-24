@@ -384,6 +384,8 @@ async fn work_detail_history_runs_continuity_and_deliveries_survive_restart() {
                         number: 77,
                         url: "https://forge.example/shop/pull/77".into(),
                         receipt: receipt.clone(),
+                        head_branch: "yunta/fix".into(),
+                        base_branch: "main".into(),
                     },
                 ),
                 (

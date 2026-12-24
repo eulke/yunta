@@ -53,6 +53,9 @@ impl RunOutline {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RouteStop {
     pub kind: RouteStopKind,
+    /// The step it stands for. Absent for a stop that stands for several undecided ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<NodePath>,
     /// The words at the stop: `fix`, `depth: Thorough`, `steps depend on depth`.
     pub label: String,
     pub mark: RouteStopMark,
@@ -210,6 +213,7 @@ impl RouteStep<'_> {
                 NodeKind::PullRequest(_) => RouteStopKind::PullRequest,
                 NodeKind::Call(_) => RouteStopKind::Call,
             },
+            node: Some(NodePath::from_node(self.id)),
             label: match self.answer {
                 Some(answer) => format!("{}: {}", self.id, answer.label),
                 None => self.id.to_string(),
@@ -361,6 +365,7 @@ impl<'a> Route<'a> {
                     ..
                 }, _, ..] => vec![RouteStop {
                     kind: RouteStopKind::Undecided,
+                    node: None,
                     label: format!("steps depend on {decider}"),
                     mark: RouteStopMark::Ahead,
                     runners: Vec::new(),
@@ -1539,6 +1544,23 @@ nodes:
             kinds,
             [Agent, Gate, Gate, Agent, Command, Gate, PullRequest]
         );
+    }
+
+    /// A person's words wait at a stop for its agent, so a stop names its step by more than the
+    /// label it wears.
+    #[test]
+    fn each_stop_names_its_step_unless_it_stands_for_several() {
+        let named = |answer: &str| -> Vec<Option<String>> {
+            let (state, plan) = request(&source("fragua"), answer);
+            stops(&state, &plan)
+                .into_iter()
+                .map(|stop| stop.node.map(|node| node.to_string()))
+                .collect()
+        };
+        assert!(named("depth=quick").iter().all(Option::is_some));
+        let undecided = named("");
+        assert_eq!(undecided.iter().filter(|node| node.is_none()).count(), 1);
+        assert!(undecided.contains(&Some("depth".into())), "{undecided:?}");
     }
 
     #[test]

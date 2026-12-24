@@ -47,7 +47,6 @@ use crate::exec_loop::{
     compute_run_changed_paths_with_git, effective_inline_limit, is_non_contestable_criterion,
     next_temp_nonce, short_run_id, DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
 };
-use crate::notes::parse_unified_diff_lines;
 use crate::refusal::LaunchFailure;
 use crate::tools::validate::path_in_scope_list;
 use crate::workflows::sha256_hex;
@@ -861,9 +860,10 @@ pub fn execute_open_gate(engine: &Engine, req: OpenGateRequest<'_>) -> Result<bo
                 .ok()
                 .filter(|d| !d.trim().is_empty())
                 .and_then(|unified| {
-                    let parsed = parse_unified_diff_lines(&unified);
-                    let raw = serde_json::to_vec(&parsed).ok()?;
-                    engine.blobs().put(&raw, MAX_STORED_OUTPUT_BYTES).ok()
+                    engine
+                        .blobs()
+                        .put(unified.as_bytes(), MAX_STORED_OUTPUT_BYTES)
+                        .ok()
                 })
         } else {
             None
@@ -1942,6 +1942,8 @@ pub async fn execute_open_pull_request(
             url: pr.url.clone(),
             number: pr.number,
             receipt: pr_receipt,
+            head_branch: pr.head_branch,
+            base_branch: pr.base_branch,
         },
     )?;
 

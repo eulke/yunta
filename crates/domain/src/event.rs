@@ -1345,6 +1345,8 @@ pub enum EventBody {
         number: u64,
         url: String,
         receipt: Digest,
+        head_branch: String,
+        base_branch: String,
     },
     PullRequestChanged {
         number: u64,

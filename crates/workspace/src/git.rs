@@ -336,6 +336,12 @@ impl HermeticGit {
         }
     }
 
+    /// Whether `sha` is a commit `repo` still holds. A repository git cannot read holds none.
+    pub fn has_commit(&self, repo: &Path, sha: &str) -> bool {
+        // Peeled, because git answers for any full SHA without looking for the object.
+        self.rev_parse(repo, &format!("{sha}^{{commit}}")).is_ok()
+    }
+
     /// Returns the current branch name, or `None` when HEAD is detached.
     pub fn current_branch(&self, repo: &Path) -> Result<Option<String>, WorkspaceError> {
         let out = self.run(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]);

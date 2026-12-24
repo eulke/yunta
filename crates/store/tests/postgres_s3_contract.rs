@@ -1894,3 +1894,102 @@ fn postgres_workspace_revisions_are_contiguous_across_connections() {
         .unwrap()
     });
 }
+
+/// Rows come back oldest first, a page at a time from the end, the latest state of a row in its
+/// place, and one session never in the page of another. They survive a restart and a rebuild of
+/// what the log derives. They go with their run, and a turn that outlives it writes nothing back.
+fn kept_voice(open: impl Fn() -> yunta_store::backend::ControlStore) {
+    use yunta_domain::id::SessionId;
+    use yunta_store::voice::VoiceRecord;
+
+    let run = RunId::example();
+    let session = SessionId::parse("01J00000000000000000000011").unwrap();
+    let other = SessionId::parse("01J00000000000000000000012").unwrap();
+    let row = |session: &SessionId, first_seq, seq, kind: &str, body: &str| VoiceRecord {
+        run: run.clone(),
+        session: session.clone(),
+        first_seq,
+        seq,
+        at: Timestamp::from_millis(1_700_000_000_000 + i64::try_from(first_seq).unwrap()),
+        kind: kind.to_string(),
+        body: body.to_string(),
+    };
+    let prose = row(&session, 1, 3, "voice", "I read the parser first.");
+    let started = row(&session, 4, 4, "tool_started", "cargo test");
+    let finished = VoiceRecord {
+        seq: 6,
+        kind: "tool_finished".to_string(),
+        body: "cargo test, exit 0".to_string(),
+        ..started.clone()
+    };
+    let meanwhile = row(&session, 5, 5, "voice", "While it runs, the docs.");
+
+    let store = open();
+    store.append(&run_created_event(&run)).unwrap();
+    store.keep_voice(&[prose.clone(), started]).unwrap();
+    store
+        .keep_voice(&[meanwhile.clone(), finished.clone()])
+        .unwrap();
+    store
+        .keep_voice(&[row(&other, 1, 1, "voice", "Another session.")])
+        .unwrap();
+    drop(store);
+
+    let store = open();
+    store.rebuild_projections().unwrap();
+    assert_eq!(
+        store.voice_before(&run, &session, None, 10).unwrap(),
+        [prose.clone(), finished.clone(), meanwhile.clone()]
+    );
+    assert_eq!(
+        store.voice_before(&run, &session, None, 2).unwrap(),
+        [finished.clone(), meanwhile]
+    );
+    assert_eq!(
+        store
+            .voice_before(&run, &session, Some(finished.first_seq), 2)
+            .unwrap(),
+        std::slice::from_ref(&prose)
+    );
+
+    store
+        .append_next_batch(
+            &run,
+            Timestamp::from_millis(1_700_000_000_100),
+            vec![(Actor::engine(), EventBody::RunClosed)],
+        )
+        .unwrap();
+    store
+        .delete_runs_records_with_public_event(std::slice::from_ref(&run), false, None)
+        .unwrap();
+    store.keep_voice(&[prose]).unwrap();
+    for session in [&session, &other] {
+        assert_eq!(store.voice_before(&run, session, None, 10).unwrap(), []);
+    }
+}
+
+/// Reached by: `crates/store/src/sqlite.rs`, `crates/store/src/migrations.rs`
+#[test]
+fn sqlite_voice_is_kept_beside_the_log_and_goes_with_its_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    kept_voice(|| {
+        yunta_store::backend::ControlStore::open_sqlite(tmp.path().join("voice.db")).unwrap()
+    });
+}
+
+/// Reached by: `crates/store/src/postgres/mod.rs`, `crates/store/src/migrations.rs`
+#[test]
+fn postgres_voice_is_kept_beside_the_log_and_goes_with_its_run() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let schema = unique_test_schema("voice");
+    kept_voice(|| {
+        yunta_store::backend::ControlStore::connect_postgres(PostgresConfig {
+            dsn: dsn.clone(),
+            schema: schema.clone(),
+            ..PostgresConfig::default()
+        })
+        .unwrap()
+    });
+}

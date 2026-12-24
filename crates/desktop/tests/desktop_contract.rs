@@ -4705,6 +4705,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                 session_id: yunta_domain::id::SessionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC3")
                     .unwrap(),
                 seq,
+                at: yunta_domain::id::Timestamp::example(),
                 tool_call: None,
                 turn: Some(1),
                 kind: "voice".to_string(),
@@ -4794,6 +4795,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
             run_id: sample_run_id.clone(),
             session_id: yunta_domain::id::SessionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC3").unwrap(),
             seq: 3,
+            at: yunta_domain::id::Timestamp::example(),
             tool_call: None,
             turn: Some(2),
             kind: "voice".to_string(),

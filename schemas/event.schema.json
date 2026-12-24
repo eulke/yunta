@@ -2698,6 +2698,12 @@
         },
         {
           "properties": {
+            "base_branch": {
+              "type": "string"
+            },
+            "head_branch": {
+              "type": "string"
+            },
             "kind": {
               "const": "pull_request_opened",
               "type": "string"
@@ -2718,7 +2724,9 @@
             "kind",
             "number",
             "url",
-            "receipt"
+            "receipt",
+            "head_branch",
+            "base_branch"
           ],
           "type": "object"
         },

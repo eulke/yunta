@@ -542,6 +542,12 @@ impl StreamingRedactor {
         }
     }
 
+    /// Whether the end of what it was fed is still held, waiting for what follows.
+    #[must_use]
+    pub fn holds_back(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// Drops buffered state when starting a fresh turn without emitting stale bytes.
     pub fn clear(&mut self) {
         self.pending.clear();

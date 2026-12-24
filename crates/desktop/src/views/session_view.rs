@@ -651,6 +651,7 @@ mod tests {
                     run_id: RunId::example(),
                     session_id: SessionId::example(),
                     seq,
+                    at: yunta_domain::id::Timestamp::example(),
                     turn: Some(if seq == 4 { 2 } else { 1 }),
                     kind: "tool_finished".into(),
                     text: "Read".into(),

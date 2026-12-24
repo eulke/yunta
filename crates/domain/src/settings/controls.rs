@@ -30,10 +30,15 @@ pub(super) fn explain_limit(
         "permissions.read.mode" | "permissions.scope_requests.mode" => {
             "A project can only restrict access. Check the parent policy.".into()
         }
-        _ if path.first().is_some_and(|s| s == "limits") => match origin {
-            Some(name) => format!("{name} limits this setting to {value}."),
-            None => format!("The inherited limit is {value}. This layer cannot raise it."),
-        },
+        "side_chat.enabled" => {
+            "Another layer turned the side chat off. This layer cannot turn it on.".into()
+        }
+        name if name.starts_with("limits.") || name == "side_chat.weighted_tokens_per_day" => {
+            match origin {
+                Some(name) => format!("{name} limits this setting to {value}."),
+                None => format!("The inherited limit is {value}. This layer cannot raise it."),
+            }
+        }
         _ => "The effective value includes constraints from other layers.".into(),
     }
 }
@@ -111,7 +116,8 @@ impl FieldRules {
             "adoption.level" => Some(u64::from(MAX_ADOPTION_LEVEL)),
             "limits.weighted_tokens_per_run"
             | "limits.weighted_tokens_per_session"
-            | "limits.downstream_tokens" => None,
+            | "limits.downstream_tokens"
+            | "side_chat.weighted_tokens_per_day" => None,
             _ if quantity.is_some() => None,
             _ => Some(u64::from(u32::MAX)),
         };
@@ -121,7 +127,8 @@ impl FieldRules {
             | "limits.disk"
             | "limits.object_size"
             | "limits.artifact_size"
-            | "limits.checkpoint_size" => {
+            | "limits.checkpoint_size"
+            | "side_chat.weighted_tokens_per_day" => {
                 Some("Zero requests no limit. An inherited ceiling still applies.")
             }
             "limits.visits" => Some("Zero prevents any visits to a step."),
@@ -178,6 +185,8 @@ pub(super) fn restrict_choices(
             block("when_needed", "The inherited policy requires a decision every time."),
         "limits.strict_token_budget" if base.run.limits.strict_token_budget =>
             block("false", "A parent layer requires enforceable token budgets."),
+        "side_chat.enabled" if !base.host.side_chat.enabled =>
+            block("true", "A parent layer turned the side chat off."),
         "permissions.read.mode" if project || parents.iter().any(|p| p.explicit_read_mode) => {
             let mode = base.host.read.mode;
             if mode > ReadMode::Open {

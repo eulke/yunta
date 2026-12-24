@@ -1271,6 +1271,8 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
                 number: 42,
                 url: pr42_url,
                 receipt: yunta_domain::id::Digest::of_bytes(b"seeded-pr-42"),
+                head_branch: "yunta/fix".into(),
+                base_branch: "main".into(),
             },
         })
         .unwrap();

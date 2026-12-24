@@ -608,7 +608,7 @@ pub struct RunChange {
 }
 
 /// A self-contained update for one tool in a live turn. A late subscriber can
-/// receive the outcome after the start falls out of the ephemeral buffer.
+/// receive the outcome after the start falls out of the live buffer.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolCallView {
     /// First observed voice sequence in this session. Provider identifiers stay private.
@@ -627,12 +627,19 @@ pub struct ToolCallView {
     pub duration_ms: Option<u64>,
 }
 
-/// Ephemeral voice or tool-activity frame emitted on `run:<id>/voice`.
+/// Something an agent said, or a tool it used. `run:<id>/voice` carries it as it happens, one
+/// fragment per frame; `run.voice` returns it as kept, with the fragments of a stretch of prose
+/// joined and each tool call once, in its latest state. A client that has both applies the
+/// frames whose `seq` is above the last one kept.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VoiceMessage {
     pub run_id: RunId,
     pub session_id: SessionId,
+    /// Orders the frames of one session. On a kept message, the last frame it covers.
     pub seq: u64,
+    /// When the engine heard it, by the engine's clock. On a kept stretch of prose, when its
+    /// first word was heard.
+    pub at: Timestamp,
     /// Session-local turn boundary for contiguous assistant text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<u32>,
@@ -689,6 +696,15 @@ impl VoiceCursor {
             && self.turn == other.turn
     }
 
+    /// The same stream and turn at another of its frames: a kept stretch of prose covers several.
+    #[must_use]
+    pub fn at_frame(&self, seq: u64) -> Self {
+        Self {
+            seq,
+            ..self.clone()
+        }
+    }
+
     /// A stale snapshot must not replace the most recent preview.
     #[must_use]
     pub fn sequence(&self) -> u64 {
@@ -730,7 +746,7 @@ pub enum SubscriptionEvent {
         topic: String,
         change: Box<RunChange>,
     },
-    /// Ephemeral agent voice or tool-activity frame on `run:<run_id>/voice`.
+    /// Something an agent said or did, on `run:<run_id>/voice`.
     RunVoice {
         topic: String,
         run_id: RunId,
@@ -1752,6 +1768,7 @@ mod tests {
                 run_id: RunId::example(),
                 session_id: SessionId::example(),
                 seq: 1,
+                at: Timestamp::example(),
                 tool_call: None,
                 turn: None,
                 kind: "voice".to_string(),

@@ -361,6 +361,13 @@ pub async fn execute_claimed_run_with_steering(
             WORKER_VOICE_INLINE_BYTES,
         ));
         let session_id = yunta_domain::cluster::worker_session_id(&run_id, lease_epoch);
+        let at = yunta_domain::id::Timestamp::from_millis(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| {
+                    i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+                }),
+        );
         // best-effort: stream distilled step output to subscribed clients across pods.
         let _ = runner
             .stream_voice(
@@ -370,6 +377,7 @@ pub async fn execute_claimed_run_with_steering(
                     run_id: run_id.clone(),
                     session_id,
                     seq: lease_epoch,
+                    at,
                     tool_call: None,
                     turn: None,
                     kind: "worker".to_string(),

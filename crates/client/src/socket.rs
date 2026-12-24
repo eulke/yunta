@@ -523,6 +523,11 @@ pub const fn is_read_only_method(method: Method) -> bool {
             | Method::RunList
             | Method::RunEvents
             | Method::RunReceipt
+            | Method::RunThread
+            | Method::RunVoice
+            | Method::RunPlan
+            | Method::RunChanges
+            | Method::SideChatGet
             | Method::RunStats
             | Method::RunVerify
             | Method::DecisionList

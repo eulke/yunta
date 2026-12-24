@@ -11,20 +11,24 @@
 //! - `rag`: Control-Plane-only federated `kind: rag` broker with anti-SSRF validation, redaction, and crash-safe deterministic replay.
 //! - `learning`: Automatic learning signal capture, bounded `learning-proposer` synthesis, real Git branch commits, and Draft PR opening.
 //! - `merge_queue`: PR-only merge queue coordinator, `RejudgmentReceipt` persistence/verification, and guarded `merge_repair`.
+//! - `changes`: What a run changed against its base, file by file, from git or from what a gate stored.
 //! - `cluster`: Active-Passive leader election and Kubernetes ephemeral environment controller.
 //! - `environments`: Per-run ephemeral environment lifecycle, confined `seed_command`, and virgin delivery environments.
 //! - `tools`: Per-session Unix-socket MCP run-tool server (`session-bridge` endpoint).
 //! - `execution`: Per-step provider choices and recent quota warnings for a launch preview.
 //! - `exec_loop`: Real run execution loop (confinement, proxy, workspace leasing, 4-phase delivery judgment, live provider sessions, fallback handover, and parallel task integration).
 //! - `projection`: Pure event-log folding into [`yunta_protocol::views::RunView`], [`yunta_protocol::views::DecisionView`], stats, and receipt verification.
+//! - `recent`: What the views of a run read again and again, kept in memory up to a size.
 //! - `target`: Repository identity and write scope shared by preflight, launch and ingestion.
 //! - `refusal`: How an issue that stops a launch refuses a request, with the issue's own code, message and fix.
 //! - `launch_check`: What stops a provider launch, said before one starts by the launch value a session builds: the preflight, `config.check` and `provider.status` report its issues.
 //! - `provider_probe`: `provider.probe`: how one provider would launch on this machine, what its managed settings impose, and the proof of each step, as one typed value.
 //! - `trust`: The daemon's side of the one trust store: the CA bundle a launch or the daemon trusts, and the one constructor of the daemon's HTTP clients.
+//! - `voice`: What agents say and do, joined into rows as a turn runs and read back in pages for `run.voice`.
 //! - `engine`: [`engine::Engine`] orchestrating runs, decisions, notes, forge sync, and recovery.
 
 pub mod backup;
+mod changes;
 pub mod cluster;
 pub mod engine;
 pub mod environments;
@@ -39,8 +43,10 @@ pub mod packs;
 pub mod projection;
 pub mod provider_probe;
 pub mod rag;
+mod recent;
 pub mod refusal;
 mod target;
 pub mod tools;
 pub mod trust;
+mod voice;
 pub mod workflows;

@@ -697,6 +697,8 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
                 number: 1,
                 url: "https://example.invalid/pr/1".into(),
                 receipt: Digest::of_bytes(b"receipt"),
+                head_branch: "yunta/fix".into(),
+                base_branch: "main".into(),
             },
         })
         .unwrap();

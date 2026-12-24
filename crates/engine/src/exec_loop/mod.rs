@@ -1242,7 +1242,7 @@ pub(crate) struct LiveSessionHandle {
 /// protocol/UI parity without invoking external CLIs may install a custom double.
 pub type ProviderFactory = Arc<dyn Fn(ProviderKind) -> Box<dyn ProviderRuntime> + Send + Sync>;
 
-/// Callback receiving ephemeral live voice and tool-activity frames from running sessions.
+/// Callback receiving each voice and tool-activity frame of a running session as it happens.
 pub type VoiceSink = Arc<dyn Fn(VoiceMessage) + Send + Sync>;
 
 /// Callback notified whenever a durable run event is appended to the event log.

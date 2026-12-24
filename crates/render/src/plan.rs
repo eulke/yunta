@@ -18,9 +18,11 @@ use yunta_domain::document::{
     TasksDocument,
 };
 use yunta_protocol::methods::DecisionResolveResult;
+use yunta_protocol::thread::RunPlan;
 use yunta_protocol::views::{
-    ConfigDriftView, DecisionMenuEntry, DecisionView, FindingView, LaunchIssueView, NoteState,
-    NoteView, PartDiffState, RoundComparisonView, RunnerChangeView,
+    BaseCriterionView, ConfigDriftView, DecisionMenuEntry, DecisionView, DocumentDelivererView,
+    FindingView, LaunchIssueView, NoteState, NoteView, PartDiffState, RecommendationView,
+    RoundComparisonView, RunnerChangeView,
 };
 
 use crate::blocks::{
@@ -1183,7 +1185,7 @@ pub fn render_decision(view: &DecisionView) -> Document {
     }
 
     if let Some(plan) = &view.plan {
-        doc = append_plan_places(doc, view, plan);
+        doc = append_plan_places(doc, &BesidePlan::of_decision(view), plan);
     }
 
     if let Some(qdoc) = &view.questions {
@@ -1287,33 +1289,72 @@ fn build_prior_round_block(prior: &RoundComparisonView) -> Block {
     section("Since previous round", children)
 }
 
-fn append_plan_places(mut doc: Document, view: &DecisionView, plan: &TasksDocument) -> Document {
-    doc = doc.with(build_the_change_block(view, plan));
+/// What a page about a plan shows beside the plan itself. A gate has notes, findings and a
+/// recommendation; a plan read on its own has only what its proofs said.
+pub(crate) struct BesidePlan<'a> {
+    base_criteria: &'a [BaseCriterionView],
+    proof_files: &'a BTreeMap<String, String>,
+    findings: &'a [FindingView],
+    notes: &'a [NoteView],
+    recommendation: Option<&'a RecommendationView>,
+    document_deliverers: Option<&'a BTreeMap<String, DocumentDelivererView>>,
+}
+
+impl<'a> BesidePlan<'a> {
+    fn of_decision(view: &'a DecisionView) -> Self {
+        Self {
+            base_criteria: &view.base_criteria,
+            proof_files: &view.proof_files,
+            findings: &view.findings,
+            notes: &view.notes,
+            recommendation: view.recommendation.as_ref(),
+            document_deliverers: Some(&view.document_deliverers),
+        }
+    }
+
+    pub(crate) fn of_plan(plan: &'a RunPlan) -> Self {
+        Self {
+            base_criteria: &plan.base_criteria,
+            proof_files: &plan.proof_files,
+            findings: &[],
+            notes: &[],
+            recommendation: None,
+            document_deliverers: None,
+        }
+    }
+}
+
+pub(crate) fn append_plan_places(
+    mut doc: Document,
+    beside: &BesidePlan<'_>,
+    plan: &TasksDocument,
+) -> Document {
+    doc = doc.with(build_the_change_block(beside, plan));
 
     for (idx, task) in plan.tasks.iter().enumerate() {
-        doc = doc.with(build_task_full_block(view, idx, task));
+        doc = doc.with(build_task_full_block(beside, idx, task));
     }
 
     if !plan.choices.is_empty() {
-        doc = doc.with(build_choices_block(view, plan));
+        doc = doc.with(build_choices_block(beside, plan));
     }
     if !plan.out_of_scope.is_empty() {
-        doc = doc.with(build_out_of_scope_block(view, plan));
+        doc = doc.with(build_out_of_scope_block(beside, plan));
     }
     if !plan.risks.is_empty() {
-        doc = doc.with(build_risks_block(view, plan));
+        doc = doc.with(build_risks_block(beside, plan));
     }
 
     doc
 }
 
-fn build_the_change_block(view: &DecisionView, plan: &TasksDocument) -> Block {
+fn build_the_change_block(beside: &BesidePlan<'_>, plan: &TasksDocument) -> Block {
     let mut children = Vec::new();
     let overview = plan.description.as_deref().unwrap_or(&plan.summary);
     children.push(prose(overview));
 
     let mut look_first = Vec::new();
-    for f in &view.findings {
+    for f in beside.findings {
         if matches!(
             f.severity,
             FindingSeverity::Major | FindingSeverity::Blocking
@@ -1345,7 +1386,7 @@ fn build_the_change_block(view: &DecisionView, plan: &TasksDocument) -> Block {
         children.push(subsection(Tone::Warning, "look at these first", look_first));
     }
 
-    if let Some(rec) = &view.recommendation {
+    if let Some(rec) = beside.recommendation {
         children.push(note(format!(
             "recommended by {}: {} ({})",
             rec.by,
@@ -1380,24 +1421,11 @@ fn build_the_change_block(view: &DecisionView, plan: &TasksDocument) -> Block {
         ));
     }
 
-    let red_base = view
-        .base_criteria
-        .iter()
-        .filter(|c| !c.is_guard && c.base_status == "red")
-        .count();
-    let green_guards = view
-        .base_criteria
-        .iter()
-        .filter(|c| c.is_guard && c.base_status == "green")
-        .count();
     let mut meta = vec![
-        kv(
-            "base judgment",
-            format!("{red_base} criteria red on base, {green_guards} guards green"),
-        ),
+        kv("base judgment", base_judgment_text(beside.base_criteria)),
         kv("tasks", plan.tasks.len().to_string()),
     ];
-    for (doc_name, deliverer) in &view.document_deliverers {
+    for (doc_name, deliverer) in beside.document_deliverers.into_iter().flatten() {
         let who = match (&deliverer.runner, &deliverer.model) {
             (Some(r), Some(m)) => format!("{r} ({m})"),
             (Some(r), None) => r.clone(),
@@ -1407,7 +1435,7 @@ fn build_the_change_block(view: &DecisionView, plan: &TasksDocument) -> Block {
     }
     children.push(kv_block(meta));
 
-    for n in view.notes.iter().filter(|n| matches!(n.part, Part::Plan)) {
+    for n in beside.notes.iter().filter(|n| matches!(n.part, Part::Plan)) {
         children.push(note(format!(
             "[{}] {}",
             author_note_label(&n.author),
@@ -1419,34 +1447,49 @@ fn build_the_change_block(view: &DecisionView, plan: &TasksDocument) -> Block {
 }
 
 /// Summarizes a task's base proof state as plain prose.
-#[must_use]
-pub fn task_proof_summary_text(view: &DecisionView, task: &TaskItem) -> String {
+fn task_proof_summary_text(beside: &BesidePlan<'_>, task: &TaskItem) -> String {
     if let Some(reason) = &task.unproven {
         return format!("unproven: {reason}");
     }
-    let task_base: Vec<_> = view
+    let checks: Vec<_> = beside
         .base_criteria
         .iter()
         .filter(|c| c.task_id == task.id.as_str())
         .collect();
-    let red = task_base
-        .iter()
-        .filter(|c| !c.is_guard && c.base_status == "red")
-        .count();
-    let guards = task_base
-        .iter()
-        .filter(|c| c.is_guard && c.base_status == "green")
-        .count();
-    if task_base.is_empty() {
+    if checks.is_empty() {
         format!("{} criteria", task.criteria.len())
     } else {
-        format!("{red} red on base, {guards} guards green")
+        base_judgment_text(checks)
     }
 }
 
-fn build_task_full_block(view: &DecisionView, idx: usize, task: &TaskItem) -> Block {
+/// What checks said of the base commit. One that has not run on it is counted as such: a plan
+/// whose checks are all ahead would otherwise read as one whose proofs pass without the change.
+fn base_judgment_text<'a>(checks: impl IntoIterator<Item = &'a BaseCriterionView>) -> String {
+    let (mut red, mut guards, mut judged, mut ahead) = (0_usize, 0_usize, 0_usize, 0_usize);
+    for check in checks {
+        if check.base_status == "pending" {
+            ahead += 1;
+            continue;
+        }
+        judged += 1;
+        match (check.is_guard, check.base_status.as_str()) {
+            (false, "red") => red += 1,
+            (true, "green") => guards += 1,
+            _ => {}
+        }
+    }
+    let said = format!("{red} red on base, {guards} guards green");
+    match (judged, ahead) {
+        (_, 0) => said,
+        (0, _) => format!("{ahead} not run on the base"),
+        _ => format!("{said}, {ahead} not run on the base"),
+    }
+}
+
+fn build_task_full_block(beside: &BesidePlan<'_>, idx: usize, task: &TaskItem) -> Block {
     let mut children = Vec::new();
-    for f in view
+    for f in beside
         .findings
         .iter()
         .filter(|f| finding_relates_to_task(f, task))
@@ -1459,7 +1502,7 @@ fn build_task_full_block(view: &DecisionView, idx: usize, task: &TaskItem) -> Bl
         )));
     }
 
-    let mut meta = vec![kv("proof", task_proof_summary_text(view, task))];
+    let mut meta = vec![kv("proof", task_proof_summary_text(beside, task))];
     if !task.depends_on.is_empty() {
         let deps: Vec<&str> = task.depends_on.iter().map(|d| d.as_str()).collect();
         meta.push(kv("depends on", deps.join(", ")));
@@ -1469,7 +1512,7 @@ fn build_task_full_block(view: &DecisionView, idx: usize, task: &TaskItem) -> Bl
     }
     children.push(kv_block(meta));
 
-    for n in view
+    for n in beside
         .notes
         .iter()
         .filter(|n| matches!(&n.part, Part::Task { task: t } if t == &task.id))
@@ -1511,17 +1554,18 @@ fn build_task_full_block(view: &DecisionView, idx: usize, task: &TaskItem) -> Bl
         }
     }
     if task_proof_paths.is_empty() {
-        for p in view.proof_files.keys() {
+        for p in beside.proof_files.keys() {
             task_proof_paths.insert(p.clone());
         }
     }
     for proof_path in task_proof_paths {
-        if let Some(content) = view.proof_files.get(&proof_path) {
+        if let Some(content) = beside.proof_files.get(&proof_path) {
             let part = Part::ProofFile {
                 task: task.id.clone(),
                 path: proof_path.clone(),
             };
-            let code = build_proof_code_highlighted(&proof_path, content, &part, &view.notes, None);
+            let code =
+                build_proof_code_highlighted(&proof_path, content, &part, beside.notes, None);
             children.push(numbered_code_to_block(&code));
         }
     }
@@ -1537,7 +1581,7 @@ fn build_task_full_block(view: &DecisionView, idx: usize, task: &TaskItem) -> Bl
             Some(change.what.clone()),
             code_str,
             &part,
-            &view.notes,
+            beside.notes,
             None,
         );
         children.push(numbered_code_to_block(&code));
@@ -1567,7 +1611,7 @@ fn build_task_full_block(view: &DecisionView, idx: usize, task: &TaskItem) -> Bl
     )
 }
 
-fn build_choices_block(view: &DecisionView, plan: &TasksDocument) -> Block {
+fn build_choices_block(beside: &BesidePlan<'_>, plan: &TasksDocument) -> Block {
     let mut children = Vec::new();
     for c in &plan.choices {
         let part = Part::Choice { id: c.id.clone() };
@@ -1580,7 +1624,7 @@ fn build_choices_block(view: &DecisionView, plan: &TasksDocument) -> Block {
             rows.push(kv("answers", c.answers.join("; ")));
         }
         children.push(kv_block(rows));
-        for n in view.notes.iter().filter(|n| n.part == part) {
+        for n in beside.notes.iter().filter(|n| n.part == part) {
             children.push(note(format!(
                 "[{}] {}",
                 author_note_label(&n.author),
@@ -1591,9 +1635,9 @@ fn build_choices_block(view: &DecisionView, plan: &TasksDocument) -> Block {
     section("decided for you", children)
 }
 
-fn build_out_of_scope_block(view: &DecisionView, plan: &TasksDocument) -> Block {
+fn build_out_of_scope_block(beside: &BesidePlan<'_>, plan: &TasksDocument) -> Block {
     let mut children = vec![list_block(true, plan.out_of_scope.clone())];
-    for n in view
+    for n in beside
         .notes
         .iter()
         .filter(|n| matches!(n.part, Part::OutOfScope))
@@ -1607,9 +1651,13 @@ fn build_out_of_scope_block(view: &DecisionView, plan: &TasksDocument) -> Block 
     section("out of scope", children)
 }
 
-fn build_risks_block(view: &DecisionView, plan: &TasksDocument) -> Block {
+fn build_risks_block(beside: &BesidePlan<'_>, plan: &TasksDocument) -> Block {
     let mut children = vec![list_block(true, plan.risks.clone())];
-    for n in view.notes.iter().filter(|n| matches!(n.part, Part::Risks)) {
+    for n in beside
+        .notes
+        .iter()
+        .filter(|n| matches!(n.part, Part::Risks))
+    {
         children.push(note(format!(
             "[{}] {}",
             author_note_label(&n.author),
