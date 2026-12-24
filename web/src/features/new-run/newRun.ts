@@ -556,15 +556,17 @@ export class NewRun {
       const wayOut: WayOut = { at: "here", remedy: { kind: "repeat_commit" } };
       return { send: this.ask(), focus: { kind: "way_out", wayOut } };
     }
+    if (this.startsFromNoCommit()) {
+      return { send: this.ask(), focus: null };
+    }
     this.start = { kind: "in_flight", run };
     const correction =
       this.subject.kind === "correction"
         ? { corrects: this.subject.run, idempotency_key: this.subject.idempotencyKey }
         : {};
     // The branch can move before the daemon has the start, so a correction names the commit it
-    // checked. A branch with no commit is the daemon's to refuse.
-    const checked = this.stoppedCommit() === null ? null : this.lastAnswer()?.report.base_sha;
-    const base = checked ?? run.base;
+    // checked.
+    const base = this.stoppedCommit() === null ? run.base : this.lastAnswer()?.report.base_sha;
     return {
       send: { kind: "start", params: { ...run, ...correction, base, return_after_commit: true } },
       focus: null,
@@ -946,6 +948,15 @@ export class NewRun {
       (answer.run.base ?? null) === this.startsFrom &&
       answer.report.base_sha === stopped
     );
+  }
+
+  /**
+   * Whether a correction has no commit to compare with the stopped run's: its branch is gone. The
+   * branch can come back at that very commit, so the start does not leave it to the daemon.
+   */
+  private startsFromNoCommit(): boolean {
+    const answer = this.lastAnswer();
+    return this.stoppedCommit() !== null && answer !== null && answer.report.base_sha == null;
   }
 
   /**

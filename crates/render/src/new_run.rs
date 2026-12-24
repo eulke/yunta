@@ -627,7 +627,7 @@ impl NewRun {
                 .starts_from_the_stopped_commit()
                 .then_some(Focus::WayOut(WayOut::Here(Remedy::RepeatCommit))),
         };
-        if stop.is_some() {
+        if stop.is_some() || self.starts_from_no_commit() {
             return Reaction {
                 send: self.ask(),
                 focus: stop,
@@ -641,12 +641,11 @@ impl NewRun {
             ),
         };
         // The branch can move before the daemon has the start, so a correction names the commit it
-        // checked. A branch with no commit is the daemon's to refuse.
-        let checked = match (self.stopped_commit(), self.last_answer()) {
+        // checked.
+        let base = match (self.stopped_commit(), self.last_answer()) {
             (Some(_), Some(answer)) => answer.report.base_sha.clone(),
-            _ => None,
+            _ => run.base.clone(),
         };
-        let base = checked.or_else(|| run.base.clone());
         self.start = Start::InFlight(run.clone());
         Reaction {
             send: Some(Call::Start(Box::new(RunStartParams {
@@ -1064,6 +1063,13 @@ impl NewRun {
             return false;
         };
         answer.run.base == self.starts_from && answer.report.base_sha.as_deref() == Some(stopped)
+    }
+
+    /// Whether a correction has no commit to compare with the stopped run's: its branch is gone.
+    /// The branch can come back at that very commit, so the start does not leave it to the daemon.
+    fn starts_from_no_commit(&self) -> bool {
+        let answer = self.stopped_commit().and(self.last_answer());
+        answer.is_some_and(|answer| answer.report.base_sha.is_none())
     }
 
     /// Whether the project holds another repository than the one the stopped run worked in: its

@@ -336,7 +336,16 @@ function correction(): NewRun {
   return opened(NewRun.correcting(TARGET, STOPPED, "key"));
 }
 
-/** Answers the question `reaction` asks with a report that finds nothing wrong but its commit. */
+const NO_COMMIT = {
+  kind: { code: "base_ref_invalid" },
+  message: "no such branch",
+  fix: "Pick another branch.",
+} as PreflightReport["issues"][number];
+
+/**
+ * Answers the question `reaction` asks with a report of the commit `baseSha` that finds nothing
+ * wrong, or of a branch that names none.
+ */
 function answerTo(
   model: NewRun,
   reaction: Reaction,
@@ -348,7 +357,7 @@ function answerTo(
   }
   const { question, params } = reaction.send;
   return model.checked(question, {
-    ...reportOf(params, "readiness", {}),
+    ...reportOf(params, "readiness", baseSha === null ? { issues: [NO_COMMIT] } : {}),
     base_sha: baseSha,
     target,
   });
@@ -572,17 +581,27 @@ describe("a correction", () => {
   });
 });
 
-// A branch that is gone has no commit to name. The start names the branch, which the daemon refuses:
-// with no base at all it would start from the project's.
-it("names the branch it starts from when that one is gone", () => {
-  const draft = opened(NewRun.of(TARGET));
-  draft.act({ kind: "pick_workflow", workflow: "release" });
-  for (const model of [draft, correction()]) {
+describe("a branch that is gone", () => {
+  // With no base at all the daemon would start from the project's branch.
+  it("is named in the start of a new run, for the daemon to refuse", () => {
+    const model = opened(NewRun.of(TARGET));
+    model.act({ kind: "pick_workflow", workflow: "release" });
     answerTo(model, model.act({ kind: "start_from", branch: "fix" }), null);
-    const start = model.act({ kind: "start" });
-    const sent = start.send?.kind === "start" ? start : answerTo(model, start, null);
+    const sent = model.act({ kind: "start" });
     expect(sent.send).toMatchObject({ kind: "start", params: { base: "fix" } });
-  }
+  });
+
+  // A correction starts from a commit the screen compared with the stopped run's, and a branch can
+  // come back at that very commit.
+  it("keeps a correction on the screen until a check finds its commit", () => {
+    const model = correction();
+    answerTo(model, model.act({ kind: "start_from", branch: "fix" }), null);
+    const kept = answerTo(model, model.act({ kind: "start" }), null);
+    expect(kept).toEqual({ send: null, focus: null });
+    expect(model.notice()?.says).toHaveLength(1);
+    const sent = answerTo(model, model.act({ kind: "start" }), "fed9876");
+    expect(sent.send).toMatchObject({ kind: "start", params: { base: "fed9876" } });
+  });
 });
 
 describe("a search of workflows", () => {
@@ -992,16 +1011,7 @@ describe("what the daemon answers", () => {
       throw new Error("nothing was started");
     }
     model.act({ kind: "leave" });
-    const refusal = refusalOf(start.send.params, {
-      issues: [
-        {
-          kind: { code: "base_ref_invalid" },
-          message: "no such branch",
-          fix: "Pick another branch.",
-        } as PreflightReport["issues"][number],
-      ],
-    });
-    model.startFailed(refusal);
+    model.startFailed(refusalOf(start.send.params, { issues: [NO_COMMIT] }));
     expect(model.act({ kind: "open" }).send?.kind).toBe("preflight");
   });
 
