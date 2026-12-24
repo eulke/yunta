@@ -72,6 +72,8 @@ export function NewRunScreen({
     draft.act({ kind: "open" });
     return () => draft.act({ kind: "leave" });
   }, [draft, mayStart]);
+  // A press ends with the screen it is on.
+  useEffect(() => () => draft.letAnswersLand(), [draft]);
 
   // The address picks the workflow once: from then on the person does.
   const listed = workflows.data !== undefined && !model.awaitsWorkflows();
@@ -232,6 +234,9 @@ function enter(id: string): boolean {
   return true;
 }
 
+/** What ends a press: its own end, or a menu or another window that takes it before. */
+const PRESS_ENDS = ["pointerup", "pointercancel", "contextmenu", "blur"];
+
 /** Holds the screen still from the press of a pointer until after its click. */
 function settleAfterPress(draft: Draft): void {
   draft.keepAnswersBack();
@@ -240,8 +245,7 @@ function settleAfterPress(draft: Draft): void {
     done.abort();
     setTimeout(() => draft.letAnswersLand(), 0);
   };
-  window.addEventListener("pointerup", release, { signal: done.signal });
-  window.addEventListener("pointercancel", release, { signal: done.signal });
+  for (const end of PRESS_ENDS) window.addEventListener(end, release, { signal: done.signal });
 }
 
 /** Coming to the screen a setup was paused on ends the pause. */

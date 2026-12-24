@@ -518,24 +518,49 @@ describe("under a hand and a keyboard", () => {
     expect(starts(daemon)).toEqual([expect.objectContaining({ request: "Round refunds" })]);
   });
 
-  // The click that ends the press is still one on a start that was off, and would send the first
-  // workflow of a list nobody saw.
-  it("starts nothing when the workflows arrive during the press", async () => {
+  /** Presses the start of a text while the workflows arrive, and keeps it pressed. */
+  async function pressAsTheyArrive() {
     let arrive = (_: unknown) => {};
     const listed = new Promise((resolve) => {
       arrive = resolve;
     });
-    const { daemon } = await open("/new", { answers: { "workflow.list": () => listed } });
+    const app = await open("/new", { answers: { "workflow.list": () => listed } });
     await write("Round refunds");
     const button = screen.getByRole("button", { name: "Start run" });
     fireEvent.pointerDown(button);
     arrive({ items: scriptSummaries() });
     await settle();
+    return { ...app, button };
+  }
+
+  // The click that ends the press is still one on a start that was off, and would send the first
+  // workflow of a list nobody saw.
+  it("starts nothing when the workflows arrive during the press", async () => {
+    const { daemon, button } = await pressAsTheyArrive();
     fireEvent.pointerUp(button);
     fireEvent.click(button);
     await settle();
     expect(starts(daemon)).toEqual([]);
     expect(button.getAttribute("aria-disabled")).toBe("false");
+  });
+
+  // The system can take a press, and the page never hears its end. What waits for that end would
+  // wait for good, and the next press would find the start off.
+  it.each<[string, (router: ReturnType<typeof renderApp>["router"]) => unknown]>([
+    ["a menu opens over it", () => fireEvent.contextMenu(document.body)],
+    ["another window comes to the front", () => fireEvent.blur(window)],
+    ["the screen gives way to another", (router) => router.navigate({ to: "/work" })],
+  ])("ends a press when %s", async (_, take) => {
+    const { daemon, router } = await pressAsTheyArrive();
+    await act(async () => {
+      await take(router);
+    });
+    await settle();
+    await act(() => router.navigate({ to: "/new" }));
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    await settle();
+    expect(starts(daemon)).toEqual([expect.objectContaining({ request: "Round refunds" })]);
   });
 
   // A notice that lands between the press and its click would move the button from under it.
