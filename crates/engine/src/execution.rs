@@ -15,7 +15,9 @@ use yunta_domain::policy::OrgPolicy;
 use yunta_domain::workflow::Workflow;
 use yunta_protocol::views::{ExecutionPlan, ExecutionRunner, ExecutionStep, LaunchIssueView};
 
-use crate::engine::{validate_runner_override_against_policy, Engine, POLICY_REFUSAL_FIX};
+use crate::engine::{
+    same_provider, validate_runner_override_against_policy, Engine, POLICY_REFUSAL_FIX,
+};
 use crate::launch_check::{node_launch, runner_providers, seed_runner, LaunchCheck};
 
 /// Bound the display of a branching call graph even if it has exponentially many paths.
@@ -222,22 +224,27 @@ pub(crate) fn plan(
     plan
 }
 
-/// Blocks the choices that `stop`, which only a dial of `provider` finds, keeps from launching
-/// under `loads`: the runners of that provider and the ones that fall back to it. A choice
-/// [`plan`] blocked keeps the reason it has.
+/// Blocks the choices that `stop`, which only a dial of the gateway of `provider` finds, keeps from
+/// launching: the runners of that provider and the ones that fall back to it. A provider has one
+/// gateway whatever settings a step loads, so they are blocked in every step. A choice [`plan`]
+/// blocked keeps the reason it has.
 pub(crate) fn block_choices(
     plan: &mut ExecutionPlan,
     cfg: &Config,
-    (provider, loads): &(ProviderId, LoadsPolicy),
+    provider: &ProviderId,
     stop: &LaunchIssueView,
 ) {
+    let loads_in_use: BTreeSet<LoadsPolicy> = plan.steps.iter().map(|step| step.loads).collect();
     for (name, runner) in &cfg.run.runners {
+        let providers = runner_providers(cfg, Some(name));
+        let same = |id: &&ProviderId| same_provider(cfg, id.as_str(), provider.as_str());
         let mut choices = plan.choices.iter_mut();
-        let Some(choice) = choices.find(|choice| choice.name == name.as_str()) else {
+        let choice = choices.find(|choice| choice.name == name.as_str());
+        let (Some(id), Some(choice)) = (providers.iter().find(same), choice) else {
             continue;
         };
-        if runner_providers(cfg, Some(name)).contains(provider) {
-            let stop = || stop_through(runner, provider, stop.clone());
+        for loads in &loads_in_use {
+            let stop = || stop_through(runner, id, stop.clone());
             choice.blocked.entry(*loads).or_insert_with(stop);
         }
     }

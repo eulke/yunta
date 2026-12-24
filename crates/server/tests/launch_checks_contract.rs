@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
+use yunta_domain::config::LoadsPolicy;
 use yunta_domain::event::{
     Actor, DecisionKind, DecisionResolutionHow, Event, EventBody, RunStatus, Surface,
 };
@@ -38,8 +39,8 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::views::{
-    LaunchIssueView, PreflightIssue, PreflightIssueKind, PreflightReport, ProviderStatusView,
-    RunView, WorkflowCheckView,
+    ExecutionRunner, LaunchIssueView, PreflightIssue, PreflightIssueKind, PreflightReport,
+    ProviderStatusView, RunView, WorkflowCheckView,
 };
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
@@ -382,16 +383,20 @@ async fn preview_replaces_an_unavailable_default_for_exactly_one_run() {
 }
 
 /// A gateway that does not answer stops the runners behind it, so the choices say it as they say a
-/// missing CLI: the runner's own provider, or one it falls back to. One behind no such gateway
-/// stays free, and picking it starts the run.
+/// missing CLI: the runner's own provider, by the name of its CLI or of its profile, or one it
+/// falls back to. It stops them whatever settings a step loads. One behind no such gateway stays
+/// free, and picking it starts the run.
 /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/execution.rs`
 #[tokio::test]
 async fn a_gateway_that_does_not_answer_blocks_the_runners_behind_it() {
     let fx = launchable_fixture();
-    let more = "  backed: { provider: codex, fallback: [builder] }\n  spare: { provider: codex }\n";
+    let more = "  corp: { provider: claude-corp }\n  backed: { provider: codex, fallback: [corp] }\n  spare: { provider: codex }\n";
     write(&fx, PROJECT_CONFIG_PATH, &format!("{PROJECT_CONFIG}{more}"));
-    write(&fx, ORG_CONFIG_PATH, &unanswered_gateway());
-    let report = preflight(&fx, &named("launch"), PreflightMode::Launch).await;
+    write(&fx, ORG_CONFIG_PATH, &unanswered_gateway("claude-corp"));
+    let post = "  post:\n    kind: agent\n    runner: spare\n    loads: person\n    after: [work]\n    prompt: Post the summary\n    outputs:\n      summary: text\n";
+    let both = format!("{LAUNCH_WORKFLOW}{post}");
+    write(&fx, "repo/.yunta/workflows/post.yaml", &both);
+    let report = preflight(&fx, &named("post"), PreflightMode::Launch).await;
     let [issue] = report.issues.as_slice() else {
         panic!("the gateway alone stops the start: {report:#?}");
     };
@@ -401,14 +406,18 @@ async fn a_gateway_that_does_not_answer_blocks_the_runners_behind_it() {
         PreflightIssueKind::GatewayUnavailable { provider }
     );
     let plan = &report.execution;
-    let choices = plan.choices.iter();
-    let stops: Vec<_> = choices
-        .map(|choice| {
-            (
-                choice.name.as_str(),
-                choice.cannot_launch_in(&plan.steps[0]),
-            )
-        })
+    assert_eq!(
+        plan.steps.iter().map(|step| step.loads).collect::<Vec<_>>(),
+        [LoadsPolicy::Run, LoadsPolicy::Person]
+    );
+    let stops = |choice: &ExecutionRunner| -> Vec<Option<LaunchIssueView>> {
+        let steps = plan.steps.iter();
+        steps
+            .map(|step| choice.cannot_launch_in(step).cloned())
+            .collect()
+    };
+    let stops: Vec<_> = (plan.choices.iter())
+        .map(|choice| (choice.name.as_str(), stops(choice)))
         .collect();
     let stop = |code: &str, message: String| LaunchIssueView {
         code: code.into(),
@@ -418,17 +427,19 @@ async fn a_gateway_that_does_not_answer_blocks_the_runners_behind_it() {
     let own = stop("gateway_unavailable", issue.message.clone());
     let fallback = format!("its fallback cannot launch: {}", issue.message);
     let fallback = stop("fallback_cannot_launch", fallback);
+    let in_each = |stop: Option<LaunchIssueView>| vec![stop; 2];
     assert_eq!(
         stops,
         [
-            ("backed", Some(&fallback)),
-            ("builder", Some(&own)),
-            ("spare", None)
+            ("backed", in_each(Some(fallback))),
+            ("builder", in_each(Some(own.clone()))),
+            ("corp", in_each(Some(own))),
+            ("spare", in_each(None))
         ]
     );
     let picked = RunRequest {
         runners: BTreeMap::from([("work".into(), RunnerName::parse("spare").unwrap())]),
-        ..named("launch")
+        ..named("post")
     };
     assert!(preflight(&fx, &picked, PreflightMode::Launch).await.ok());
 }
@@ -1768,14 +1779,14 @@ async fn refused_start_audited_under(fx: &Fixture) -> Option<String> {
 
 /// A `claude` profile in the organization layer whose declared loopback gateway nothing
 /// answers at.
-fn unanswered_gateway() -> String {
+fn unanswered_gateway(provider: &str) -> String {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap()
         .port();
     format!(
-        "version: 1\nproviders:\n  claude:\n    cli: claude\n    gateway:\n      url: \"http://127.0.0.1:{port}\"\n      access: private\n"
+        "version: 1\nproviders:\n  {provider}:\n    cli: claude\n    gateway:\n      url: \"http://127.0.0.1:{port}\"\n      access: private\n"
     )
 }
 
@@ -1834,7 +1845,7 @@ async fn a_configuration_that_loads_is_checked_whatever_else_it_says() {
 
     let dialed = launchable_fixture();
     write(&dialed, PROJECT_CONFIG_PATH, &strict_budget);
-    write(&dialed, ORG_CONFIG_PATH, &unanswered_gateway());
+    write(&dialed, ORG_CONFIG_PATH, &unanswered_gateway("claude"));
     let (_, report) = refused_start(&dialed, &ship(&[])).await;
     assert!(
         kinds(&report)
@@ -1850,7 +1861,7 @@ async fn a_configuration_that_loads_is_checked_whatever_else_it_says() {
     );
 
     let unread = launchable_fixture();
-    write(&unread, ORG_CONFIG_PATH, &unanswered_gateway());
+    write(&unread, ORG_CONFIG_PATH, &unanswered_gateway("claude"));
     write(&unread, "person/config.yaml", "version: 1\nlimits: [\n");
     save_policy(&unread, remote_only).await;
     let (_, report) = refused_start(&unread, &ship(&[])).await;

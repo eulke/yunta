@@ -6520,8 +6520,7 @@ impl Engine {
             });
         };
         let check = crate::launch_check::LaunchCheck::new(self, &launches.config, is_remote);
-        for launch in &launches.launches {
-            let (provider, loads) = launch;
+        for (provider, loads) in &launches.launches {
             let found = match check.unreachable_gateway(provider, *loads).await {
                 Ok(None) => Vec::new(),
                 Ok(Some(origin)) => vec![gateway_unavailable_issue(provider, &origin, is_remote)],
@@ -6539,7 +6538,7 @@ impl Engine {
                     fix: issue.fix.clone(),
                 };
                 let plan = &mut report.execution;
-                crate::execution::block_choices(plan, &launches.config, launch, &stop);
+                crate::execution::block_choices(plan, &launches.config, provider, &stop);
             }
             for issue in found {
                 if !report.issues.contains(&issue) {
@@ -20602,7 +20601,7 @@ fn validate_start_gateways(
 
 /// Whether the provider names `a` and `b` are one provider under `cfg`: equal, or a bare CLI
 /// and the one gateway-bound profile it resolves to.
-fn same_provider(cfg: &Config, a: &str, b: &str) -> bool {
+pub(crate) fn same_provider(cfg: &Config, a: &str, b: &str) -> bool {
     let canonical = |name: &str| {
         yunta_domain::id::ProviderId::parse(name)
             .ok()
