@@ -7,7 +7,7 @@
 //! network calls.
 //!
 //! An empty allowlist sets no limit, so two layers that share nothing cannot meet in an empty
-//! list: they meet in [`NOTHING`], which no name matches.
+//! list. They meet in one entry that no name matches.
 
 use std::collections::{BTreeMap, BTreeSet};
 

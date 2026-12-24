@@ -2,8 +2,9 @@
 //! took over from another, and the one a run cannot go on with.
 //!
 //! A view names what a session ran from the session's own record, and what a step starts with
-//! from [`RunModels::candidates`], the reading its launch uses. Why a session handed its work
-//! over comes from the cause its loss recorded, never from the text of the CLI.
+//! from [`RunModels::candidates`](yunta_domain::model::RunModels::candidates), the reading its
+//! launch uses. Why a session handed its work over comes from the cause its loss recorded, never
+//! from the text of the CLI.
 
 use std::collections::{BTreeMap, BTreeSet};
 

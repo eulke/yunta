@@ -195,10 +195,10 @@ impl Engine {
         futures_util::future::join_all(missing).await;
     }
 
-    /// The models each provider of this project offers, for a person to pick among, in the order
-    /// [`provider_bindings`] has. `refresh` says which CLIs are asked first; they are asked at
-    /// once, and the answer waits for the slowest. The caller decides who may ask: a reader who
-    /// may not gets [`ModelRefresh::Never`].
+    /// The models each provider of this project offers, for a person to pick among: the built-in
+    /// CLIs, then the profiles of the configuration. `refresh` says which CLIs are asked first;
+    /// they are asked at once, and the answer waits for the slowest. The caller decides who may
+    /// ask: a reader who may not gets [`ModelRefresh::Never`].
     pub async fn provider_models(
         &self,
         refresh: ModelRefresh,

@@ -150,7 +150,7 @@ pub struct RunnerRow {
     /// `None` for a runner nobody chose a model for:
     /// [`CHOOSE_A_MODEL`](crate::model_picker::CHOOSE_A_MODEL).
     pub model: Option<RuleWords>,
-    /// `reviewer, builder`, or [`STOP_THE_RUN`]. `None` for the one being added, whose fallbacks
+    /// `reviewer, builder`, or `Stop the run`. `None` for the one being added, whose fallbacks
     /// are chosen once it exists.
     pub fallbacks: Option<String>,
     /// Another layer writes it: [`FROM_OTHER_LAYERS`]. There is nothing here to remove.

@@ -2,9 +2,9 @@
 //! failed session, holds while a person picks one. No I/O, no clock and no painting.
 //!
 //! It is the way out of a run that cannot go on with the model it has. The run keeps what is
-//! done, and the pick reaches every session its runner has yet to open, which is what
-//! [`FROM_HERE_ON`] says. Only a reviewer that must differ from others of its runner is picked
-//! for alone.
+//! done, and the pick reaches every session its runner has yet to open. The screen says so with
+//! `From this step on, in this run.` Only a reviewer that must differ from others of its runner
+//! is picked for alone.
 //!
 //! A screen makes one [`NextModel`] when a run or a decision says `stopped_on`, and calls it in
 //! this order:

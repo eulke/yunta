@@ -2816,7 +2816,7 @@ pub enum ModelPicker {
 /// The rows of a run and the model of each.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepModels {
-    /// [`ALL_STEPS`], over the others. Absent when it would be for one row.
+    /// `All steps`, over the others. Absent when it would be for one row.
     pub all: Option<StepRow>,
     pub rows: Vec<StepRow>,
     /// Which steps [`Self::all`] leaves as they are, and why.
@@ -2836,7 +2836,7 @@ pub struct StepRow {
     pub label: String,
     /// `None` when the steps differ, or nobody chose one.
     pub model: Option<ModelChoice>,
-    /// The model as it reads: `Opus 5.6 · High`, [`CHOOSE_ONE_FOR_ALL`] or [`CHOOSE_A_MODEL`].
+    /// The model as it reads: `Opus 5.6 · High`, `Choose one for all` or [`CHOOSE_A_MODEL`].
     pub reads: String,
     pub changed: bool,
     /// Why it cannot start, in a few words: `Not installed`.
