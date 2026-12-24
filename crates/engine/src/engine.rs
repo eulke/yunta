@@ -7329,7 +7329,7 @@ impl Engine {
                 let (message, fix) = match err {
                     WorkspaceError::UnknownRevision(_) => (
                         err.to_string(),
-                        "start from one that exists (on the command line, `--base <ref>`)",
+                        "start from a branch, tag or commit that exists (on the command line, `--base <ref>`)",
                     ),
                     _ => (
                         format!("cannot resolve base ref: {err}"),

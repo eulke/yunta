@@ -21,8 +21,8 @@ const ASKPASS_TOKEN_FILE_MODE: u32 = 0o600;
 #[cfg(unix)]
 const ASKPASS_SCRIPT_MODE: u32 = 0o700;
 
-/// The status `git rev-parse --verify --quiet` exits with for a name the repository does not have.
-/// Every other failure exits with 128.
+/// The status `git rev-parse --verify --quiet` exits with for a name that leads to nothing. Every
+/// other failure exits with 128.
 const GIT_UNKNOWN_REVISION_EXIT_CODE: i32 = 1;
 
 use thiserror::Error;
@@ -53,7 +53,7 @@ pub enum WorkspaceError {
     LeaseConflict { tree: PathBuf, holder: String },
     #[error("repository has no commits yet ({0}); create an initial commit (for example `git commit --allow-empty -m \"init\"`) before starting a run")]
     UnbornRepository(String),
-    #[error("`{0}` is not a branch, tag or commit of this repository")]
+    #[error("`{0}` names no commit of this repository")]
     UnknownRevision(String),
     #[error("invalid git reference or remote URL: {0}")]
     InvalidInput(String),
@@ -319,9 +319,9 @@ impl HermeticGit {
         Ok(GitOutput { stdout, stderr })
     }
 
-    /// Resolves `rev` (for example `"HEAD"`) to a full 40-character commit SHA. A name the
-    /// repository does not have is [`WorkspaceError::UnknownRevision`], and a repository git cannot
-    /// read stays [`WorkspaceError::GitFailed`].
+    /// Resolves `rev` (for example `"HEAD"`) to a full 40-character commit SHA. A name that leads to
+    /// nothing is [`WorkspaceError::UnknownRevision`], and a repository git cannot read stays
+    /// [`WorkspaceError::GitFailed`].
     pub fn rev_parse(&self, repo: &Path, rev: &str) -> Result<String, WorkspaceError> {
         validate_git_rev_arg(rev)?;
         let out = self.run_with_status(
