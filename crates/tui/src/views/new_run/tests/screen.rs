@@ -212,6 +212,20 @@ fn each_project_keeps_its_own_draft() {
     assert_eq!(driver.text(), "Another project's text");
 }
 
+/// The pick of another project leaves a person in its text, ready to write. The pick of the one
+/// on screen only closes the list.
+#[test]
+fn picking_another_project_puts_a_person_in_its_text() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
+    driver.picks_project(OPENED_PROJECT);
+    assert_eq!(driver.paint().focus, Some(Focused::Text));
+    driver.sent.clear();
+    driver.picks_project(OPENED_PROJECT);
+    assert_eq!(driver.paint().on.as_deref(), Some(OPENED_PROJECT));
+    driver.does(Step::NothingSent {});
+}
+
 #[test]
 fn a_started_run_opens_its_conversation_ready_to_write_to_its_agent() {
     let (script, theme) = (load(), TuiTheme::plain_unicode());

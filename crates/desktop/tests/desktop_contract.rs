@@ -10978,15 +10978,16 @@ mod new_run_script {
     }
 
     /// Each project of each workspace has a screen of its own: what is written for one is not on
-    /// another, and what a check carries names the project it was written for.
+    /// another, and what a check carries names the project it was written for. Its pick leaves the
+    /// person in its text, and the pick of the one on screen only closes the list.
     ///
     /// Reached by: `crates/render/src/new_run.rs`
     #[gpui::test]
     fn each_project_of_each_workspace_keeps_its_own_draft(cx: &mut TestAppContext) {
         let places = [
-            ("payments", "payments-api"),
             ("payments", "docs"),
             ("support", "payments-api"),
+            ("payments", "payments-api"),
         ];
         let daemon = ScriptDaemon::new(script());
         *daemon.workspaces.lock().unwrap() = vec![
@@ -10998,6 +10999,7 @@ mod new_run_script {
         desk.sent_runs();
         for (at, (workspace, project)) in places.iter().enumerate() {
             desk.go_to_project(workspace, project);
+            assert_eq!(desk.focused().label, "Request", "{workspace} {project}");
             assert_eq!(desk.shown(REQUEST_FIELD), "", "{workspace} {project}");
             desk.write(REQUEST_FIELD, &format!("Draft {at}"));
         }
@@ -11019,6 +11021,9 @@ mod new_run_script {
             );
             assert_eq!(asked.request, Some(draft));
         }
+        desk.go_to_project("payments", "payments-api");
+        assert_eq!(desk.focused().id, "new-run-project");
+        desk.nothing_sent();
     }
 
     /// A daemon with a stopped run of `tidy` in `docs`, whose commit `from` makes of the one a new

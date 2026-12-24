@@ -241,6 +241,26 @@ describe("whose draft is whose", () => {
     expect(request().value).toBe("Round refunds");
   });
 
+  it("puts the person in the text of another project, and only closes the list on the same", async () => {
+    const answers = {
+      "project.get": ({ name = PROJECT }: Record<string, unknown>) => ({
+        ...SCRIPT.project,
+        name,
+      }),
+    };
+    await open("/new?workflow=tidy", { answers, projects: [SHOP] });
+    const pick = async () => {
+      await user.click(screen.getByRole("radio", { name: "shop" }));
+      await settle();
+    };
+    await press(PROJECT);
+    await pick();
+    expect(document.activeElement).toBe(request());
+    await press("shop");
+    await pick();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "shop" }));
+  });
+
   it("shows nobody what another person wrote", async () => {
     const { queries } = await open("/new?workflow=tidy");
     await write("Round refunds");

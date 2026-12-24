@@ -1600,8 +1600,12 @@ impl TuiApp {
 
     /// Moves the screen to the draft of `project`, and keeps the one it leaves.
     fn choose_project(&mut self, project: Option<String>) -> UpdateOutcome {
-        self.new_run_left_behind();
         let id = NewRunId::Project(project.clone());
+        if id == self.new_runs.current {
+            self.new_runs.current_mut().close_picker();
+            return UpdateOutcome::handled(Vec::new());
+        }
+        self.new_run_left_behind();
         if self.new_runs.get(&id).is_none() {
             let target = Target {
                 project: project.clone(),
@@ -1611,12 +1615,7 @@ impl TuiApp {
             self.new_runs.others.insert(id.clone(), screen);
         }
         self.new_runs.chosen = project;
-        let shown = self.show_new_run(id);
-        let screen = self.new_runs.current_mut();
-        if !screen.run.is_starting() {
-            screen.stand(Place::Project);
-        }
-        shown
+        self.show_new_run(id)
     }
 
     // What the daemon answers.
