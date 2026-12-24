@@ -146,6 +146,9 @@ fn guidance(name: &str) -> Option<&'static str> {
         "run_list" => "Find the run ID and status. Use run_get for its target, evidence and open decisions.",
         "run_get" => "Inspect target, status, failure attempts and open decisions. can_resolve=false means read only. Tool success can still describe a failed step.",
         "run_thread" => "Read a run from top to bottom in the words every screen shows. outlook says whether it needs the user. addressees says who takes their words now: decision_resolve for a decision, session_steer for a session, run_start with follows for the next run.",
+        "side_chat_get" => "Read what this user asked about a run, the answers with their sources, and what they could ask. While an exchange is answering, pass mark as after to wait up to 20 seconds for more. With unavailable, show its message and fix.",
+        "side_chat_ask" => "Ask what a run is doing, why, or what comes next. It spends the user's tokens, outside the run's budget, and changes nothing in the run. The answer grows: read it with side_chat_get. A draft was not sent. Show it to the user, who decides whether to send it.",
+        "side_chat_stop" => "Stop the answer this user waits for. What it said stays.",
         "run_events" => "Inspect ordered run history for attempts, automatic retries and decisions. Use run_get for current state.",
         "run_stop" => "Stop an active run after approval and keep its history. Read run_get to check the result.",
         "run_resume" => "Continue a stopped run on its existing base after approval. For committed changes use run_start with follows.",
@@ -318,6 +321,10 @@ fn handoff(method: Method, result: &Value) -> Option<String> {
         Method::DecisionGet if result.get("open")?.as_bool()? => "Check `run_get` for access and match this decision to the failed node. Show the evidence and offered options. Include the attempt, exit code and base commit when present. Report missing diagnostics without guessing. For read-only decisions ask an authorized approver. Otherwise preview the user's choice with `decision_resolve` without a token, then pause for explicit approval.",
         Method::DecisionGet => "Already closed. Check `run_get` for the outcome.",
         Method::DecisionNote => "Reread `decision_get` and obtain a fresh preview before confirming.",
+        Method::SideChatGet | Method::SideChatAsk => {
+            let answering = result.get("exchanges")?.as_array()?.last()?.pointer("/state/kind")? == "answering";
+            answering.then_some("Still answering. Call `side_chat_get` with this `mark` as `after`.")?
+        }
         Method::RunReceipt => "Check the receipt against the log with `run_verify`.",
         Method::RunVerify if result.get("ok")?.as_bool()? => "Receipt verified. Report the digest and run ID.",
         Method::RunVerify => "Verification failed. Show the reasons and inspect `run_events` before reporting an outcome.",
