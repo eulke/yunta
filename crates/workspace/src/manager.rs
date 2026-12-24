@@ -2210,6 +2210,29 @@ mod tests {
     }
 
     #[test]
+    fn a_base_git_does_not_know_is_told_from_a_repository_git_cannot_read() {
+        let (dir, repo) = init_temp_repo();
+        let wm = WorktreeManager::new(
+            repo.clone(),
+            dir.path().join("wts"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
+        let gone = wm.resolve_base(Some("gone")).unwrap_err();
+        assert!(
+            matches!(&gone, WorkspaceError::UnknownRevision(name) if name == "gone"),
+            "{gone:?}"
+        );
+
+        std::fs::remove_dir_all(repo.join(".git")).unwrap();
+        let unread = wm.resolve_base(Some("gone")).unwrap_err();
+        assert!(
+            matches!(unread, WorkspaceError::GitFailed { .. }),
+            "{unread:?}"
+        );
+    }
+
+    #[test]
     fn resolve_base_reports_unborn_repository_cleanly_and_with_changes_preserves_symlinks() {
         let tmp = tempfile::tempdir().unwrap();
         let empty_repo = tmp.path().join("empty-repo");

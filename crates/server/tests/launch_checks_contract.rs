@@ -911,6 +911,11 @@ async fn run_start_is_refused_by_the_launch_report_and_starts_no_run() {
     let (_, report) = refused_start(&fx, &gone).await;
     assert_eq!(kinds(&report), vec![&PreflightIssueKind::BaseRefInvalid]);
     assert_eq!(report.base_sha, None, "a branch that is gone has no commit");
+    let said = &report.issues[0].message;
+    assert!(
+        said.contains("`gone`") && !said.contains("rev-parse"),
+        "a person reads which branch is gone, not what git printed: {said}"
+    );
 
     let not_installed = fixture();
     let (err, report) = refused_start(&not_installed, &ship(&[])).await;

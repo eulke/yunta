@@ -77,6 +77,7 @@ use yunta_store::backend::{BlobBackend, ControlStore};
 use yunta_store::blobs::LocalBlobStore;
 use yunta_store::sqlite::{IncidentCheck, PreparedIngestItem, RunStatusCounts, SqliteStore};
 use yunta_store::traits::{BlobStore, EventStore, ObjectRefOwner, StoreError};
+use yunta_workspace::git::WorkspaceError;
 use yunta_workspace::lease::TreeLease;
 use yunta_workspace::manager::WorktreeManager;
 
@@ -3848,19 +3849,17 @@ impl Engine {
         &self,
         requested: Option<&str>,
         cfg: &Config,
-    ) -> Result<String, ProtocolError> {
+    ) -> Result<String, WorkspaceError> {
         let base = requested
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.default_base(cfg));
-        self.workspace.resolve_base(Some(base)).map_err(ws_err)
+        self.workspace.resolve_base(Some(base))
     }
 
     /// The git ref a run starts from when its request names none: the project's base, or `HEAD`
     /// for a project that leaves the base at `main` and has no such ref.
     fn default_base<'c>(&self, cfg: &'c Config) -> &'c str {
-        use yunta_workspace::git::WorkspaceError;
-
         match cfg.run.project_base.trim() {
             "" => "HEAD",
             "main" => match self.workspace.resolve_base(Some("main")) {
@@ -5345,7 +5344,9 @@ impl Engine {
                 (checked, wf_digest)
             }
         };
-        let base_sha = self.resolve_effective_base_sha(None, &cfg)?;
+        let base_sha = self
+            .resolve_effective_base_sha(None, &cfg)
+            .map_err(ws_err)?;
         let wf_typed = WorkflowName::parse(wf_name_raw)
             .map_err(|e| ProtocolError::invalid("workflow_name", e.to_string()))?;
         let request_text = inputs.get("request").cloned();
@@ -7324,14 +7325,21 @@ impl Engine {
 
         let base_sha = match self.resolve_effective_base_sha(req.base.as_deref(), &cfg) {
             Ok(sha) => Some(sha),
-            Err(e) => {
-                let msg = format!("cannot resolve base ref: {}", e.fix);
-                let fix = "pass an existing git ref via `--base <ref>` or create an initial commit"
-                    .to_string();
+            Err(err) => {
+                let (message, fix) = match err {
+                    WorkspaceError::UnknownRevision(_) => (
+                        err.to_string(),
+                        "start from one that exists (on the command line, `--base <ref>`)",
+                    ),
+                    _ => (
+                        format!("cannot resolve base ref: {err}"),
+                        "pass an existing git ref via `--base <ref>` or create an initial commit",
+                    ),
+                };
                 issues.push(PreflightIssue {
                     kind: PreflightIssueKind::BaseRefInvalid,
-                    message: msg,
-                    fix,
+                    message,
+                    fix: fix.to_string(),
                     remediation: None,
                 });
                 None
@@ -7802,7 +7810,7 @@ impl Engine {
 
         let base_raw = match self.resolve_effective_base_sha(req.base.as_deref(), &cfg) {
             Ok(sha) => sha,
-            Err(err) if err.rule.as_deref() == Some("unborn_repository") => return Err(err),
+            Err(err @ WorkspaceError::UnbornRepository(_)) => return Err(ws_err(err)),
             Err(_) => "0000000000000000000000000000000000000000".to_string(),
         };
 
@@ -15082,10 +15090,7 @@ impl Engine {
                 &self.project_root,
                 &["merge-base", "--is-ancestor", &target_commit, &commit_sha],
             ) {
-                if !matches!(
-                    err,
-                    yunta_workspace::git::WorkspaceError::GitFailed { code: Some(1), .. }
-                ) {
+                if !matches!(err, WorkspaceError::GitFailed { code: Some(1), .. }) {
                     return QueueJudgment::Unavailable(format!(
                         "cannot check target ancestry: {err}"
                     ));
@@ -21290,9 +21295,9 @@ fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
     store_error_to_protocol(err)
 }
 
-fn ws_err(err: yunta_workspace::git::WorkspaceError) -> ProtocolError {
+fn ws_err(err: WorkspaceError) -> ProtocolError {
     match err {
-        err @ yunta_workspace::git::WorkspaceError::UnbornRepository(_) => {
+        err @ WorkspaceError::UnbornRepository(_) => {
             ProtocolError::invalid("unborn_repository", err.to_string())
         }
         other => ProtocolError::new(ErrorCode::Internal, Some("workspace"), other.to_string()),
