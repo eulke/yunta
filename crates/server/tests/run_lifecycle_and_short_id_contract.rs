@@ -997,29 +997,6 @@ async fn run_ref_suffix_resolves_uniquely_and_fails_closed_on_ambiguity() {
     assert_eq!(err.rule.as_deref(), Some("run_workflow_gone"));
     assert!(err.fix.contains("yunta status"), "{}", err.fix);
 
-    // What this daemon cannot answer says so in words, and only to who could be answered.
-    let runner = AuthContext::remote_principal("asker".into(), Role::Runner, None);
-    let ask = json!({ "run_id": unique_lower, "question": "Why did it stop?" });
-    let read = json!({ "run_id": unique_lower });
-    for (method, reader, params, rule) in [
-        ("side_chat.get", &viewer, &read, "side_chat_unavailable"),
-        ("side_chat.ask", &runner, &ask, "side_chat_unavailable"),
-        ("side_chat.stop", &runner, &read, "side_chat_unavailable"),
-    ] {
-        let err = rpc_raw(&disp, reader, method, params.clone())
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::Unavailable, "{method}");
-        assert_eq!(err.rule.as_deref(), Some(rule), "{method}");
-        assert!(err.fix.contains("yunta status"), "{method}: {}", err.fix);
-    }
-    for (method, params) in [("side_chat.ask", &ask), ("side_chat.stop", &read)] {
-        let err = rpc_raw(&disp, &viewer, method, params.clone())
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::Forbidden, "{method} spends tokens");
-    }
-
     // Close and delete the unique run via its 6-char suffix.
     let closed_u: RunView = rpc_ok(
         &disp,

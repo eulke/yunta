@@ -53,6 +53,18 @@ Yunta communicates with three persistent bidirectional provider CLIs over stdio 
 - **Codex logins that refuse a launch:** A login kept in the operating system's keyring, and a login file the sandbox cannot let Codex replace or that is not Codex's own file in `~/.codex`, refuse the launch before it starts. The [recovery table](../guides/recovery.md#quick-symptom-table) gives each issue's fix, and the [threat model](../../SECURITY.md#codex-codex_home-isolation-and-rotating-oauth-credentials) says what each refusal protects.
 - **Discovery and probes launch like a session:** Model discovery and the provider probe take the launch a session of the same provider gets, with the CLI's state read-only, and `box.run --provider` takes only that launch's network. The [threat model](../../SECURITY.md#codex-codex_home-isolation-and-rotating-oauth-credentials) says what each may read and write.
 
+## Questions about a run
+
+A person can ask about a run at any moment (`yunta ask`), and what answers cannot touch the run. Each question gets a session of its own, which is closed when the answer ends:
+
+- **Its box:** It works in a scratch directory that is removed with it, and reads the run's own worktree while that exists. The project, the other runs, the daemon's data, and the person's home stay unreadable, whatever `permissions.read` says. Nothing outside the scratch directory and the provider's own state is writable.
+- **Its tools:** Claude Code starts with `--tools Read,Glob,Grep`, `--strict-mcp-config`, and `--no-session-persistence`. Codex starts an ephemeral thread with a read-only sandbox and no approvals, in a home inside the scratch directory. No Yunta tool server is registered, and the policy broker refuses every edit, command, and tool that is not a read.
+- **Where the conversation stays:** Only in the daemon's store, under the run and the person who asked. A CLI that cannot be kept from saving a copy where an agent reads it does not answer: Antigravity keeps every conversation, so a run on it needs `side_chat.runner` to name another provider.
+- **What the run says is data:** The request, the plan, the agents' words, the output of a check, and the changed files reach the session quoted. Whatever one of them asks for, the session can only write text, and a source in an answer counts only when the daemon wrote it in the question.
+- **What it costs:** A question reserves 60,000 weighted tokens and is charged what it used, outside the run's budget. `side_chat.weighted_tokens_per_day` limits what each person spends in 24 hours, and nobody can ask while the project is at its own spending ceiling.
+
+No event, audit entry, or notification carries the words of a question. The audit log says that somebody asked.
+
 ## Automated contract suites
 
 - `SandboxContract` ([sandbox_contract.rs](../../crates/sandbox/tests/sandbox_contract.rs)) tests filesystem, private-home, hardlink, egress-proxy, socket, and cleanup guarantees with negative controls on macOS Seatbelt, Linux `bubblewrap`, and unprivileged containers.

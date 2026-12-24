@@ -3077,18 +3077,34 @@ impl Dispatcher {
                 .map_err(|e| ProtocolError::internal(e.to_string()))??;
                 to_val(thread)
             }
-            "side_chat.get" | "side_chat.ask" | "side_chat.stop" => {
-                let run_id = match method {
-                    "side_chat.get" => parse_params::<SideChatGetParams>(params)?.run_id,
-                    "side_chat.ask" => parse_params::<SideChatAskParams>(params)?.run_id,
-                    _ => parse_params::<RunIdParams>(params)?.run_id,
-                };
-                self.engine_for_run_store_backed_authorized(auth, &run_id, "ask about run")?;
-                Err(ProtocolError::new(
-                    ErrorCode::Unavailable,
-                    Some("side_chat_unavailable"),
-                    "This daemon cannot answer questions about a run yet. `yunta status <run>` shows where it is.",
-                ))
+            "side_chat.get" => {
+                let p: SideChatGetParams = parse_params(params)?;
+                let eng =
+                    self.engine_for_run_store_backed_authorized(auth, &p.run_id, "ask about run")?;
+                let reader = side_chat_reader(auth);
+                to_val(
+                    eng.side_chat(&p.run_id, &reader, p.after.as_deref())
+                        .await?,
+                )
+            }
+            "side_chat.ask" => {
+                let p: SideChatAskParams = parse_params(params)?;
+                let eng =
+                    self.engine_for_run_store_backed_authorized(auth, &p.run_id, "ask about run")?;
+                let reader = side_chat_reader(auth);
+                to_val(
+                    eng.ask_side_chat(&p.run_id, &reader, &p.question, p.about)
+                        .await?,
+                )
+            }
+            "side_chat.stop" => {
+                let p: RunIdParams = parse_params(params)?;
+                let eng =
+                    self.engine_for_run_store_backed_authorized(auth, &p.run_id, "ask about run")?;
+                to_val(
+                    eng.stop_side_chat(&p.run_id, &side_chat_reader(auth))
+                        .await?,
+                )
             }
             "run.receipt" => {
                 let p: RunIdParams = parse_params(params)?;
@@ -9551,6 +9567,23 @@ fn parse_params<T: DeserializeOwned>(val: Value) -> Result<T, ProtocolError> {
     let normalized = if val.is_null() { json!({}) } else { val };
     serde_json::from_value(normalized)
         .map_err(|e| ProtocolError::invalid("invalid_params", format!("invalid parameters: {e}")))
+}
+
+/// Whose side chat a request reads: whoever this daemon authenticated, never somebody the
+/// request names.
+fn side_chat_reader(auth: &AuthContext) -> yunta_engine::side_chat::Reader {
+    use yunta_engine::side_chat::{Person, Reader};
+    Reader {
+        person: if auth.remote {
+            Person::Named(auth.actor_id.trim().to_string())
+        } else {
+            Person::Local
+        },
+        remote: auth.remote,
+        can_ask: auth
+            .role
+            .can_invoke(yunta_protocol::methods::Method::SideChatAsk),
+    }
 }
 
 /// What a client is told right after it subscribes, on Unix sockets and WebSockets alike: the run

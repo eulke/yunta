@@ -150,7 +150,7 @@ pub(crate) fn resolve_runner_chain(
     Ok(expanded)
 }
 
-fn resolve_single_runner(
+pub(crate) fn resolve_single_runner(
     name: &str,
     provider_id: &ProviderId,
     model: Option<String>,

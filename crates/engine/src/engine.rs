@@ -1740,6 +1740,7 @@ pub struct Engine {
     cached_resolved_secrets: Arc<Mutex<VecDeque<String>>>,
     extra_redaction_secrets: Arc<Mutex<Option<ExtraSecretsHook>>>,
     pub(crate) quota_notices: Arc<crate::execution::QuotaNotices>,
+    side_sessions: Arc<crate::side_chat::SideSessions>,
     run_prs: Arc<Mutex<BTreeMap<RunId, u64>>>,
     pub(crate) ended_pull_requests: Arc<EndedPullRequests>,
     run_pushed_shas: Arc<Mutex<BTreeMap<(RunId, String), String>>>,
@@ -1949,6 +1950,7 @@ impl Engine {
             cached_resolved_secrets: Arc::new(Mutex::new(VecDeque::new())),
             extra_redaction_secrets: Arc::new(Mutex::new(None)),
             quota_notices: Arc::default(),
+            side_sessions: Arc::default(),
             run_prs: Arc::new(Mutex::new(BTreeMap::new())),
             ended_pull_requests: Arc::default(),
             run_pushed_shas: Arc::new(Mutex::new(BTreeMap::new())),
@@ -2061,6 +2063,7 @@ impl Engine {
             cached_resolved_secrets: Arc::new(Mutex::new(VecDeque::new())),
             extra_redaction_secrets: Arc::clone(&self.extra_redaction_secrets),
             quota_notices: Arc::clone(&self.quota_notices),
+            side_sessions: Arc::clone(&self.side_sessions),
             run_prs: Arc::clone(&self.run_prs),
             ended_pull_requests: Arc::clone(&self.ended_pull_requests),
             run_pushed_shas: Arc::clone(&self.run_pushed_shas),
@@ -3094,6 +3097,7 @@ impl Engine {
         self.shutting_down
             .store(true, std::sync::atomic::Ordering::Release);
 
+        self.end_own_side_chats().over().await;
         let handles: Vec<LiveSessionHandle> = {
             if let Ok(mut map) = self.live_sessions.lock() {
                 let keys: Vec<SessionId> = map.keys().cloned().collect();
@@ -3348,6 +3352,11 @@ impl Engine {
             })
             .ok()
             .map(|bytes| bytes.as_ref().clone())
+    }
+
+    /// The answers this daemon is giving about its runs.
+    pub(crate) fn side_sessions(&self) -> &Arc<crate::side_chat::SideSessions> {
+        &self.side_sessions
     }
 
     /// Returns the workspace manager owning hermetic Git operations and worktrees.
@@ -11867,6 +11876,7 @@ impl Engine {
                 ),
             ));
         }
+        self.end_side_chats_of(run_id).over().await;
         let worktrees = self.collect_run_worktrees(run_id);
         let bound_branch = state
             .bound_branch
@@ -11941,6 +11951,7 @@ impl Engine {
         // ephemeral environment can be released asynchronously first without holding a MutexGuard.
         let initial_state = self.load_existing_run_state(run_id)?;
         Self::ensure_deletable_status(run_id, initial_state.status, params.force)?;
+        self.end_side_chats_of(run_id).over().await;
         self.terminate_live_sessions_for_run(run_id, &initial_state)
             .await;
         self.release_all_environments_for_run(run_id, "run_deleted", false)
@@ -12351,6 +12362,9 @@ impl Engine {
                 }),
             )
         });
+        for run in &candidates {
+            self.end_side_chats_of(run);
+        }
         let (deleted_runs, _) = self
             .store
             .delete_runs_records_with_public_event(&candidates, false, event_meta)
@@ -12564,6 +12578,10 @@ impl Engine {
         let Ok(parsed) = RunId::parse(run_id) else {
             return Ok(None);
         };
+        // A question about a run spends under an id of its own, which no run has.
+        if self.is_side_ledger(&parsed)? {
+            return Ok(Some(0));
+        }
         let state = self.fold_run_state(&parsed)?;
         if state.last_seq == 0 || !matches!(state.status, RunStatus::Running | RunStatus::Waiting) {
             return Ok(None);

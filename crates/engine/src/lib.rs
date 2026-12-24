@@ -27,6 +27,7 @@
 //! - `refusal`: How an issue that stops a launch refuses a request, with the issue's own code, message and fix.
 //! - `launch_check`: What stops a provider launch, said before one starts by the launch value a session builds: the preflight, `config.check` and `provider.status` report its issues.
 //! - `provider_probe`: `provider.probe`: how one provider would launch on this machine, what its managed settings impose, and the proof of each step, as one typed value.
+//! - `side_chat`: What a person asks about a run on the side, and what answers without touching it.
 //! - `trust`: The daemon's side of the one trust store: the CA bundle a launch or the daemon trusts, and the one constructor of the daemon's HTTP clients.
 //! - `voice`: What agents say and do, joined into rows as a turn runs and read back in pages for `run.voice`.
 //! - `engine`: [`engine::Engine`] orchestrating runs, decisions, notes, forge sync, and recovery.
@@ -52,6 +53,7 @@ mod pull_request;
 pub mod rag;
 mod recent;
 pub mod refusal;
+pub mod side_chat;
 mod target;
 pub mod thread;
 pub mod tools;
