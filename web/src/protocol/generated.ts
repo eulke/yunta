@@ -58,12 +58,6 @@ export const RUN_ONLY_CAP_KINDS = [
   "tokens",
 ] as const satisfies readonly CapKind[];
 
-/** What a person reads as a preflight report's status, by its mode and whether it is ok. */
-export const PREFLIGHT_STATUS = {
-  launch: { ok: "ready to launch", blocked: "blocked" },
-  readiness: { ok: "ready for inputs", blocked: "blocked" },
-} as const satisfies Record<PreflightMode, { ok: string; blocked: string }>;
-
 /** The rule of the error a start is refused with, whose data is the launch preflight report. */
 export const PREFLIGHT_REFUSAL_RULE = "preflight_blocked";
 

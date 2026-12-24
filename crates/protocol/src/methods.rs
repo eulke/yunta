@@ -1156,23 +1156,10 @@ pub enum PreflightMode {
 }
 
 impl PreflightMode {
-    /// Every mode, in declaration order.
-    pub const ALL: &'static [Self] = &[Self::Launch, Self::Readiness];
-
     /// Returns `true` when `self` is [`PreflightMode::Launch`].
     #[must_use]
     pub const fn is_launch(&self) -> bool {
         matches!(self, Self::Launch)
-    }
-
-    /// What a person reads as the status of a report in this mode that is `ok` or blocked.
-    #[must_use]
-    pub const fn status(self, ok: bool) -> &'static str {
-        match (ok, self) {
-            (false, _) => "blocked",
-            (true, Self::Launch) => "ready to launch",
-            (true, Self::Readiness) => "ready for inputs",
-        }
     }
 }
 

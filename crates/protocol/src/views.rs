@@ -1638,7 +1638,11 @@ impl PreflightReport {
     /// What a person reads as the report's status.
     #[must_use]
     pub const fn status(&self) -> &'static str {
-        self.mode.status(self.ok())
+        match (self.ok(), self.mode) {
+            (false, _) => "blocked",
+            (true, PreflightMode::Launch) => "ready to launch",
+            (true, PreflightMode::Readiness) => "ready for inputs",
+        }
     }
 
     /// The issue a refused start is explained and audited by: the first `PolicyDenied`, a
@@ -1833,8 +1837,8 @@ mod tests {
 
     #[test]
     fn a_report_says_its_mode_and_never_reads_without_one() {
-        for mode in PreflightMode::ALL {
-            let sent = report(*mode, &[PreflightIssueKind::BaseRefInvalid]);
+        for mode in [PreflightMode::Launch, PreflightMode::Readiness] {
+            let sent = report(mode, &[PreflightIssueKind::BaseRefInvalid]);
             let wire = serde_json::to_value(&sent).unwrap();
             assert!(wire["mode"].is_string(), "{wire}");
             let read: PreflightReport = serde_json::from_value(wire.clone()).unwrap();
@@ -1915,9 +1919,9 @@ mod tests {
             report(PreflightMode::Readiness, &[]).status(),
             "ready for inputs"
         );
-        for mode in PreflightMode::ALL {
+        for mode in [PreflightMode::Launch, PreflightMode::Readiness] {
             assert_eq!(
-                report(*mode, &[PreflightIssueKind::BaseRefInvalid]).status(),
+                report(mode, &[PreflightIssueKind::BaseRefInvalid]).status(),
                 "blocked"
             );
         }
