@@ -4,6 +4,24 @@ All notable product releases of Yunta are documented here.
 
 ## Unreleased
 
+### One window for each run
+- A run is one thread in the web app, the desktop app and the terminal UI: the request, each step with what its agents said and did, the plan, the checks, the decisions, the changes, and what was delivered. The line under the title says what the run is doing and when it needs you.
+- One box stands under the thread. It writes to the agent at work, answers the open decision, or says what the next run should change. Text on a line of the diff, a task or a choice goes with the answer, and the box shows where each word goes before you sign.
+- A task, a file, a finding and the record of the run open beside the thread. The window replaces the run's tabs, the list of its sessions and the decision's own screen, and every link to a decision opens the run at it.
+- `run.thread` returns the thread in the words every screen shows, `run.plan` the plan with what is known of each proof, and `run.changes` the files and their lines. `yunta read <run-id>` prints the thread, a step with `--step <node>` and the plan with `--plan`. `yunta changes <run-id> [path]` prints the files, or the lines of one. MCP has `run_thread`, `run_plan` and `run_changes`.
+- An agent of a step starts and works while another agent of the same step waits for an answer. Before, its start failed the step.
+
+### What agents say is kept
+- What an agent says and each tool it calls stay with the run, so a screen opened later shows them from the start. `run.voice` and MCP's `run_voice` return them page by page. The secrets the run knows are hidden before they are written, and deleting the run deletes them.
+- The text of a turn is written once a second. A daemon that is killed loses about the last second of it.
+
+### Side chat
+- Ask what a run is doing, why, or what comes next, at any moment and after it ended. The answer reads the run and cites its steps, its files and its decisions. It changes nothing in the run: it adds no event, takes no session of it, and spends none of its budget.
+- The chat belongs to the person who asks. Nobody else who opens the run sees it, and no agent can read it. An answer that would change the run comes as a draft, which you send or drop.
+- The provider the run already uses answers, with a light model, inside Yunta's sandbox and with no network but the provider's. `side_chat.runner` names another runner in a trusted layer, `side_chat.enabled: false` turns it off, and `side_chat.weighted_tokens_per_day` is what a person may spend in 24 hours, 1,000,000 unless set. A question reserves 60,000 of them until its cost is known.
+- Claude Code and Codex answer. Antigravity and the CLIs reached over ACP keep their conversations, so they do not. A machine with `sandbox: external` has no side chat.
+- `yunta ask <run-id> <question>` prints the answer as it grows, and without a question it shows what you asked before. MCP has `side_chat_get`, `side_chat_ask` and `side_chat_stop`.
+
 ### Answering a decision
 - What a person writes with an answer that sends work back reaches the agent that does the work, as the first note it must answer. It is the text of a gate's option with `to`, and of the retry of a failed step, where each task of the step reads it.
 - `decision.resolve` takes `notes`, recorded with the answer in one transaction under the rules of `decision.note`. `yunta decide <run-id> <option> --note PART TEXT` sends them there, so a refused answer leaves no note behind, and MCP's `decision_resolve` takes them too.
@@ -14,6 +32,12 @@ All notable product releases of Yunta are documented here.
 - The gate that shows the changes of such a run and its pull request say `Includes the change of <run>`.
 - A finished run shows what became of its pull request. Reading the run asks the forge again, at most once every `forge.poll`, and `yunta sync <run-id>` asks at once.
 - `follows` replaces `corrects` in `run.start` and in a run's view, where it is `{ run, includes }` and `includes` names the run whose change the new one delivers as well, `run_follows` replaces the event `run_correction_linked`, and `--follows` replaces `--corrects`.
+
+### What you change
+- **Runs from an earlier release:** a run whose log holds a `run_correction_linked` event, or a `pull_request_opened` event without its two branches, opens for inspection and is never driven. Every run of an earlier release that opened a pull request or corrected another one holds such an event. Finish or stop those runs before you upgrade.
+- **Corrections:** pass `--follows` where you passed `--corrects`, and `follows` where a client sent `corrects` to `run.start`.
+- **Protocol version:** `protocol_version` is `4`. Update the daemon and its clients together, because a client that sends an earlier one is refused at `initialize` with `incompatible`.
+- **Stored state:** a store gains the tables that hold what agents say and each person's side chat, and an earlier release does not open it after that. Back it up before you upgrade.
 
 ## 0.2.0
 
