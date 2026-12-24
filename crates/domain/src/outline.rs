@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::check::CheckedWorkflow;
 use crate::document::DocumentKind;
-use crate::event::{DecisionKind, RunOutcome, RunStatus};
+use crate::event::{DecisionKind, DecisionOption, RunOutcome, RunStatus};
 use crate::expr::{collect_refs, ValueEnv};
 use crate::fold::{OpenDecision, RunState};
 use crate::id::{DecisionId, GateId, NodeId, NodePath, RunnerName, Timestamp};
@@ -796,6 +796,43 @@ impl From<&str> for Outlook {
     }
 }
 
+/// Where a run is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Moment {
+    pub stage: Stage,
+    /// In a few words: `Planning`, `The plan is ready for you`, `tests failed`.
+    pub words: String,
+}
+
+impl Moment {
+    fn at(stage: Stage, words: impl Into<String>) -> Self {
+        Self {
+            stage,
+            words: words.into(),
+        }
+    }
+}
+
+/// What a run does, or what it waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Planning,
+    /// Builds a plan, or does any other work.
+    Working,
+    /// A gate shows a plan.
+    PlanGate {
+        /// An answer sends it back to be written again.
+        takes_changes: bool,
+    },
+    /// A gate shows the change.
+    ChangeGate,
+    /// Any other question.
+    Asks,
+    Failed,
+    Stopped,
+    Ended,
+}
+
 /// The plans a step wrote. The state keeps the last document of a step and not the visit that
 /// wrote it, so who reads the log says it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -881,16 +918,16 @@ impl<'a> Progress<'a> {
             .map(|entry| entry.label.as_str())
     }
 
-    /// Where the run is, in a few words: `Planning`, `The plan is ready for you`, `tests failed`.
+    /// Where the run is.
     #[must_use]
-    pub fn moment(&self, reader: &Reader<'_>) -> String {
+    pub fn moment(&self, reader: &Reader<'_>) -> Moment {
         match self.state.status {
             RunStatus::Finished if self.state.outcome == Some(RunOutcome::NoChanges) => {
-                "Finished without changes".to_owned()
+                Moment::at(Stage::Ended, "Finished without changes")
             }
-            RunStatus::Finished => "Delivered".to_owned(),
-            RunStatus::Closed => "Closed".to_owned(),
-            RunStatus::Stopped => "Stopped".to_owned(),
+            RunStatus::Finished => Moment::at(Stage::Ended, "Delivered"),
+            RunStatus::Closed => Moment::at(Stage::Ended, "Closed"),
+            RunStatus::Stopped => Moment::at(Stage::Stopped, "Stopped"),
             RunStatus::Running | RunStatus::Waiting => match self.decision_for(reader) {
                 Some(open) => self.asking(open, reader),
                 None => self.working(reader),
@@ -898,10 +935,11 @@ impl<'a> Progress<'a> {
         }
     }
 
-    fn asking(&self, open: &OpenDecision, reader: &Reader<'_>) -> String {
+    fn asking(&self, open: &OpenDecision, reader: &Reader<'_>) -> Moment {
         let name = step_name(&open.node);
         if open.kind == DecisionKind::Failure {
-            return format!("{} failed", self.red_checks.unwrap_or(&name));
+            let what = self.red_checks.unwrap_or(&name);
+            return Moment::at(Stage::Failed, format!("{what} failed"));
         }
         let whom = if reader.answers.contains(&open.decision) {
             "you"
@@ -917,16 +955,24 @@ impl<'a> Progress<'a> {
                     _ => None,
                 },
             );
+        let sends_back = |option: &DecisionOption| option.offered && option.to.is_some();
         match gate {
-            Some((_, gate)) if shows_changes(gate) => format!("The change is ready for {whom}"),
+            Some((_, gate)) if shows_changes(gate) => {
+                Moment::at(Stage::ChangeGate, format!("The change is ready for {whom}"))
+            }
             Some((plan, gate)) => match Route::of(self.state, plan).plan_shown(gate) {
-                Some(writer) => match self.rounds_of(&beside(&open.node, writer)) {
-                    0 | 1 => format!("The plan is ready for {whom}"),
-                    round => format!("Round {round} is ready for {whom}"),
-                },
-                None => format!("{name} asks {whom}"),
+                Some(writer) => Moment::at(
+                    Stage::PlanGate {
+                        takes_changes: open.menu.iter().any(sends_back),
+                    },
+                    match self.rounds_of(&beside(&open.node, writer)) {
+                        0 | 1 => format!("The plan is ready for {whom}"),
+                        round => format!("Round {round} is ready for {whom}"),
+                    },
+                ),
+                None => Moment::at(Stage::Asks, format!("{name} asks {whom}")),
             },
-            None => format!("{name} asks {whom}"),
+            None => Moment::at(Stage::Asks, format!("{name} asks {whom}")),
         }
     }
 
@@ -936,7 +982,7 @@ impl<'a> Progress<'a> {
 
     /// What the run works on. With several steps at work, a plan goes first and its building
     /// next, whoever started before.
-    fn working(&self, reader: &Reader<'_>) -> String {
+    fn working(&self, reader: &Reader<'_>) -> Moment {
         let mut at_work: Vec<_> = self
             .state
             .nodes
@@ -950,22 +996,26 @@ impl<'a> Progress<'a> {
             let written = self.plans.get(*path).copied().unwrap_or_default();
             let (plans, tasks) = self.does_with_a_plan(path);
             if plans && !written.in_this_visit {
-                return match (written.rounds, reader.wrote_the_note) {
-                    (0, _) => "Planning".to_owned(),
-                    (_, true) => "Planning again with your note".to_owned(),
-                    (_, false) => "Planning again".to_owned(),
+                let words = match (written.rounds, reader.wrote_the_note) {
+                    (0, _) => "Planning",
+                    (_, true) => "Planning again with your note",
+                    (_, false) => "Planning again",
                 };
+                return Moment::at(Stage::Planning, words);
             }
             builds |= tasks;
         }
         if builds {
-            return "Building the plan".to_owned();
+            return Moment::at(Stage::Working, "Building the plan");
         }
-        at_work
+        let step = at_work
             .first()
             .map(|(_, path)| step_name(path))
-            .or_else(|| self.next_step(&Route::of(self.state, self.plan), None))
-            .map_or_else(|| "Working".to_owned(), |step| format!("At {step}"))
+            .or_else(|| self.next_step(&Route::of(self.state, self.plan), None));
+        Moment::at(
+            Stage::Working,
+            step.map_or_else(|| "Working".to_owned(), |step| format!("At {step}")),
+        )
     }
 
     /// Whether the step writes a plan, and whether it builds one. A step that plans for itself
@@ -1595,7 +1645,10 @@ nodes:
 
         fn says_to(&self, reader: &Reader<'_>) -> (String, String) {
             let progress = self.progress();
-            (progress.moment(reader), progress.outlook(reader, None).text)
+            (
+                progress.moment(reader).words,
+                progress.outlook(reader, None).text,
+            )
         }
 
         fn is_answered(&mut self, option: &str) {

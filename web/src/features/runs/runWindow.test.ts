@@ -82,10 +82,9 @@ class Screen {
   private focus: Focus | null = null;
   private opens: Opens | null = null;
 
-  constructor({ at, reader }: ScriptCase) {
+  constructor({ at, role = "approver" }: ScriptCase) {
     this.at = momentCalled(at);
-    const { role, name } = reader ?? { role: "approver", name: "ana" };
-    this.model = new RunWindow(this.at.run.id, { role, name: name ?? null }, "window");
+    this.model = new RunWindow(this.at.run.id, role, "window");
   }
 
   private act(action: Action) {
@@ -845,7 +844,7 @@ describe("the window of a run, by its script", () => {
 describe("what a page keeps of the window over a reload", () => {
   const opened = () => {
     const at = momentCalled("plan_gate");
-    const model = new RunWindow(at.run.id, { role: "approver", name: "ana" }, "window");
+    const model = new RunWindow(at.run.id, "approver", "window");
     model.act({ kind: "open" }, SCRIPT.now);
     model.runRead(at.run, SCRIPT.now);
     model.threadRead(at.thread);

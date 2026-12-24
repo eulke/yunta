@@ -94,26 +94,14 @@ pub struct ScriptCase {
     pub rule: String,
     /// Where the run is when the window opens.
     pub at: String,
-    #[serde(default)]
-    pub reader: ScriptReader,
+    /// What the reader is to the daemon. An approver when a case does not say.
+    #[serde(default = "approver")]
+    pub role: Role,
     pub steps: Vec<Step>,
 }
 
-/// Who looks at the window. An approver called `ana` when a case does not say.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ScriptReader {
-    pub role: Role,
-    pub name: Option<String>,
-}
-
-impl Default for ScriptReader {
-    fn default() -> Self {
-        Self {
-            role: Role::Approver,
-            name: Some("ana".to_string()),
-        }
-    }
+const fn approver() -> Role {
+    Role::Approver
 }
 
 /// One step of a case.

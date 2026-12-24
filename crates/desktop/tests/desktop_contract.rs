@@ -5732,6 +5732,7 @@ fn gpui_steer_rollback_run_delete_resync_and_decision_mark_opened_hold(cx: &mut 
                                 notes: vec![yunta_protocol::views::NoteView {
                                     index: 1,
                                     author: "operator".to_string(),
+                                    mine: true,
                                     part: p.part,
                                     passage: p.passage,
                                     quoted_lines: Vec::new(),

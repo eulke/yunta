@@ -2139,6 +2139,7 @@ export type NoteView = {
   answers?: Array<NoteAnswerView> | undefined;
   author: string;
   index: number;
+  mine?: boolean | undefined;
   part: Part;
   passage?: Passage | null | undefined;
   passage_status?: PartDiffState | null | undefined;
@@ -3654,6 +3655,7 @@ export type ThreadEntryBody = {
   passed: number;
   state: ChecksState;
 } | {
+  caution?: string | null | undefined;
   decision: DecisionId;
   decision_kind: DecisionKind;
   detail: string;

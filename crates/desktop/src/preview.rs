@@ -556,6 +556,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         notes: vec![NoteView {
             index: 1,
             author: "operator".to_string(),
+            mine: true,
             part: Part::Plan,
             passage: Some(Passage { start: 42, end: 43 }),
             quoted_lines: vec![

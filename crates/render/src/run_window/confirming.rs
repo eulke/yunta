@@ -14,7 +14,7 @@ use yunta_protocol::methods::{DecisionGetParams, DecisionResolveParams, RunGrant
 use yunta_protocol::methods::{DecisionResolveResult, PartNote};
 use yunta_protocol::views::{ConfigDriftView, DecisionMenuEntry, DecisionView, NoteDestination};
 
-use super::deciding::{drift_lines, open_major_findings, Place, RETRY_IS_RECORDED};
+use super::deciding::{drift_lines, open_major_findings, Place};
 use super::writing::{key, place_label, with_runner};
 use super::*;
 use crate::plan::{applied_lines, finding_severity_label};
@@ -234,7 +234,7 @@ impl RunWindow {
         let Some(run) = &self.run else {
             return false;
         };
-        let may = |method| self.reader.role.can_invoke(method);
+        let may = |method| self.role.can_invoke(method);
         let ended = run.status.is_final();
         let stopped = run.status == RunStatus::Stopped;
         match act {
@@ -1085,7 +1085,9 @@ fn what_follows(
     let option = entry.option.as_str();
     match (view.kind, option) {
         (DecisionKind::Failure, "retry") if run.status == RunStatus::Stopped => {
-            lines.push(TonedLine::plain(RETRY_IS_RECORDED));
+            lines.push(TonedLine::plain(
+                "Retry records your choice. The run stays stopped until you resume on this commit.",
+            ));
         }
         (DecisionKind::Failure, "retry") => lines.push(TonedLine::plain(format!(
             "Repeats {} on the same commit. It can fail again.",

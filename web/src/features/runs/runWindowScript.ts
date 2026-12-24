@@ -263,8 +263,8 @@ export interface ScriptCase {
   rule: string;
   /** Where the run is when the window opens. */
   at: string;
-  /** An approver called `ana` when a case does not say. */
-  reader?: { role: Role; name?: string | null };
+  /** What the reader is to the daemon. An approver when a case does not say. */
+  role?: Role;
   steps: Step[];
 }
 

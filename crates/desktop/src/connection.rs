@@ -3032,6 +3032,7 @@ impl DaemonConnection {
                     dec.notes.push(yunta_protocol::views::NoteView {
                         index: next_idx,
                         author: "operator".to_string(),
+                        mine: true,
                         part: params.part.clone(),
                         passage: params.passage,
                         quoted_lines: Vec::new(),

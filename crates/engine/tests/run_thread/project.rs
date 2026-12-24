@@ -12,7 +12,7 @@ use yunta_domain::event::{Actor, Surface};
 use yunta_domain::fold::OpenDecision;
 use yunta_domain::id::{OptionId, RunId};
 use yunta_engine::engine::{Admission, Engine};
-use yunta_engine::thread::ThreadReader;
+use yunta_engine::thread::RunReader;
 use yunta_forge::port::{ForgePort, InMemoryForge};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
@@ -329,12 +329,13 @@ impl Project {
 
     /// The run as `name` reads it, who may do everything in it or nothing.
     pub fn read(&self, run: &RunId, name: &str, may: bool) -> RunThread {
-        let reader = ThreadReader {
+        let reader = RunReader {
+            actor: name.to_owned(),
             names: BTreeSet::from([name.to_owned()]),
-            remote: false,
-            answers: &|_| may,
+            answers: may,
             messages: may,
             starts: may,
+            ..RunReader::default()
         };
         self.engine.run_thread(run, &reader).unwrap()
     }
@@ -455,9 +456,13 @@ pub fn line(entry: &ThreadEntry) -> String {
         ThreadEntryBody::Decision {
             question,
             detail,
+            caution,
             state,
             ..
         } => {
+            let look = caution
+                .as_ref()
+                .map_or_else(String::new, |caution| format!(" Look first: {caution}"));
             let state = match state {
                 DecisionState::Open { deadline: None } => "open".to_owned(),
                 DecisionState::Open {
@@ -483,7 +488,7 @@ pub fn line(entry: &ThreadEntry) -> String {
                     format!("{answer}, {by}{text}{notes}")
                 }
             };
-            format!("{question} | {detail} | {state}")
+            format!("{question} | {detail}{look} | {state}")
         }
         ThreadEntryBody::Changes { files, .. } => {
             let files: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();

@@ -99,9 +99,6 @@ export const ARMED_AFTER_MS = 400;
  */
 export const SILENT_AFTER_MS = 5_000;
 
-const RETRY_REPEATS = "Retry runs the same step again on the same commit.";
-const RETRY_IS_RECORDED =
-  "Retry records your choice. The run stays stopped until you resume on this commit.";
 const RETRY_WAITS = "Retry recorded. No new attempt starts until you resume.";
 const DROPPED = "The connection dropped before Yunta answered.";
 /** What a quoted line stands for when the person sends work back with no word of their own. */
@@ -137,16 +134,6 @@ const LEAST_ROLE: { readonly [M in ActMethod]: MethodMap[M]["minRole"] } = {
 
 /** Names one call until its answer comes. */
 export type Ticket = number;
-
-/** Who looks at the window. */
-export interface Reader {
-  readonly role: Role;
-  /**
-   * The name the daemon writes on what this person does. `null` on this machine's own socket,
-   * where the daemon knows nobody by name.
-   */
-  readonly name: string | null;
-}
 
 /** How the screen reaches the daemon. */
 export type Link =
@@ -656,7 +643,7 @@ export interface ChatBox {
 export interface Draft {
   /** Whom it is for, kept with it because the daemon stops listing them when they go. */
   readonly to: AddresseeKind;
-  readonly name: string;
+  readonly addressed: string;
   text: string;
   quote: Quoted | null;
   /** Notes on other places, put aside when the person quoted another one. Nobody else has them. */
@@ -1030,8 +1017,14 @@ function isAQuestion(text: string): boolean {
   return /[?？]\s*$/.test(text);
 }
 
-function draftFor({ to, label }: Addressee): Draft {
-  return { to, name: nameIn(label), text: "", quote: null, aside: [] };
+/** Whom a message is for, on the line under it: `To builder`, `Answer approve-plan`. */
+function addressed({ to, label }: Addressee): string {
+  const agent = to.kind === "session" || to.kind === "next_agent";
+  return agent ? `To ${nameIn(label)}` : label;
+}
+
+function draftFor(to: Addressee): Draft {
+  return { to: to.to, addressed: addressed(to), text: "", quote: null, aside: [] };
 }
 
 function append(draft: Draft, words: string) {
@@ -1273,8 +1266,8 @@ function shownAnswer(question: QuestionItem, words: string): string {
 /** A note on its way to the daemon, or one it did not keep. */
 interface Keeping {
   readonly ticket: Ticket;
-  /** The name of the decision it is for. */
-  readonly to: string;
+  /** The decision it is for, as the line under a message says it: `Answer approve-plan`. */
+  readonly addressed: string;
   readonly place: Quoted;
   readonly text: string;
   refused: string | null;
@@ -1410,34 +1403,10 @@ function mainOption(menu: readonly DecisionMenuEntry[], written: boolean): strin
   return (first(written) ?? first(!written))?.option ?? null;
 }
 
-function recommended(view: DecisionView): TonedLine[] {
-  const advice = view.recommendation;
-  if (!advice) return [];
-  const entry = view.menu.find(({ option }) => option === advice.option);
-  const label = formatOptionLabel(entry ?? { option: advice.option });
-  const reason = advice.reason.trim();
-  return [plain(`${advice.by} recommends ${label}${reason ? `: ${reason}` : ""}`)];
-}
-
 function openMajorFindings(view: DecisionView): readonly FindingView[] {
   return (view.findings ?? []).filter(
     ({ settled, severity }) => !settled && (severity === "major" || severity === "blocking"),
   );
-}
-
-/** How much of what the decision shows deserves a look before the rest. */
-function lookFirst(view: DecisionView): TonedLine[] {
-  const majors = openMajorFindings(view).length;
-  const unproven = (view.plan?.tasks ?? []).filter(
-    (task) => task.unproven != null || task.criteria.length === 0,
-  ).length;
-  const look = [
-    ...(majors ? [`${majors} ${counted(majors, "major finding", "major findings")}`] : []),
-    ...(unproven
-      ? [`${unproven} ${counted(unproven, "task without a proof", "tasks without a proof")}`]
-      : []),
-  ];
-  return look.length > 0 ? [caution(`Look first: ${look.join(" and ")}.`)] : [];
 }
 
 /** What the configuration says that differs from what the run froze, in the engine's words. */
@@ -1447,19 +1416,9 @@ function driftLines(drift: ConfigDriftView | null | undefined): TonedLine[] {
   return [drift.heading, ...(drift.runners ?? []).map(formatRunnerChange), ...kept].map(plain);
 }
 
-/**
- * What a failure's options do, what stopped its launch, and what the configuration says that the
- * run does not have.
- */
-function failureLines(view: DecisionView, run: RunView): TonedLine[] {
-  const offers = (option: string) => view.menu.some((entry) => entry.option === option);
-  return [
-    ...(offers("retry")
-      ? [plain(run.status === "stopped" ? RETRY_IS_RECORDED : RETRY_REPEATS)]
-      : []),
-    ...(view.launch_issues ?? []).map((issue) => bad(`${issue.message} ${issue.fix}`)),
-    ...(offers("rebind") ? driftLines(view.config_drift) : []),
-  ];
+/** What the configuration says that the run does not have, for a failure that can take it. */
+function offeredDrift({ menu, config_drift }: DecisionView): TonedLine[] {
+  return menu.some(({ option }) => option === "rebind") ? driftLines(config_drift) : [];
 }
 
 /**
@@ -1587,7 +1546,7 @@ function whatFollows(
     lines.push(
       plain(
         run.status === "stopped"
-          ? RETRY_IS_RECORDED
+          ? "Retry records your choice. The run stays stopped until you resume on this commit."
           : `Repeats ${view.node} on the same commit. It can fail again.`,
       ),
     );
@@ -1708,7 +1667,7 @@ interface Outgoing {
   /** Whom it was for, by `keyOf`. */
   readonly to: string;
   readonly session: string | null;
-  readonly name: string;
+  readonly addressed: string;
   readonly text: string;
   state: MessageState;
   /** The connection dropped with it on its way, so the thread can still show it. */
@@ -1764,7 +1723,7 @@ export class RunWindow {
    */
   constructor(
     private readonly id: string,
-    private readonly reader: Reader,
+    private readonly role: Role,
     private readonly startsAs: string,
   ) {}
 
@@ -2117,7 +2076,7 @@ export class RunWindow {
   }
 
   private may(method: ActMethod): boolean {
-    return hasMinimumRole(this.reader.role, LEAST_ROLE[method]);
+    return hasMinimumRole(this.role, LEAST_ROLE[method]);
   }
 
   private get entries(): readonly ThreadEntry[] {
@@ -2450,7 +2409,7 @@ export class RunWindow {
       ticket,
       to: keyOf(to.to),
       session,
-      name: nameIn(to.label),
+      addressed: addressed(to),
       text,
       state: { kind: "sending" },
       lost: false,
@@ -2535,11 +2494,11 @@ export class RunWindow {
       if (state.kind === "not_sent") return `Not sent. ${state.reason}`;
       return state.kind === "sending" ? "Sending" : "Accepted by Yunta";
     };
-    return this.outgoing_.map(({ ticket, text, state, name, session, to }) => ({
+    return this.outgoing_.map(({ ticket, text, state, addressed, session, to }) => ({
       ticket,
       text,
       state,
-      says: `To ${name} · ${cameOfIt(state)}`,
+      says: `${addressed} · ${cameOfIt(state)}`,
       sendsAgain: state.kind === "not_sent" && session !== null && listed.has(to),
     }));
   }
@@ -2579,7 +2538,7 @@ export class RunWindow {
         ticket: this.ticket(),
         to: at,
         session: null,
-        name: draft.name,
+        addressed: draft.addressed,
         text,
         state: { kind: "not_sent", reason: reasons[draft.to.kind] },
         lost: false,
@@ -2593,12 +2552,12 @@ export class RunWindow {
    * them. They are messages from here on, and the answer to each still settles it.
    */
   private notesOutlive(decision: string, notes: readonly Keeping[]) {
-    for (const { ticket, to, place, text, refused } of notes) {
+    for (const { ticket, addressed, place, text, refused } of notes) {
       this.outgoing_.push({
         ticket,
         to: keyOf({ kind: "decision", decision }),
         session: null,
-        name: to,
+        addressed,
         text: under(place, text),
         state: refused === null ? { kind: "sending" } : { kind: "not_sent", reason: refused },
         lost: false,
@@ -2747,16 +2706,22 @@ export class RunWindow {
     return desk;
   }
 
-  /** The lines between the question and the options. */
+  /**
+   * The lines between the question and the options: the daemon's, which every client reads in the
+   * thread, then what only somebody about to answer needs.
+   */
   private decisionDetails(run: RunView, decision: string, now: number): TonedLine[] {
     const entry = this.decisionEntry(decision);
-    const lines = entry?.detail ? [plain(entry.detail)] : [];
+    const lines = [
+      ...(entry?.detail ? [plain(entry.detail)] : []),
+      ...(entry?.caution ? [caution(entry.caution)] : []),
+    ];
     const desk = this.desks.get(decision);
     if (!desk) return lines;
     const { view } = desk;
     if (view) {
-      lines.push(...recommended(view), ...desk.answeredLines(), ...lookFirst(view));
-      if (view.kind === "failure") lines.push(...failureLines(view, run));
+      lines.push(...desk.answeredLines());
+      if (view.kind === "failure") lines.push(...offeredDrift(view));
       if (view.kind === "scope" || view.kind === "contest") lines.push(...budgetRisk(view, run));
     } else if (desk.unread) {
       lines.push(bad(`Could not read what it offers. ${desk.unread.fix}`));
@@ -2883,7 +2848,7 @@ export class RunWindow {
     );
     return [
       ...kept.map((note) => {
-        const by = this.isTheReader(note.author) ? null : note.author;
+        const by = note.mine ? null : note.author;
         return noteRow(note, note.text, { kind: "kept", by });
       }),
       ...desk.keeping.map(({ place, text, refused }) =>
@@ -2902,12 +2867,6 @@ export class RunWindow {
     return this.drafts.get(keyOf({ kind: "decision", decision }))?.aside ?? [];
   }
 
-  /** The daemon names nobody on this machine's own socket. */
-  private isTheReader(author: string): boolean {
-    const { name } = this.reader;
-    return name === null ? ["", "local", "person"].includes(author) : author === name;
-  }
-
   private keepNote(): Reaction {
     const decision = this.decisionInTheBox();
     if (this.confirming || this.link.kind !== "online" || !decision) return NOTHING;
@@ -2918,7 +2877,8 @@ export class RunWindow {
     draft.quote = null;
     draft.text = "";
     const ticket = this.ticket();
-    this.desk(decision).keeping.push({ ticket, to: draft.name, place, text, refused: null });
+    const { addressed } = draft;
+    this.desk(decision).keeping.push({ ticket, addressed, place, text, refused: null });
     return all(this.sendNote(ticket, decision, place, text), focus("text"));
   }
 

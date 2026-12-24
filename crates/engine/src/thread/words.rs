@@ -150,9 +150,7 @@ pub(super) fn findings(severities: impl IntoIterator<Item = FindingSeverity>) ->
     for severity in severities {
         *by_severity.entry(severity).or_insert(0_usize) += 1;
     }
-    let grave = [FindingSeverity::Blocking, FindingSeverity::Major]
-        .iter()
-        .any(|severity| by_severity.contains_key(severity));
+    let grave = by_severity.keys().any(|severity| is_grave(*severity));
     let mut counts = by_severity.iter().rev();
     let mut words = if grave {
         counts.next().map_or_else(String::new, |(severity, n)| {
@@ -173,11 +171,14 @@ pub(super) fn findings(severities: impl IntoIterator<Item = FindingSeverity>) ->
     words
 }
 
+/// Whether a finding is reason enough not to go on while it is open.
+pub(super) fn is_grave(severity: FindingSeverity) -> bool {
+    severity >= FindingSeverity::Major
+}
+
 /// `1 minor finding is still open.`, `3 findings are still open, 1 of them major.`
-pub(super) fn open_findings<'a>(
-    severities: impl IntoIterator<Item = &'a FindingSeverity>,
-) -> String {
-    let mut open: Vec<_> = severities.into_iter().copied().collect();
+pub(super) fn open_findings(severities: &[FindingSeverity]) -> String {
+    let mut open = severities.to_vec();
     open.sort_unstable();
     let Some(worst) = open.last().copied() else {
         return String::new();
@@ -273,11 +274,23 @@ fn session_failure(cause: &SessionFailureCause) -> String {
     capitalized(&cause.message())
 }
 
-/// What a person does about it, when the cause knows.
+/// What a person does about it, when the cause knows, after [`failure`] said the first one. A
+/// launch can be refused for several reasons at once, and mending one of them starts nothing.
 pub(super) fn fix(failure: &Failure, remote: bool) -> Option<String> {
     match failure {
-        Failure::Session { cause } => cause.fix(),
-        Failure::LaunchRefused { issues } => issues.first().map(|issue| issue.fix(remote)),
+        Failure::Session { cause } => cause.fix().map(|fix| sentence(&fix)),
+        Failure::LaunchRefused { issues } => {
+            let (first, others) = issues.split_first()?;
+            let others = others
+                .iter()
+                .flat_map(|issue| [issue.message(remote), issue.fix(remote)]);
+            let said = std::iter::once(first.fix(remote)).chain(others);
+            Some(
+                said.map(|said| sentence(&said))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        }
         _ => None,
     }
 }
@@ -465,6 +478,29 @@ mod tests {
         };
         assert!(failure(&refused, 1, false).contains("models.internal"));
         assert!(!failure(&refused, 1, true).contains("models.internal"));
+    }
+
+    #[test]
+    fn a_launch_refused_for_two_reasons_says_how_to_mend_both() {
+        use yunta_domain::launch::{LaunchIssue, NetworkCeilingIssue};
+        let host = |host: &str| LaunchIssue::NetworkCeiling {
+            issue: NetworkCeilingIssue::ProviderHost {
+                host: host.to_owned(),
+            },
+        };
+        let (one, other) = (host("models.one"), host("models.other"));
+        let refused = Failure::LaunchRefused {
+            issues: vec![one.clone(), other.clone()],
+        };
+        assert_eq!(
+            failure(&refused, 1, false),
+            format!("Could not start: {}", one.message(false))
+        );
+        let said = [one.fix(false), other.message(false), other.fix(false)];
+        assert_eq!(
+            fix(&refused, false),
+            Some(said.map(|said| sentence(&said)).join(" "))
+        );
     }
 
     #[test]

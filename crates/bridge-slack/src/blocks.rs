@@ -430,6 +430,7 @@ mod tests {
             notes.push(NoteView {
                 index: idx + 1,
                 author: "alice".to_string(),
+                mine: false,
                 part: part.clone(),
                 passage: None,
                 quoted_lines: Vec::new(),
@@ -543,6 +544,7 @@ mod tests {
             notes.push(NoteView {
                 index: idx + 1,
                 author: "alice".to_string(),
+                mine: false,
                 part: part.clone(),
                 passage: None,
                 quoted_lines: Vec::new(),

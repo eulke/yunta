@@ -464,6 +464,9 @@ pub struct NoteAnswerView {
 pub struct NoteView {
     pub index: usize,
     pub author: String,
+    /// The reader wrote it, whichever of their names it is under.
+    #[serde(default)]
+    pub mine: bool,
     pub part: Part,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passage: Option<Passage>,

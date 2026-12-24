@@ -5,7 +5,8 @@
 //! whoever reads the run or starts the next one has to know whether it merged. That fact belongs
 //! to the forge, so it is never an event of the run. The forge's last answer stays here, in
 //! memory, and [`Engine::get_run`] shows it in place of what the log says. A daemon that restarts
-//! shows what the log says until it asks again.
+//! shows what the log says until it asks again. While the forge does not answer, what it last said
+//! still shows, and [`EndedPullRequests::is_stale`] tells whoever words it.
 //!
 //! [`Engine::sync_run`] asks when a person or a webhook of the forge says so, and before a run
 //! that follows this one starts. [`Engine::follow_pull_request`] asks because somebody reads the
@@ -31,6 +32,8 @@ pub(crate) struct EndedPullRequests(Mutex<BTreeMap<RunId, Asked>>);
 #[derive(Debug)]
 struct Asked {
     at: Timestamp,
+    /// The last question had no answer.
+    unanswered: bool,
     said: Option<Said>,
 }
 
@@ -62,7 +65,29 @@ impl EndedPullRequests {
             state: answer.state,
             merge_commit,
         });
-        by_run.insert(run.clone(), Asked { at, said });
+        let answered = Asked {
+            at,
+            unanswered: false,
+            said,
+        };
+        by_run.insert(run.clone(), answered);
+    }
+
+    /// The forge did not answer about `run`. Returns whether that is news.
+    fn went_unanswered(&self, run: &RunId) -> bool {
+        let Ok(mut by_run) = self.0.lock() else {
+            return false;
+        };
+        by_run
+            .get_mut(run)
+            .is_some_and(|asked| !std::mem::replace(&mut asked.unanswered, true))
+    }
+
+    /// Whether what is known of the pull request of `run` may no longer be so: the forge did not
+    /// answer the last time somebody asked.
+    pub(crate) fn is_stale(&self, run: &RunId) -> bool {
+        let by_run = self.0.lock();
+        by_run.is_ok_and(|by_run| by_run.get(run).is_some_and(|asked| asked.unanswered))
     }
 
     /// Takes the next question about `run`, unless one went out in the last `every` milliseconds:
@@ -78,7 +103,12 @@ impl EndedPullRequests {
                 true
             }
             None => {
-                by_run.insert(run.clone(), Asked { at, said: None });
+                let first = Asked {
+                    at,
+                    unanswered: false,
+                    said: None,
+                };
+                by_run.insert(run.clone(), first);
                 true
             }
         }
@@ -119,9 +149,10 @@ impl Engine {
     ) -> Result<RunView, ProtocolError> {
         let mut view = self.get_run(run)?;
         let known = view.pull_request.clone();
+        let was_stale = self.ended_pull_requests.is_stale(run);
         self.ended_pull_requests.keep(run, self.now(), answer);
         self.ended_pull_requests.show_in(&mut view);
-        if view.pull_request != known {
+        if was_stale || view.pull_request != known {
             self.emit_run_event(run);
         }
         Ok(view)
@@ -147,8 +178,10 @@ impl Engine {
         let engine = Arc::clone(self);
         let run = run.id.clone();
         Some(tokio::spawn(async move {
-            // best-effort: a forge that does not answer leaves what it last said.
-            let _ = engine.sync_run(&run, Actor::engine()).await;
+            let answer = engine.sync_run(&run, Actor::engine()).await;
+            if answer.is_err() && engine.ended_pull_requests.went_unanswered(&run) {
+                engine.emit_run_event(&run);
+            }
         }))
     }
 }

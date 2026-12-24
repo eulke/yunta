@@ -30,7 +30,7 @@ use yunta_domain::fold::{fold, RunState};
 use yunta_domain::grant::{at_cap, granted};
 use yunta_domain::id::{DecisionId, Digest, NodePath, RunId, SessionId, TaskId, Timestamp};
 use yunta_domain::outline::{
-    gate_question, step_name, stops, PlansWritten, Progress, PullRequestNews, Reader,
+    self, gate_question, step_name, stops, PlansWritten, Progress, PullRequestNews, Reader,
     RouteStopKind, RouteStopMark,
 };
 use yunta_domain::scheduler::{
@@ -58,7 +58,7 @@ mod words;
 use decision::{About, Answer, Asked};
 use plan::{Building, Stage, TaskWork, Written};
 pub(crate) use service::KeptThreads;
-pub use service::ThreadReader;
+pub use service::RunReader;
 use step::{End, Share, Work};
 use words::{capitalized, Reads};
 
@@ -181,6 +181,8 @@ pub(crate) struct ReaderNow<'a> {
 #[derive(Default)]
 pub(crate) struct Around {
     pub(crate) pull_request: Option<PullRequestView>,
+    /// The forge did not answer the last time, so the pull request may have moved on.
+    pub(crate) forge_is_silent: bool,
     /// The runs that follow it.
     pub(crate) followed_by: Vec<RunId>,
     /// The run it follows is no longer there.
@@ -231,8 +233,13 @@ impl Told {
         self.project_base.as_deref()
     }
 
-    /// The thread as one person reads it.
-    pub(crate) fn to(&self, run: &RunId, reader: &ReaderNow<'_>, around: Around) -> RunThread {
+    /// The thread as one person reads it, and the stage its moment is of.
+    pub(crate) fn to(
+        &self,
+        run: &RunId,
+        reader: &ReaderNow<'_>,
+        around: Around,
+    ) -> (RunThread, outline::Stage) {
         let progress = Progress {
             state: &self.state,
             plan: &self.plan,
@@ -247,16 +254,18 @@ impl Told {
         let news = around.pull_request.as_ref().map(|known| PullRequestNews {
             number: known.number,
             state: &known.state,
-            stale: false,
+            stale: around.forge_is_silent,
         });
-        RunThread {
+        let moment = progress.moment(&whom);
+        let thread = RunThread {
             run: run.clone(),
             revision: self.state.last_seq,
             outlook: progress.outlook(&whom, news),
-            moment: progress.moment(&whom),
+            moment: moment.words,
             entries: self.entries(reader, &around),
             addressees: self.addressees(reader, &around),
-        }
+        };
+        (thread, moment.stage)
     }
 
     fn entries(&self, reader: &ReaderNow<'_>, around: &Around) -> Vec<ThreadEntry> {
@@ -1225,6 +1234,9 @@ impl<'a> Teller<'a> {
         };
         let seq = event.seq.get();
         let step = step_name(node);
+        let asker = parked_session
+            .as_ref()
+            .map(|session| self.who_asks(session));
         let mut recommender = None;
         let about = match decision_kind {
             DecisionKind::Gate => {
@@ -1267,9 +1279,7 @@ impl<'a> Teller<'a> {
                 }
             }
             DecisionKind::JudgeChange => {
-                let who = parked_session
-                    .as_ref()
-                    .map_or_else(|| step.clone(), |session| self.who_asks(session));
+                let who = asker.as_deref().unwrap_or(&step);
                 let files = menu.iter().find_map(|option| {
                     option
                         .label
@@ -1279,8 +1289,9 @@ impl<'a> Teller<'a> {
                     parked_session.as_ref(),
                     "Asked to change what judges its work".to_owned(),
                 );
+                let question = format!("Let {who} change what judges its work?");
                 About::Asks {
-                    question: format!("Let {who} change what judges its work?"),
+                    question,
                     detail: files.unwrap_or_default().to_owned(),
                 }
             }
@@ -1312,6 +1323,7 @@ impl<'a> Teller<'a> {
             decision: decision.clone(),
             kind: *decision_kind,
             node: node.clone(),
+            asker,
             menu: menu.clone(),
             about,
             recommender,
@@ -1341,14 +1353,8 @@ impl<'a> Teller<'a> {
             gate.is_some_and(|gate| gate.shows.iter().any(|read| read.kind == *kind))
         };
         let changes = shows(&ReadKind::Changes);
-        let mut besides = Vec::new();
-        if shows(&ReadKind::Findings) {
-            besides.push(words::open_findings(self.state.open_findings.values()));
-        }
-        if changes {
-            besides.extend(self.includes.as_deref().map(words::sentence));
-        }
-        besides.retain(|said| !said.is_empty());
+        let findings = shows(&ReadKind::Findings);
+        let findings = findings.then(|| self.state.open_findings.values().copied());
         let adviser = gate
             .and_then(|gate| gate.recommended_by.as_ref())
             .map(|(_, step)| beside(node, step));
@@ -1377,7 +1383,8 @@ impl<'a> Teller<'a> {
                 plan: self.plan_shown(node),
                 changes,
                 recommended,
-                besides: besides.join(" "),
+                findings: findings.into_iter().flatten().collect(),
+                includes: self.includes.clone().filter(|_| changes),
             },
             by,
         )

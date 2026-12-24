@@ -28,8 +28,8 @@
 //! - `brief`: The page about the run, and the files beside it.
 //! - `prompt`: How to answer, and the message a question is sent in.
 //! - `references`: What an answer can cite, and its words with the markers read out of them.
-//! - `entries`: The ids and labels of what is cited.
-//! - `moment`: Where the run is, and what is worth asking there.
+//! - `rows`: The rows of the run's thread an answer can take its reader to.
+//! - `suggestions`: What is worth asking where the run is.
 //! - `spending`: What a question reserves, and a person's day.
 //! - `places`: The directories a text names, taken out of it.
 //!
@@ -40,20 +40,22 @@ mod answerer;
 mod answering;
 mod brief;
 mod chat;
-mod entries;
 mod exchange;
 mod gather;
 mod in_flight;
-mod moment;
 mod places;
 mod prompt;
 mod references;
+mod rows;
 mod scratch;
 mod session;
 mod spending;
+mod suggestions;
 
 use yunta_domain::id::RunId;
 use yunta_store::side_chat::SideChatKey;
+
+use crate::thread::RunReader;
 
 pub(crate) use in_flight::SideSessions;
 
@@ -65,8 +67,8 @@ const LOST_AFTER_MS: i64 = 120_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reader {
     pub person: Person,
-    /// Reads from another machine, so sees nothing of the daemon's.
-    pub remote: bool,
+    /// Who they are to the run, so that the chat says where it is in the words of its thread.
+    pub of_run: RunReader,
     /// Can act on the run, which asking takes: it spends.
     pub can_ask: bool,
 }

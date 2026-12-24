@@ -5,22 +5,25 @@
 //! answer, because whoever asks may be allowed to see less than the person who started the run.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use yunta_domain::document::DocumentKind;
 use yunta_domain::event::{Event, EventBody, Failure, RunStatus};
 use yunta_domain::fold::{fold, RunState};
-use yunta_domain::id::{DecisionId, Digest, NodePath, RunId, SessionId};
+use yunta_domain::id::{Digest, NodePath, RunId, SessionId};
+use yunta_domain::outline::Stage;
 use yunta_domain::workflow::{Node, NodeKind, PermissionsMode};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::RunVoiceParams;
-use yunta_protocol::views::{DecisionView, RunView, SessionView, VoiceMessage};
+use yunta_protocol::thread::RunThread;
+use yunta_protocol::views::{RunView, SessionView, VoiceMessage};
 use yunta_store::traits::EventStore as _;
 
 use super::brief::{step_times, RunRecord, StandingPlan, StepWords};
-use super::moment::Moment;
 use crate::changes::Unread;
 use crate::engine::{store_error_to_protocol, Engine};
 use crate::notes::AnswerDraft;
+use crate::thread::RunReader;
 
 /// The last 20 finished runs of a workflow: enough for a median, and recent enough to be of the
 /// project as it is.
@@ -36,39 +39,38 @@ const KEPT_MESSAGES: usize = 400;
 pub(super) struct Whereabouts {
     pub(super) view: RunView,
     pub(super) events: Vec<Event>,
-    pub(super) moment: Moment,
+    pub(super) thread: RunThread,
+    pub(super) stage: Stage,
 }
 
 impl Engine {
-    /// Where `run` is, for a reader who may be `remote`.
+    /// Where `run` is, as `reader` reads it.
     pub(super) fn whereabouts(
-        &self,
+        self: &Arc<Self>,
         run: &RunId,
-        remote: bool,
+        reader: &RunReader,
     ) -> Result<Whereabouts, ProtocolError> {
-        let view = self.get_run(run)?;
-        let events = self.events_for_run(run)?;
-        let waits_on = view.decisions.iter().find(|decision| decision.open);
-        let open = waits_on
-            .map(|decision| self.decision_of(run, &decision.id, remote))
-            .transpose()?;
-        let moment = Moment::of(&view, open.as_ref(), &|path| {
-            self.step_of(run, &events, path)
-        });
+        let (thread, stage) = self.thread_at_its_stage(run, reader)?;
         Ok(Whereabouts {
-            view,
-            events,
-            moment,
+            view: self.get_run(run)?,
+            events: self.events_for_run(run)?,
+            thread,
+            stage,
         })
     }
 
-    /// Everything a question about `run` may be answered from.
-    pub(super) fn run_record(&self, run: &RunId, remote: bool) -> Result<RunRecord, ProtocolError> {
+    /// Everything a question of `reader` about `run` may be answered from.
+    pub(super) fn run_record(
+        self: &Arc<Self>,
+        run: &RunId,
+        reader: &RunReader,
+    ) -> Result<RunRecord, ProtocolError> {
         let Whereabouts {
             view,
             events,
-            moment,
-        } = self.whereabouts(run, remote)?;
+            thread,
+            ..
+        } = self.whereabouts(run, reader)?;
         let state = events.iter().fold(RunState::default(), fold);
         let change = match self.run_diff(run, &state, &events) {
             Ok(files) => Ok(files),
@@ -78,7 +80,10 @@ impl Engine {
         let decisions = view
             .decisions
             .iter()
-            .map(|decision| self.decision_of(run, &decision.id, remote))
+            .map(|decision| {
+                let draft = AnswerDraft::default();
+                self.get_decision_for_reader(run, &decision.id, &draft, reader.remote)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let said = view
             .sessions
@@ -94,19 +99,10 @@ impl Engine {
             decisions,
             said,
             change,
-            moment,
+            thread,
             view,
             events,
         })
-    }
-
-    fn decision_of(
-        &self,
-        run: &RunId,
-        decision: &DecisionId,
-        remote: bool,
-    ) -> Result<DecisionView, ProtocolError> {
-        self.get_decision_for_reader(run, decision, &AnswerDraft::default(), remote)
     }
 
     fn step_of(&self, run: &RunId, events: &[Event], path: &NodePath) -> Option<Node> {

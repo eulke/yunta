@@ -18,6 +18,7 @@ mod unix_side_chat {
     use yunta_domain::launch::SandboxBackend;
     use yunta_engine::engine::Engine;
     use yunta_engine::side_chat::{Person, Reader};
+    use yunta_engine::thread::RunReader;
     use yunta_forge::port::InMemoryForge;
     use yunta_protocol::methods::RunRequest;
     use yunta_protocol::side_chat::{ExchangeState, SideChatExchange};
@@ -181,7 +182,7 @@ mod unix_side_chat {
     async fn ask(engine: &Arc<Engine>, run: &yunta_domain::id::RunId) -> SideChatExchange {
         let me = Reader {
             person: Person::Local,
-            remote: false,
+            of_run: RunReader::default(),
             can_ask: true,
         };
         let mut chat = engine.ask_side_chat(run, &me, ASKED, None).await.unwrap();

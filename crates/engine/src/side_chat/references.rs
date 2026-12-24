@@ -10,6 +10,7 @@
 //! edits the words as they arrive, which shows half a marker when one is cut in two.
 
 use serde::{Deserialize, Serialize};
+use yunta_domain::id::TaskId;
 use yunta_protocol::side_chat::{ReferenceTarget, RunReference};
 
 /// What opens and closes the words a person could send to the run.
@@ -279,6 +280,18 @@ impl<'a> Reading<'a> {
 /// The marker of the thing at `place` among those handed out.
 fn marker(place: usize) -> String {
     format!("[[r{}]]", place + 1)
+}
+
+pub(super) fn task_label(task: &TaskId) -> String {
+    format!("plan/{task}")
+}
+
+pub(super) fn choice_label(choice: &TaskId) -> String {
+    format!("choice/{choice}")
+}
+
+pub(super) fn line_label(path: &str, line: usize) -> String {
+    format!("{path}:{line}")
 }
 
 fn split_names(inside: &str) -> impl Iterator<Item = &str> {

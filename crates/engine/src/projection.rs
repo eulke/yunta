@@ -2784,6 +2784,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             NoteView {
                 index: idx + 1,
                 author: k.author.clone(),
+                mine: false,
                 part: k.part.clone(),
                 passage: k.passage,
                 quoted_lines,
@@ -2944,6 +2945,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                     NoteView {
                         index: idx + 1,
                         author: k.author.clone(),
+                        mine: false,
                         part: k.part.clone(),
                         passage: k.passage,
                         quoted_lines: old_lines,

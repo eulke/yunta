@@ -88,15 +88,6 @@ pub const RESUME_FROM_CHECKPOINT: &str = "Resume from checkpoint";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ticket(u64);
 
-/// Who looks at the window.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Reader {
-    pub role: Role,
-    /// The name the daemon writes on what this person does. `None` on this machine's own socket,
-    /// where the daemon knows nobody by name.
-    pub name: Option<String>,
-}
-
 /// How the screen reaches the daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Link {
@@ -400,7 +391,7 @@ impl Reading {
 #[derive(Debug, Clone)]
 pub struct RunWindow {
     id: RunId,
-    reader: Reader,
+    role: Role,
     link: Link,
     /// On screen. A hidden window asks for nothing and waits for nothing.
     open: bool,
@@ -437,10 +428,10 @@ impl RunWindow {
     /// The window of `run`, with nothing read. Every start it sends is named after `starts_as`,
     /// which no other window uses.
     #[must_use]
-    pub fn new(run: RunId, reader: Reader, starts_as: String) -> Self {
+    pub fn new(run: RunId, role: Role, starts_as: String) -> Self {
         Self {
             id: run,
-            reader,
+            role,
             link: Link::Online,
             open: false,
             run: None,
@@ -463,6 +454,18 @@ impl RunWindow {
             chat: asking::SideChatPane::default(),
             tickets: 0,
         }
+    }
+
+    /// What the reader is to the daemon, as the window last heard.
+    #[must_use]
+    pub const fn role(&self) -> Role {
+        self.role
+    }
+
+    /// The reader may do something else than before: their role changed, or the grant on the
+    /// project of the run. What they wrote stays, and the window offers what they may do now.
+    pub const fn read_as(&mut self, role: Role) {
+        self.role = role;
     }
 
     // What the person does.
@@ -711,7 +714,7 @@ impl RunWindow {
         let Some(run) = &self.run else {
             return Vec::new();
         };
-        let may = |method| self.reader.role.can_invoke(method);
+        let may = |method| self.role.can_invoke(method);
         let acts = [
             (
                 MenuAct::RefreshPullRequest,

@@ -10,9 +10,10 @@ All notable product releases of Yunta are documented here.
 - `decision.get` takes the text and the notes about to be sent and says where each would go under every option. `yunta decide` and the preview of `decision_resolve` print it.
 
 ### Following an earlier run
-- `yunta run <workflow> --follows <run-id>` starts the next request after a run that finished, as well as the correction of one that stopped. A run that follows a finished one starts from the change that run delivered, unless the project's base branch has it or the request names a base, and delivers both. MCP's `run_start` and `run_preflight` take `follows` too, and the report says where the run would start.
+- `yunta run <workflow> --follows <run-id>` starts the next request after a run that finished, as well as the correction of one that stopped. A run that follows a finished one starts from the change that run delivered, unless the project's base branch has it or the request names a base, and delivers both. A run that stopped or changed nothing passes on the change it started from. A change that merged on the remote counts too: Yunta fetches the remote's branch and starts there, and the person's own branch stays where it is. MCP's `run_start` and `run_preflight` take `follows` too, and the report says where the run would start.
 - The gate that shows the changes of such a run and its pull request say `Includes the change of <run>`.
-- `follows` replaces `corrects` in `run.start` and in a run's view, where it is `{ run, continues }`, `run_follows` replaces the event `run_correction_linked`, and `--follows` replaces `--corrects`.
+- A finished run shows what became of its pull request. Reading the run asks the forge again, at most once every `forge.poll`, and `yunta sync <run-id>` asks at once.
+- `follows` replaces `corrects` in `run.start` and in a run's view, where it is `{ run, includes }` and `includes` names the run whose change the new one delivers as well, `run_follows` replaces the event `run_correction_linked`, and `--follows` replaces `--corrects`.
 
 ## 0.2.0
 

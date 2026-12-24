@@ -252,6 +252,7 @@ fn verifies_total() {
             NoteView {
                 index: 1,
                 author: "person".into(),
+                mine: true,
                 part: Part::Change {
                     task: task_id.clone(),
                     path: "crates/cli/src/pack.rs".into(),
@@ -266,6 +267,7 @@ fn verifies_total() {
             NoteView {
                 index: 2,
                 author: "person".into(),
+                mine: true,
                 part: Part::ProofFile {
                     task: task_id,
                     path: "tests/pack_proof.rs".into(),

@@ -4136,6 +4136,11 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "mine": {
+                "default": false,
+                "description": "The reader wrote it, whichever of their names it is under.",
+                "type": "boolean"
+              },
               "part": {
                 "$ref": "#/$defs/Part"
               },
@@ -5847,6 +5852,11 @@
                 "format": "uint",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "mine": {
+                "default": false,
+                "description": "The reader wrote it, whichever of their names it is under.",
+                "type": "boolean"
               },
               "part": {
                 "$ref": "#/$defs/Part"
@@ -7573,6 +7583,11 @@
                 "format": "uint",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "mine": {
+                "default": false,
+                "description": "The reader wrote it, whichever of their names it is under.",
+                "type": "boolean"
               },
               "part": {
                 "$ref": "#/$defs/Part"
@@ -9336,6 +9351,11 @@
                 "format": "uint",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "mine": {
+                "default": false,
+                "description": "The reader wrote it, whichever of their names it is under.",
+                "type": "boolean"
               },
               "part": {
                 "$ref": "#/$defs/Part"
@@ -11103,6 +11123,11 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "mine": {
+                "default": false,
+                "description": "The reader wrote it, whichever of their names it is under.",
+                "type": "boolean"
+              },
               "part": {
                 "$ref": "#/$defs/Part"
               },
@@ -12844,6 +12869,11 @@
                 "format": "uint",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "mine": {
+                "default": false,
+                "description": "The reader wrote it, whichever of their names it is under.",
+                "type": "boolean"
               },
               "part": {
                 "$ref": "#/$defs/Part"
@@ -14830,6 +14860,11 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "mine": {
+                "default": false,
+                "description": "The reader wrote it, whichever of their names it is under.",
+                "type": "boolean"
+              },
               "part": {
                 "$ref": "#/$defs/Part"
               },
@@ -16558,6 +16593,11 @@
                 "format": "uint",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "mine": {
+                "default": false,
+                "description": "The reader wrote it, whichever of their names it is under.",
+                "type": "boolean"
               },
               "part": {
                 "$ref": "#/$defs/Part"
@@ -26825,6 +26865,13 @@
               {
                 "description": "A decision of the run: what it asks, and what came of it.",
                 "properties": {
+                  "caution": {
+                    "description": "What deserves a look before an answer: `1 task has no proof.` Absent when nothing does.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "decision": {
                     "$ref": "#/$defs/DecisionId"
                   },
@@ -28978,6 +29025,11 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "mine": {
+                "default": false,
+                "description": "The reader wrote it, whichever of their names it is under.",
+                "type": "boolean"
+              },
               "part": {
                 "$ref": "#/$defs/Part"
               },
@@ -30870,6 +30922,11 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "mine": {
+                "default": false,
+                "description": "The reader wrote it, whichever of their names it is under.",
+                "type": "boolean"
+              },
               "part": {
                 "$ref": "#/$defs/Part"
               },
@@ -32716,6 +32773,11 @@
                 "format": "uint",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "mine": {
+                "default": false,
+                "description": "The reader wrote it, whichever of their names it is under.",
+                "type": "boolean"
               },
               "part": {
                 "$ref": "#/$defs/Part"
@@ -60384,6 +60446,11 @@
                 "format": "uint",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "mine": {
+                "default": false,
+                "description": "The reader wrote it, whichever of their names it is under.",
+                "type": "boolean"
               },
               "part": {
                 "$ref": "#/$defs/Part"

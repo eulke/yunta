@@ -15,17 +15,16 @@ use yunta_domain::event::{
     CriterionJudgment, CriterionVerdict, DecisionKind, Event, EventBody, Failure, StopReason,
 };
 use yunta_domain::id::{DecisionId, Digest, NodePath, SessionId, TaskId, Timestamp};
-use yunta_domain::outline::{RouteStop, RouteStopKind, RouteStopMark};
+use yunta_domain::outline::{step_name, RouteStop, RouteStopKind, RouteStopMark};
 use yunta_protocol::side_chat::ReferenceTarget;
-use yunta_protocol::thread::RunPlan;
+use yunta_protocol::thread::{RunPlan, RunThread, ThreadEntry, ThreadEntryBody};
 use yunta_protocol::views::{
     BaseCriterionView, DecisionMenuEntry, DecisionView, RunView, SessionView, VoiceMessage,
 };
 use yunta_workspace::diff::{DiffLine, FileDiff};
 
-use super::entries;
-use super::moment::Moment;
-use super::references::References;
+use super::references::{choice_label, line_label, task_label, References};
+use super::rows::Rows;
 
 /// 40 lines: the end of an output, where a failure says why. The whole of it is a file beside
 /// the page.
@@ -63,7 +62,8 @@ const SHORT_COMMIT: usize = 7;
 pub(super) struct RunRecord {
     pub(super) view: RunView,
     pub(super) events: Vec<Event>,
-    pub(super) moment: Moment,
+    /// The run as whoever asks sees it on their screen.
+    pub(super) thread: RunThread,
     pub(super) now: Timestamp,
     /// What each step does, in the engine's words and then in its author's.
     pub(super) steps: BTreeMap<NodePath, StepWords>,
@@ -117,6 +117,7 @@ impl Brief {
     pub(super) fn of(record: &RunRecord) -> Self {
         let mut writer = Writer {
             record,
+            rows: Rows::of(&record.thread),
             page: String::new(),
             desk: Vec::new(),
             references: References::default(),
@@ -293,6 +294,7 @@ pub(super) fn step_times(events: &[Event]) -> BTreeMap<NodePath, Vec<VisitTime>>
 
 struct Writer<'a> {
     record: &'a RunRecord,
+    rows: Rows<'a>,
     page: String,
     desk: Vec<DeskFile>,
     references: References,
@@ -325,13 +327,29 @@ impl Writer<'_> {
         shown
     }
 
-    fn entry(&mut self, label: impl Into<String>, id: impl Into<String>) -> String {
-        self.references
-            .mark(label, ReferenceTarget::Entry { id: id.into() })
+    /// The marker of a row of the thread. What has no row is in the record.
+    fn mark(&mut self, label: impl Into<String>, row: Option<&ThreadEntry>) -> String {
+        match row {
+            Some(row) => {
+                let id = row.id.clone();
+                self.references.mark(label, ReferenceTarget::Entry { id })
+            }
+            None => self.record_mark(),
+        }
     }
 
     fn step_mark(&mut self, node: &NodePath, visit: u32) -> String {
-        self.entry(entries::step_label(node), entries::step(node, visit, None))
+        self.mark(step_name(node), self.rows.visit(node, visit))
+    }
+
+    fn task_mark(&mut self, plan: &Digest, task: &TaskId) -> String {
+        self.references.mark(
+            task_label(task),
+            ReferenceTarget::Task {
+                document: plan.clone(),
+                task: task.clone(),
+            },
+        )
     }
 
     fn record_mark(&mut self) -> String {
@@ -357,19 +375,19 @@ impl Writer<'_> {
                 |at| format!("Started {}", self.ago(at))
             ),
         ));
-        let words = self.record.moment.words.clone();
-        self.line(&format!("At this moment: {words}."));
+        let thread = &self.record.thread;
+        let due = thread.outlook.at.map_or_else(String::new, |at| {
+            format!(" in {}", span(since(self.record.now, at)))
+        });
+        self.line(&format!(
+            "At this moment, as this person reads it: {}. {}{due}.",
+            thread.moment, thread.outlook.text
+        ));
         let doing: Vec<String> = view
             .sessions
             .iter()
             .filter(|session| session.active)
-            .map(|session| {
-                format!(
-                    "{} works on `{}`",
-                    session.runner,
-                    entries::step_label(&session.node)
-                )
-            })
+            .map(|session| format!("{} works on `{}`", session.runner, step_name(&session.node)))
             .collect();
         if view.decisions.iter().any(|decision| decision.open) {
             self.line("It waits for a person. Nothing goes on until somebody answers.");
@@ -380,18 +398,22 @@ impl Writer<'_> {
             self.line(&stop_words(reason));
         }
         if let Some(follows) = &view.follows {
-            let start = if follows.continues {
-                "It starts from the change that one delivered, so both changes ship together."
-            } else {
-                "It starts from the project's base, without the change of that one."
-            };
+            let start = follows.includes.as_ref().map_or_else(
+                || "It starts from the project's base and ships only its own change.".to_string(),
+                |run| {
+                    format!(
+                        "It starts from the change of run {}, so that change ships with its own.",
+                        run.short_id()
+                    )
+                },
+            );
             self.line(&format!(
                 "It follows run {}. {start}",
                 follows.run.short_id()
             ));
         }
         if let Some(pull_request) = &view.pull_request {
-            let outcome = self.entry("pull request", entries::OUTCOME);
+            let outcome = self.mark("pull request", self.rows.outcome());
             self.line(&format!(
                 "Pull request #{} is {}, from {} to {}. {outcome}",
                 pull_request.number,
@@ -409,7 +431,7 @@ impl Writer<'_> {
 
     fn request(&mut self) {
         self.heading("What was asked");
-        let mark = self.entry("request", entries::REQUEST);
+        let mark = self.mark("request", self.rows.request());
         match &self.record.view.request {
             Some(request) => self.line(&format!("{} {mark}", quoted(&cut(request, LONG_TEXT)))),
             None => self.line(&format!(
@@ -431,7 +453,7 @@ impl Writer<'_> {
             .nodes
             .iter()
             .filter(|node| !node.in_walk && node.visits == 0)
-            .map(|node| format!("`{}`", entries::step_label(&node.path)))
+            .map(|node| format!("`{}`", step_name(&node.path)))
             .collect();
         if !left_out.is_empty() {
             self.line(&format!(
@@ -463,7 +485,7 @@ impl Writer<'_> {
         let Some(node) = &stop.node else {
             return format!("- {}: {state}.", quoted(&stop.label));
         };
-        let mut line = format!("- `{}` ({kind}): {state}.", entries::step_label(node));
+        let mut line = format!("- `{}` ({kind}): {state}.", step_name(node));
         if let Some(words) = record.steps.get(node) {
             line.push_str(&format!(" {}.", words.does));
             for theirs in [&words.runs, &words.described].into_iter().flatten() {
@@ -511,7 +533,7 @@ impl Writer<'_> {
         };
         self.heading("The plan");
         let plan = &standing.plan.plan;
-        let mark = self.entry("plan", entries::plan(&standing.node, standing.round));
+        let mark = self.mark("plan", self.rows.plan(&standing.document));
         let round = if standing.round > 1 {
             format!(" This is round {}.", standing.round)
         } else {
@@ -519,7 +541,7 @@ impl Writer<'_> {
         };
         self.line(&format!(
             "Written by `{}`: {} and {}.{round} {mark}",
-            entries::step_label(&standing.node),
+            step_name(&standing.node),
             counted(plan.tasks.len(), "task"),
             counted(plan.choices.len(), "choice"),
         ));
@@ -553,7 +575,7 @@ impl Writer<'_> {
 
     fn choice(&mut self, document: &Digest, choice: &PlanChoice) {
         let mark = self.references.mark(
-            entries::choice_label(&choice.id),
+            choice_label(&choice.id),
             ReferenceTarget::Choice {
                 document: document.clone(),
                 choice: choice.id.clone(),
@@ -574,13 +596,7 @@ impl Writer<'_> {
 
     fn task(&mut self, standing: &StandingPlan, task: &TaskItem) {
         let record = self.record;
-        let mark = self.references.mark(
-            entries::task_label(&task.id),
-            ReferenceTarget::Task {
-                document: standing.document.clone(),
-                task: task.id.clone(),
-            },
-        );
+        let mark = self.task_mark(&standing.document, &task.id);
         let state = record
             .view
             .tasks
@@ -662,19 +678,12 @@ impl Writer<'_> {
 
     fn worker(&mut self, place: usize, session: &SessionView) {
         let record = self.record;
-        let role = session
-            .accounting
-            .as_ref()
-            .and_then(|accounting| accounting.review_role.as_deref());
         let task = session
             .accounting
             .as_ref()
             .and_then(|accounting| accounting.task.as_deref());
-        let label = entries::step_label(&session.node);
-        let mark = self.entry(
-            role.map_or_else(|| label.clone(), |role| format!("{label} · {role}")),
-            entries::step(&session.node, session.visit, role),
-        );
+        let label = step_name(&session.node);
+        let mark = self.worker_mark(session, task);
         let state = if session.active {
             "at work"
         } else if session.parked {
@@ -724,6 +733,26 @@ impl Writer<'_> {
         self.line(&format!("  Everything it said and did: {shown}."));
     }
 
+    /// The row an agent works in, or the task it built once that one shows only in its plan.
+    fn worker_mark(&mut self, session: &SessionView, task: Option<&str>) -> String {
+        if let Some(row) = self.rows.session(&session.id) {
+            let label = match &row.body {
+                ThreadEntryBody::Step { label, .. } => label.clone(),
+                _ => step_name(&session.node),
+            };
+            return self.mark(label, Some(row));
+        }
+        let built = self.record.plan.as_ref().and_then(|standing| {
+            let tasks = &standing.plan.plan.tasks;
+            let built = tasks.iter().find(|known| Some(known.id.as_str()) == task)?;
+            Some((&standing.document, &built.id))
+        });
+        match built {
+            Some((plan, task)) => self.task_mark(plan, task),
+            None => self.record_mark(),
+        }
+    }
+
     fn said_line(&self, message: &VoiceMessage) -> String {
         let when = self.ago(message.at);
         let Some(tool) = message.tool_call.as_deref() else {
@@ -771,9 +800,10 @@ impl Writer<'_> {
     }
 
     fn decision(&mut self, decision: &DecisionView) {
-        let label = entries::step_label(&decision.node);
+        let label = step_name(&decision.node);
         let what = decision_words(decision.kind);
-        let mark = self.entry(format!("{label} decision"), entries::decision(&decision.id));
+        let row = self.rows.decision(&decision.id);
+        let mark = self.mark(format!("{label} decision"), row);
         let answer = answer_of(&self.record.events, &decision.id);
         let state = match (&decision.resolved_option, answer) {
             (Some(option), Some((how, at))) => format!(
@@ -809,6 +839,18 @@ impl Writer<'_> {
         }
         if !decision.open {
             return;
+        }
+        if let Some(ThreadEntryBody::Decision {
+            detail, caution, ..
+        }) = row.map(|row| &row.body)
+        {
+            let said = [Some(detail), caution.as_ref()].into_iter().flatten();
+            for said in said.filter(|said| !said.is_empty()) {
+                self.line(&format!(
+                    "  This person reads under it: {}",
+                    quoted(&cut(said, LONG_TEXT))
+                ));
+            }
         }
         if let Some(recommendation) = &decision.recommendation {
             self.line(&format!(
@@ -885,7 +927,7 @@ impl Writer<'_> {
         }
         for (at, node, visit, failure, retry_at) in failed.into_iter().skip(skipped) {
             let mark = self.step_mark(node, visit);
-            let label = entries::step_label(node);
+            let label = step_name(node);
             let ran_again = record.events.iter().any(|event| {
                 matches!(&event.body, EventBody::NodeFinished { node: done, visit: v, .. }
                     if done == node && *v > visit)
@@ -945,7 +987,7 @@ impl Writer<'_> {
                 continue;
             };
             any = true;
-            let mark = self.entry("checks", entries::checks(event.seq.get()));
+            let mark = self.mark("checks", self.rows.checks(event.at, commit));
             let red: Vec<&CriterionJudgment> = results.iter().filter(|r| is_red(r)).collect();
             self.line(&format!(
                 "- On commit {}, {}: {} passed and {} did not. {mark}",
@@ -1016,7 +1058,7 @@ impl Writer<'_> {
             self.line("Nothing is committed yet. What an agent edits shows here once its step commits it.");
             return;
         }
-        let mark = self.entry("changes", entries::CHANGES);
+        let mark = self.mark("changes", self.rows.changes());
         let (added, removed) = files.iter().fold((0, 0), |sum, file| {
             (sum.0 + file.added, sum.1 + file.removed)
         });
@@ -1082,7 +1124,7 @@ impl Writer<'_> {
                     mark = format!(
                         "  {}",
                         self.references.mark(
-                            entries::line_label(&file.path, number),
+                            line_label(&file.path, number),
                             ReferenceTarget::Line {
                                 path: file.path.clone(),
                                 line: number,
@@ -1217,7 +1259,7 @@ fn decision_words(kind: DecisionKind) -> &'static str {
         DecisionKind::JudgeChange => "an agent changed a file that judges it",
         DecisionKind::Failure => "a step failed",
         DecisionKind::Cap => "the run reached a ceiling",
-        DecisionKind::Reopen => "a closed task is open again",
+        DecisionKind::Reopen => "a decision the workflow asks again",
     }
 }
 
@@ -1240,10 +1282,7 @@ fn option_words(kind: DecisionKind, option: &DecisionMenuEntry) -> String {
     }
     let mut words = Vec::new();
     if let Some(to) = &option.to_node {
-        words.push(format!(
-            "it sends the work back to `{}`",
-            entries::step_label(to)
-        ));
+        words.push(format!("it sends the work back to `{}`", step_name(to)));
         if let (Some(round), Some(max)) = (option.next_round, option.max_rounds) {
             words.push(format!("that would be round {round} of {max}"));
         }
@@ -1266,7 +1305,7 @@ fn option_words(kind: DecisionKind, option: &DecisionMenuEntry) -> String {
             let next: Vec<String> = option
                 .next_nodes
                 .iter()
-                .map(|node| format!("`{}`", entries::step_label(node)))
+                .map(|node| format!("`{}`", step_name(node)))
                 .collect();
             words.push(format!("the run goes on with {}", next.join(", ")));
         }

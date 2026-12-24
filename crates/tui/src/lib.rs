@@ -610,6 +610,7 @@ mod tests {
                         quoted_lines: Vec::new(),
                         text: format!("See {long_token}"),
                         author: "person".to_string(),
+                        mine: true,
                         state: yunta_protocol::views::NoteState::Pending,
                         answers: Vec::new(),
                         passage_status: None,

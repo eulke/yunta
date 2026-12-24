@@ -248,6 +248,15 @@ impl Written {
         format!("Round {}. {what}{with}.", self.round)
     }
 
+    /// `1 task has no proof.`, when nothing proves some of its tasks.
+    pub(super) fn unproven(&self) -> Option<String> {
+        match bare(&self.document, self.proofs.as_ref()) {
+            0 => None,
+            1 => Some("1 task has no proof.".to_owned()),
+            n => Some(format!("{n} tasks have no proof.")),
+        }
+    }
+
     fn task(
         &self,
         task: &TaskItem,
@@ -352,16 +361,18 @@ fn own_proofs(task: &TaskItem) -> BTreeSet<String> {
         .collect()
 }
 
+/// How many tasks nothing proves: no check of their own fails until their work is done, and
+/// nobody wrote them a test.
+fn bare(plan: &TasksDocument, spec: Option<&SpecDocument>) -> usize {
+    let tested = |task: &TaskItem| spec.is_some_and(|spec| spec.tasks.contains_key(&task.id));
+    let bare = |task: &&TaskItem| own_proofs(task).is_empty() && !tested(task);
+    plan.tasks.iter().filter(bare).count()
+}
+
 /// `3 tasks, each with a proof`, `3 tasks, 1 without a proof`.
 pub(super) fn proofs(plan: &TasksDocument, spec: Option<&SpecDocument>) -> String {
-    let tested = |task: &TaskItem| spec.is_some_and(|spec| spec.tasks.contains_key(&task.id));
-    let bare = plan
-        .tasks
-        .iter()
-        .filter(|task| own_proofs(task).is_empty() && !tested(task))
-        .count();
     let tasks = words::count(plan.tasks.len(), "task");
-    match (bare, plan.tasks.len()) {
+    match (bare(plan, spec), plan.tasks.len()) {
         (0, 1) => format!("{tasks}, with a proof"),
         (0, _) => format!("{tasks}, each with a proof"),
         (1, 1) => format!("{tasks}, without a proof"),

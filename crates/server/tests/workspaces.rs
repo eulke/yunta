@@ -752,6 +752,71 @@ async fn workspace_decision_permissions_follow_live_project_grants() {
     }
 }
 
+/// Whoever reads a decision is told which of its notes are theirs, by whatever name the log holds
+/// them, in the round that waits and in the one before.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/projection.rs`.
+#[tokio::test]
+async fn a_decision_tells_each_reader_which_notes_are_theirs() {
+    let (tmp, d) = registered_repos().await;
+    let shop = tmp.path().join("shop");
+    std::fs::write(
+        shop.join(".yunta/workflows/rounds.yaml"),
+        r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  build: {kind: command, script: "true"}
+  approve:
+    kind: gate
+    after: [build]
+    ask: always
+    options: [{id: approve, label: Approve}, {id: again, label: Again, to: build}]
+"#,
+    )
+    .unwrap();
+    git_at("2040-01-01T00:00:00Z", &shop, &["add", "."]);
+    git_at("2040-01-01T00:00:00Z", &shop, &["commit", "-m", "rounds"]);
+    let start = json!({"project": "shop", "workflow": "rounds"});
+    let run = admin(&d, "run.start", start).await;
+    let open = &run["decisions"][0]["id"];
+    let note = |part: &str| json!({"run_id": run["id"], "decision_id": open, "part": {"kind": part}, "text": part});
+    let theirs = |notes: &Value| -> Vec<String> {
+        let notes = notes.as_array().unwrap().iter();
+        let theirs = notes.filter(|note| note["mine"] == true);
+        theirs
+            .map(|note| note["text"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let (ana, ben) = (user("ana", Role::Approver), user("ben", Role::Approver));
+    // The person of this machine writes under the name the daemon has for them.
+    let here = AuthContext::local_admin("whoever".to_owned());
+    let of_ana = rpc_ok(&d, &ana, "decision.note", note("plan")).await;
+    assert_eq!(theirs(&of_ana["notes"]), ["plan"]);
+    let two = json!({"batch": [note("risks"), note("findings")]});
+    let of_ben = rpc_ok(&d, &ben, "decision.note", two).await;
+    assert_eq!(theirs(&of_ben["notes"]), ["risks", "findings"]);
+    rpc_ok(&d, &here, "decision.note", note("choices")).await;
+
+    let again = json!({"run_id": run["id"], "decision_id": open, "option": "again"});
+    let second = rpc_ok(&d, &ana, "decision.resolve", again).await;
+    let second = second["run"]["decisions"].as_array().unwrap();
+    let second = &second.iter().find(|round| round["open"] == true).unwrap()["id"];
+    for (reader, wrote) in [
+        (&ana, vec!["plan"]),
+        (&ben, vec!["risks", "findings"]),
+        (&here, vec!["choices"]),
+        (&user("vera", Role::Viewer), vec![]),
+    ] {
+        let read = |decision: &Value| {
+            let which = json!({"run_id": run["id"], "decision_id": decision});
+            rpc_ok(&d, reader, "decision.get", which)
+        };
+        let (first, second) = (read(open).await, read(second).await);
+        assert_eq!(theirs(&first["notes"]), wrote);
+        assert_eq!(theirs(&second["previous_round"]["notes"]), wrote);
+    }
+}
+
 /// Workspace relays keep their polling cursor without reading private run events.
 /// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/outbox.rs`, `crates/client/src/bridge.rs`.
 #[tokio::test]

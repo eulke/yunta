@@ -16,11 +16,6 @@ use super::writing::{inner, place_label, AmountField, Button, Press, Quoted};
 use super::*;
 use crate::plan::runner_change_line;
 
-/// What a failure's retry does, as the box and the confirmation say it.
-pub(super) const RETRY_REPEATS: &str = "Retry runs the same step again on the same commit.";
-/// The same while the run is stopped.
-pub(super) const RETRY_IS_RECORDED: &str =
-    "Retry records your choice. The run stays stopped until you resume on this commit.";
 /// The heading over what a published operation was given. Somebody outside wrote those values, so
 /// each screen paints them with its own way to show a hidden character.
 pub const UNCHECKED_INPUTS: &str =
@@ -241,8 +236,8 @@ fn place_of(part: &Part) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Keeping {
     pub(super) ticket: Ticket,
-    /// The name of the decision it is for.
-    pub(super) to: String,
+    /// The decision it is for, as the line under a message says it: `Answer approve-plan`.
+    pub(super) addressed: String,
     pub(super) quoted: Quoted,
     pub(super) text: String,
     pub(super) refused: Option<String>,
@@ -457,7 +452,8 @@ impl RunWindow {
 
     // What the box shows of it.
 
-    /// The lines between the question and the options.
+    /// The lines between the question and the options: the daemon's, which every client reads in
+    /// the thread, then what only somebody about to answer needs.
     pub(super) fn decision_details(
         &self,
         run: &RunView,
@@ -469,23 +465,25 @@ impl RunWindow {
             ThreadEntryBody::Decision {
                 decision: at,
                 detail,
+                caution,
                 state,
                 ..
-            } if at == decision => Some((detail, state)),
+            } if at == decision => Some((detail, caution, state)),
             _ => None,
         });
-        if let Some((detail, _)) = entry.filter(|(detail, _)| !detail.is_empty()) {
-            lines.push(TonedLine::plain(detail));
+        if let Some((detail, caution, _)) = entry {
+            if !detail.is_empty() {
+                lines.push(TonedLine::plain(detail));
+            }
+            lines.extend(caution.as_ref().map(TonedLine::caution));
         }
         let Some(desk) = self.desks.get(decision) else {
             return lines;
         };
         if let Some(view) = &desk.view {
-            lines.extend(recommended(view));
             lines.extend(desk.answered_lines());
-            lines.extend(look_first(view));
             lines.extend(match view.kind {
-                DecisionKind::Failure => failure_lines(view, run),
+                DecisionKind::Failure => offered_drift(view),
                 DecisionKind::Scope | DecisionKind::Contest => budget_risk(view, run),
                 _ => Vec::new(),
             });
@@ -498,7 +496,7 @@ impl RunWindow {
             lines.push(TonedLine::plain("Reading what it offers…"));
         }
         if let Some((
-            _,
+            ..,
             DecisionState::Open {
                 deadline: Some(due),
             },
@@ -681,7 +679,7 @@ impl RunWindow {
                 note.state == NoteState::Pending || note.state == NoteState::WaitingForTask
             })
             .map(|note| {
-                let by = (!self.is_the_reader(&note.author)).then(|| note.author.clone());
+                let by = (!note.mine).then(|| note.author.clone());
                 row(
                     &note.part,
                     note.passage,
@@ -713,14 +711,6 @@ impl RunWindow {
         self.draft(&at).map_or(&[], |draft| draft.aside.as_slice())
     }
 
-    /// The daemon names nobody on this machine's own socket.
-    fn is_the_reader(&self, author: &str) -> bool {
-        match &self.reader.name {
-            Some(name) => author == name,
-            None => matches!(author, "" | "local" | "person"),
-        }
-    }
-
     pub(super) fn keep_note(&mut self) -> Reaction {
         if self.confirming.is_some() || self.link != Link::Online {
             return Reaction::default();
@@ -739,11 +729,11 @@ impl RunWindow {
             return Reaction::default();
         };
         let text = std::mem::take(&mut draft.text).trim().to_string();
-        let to = draft.name.clone();
+        let addressed = draft.addressed.clone();
         let call = self.note_call(ticket, &decision, &quoted.part, quoted.passage, &text);
         self.desk(&decision).keeping.push(Keeping {
             ticket,
-            to,
+            addressed,
             quoted,
             text,
             refused: None,
@@ -897,65 +887,18 @@ fn main_option(menu: &[DecisionMenuEntry], written: bool) -> Option<&OptionId> {
     Some(&entry.option)
 }
 
-fn recommended(view: &DecisionView) -> Option<TonedLine> {
-    let advice = view.recommendation.as_ref()?;
-    let entry = view.menu.iter().find(|entry| entry.option == advice.option);
-    let label = entry.and_then(|entry| entry.label.as_deref());
-    let reason = match advice.reason.trim() {
-        "" => String::new(),
-        reason => format!(": {reason}"),
-    };
-    Some(TonedLine::plain(format!(
-        "{} recommends {}{reason}",
-        advice.by,
-        option_words(&advice.option, label)
-    )))
-}
-
 pub(super) fn open_major_findings(view: &DecisionView) -> impl Iterator<Item = &FindingView> {
     use yunta_domain::document::FindingSeverity::{Blocking, Major};
     let open = view.findings.iter().filter(|finding| !finding.settled);
     open.filter(|finding| matches!(finding.severity, Major | Blocking))
 }
 
-/// How much of what the decision shows deserves a look before the rest.
-fn look_first(view: &DecisionView) -> Option<TonedLine> {
-    let majors = open_major_findings(view).count();
-    let tasks = view.plan.iter().flat_map(|plan| &plan.tasks);
-    let unproven = tasks
-        .filter(|task| task.unproven.is_some() || task.criteria.is_empty())
-        .count();
-    let mut look = Vec::new();
-    if majors > 0 {
-        let noun = counted(majors, "major finding", "major findings");
-        look.push(format!("{majors} {noun}"));
-    }
-    if unproven > 0 {
-        let noun = counted(unproven, "task without a proof", "tasks without a proof");
-        look.push(format!("{unproven} {noun}"));
-    }
-    (!look.is_empty()).then(|| TonedLine::caution(format!("Look first: {}.", look.join(" and "))))
-}
-
-/// What a failure's options do, what stopped its launch, and what the configuration says that
-/// the run does not have.
-fn failure_lines(view: &DecisionView, run: &RunView) -> Vec<TonedLine> {
-    let offers = |option: &str| (view.menu.iter()).any(|entry| entry.option.as_str() == option);
-    let mut lines = Vec::new();
-    if offers("retry") {
-        lines.push(TonedLine::plain(if run.status == RunStatus::Stopped {
-            RETRY_IS_RECORDED
-        } else {
-            RETRY_REPEATS
-        }));
-    }
-    for issue in &view.launch_issues {
-        lines.push(TonedLine::bad(format!("{} {}", issue.message, issue.fix)));
-    }
-    if offers("rebind") {
-        lines.extend(view.config_drift.iter().flat_map(drift_lines));
-    }
-    lines
+/// What the configuration says that the run does not have, for a failure that can take it.
+fn offered_drift(view: &DecisionView) -> Vec<TonedLine> {
+    let mut menu = view.menu.iter();
+    let offered = menu.any(|entry| entry.option.as_str() == "rebind");
+    let drift = view.config_drift.iter().filter(|_| offered);
+    drift.flat_map(drift_lines).collect()
 }
 
 /// What the configuration says that differs from what the run froze, in the engine's words.

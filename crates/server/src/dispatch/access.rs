@@ -5,8 +5,11 @@
 use super::workspaces::{denied, manager, permitted, Catalog};
 use super::*;
 use yunta_domain::workspaces::Access;
+use yunta_engine::engine::Engine;
+use yunta_engine::side_chat::{Person, Reader};
+use yunta_engine::thread::RunReader;
 use yunta_protocol::methods::{Method, Role};
-use yunta_protocol::views::SubscriptionEvent;
+use yunta_protocol::views::{DecisionView, SubscriptionEvent};
 
 impl Catalog {
     pub fn restricted(&self, auth: &AuthContext) -> bool {
@@ -197,6 +200,64 @@ impl Dispatcher {
                         .check_decision_approver(starter.as_deref(), &auth.actor_id)
                 })
                 .is_ok()
+    }
+
+    /// Whoever calls, as they read this run.
+    pub(super) fn run_reader(&self, c: &Catalog, auth: &AuthContext, run: &RunId) -> RunReader {
+        RunReader {
+            actor: auth.actor_id.clone(),
+            names: self.names_of(auth),
+            groups: auth.groups.clone(),
+            remote: auth.remote,
+            answers: self.may_answer(c, auth, run),
+            messages: self.may(c, auth, run, Method::SessionSteer),
+            starts: self.may(c, auth, run, Method::RunStart),
+        }
+    }
+
+    /// Whose side chat a request reads: whoever this daemon authenticated, never somebody the
+    /// request names.
+    pub(super) fn side_chat_reader(&self, c: &Catalog, auth: &AuthContext, run: &RunId) -> Reader {
+        Reader {
+            person: if auth.remote {
+                Person::Named(auth.actor_id.trim().to_string())
+            } else {
+                Person::Local
+            },
+            of_run: self.run_reader(c, auth, run),
+            can_ask: self.may(c, auth, run, Method::SideChatAsk),
+        }
+    }
+
+    /// A decision as whoever calls reads it: projected again from events redacted for somebody on
+    /// another machine.
+    pub(super) fn decision_for_reader(
+        &self,
+        auth: &AuthContext,
+        eng: &Engine,
+        mut view: DecisionView,
+    ) -> Result<DecisionView, ProtocolError> {
+        if auth.remote {
+            let nothing_drafted = yunta_engine::notes::AnswerDraft::default();
+            view = eng.get_decision_for_reader(&view.run, &view.id, &nothing_drafted, true)?;
+        }
+        self.mark_own_notes(auth, &mut view);
+        Ok(view)
+    }
+
+    /// Tells whoever calls which notes of a decision, and of its round before, they wrote.
+    pub(super) fn mark_own_notes(&self, auth: &AuthContext, decision: &mut DecisionView) {
+        let names = self.names_of(auth);
+        let before = decision.previous_round.iter_mut();
+        let before = before.flat_map(|round| &mut round.notes);
+        for note in decision.notes.iter_mut().chain(before) {
+            note.mine = names.contains(&note.author);
+        }
+    }
+
+    /// Every name the log may hold what whoever calls did under.
+    fn names_of(&self, auth: &AuthContext) -> BTreeSet<String> {
+        [auth.actor_id.clone(), self.canonical_actor_key(auth)].into()
     }
 
     pub(super) fn run_visible(&self, c: &Catalog, auth: &AuthContext, id: &RunId) -> bool {

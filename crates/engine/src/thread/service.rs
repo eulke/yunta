@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use yunta_domain::event::{EventBody, RunStatus};
 use yunta_domain::fold::OpenDecision;
 use yunta_domain::id::{RunId, SessionId};
+use yunta_domain::outline::Stage;
 use yunta_forge::port::PullRequestState;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::RunVoiceParams;
@@ -37,14 +38,20 @@ const LAST_MESSAGES: usize = 20;
 /// creates it.
 const FIRST_EVENTS: usize = 2;
 
-/// Whoever reads a thread, by what the daemon lets them do in the run.
-pub struct ThreadReader<'a> {
-    /// The names their acts carry in the log.
+/// Whoever reads a run, by what the daemon lets them do in it. The default is a stranger on this
+/// machine, who can only read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunReader {
+    /// The name they act under.
+    pub actor: String,
+    /// Every name their acts carry in the log.
     pub names: BTreeSet<String>,
+    /// The groups a gate may want its approver to be in.
+    pub groups: Vec<String>,
     /// Whether they are on another machine.
     pub remote: bool,
-    /// Whether they can answer this open decision.
-    pub answers: &'a dyn Fn(&OpenDecision) -> bool,
+    /// Whether they may answer a decision, before what its gate says of who approves.
+    pub answers: bool,
     /// Whether they may write to an agent of the run.
     pub messages: bool,
     /// Whether they may start a run like this one.
@@ -107,14 +114,29 @@ impl Engine {
     pub fn run_thread(
         self: &Arc<Self>,
         run: &RunId,
-        reader: &ThreadReader<'_>,
+        reader: &RunReader,
     ) -> Result<RunThread, ProtocolError> {
+        self.thread_at_its_stage(run, reader)
+            .map(|(thread, _)| thread)
+    }
+
+    /// The same, with the stage its moment is of.
+    pub(crate) fn thread_at_its_stage(
+        self: &Arc<Self>,
+        run: &RunId,
+        reader: &RunReader,
+    ) -> Result<(RunThread, Stage), ProtocolError> {
         let told = self.told(run, reader.remote)?;
         let state = told.state();
+        let may_answer = |open: &&OpenDecision| {
+            self.verify_open_decision_gate_approvers(run, open, &reader.actor, &reader.groups)
+                .is_ok()
+        };
         let answers = state
             .open_decisions
             .values()
-            .filter(|open| (reader.answers)(open))
+            .filter(|_| reader.answers)
+            .filter(may_answer)
             .map(|open| open.decision.clone())
             .collect();
         let messages = if reader.messages {
@@ -268,6 +290,7 @@ impl Engine {
         Ok(Around {
             next: self.next_start(run, told, pull_request.as_ref()),
             pull_request,
+            forge_is_silent: self.ended_pull_requests.is_stale(run),
             followed_by: match ended {
                 true => self.runs_that_follow(run, told)?,
                 false => Vec::new(),
@@ -477,14 +500,7 @@ nodes:
 
         let reads = || engine.threads.store_reads.swap(0, Ordering::Relaxed);
         let read = || {
-            let nobody = ThreadReader {
-                names: BTreeSet::new(),
-                remote: false,
-                answers: &|_| false,
-                messages: false,
-                starts: false,
-            };
-            let thread = engine.run_thread(&run, &nobody).unwrap();
+            let thread = engine.run_thread(&run, &RunReader::default()).unwrap();
             (thread, reads())
         };
         let agents = VISITS as usize;

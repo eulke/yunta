@@ -21,10 +21,14 @@ use yunta_domain::id::{OptionId, RunId, TaskId, Timestamp};
 use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_engine::side_chat::{Person, Reader};
+use yunta_engine::thread::RunReader;
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{DecisionResolveParams, RunDeleteParams, RunRequest};
-use yunta_protocol::side_chat::{ExchangeState, SideChat, SideChatExchange};
+use yunta_protocol::side_chat::{
+    ExchangeState, ReferenceTarget, RunReference, SideChat, SideChatExchange,
+};
+use yunta_protocol::thread::RunThread;
 use yunta_protocol::views::RunView;
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
 use yunta_providers::launch::{BuiltinGateway, ModelApi};
@@ -273,10 +277,14 @@ fn marker_beside(message: &str, words: &str) -> String {
     line.get(from..).unwrap().trim().to_string()
 }
 
+/// Whoever sits at the daemon's machine, who started the run.
 fn local() -> Reader {
     Reader {
         person: Person::Local,
-        remote: false,
+        of_run: RunReader {
+            remote: false,
+            ..named("alice").of_run
+        },
         can_ask: true,
     }
 }
@@ -284,7 +292,15 @@ fn local() -> Reader {
 fn named(name: &str) -> Reader {
     Reader {
         person: Person::Named(name.to_string()),
-        remote: true,
+        of_run: RunReader {
+            actor: name.to_string(),
+            names: [name.to_string()].into(),
+            remote: true,
+            answers: true,
+            messages: true,
+            starts: true,
+            ..RunReader::default()
+        },
         can_ask: true,
     }
 }
@@ -417,6 +433,11 @@ impl World {
         };
         let signed = Actor::person("alice", Surface::Cli);
         self.driver.resolve_decision(&answer, signed).await.unwrap();
+    }
+
+    /// The run as `who` reads it in its window.
+    fn thread(&self, who: &Reader) -> RunThread {
+        self.daemon.run_thread(self.id(), &who.of_run).unwrap()
     }
 
     async fn asks(&self, who: &Reader, question: &str) -> SideChat {
@@ -566,9 +587,14 @@ async fn a_question_changes_nothing_in_its_run() {
     assert_eq!(cites, ["plan/cap-wait"]);
     assert_eq!(chat.spent.weighted_tokens, 1_200);
     assert_eq!(chat.spent.cost_usd, Some(0.01));
-    assert!(!chat
-        .suggestions
-        .contains(&"What am I approving?".to_string()));
+    assert_eq!(
+        chat.suggestions,
+        [
+            "What isn’t covered by a test?",
+            "Why “A constant”?",
+            "Can it break anything?"
+        ]
+    );
 
     assert_eq!(world.everything(), before);
     world.answers("approve", None).await;
@@ -985,6 +1011,106 @@ async fn what_others_wrote_reaches_the_cli_as_quoted_data() {
     }
     let machine = world.root.path().display().to_string();
     assert!(!message.contains(&machine), "{message}");
+}
+
+/// A question is about something the run has, a row of its thread included, and is asked where
+/// that thread says the run is. The chat and the window call one moment by the same words, also
+/// for somebody who cannot answer what the run waits for.
+///
+/// Reached by: `crates/domain/src/outline.rs`, `crates/engine/src/thread.rs`,
+/// `crates/server/src/dispatch/access.rs`
+#[tokio::test]
+async fn a_question_is_about_what_the_window_shows() {
+    let world = World::at_the_gate().await;
+    let asks_about = |who: Reader, id: String| {
+        let (daemon, run) = (Arc::clone(&world.daemon), world.id().clone());
+        async move {
+            let about = RunReference {
+                label: "  the plan\n of the change ".to_string(),
+                to: ReferenceTarget::Entry { id },
+            };
+            daemon.ask_side_chat(&run, &who, "Why?", Some(about)).await
+        }
+    };
+    let nowhere = asks_about(local(), "plan:nowhere:1".to_string()).await;
+    assert_eq!(
+        nowhere.unwrap_err().rule.as_deref(),
+        Some("side_chat_about_unknown")
+    );
+
+    let bystander = named("bob");
+    let bystander = Reader {
+        of_run: RunReader {
+            answers: false,
+            ..bystander.of_run
+        },
+        ..bystander
+    };
+    for (who, moment) in [
+        (local(), "The plan is ready for you"),
+        (bystander, "The plan is ready for an approver"),
+    ] {
+        let thread = world.thread(&who);
+        assert_eq!(thread.moment, moment);
+        let row = thread.entries.last().unwrap().id.clone();
+        let chat = asks_about(who, row.clone()).await.unwrap();
+        assert_eq!(last(&chat).moment, moment);
+        let about = last(&chat).about.clone().unwrap();
+        assert_eq!(about.label, "the plan of the change");
+        assert_eq!(about.to, ReferenceTarget::Entry { id: row });
+    }
+}
+
+/// Every marker of a row that the page hands out takes its reader to a row of their window.
+///
+/// Reached by: `crates/engine/src/thread.rs`, `crates/engine/src/thread/step.rs`,
+/// `crates/engine/src/thread/plan.rs`
+#[tokio::test]
+async fn an_answer_cites_only_rows_that_are_there() {
+    let mut world = World::at_the_gate().await;
+    world.answers("adjust", Some("Say what caps it.")).await;
+    let gate = world.driver.get_run(world.id()).unwrap();
+    world.run = gate;
+    world.answers("approve", None).await;
+    world.asks(&local(), "What happened so far?").await;
+    let mut cli = world.cli().await;
+    let message = cli.message().await;
+    let markers: std::collections::BTreeSet<&str> = message
+        .match_indices("[[r")
+        .filter_map(|(at, _)| {
+            let marker = message.get(at..)?;
+            marker.get(..marker.find("]]")? + 2)
+        })
+        .collect();
+    let markers: Vec<&str> = markers.into_iter().collect();
+    cli.says(&format!("All of it {}.", markers.join(", ")))
+        .await;
+    cli.ends(None).await;
+
+    let chat = world.sees_the_end(&local()).await;
+    let thread = world.thread(&local());
+    let is_there = |row: &str| thread.entries.iter().any(|entry| entry.id == row);
+    let mut rows = Vec::new();
+    for cite in &last(&chat).cites {
+        if let ReferenceTarget::Entry { id } = &cite.to {
+            assert!(is_there(id), "{} is no row: {id}", cite.label);
+            rows.push(cite.label.as_str());
+        }
+    }
+    rows.sort_unstable();
+    rows.dedup();
+    assert_eq!(
+        rows,
+        [
+            "approve",
+            "approve decision",
+            "check",
+            "check decision",
+            "edit",
+            "plan",
+            "request"
+        ]
+    );
 }
 
 /// The page about a run whose check failed holds what the check printed, how it ended, what each

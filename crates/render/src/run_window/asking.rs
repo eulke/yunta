@@ -168,7 +168,7 @@ pub struct ChatBox {
 
 impl RunWindow {
     pub(super) fn may_ask(&self) -> bool {
-        self.reader.role.can_invoke(Method::SideChatAsk)
+        self.role.can_invoke(Method::SideChatAsk)
     }
 
     pub(super) fn chat_act(&mut self, act: ChatAct) -> Reaction {

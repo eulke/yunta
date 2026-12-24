@@ -1,7 +1,9 @@
 //! The entry of a decision: what it asks, and what came of it.
 
-use yunta_domain::document::{GateRecommendation, QuestionsDocument};
-use yunta_domain::event::{Actor, DecisionKind, DecisionOption, DecisionResolutionHow, Failure};
+use yunta_domain::document::{FindingSeverity, GateRecommendation, QuestionsDocument};
+use yunta_domain::event::{
+    Actor, DecisionKind, DecisionOption, DecisionResolutionHow, Failure, RunStatus,
+};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, Timestamp};
 use yunta_domain::outline::step_name;
@@ -18,6 +20,8 @@ pub(super) struct Asked {
     pub(super) decision: DecisionId,
     pub(super) kind: DecisionKind,
     pub(super) node: NodePath,
+    /// The agent that asks and waits for the answer: `check · security`, `overflow`.
+    pub(super) asker: Option<String>,
     pub(super) menu: Vec<DecisionOption>,
     pub(super) about: About,
     /// The step that recommends an answer to it.
@@ -36,8 +40,10 @@ pub(super) enum About {
         changes: bool,
         /// Who recommends what, when nobody took it by itself.
         recommended: Option<GateRecommendation>,
-        /// What a person should know besides, already worded.
-        besides: String,
+        /// The findings still open among those it shows.
+        findings: Vec<FindingSeverity>,
+        /// `Includes the change of a run`, for one that started from it.
+        includes: Option<String>,
     },
     Questions(Option<QuestionsDocument>),
     Asks {
@@ -63,11 +69,12 @@ pub(super) struct Answer {
 }
 
 impl Asked {
-    /// What waits for the answer: the step, or the checks that failed.
+    /// What waits for the answer: the agent that asked, the checks that failed, or the step.
     pub(super) fn whom(&self) -> String {
-        match &self.about {
-            About::Failure { what, .. } => what.clone(),
-            _ => step_name(&self.node),
+        match (&self.about, &self.asker) {
+            (About::Failure { what, .. }, _) => what.clone(),
+            (_, Some(asker)) => asker.clone(),
+            (_, None) => step_name(&self.node),
         }
     }
 
@@ -93,46 +100,58 @@ impl Asked {
         from: &Sources<'_>,
         reads: Reads<'_>,
     ) -> ThreadEntryBody {
+        let state = match (&self.answer, run.open_decisions.get(&self.decision)) {
+            (Some(answer), _) => self.answered(answer, notes, from, reads),
+            (None, Some(open)) if !run.status.is_final() => DecisionState::Open {
+                deadline: open.expires_at.map(|at| DecisionDeadline {
+                    at,
+                    takes: takes.map(str::to_owned),
+                }),
+            },
+            (None, _) => DecisionState::Closed,
+        };
+        let waits = matches!(state, DecisionState::Open { .. });
+        let caution = waits.then(|| self.caution(plan)).flatten();
         ThreadEntryBody::Decision {
             decision: self.decision.clone(),
             decision_kind: self.kind,
             node: self.node.clone(),
             question: from.clean(&self.question()),
-            detail: from.clean(&self.detail(plan, from, reads)),
-            state: match (&self.answer, run.open_decisions.get(&self.decision)) {
-                (Some(answer), _) => self.answered(answer, notes, from, reads),
-                (None, Some(open)) if !run.status.is_final() => DecisionState::Open {
-                    deadline: open.expires_at.map(|at| DecisionDeadline {
-                        at,
-                        takes: takes.map(str::to_owned),
-                    }),
-                },
-                (None, _) => DecisionState::Closed,
-            },
+            detail: from.clean(&self.detail(run, plan, waits, from, reads)),
+            caution,
+            state,
         }
     }
 
     fn question(&self) -> String {
-        let step = step_name(&self.node);
+        let whom = self.whom();
         match &self.about {
             About::Gate { question, .. } | About::Asks { question, .. } => question.clone(),
             About::Questions(asked) => {
                 match asked.as_ref().map(|asked| asked.questions.as_slice()) {
                     Some([one]) => one.text.clone(),
-                    Some(many) => format!("{step} asks {}", words::count(many.len(), "question")),
-                    None => format!("{step} has a question"),
+                    Some(many) => format!("{whom} asks {}", words::count(many.len(), "question")),
+                    None => format!("{whom} has a question"),
                 }
             }
-            About::Failure { what, .. } => format!("{what} failed. How should the run go on?"),
+            About::Failure { .. } => format!("{whom} failed. How should the run go on?"),
         }
     }
 
-    fn detail(&self, plan: Option<&Written>, from: &Sources<'_>, reads: Reads<'_>) -> String {
+    fn detail(
+        &self,
+        run: &RunState,
+        plan: Option<&Written>,
+        waits: bool,
+        from: &Sources<'_>,
+        reads: Reads<'_>,
+    ) -> String {
         let of_plan = plan.map(|plan| plan.at_the_gate(reads));
         match &self.about {
             About::Gate {
                 recommended,
-                besides,
+                findings,
+                includes,
                 ..
             } => {
                 let recommended = recommended.as_ref().map(|recommended| {
@@ -144,14 +163,16 @@ impl Asked {
                     let who = self.recommender.as_deref().unwrap_or("The run");
                     words::sentence(&format!("{who} recommends {option}: {}", recommended.why))
                 });
-                let said = [of_plan, recommended, Some(besides.clone())];
-                let said: Vec<String> = said.into_iter().flatten().collect();
-                let said: Vec<&str> = said.iter().map(|part| part.trim()).collect();
-                said.join(" ").trim().to_owned()
+                // While somebody decides, a grave finding is in the caution.
+                let findings = (!waits || !self.is_grave()).then(|| words::open_findings(findings));
+                let includes = includes.as_deref().map(words::sentence);
+                let said = [of_plan, recommended, findings, includes]
+                    .into_iter()
+                    .flatten();
+                let said: Vec<String> = said.filter(|part| !part.is_empty()).collect();
+                said.join(" ")
             }
-            About::Questions(_) => {
-                format!("{} waits for the answer.", step_name(&self.node))
-            }
+            About::Questions(_) => format!("{} waits for the answer.", self.whom()),
             About::Asks { detail, .. } => detail.clone(),
             About::Failure { cause, attempt, .. } => {
                 let mut said = Vec::new();
@@ -161,20 +182,50 @@ impl Asked {
                         *attempt,
                         from.remote,
                     )));
-                    said.extend(words::fix(cause, from.remote).map(|fix| words::sentence(&fix)));
+                    said.extend(words::fix(cause, from.remote));
                 }
                 // The menu of a step nobody can run again holds only the way out, and its
                 // label is where the reason is.
                 match self.menu.as_slice() {
                     [stop] if cause.is_none() => said.push(words::sentence(&stop.label)),
                     menu if menu.iter().any(|option| option.id.as_str() == "retry") => {
-                        said.push("Retry runs the same step again on the same commit.".to_owned())
+                        said.push(
+                            if run.status == RunStatus::Stopped {
+                                "Retry records your choice. The run stays stopped until you resume on this commit."
+                            } else {
+                                "Retry runs the same step again on the same commit."
+                            }
+                            .to_owned(),
+                        );
                     }
                     _ => {}
                 }
                 said.join(" ")
             }
         }
+    }
+
+    /// Whether it shows a finding that is reason enough not to go on.
+    fn is_grave(&self) -> bool {
+        let findings = self.open_findings().iter();
+        findings.copied().any(words::is_grave)
+    }
+
+    fn open_findings(&self) -> &[FindingSeverity] {
+        match &self.about {
+            About::Gate { findings, .. } => findings,
+            _ => &[],
+        }
+    }
+
+    /// What deserves a look before an answer: a grave finding, a task nothing proves.
+    fn caution(&self, plan: Option<&Written>) -> Option<String> {
+        let findings = self
+            .is_grave()
+            .then(|| words::open_findings(self.open_findings()));
+        let unproven = plan.and_then(Written::unproven);
+        let look: Vec<String> = findings.into_iter().chain(unproven).collect();
+        (!look.is_empty()).then(|| look.join(" "))
     }
 
     fn answered(

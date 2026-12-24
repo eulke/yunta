@@ -62,6 +62,19 @@ const NODES: &[(&str, &str)] = &[
 ",
     ),
     (
+        "weigh",
+        "  plan: { kind: agent, permissions: read, prompt: Plan what nothing proves., outputs: { tasks: tasks } }
+  look: { kind: agent, permissions: read, after: [plan], prompt: Look for what could go wrong. }
+  go:
+    kind: gate
+    after: [look]
+    ask: always
+    message: Build it like this?
+    shows: [nodes.plan.tasks, findings]
+    options: [{ id: go, label: Build it }, { id: adjust, label: Ask for changes, to: plan }]
+",
+    ),
+    (
         "expires",
         "  copy:
     kind: gate
@@ -224,6 +237,30 @@ fn plays(scene: &Scene<'_>) -> Vec<Act> {
         return vec![
             submits("tasks", two_tasks(["src/retry.rs", "docs/webhooks.md"])),
             says("Two tasks."),
+        ];
+    }
+    if scene.is_told("Plan what nothing proves") {
+        let mut plan = two_tasks(["src/retry.rs", "docs/webhooks.md"]);
+        // A check that passes before the work and after it proves nothing of the work.
+        plan["tasks"][1]["criteria"][0] = json!({
+            "cmd": "grep -q 'Retries' docs/webhooks.md", "guard": true,
+            "proves": "The guide keeps its section", "proof": [],
+        });
+        plan["tasks"][1]["unproven"] = json!("Nobody tests a guide.");
+        return vec![submits("tasks", plan), says("Two tasks.")];
+    }
+    if scene.is_told("Look for what could go wrong") {
+        return vec![
+            Act::Calls(
+                "post_finding",
+                json!({
+                    "title": "Two queues share the constant",
+                    "severity": "major",
+                    "detail": "The billing queue waits for less.",
+                    "location": { "kind": "tree", "path": "src/retry.rs", "line": 3 },
+                }),
+            ),
+            says("One thing is wrong."),
         ];
     }
     small(scene)
@@ -728,15 +765,15 @@ async fn two_agents_ask_at_once_and_each_question_takes_words() {
         [
             "check · reviewer (reviewer · opus) waiting: ",
             "check · reviewer-alt (reviewer-alt · sonnet) waiting: ",
-            "Who reads this table? | check waits for the answer. | open",
-            "How many attempts does the queue make? | check waits for the answer. | open",
+            "Who reads this table? | check · reviewer waits for the answer. | open",
+            "How many attempts does the queue make? | check · reviewer-alt waits for the answer. | open",
         ]
     );
     assert_eq!(
         takes(&asked),
         [
-            "Answer check: Add a note to your answer…",
-            "Answer check: Add a note to your answer…"
+            "Answer check · reviewer: Add a note to your answer…",
+            "Answer check · reviewer-alt: Add a note to your answer…",
         ]
     );
 }
@@ -792,6 +829,42 @@ async fn a_run_that_stops_and_goes_on_says_who_did_it() {
     assert_eq!(
         lines(&at.read(&run, "ben", false))[3],
         "good: ana resumed the run"
+    );
+}
+
+#[tokio::test]
+async fn what_a_retry_does_depends_on_whether_the_run_stopped() {
+    let mut at = project();
+    let run = at.runs("report", None).await;
+    let asked = |retry: &str| {
+        format!("report failed. How should the run go on? | Exit 3 · attempt 1. {retry} | open")
+    };
+    assert_eq!(
+        lines(&at.thread(&run))[2],
+        asked("Retry runs the same step again on the same commit.")
+    );
+    at.engine.stop_run(&run, ana()).await.unwrap();
+    assert_eq!(
+        lines(&at.thread(&run))[2],
+        asked("Retry records your choice. The run stays stopped until you resume on this commit.")
+    );
+}
+
+#[tokio::test]
+async fn an_open_question_says_what_deserves_a_look_and_an_answered_one_what_there_was() {
+    let mut at = project();
+    let run = at.runs("weigh", Some(SMALL_REQUEST)).await;
+    let last = |thread: &yunta_protocol::thread::RunThread| lines(thread).pop().unwrap();
+    assert_eq!(
+        last(&at.thread(&run)),
+        "Build it like this? | 2 tasks. Look first: 1 major finding is still open. 1 task has no proof. | open"
+    );
+    at.answers(&run, "go").await;
+    at.settles().await;
+    let told = lines(&at.thread(&run));
+    assert_eq!(
+        told[told.len() - 2],
+        "Build it like this? | 2 tasks. 1 major finding is still open. | Build it, you signed"
     );
 }
 
@@ -962,6 +1035,20 @@ async fn the_pull_request_of_a_run_that_ended_goes_on_in_its_thread() {
     let mut at = project();
     let run = at.runs("send", Some(SMALL_REQUEST)).await;
     let number = at.view(&run).pull_request.unwrap().number;
+    at.forge
+        .fail_next_get_pr_with_transport(number, "timed out");
+    for became in ["was open when the forge last answered", "is open"] {
+        let asks = at.engine.follow_pull_request(&at.view(&run));
+        within(asks.expect("a minute later the forge is asked again"))
+            .await
+            .unwrap();
+        assert_eq!(
+            at.thread(&run).outlook.text,
+            format!("Pull request #{number} {became}")
+        );
+        at.hands.pass(60);
+    }
+
     let sent = at.thread(&run);
     let ends =
         |state: &str| format!("Delivered, 0 answers of the reader, pull request #{number} {state}");

@@ -126,6 +126,9 @@ pub enum ThreadEntryBody {
         question: String,
         /// `3 tasks, and 2 choices it made for you.`
         detail: String,
+        /// What deserves a look before an answer: `1 task has no proof.` Absent when nothing does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caution: Option<String>,
         state: DecisionState,
     },
     /// What the run changed against its base.

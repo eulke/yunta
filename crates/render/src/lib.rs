@@ -371,6 +371,7 @@ fn checks_helper() {
         let note = NoteView {
             index: 1,
             author: "person".into(),
+            mine: true,
             part: part.clone(),
             passage: Some(Passage::new(line_u32, line_u32).unwrap()),
             quoted_lines: vec![(target_line, format!("line_{target_line}();"))],

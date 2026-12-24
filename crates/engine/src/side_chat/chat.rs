@@ -15,11 +15,12 @@ use yunta_protocol::side_chat::{
 use yunta_store::side_chat::{SideChatKey, SideChatLimits, SideChatOpening, SideQuestion};
 
 use super::answering::Asked;
-use super::entries;
 use super::exchange::{End, Exchange, Failure, KeptExchange, Question};
 use super::gather::Whereabouts;
 use super::in_flight::Stopping;
+use super::references::{choice_label, line_label, task_label};
 use super::spending::{day_ceiling, reservation, room_at, DAY_MS};
+use super::suggestions::suggestions;
 use super::{Reader, LOST_AFTER_MS};
 use crate::changes::Unread;
 use crate::engine::{store_error_to_protocol, Engine};
@@ -195,16 +196,21 @@ impl Engine {
             .map_err(|err| ProtocolError::internal(err.to_string()))?
     }
 
-    fn side_chat_view(&self, run: &RunId, reader: &Reader) -> Result<SideChat, ProtocolError> {
+    fn side_chat_view(
+        self: &Arc<Self>,
+        run: &RunId,
+        reader: &Reader,
+    ) -> Result<SideChat, ProtocolError> {
         let kept = self.kept_exchanges(&reader.chat_about(run))?;
         let Whereabouts {
             view,
             events,
-            moment,
-        } = self.whereabouts(run, reader.remote)?;
+            thread,
+            stage,
+        } = self.whereabouts(run, &reader.of_run)?;
         let mut answered_by = None;
         let unavailable = if reader.can_ask {
-            match self.side_answerer(&view, &events, reader.remote) {
+            match self.side_answerer(&view, &events, reader.of_run.remote) {
                 Ok(answerer) => {
                     answered_by = Some(answerer.name());
                     self.day_is_over(reader, &answerer.config.host.side_chat)?
@@ -219,9 +225,9 @@ impl Engine {
         } else {
             let here = kept
                 .iter()
-                .filter(|kept| kept.exchange.moment() == moment.words)
+                .filter(|kept| kept.exchange.moment() == thread.moment)
                 .map(|kept| kept.exchange.question());
-            moment.suggestions(here)
+            suggestions(stage, &thread, here)
         };
         let mut chat = SideChat {
             run: run.clone(),
@@ -260,7 +266,7 @@ impl Engine {
 
     /// Records a question that can be answered, and pays for it.
     fn open_question(
-        &self,
+        self: &Arc<Self>,
         run: &RunId,
         reader: &Reader,
         question: Question,
@@ -270,16 +276,16 @@ impl Engine {
         if !reader.can_ask {
             return Err(refused(only_reads()));
         }
-        let place = self.whereabouts(run, reader.remote)?;
+        let place = self.whereabouts(run, &reader.of_run)?;
         let answerer = self
-            .side_answerer(&place.view, &place.events, reader.remote)
+            .side_answerer(&place.view, &place.events, reader.of_run.remote)
             .map_err(refused)?;
         let about = about
             .map(|about| self.that_exists(&place, about))
             .transpose()?;
         let ceiling = day_ceiling(answerer.config.host.side_chat.weighted_tokens_per_day);
         let reserved = reservation(ceiling);
-        let exchange = Exchange::asked(question, about, place.moment.words);
+        let exchange = Exchange::asked(question, about, place.thread.moment);
         let chat = reader.chat_about(run);
         let ledger = self.next_run_id();
         let now = self.now();
@@ -306,9 +312,8 @@ impl Engine {
                 exchange,
                 answerer,
                 ledger,
-                person: reader.person.clone(),
+                reader: reader.clone(),
                 reserved,
-                remote: reader.remote,
                 until,
             }),
             SideChatOpening::Busy => Err(ProtocolError::refused(
@@ -349,34 +354,28 @@ impl Engine {
             ReferenceTarget::Record => Some("record".to_string()),
             ReferenceTarget::File { path } => changed(path)?.then(|| path.clone()),
             ReferenceTarget::Line { path, line, .. } => {
-                changed(path)?.then(|| entries::line_label(path, *line))
+                changed(path)?.then(|| line_label(path, *line))
             }
             ReferenceTarget::Task { document, task } => {
                 let plan = self.run_plan(run, document)?.plan;
                 let known = plan.tasks.iter().any(|known| known.id == *task);
-                known.then(|| entries::task_label(task))
+                known.then(|| task_label(task))
             }
             ReferenceTarget::Choice { document, choice } => {
                 let plan = self.run_plan(run, document)?.plan;
                 let known = plan.choices.iter().any(|known| known.id == *choice);
-                known.then(|| entries::choice_label(choice))
+                known.then(|| choice_label(choice))
             }
             ReferenceTarget::Finding { id } => {
                 let known = place.view.findings.iter().any(|known| known.id == *id);
                 known.then(|| id.clone())
             }
-            // The rows are the thread's, and so is whether one exists. A label that names
-            // nothing is one the person reads back in their own question.
-            ReferenceTarget::Entry { .. } => Some(
-                about
-                    .label
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(LONGEST_LABEL)
-                    .collect(),
-            ),
+            // What a screen calls a row is its own, and only its person reads it back.
+            ReferenceTarget::Entry { id } => {
+                let known = place.thread.entries.iter().any(|entry| entry.id == *id);
+                let words: Vec<&str> = about.label.split_whitespace().collect();
+                known.then(|| words.join(" ").chars().take(LONGEST_LABEL).collect())
+            }
         };
         let label = label.ok_or_else(|| {
             ProtocolError::invalid(

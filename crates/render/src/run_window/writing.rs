@@ -156,7 +156,7 @@ pub(super) fn place_label(part: &Part, passage: Option<Passage>) -> String {
 pub(super) struct Draft {
     /// Whom it is for, kept with it because the daemon stops listing them when they go.
     to: AddresseeKind,
-    pub(super) name: String,
+    pub(super) addressed: String,
     pub(super) text: String,
     pub(super) quote: Option<Quoted>,
     /// Notes on other places, put aside when the person quoted another one. Nobody else has them.
@@ -167,7 +167,7 @@ impl Draft {
     fn new(to: &Addressee) -> Self {
         Self {
             to: to.to.clone(),
-            name: name_in(&to.label).to_string(),
+            addressed: addressed(to),
             text: String::new(),
             quote: None,
             aside: Vec::new(),
@@ -220,6 +220,16 @@ fn name_in(label: &str) -> &str {
     last.strip_prefix("To ").unwrap_or(last)
 }
 
+/// Whom a message is for, on the line under it: `To builder`, `Answer approve-plan`.
+fn addressed(to: &Addressee) -> String {
+    match &to.to {
+        AddresseeKind::Session { .. } | AddresseeKind::NextAgent { .. } => {
+            format!("To {}", name_in(&to.label))
+        }
+        AddresseeKind::Decision { .. } | AddresseeKind::NextRun { .. } => to.label.clone(),
+    }
+}
+
 /// A message on its way, or one that did not arrive.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Outgoing {
@@ -227,7 +237,7 @@ pub(super) struct Outgoing {
     /// Whom it was for, by [`key`].
     to: String,
     session: Option<SessionId>,
-    name: String,
+    addressed: String,
     text: String,
     state: MessageState,
     /// The connection dropped with it on its way, so the thread can still show it.
@@ -769,7 +779,7 @@ impl RunWindow {
             ticket,
             to: key(&to.to),
             session: Some(session.clone()),
-            name: name_in(&to.label).to_string(),
+            addressed: addressed(&to),
             text: text.clone(),
             state: MessageState::Sending,
             lost: false,
@@ -916,7 +926,7 @@ impl RunWindow {
                 ticket: message.ticket,
                 text: message.text.clone(),
                 state: message.state.clone(),
-                says: format!("To {} · {came_of_it}", message.name),
+                says: format!("{} · {came_of_it}", message.addressed),
                 sends_again: refused && message.session.is_some() && listed(&message.to),
             }
         });
@@ -959,7 +969,7 @@ impl RunWindow {
                 AddresseeKind::NextRun { .. } => "The run went on before you sent this.",
                 _ => "It finished before you sent this.",
             };
-            let name = draft.name.clone();
+            let addressed = draft.addressed.clone();
             let text = draft.into_text();
             if text.is_empty() {
                 continue;
@@ -969,7 +979,7 @@ impl RunWindow {
                 ticket,
                 to: at,
                 session: None,
-                name,
+                addressed,
                 text,
                 state: MessageState::NotSent {
                     reason: reason.to_string(),
@@ -989,7 +999,7 @@ impl RunWindow {
                 ticket: note.ticket,
                 to: to.clone(),
                 session: None,
-                name: note.to,
+                addressed: note.addressed,
                 text: note.quoted.under(&note.text),
                 state: match note.refused {
                     Some(reason) => MessageState::NotSent { reason },

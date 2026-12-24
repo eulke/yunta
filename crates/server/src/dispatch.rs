@@ -45,7 +45,6 @@ use yunta_domain::event::{Actor, ActorKind, EventBody, RunStatus, Surface};
 use yunta_domain::id::{DecisionId, RunId, RunRef};
 use yunta_engine::engine::Admission;
 use yunta_engine::follow::FollowedRun;
-use yunta_engine::thread::ThreadReader;
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -59,7 +58,7 @@ use yunta_protocol::methods::{
     KnowledgeSearchParams, KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams,
     LearningPurgeActorParams, LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams,
     MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams,
-    Method, MetricsSummaryParams, PackParams, PolicySaveParams, PreflightMode, ProjectInitParams,
+    MetricsSummaryParams, PackParams, PolicySaveParams, PreflightMode, ProjectInitParams,
     ProjectParams, RunActionParams, RunChangesParams, RunDeleteParams, RunEventsParams,
     RunGrantParams, RunIdParams, RunListParams, RunPlanParams, RunPreflightParams, RunPruneParams,
     RunRequest, RunResumeParams, RunStartParams, RunStatsParams, RunVoiceParams, ScheduleCatchup,
@@ -3046,42 +3045,18 @@ impl Dispatcher {
                 let p: RunIdParams = parse_params(params)?;
                 let eng =
                     self.engine_for_run_store_backed_authorized(auth, &p.run_id, "read run")?;
-                let may = |method| self.may(&catalog, auth, &p.run_id, method);
-                let messages = may(Method::SessionSteer);
-                let starts = may(Method::RunStart);
-                let answers = self.may_answer(&catalog, auth, &p.run_id);
-                let names = [auth.actor_id.clone(), self.canonical_actor_key(auth)].into();
-                let (reader, groups, remote) =
-                    (auth.actor_id.clone(), auth.groups.clone(), auth.remote);
-                let thread = tokio::task::spawn_blocking(move || {
-                    let run = &p.run_id;
-                    eng.run_thread(
-                        run,
-                        &ThreadReader {
-                            names,
-                            remote,
-                            answers: &|open| {
-                                answers
-                                    && eng
-                                        .verify_open_decision_gate_approvers(
-                                            run, open, &reader, &groups,
-                                        )
-                                        .is_ok()
-                            },
-                            messages,
-                            starts,
-                        },
-                    )
-                })
-                .await
-                .map_err(|e| ProtocolError::internal(e.to_string()))??;
+                let reader = self.run_reader(&catalog, auth, &p.run_id);
+                let thread =
+                    tokio::task::spawn_blocking(move || eng.run_thread(&p.run_id, &reader))
+                        .await
+                        .map_err(|e| ProtocolError::internal(e.to_string()))??;
                 to_val(thread)
             }
             "side_chat.get" => {
                 let p: SideChatGetParams = parse_params(params)?;
                 let eng =
                     self.engine_for_run_store_backed_authorized(auth, &p.run_id, "ask about run")?;
-                let reader = side_chat_reader(auth);
+                let reader = self.side_chat_reader(&catalog, auth, &p.run_id);
                 to_val(
                     eng.side_chat(&p.run_id, &reader, p.after.as_deref())
                         .await?,
@@ -3091,7 +3066,7 @@ impl Dispatcher {
                 let p: SideChatAskParams = parse_params(params)?;
                 let eng =
                     self.engine_for_run_store_backed_authorized(auth, &p.run_id, "ask about run")?;
-                let reader = side_chat_reader(auth);
+                let reader = self.side_chat_reader(&catalog, auth, &p.run_id);
                 to_val(
                     eng.ask_side_chat(&p.run_id, &reader, &p.question, p.about)
                         .await?,
@@ -3101,10 +3076,8 @@ impl Dispatcher {
                 let p: RunIdParams = parse_params(params)?;
                 let eng =
                     self.engine_for_run_store_backed_authorized(auth, &p.run_id, "ask about run")?;
-                to_val(
-                    eng.stop_side_chat(&p.run_id, &side_chat_reader(auth))
-                        .await?,
-                )
+                let reader = self.side_chat_reader(&catalog, auth, &p.run_id);
+                to_val(eng.stop_side_chat(&p.run_id, &reader).await?)
             }
             "run.receipt" => {
                 let p: RunIdParams = parse_params(params)?;
@@ -3211,6 +3184,7 @@ impl Dispatcher {
                     &p.run_id,
                     &mut decision,
                 )?;
+                self.mark_own_notes(auth, &mut decision);
                 to_val(decision)
             }
             "decision.note" => {
@@ -3262,7 +3236,7 @@ impl Dispatcher {
                         if let Ok(run) = eng.get_run(&first.run_id) {
                             self.publish_decisions_change(&run);
                         }
-                        to_val(decision_for_reader(&eng, dec, auth.remote)?)
+                        to_val(self.decision_for_reader(auth, &eng, dec)?)
                     }
                     DecisionNoteRequest::Single(p) => {
                         let (effective_actor, _, replay) = self.prepare_delegated_bridge_actor(
@@ -3284,7 +3258,7 @@ impl Dispatcher {
                         if let Ok(run) = eng.get_run(&p.run_id) {
                             self.publish_decisions_change(&run);
                         }
-                        to_val(decision_for_reader(&eng, dec, auth.remote)?)
+                        to_val(self.decision_for_reader(auth, &eng, dec)?)
                     }
                 }
             }
@@ -9569,23 +9543,6 @@ fn parse_params<T: DeserializeOwned>(val: Value) -> Result<T, ProtocolError> {
         .map_err(|e| ProtocolError::invalid("invalid_params", format!("invalid parameters: {e}")))
 }
 
-/// Whose side chat a request reads: whoever this daemon authenticated, never somebody the
-/// request names.
-fn side_chat_reader(auth: &AuthContext) -> yunta_engine::side_chat::Reader {
-    use yunta_engine::side_chat::{Person, Reader};
-    Reader {
-        person: if auth.remote {
-            Person::Named(auth.actor_id.trim().to_string())
-        } else {
-            Person::Local
-        },
-        remote: auth.remote,
-        can_ask: auth
-            .role
-            .can_invoke(yunta_protocol::methods::Method::SideChatAsk),
-    }
-}
-
 /// What a client is told right after it subscribes, on Unix sockets and WebSockets alike: the run
 /// as it is when it is newer than the one the client has, or the last frames of its agents.
 /// Nothing for a run the caller cannot read.
@@ -10256,21 +10213,6 @@ fn load_remote_workflow_draft_view_sync(
         inputs,
         gates,
     }))
-}
-
-/// A decision view as `remote` reads it: a remote reader's view is projected again from events
-/// redacted for a remote reader.
-fn decision_for_reader(
-    eng: &yunta_engine::engine::Engine,
-    view: yunta_protocol::views::DecisionView,
-    remote: bool,
-) -> Result<yunta_protocol::views::DecisionView, ProtocolError> {
-    if remote {
-        let nothing_drafted = yunta_engine::notes::AnswerDraft::default();
-        eng.get_decision_for_reader(&view.run, &view.id, &nothing_drafted, true)
-    } else {
-        Ok(view)
-    }
 }
 
 /// Takes out of a receipt what a remote reader may not see of each session's launch.

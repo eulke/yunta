@@ -20,8 +20,7 @@ use yunta_protocol::thread::ThreadEntryBody;
 use yunta_render::run_window::{
     changes_say, checks_say, decision_says, failure_says, follows_say, message_says, outcome_rows,
     plan_says, Action, Call, ChatAct, ChatRow, Confirmation, ExchangeView, Focus, Link, Opens,
-    OutgoingMessage, Quoted, Reaction, Reader, RunWindow, Said, Ticket, TonedLine, Writing,
-    WritingBox,
+    OutgoingMessage, Quoted, Reaction, RunWindow, Said, Ticket, TonedLine, Writing, WritingBox,
 };
 use yunta_testkit::run_window::{
     Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, ShownBox,
@@ -112,13 +111,9 @@ struct Screen<'a> {
 impl<'a> Screen<'a> {
     fn new(script: &'a RunWindowScript, case: &ScriptCase) -> Result<Self, String> {
         let at = script.moment(&case.at)?;
-        let reader = Reader {
-            role: case.reader.role,
-            name: case.reader.name.clone(),
-        };
         Ok(Self {
             script,
-            model: RunWindow::new(at.run.id.clone(), reader, "window".to_string()),
+            model: RunWindow::new(at.run.id.clone(), case.role, "window".to_string()),
             now: script.now,
             at,
             keeps: BTreeMap::new(),

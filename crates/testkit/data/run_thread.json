@@ -2100,6 +2100,7 @@
           {
             "index": 1,
             "author": "ana",
+            "mine": false,
             "part": {
               "kind": "decision"
             },
@@ -2119,6 +2120,7 @@
           {
             "index": 2,
             "author": "ana",
+            "mine": false,
             "part": {
               "kind": "choice",
               "id": "past-64"
@@ -10004,7 +10006,7 @@
             "decision_kind": "questions",
             "node": "check",
             "question": "Who reads this table?",
-            "detail": "check waits for the answer.",
+            "detail": "check · reviewer waits for the answer.",
             "state": {
               "kind": "open"
             }
@@ -10019,7 +10021,7 @@
             "decision_kind": "questions",
             "node": "check",
             "question": "How many attempts does the queue make?",
-            "detail": "check waits for the answer.",
+            "detail": "check · reviewer-alt waits for the answer.",
             "state": {
               "kind": "open"
             }
@@ -10032,7 +10034,7 @@
             "kind": "decision",
             "decision": "01KZDTMM80ZA6FRDVH3GPWSYYC"
           },
-          "label": "Answer check",
+          "label": "Answer check · reviewer",
           "prompt": "Add a note to your answer…"
         },
         {
@@ -10040,7 +10042,7 @@
             "kind": "decision",
             "decision": "01KZDTMM80K327BW7GCTMY5VV8"
           },
-          "label": "Answer check",
+          "label": "Answer check · reviewer-alt",
           "prompt": "Add a note to your answer…"
         }
       ]

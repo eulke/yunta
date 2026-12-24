@@ -95,7 +95,8 @@
         "decision_kind": "gate",
         "node": "plan-gate",
         "question": "Approve the plan?",
-        "detail": "2 tasks, 1 without a proof.",
+        "detail": "2 tasks. review recommends Approve plan: It covers the request.",
+        "caution": "1 task has no proof.",
         "state": { "kind": "open" }
       }
     },
@@ -108,7 +109,8 @@
         "decision_kind": "gate",
         "node": "plan-gate",
         "question": "Approve the plan?",
-        "detail": "2 tasks, 1 without a proof.",
+        "detail": "2 tasks. review recommends Approve plan: It covers the request.",
+        "caution": "1 task has no proof.",
         "state": { "kind": "answered", "answer": "Approve plan", "by": "you signed", "notes": [] }
       }
     },
@@ -179,7 +181,7 @@
         "decision_kind": "failure",
         "node": "tests",
         "question": "tests failed: exit 101",
-        "detail": "",
+        "detail": "Retry runs the same step again on the same commit.",
         "state": { "kind": "open" }
       }
     },
@@ -192,7 +194,7 @@
         "decision_kind": "failure",
         "node": "tests",
         "question": "tests failed: exit 101",
-        "detail": "",
+        "detail": "Retry runs the same step again on the same commit.",
         "state": { "kind": "answered", "answer": "Retry", "by": "you signed", "notes": [] }
       }
     },
@@ -245,6 +247,7 @@
         "node": "ship-gate",
         "question": "Ship it?",
         "detail": "4 files, 214 checks passed.",
+        "caution": "1 major finding is still open.",
         "state": { "kind": "open" }
       }
     },
@@ -547,7 +550,7 @@
     },
     "plan_gate": {
       "to": { "kind": "decision", "decision": "01J0000000000000000000P1AN" },
-      "label": "To the plan",
+      "label": "Answer plan-gate",
       "prompt": "What should change in the plan?"
     },
     "cap_agent": {
@@ -562,43 +565,43 @@
     },
     "failure": {
       "to": { "kind": "decision", "decision": "01J0000000000000000000FA1R" },
-      "label": "To tests",
+      "label": "Answer tests",
       "prompt": "What should the agent know?"
     },
     "scope": {
       "to": { "kind": "decision", "decision": "01J000000000000000000SC0PE" },
-      "label": "To overflow",
+      "label": "Answer overflow",
       "prompt": "Why, or why not?"
     },
     "cap": {
       "to": { "kind": "decision", "decision": "01J0000000000000000000CAP1" },
-      "label": "To build",
+      "label": "Answer build",
       "prompt": "Why this amount?"
     },
     "questions": {
       "to": { "kind": "decision", "decision": "01J0000000000000000000ASKS" },
-      "label": "To plan",
+      "label": "Answer plan",
       "prompt": "Anything else it should know?"
     },
     "ship_gate": {
       "to": { "kind": "decision", "decision": "01J0000000000000000000SH1P" },
-      "label": "To the change",
+      "label": "Answer ship-gate",
       "prompt": "What should change?"
     },
     "refund_gate": {
       "to": { "kind": "decision", "decision": "01J00000000000000000REFVND" },
-      "label": "To refund",
+      "label": "Answer refund-gate",
       "prompt": "What should change?"
     },
     "start_over": {
       "to": { "kind": "next_run" },
-      "label": "To another run",
+      "label": "Start over",
       "prompt": "What should change?",
       "note": "From a fresh base"
     },
     "follow_up": {
       "to": { "kind": "next_run", "includes": "01J00000000000000000RETRY1" },
-      "label": "To another run",
+      "label": "Start a follow-up",
       "prompt": "What should change next?",
       "note": "From this run's branch"
     }
@@ -717,6 +720,7 @@
         {
           "index": 0,
           "author": "ana",
+          "mine": true,
           "part": { "kind": "task", "task": "cap" },
           "text": "Name the constant.",
           "state": "pending"
@@ -2289,7 +2293,7 @@
         { "step": "open" },
         { "step": "write", "text": "Keep the constant private." },
         { "step": "run_moves", "to": "ship_gate" },
-        { "step": "box_shows", "to": "To the change", "text": "" },
+        { "step": "box_shows", "to": "Answer ship-gate", "text": "" },
         {
           "step": "outgoing_shows",
           "messages": [
@@ -2447,7 +2451,7 @@
       "name": "a_reader_who_cannot_write_has_no_box",
       "rule": "One line stands in its place.",
       "at": "plan_gate_for_another",
-      "reader": { "role": "viewer", "name": "leo" },
+      "role": "viewer",
       "steps": [
         { "step": "open" },
         { "step": "no_box", "words": "You can read this run. An approver answers it." },
@@ -2468,7 +2472,7 @@
       "steps": [
         { "step": "open" },
         { "step": "run_moves", "to": "scope_asked" },
-        { "step": "box_shows", "to": "To overflow" },
+        { "step": "box_shows", "to": "Answer overflow" },
         { "step": "waiting_shows", "questions": [] }
       ]
     },
@@ -2564,12 +2568,11 @@
         },
         {
           "step": "box_shows",
-          "to": "To the plan",
+          "to": "Answer plan-gate",
           "heading": "Approve the plan?",
           "details": [
-            "2 tasks, 1 without a proof.",
-            "review recommends Approve plan: It covers the request.",
-            "Look first: 1 task without a proof."
+            "2 tasks. review recommends Approve plan: It covers the request.",
+            "1 task has no proof."
           ],
           "which": "",
           "placeholder": "What should change in the plan?",
@@ -3007,7 +3010,7 @@
           "messages": [
             {
               "text": "Prove attempt 64.",
-              "says": "To the plan · Not sent. It was answered before you sent this."
+              "says": "Answer plan-gate · Not sent. It was answered before you sent this."
             }
           ]
         }
@@ -3148,11 +3151,11 @@
           "messages": [
             {
               "text": "It is my test.",
-              "says": "To tests · Not sent. It was answered before you sent this."
+              "says": "Answer tests · Not sent. It was answered before you sent this."
             },
             {
               "text": "It only reads it.",
-              "says": "To overflow · Not sent. It was answered before you sent this."
+              "says": "Answer overflow · Not sent. It was answered before you sent this."
             }
           ]
         }
@@ -3184,7 +3187,7 @@
           "messages": [
             {
               "text": "> task cap  Cap the delay at one minute\nName the constant.\n> choice where  In a constant\nMake it a setting.",
-              "says": "To the plan · Not sent. It was answered before you sent this."
+              "says": "Answer plan-gate · Not sent. It was answered before you sent this."
             }
           ]
         }
@@ -3198,7 +3201,7 @@
         { "step": "open" },
         {
           "step": "box_shows",
-          "details": ["4 files, 214 checks passed.", "Look first: 1 major finding."],
+          "details": ["4 files, 214 checks passed.", "1 major finding is still open."],
           "buttons": [{ "label": "Ship pull request", "main": true }, { "label": "Revise plan", "to": "plan" }]
         },
         { "step": "press", "button": "Ship pull request" },
@@ -3333,7 +3336,7 @@
           "messages": [
             {
               "text": "> task cap  Cap the delay at one minute\nName the constant.",
-              "says": "To the plan · Sending"
+              "says": "Answer plan-gate · Sending"
             }
           ]
         },
@@ -3343,7 +3346,7 @@
           "messages": [
             {
               "text": "> task cap  Cap the delay at one minute\nName the constant.",
-              "says": "To the plan · Not sent. This decision is already answered."
+              "says": "Answer plan-gate · Not sent. This decision is already answered."
             }
           ]
         }
@@ -3710,7 +3713,7 @@
       "name": "deleting_a_stopped_run_says_what_is_lost",
       "rule": "A run that can still be resumed is deleted by force, and the window goes with it.",
       "at": "stopped",
-      "reader": { "role": "admin", "name": "ana" },
+      "role": "admin",
       "steps": [
         { "step": "open" },
         { "step": "pick", "item": "Delete run…" },
@@ -3933,7 +3936,7 @@
       "name": "a_change_without_a_revision_asks_for_no_second_look",
       "rule": "What a person is about to sign stands for a revision, and a pull request moves without one.",
       "at": "delivered",
-      "reader": { "role": "admin", "name": "ana" },
+      "role": "admin",
       "steps": [
         { "step": "open" },
         { "step": "pick", "item": "Delete run…" },
@@ -3978,7 +3981,7 @@
       "steps": [
         { "step": "open" },
         { "step": "late_answer", "of": "building" },
-        { "step": "box_shows", "to": "To the change" },
+        { "step": "box_shows", "to": "Answer ship-gate" },
         {
           "step": "header_shows",
           "standing": "Needs you",
@@ -4456,7 +4459,6 @@
           "step": "box_shows",
           "details": [
             "It needs the clock of the tests.",
-            "Look first: 1 task without a proof.",
             "100,000 weighted tokens left. At the current average, the tasks that did not start may use 300,000."
           ]
         }

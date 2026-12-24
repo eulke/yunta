@@ -20,8 +20,9 @@ use super::places::Places;
 use super::prompt::message;
 use super::references::Answer;
 use super::session::{Ask, Listener, Told};
-use super::Person;
+use super::Reader;
 use crate::engine::Engine;
+use crate::thread::RunReader;
 
 /// 110 s for the answer. The ten seconds until the exchange counts as lost are for its end: an
 /// interrupted CLI says what it cost, and that is written.
@@ -34,9 +35,8 @@ pub(super) struct Asked {
     pub(super) exchange: Exchange,
     pub(super) answerer: Answerer,
     pub(super) ledger: RunId,
-    pub(super) person: Person,
+    pub(super) reader: Reader,
     pub(super) reserved: u64,
-    pub(super) remote: bool,
     pub(super) until: Instant,
 }
 
@@ -80,9 +80,8 @@ impl Engine {
             exchange,
             answerer,
             ledger,
-            person,
+            reader,
             reserved,
-            remote,
             until,
         } = asked;
         let mut keeper = Keeper {
@@ -93,9 +92,9 @@ impl Engine {
         };
         let engine = Arc::clone(&self);
         let (of, before) = (chat.clone(), id);
-        let asks = exchange.clone();
+        let (asks, by) = (exchange.clone(), reader.of_run.clone());
         let written =
-            tokio::task::spawn_blocking(move || engine.write_question(&of, before, &asks, remote));
+            tokio::task::spawn_blocking(move || engine.write_question(&of, before, &asks, &by));
         let told = match tokio::time::timeout_at(until, written).await {
             Ok(Ok(Ok((brief, message)))) => {
                 if keeper.hears(&Answer::default(), Some("the run")) {
@@ -106,8 +105,8 @@ impl Engine {
                         message,
                         ledger,
                         reserved,
-                        person,
-                        remote,
+                        person: reader.person,
+                        remote: reader.of_run.remote,
                         until,
                     };
                     self.side_session(&ask, &mut answering.stop, &mut keeper)
@@ -133,11 +132,11 @@ impl Engine {
     /// The page about the run as it is, and the message that asks about it, with no secret and
     /// no directory of this machine in either.
     fn write_question(
-        &self,
+        self: &Arc<Self>,
         chat: &SideChatKey,
         id: u64,
         exchange: &Exchange,
-        remote: bool,
+        reader: &RunReader,
     ) -> Result<(Brief, String), ProtocolError> {
         let redactor = self.active_redactor();
         let tree = self.run_worktree_path(&chat.run);
@@ -147,7 +146,7 @@ impl Engine {
                 .chain([self.project_root(), self.data_dir()]),
         );
         let clean = |text: &str| redactor.redact(&places.left_out(text));
-        let brief = Brief::of(&self.run_record(&chat.run, remote)?).with_each_text(&clean);
+        let brief = Brief::of(&self.run_record(&chat.run, reader)?).with_each_text(&clean);
         let kept = self.kept_exchanges(chat)?;
         let earlier: Vec<&Exchange> = kept
             .iter()
