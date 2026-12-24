@@ -14,7 +14,7 @@ Check the destination and confirm. Yunta creates a Git repository, commits the e
 
 Use `yunta decide <run-id> --no-tui` to read the question and available options in the shell. Use the command beside your choice. In this example, `accept` finishes the check and `repeat` asks Yunta to check again. When more than one decision is open, keep the `--decision` ID in the command.
 
-Use `yunta status <run-id> --follow` to follow progress after a choice. Once a receipt exists, check it with `yunta verify <run-id>`. A recorded decision and a verified receipt describe different steps.
+Use `yunta status <run-id> --follow` to follow progress after a choice. Use `yunta read <run-id>` to read the run from top to bottom: what was asked, what each step did, and every answer. Once a receipt exists, check it with `yunta verify <run-id>`. A recorded decision and a verified receipt describe different steps.
 
 ## Check a launch before starting it
 

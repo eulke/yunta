@@ -1028,6 +1028,33 @@ async fn reading_a_run_finds_the_sessions_of_a_step_and_its_current_plan() {
     assert!(out.stderr.contains("no plan yet"), "{}", out.stderr);
 }
 
+/// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/method_views/thread.rs`
+#[cfg(unix)]
+#[tokio::test]
+async fn reading_a_run_prints_it_from_top_to_bottom_or_as_the_daemon_answers_it() {
+    let recorded = yunta_testkit::run_thread::RecordedRun::in_state("ship").unwrap();
+    let answer = json!(recorded.thread);
+    let id = recorded.run.id.as_str();
+
+    let tx = RecordingTransport::with_responses(vec![Ok(answer.clone())]);
+    let out = run_cli_with_context(&argv(&["read", id]), &tx, StreamContext::non_tty()).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert_eq!(
+        tx.recorded(),
+        [(Method::RunThread, json!({ "run_id": id }))]
+    );
+    assert!(
+        out.stdout.contains(&recorded.thread.moment),
+        "{}",
+        out.stdout
+    );
+
+    let tx = RecordingTransport::with_responses(vec![Ok(answer.clone())]);
+    let args = argv(&["--json", "read", id]);
+    let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    assert_eq!(serde_json::from_str::<Value>(&out.stdout).unwrap(), answer);
+}
+
 /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/method_views/reading.rs`
 #[tokio::test]
 async fn changes_and_questions_go_to_the_daemon_as_they_were_typed() {

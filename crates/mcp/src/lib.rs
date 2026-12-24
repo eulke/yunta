@@ -145,6 +145,7 @@ fn guidance(name: &str) -> Option<&'static str> {
         "run_start" => "Launch the checked request after approval. To correct a stopped run or ask for the next change after a finished one, pass its run ID in follows and keep its workflow, project and target.workspace. Without base, the new run starts from the change that run delivered, or the one it started from when it delivered none, until the project has it. Omit work_item for a new one.",
         "run_list" => "Find the run ID and status. Use run_get for its target, evidence and open decisions.",
         "run_get" => "Inspect target, status, failure attempts and open decisions. can_resolve=false means read only. Tool success can still describe a failed step.",
+        "run_thread" => "Read a run from top to bottom in the words every screen shows. outlook says whether it needs the user. addressees says who takes their words now: decision_resolve for a decision, session_steer for a session, run_start with follows for the next run.",
         "run_events" => "Inspect ordered run history for attempts, automatic retries and decisions. Use run_get for current state.",
         "run_stop" => "Stop an active run after approval and keep its history. Read run_get to check the result.",
         "run_resume" => "Continue a stopped run on its existing base after approval. For committed changes use run_start with follows.",

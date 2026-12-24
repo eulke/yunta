@@ -90,21 +90,15 @@ pub fn render_run_changes(changes: &RunChanges) -> Document {
     if changes.files.is_empty() {
         return doc.with(prose("The run changed no files."));
     }
-    let rows = changes
-        .files
-        .iter()
-        .map(|file| {
-            TableRow::new(vec![
-                cell_plain(moved_path(file)),
-                cell_toned(Tone::Success, format!("+{}", file.added)),
-                cell_toned(Tone::Danger, format!("-{}", file.removed)),
-            ])
-        })
-        .collect();
-    let doc = doc.with(table_block(
-        vec![col_left("File"), col_right("Added"), col_right("Removed")],
-        rows,
-    ));
+    let counts = changes.files.iter().map(|file| {
+        (
+            file.previous_path.as_deref(),
+            file.path.as_str(),
+            file.added,
+            file.removed,
+        )
+    });
+    let doc = doc.with(files_table(counts));
     changes
         .files
         .iter()
@@ -112,11 +106,25 @@ pub fn render_run_changes(changes: &RunChanges) -> Document {
         .fold(doc, |doc, file| doc.with(changed_lines(file)))
 }
 
-fn moved_path(file: &FileChange) -> String {
-    match &file.previous_path {
-        Some(before) => format!("{before} -> {}", file.path),
-        None => file.path.clone(),
-    }
+/// Every file of a change with its lines added and removed: the path it had, when it moved, and
+/// the one it has.
+pub(super) fn files_table<'a>(
+    files: impl IntoIterator<Item = (Option<&'a str>, &'a str, usize, usize)>,
+) -> Block {
+    let rows = files.into_iter().map(|(before, path, added, removed)| {
+        TableRow::new(vec![
+            cell_plain(match before {
+                Some(before) => format!("{before} -> {path}"),
+                None => path.to_owned(),
+            }),
+            cell_toned(Tone::Success, format!("+{added}")),
+            cell_toned(Tone::Danger, format!("-{removed}")),
+        ])
+    });
+    table_block(
+        vec![col_left("File"), col_right("Added"), col_right("Removed")],
+        rows.collect(),
+    )
 }
 
 fn changed_lines(file: &FileChange) -> Block {
