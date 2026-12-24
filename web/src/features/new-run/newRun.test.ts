@@ -819,6 +819,50 @@ describe("the models", () => {
     expect(words({ cannot_launch })).toBe(`${design} gemini-4-neon: Not available`);
   });
 
+  // A model picked there starts the run. A step locked on one takes no pick.
+  it("name the runner nobody declared in its step and take a model in its place", () => {
+    const lacks = (runner: string): Verdict => ({
+      issues: [{ kind: { code: "missing_runners", runners: [runner] }, message: "no", fix: "" }],
+      not_declared: [runner],
+    });
+    const model = on("release", lacks("reviewer"));
+    const reads = () =>
+      stepsOf(model).map(({ models }) => [
+        models.kind === "open" && models.rows.find((row) => row.picked)?.label,
+        models.words,
+      ]);
+    const lacking = ["reviewer", "Not declared"];
+    expect(reads()).toEqual([lacking, lacking]);
+    model.act({ kind: "pick_model", step: "notes", runner: "reviewer" });
+    expect(reads(), "it cannot be picked").toEqual([lacking, lacking]);
+    const [notes] = stepsOf(model);
+    expect(notes?.models.kind === "open" && notes.models.rows[0]?.note).toEqual({
+      kind: "cannot_launch",
+      words: "Not declared",
+      why: "The configuration declares no runner `reviewer`.",
+    });
+    model.act({ kind: "pick_model", step: "notes", runner: "builder" });
+    expect(reads()).toEqual([["gpt-6.2-sol · medium", ""], lacking]);
+
+    const locked = on("acme/build", lacks("reviewer-alt"));
+    expect(stepsOf(locked)[2]?.models.words).toBe(
+      "opus · high and reviewer-alt, by design of this step. reviewer-alt: Not declared",
+    );
+    expect(locked.notice()?.waysOut).toEqual([]);
+  });
+
+  // Two runners of one model read the same, so each says its name.
+  it("tell apart under a locked step two runners of one model", () => {
+    const model = on("acme/build", {}, ({ choices }) => {
+      const { model: name, effort } = had(choices, 1);
+      choices[2] = { ...had(choices, 2), model: name ?? null, effort: effort ?? null };
+    });
+    const [one, other] = ["opus · high · reviewer", "opus · high · reviewer-alt"];
+    expect(stepsOf(model)[2]?.models.words).toBe(
+      `${one} and ${other}, by design of this step. ${other}: ${AFTER}`,
+    );
+  });
+
   it.each([
     ["reviewer", "opus · high", "This step keeps its own model."],
     ["reviewer-alt", "gemini-4-neon", `This step keeps its own model. ${AFTER}`],
@@ -852,6 +896,15 @@ describe("asking at every gate", () => {
     expect(call?.kind).toBe("call");
     if (call && folded) call.kind = "undecided";
     model.checked(send.question, report);
+    const pill = model.pills().find((each) => each.kind === "decisions");
+    expect(pill).toMatchObject({ label: "Asks when needed", state: "default" });
+  });
+
+  it("is on offer for a run too long to list, since the rest may call one", () => {
+    const model = opened(NewRun.of(TARGET));
+    const { send } = model.act({ kind: "pick_workflow", workflow: "tidy" });
+    if (send?.kind !== "preflight") throw new Error("the pick asks about the workflow");
+    model.checked(send.question, reportOf(send.params, "readiness", { truncated: true }));
     const pill = model.pills().find((each) => each.kind === "decisions");
     expect(pill).toMatchObject({ label: "Asks when needed", state: "default" });
   });

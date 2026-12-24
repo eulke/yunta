@@ -987,10 +987,17 @@ export class NewRun {
       .filter((choice) => choice !== null);
   }
 
-  /** The steps that start on a model that cannot launch in them. */
+  /**
+   * The steps that start on a model that cannot launch in them, or on a runner the configuration
+   * does not declare.
+   */
   private blockedSteps(): ReadonlyArray<ExecutionStep> {
-    return this.steps().filter((step) =>
-      this.choicesOf(step).some((model) => cannotLaunchIn(model, step)),
+    const launches = (step: ExecutionStep, runner: string) => {
+      const model = this.choice(runner);
+      return model !== null && cannotLaunchIn(model, step) === null;
+    };
+    return this.steps().filter(
+      (step) => !this.runnersOf(step).every((runner) => launches(step, runner)),
     );
   }
 
@@ -1018,12 +1025,14 @@ export class NewRun {
   }
 
   /**
-   * Whether the run calls a workflow with agents. No report lists the gates of that one, and an
-   * agent of its own may settle them unless the run asks at every gate. The stops of the route do
-   * not say it: they fold a call with the other steps that wait on the same one.
+   * Whether the run calls a workflow with agents, or may: a plan too long to list leaves out steps
+   * that could. No report lists the gates of that one, and an agent of its own may settle them
+   * unless the run asks at every gate. The stops of the route do not say it: they fold a call with
+   * the other steps that wait on the same one.
    */
   private callsAgents(): boolean {
-    return this.plan()?.steps.some((step) => step.path.includes("/")) ?? false;
+    const plan = this.plan();
+    return plan !== null && (plan.truncated || plan.steps.some(({ path }) => path.includes("/")));
   }
 
   // What it says.
@@ -1274,7 +1283,7 @@ export class NewRun {
     const has = (code: PreflightIssueKind["code"]) =>
       issues.some((issue) => issue.kind.code === code);
     const stoppedProvider = has("provider") || has("gateway_unavailable");
-    const wayAround = stoppedProvider || has("policy_denied") ? this.wayAround() : null;
+    const wayAround = this.wayAround();
     for (const issue of issues) {
       const { kind } = issue;
       if (kind.code === "provider") {
@@ -1440,26 +1449,30 @@ export class NewRun {
   }
 
   private stepModels(plan: ExecutionPlan, step: ExecutionStep): Models {
-    const inForce = this.choicesOf(step);
+    const inForce = this.runnersOf(step);
     if (step.locked == null) {
-      const [model] = inForce;
+      const [runner] = inForce;
+      const model = runner === undefined ? null : this.choice(runner);
       const reads = plan.choices.filter((each) => model && modelLabel(each) === modelLabel(model));
-      const runner = model && reads.length > 1 ? runnerLabel(model) : "";
+      const own = model && reads.length > 1 ? runnerLabel(model) : "";
       return {
         kind: "open",
         rows: this.modelRows(plan, step),
         changed: this.pickedRunner(step) !== null,
-        words: [runner, model && this.wordsUnder(model, step)].filter(Boolean).join(". "),
+        words: [own, runner && this.wordsUnder(runner, step)].filter(Boolean).join(". "),
       };
     }
-    const models = step.runners.map((runner) => this.modelCalled(runner));
+    const called = inForce.map((runner) => this.modelCalled(runner));
+    const models = called.map((model, at) =>
+      called.filter((each) => each === model).length > 1 ? `${model} · ${inForce[at]}` : model,
+    );
     const several = models.length > 1;
     const why = several
       ? `${models.slice(0, -1).join(", ")} and ${models.at(-1)}, by design of this step.`
       : step.locked;
-    const said = inForce.flatMap((model) => {
-      const words = this.wordsUnder(model, step);
-      return words ? [several ? `${modelLabel(model)}: ${words}` : words] : [];
+    const said = inForce.flatMap((runner, at) => {
+      const words = this.wordsUnder(runner, step);
+      return words ? [several ? `${models[at]}: ${words}` : words] : [];
     });
     return {
       kind: "locked",
@@ -1468,23 +1481,43 @@ export class NewRun {
     };
   }
 
-  /** What a person should know of `model` in `step`: its mark, and what takes over from it. */
-  private wordsUnder(model: ExecutionRunner, step: ExecutionStep): string {
-    const { note, after } = this.saidOf(model, cannotLaunchIn(model, step));
+  /**
+   * What a person should know of the model of `runner` in `step`: its mark, and what takes over from
+   * it.
+   */
+  private wordsUnder(runner: string, step: ExecutionStep): string {
+    const model = this.choice(runner);
+    const { note, after } = model
+      ? this.saidOf(model, cannotLaunchIn(model, step))
+      : { note: notDeclared(runner), after: "" };
     return [note?.words, after].filter(Boolean).join(". ");
   }
 
+  /**
+   * The choices of `step`, after the runner it starts on when the configuration does not declare
+   * it: a list with no row in force would read as if another were.
+   */
   private modelRows(plan: ExecutionPlan, step: ExecutionStep): ReadonlyArray<ModelRow> {
     const own = ownRunners(step);
-    const running = this.runnersOf(step);
-    return plan.choices.map((choice) => {
-      const row = this.modelRow(choice, cannotLaunchIn(choice, step));
-      return {
-        ...row,
-        note: row.note ?? (own.includes(choice.name) ? DEFAULT : null),
-        picked: running.includes(choice.name),
-      };
-    });
+    const inForce = this.runnersOf(step);
+    const undeclared = inForce.filter((runner) => this.choice(runner) === null);
+    return [
+      ...undeclared.map((runner) => ({
+        runner,
+        label: runner,
+        detail: "",
+        note: notDeclared(runner),
+        picked: true,
+      })),
+      ...plan.choices.map((choice) => {
+        const row = this.modelRow(choice, cannotLaunchIn(choice, step));
+        return {
+          ...row,
+          note: row.note ?? (own.includes(choice.name) ? DEFAULT : null),
+          picked: inForce.includes(choice.name),
+        };
+      }),
+    ];
   }
 
   /**
@@ -1925,6 +1958,15 @@ function pillOf(kind: PillKind, label: string, changed: boolean, problem: boolea
 function modelLabel(runner: ExecutionRunner): string {
   const model = runner.model ?? `${runner.provider_name} default`;
   return runner.effort == null ? model : `${model} · ${runner.effort}`;
+}
+
+/** The mark of a `runner` the configuration does not declare. */
+function notDeclared(runner: string): ModelNote {
+  return {
+    kind: "cannot_launch",
+    words: "Not declared",
+    why: `The configuration declares no runner \`${runner}\`.`,
+  };
 }
 
 /** What tells a runner from another with the same model. */

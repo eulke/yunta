@@ -1534,6 +1534,60 @@
       ]
     },
     {
+      "name": "a_step_on_a_runner_nobody_declared_offers_a_model",
+      "rule": "A step whose runner the configuration does not declare names that runner on its pill and stops the start; the way out gives a model to every step that has none.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "release" },
+        { "step": "preflight_sent", "workflow": "release" },
+        {
+          "step": "report",
+          "issues": [
+            {
+              "kind": { "code": "missing_runners", "runners": ["reviewer"] },
+              "message": "workflow `release` requires undeclared runner: reviewer",
+              "fix": "add the missing runners under `runners:` in `.yunta/config.yaml`",
+              "remediation": { "kind": "edit_config", "scope": "project" }
+            }
+          ],
+          "not_declared": ["reviewer"]
+        },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "release", "state": "default" },
+            { "name": "Model", "label": "reviewer", "state": "problem" },
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" }
+          ]
+        },
+        {
+          "step": "notice_says",
+          "words": "Workflow `release` requires undeclared runner: reviewer. Add the missing runners under `runners:` in `.yunta/config.yaml`."
+        },
+        {
+          "step": "ways_out",
+          "labels": ["Use gpt-6.2-sol · medium", "Open Project Settings"]
+        },
+        { "step": "take_way_out", "label": "Use gpt-6.2-sol · medium" },
+        {
+          "step": "preflight_sent",
+          "workflow": "release",
+          "runners": { "notes": "builder", "publish/announce": "builder" }
+        },
+        { "step": "report", "not_declared": ["reviewer"] },
+        { "step": "notice_says", "words": null },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "release", "state": "default" },
+            { "name": "Model", "label": "gpt-6.2-sol · medium", "state": "changed" },
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" }
+          ]
+        }
+      ]
+    },
+    {
       "name": "a_run_that_calls_a_workflow_can_be_asked_at_every_gate",
       "rule": "A run that calls another workflow can be asked at every gate with nothing to decide early: the gates of the called one are in no report, and asking at every gate reaches them.",
       "steps": [

@@ -34,6 +34,8 @@ export interface Verdict {
   issues?: PreflightIssue[];
   /** The runners that cannot launch, each with why under the `loads` of a step. */
   cannot_launch?: Record<string, NonNullable<ExecutionRunner["blocked"]>>;
+  /** The runners the configuration does not declare, which leaves them out of the choices. */
+  not_declared?: string[];
   /** The runners whose provider ran out of quota lately, each with what is said of it. */
   ran_out?: Record<string, string>;
   /** The run has more steps than the report lists. */
@@ -160,7 +162,8 @@ export function reportOf(run: RunRequest, mode: PreflightMode, verdict: Verdict)
     const picked = run.runners?.[step.path];
     return picked ? { ...step, replaces: step.runners, runners: [picked] } : step;
   });
-  const choices = SCRIPT.models.map((model) => {
+  const declared = SCRIPT.models.filter((model) => !verdict.not_declared?.includes(model.name));
+  const choices = declared.map((model) => {
     const blocked = verdict.cannot_launch?.[model.name];
     const warning = verdict.ran_out?.[model.name];
     return { ...model, ...(blocked ? { blocked } : {}), ...(warning ? { warning } : {}) };

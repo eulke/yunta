@@ -239,6 +239,8 @@ pub struct Verdict {
     pub issues: Vec<PreflightIssue>,
     /// The runners that cannot launch, each with why under the `loads` of a step.
     pub cannot_launch: BTreeMap<String, BTreeMap<LoadsPolicy, LaunchIssueView>>,
+    /// The runners the configuration does not declare, which leaves them out of the choices.
+    pub not_declared: Vec<String>,
     /// The runners whose provider ran out of quota lately, each with what is said of it.
     pub ran_out: BTreeMap<String, String>,
     /// The run has more steps than the report lists.
@@ -355,6 +357,7 @@ impl NewRunScript {
             Vec::new()
         } else {
             let mut choices = self.models.clone();
+            choices.retain(|choice| !verdict.not_declared.contains(&choice.name));
             for choice in &mut choices {
                 let blocked = verdict.cannot_launch.get(&choice.name);
                 choice.blocked = blocked.cloned().unwrap_or_default();
@@ -404,7 +407,9 @@ mod tests {
         assert!(!script.cases.is_empty());
         let model = |name: &str| script.models.iter().any(|model| model.name == name);
         let models_of = |verdict: &Verdict| {
-            let mut named = verdict.cannot_launch.keys().chain(verdict.ran_out.keys());
+            let mut named = (verdict.cannot_launch.keys())
+                .chain(verdict.ran_out.keys())
+                .chain(&verdict.not_declared);
             named.all(|name| model(name))
         };
         for workflow in &script.workflows {

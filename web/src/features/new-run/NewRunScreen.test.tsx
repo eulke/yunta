@@ -455,6 +455,17 @@ describe("under a hand and a keyboard", () => {
     expect(describedBy(notes)).toBe(`Quota warning. ${after}`);
   });
 
+  // A native list whose value is none of its options shows the first one, as if it were picked.
+  it("shows the runner of a step that nobody declared, and not a model in its place", async () => {
+    await open("/new?workflow=release", {}, { not_declared: ["reviewer"] });
+    await user.click(screen.getByRole("button", { name: /^Model: / }));
+    const notes = screen.getByRole<HTMLSelectElement>("combobox", { name: "Model for notes" });
+    expect(notes.selectedOptions[0]?.text).toBe("reviewer");
+    expect(describedBy(notes)).toBe("Not declared");
+    await user.selectOptions(notes, "builder");
+    expect(notes.selectedOptions[0]?.text).toBe("gpt-6.2-sol · medium");
+  });
+
   it("starts from inside a picker with the start keys", async () => {
     const { daemon } = await open("/new?workflow=tidy");
     await write("Round refunds");

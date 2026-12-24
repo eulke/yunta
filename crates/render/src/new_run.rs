@@ -1105,14 +1105,19 @@ impl NewRun {
         runners.filter_map(|runner| self.choice(runner)).collect()
     }
 
-    /// The steps that start on a model that cannot launch in them.
+    /// The steps that start on a model that cannot launch in them, or on a runner the
+    /// configuration does not declare.
     fn blocked_steps(&self) -> Vec<&ExecutionStep> {
+        let launches = |step: &ExecutionStep, runner: &str| {
+            let model = self.choice(runner);
+            model.is_some_and(|model| model.cannot_launch_in(step).is_none())
+        };
         self.plan()
             .into_iter()
             .flat_map(|plan| &plan.steps)
             .filter(|step| {
-                let mut models = self.choices_of(step).into_iter();
-                models.any(|model| model.cannot_launch_in(step).is_some())
+                let mut runners = self.runners_of(step).into_iter();
+                !runners.all(|runner| launches(step, runner))
             })
             .collect()
     }
@@ -1147,12 +1152,14 @@ impl NewRun {
             .map_or(&[], |outline| outline.decisions.as_slice())
     }
 
-    /// Whether the run calls a workflow with agents. No report lists the gates of that one, and an
-    /// agent of its own may settle them unless the run asks at every gate. The stops of the route
-    /// do not say it: they fold a call with the other steps that wait on the same one.
+    /// Whether the run calls a workflow with agents, or may: a plan too long to list leaves out
+    /// steps that could. No report lists the gates of that one, and an agent of its own may settle
+    /// them unless the run asks at every gate. The stops of the route do not say it: they fold a
+    /// call with the other steps that wait on the same one.
     fn calls_agents(&self) -> bool {
-        let mut steps = self.plan().into_iter().flat_map(|plan| &plan.steps);
-        steps.any(|step| step.path.contains('/'))
+        let called = |step: &ExecutionStep| step.path.contains('/');
+        self.plan()
+            .is_some_and(|plan| plan.truncated || plan.steps.iter().any(called))
     }
 
     // What it says.
@@ -1459,9 +1466,7 @@ impl NewRun {
                 PreflightIssueKind::Provider { .. } | PreflightIssueKind::GatewayUnavailable { .. }
             )
         });
-        let way_around = self.way_around().filter(|_| {
-            stopped_provider || has(|kind| matches!(kind, PreflightIssueKind::PolicyDenied { .. }))
-        });
+        let way_around = self.way_around();
         for issue in &issues {
             match &issue.kind {
                 PreflightIssueKind::Provider {
@@ -1669,14 +1674,14 @@ impl NewRun {
     }
 
     fn step_models(&self, plan: &ExecutionPlan, step: &ExecutionStep) -> Models {
-        let in_force = self.choices_of(step);
+        let in_force = self.runners_of(step);
         let Some(reason) = &step.locked else {
-            let words = in_force.first().map(|model| {
-                let label = model_label(model);
+            let words = in_force.first().map(|runner| {
+                let label = self.model_called(runner);
                 let reads = |each: &&ExecutionRunner| model_label(each) == label;
                 let same = plan.choices.iter().filter(reads).count() > 1;
-                let runner = same.then(|| runner_label(model));
-                let words = runner.into_iter().chain(self.words_under(model, step));
+                let own = self.choice(runner).filter(|_| same).map(runner_label);
+                let words = own.into_iter().chain(self.words_under(runner, step));
                 words.collect::<Vec<_>>().join(". ")
             });
             return Models::Open {
@@ -1685,9 +1690,16 @@ impl NewRun {
                 words: words.unwrap_or_default(),
             };
         };
-        let models: Vec<String> = (step.runners.iter())
-            .map(|runner| self.model_called(runner))
-            .collect();
+        let called: Vec<String> = in_force.iter().map(|r| self.model_called(r)).collect();
+        let told_apart = |(runner, model): (&&str, &String)| {
+            let alike = called.iter().filter(|each| *each == model).count() > 1;
+            if alike {
+                format!("{model} · {runner}")
+            } else {
+                model.clone()
+            }
+        };
+        let models: Vec<String> = in_force.iter().zip(&called).map(told_apart).collect();
         let (label, why) = match models.as_slice() {
             [first @ .., last] if !first.is_empty() => (
                 format!("{} reviewers", models.len()),
@@ -1695,11 +1707,11 @@ impl NewRun {
             ),
             _ => (models.concat(), reason.clone()),
         };
-        let said = in_force.into_iter().filter_map(|model| {
-            let words = self.words_under(model, step)?;
+        let said = in_force.iter().zip(&models).filter_map(|(runner, model)| {
+            let words = self.words_under(runner, step)?;
             Some(match models.len() {
                 1 => words,
-                _ => format!("{}: {words}", model_label(model)),
+                _ => format!("{model}: {words}"),
             })
         });
         let said = said.collect::<Vec<_>>().join(". ");
@@ -1709,27 +1721,42 @@ impl NewRun {
         }
     }
 
-    /// What a person should know of `model` in `step`: its mark, and what takes over from it.
-    fn words_under(&self, model: &ExecutionRunner, step: &ExecutionStep) -> Option<String> {
-        let (note, after) = self.said_of(model, model.cannot_launch_in(step));
+    /// What a person should know of the model of `runner` in `step`: its mark, and what takes over
+    /// from it.
+    fn words_under(&self, runner: &str, step: &ExecutionStep) -> Option<String> {
+        let (note, after) = match self.choice(runner) {
+            Some(model) => self.said_of(model, model.cannot_launch_in(step)),
+            None => (Some(not_declared(runner)), None),
+        };
         let note = note.map(|note| note.words().to_string());
         let words: Vec<String> = note.into_iter().chain(after).collect();
         (!words.is_empty()).then(|| words.join(". "))
     }
 
+    /// The choices of `step`, after the runner it starts on when the configuration does not declare
+    /// it: a list with no row in force would read as if another were.
     fn model_rows(&self, plan: &ExecutionPlan, step: &ExecutionStep) -> Vec<ModelRow> {
-        plan.choices
+        let in_force = self.runners_of(step);
+        let undeclared = in_force
             .iter()
-            .map(|choice| {
-                let row = self.model_row(choice, choice.cannot_launch_in(step));
-                let own = own_runners(step).contains(&choice.name);
-                ModelRow {
-                    note: row.note.or(own.then_some(ModelNote::Default)),
-                    picked: self.runners_of(step).contains(&choice.name.as_str()),
-                    ..row
-                }
-            })
-            .collect()
+            .filter(|runner| self.choice(runner).is_none());
+        let undeclared = undeclared.map(|runner| ModelRow {
+            runner: Some((*runner).to_string()),
+            label: (*runner).to_string(),
+            detail: String::new(),
+            note: Some(not_declared(runner)),
+            picked: true,
+        });
+        let declared = plan.choices.iter().map(|choice| {
+            let row = self.model_row(choice, choice.cannot_launch_in(step));
+            let own = own_runners(step).contains(&choice.name);
+            ModelRow {
+                note: row.note.or(own.then_some(ModelNote::Default)),
+                picked: in_force.contains(&choice.name.as_str()),
+                ..row
+            }
+        });
+        undeclared.chain(declared).collect()
     }
 
     /// What is wrong with `choice`, which `stop` keeps from launching, and what takes over from
@@ -2316,6 +2343,14 @@ fn model_label(runner: &ExecutionRunner) -> String {
     match &runner.effort {
         Some(effort) => format!("{model} · {effort}"),
         None => model,
+    }
+}
+
+/// The mark of a `runner` the configuration does not declare.
+fn not_declared(runner: &str) -> ModelNote {
+    ModelNote::CannotLaunch {
+        words: "Not declared",
+        why: format!("The configuration declares no runner `{runner}`."),
     }
 }
 

@@ -348,6 +348,14 @@ fn a_run_that_calls_a_workflow_with_agents_can_be_asked_at_every_gate() {
             "folded: {folded}"
         );
     }
+    let mut screen = Screen::on("tidy");
+    let too_long_to_list = Verdict {
+        truncated: true,
+        ..Verdict::default()
+    };
+    screen.answer(too_long_to_list, |_| {});
+    let asks = state("Asks when needed", PillState::Default);
+    assert_eq!(screen.pill(PillKind::Decisions), asks, "the rest may call");
 }
 
 #[test]
@@ -1105,6 +1113,45 @@ fn under_a_step_stands_what_a_person_should_know_of_its_model() {
     }
 }
 
+/// Each step names the runner it lacks, and a model picked there starts the run. A step locked on
+/// one takes no pick, so nothing here starts that run.
+#[test]
+fn a_step_names_the_runner_nobody_declared_and_takes_a_model_in_its_place() {
+    let lacks = |runner: &str| Verdict {
+        issues: vec![issue(PreflightIssueKind::MissingRunners {
+            runners: vec![runner.into()],
+        })],
+        not_declared: vec![runner.into()],
+        ..Verdict::default()
+    };
+    let mut screen = Screen::on("release");
+    screen.answer(lacks("reviewer"), |_| {});
+    let lacking = "reviewer: Not declared";
+    let each = [pair("notes", lacking), pair("publish/announce", lacking)];
+    assert_eq!(screen.step_rows(), each);
+    screen.pick_model(Some("notes"), Some("reviewer"));
+    assert_eq!(screen.step_rows(), each, "it cannot be picked");
+    let Some(ModelPicker::Steps { steps, .. }) = screen.model.model_picker() else {
+        panic!("release has several steps");
+    };
+    let Models::Open { rows, .. } = &steps[0].models else {
+        panic!("a person picks the model of notes");
+    };
+    let words = "Not declared";
+    let why = "The configuration declares no runner `reviewer`.".to_string();
+    assert_eq!(rows[0].note, Some(ModelNote::CannotLaunch { words, why }));
+    screen.pick_model(Some("notes"), Some("builder"));
+    let picked = pair("notes", "gpt-6.2-sol · medium, changed");
+    assert_eq!(screen.step_rows()[0], picked);
+
+    let mut screen = Screen::on("acme/build");
+    screen.answer(lacks("reviewer-alt"), |_| {});
+    let design = "opus · high and reviewer-alt, by design of this step.";
+    let locked = format!("2 reviewers: {design} reviewer-alt: Not declared");
+    assert_eq!(screen.step_rows()[2], pair("review", &locked));
+    assert_eq!(screen.model.notice().expect("a notice").ways_out, []);
+}
+
 #[test]
 fn what_a_provider_refused_is_said_once_however_many_steps_use_it() {
     let mut screen = Screen::on("acme/build");
@@ -1264,6 +1311,21 @@ fn a_locked_step_says_what_a_person_should_know_of_each_of_its_models() {
             pair("review", &format!("{design} {says}"))
         );
     }
+}
+
+/// Two runners of one model read the same, so each says its name.
+#[test]
+fn a_locked_step_tells_two_runners_of_one_model_apart() {
+    let mut screen = Screen::on("acme/build");
+    let [_, reviewer, alt] = screen.script.models.as_mut_slice() else {
+        panic!("the script has three models");
+    };
+    (alt.model, alt.effort) = (reviewer.model.clone(), reviewer.effort.clone());
+    screen.report(vec![], &[]);
+    let (one, other) = ("opus · high · reviewer", "opus · high · reviewer-alt");
+    let after = "Falls back to opus · high, then gpt-6.2-sol · medium";
+    let words = format!("2 reviewers: {one} and {other}, by design of this step. {other}: {after}");
+    assert_eq!(screen.step_rows()[2], pair("review", &words));
 }
 
 #[test]
