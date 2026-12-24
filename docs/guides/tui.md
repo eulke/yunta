@@ -46,7 +46,7 @@ Press `s` from Inbox or Runs, write what the run is for and press `Enter`. The t
 - **Decisions** answers a gate before the run reaches it. With **Ask at every gate**, nothing passes without you. That includes the workflows the run calls, whose gates the list does not show.
 - **Options** holds the values the workflow does not require. A value left at its default is not sent, so the workflow applies its own.
 
-An option shows when there is something to choose. The line under the box says what the run does and when it asks you, the steps show the same path, and **Details** lists the paths it writes. A line under the steps that starts with `!` is a warning and does not stop the run. It says, for example, that the provider of a model in use ran out of quota in the last hour. Until you write, the recent runs below offer their request and workflow.
+An option shows when there is something to choose. The line under the box says what the run does and when it asks you, the steps show the same path, and **Details** lists the paths it writes. A line over the steps that starts with `!` is a warning and does not stop the run. It says, for example, that the provider of a model in use ran out of quota in the last hour. Until you write, the recent runs below offer their request and workflow.
 
 - `Enter` waits for no check. When a value is missing, the screen names it and moves you to its field.
 - When a model, or one it falls back to, cannot launch on this machine, the screen says why and offers one that can. After you fix the provider, choose **Check again**. Move to a way out with `Tab` and take it with `Enter`. One that opens Settings, Providers or Migrations comes back to the same request with `Esc`.

@@ -10,7 +10,7 @@ use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::Role;
 use yunta_protocol::views::{
     DaemonStatusView, DecisionSummaryView, LaunchIssueView, PreflightIssue, PreflightIssueKind,
-    ProjectInitView, RemediationAction, RunTargetView, SessionView,
+    ProjectInitView, RemediationAction, RunTargetView, SessionView, WorkflowInputView,
 };
 
 use super::*;
@@ -1021,6 +1021,42 @@ fn the_key_bar_leaves_out_what_does_not_fit_and_cuts_nothing() {
     let mut driver = on_screen(&script, &theme, SMALL, "acme/build");
     let small = "NEW RUN   Enter start  Ctrl+N new line  Tab options";
     assert_eq!(driver.paint().keys.trim(), small);
+}
+
+/// A person starts the run without what they would have to look for, so what goes first under a
+/// box that leaves little room is what the run does and what to know before it.
+#[test]
+fn a_warning_shows_under_a_full_box_on_the_smallest_terminal() {
+    let (mut script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut workflows = script.workflows.iter_mut();
+    let build = workflows.find(|offered| offered.listed.name == "acme/build");
+    let inputs = &mut build.expect("the script has the workflow").listed.inputs;
+    let request = inputs[0].clone();
+    inputs.extend((1..=4).map(|at| WorkflowInputView {
+        name: format!("field {at}"),
+        is_request: false,
+        ..request.clone()
+    }));
+    let mut driver = on_screen(&script, &theme, SMALL, "acme/build");
+    driver.reach_field(REQUEST_FIELD).expect("it has a request");
+    let lines: Vec<String> = (1..=TEXT_ROWS).map(|at| format!("line {at}")).collect();
+    driver.app.handle_paste(&lines.join("\n"));
+    driver.does(Step::Report(Verdict {
+        ran_out: [(
+            "reviewer".to_string(),
+            "Claude Code ran out of quota.".into(),
+        )]
+        .into(),
+        ..Verdict::default()
+    }));
+    let seen = driver.paint();
+    println!("{}", seen.rows.join("\n"));
+    assert_eq!(
+        seen.warnings,
+        ["Claude Code ran out of quota."],
+        "{}",
+        seen.rows.join("\n")
+    );
 }
 
 #[test]

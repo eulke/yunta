@@ -1123,9 +1123,11 @@ impl Painted {
                 self.warnings.push(warning.to_string());
                 continue;
             }
-            if let Some(warning) = self.warnings.last_mut().filter(|_| !words.is_empty()) {
+            // The rows of a warning go on under its words, and the route starts at the edge.
+            let goes_on = words.strip_prefix(&" ".repeat(WARNING_SIGN_CELLS));
+            if let (Some(more), Some(warning)) = (goes_on, self.warnings.last_mut()) {
                 warning.push(' ');
-                warning.push_str(words.trim_start());
+                warning.push_str(more);
                 continue;
             }
             match link.filter(|_| !opened) {

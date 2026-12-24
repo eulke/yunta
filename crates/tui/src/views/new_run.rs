@@ -36,8 +36,8 @@ use crate::theme::TuiTheme;
 /// and a request is a few sentences.
 const REQUEST_ROWS: usize = 3;
 
-/// The rows under the box a full box leaves on a short terminal: the summary in two and the start
-/// of the route.
+/// The rows under the box a full box leaves on a short terminal: the summary in two, the first
+/// words of a warning or the start of the route, and how much is left out.
 const UNDER_ROWS: usize = 4;
 
 /// The cells what goes under the box starts at, so it stands apart from the box and its text.
@@ -565,57 +565,23 @@ impl View<'_> {
         flow(painted, PILL_GAP, self.text_cells())
     }
 
-    /// What the run will do, what to know before it does, and the runs to start again from.
+    /// What the run will do, what to know before it does, its route, and the runs to start again
+    /// from. A short terminal cuts it from the end, and a person who does not see a warning starts
+    /// the run without it, so the warnings go before the route.
     fn under(&self) -> Region {
         let theme = self.theme;
         let width = self.cols.saturating_sub(2 * UNDER_SIDE);
         let run = &self.screen.run;
         let mut under = Region::default();
-        if let Some(outline) = run.outline() {
-            let words = if self.screen.details {
-                HIDE_DETAILS
-            } else {
-                DETAILS
-            };
-            let mut summary = wrapped(&theme.words(&outline.summary), width);
-            // The words that open the details follow the sentence when they fit after it.
-            let last = summary.pop().unwrap_or_default();
-            under.extend(summary, theme.body());
-            let used = display_width(&last);
-            let style = self.pick_style(&Place::Details, theme.tone(Tone::Accent));
-            let open = Span::styled(words, style);
-            let at = if used + 1 + display_width(words) <= width {
-                let last = Span::styled(format!("{last} "), theme.body());
-                under.push(Line::from(vec![last, open]));
-                used + 1
-            } else {
-                under.push(Line::styled(last, theme.body()));
-                under.push(Line::from(open));
-                0
-            };
-            let line = under.lines.len() - 1;
-            if self.screen.details {
-                self.details(&mut under, width);
-            }
+        let outline = run.outline();
+        let details = outline.map(|outline| self.summary(&mut under, &outline.summary, width));
+        self.warnings(&mut under, width);
+        if let Some(outline) = outline {
             under.lines.extend(rail_lines(&outline.stops, width, theme));
-            if self.on(&Place::Details) {
-                under.focus = Some(line..under.lines.len());
-                under.focus_column = at;
-            }
         }
-        for warning in run.warnings() {
-            let rows = wrapped(
-                &self.said(warning),
-                width.saturating_sub(WARNING_SIGN_CELLS),
-            );
-            for (at, row) in rows.into_iter().enumerate() {
-                let sign = if at == 0 { WARNING_SIGN } else { "" };
-                let sign = pad_to_width(sign, WARNING_SIGN_CELLS, "");
-                under.push(Line::from(vec![
-                    Span::styled(sign, theme.tone(Tone::Warning)),
-                    Span::styled(row, theme.body()),
-                ]));
-            }
+        if let Some((line, column)) = details.filter(|_| self.on(&Place::Details)) {
+            under.focus = Some(line..under.lines.len());
+            under.focus_column = column;
         }
         let recent = run.recent_runs();
         if recent.is_empty() {
@@ -644,6 +610,53 @@ impl View<'_> {
             ]));
         }
         under
+    }
+
+    /// The sentence that says what the run will do, with the details under it while they are open.
+    /// Returns the line and the column of the words that open them.
+    fn summary(&self, under: &mut Region, sentence: &str, width: usize) -> (usize, usize) {
+        let theme = self.theme;
+        let words = if self.screen.details {
+            HIDE_DETAILS
+        } else {
+            DETAILS
+        };
+        let mut rows = wrapped(&theme.words(sentence), width);
+        // The words that open the details follow the sentence when they fit after it.
+        let last = rows.pop().unwrap_or_default();
+        under.extend(rows, theme.body());
+        let used = display_width(&last);
+        let style = self.pick_style(&Place::Details, theme.tone(Tone::Accent));
+        let open = Span::styled(words, style);
+        let column = if used + 1 + display_width(words) <= width {
+            let last = Span::styled(format!("{last} "), theme.body());
+            under.push(Line::from(vec![last, open]));
+            used + 1
+        } else {
+            under.push(Line::styled(last, theme.body()));
+            under.push(Line::from(open));
+            0
+        };
+        let line = under.lines.len() - 1;
+        if self.screen.details {
+            self.details(under, width);
+        }
+        (line, column)
+    }
+
+    fn warnings(&self, under: &mut Region, width: usize) {
+        for warning in self.screen.run.warnings() {
+            let room = width.saturating_sub(WARNING_SIGN_CELLS);
+            let rows = wrapped(&self.said(warning), room);
+            for (at, row) in rows.into_iter().enumerate() {
+                let sign = if at == 0 { WARNING_SIGN } else { "" };
+                let sign = pad_to_width(sign, WARNING_SIGN_CELLS, "");
+                under.push(Line::from(vec![
+                    Span::styled(sign, self.theme.tone(Tone::Warning)),
+                    Span::styled(row, self.theme.body()),
+                ]));
+            }
+        }
     }
 
     fn details(&self, under: &mut Region, width: usize) {
