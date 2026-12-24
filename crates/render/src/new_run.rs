@@ -641,11 +641,12 @@ impl NewRun {
             ),
         };
         // The branch can move before the daemon has the start, so a correction names the commit it
-        // checked.
-        let base = match (self.stopped_commit(), self.last_answer()) {
-            (Some(_), Some(answer)) => Some(answer.report.base_sha.clone()),
-            _ => run.base.clone(),
+        // checked. A branch with no commit is the daemon's to refuse.
+        let checked = match (self.stopped_commit(), self.last_answer()) {
+            (Some(_), Some(answer)) => answer.report.base_sha.clone(),
+            _ => None,
         };
+        let base = checked.or_else(|| run.base.clone());
         self.start = Start::InFlight(run.clone());
         Reaction {
             send: Some(Call::Start(Box::new(RunStartParams {
@@ -1059,10 +1060,10 @@ impl NewRun {
     }
 
     fn starts_from_the_stopped_commit(&self) -> bool {
-        self.last_answer().is_some_and(|answer| {
-            answer.run.base == self.starts_from
-                && self.stopped_commit() == Some(answer.report.base_sha.as_str())
-        })
+        let (Some(stopped), Some(answer)) = (self.stopped_commit(), self.last_answer()) else {
+            return false;
+        };
+        answer.run.base == self.starts_from && answer.report.base_sha.as_deref() == Some(stopped)
     }
 
     /// Whether the project holds another repository than the one the stopped run worked in: its

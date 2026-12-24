@@ -2338,7 +2338,7 @@ export type PreflightIssueKind = {
 export type PreflightMode = "launch" | "readiness";
 
 export type PreflightReport = {
-  base_sha: string;
+  base_sha?: string | null | undefined;
   execution?: ExecutionPlan | undefined;
   inputs?: Array<WorkflowInputView> | undefined;
   issues: Array<PreflightIssue>;

@@ -722,10 +722,11 @@ fn kinds(report: &PreflightReport) -> Vec<&PreflightIssueKind> {
 
 /// `run.start` is refused by the launch report `run.preflight` gives for the same request, and
 /// starts no run: a required input left out, a value of the wrong type, an answer to a gate the
-/// workflow does not have, a provider the machine cannot launch, and a provider and a start the
-/// policy denies. The refusal is `Invalid` when the request is what to change and `Refused`
-/// otherwise. A request the report passes starts, and a start retried under its idempotency key
-/// gets its run back while that run fills `limits.parallel_runs`.
+/// workflow does not have, a branch that is gone, a provider the machine cannot launch, and a
+/// provider and a start the policy denies. The refusal is `Invalid` when the request is what to
+/// change and `Refused` otherwise. A request the report passes starts from the commit the report
+/// names, and a start retried under its idempotency key gets its run back while that run fills
+/// `limits.parallel_runs`.
 ///
 /// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/launch_check.rs`, `crates/protocol/src/views.rs`
 #[tokio::test]
@@ -776,6 +777,14 @@ async fn run_start_is_refused_by_the_launch_report_and_starts_no_run() {
             rule: "unknown_gate".into()
         }]
     );
+
+    let gone = RunRequest {
+        base: Some("gone".into()),
+        ..ship(&[])
+    };
+    let (_, report) = refused_start(&fx, &gone).await;
+    assert_eq!(kinds(&report), vec![&PreflightIssueKind::BaseRefInvalid]);
+    assert_eq!(report.base_sha, None, "a branch that is gone has no commit");
 
     let not_installed = fixture();
     let (err, report) = refused_start(&not_installed, &ship(&[])).await;
@@ -860,6 +869,7 @@ async fn run_start_is_refused_by_the_launch_report_and_starts_no_run() {
     assert!(passed.ok(), "{passed:#?}");
     let run: RunView =
         serde_json::from_value(call_rpc(&fx.disp, "run.start", json!(first)).await).unwrap();
+    assert_eq!(passed.base_sha.as_deref(), Some(run.base_sha.as_str()));
 
     // The run passes its gate in the log alone, so it counts as running without a session.
     let gate = fx

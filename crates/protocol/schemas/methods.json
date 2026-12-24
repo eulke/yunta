@@ -3382,7 +3382,11 @@
         "description": "Whether a run request can start, as `run.preflight` answers it and as `run.start` is\nrefused by it: every blocker is one issue, and the report is `ok` when it has none.",
         "properties": {
           "base_sha": {
-            "type": "string"
+            "description": "The commit the run would start from, absent when the request's base names none.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "execution": {
             "$ref": "#/$defs/ExecutionPlan"
@@ -3437,7 +3441,6 @@
           "mode",
           "ok",
           "workflow",
-          "base_sha",
           "warnings",
           "issues"
         ],

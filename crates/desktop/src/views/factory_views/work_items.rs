@@ -1432,10 +1432,13 @@ impl FactoryWorkspaceView {
                             }
                         })
                         .unwrap_or_else(|| "verified".to_string());
+                    let base = (report.base_sha.as_ref())
+                        .map(|sha| format!(" · base {sha}"))
+                        .unwrap_or_default();
                     review_box = review_box.child(caption(
                         format!(
-                            "Preflight OK · workflow `{}` · base {} · write scope: {scope}",
-                            report.workflow, report.base_sha
+                            "Preflight OK · workflow `{}`{base} · write scope: {scope}",
+                            report.workflow
                         ),
                         theme,
                     ));

@@ -331,11 +331,16 @@ function opened(model: NewRun): NewRun {
   return model;
 }
 
-/** Answers the question `reaction` asks with a report that finds nothing wrong. */
+/** A correction the person is on, with the first check still unanswered. */
+function correction(): NewRun {
+  return opened(NewRun.correcting(TARGET, STOPPED, "key"));
+}
+
+/** Answers the question `reaction` asks with a report that finds nothing wrong but its commit. */
 function answerTo(
   model: NewRun,
   reaction: Reaction,
-  baseSha = "abc1234",
+  baseSha: string | null = "abc1234",
   target?: PreflightReport["target"],
 ): Reaction {
   if (reaction.send?.kind !== "preflight") {
@@ -435,11 +440,6 @@ describe("a correction", () => {
     expect(model.workflow()).toBe("tidy");
     expect(model.recentRuns()).toEqual([]);
   });
-
-  /** A correction the person is on, with the first check still unanswered. */
-  function correction(): NewRun {
-    return opened(NewRun.correcting(TARGET, STOPPED, "key"));
-  }
 
   it("asks before it repeats the stopped run's own commit, and every start carries one key", () => {
     const model = correction();
@@ -570,6 +570,19 @@ describe("a correction", () => {
     expect(model.notice()).toBeNull();
     expect(start.send?.kind).toBe("start");
   });
+});
+
+// A branch that is gone has no commit to name. The start names the branch, which the daemon refuses:
+// with no base at all it would start from the project's.
+it("names the branch it starts from when that one is gone", () => {
+  const draft = opened(NewRun.of(TARGET));
+  draft.act({ kind: "pick_workflow", workflow: "release" });
+  for (const model of [draft, correction()]) {
+    answerTo(model, model.act({ kind: "start_from", branch: "fix" }), null);
+    const start = model.act({ kind: "start" });
+    const sent = start.send?.kind === "start" ? start : answerTo(model, start, null);
+    expect(sent.send).toMatchObject({ kind: "start", params: { base: "fix" } });
+  }
 });
 
 describe("a search of workflows", () => {

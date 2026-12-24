@@ -3757,7 +3757,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                             mode: yunta_protocol::methods::PreflightMode::Readiness,
                             target: None,
                             workflow: params["workflow"].as_str().unwrap_or("").to_string(),
-                            base_sha: "abc1234".to_string(),
+                            base_sha: Some("abc1234".to_string()),
                             warnings: Vec::new(),
                             issues: Vec::new(),
                             project_initialized: true,
@@ -4580,7 +4580,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                             .as_str()
                             .unwrap_or("yunta/fix")
                             .to_string(),
-                        base_sha: "abc1234".to_string(),
+                        base_sha: Some("abc1234".to_string()),
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,
@@ -4955,7 +4955,7 @@ async fn gpui_maintenance_recovery_checks_new_run_again_and_hydrates_background_
                             .as_str()
                             .unwrap_or("yunta/fix")
                             .to_string(),
-                        base_sha: "abc1234".to_string(),
+                        base_sha: Some("abc1234".to_string()),
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,
@@ -12146,7 +12146,7 @@ fn workspace_creation_view_syncs_server_enabled_state_and_renders_all_notice_mod
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: None,
                         workflow: "yunta/fix".into(),
-                        base_sha: "abc123".into(),
+                        base_sha: Some("abc123".into()),
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,

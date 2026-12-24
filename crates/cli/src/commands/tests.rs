@@ -658,7 +658,6 @@ async fn doctor_fails_closed_when_zero_providers_or_sandbox_unavailable_and_box_
         "mode": "launch",
         "ok": false,
         "workflow": "yunta/fix",
-        "base_sha": "",
         "warnings": [],
         "issues": [{
             "kind": { "code": "project_not_initialized" },
@@ -693,6 +692,10 @@ async fn doctor_fails_closed_when_zero_providers_or_sandbox_unavailable_and_box_
     assert!(
         combined.contains("run `yunta init`"),
         "blocked preflight output must render issue fix hint, got: {combined}"
+    );
+    assert!(
+        !combined.contains("base"),
+        "a report with no commit prints no base, got: {combined}"
     );
 }
 
@@ -2377,7 +2380,7 @@ async fn a_blocked_preflight_and_a_refused_start_exit_with_whose_fix_it_is() {
             target: None,
             mode: PreflightMode::Launch,
             workflow: "yunta/fix".into(),
-            base_sha: "abc1234".into(),
+            base_sha: Some("abc1234".into()),
             warnings: Vec::new(),
             issues,
             project_initialized: true,

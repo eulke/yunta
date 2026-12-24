@@ -1026,10 +1026,8 @@ fn format_workflow_input_line(input: &WorkflowInputView) -> String {
 }
 
 fn preflight_header(report: &PreflightReport) -> Document {
-    let mut rows = vec![
-        kv("status", report.status()),
-        kv_code("base", &report.base_sha),
-    ];
+    let mut rows = vec![kv("status", report.status())];
+    rows.extend(report.base_sha.as_ref().map(|sha| kv_code("base", sha)));
     if let Some(target) = &report.target {
         append_target_facts(&mut rows, target, None);
     }

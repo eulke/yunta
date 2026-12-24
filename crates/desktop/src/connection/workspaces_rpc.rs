@@ -1861,7 +1861,7 @@ impl DaemonConnection {
                         }
                     }),
                     workflow: item.workflow.clone(),
-                    base_sha: "4a91c8e".to_string(),
+                    base_sha: Some("4a91c8e".to_string()),
                     warnings: Vec::new(),
                     issues,
                     project_initialized: true,

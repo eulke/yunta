@@ -98,7 +98,7 @@ pub(crate) fn report(params: &RunPreflightParams) -> PreflightReport {
         mode: *mode,
         target: Some(target(run)),
         workflow: run.workflow.clone(),
-        base_sha: "4a91c8e".to_string(),
+        base_sha: Some("4a91c8e".to_string()),
         warnings: Vec::new(),
         project_initialized: true,
         execution,

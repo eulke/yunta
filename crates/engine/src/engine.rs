@@ -7303,7 +7303,7 @@ impl Engine {
         }
 
         let base_sha = match self.resolve_effective_base_sha(req.base.as_deref(), &cfg) {
-            Ok(sha) => sha,
+            Ok(sha) => Some(sha),
             Err(e) => {
                 let msg = format!("cannot resolve base ref: {}", e.fix);
                 let fix = "pass an existing git ref via `--base <ref>` or create an initial commit"
@@ -7314,7 +7314,7 @@ impl Engine {
                     fix,
                     remediation: None,
                 });
-                String::new()
+                None
             }
         };
 

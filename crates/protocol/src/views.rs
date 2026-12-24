@@ -1558,7 +1558,9 @@ pub struct PreflightReport {
     pub mode: PreflightMode,
     pub target: Option<RunTargetView>,
     pub workflow: String,
-    pub base_sha: String,
+    /// The commit the run would start from. `None` when the request's base names no commit, which
+    /// an issue says.
+    pub base_sha: Option<String>,
     pub warnings: Vec<String>,
     pub issues: Vec<PreflightIssue>,
     pub project_initialized: bool,
@@ -1581,7 +1583,9 @@ struct PreflightReportJson {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target: Option<RunTargetView>,
     workflow: String,
-    base_sha: String,
+    /// The commit the run would start from, absent when the request's base names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_sha: Option<String>,
     warnings: Vec<String>,
     issues: Vec<PreflightIssue>,
     #[serde(default)]
@@ -1792,7 +1796,7 @@ mod tests {
             mode,
             target: None,
             workflow: "fix".into(),
-            base_sha: "abc".into(),
+            base_sha: Some("abc".into()),
             warnings: vec!["pinned starter model".into()],
             issues,
             project_initialized: true,

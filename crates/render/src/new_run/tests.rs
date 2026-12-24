@@ -79,7 +79,9 @@ impl Screen {
 
     /// Answers the last question with a report that finds nothing wrong, from the commit `base`.
     fn report_at(&mut self, base: &str) {
-        self.answer(Verdict::default(), |report| report.base_sha = base.into());
+        self.answer(Verdict::default(), |report| {
+            report.base_sha = Some(base.into())
+        });
     }
 
     /// Answers the last question with the report of `verdict`, as `change` leaves it.
@@ -1609,6 +1611,26 @@ fn a_correction_asks_which_commit_it_starts_from_before_it_goes_out() {
     }
 }
 
+/// A branch that is gone has no commit to name. The start names the branch, which the daemon
+/// refuses: with no base at all it would start from the project's.
+#[test]
+fn a_start_from_a_branch_that_is_gone_names_it() {
+    let gone = |screen: &mut Screen| {
+        let verdict = verdict(vec![issue(PreflightIssueKind::BaseRefInvalid)], &[]);
+        screen.answer(verdict, |report| report.base_sha = None);
+    };
+    for mut screen in [Screen::on("release"), correction()] {
+        screen.act(Action::StartFrom("fix".into()));
+        gone(&mut screen);
+        screen.act(Action::Start);
+        if screen.start.is_none() {
+            gone(&mut screen);
+        }
+        let start = screen.start.take().expect("the daemon judges the start");
+        assert_eq!(start.run.base.as_deref(), Some("fix"));
+    }
+}
+
 /// The fix is in what no commit has, so the run starts from another tree than the stopped one.
 #[test]
 fn a_correction_with_uncommitted_changes_starts_from_the_same_commit() {
@@ -1685,7 +1707,7 @@ fn a_correction_in_another_repository_does_not_start() {
     let mut screen = Screen::of(script(), model);
     let answer = |screen: &mut Screen, origin: &str| {
         screen.answer(Verdict::default(), |report| {
-            report.base_sha = "fed9876".into();
+            report.base_sha = Some("fed9876".into());
             report.target = Some(repository(origin));
         });
     };

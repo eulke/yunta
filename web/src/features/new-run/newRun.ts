@@ -562,8 +562,9 @@ export class NewRun {
         ? { corrects: this.subject.run, idempotency_key: this.subject.idempotencyKey }
         : {};
     // The branch can move before the daemon has the start, so a correction names the commit it
-    // checked.
-    const base = this.stoppedCommit() === null ? run.base : this.lastAnswer()?.report.base_sha;
+    // checked. A branch with no commit is the daemon's to refuse.
+    const checked = this.stoppedCommit() === null ? null : this.lastAnswer()?.report.base_sha;
+    const base = checked ?? run.base;
     return {
       send: { kind: "start", params: { ...run, ...correction, base, return_after_commit: true } },
       focus: null,
@@ -938,10 +939,12 @@ export class NewRun {
 
   private startsFromTheStoppedCommit(): boolean {
     const answer = this.lastAnswer();
+    const stopped = this.stoppedCommit();
     return (
       answer !== null &&
+      stopped !== null &&
       (answer.run.base ?? null) === this.startsFrom &&
-      answer.report.base_sha === this.stoppedCommit()
+      answer.report.base_sha === stopped
     );
   }
 

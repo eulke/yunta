@@ -2113,7 +2113,7 @@ mod tests {
                 mode: PreflightMode::Launch,
                 target: None,
                 workflow: "fix".into(),
-                base_sha: String::new(),
+                base_sha: None,
                 warnings: Vec::new(),
                 issues: vec![PreflightIssue {
                     kind,

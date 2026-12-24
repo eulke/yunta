@@ -1546,7 +1546,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
                             .as_str()
                             .unwrap_or("vault-rotate")
                             .to_string(),
-                        base_sha: "abc1234".into(),
+                        base_sha: Some("abc1234".into()),
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,
@@ -2955,7 +2955,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                             rejected_paths: Vec::new(),
                         }),
                         workflow: "vault-rotate".into(),
-                        base_sha: "abc1234".into(),
+                        base_sha: Some("abc1234".into()),
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,
