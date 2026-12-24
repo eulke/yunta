@@ -542,13 +542,13 @@ async fn a_grant_answers_what_the_engine_raised() {
     );
 }
 
-/// A client of protocol 1 reads and writes `run.grant`, `decision.resolve` and the preflight
-/// report in shapes this daemon does not speak, so `initialize` refuses it as `incompatible`
-/// before any call it could not decode; a client of the current version is accepted.
+/// A client of an earlier protocol reads and writes some calls in shapes this daemon does not
+/// speak, so `initialize` refuses it as `incompatible` before any call it could not decode; a
+/// client of the current version is accepted.
 ///
 /// Reached by: `crates/protocol/src/methods.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
-async fn a_client_of_protocol_1_is_refused_at_initialize() {
+async fn a_client_of_an_earlier_protocol_is_refused_at_initialize() {
     use yunta_protocol::methods::PROTOCOL_VERSION;
     use yunta_protocol::rpc::{RpcId, RpcRequest};
 
@@ -565,10 +565,14 @@ async fn a_client_of_protocol_1_is_refused_at_initialize() {
             }),
         )
     };
-    let older = disp.handle(initialize(1), Surface::Cli).await;
-    let refused = older.error.expect("a client of protocol 1 is refused");
-    assert_eq!(refused.data.code, ErrorCode::Incompatible, "{refused:?}");
-    assert_eq!(refused.data.rule.as_deref(), Some("protocol_version"));
+    for earlier in 1..PROTOCOL_VERSION {
+        let older = disp.handle(initialize(earlier), Surface::Cli).await;
+        let refused = older
+            .error
+            .unwrap_or_else(|| panic!("a client of protocol {earlier} is refused"));
+        assert_eq!(refused.data.code, ErrorCode::Incompatible, "{refused:?}");
+        assert_eq!(refused.data.rule.as_deref(), Some("protocol_version"));
+    }
     let current = disp
         .handle(initialize(PROTOCOL_VERSION), Surface::Cli)
         .await;

@@ -30,6 +30,7 @@ import {
   type ExecutionPlan,
   type ExecutionRunner,
   type ExecutionStep,
+  type LaunchIssueView,
   PREFLIGHT_REFUSAL_RULE,
   type PreflightIssue,
   type PreflightIssueKind,
@@ -449,21 +450,16 @@ export class NewRun {
 
   /**
    * Gives `runner` to each step at `paths` a request may pick for, or its own back when it is
-   * `null`. A runner that cannot launch is not given.
+   * `null`. A step the runner cannot launch in keeps what it has.
    */
   private giveRunner(paths: ReadonlyArray<string>, runner: string | null): void {
-    if (runner !== null) {
-      const choice = this.choice(runner);
-      if (!choice || choice.blocked) {
-        return;
-      }
-    }
+    const choice = runner === null ? null : this.choice(runner);
     const setup = this.setupToChange();
-    if (!setup) {
+    if (!setup || (runner !== null && !choice)) {
       return;
     }
     for (const step of this.openSteps()) {
-      if (!paths.includes(step.path)) {
+      if (!paths.includes(step.path) || (choice && cannotLaunchIn(choice, step))) {
         continue;
       }
       if (runner === null || same(ownRunners(step), [runner])) {
@@ -982,24 +978,33 @@ export class NewRun {
     return choice ? modelLabel(choice) : runner;
   }
 
-  /** The steps whose runner cannot launch. */
+  /** The models `step` starts on with what is picked. */
+  private choicesOf(step: ExecutionStep): ReadonlyArray<ExecutionRunner> {
+    return this.runnersOf(step)
+      .map((runner) => this.choice(runner))
+      .filter((choice) => choice !== null);
+  }
+
+  /** The steps that start on a model that cannot launch in them. */
   private blockedSteps(): ReadonlyArray<ExecutionStep> {
     return this.steps().filter((step) =>
-      this.runnersOf(step).some((runner) => this.choice(runner)?.blocked),
+      this.choicesOf(step).some((model) => cannotLaunchIn(model, step)),
     );
   }
 
   /**
-   * A model that can take the place of the ones that cannot launch: one another step of the run
-   * uses, else the first that launches. `null` when a step that keeps its own reviewers is stopped
-   * too, since no pick starts that run.
+   * A model that can take the place of the ones that cannot launch in every step they stop: one
+   * another step of the run uses, else the first. `null` when a step that keeps its own reviewers
+   * is stopped too, since no pick starts that run.
    */
   private wayAround(): Remedy | null {
     const blocked = this.blockedSteps();
     if (blocked.length === 0 || blocked.some((step) => step.locked != null)) {
       return null;
     }
-    const launch = this.plan()?.choices.filter((choice) => !choice.blocked) ?? [];
+    const launch = (this.plan()?.choices ?? []).filter(
+      (choice) => !blocked.some((step) => cannotLaunchIn(choice, step)),
+    );
     const used = (choice: ExecutionRunner) =>
       this.steps().some((step) => this.runnersOf(step).includes(choice.name));
     const choice = launch.find(used) ?? launch[0];
@@ -1008,6 +1013,14 @@ export class NewRun {
 
   private decisions(): ReadonlyArray<EarlyDecision> {
     return this.outline()?.decisions ?? [];
+  }
+
+  /**
+   * Whether the run calls another workflow. No report lists the gates of that one, and an agent of
+   * its own may settle them unless the run asks at every gate.
+   */
+  private callsAWorkflow(): boolean {
+    return this.outline()?.stops.some((stop) => stop.kind === "call") ?? false;
   }
 
   // What it says.
@@ -1178,7 +1191,7 @@ export class NewRun {
   private decisionsPill(): Pill | null {
     const everyGate = this.setup()?.asksAtEveryGate ?? false;
     const decisions = this.decisions();
-    if (decisions.length === 0 && !everyGate) {
+    if (decisions.length === 0 && !everyGate && !this.callsAWorkflow()) {
       return null;
     }
     const answers = this.setup()?.answers ?? new Map<string, string>();
@@ -1317,6 +1330,21 @@ export class NewRun {
     return this.report()?.outline ?? null;
   }
 
+  /**
+   * What a person should know before the start and does not stop it, under what the run does: that
+   * the provider of a model in use ran out of quota lately, that no pick reaches some of the
+   * steps, and what the report warns of.
+   */
+  warnings(): ReadonlyArray<string> {
+    const ranOut = this.steps().flatMap((step) =>
+      this.choicesOf(step)
+        .filter((model) => !cannotLaunchIn(model, step))
+        .flatMap((model) => model.warning ?? []),
+    );
+    const leftOut = this.plan()?.truncated ? [STEPS_LEFT_OUT] : [];
+    return [...new Set([...ranOut, ...leftOut, ...(this.report()?.warnings ?? [])])];
+  }
+
   /** The runs to start again from, newest first, while the person has written nothing. */
   recentRuns(): ReadonlyArray<RecentRun> {
     const written = [TEXT, ...this.ownInputs(true).map(fieldOf)];
@@ -1388,7 +1416,7 @@ export class NewRun {
           picked: !changed,
         },
         ...plan.choices.map((choice) => ({
-          ...modelRow(choice),
+          ...this.modelRow(choice, cannotLaunchInAny(choice, open)),
           picked: choice.name === everyStepRuns,
         })),
       ],
@@ -1399,10 +1427,13 @@ export class NewRun {
 
   private stepModels(plan: ExecutionPlan, step: ExecutionStep): Models {
     if (step.locked == null) {
+      const [model] = this.choicesOf(step);
+      const said = model && this.saidOf(model, cannotLaunchIn(model, step));
       return {
         kind: "open",
         rows: this.modelRows(plan, step),
         changed: this.pickedRunner(step) !== null,
+        words: [said?.note?.words, said?.after].filter(Boolean).join(". "),
       };
     }
     const models = step.runners.map((runner) => this.modelCalled(runner));
@@ -1419,14 +1450,47 @@ export class NewRun {
     const own = ownRunners(step);
     const running = this.runnersOf(step);
     return plan.choices.map((choice) => {
-      const row = modelRow(choice);
+      const row = this.modelRow(choice, cannotLaunchIn(choice, step));
       return {
         ...row,
-        note:
-          row.note ?? (own.includes(choice.name) ? { kind: "default", words: "Default" } : null),
+        note: row.note ?? (own.includes(choice.name) ? DEFAULT : null),
         picked: running.includes(choice.name),
       };
     });
+  }
+
+  /**
+   * What is wrong with `choice`, which `stop` keeps from launching, and what takes over from it,
+   * in order, when its provider refuses the account. Nothing does from one that cannot launch.
+   */
+  private saidOf(
+    choice: ExecutionRunner,
+    stop: LaunchIssueView | null,
+  ): { note: ModelNote | null; after: string } {
+    if (stop) {
+      const words = CANNOT_LAUNCH[stop.code] ?? "Not available";
+      return { note: { kind: "cannot_launch", words, why: sentence(stop.message) }, after: "" };
+    }
+    const after = choice.fallback.map((runner) => this.modelCalled(runner));
+    return {
+      note:
+        choice.warning == null
+          ? null
+          : { kind: "ran_out", words: "Quota warning", why: choice.warning },
+      after: after.length > 0 ? `Falls back to ${after.join(", then ")}` : "",
+    };
+  }
+
+  /** The row of `choice`, which `stop` keeps from launching. */
+  private modelRow(choice: ExecutionRunner, stop: LaunchIssueView | null): ModelRow {
+    const { note, after } = this.saidOf(choice, stop);
+    return {
+      runner: choice.name,
+      label: modelLabel(choice),
+      detail: [`${choice.name} · ${choice.provider_name}`, after].filter(Boolean).join(". "),
+      note,
+      picked: false,
+    };
   }
 
   decisionPicker(): DecisionPicker {
@@ -1438,9 +1502,10 @@ export class NewRun {
         {
           atEveryGate: false,
           label: "Ask when needed",
-          detail: decisions.some((decision) => decision.recommended)
-            ? "The agent settles what it can. You decide the rest."
-            : "Asks what you have not decided below.",
+          detail:
+            decisions.length === 0 || decisions.some((decision) => decision.recommended)
+              ? "The agent settles what it can. You decide the rest."
+              : "Asks what you have not decided below.",
           picked: !everyGate,
         },
         {
@@ -1626,8 +1691,15 @@ export interface StepModels {
   readonly models: Models;
 }
 
+/** The models of a step, with the `words` that stand under them. */
 export type Models =
-  | { readonly kind: "open"; readonly rows: ReadonlyArray<ModelRow>; readonly changed: boolean }
+  | {
+      readonly kind: "open";
+      readonly rows: ReadonlyArray<ModelRow>;
+      readonly changed: boolean;
+      /** The mark of the one in force, and what takes over from it. */
+      readonly words: string;
+    }
   /** The step keeps its own. */
   | { readonly kind: "locked"; readonly label: string; readonly words: string };
 
@@ -1635,17 +1707,20 @@ export interface ModelRow {
   /** What a `pick_model` takes: `null` gives each step its own back. */
   readonly runner: string | null;
   readonly label: string;
-  /** The runner and what people call its provider. */
+  /** The runner, what people call its provider, and the models that take over from it. */
   readonly detail: string;
   readonly note: ModelNote | null;
   readonly picked: boolean;
 }
 
+/** `words` stand at the end of the row, and `why` says the same in full under it. */
 export type ModelNote =
   /** The step's own. */
-  | { readonly kind: "default"; readonly words: string }
-  /** It cannot be picked: `words` say so in the row and `why` in full. */
-  | { readonly kind: "cannot_launch"; readonly words: string; readonly why: string };
+  | { readonly kind: "default"; readonly words: string; readonly why: null }
+  /** It cannot be picked. */
+  | { readonly kind: "cannot_launch"; readonly words: string; readonly why: string }
+  /** Its provider ran out of quota lately. It can be picked all the same. */
+  | { readonly kind: "ran_out"; readonly words: string; readonly why: string };
 
 export interface DecisionPicker {
   readonly whenToAsk: readonly [WhenToAsk, WhenToAsk];
@@ -1687,6 +1762,18 @@ export interface BranchRow {
 }
 
 const NO_STEPS: ExecutionPlan = { steps: [], choices: [], truncated: false };
+
+/** What the screen says of a run with more steps than a report lists. */
+const STEPS_LEFT_OUT =
+  "This run has more steps than the model picker lists. The rest keep their own models.";
+
+const DEFAULT: ModelNote = { kind: "default", words: "Default", why: null };
+
+/** What the row of a model says of what stops it, where "Not available" says too little. */
+const CANNOT_LAUNCH: Readonly<Record<string, string>> = {
+  provider_binary_not_found: "Not installed",
+  fallback_cannot_launch: "Fallback not available",
+};
 
 const YES_OR_NO: ReadonlyArray<Choice> = [
   { value: "true", label: "Yes" },
@@ -1803,27 +1890,36 @@ function pillOf(kind: PillKind, label: string, changed: boolean, problem: boolea
 
 /** What people call the model a runner starts. */
 function modelLabel(runner: ExecutionRunner): string {
-  if (runner.model == null) {
-    return `${runner.provider_name} default`;
-  }
-  return runner.effort == null ? runner.model : `${runner.model} · ${runner.effort}`;
+  const model = runner.model ?? `${runner.provider_name} default`;
+  return runner.effort == null ? model : `${model} · ${runner.effort}`;
 }
 
-function modelRow(choice: ExecutionRunner): ModelRow {
-  return {
-    runner: choice.name,
-    label: modelLabel(choice),
-    detail: `${choice.name} · ${choice.provider_name}`,
-    note: choice.blocked
-      ? {
-          kind: "cannot_launch",
-          words:
-            choice.blocked.code === "provider_binary_not_found" ? "Not installed" : "Not available",
-          why: choice.blocked.message,
-        }
-      : null,
-    picked: false,
-  };
+/**
+ * What `row` reads in a list of `rows` that has no room for details: its model, its runner while
+ * another row has the same model, and its mark. The one in force reads its model alone, because
+ * the closed list shows it and its mark stands under the step.
+ */
+export function nameAmong(row: ModelRow, rows: ReadonlyArray<ModelRow>): string {
+  if (row.picked) {
+    return row.label;
+  }
+  const same = rows.filter(({ label }) => label === row.label).length > 1;
+  const mark = row.note?.why == null ? null : row.note.words;
+  return [row.label, same ? row.runner : null, mark].filter(Boolean).join(" · ");
+}
+
+/** Why no session of `step` starts on `model`, or `null` when one can. */
+function cannotLaunchIn(model: ExecutionRunner, step: ExecutionStep): LaunchIssueView | null {
+  return model.blocked?.[step.loads] ?? null;
+}
+
+/** Why none of `steps` can start on `model`, or `null` when one can. */
+function cannotLaunchInAny(
+  model: ExecutionRunner,
+  steps: ReadonlyArray<ExecutionStep>,
+): LaunchIssueView | null {
+  const stops = steps.map((step) => cannotLaunchIn(model, step));
+  return stops.every((stop) => stop !== null) ? (stops[0] ?? null) : null;
 }
 
 /** The heading a workflow lists under: a name with a slash is one a pack installed. */

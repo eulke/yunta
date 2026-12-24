@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use yunta_domain::config::LoadsPolicy;
 use yunta_domain::document::{
     FindingSeverity, PackManifest, Part, Passage, QuestionsDocument, Receipt, TasksDocument,
     TokenTotals,
@@ -1502,6 +1503,8 @@ pub struct ExecutionStep {
     pub replaces: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locked: Option<String>,
+    /// Whose settings the step's sessions load. A runner can launch under one and not the other.
+    pub loads: LoadsPolicy,
 }
 
 /// One configured binding. An omitted model leaves selection to the provider.
@@ -1515,13 +1518,33 @@ pub struct ExecutionRunner {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The runners that take over when this one's provider refuses the account, in order.
     pub fallback: Vec<String>,
-    /// Why no session of this runner starts: the organization's policy refuses it, or this
-    /// machine cannot launch its provider.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blocked: Option<LaunchIssueView>,
+    /// Why no session of this runner starts, by what the step `loads`: the organization's policy
+    /// refuses the runner, or this machine cannot launch its provider or one it falls back to.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub blocked: BTreeMap<LoadsPolicy, LaunchIssueView>,
+    /// What its provider refused of late. A session may start all the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+}
+
+impl ExecutionRunner {
+    /// Why no session of `step` starts on this runner, or `None` when one can.
+    #[must_use]
+    pub fn cannot_launch_in(&self, step: &ExecutionStep) -> Option<&LaunchIssueView> {
+        self.blocked.get(&step.loads)
+    }
+
+    /// Why none of `steps` can start on this runner, or `None` when one can.
+    #[must_use]
+    pub fn cannot_launch_in_any<'a>(
+        &self,
+        steps: impl IntoIterator<Item = &'a ExecutionStep>,
+    ) -> Option<&LaunchIssueView> {
+        let stops = steps.into_iter().map(|step| self.cannot_launch_in(step));
+        stops.reduce(|first, next| next.and(first)).flatten()
+    }
 }
 
 /// Whether a run request can start, as `run.preflight` answers it and as `run.start` is

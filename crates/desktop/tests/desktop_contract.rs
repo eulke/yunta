@@ -10555,6 +10555,12 @@ mod new_run_script {
                     let shown = self.numbered("new-run-stop-").into_iter();
                     same(&shown.map(|stop| stop.label).collect(), stops, "the route");
                 }
+                Step::WarningsShow { words } => {
+                    let shown = self.numbered("new-run-warning-").into_iter();
+                    let shown: Vec<String> = shown.map(|warning| warning.label).collect();
+                    let stated = words.iter().map(|words| painted_words(words));
+                    same(&shown, &stated.collect(), "the warnings");
+                }
                 Step::NoticeSays { words } => {
                     let words = words.as_deref().map(painted_words);
                     same(&self.notice(), &words, "the notice");
@@ -11319,11 +11325,11 @@ mod new_run_script {
     fn a_model_that_cannot_launch_is_not_picked(cx: &mut TestAppContext) {
         let cannot = json!({
             "step": "report",
-            "cannot_launch": {"reviewer-alt": {
+            "cannot_launch": {"reviewer-alt": {"run": {
                 "code": "provider_binary_not_found",
                 "message": "`agy`, the binary of provider `antigravity`, is not on `PATH`",
                 "fix": "install the CLI"
-            }}
+            }}}
         });
         let mut desk = Desk::open(cx, &script());
         desk.take(json!([step("open"), asked("acme/build"), cannot]));
@@ -11350,6 +11356,43 @@ mod new_run_script {
         assert!(desk.find("new-run-picker").is_some(), "nothing was picked");
         assert!(desk.at("new-run-model-reviewer").on);
         desk.take(json!([step("nothing_sent")]));
+    }
+
+    /// A model whose provider ran out of quota says so where it is picked, and one that others take
+    /// over from names them: in its row in a workflow of one step, and under each step in one of
+    /// many.
+    ///
+    /// Reached by: `crates/render/src/new_run.rs`
+    #[gpui::test]
+    fn a_model_says_what_its_provider_refused_and_what_takes_over(cx: &mut TestAppContext) {
+        let ran_out = json!({
+            "step": "report",
+            "ran_out": {"reviewer-alt": "Antigravity ran out of quota."}
+        });
+        let after = "Falls back to opus · high, then gpt-6.2-sol · medium";
+        let mut desk = Desk::open(cx, &script());
+        desk.take(json!([step("open"), asked("acme/build"), ran_out]));
+        desk.click("new-run-pill-model");
+        assert!(
+            desk.find("plan-words").is_none(),
+            "nothing relieves its own"
+        );
+        desk.pick_value("new-run-models-plan", "gemini-4-neon · Quota warning");
+        assert_eq!(desk.at("new-run-models-plan").value, "gemini-4-neon");
+        assert_eq!(
+            desk.at("plan-words").says(),
+            format!("Quota warning. {after}")
+        );
+        desk.press("escape");
+        desk.sent_runs();
+        desk.take(json!([picked("tidy"), asked("tidy"), ran_out]));
+        desk.click("new-run-pill-model");
+        assert_eq!(
+            desk.at("new-run-model-reviewer-alt").description,
+            format!(
+                "Quota warning. reviewer-alt · Antigravity. {after}. Antigravity ran out of quota."
+            )
+        );
     }
 
     /// A person who may not start a run here reads why, and the start is off: it is the one case

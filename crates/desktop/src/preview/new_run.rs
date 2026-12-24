@@ -4,6 +4,9 @@
 //! fields of the workflow's own, options, nothing at all, and a model this machine cannot launch.
 //! A pick or an answer shows in the report as the daemon's does.
 
+use std::collections::BTreeMap;
+
+use yunta_domain::config::LoadsPolicy;
 use yunta_domain::id::{ProjectId, RunnerName};
 use yunta_domain::outline::{
     EarlyAnswer, EarlyDecision, RouteStop, RouteStopKind as Kind, RouteStopMark as Mark, RunOutline,
@@ -152,15 +155,16 @@ fn models() -> Vec<ExecutionRunner> {
             model: Some(model.to_string()),
             effort: (!effort.is_empty()).then(|| effort.to_string()),
             fallback: Vec::new(),
-            blocked: None,
+            blocked: BTreeMap::new(),
             warning: None,
         };
+    let not_installed = LaunchIssueView {
+        code: "provider_binary_not_found".to_string(),
+        message: "`agy` is not on PATH.".to_string(),
+        fix: "Install Antigravity or pick another model.".to_string(),
+    };
     let absent = ExecutionRunner {
-        blocked: Some(LaunchIssueView {
-            code: "binary_not_found".to_string(),
-            message: "`agy` is not on PATH.".to_string(),
-            fix: "Install Antigravity or pick another model.".to_string(),
-        }),
+        blocked: BTreeMap::from([(LoadsPolicy::Run, not_installed)]),
         ..model(
             "reviewer-alt",
             "antigravity",
@@ -169,9 +173,13 @@ fn models() -> Vec<ExecutionRunner> {
             "",
         )
     };
+    let relieved = ExecutionRunner {
+        fallback: vec!["builder".to_string()],
+        ..model("reviewer", "claude", "Claude Code", "opus", "high")
+    };
     vec![
         model("builder", "codex", "Codex", "gpt-6.2-sol", "medium"),
-        model("reviewer", "claude", "Claude Code", "opus", "high"),
+        relieved,
         model("fixer", "codex", "Codex", "gpt-6.2-sol", "low"),
         model("triage", "claude", "Claude Code", "haiku", ""),
         absent,
@@ -419,6 +427,7 @@ fn execution(run: &RunRequest) -> ExecutionPlan {
                 runners: picked.map_or_else(|| own.clone(), |picked| vec![picked.to_string()]),
                 replaces: picked.map(|_| own).unwrap_or_default(),
                 locked: None,
+                loads: LoadsPolicy::Run,
             }
         })
         .collect();
@@ -440,9 +449,10 @@ fn issues(
     execution: &ExecutionPlan,
 ) -> Vec<PreflightIssue> {
     let absent = execution.choices.iter().find_map(|model| {
-        let starts = |step: &ExecutionStep| step.runners.contains(&model.name);
-        let why = model.blocked.as_ref()?;
-        execution.steps.iter().any(starts).then(|| PreflightIssue {
+        let mut steps = execution.steps.iter();
+        let starts = |step: &&ExecutionStep| step.runners.contains(&model.name);
+        let why = model.cannot_launch_in(steps.find(starts)?)?;
+        Some(PreflightIssue {
             kind: PreflightIssueKind::Provider {
                 provider: model.provider.clone(),
                 issue: why.code.clone(),

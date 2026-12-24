@@ -24,7 +24,7 @@ use yunta_engine::engine::{Clock, Engine};
 use yunta_engine::exec_loop::confinement::{build_session_box, SessionBoxInput};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::methods::{PreflightMode, RunRequest};
-use yunta_protocol::views::PreflightIssueKind;
+use yunta_protocol::views::{ExecutionPlan, PreflightIssueKind};
 use yunta_providers::launch::{
     check_provider, derive_launch, resolve_provider, write_launch_files, LaunchEntry, LaunchSite,
     ProviderIssue, ProviderLaunch, ProviderRequest, StateAccess,
@@ -2397,9 +2397,17 @@ impl LaunchRepo {
         std::fs::write(self.data.join("org-config.yaml"), yaml).unwrap();
     }
 
-    /// Where the organization layer of the binary test installs `claude`.
+    /// Where [`Self::without_claude`] says `claude` is installed, and is not.
     fn installed_claude(&self) -> PathBuf {
         self.td.path().join("opt/claude")
+    }
+
+    fn without_claude(&self) {
+        self.org_layer(&format!(
+            "{}providers:\n  claude:\n    cli: claude\n    command: [\"{}\"]\n",
+            self.sound_org_layer(),
+            self.installed_claude().display()
+        ));
     }
 
     fn engine(&self) -> Engine {
@@ -2621,11 +2629,7 @@ async fn the_preflight_says_what_refuses_the_launch(engine: &Engine, code: &str)
 #[tokio::test]
 async fn the_preflight_names_a_missing_binary_in_the_words_the_launch_is_refused_with() {
     let fx = LaunchRepo::new();
-    fx.org_layer(&format!(
-        "{}providers:\n  claude:\n    cli: claude\n    command: [\"{}\"]\n",
-        fx.sound_org_layer(),
-        fx.installed_claude().display()
-    ));
+    fx.without_claude();
     the_preflight_says_what_refuses_the_launch(&fx.engine(), "provider_binary_not_found").await;
 }
 
@@ -2646,11 +2650,7 @@ async fn a_runner_whose_cli_is_missing_is_blocked_among_the_choices() {
         ),
         "",
     );
-    fx.org_layer(&format!(
-        "{}providers:\n  claude:\n    cli: claude\n    command: [\"{}\"]\n",
-        fx.sound_org_layer(),
-        fx.installed_claude().display()
-    ));
+    fx.without_claude();
     let engine = fx.engine();
     let request = RunRequest {
         workflow: "launch".into(),
@@ -2686,7 +2686,7 @@ async fn a_runner_whose_cli_is_missing_is_blocked_among_the_choices() {
                 (
                     choice.name.as_str(),
                     choice.provider_name.as_str(),
-                    choice.blocked.clone(),
+                    choice.cannot_launch_in(&report.execution.steps[0]).cloned(),
                 )
             })
             .collect();
@@ -2703,18 +2703,67 @@ async fn a_runner_whose_cli_is_missing_is_blocked_among_the_choices() {
     }
 }
 
-/// A runner that some step of the workflow could launch stays free among the choices, whatever
-/// keeps the `loads:` of another step from launching it: a person can pick it for the first one,
-/// and the issues of the request name the step it fails at. One that no step could launch is
-/// blocked. Here a remote caller gets no `loads: person`.
+/// A start is refused for a provider its runner only falls back to, so that runner is blocked
+/// among the choices too, and says that what cannot launch is its fallback.
+///
+/// Reached by: `crates/engine/src/execution.rs`, `crates/engine/src/launch_check.rs`
+#[tokio::test]
+async fn a_runner_whose_fallback_cannot_launch_is_blocked_among_the_choices() {
+    let fx = LaunchRepo::with(
+        concat!(
+            "version: 1\n",
+            "runners:\n",
+            "  builder: { provider: codex, model: gpt, fallback: [spare] }\n",
+            "  second: { provider: codex, model: mini }\n",
+            "  spare: { provider: claude, model: sonnet }\n",
+        ),
+        "",
+    );
+    fx.without_claude();
+    let request = RunRequest {
+        workflow: "launch".into(),
+        ..Default::default()
+    };
+    let report = fx
+        .engine()
+        .preflight_for_caller_with_mode(&request, PreflightMode::Launch, true, false)
+        .unwrap();
+    let said = preflight_provider_issues(&report);
+    let [(_, missing, _)] = said.as_slice() else {
+        panic!("the start is refused for one provider: {report:#?}");
+    };
+    let ExecutionPlan { steps, choices, .. } = &report.execution;
+    let stops: Vec<_> = choices
+        .iter()
+        .map(|choice| {
+            let stop = choice.cannot_launch_in(&steps[0]);
+            (choice.name.as_str(), stop.map(|stop| stop.message.clone()))
+        })
+        .collect();
+    assert_eq!(
+        stops,
+        [
+            (
+                "builder",
+                Some(format!("its fallback cannot launch: {missing}"))
+            ),
+            ("second", None),
+            ("spare", Some(missing.clone())),
+        ]
+    );
+}
+
+/// Whether a runner launches depends on whose settings a step loads, so a choice is blocked under
+/// the `loads` that keep it from launching and free in the steps that load the others. Here a
+/// remote caller gets no `loads: person`.
 ///
 /// Reached by: `crates/engine/src/execution.rs`, `crates/engine/src/launch_check.rs`, `crates/providers/src/launch/resolve.rs`
 #[tokio::test]
-async fn a_runner_is_blocked_only_when_no_step_could_launch_it() {
+async fn a_runner_is_blocked_only_in_the_steps_that_could_not_launch_it() {
     let shared = "  work:\n    kind: agent\n    after: [entry]\n    prompt: Summarize it\n";
     let own =
         "  own:\n    kind: agent\n    after: [entry]\n    prompt: Sum it\n    loads: person\n";
-    let blocked = |nodes: &str| {
+    let blocked_in = |nodes: &str| {
         let project = "version: 1\nrunners:\n  builder: { provider: claude, model: sonnet }\n";
         let fx = LaunchRepo::with_nodes(project, nodes);
         let request = RunRequest {
@@ -2725,15 +2774,27 @@ async fn a_runner_is_blocked_only_when_no_step_could_launch_it() {
             .engine()
             .preflight_for_caller_with_mode(&request, PreflightMode::Launch, true, true)
             .unwrap();
-        let choices = report.execution.choices.into_iter();
-        choices
-            .map(|choice| choice.blocked.map(|issue| issue.code))
+        let ExecutionPlan { steps, choices, .. } = report.execution;
+        let [builder] = choices.as_slice() else {
+            panic!("the project has one runner: {choices:#?}");
+        };
+        steps
+            .into_iter()
+            .map(|step| {
+                let stop = builder
+                    .cannot_launch_in(&step)
+                    .map(|issue| issue.code.clone());
+                (step.path, stop)
+            })
             .collect::<Vec<_>>()
     };
-    let refused = blocked(own);
-    assert!(matches!(refused.as_slice(), [Some(_)]), "{refused:?}");
-    assert_eq!(blocked(shared), [None]);
-    assert_eq!(blocked(&format!("{own}{shared}")), [None]);
+    let refused = Some("person_loads_from_remote".to_string());
+    assert_eq!(blocked_in(own), [("own".into(), refused.clone())]);
+    assert_eq!(blocked_in(shared), [("work".into(), None)]);
+    assert_eq!(
+        blocked_in(&format!("{own}{shared}")),
+        [("own".into(), refused), ("work".into(), None)]
+    );
 }
 
 /// A step the request gives another runner says which runners the workflow has for it, and a step

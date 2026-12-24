@@ -1,6 +1,7 @@
 //! What the terminal's screen does that the script has no step for: its keys, its lists, who may
 //! start, and where a person comes from and goes to.
 
+use yunta_domain::config::LoadsPolicy;
 use yunta_domain::event::DecisionKind;
 use yunta_domain::id::{DecisionId, NodePath, SessionId};
 use yunta_domain::launch::SandboxBackend;
@@ -211,10 +212,7 @@ fn a_started_run_opens_its_conversation_ready_to_write_to_its_agent() {
     let (script, theme) = (load(), TuiTheme::plain_unicode());
     let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
     driver.writes(TEXT);
-    driver.does(Step::Report(Verdict {
-        issues: Vec::new(),
-        cannot_launch: Default::default(),
-    }));
+    driver.does(Step::Report(Verdict::default()));
     driver.press(KeyCode::Enter);
     assert!(driver.paint().keys.contains("STARTING"));
     let mut run = driver.run_starts(|_| {});
@@ -609,7 +607,7 @@ fn stopped_by(remediation: RemediationAction) -> Verdict {
             fix: "add it".into(),
             remediation: Some(remediation),
         }],
-        cannot_launch: Default::default(),
+        ..Verdict::default()
     }
 }
 
@@ -942,12 +940,12 @@ fn a_model_that_cannot_launch_is_read_and_never_picked() {
     let mut driver = on_screen(&script, &theme, WIDE, "ship");
     let issue = LaunchIssueView {
         code: "binary_missing".into(),
-        message: "claude is not on PATH".into(),
+        message: "its program is not on PATH".into(),
         fix: "Install it.".into(),
     };
     driver.does(Step::Report(Verdict {
-        issues: Vec::new(),
-        cannot_launch: [("reviewer".to_string(), issue)].into(),
+        cannot_launch: [("reviewer".to_string(), [(LoadsPolicy::Run, issue)].into())].into(),
+        ..Verdict::default()
     }));
     driver
         .open_pill(PillKind::Model)
@@ -956,7 +954,7 @@ fn a_model_that_cannot_launch_is_read_and_never_picked() {
     let list = driver.paint().list.expect("the list is open");
     let row = list.rows.iter().find(|row| row.label == blocked);
     assert_eq!(row.map(|row| row.takes), Some(false), "{:?}", list.rows);
-    assert!(driver.shows("claude is not on PATH"));
+    assert!(driver.shows("Its program is not on PATH."));
     let mut reached = Vec::new();
     for _ in 0..list.rows.len() {
         driver.press(KeyCode::Down);
@@ -967,6 +965,48 @@ fn a_model_that_cannot_launch_is_read_and_never_picked() {
         reached.len() > 1 && !reached.contains(&blocked),
         "{reached:?}"
     );
+}
+
+#[test]
+fn a_step_says_what_takes_over_from_its_model() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "release");
+    driver.does(Step::Report(Verdict::default()));
+    driver.does(Step::PickModel {
+        path: Some("notes".into()),
+        runner: Some("reviewer-alt".into()),
+    });
+    driver.close_lists();
+    driver
+        .open_pill(PillKind::Model)
+        .expect("the model is a pill");
+    let list = driver.paint().list.expect("the list is open");
+    let mut rows = list.rows.iter().skip_while(|row| row.label != "notes");
+    let after = rows.nth(1).map(|row| row.label.as_str());
+    let words = "Falls back to opus · high, then gpt-6.2-sol · medium";
+    assert_eq!(after, Some(words), "{:?}", list.rows);
+}
+
+/// The word at the end of the row does not say it all, and no provider's answer stops a pick.
+#[test]
+fn a_model_whose_provider_ran_out_says_why_in_the_list() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "tidy");
+    driver.does(Step::Report(Verdict {
+        ran_out: [("builder".to_string(), "Codex ran out of quota.".to_string())].into(),
+        ..Verdict::default()
+    }));
+    driver
+        .open_pill(PillKind::Model)
+        .expect("the model is a pill");
+    let model = driver.model_words("builder").expect("the script has it");
+    let list = driver.paint().list.expect("the list is open");
+    let mut rows = list.rows.iter().skip_while(|row| row.label != model);
+    let row = rows.next().map(|row| (row.value.as_str(), row.takes));
+    assert_eq!(row, Some(("Quota warning", true)), "{:?}", list.rows);
+    let under = rows.take_while(|row| !row.takes).filter(|row| row.warns);
+    let under: Vec<&str> = under.map(|row| row.label.as_str()).collect();
+    assert_eq!(under, ["Codex ran out of quota."], "{:?}", list.rows);
 }
 
 // The smallest terminal.

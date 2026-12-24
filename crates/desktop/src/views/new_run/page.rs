@@ -6,7 +6,7 @@ use gpui::{
     div, prelude::*, AnyElement, Context, Div, Focusable, FontWeight, HighlightStyle, Hsla,
     MouseButton, Role, SharedString, Stateful, StyledText, Text, Window,
 };
-use yunta_protocol::views::{RemediationAction, RunTargetView};
+use yunta_protocol::views::{RemediationAction, RunOutline, RunTargetView};
 use yunta_render::new_run::{
     Action, BoxText, Control, Field, FieldView, NewRun, Notice, Pill, PillKind, PillState, WayOut,
     DETAILS, HIDE_DETAILS, RECENT_RUNS,
@@ -730,8 +730,47 @@ impl NewRunView {
 
     // Under the box.
 
+    /// What the run does, and what to know before it starts.
     fn outline(&mut self, run: &NewRun, t: &DesktopTheme, cx: &Context<Self>) -> Option<Div> {
-        let outline = run.outline().filter(|outline| !outline.is_empty())?;
+        let does = (run.outline()).map(|outline| self.what_it_does(run, outline, t, cx));
+        let warnings = run.warnings();
+        if does.is_none() && warnings.is_empty() {
+            return None;
+        }
+        let warnings = warnings.into_iter().enumerate().map(|(at, warning)| {
+            let sign = Icon::Warning.draw(t, 16., t.tone_warning_fg());
+            div()
+                .mt(t.scaled(10.))
+                .flex()
+                .gap(t.scaled(8.))
+                .text_color(t.ink_body())
+                .child(div().flex_shrink_0().mt(t.scaled(2.)).child(sign))
+                .child(
+                    words(format!("new-run-warning-{at}"), "", warning)
+                        .flex_1()
+                        .min_w_0(),
+                )
+        });
+        Some(
+            div()
+                .pt(t.scaled(12.))
+                .pl(t.scaled(6.))
+                .pr(t.scaled(4.))
+                .text_size(t.scaled(13.))
+                .line_height(t.scaled(20.))
+                .text_color(t.ink_muted())
+                .children(does)
+                .children(warnings),
+        )
+    }
+
+    fn what_it_does(
+        &mut self,
+        run: &NewRun,
+        outline: &RunOutline,
+        t: &DesktopTheme,
+        cx: &Context<Self>,
+    ) -> Div {
         let target = run.report().and_then(|report| report.target.as_ref());
         let detailed = self.detailed;
         let toggle = target.map(|_| {
@@ -745,37 +784,29 @@ impl NewRunView {
                     cx.notify();
                 }))
         });
-        Some(
-            div()
-                .pt(t.scaled(12.))
-                .pl(t.scaled(6.))
-                .pr(t.scaled(4.))
-                .text_size(t.scaled(13.))
-                .line_height(t.scaled(20.))
-                .text_color(t.ink_muted())
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_x(t.scaled(6.))
-                        .child(div().max_w_full().child(words(
-                            "new-run-summary",
-                            "",
-                            &outline.summary,
-                        )))
-                        .children(toggle),
-                )
-                .children(target.filter(|_| detailed).map(|target| details(target, t)))
-                .child(
-                    div()
-                        .mt(t.scaled(10.))
-                        .child(
-                            self.kept
-                                .rail
-                                .note(route_rail("new-run", &outline.stops, t)),
-                        ),
-                ),
-        )
+        div()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_x(t.scaled(6.))
+                    .child(
+                        div()
+                            .max_w_full()
+                            .child(words("new-run-summary", "", &outline.summary)),
+                    )
+                    .children(toggle),
+            )
+            .children(target.filter(|_| detailed).map(|target| details(target, t)))
+            .child(
+                div()
+                    .mt(t.scaled(10.))
+                    .child(
+                        self.kept
+                            .rail
+                            .note(route_rail("new-run", &outline.stops, t)),
+                    ),
+            )
     }
 
     fn recent_runs(&mut self, run: &NewRun, t: &DesktopTheme, cx: &Context<Self>) -> Option<Div> {

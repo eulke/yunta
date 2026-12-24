@@ -666,11 +666,16 @@ impl NewRunScreen {
         for (at, step) in steps.into_iter().enumerate() {
             let above = if at == 0 { Above::Gap } else { Above::Nothing };
             rows.push(match step.models {
-                Models::Open { rows, changed } => {
+                Models::Open {
+                    rows,
+                    changed,
+                    words,
+                } => {
                     let (value, blocked) = models_in_force(&rows);
                     Row {
                         above,
                         value,
+                        detail: words,
                         state: match (blocked, changed) {
                             (true, _) => PillState::Problem,
                             (false, true) => PillState::Changed,
@@ -882,7 +887,7 @@ pub(crate) fn picker_cells(cols: usize) -> usize {
 fn models_in_force(rows: &[ModelRow]) -> (String, bool) {
     let picked = || rows.iter().filter(|row| row.picked);
     let names: Vec<&str> = picked().map(|row| row.label.as_str()).collect();
-    let blocked = picked().any(|row| matches!(row.note, Some(ModelNote::CannotLaunch { .. })));
+    let blocked = picked().any(|row| !row.launches());
     (names.join(", "), blocked)
 }
 
@@ -892,23 +897,18 @@ fn model_rows(
     pick: impl Fn(Option<String>) -> Action,
 ) -> Vec<Row> {
     let rows = rows.into_iter().map(|model| {
-        let blocked = match &model.note {
-            Some(ModelNote::CannotLaunch { why, .. }) => Some(why.clone()),
-            Some(ModelNote::Default) | None => None,
-        };
+        let why = model.note.as_ref().and_then(ModelNote::why);
         Row {
             sign: RowSign::Choice(model.picked),
             value: model.note.as_ref().map_or("", ModelNote::words).to_string(),
-            state: if blocked.is_some() {
+            state: if why.is_some() {
                 PillState::Problem
             } else {
                 PillState::Default
             },
+            words: why.map(str::to_string),
+            takes: (model.launches()).then(|| Take::Act(pick(model.runner), after)),
             detail: model.detail,
-            takes: blocked
-                .is_none()
-                .then(|| Take::Act(pick(model.runner), after)),
-            words: blocked,
             ..Row::of(&model.label)
         }
     });

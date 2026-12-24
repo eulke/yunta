@@ -5,18 +5,18 @@
 //! Every configured runner is asked whether it launches here, not only the ones the workflow
 //! uses: a person picks among all of them before any is used.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use yunta_domain::config::Config;
+use yunta_domain::config::{Config, LoadsPolicy};
 use yunta_domain::id::{NodeId, NodePath, ProviderId, RunnerName, Timestamp};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::workflow::Workflow;
 use yunta_protocol::views::{ExecutionPlan, ExecutionRunner, ExecutionStep, LaunchIssueView};
 
 use crate::engine::{validate_runner_override_against_policy, Engine, POLICY_REFUSAL_FIX};
-use crate::launch_check::{node_launch, seed_runner, LaunchCheck};
+use crate::launch_check::{node_launch, runner_providers, seed_runner, LaunchCheck};
 
 /// Bound the display of a branching call graph even if it has exponentially many paths.
 const PREVIEW_LIMIT: usize = 1024;
@@ -100,7 +100,7 @@ pub(crate) fn plan(
     let mut plan = ExecutionPlan::default();
     let mut queue = VecDeque::from([(None::<NodePath>, 0)]);
     let mut paths = 1;
-    let mut loads_in_use = Vec::new();
+    let mut loads_in_use = BTreeSet::new();
     while let Some((prefix, index)) = queue.pop_front() {
         let (Some(workflow), Some(children), Some(own_runners)) = (
             reached.workflows.get(index),
@@ -119,9 +119,7 @@ pub(crate) fn plan(
             let Some((primary, loads)) = node_launch(&node.kind, workflow, cfg) else {
                 continue;
             };
-            if !loads_in_use.contains(&loads) {
-                loads_in_use.push(loads);
-            }
+            loads_in_use.insert(loads);
             if plan.steps.len() == PREVIEW_LIMIT {
                 plan.truncated = true;
                 break;
@@ -142,6 +140,7 @@ pub(crate) fn plan(
                 runners,
                 replaces: replaces.unwrap_or_default(),
                 locked,
+                loads,
             });
         }
         for (id, child) in children {
@@ -157,7 +156,8 @@ pub(crate) fn plan(
         return plan;
     }
     let now = engine.now();
-    let mut provider_issues: BTreeMap<&ProviderId, Option<LaunchIssueView>> = BTreeMap::new();
+    let mut provider_issues: BTreeMap<(ProviderId, LoadsPolicy), Option<LaunchIssueView>> =
+        BTreeMap::new();
     for (name, runner) in &cfg.run.runners {
         let provider = cfg
             .host
@@ -174,26 +174,45 @@ pub(crate) fn plan(
                     fix: POLICY_REFUSAL_FIX.to_owned(),
                 })
         });
-        let blocked = refused_by_policy.or_else(|| {
-            provider_issues
-                .entry(&runner.provider)
+        let providers = runner_providers(cfg, Some(name));
+        let mut provider_stop = |id: &ProviderId, loads| {
+            let stop = provider_issues
+                .entry((id.clone(), loads))
                 .or_insert_with(|| {
-                    // A step whose `loads` it launches under can have it.
-                    let first = |loads| check.issues(&runner.provider, loads).into_iter().next();
-                    let stops: Option<Vec<_>> = loads_in_use.iter().copied().map(first).collect();
-                    let stop = stops?.into_iter().next()?;
+                    let stop = check.issues(id, loads).into_iter().next()?;
                     Some(LaunchIssueView::for_reader(&stop, remote))
                 })
-                .clone()
-        });
-        let warning = engine.quota_notices.recent(engine.project_root(), provider, now)
-            .then(|| "This provider reported exhausted quota in this project within the last hour. Current balance is unknown.".into());
+                .clone()?;
+            Some(if *id == runner.provider {
+                stop
+            } else {
+                stop_of_fallback(stop)
+            })
+        };
+        let blocked = loads_in_use
+            .iter()
+            .filter_map(|&loads| {
+                let refused = refused_by_policy.clone();
+                let stop = refused
+                    .or_else(|| (providers.iter()).find_map(|id| provider_stop(id, loads)))?;
+                Some((loads, stop))
+            })
+            .collect();
+        let provider_name = runner
+            .known_cli(cfg)
+            .map_or_else(|| provider.to_string(), |cli| cli.profile().name.to_owned());
+        let warning = engine
+            .quota_notices
+            .recent(engine.project_root(), provider, now)
+            .then(|| {
+                format!(
+                    "{provider_name} reported exhausted quota in this project within the last hour. Current balance is unknown."
+                )
+            });
         plan.choices.push(ExecutionRunner {
             name: name.to_string(),
             provider: provider.to_string(),
-            provider_name: runner
-                .known_cli(cfg)
-                .map_or_else(|| provider.to_string(), |cli| cli.profile().name.to_owned()),
+            provider_name,
             model: runner
                 .model
                 .clone()
@@ -205,6 +224,16 @@ pub(crate) fn plan(
         });
     }
     plan
+}
+
+/// A start is refused for a provider its runner only falls back to, whose name alone does not say
+/// why it is in the way.
+fn stop_of_fallback(stop: LaunchIssueView) -> LaunchIssueView {
+    LaunchIssueView {
+        code: "fallback_cannot_launch".into(),
+        message: format!("its fallback cannot launch: {}", stop.message),
+        fix: stop.fix,
+    }
 }
 
 #[cfg(test)]

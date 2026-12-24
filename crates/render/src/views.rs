@@ -20,10 +20,11 @@ use yunta_domain::event::{
 use yunta_domain::id::{Digest, NodePath, RunId};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{
-    DaemonNoticeTone, DaemonStatusView, MigrationApplyResult, MigrationDomain, MigrationPlanView,
-    MigrationRisk, MigrationSeverity, PackSummary, PreflightReport, ProviderStatusView,
-    RunTargetView, RunView, StatsView, VerifyReport, WorkflowCheckView, WorkflowGraphView,
-    WorkflowInputKind, WorkflowInputView, WorkflowSourceView, WorkflowSummaryView,
+    DaemonNoticeTone, DaemonStatusView, ExecutionRunner, ExecutionStep, LaunchIssueView,
+    MigrationApplyResult, MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity,
+    PackSummary, PreflightReport, ProviderStatusView, RunTargetView, RunView, StatsView,
+    VerifyReport, WorkflowCheckView, WorkflowGraphView, WorkflowInputKind, WorkflowInputView,
+    WorkflowSourceView, WorkflowSummaryView,
 };
 
 use crate::blocks::{
@@ -1078,7 +1079,7 @@ fn with_execution(mut doc: Document, report: &PreflightReport, preview: bool) ->
             if !r.fallback.is_empty() {
                 line.push_str(&format!(" · fallback {}", r.fallback.join(" → ")));
             }
-            if let Some(issue) = &r.blocked {
+            if let Some(issue) = what_stops(r, &plan.steps) {
                 line.push_str(&format!(" · blocked: {}", issue.message));
             }
             if let Some(warning) = &r.warning {
@@ -1098,6 +1099,21 @@ fn with_execution(mut doc: Document, report: &PreflightReport, preview: bool) ->
     doc.with(note(
         "Available credits are unknown. Check the provider account before launch.",
     ))
+}
+
+/// Why the run cannot launch `runner`: what stops it in a step that starts on it, or in all of
+/// `steps` when none does.
+fn what_stops<'a>(
+    runner: &'a ExecutionRunner,
+    steps: &[ExecutionStep],
+) -> Option<&'a LaunchIssueView> {
+    let starts = |step: &&ExecutionStep| step.runners.contains(&runner.name);
+    let mut starting = steps.iter().filter(starts).peekable();
+    if starting.peek().is_some() {
+        starting.find_map(|step| runner.cannot_launch_in(step))
+    } else {
+        runner.cannot_launch_in_any(steps)
+    }
 }
 
 /// Summarize the current launch in an interactive terminal.

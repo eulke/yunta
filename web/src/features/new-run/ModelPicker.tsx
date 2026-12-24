@@ -1,4 +1,5 @@
 import { Lock } from "lucide-react";
+import { useId } from "react";
 import type { Draft } from "./draft";
 import {
   CHOSEN_BY_STEP,
@@ -6,6 +7,7 @@ import {
   type ModelRow,
   type ModelPicker as Models,
   modelPickerHeading,
+  nameAmong,
   type StepModels,
 } from "./newRun";
 import { PickerList, RadioRow, RadioRows, SelectOf } from "./Picker";
@@ -39,7 +41,8 @@ export function ModelPicker({
                 label={label}
                 detail={detail}
                 note={note?.words}
-                cannot={note?.kind === "cannot_launch" ? note.why : undefined}
+                why={note?.why}
+                off={note?.kind === "cannot_launch"}
                 picked={picked}
                 onPick={() => {
                   pick(models.step, runner);
@@ -58,7 +61,7 @@ export function ModelPicker({
                 changed={!models.all.some((row) => row.runner === null && row.picked)}
                 choices={[
                   ...(models.byStep ? [{ value: BY_STEP, label: CHOSEN_BY_STEP }] : []),
-                  ...models.all.map(choiceOf),
+                  ...choicesOf(models.all),
                 ]}
                 onPick={(runner) => pick(null, runner || null)}
               />
@@ -82,6 +85,7 @@ function StepRow({
   step: StepModels;
   onPick: (runner: string) => void;
 }) {
+  const words = useId();
   return (
     <div className="picker-set">
       <span>{step}</span>
@@ -90,30 +94,28 @@ function StepRow({
           label={`Model for ${step}`}
           value={pickedOf(models.rows)}
           changed={models.changed}
-          choices={models.rows.map(choiceOf)}
+          describedBy={models.words ? words : undefined}
+          choices={choicesOf(models.rows)}
           onPick={onPick}
         />
       ) : (
-        <>
-          <span className="picker-locked">
-            <Lock aria-hidden />
-            {models.label}
-          </span>
-          <small>{models.words}</small>
-        </>
+        <span className="picker-locked">
+          <Lock aria-hidden />
+          {models.label}
+        </span>
       )}
+      {models.words ? <small id={words}>{models.words}</small> : null}
     </div>
   );
 }
 
-/** The value of a list for `row`: its runner, or nothing for the workflow's own. */
-function choiceOf(row: ModelRow) {
-  const cannot = row.note?.kind === "cannot_launch";
-  return {
+/** The values of a list for `rows`: their runners, and nothing for the workflow's own. */
+function choicesOf(rows: readonly ModelRow[]) {
+  return rows.map((row) => ({
     value: row.runner ?? "",
-    label: cannot ? `${row.label} · ${row.note?.words}` : row.label,
-    disabled: cannot,
-  };
+    label: nameAmong(row, rows),
+    disabled: row.note?.kind === "cannot_launch",
+  }));
 }
 
 function pickedOf(rows: readonly ModelRow[]): string {

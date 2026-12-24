@@ -43,6 +43,12 @@ const UNDER_ROWS: usize = 4;
 /// The cells what goes under the box starts at, so it stands apart from the box and its text.
 const UNDER_SIDE: usize = 3;
 
+/// What a problem and a warning start with, so they read as such without color.
+const WARNING_SIGN: &str = "!";
+
+/// The width of [`WARNING_SIGN`] and the cell after it, which the rows under it keep.
+const WARNING_SIGN_CELLS: usize = 2;
+
 /// The cells between two pills, and between two ways out.
 const PILL_GAP: usize = 3;
 
@@ -559,7 +565,7 @@ impl View<'_> {
         flow(painted, PILL_GAP, self.text_cells())
     }
 
-    /// What the run will do, and the runs to start again from.
+    /// What the run will do, what to know before it does, and the runs to start again from.
     fn under(&self) -> Region {
         let theme = self.theme;
         let width = self.cols.saturating_sub(2 * UNDER_SIDE);
@@ -595,6 +601,20 @@ impl View<'_> {
             if self.on(&Place::Details) {
                 under.focus = Some(line..under.lines.len());
                 under.focus_column = at;
+            }
+        }
+        for warning in run.warnings() {
+            let rows = wrapped(
+                &self.said(warning),
+                width.saturating_sub(WARNING_SIGN_CELLS),
+            );
+            for (at, row) in rows.into_iter().enumerate() {
+                let sign = if at == 0 { WARNING_SIGN } else { "" };
+                let sign = pad_to_width(sign, WARNING_SIGN_CELLS, "");
+                under.push(Line::from(vec![
+                    Span::styled(sign, theme.tone(Tone::Warning)),
+                    Span::styled(row, theme.body()),
+                ]));
             }
         }
         let recent = run.recent_runs();
@@ -987,7 +1007,7 @@ fn is_empty(line: &Line<'static>) -> bool {
 fn pill_words(pill: &Pill, theme: &TuiTheme) -> String {
     let words = theme.words(&pill.label);
     if pill.state == PillState::Problem {
-        format!("! {words}")
+        format!("{WARNING_SIGN} {words}")
     } else {
         words
     }

@@ -24,6 +24,7 @@
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
+use yunta_domain::config::LoadsPolicy;
 use yunta_domain::id::{GateId, OptionId, RunnerName};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{PreflightMode, RunRequest};
@@ -203,6 +204,10 @@ pub enum Step {
     StopsShow {
         stops: Vec<String>,
     },
+    /// What the screen warns of without stopping the start, all of it and in order.
+    WarningsShow {
+        words: Vec<String>,
+    },
     /// All the words of the notice, its sentences joined by a space, or `None` when there is no
     /// notice.
     NoticeSays {
@@ -226,13 +231,19 @@ pub enum Step {
     },
 }
 
-/// What the daemon says of a request: the issues that stop it, none when it can start, and the
-/// runners that cannot launch, each with why.
+/// What the daemon says of a request.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Verdict {
+    /// What stops it: none when it can start.
     pub issues: Vec<PreflightIssue>,
-    pub cannot_launch: BTreeMap<String, LaunchIssueView>,
+    /// The runners that cannot launch, each with why under the `loads` of a step.
+    pub cannot_launch: BTreeMap<String, BTreeMap<LoadsPolicy, LaunchIssueView>>,
+    /// The runners whose provider ran out of quota lately, each with what is said of it.
+    pub ran_out: BTreeMap<String, String>,
+    /// The run has more steps than the report lists.
+    pub truncated: bool,
+    pub warnings: Vec<String>,
 }
 
 /// Every value a request carries. One a step leaves out is one the request does not hold.
@@ -345,7 +356,9 @@ impl NewRunScript {
         } else {
             let mut choices = self.models.clone();
             for choice in &mut choices {
-                choice.blocked = verdict.cannot_launch.get(&choice.name).cloned();
+                let blocked = verdict.cannot_launch.get(&choice.name);
+                choice.blocked = blocked.cloned().unwrap_or_default();
+                choice.warning = verdict.ran_out.get(&choice.name).cloned();
             }
             choices
         };
@@ -356,13 +369,13 @@ impl NewRunScript {
             execution: ExecutionPlan {
                 steps,
                 choices,
-                truncated: false,
+                truncated: verdict.truncated,
             },
             mode,
             target: None,
             workflow: run.workflow.clone(),
             base_sha: BASE_SHA.to_string(),
-            warnings: Vec::new(),
+            warnings: verdict.warnings,
             issues: verdict.issues,
             project_initialized: true,
             inputs: workflow
@@ -390,6 +403,10 @@ mod tests {
         let script = NewRunScript::load().expect("the New run script parses");
         assert!(!script.cases.is_empty());
         let model = |name: &str| script.models.iter().any(|model| model.name == name);
+        let models_of = |verdict: &Verdict| {
+            let mut named = verdict.cannot_launch.keys().chain(verdict.ran_out.keys());
+            named.all(|name| model(name))
+        };
         for workflow in &script.workflows {
             let name = &workflow.listed.name;
             for input in &workflow.listed.inputs {
@@ -398,7 +415,9 @@ mod tests {
                     "{name}: `{REQUEST_FIELD}` names the text of the run, so no other input does"
                 );
             }
-            for runner in workflow.steps.iter().flat_map(|step| &step.runners) {
+            let started = workflow.steps.iter().flat_map(|step| &step.runners);
+            let taking_over = script.models.iter().flat_map(|model| &model.fallback);
+            for runner in started.chain(taking_over) {
                 assert!(model(runner), "{name}: no model `{runner}`");
             }
         }
@@ -428,7 +447,7 @@ mod tests {
                     Step::RunStarted {} => start_in_flight = false,
                     Step::RefuseStart(verdict) => {
                         start_in_flight = false;
-                        assert!(verdict.cannot_launch.keys().all(|name| model(name)), "{at}");
+                        assert!(models_of(verdict), "{at}");
                     }
                     Step::Type { field, .. }
                     | Step::LeaveField { field }
@@ -467,7 +486,7 @@ mod tests {
                         assert!(script.project.branches.contains(branch), "{at}");
                     }
                     Step::Report(verdict) | Step::LateReport(verdict) => {
-                        assert!(verdict.cannot_launch.keys().all(|name| model(name)), "{at}");
+                        assert!(models_of(verdict), "{at}");
                     }
                     _ => {}
                 }

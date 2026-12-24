@@ -31,9 +31,10 @@ use yunta_domain::id::{GateId, OptionId, ProjectId, RunId, RunnerName};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{PreflightMode, RunPreflightParams, RunRequest, RunStartParams};
 use yunta_protocol::views::{
-    EarlyAnswer, EarlyDecision, ExecutionPlan, ExecutionRunner, ExecutionStep, PreflightIssue,
-    PreflightIssueKind, PreflightReport, ProjectView, RemediationAction, RunOutline, RunView,
-    WorkflowInputKind, WorkflowInputView, WorkflowPlace, WorkflowSummaryView,
+    EarlyAnswer, EarlyDecision, ExecutionPlan, ExecutionRunner, ExecutionStep, LaunchIssueView,
+    PreflightIssue, PreflightIssueKind, PreflightReport, ProjectView, RemediationAction,
+    RouteStopKind, RunOutline, RunView, WorkflowInputKind, WorkflowInputView, WorkflowPlace,
+    WorkflowSummaryView,
 };
 
 /// The label that opens what the summary leaves out, and the one that closes it.
@@ -52,6 +53,10 @@ pub const DECIDE_EARLY: &str = "Decide now, if you already know";
 pub const INCLUDE_UNCOMMITTED: &str = "Include uncommitted changes";
 
 const ASK_ME: &str = "Ask me";
+
+/// What the screen says of a run with more steps than a report lists.
+const STEPS_LEFT_OUT: &str =
+    "This run has more steps than the model picker lists. The rest keep their own models.";
 
 /// What the daemon calls the directory it was started in.
 const DAEMON_PROJECT: &str = "default";
@@ -496,29 +501,27 @@ impl NewRun {
     }
 
     /// Gives `runner` to each step at `paths` a request may pick for, or its own back when it is
-    /// `None`. A runner that cannot launch is not given.
+    /// `None`. A step the runner cannot launch in keeps what it has.
     fn give_runner(&mut self, paths: &[String], runner: Option<&str>) {
-        let Some(plan) = self.plan() else {
+        let choice = runner.and_then(|name| self.choice(name));
+        if choice.is_none() && runner.is_some() {
             return;
+        }
+        let given = choice.and_then(|choice| RunnerName::parse(&choice.name).ok());
+        let launches = |step: &&ExecutionStep| {
+            choice.is_none_or(|choice| choice.cannot_launch_in(step).is_none())
         };
-        let runner = match runner {
-            None => None,
-            Some(name) => {
-                let launches = |c: &&ExecutionRunner| c.name == name && c.blocked.is_none();
-                let choice = plan.choices.iter().find(launches);
-                match choice.and_then(|choice| RunnerName::parse(&choice.name).ok()) {
-                    Some(runner) => Some(runner),
-                    None => return,
-                }
-            }
-        };
-        let picks: Vec<(String, Option<RunnerName>)> = plan
-            .steps
-            .iter()
-            .filter(|step| step.locked.is_none() && paths.contains(&step.path))
+        let picks: Vec<(String, Option<RunnerName>)> = self
+            .open_steps()
+            .into_iter()
+            .filter(|step| paths.contains(&step.path))
+            .filter(launches)
             .map(|step| {
                 let own = |runner: &RunnerName| own_runners(step) == [runner.as_str()];
-                (step.path.clone(), runner.clone().filter(|r| !own(r)))
+                (
+                    step.path.clone(),
+                    given.clone().filter(|runner| !own(runner)),
+                )
             })
             .collect();
         let Some(setup) = self.setup_mut() else {
@@ -1092,19 +1095,27 @@ impl NewRun {
         self.choice(runner).map_or(runner.to_string(), model_label)
     }
 
-    /// The steps whose runner cannot launch.
+    /// The models `step` starts on with what is picked.
+    fn choices_of<'a>(&'a self, step: &'a ExecutionStep) -> Vec<&'a ExecutionRunner> {
+        let runners = self.runners_of(step).into_iter();
+        runners.filter_map(|runner| self.choice(runner)).collect()
+    }
+
+    /// The steps that start on a model that cannot launch in them.
     fn blocked_steps(&self) -> Vec<&ExecutionStep> {
-        let cannot = |runner: &str| self.choice(runner).is_some_and(|c| c.blocked.is_some());
         self.plan()
             .into_iter()
             .flat_map(|plan| &plan.steps)
-            .filter(|step| self.runners_of(step).into_iter().any(cannot))
+            .filter(|step| {
+                let mut models = self.choices_of(step).into_iter();
+                models.any(|model| model.cannot_launch_in(step).is_some())
+            })
             .collect()
     }
 
-    /// A model that can take the place of the ones that cannot launch: one another step of the
-    /// run uses, else the first that launches. `None` when a step that keeps its own reviewers
-    /// is stopped too, since no pick starts that run.
+    /// A model that can take the place of the ones that cannot launch in every step they stop:
+    /// one another step of the run uses, else the first. `None` when a step that keeps its own
+    /// reviewers is stopped too, since no pick starts that run.
     fn way_around(&self) -> Option<Remedy> {
         let plan = self.plan()?;
         let blocked = self.blocked_steps();
@@ -1115,7 +1126,11 @@ impl NewRun {
             let mut runners = plan.steps.iter().flat_map(|step| self.runners_of(step));
             runners.any(|runner| runner == choice.name)
         };
-        let mut launch = plan.choices.iter().filter(|c| c.blocked.is_none());
+        let launches = |choice: &&ExecutionRunner| {
+            let mut stops = blocked.iter().map(|step| choice.cannot_launch_in(step));
+            stops.all(|stop| stop.is_none())
+        };
+        let mut launch = plan.choices.iter().filter(launches);
         let choice = launch.clone().find(used).or_else(|| launch.next())?;
         Some(Remedy::UseModel {
             runner: choice.name.clone(),
@@ -1126,6 +1141,16 @@ impl NewRun {
     fn decisions(&self) -> &[EarlyDecision] {
         self.outline()
             .map_or(&[], |outline| outline.decisions.as_slice())
+    }
+
+    /// Whether the run calls another workflow. No report lists the gates of that one, and an
+    /// agent of its own may settle them unless the run asks at every gate.
+    fn calls_a_workflow(&self) -> bool {
+        let calls = |outline: &RunOutline| {
+            let mut stops = outline.stops.iter();
+            stops.any(|stop| stop.kind == RouteStopKind::Call)
+        };
+        self.outline().is_some_and(calls)
     }
 
     // What it says.
@@ -1334,7 +1359,7 @@ impl NewRun {
     fn decisions_pill(&self) -> Option<Pill> {
         let every_gate = self.setup().is_some_and(|setup| setup.asks_at_every_gate);
         let decisions = self.decisions();
-        if decisions.is_empty() && !every_gate {
+        if decisions.is_empty() && !every_gate && !self.calls_a_workflow() {
             return None;
         }
         let given: Vec<(&EarlyDecision, &OptionId)> = self
@@ -1495,6 +1520,31 @@ impl NewRun {
         (!outline.is_empty()).then_some(outline)
     }
 
+    /// What a person should know before the start and does not stop it, under what the run does:
+    /// that the provider of a model in use ran out of quota lately, that no pick reaches some of
+    /// the steps, and what the report warns of.
+    #[must_use]
+    pub fn warnings(&self) -> Vec<&str> {
+        let (Some(plan), Some(report)) = (self.plan(), self.report()) else {
+            return Vec::new();
+        };
+        let ran_out = plan.steps.iter().flat_map(|step| {
+            let launches = |model: &&ExecutionRunner| model.cannot_launch_in(step).is_none();
+            let models = self.choices_of(step).into_iter().filter(launches);
+            models.filter_map(|model| model.warning.as_deref())
+        });
+        let mut warnings: Vec<&str> = Vec::new();
+        for warning in ran_out
+            .chain(plan.truncated.then_some(STEPS_LEFT_OUT))
+            .chain(report.warnings.iter().map(String::as_str))
+        {
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
+        warnings
+    }
+
     /// The runs to start again from, newest first, while the person has written nothing.
     #[must_use]
     pub fn recent_runs(&self) -> Vec<&RecentRun> {
@@ -1590,7 +1640,7 @@ impl NewRun {
         }];
         rows.extend(plan.choices.iter().map(|choice| ModelRow {
             picked: same == Some(choice.name.as_str()),
-            ..model_row(choice)
+            ..self.model_row(choice, choice.cannot_launch_in_any(open.iter().copied()))
         }));
         Some(ModelPicker::Steps {
             all: rows,
@@ -1608,9 +1658,14 @@ impl NewRun {
 
     fn step_models(&self, plan: &ExecutionPlan, step: &ExecutionStep) -> Models {
         let Some(reason) = &step.locked else {
+            let said = self.choices_of(step).into_iter().next();
+            let said = said.map(|model| self.said_of(model, model.cannot_launch_in(step)));
+            let (note, after) = said.unwrap_or_default();
+            let note = note.map(|note| note.words().to_string());
             return Models::Open {
                 rows: self.model_rows(plan, step),
                 changed: self.picked_runner(step).is_some(),
+                words: note.into_iter().chain(after).collect::<Vec<_>>().join(". "),
             };
         };
         let models: Vec<String> = (step.runners.iter())
@@ -1632,7 +1687,7 @@ impl NewRun {
         plan.choices
             .iter()
             .map(|choice| {
-                let row = model_row(choice);
+                let row = self.model_row(choice, choice.cannot_launch_in(step));
                 let own = own_runners(step).contains(&choice.name);
                 ModelRow {
                     note: row.note.or(own.then_some(ModelNote::Default)),
@@ -1643,11 +1698,51 @@ impl NewRun {
             .collect()
     }
 
+    /// What is wrong with `choice`, which `stop` keeps from launching, and what takes over from
+    /// it, in order, when its provider refuses the account. Nothing does from one that cannot
+    /// launch.
+    fn said_of(
+        &self,
+        choice: &ExecutionRunner,
+        stop: Option<&LaunchIssueView>,
+    ) -> (Option<ModelNote>, Option<String>) {
+        if let Some(issue) = stop {
+            let words = match issue.code.as_str() {
+                "provider_binary_not_found" => "Not installed",
+                "fallback_cannot_launch" => "Fallback not available",
+                _ => "Not available",
+            };
+            let why = sentence(&issue.message);
+            return (Some(ModelNote::CannotLaunch { words, why }), None);
+        }
+        let ran_out = choice.warning.clone();
+        let ran_out = ran_out.map(|why| ModelNote::RanOut { why });
+        let after = choice.fallback.iter();
+        let after: Vec<String> = after.map(|runner| self.model_called(runner)).collect();
+        let after = (!after.is_empty()).then(|| format!("Falls back to {}", after.join(", then ")));
+        (ran_out, after)
+    }
+
+    /// The row of `choice`, which `stop` keeps from launching.
+    fn model_row(&self, choice: &ExecutionRunner, stop: Option<&LaunchIssueView>) -> ModelRow {
+        let own = format!("{} · {}", choice.name, choice.provider_name);
+        let (note, after) = self.said_of(choice, stop);
+        let detail = std::iter::once(own).chain(after);
+        ModelRow {
+            runner: Some(choice.name.clone()),
+            label: model_label(choice),
+            detail: detail.collect::<Vec<_>>().join(". "),
+            note,
+            picked: false,
+        }
+    }
+
     #[must_use]
     pub fn decision_picker(&self) -> DecisionPicker {
         let every_gate = self.setup().is_some_and(|setup| setup.asks_at_every_gate);
         let decisions = self.decisions();
-        let when_needed = if decisions.iter().any(|decision| decision.recommended) {
+        let settled = decisions.iter().any(|decision| decision.recommended);
+        let when_needed = if settled || decisions.is_empty() {
             "The agent settles what it can. You decide the rest."
         } else {
             "Asks what you have not decided below."
@@ -1956,17 +2051,17 @@ pub struct StepModels {
     pub models: Models,
 }
 
+/// The models of a step, with the `words` that stand under them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Models {
     Open {
         rows: Vec<ModelRow>,
         changed: bool,
-    },
-    /// The step keeps its own.
-    Locked {
-        label: String,
+        /// The mark of the one in force, and what takes over from it.
         words: String,
     },
+    /// The step keeps its own.
+    Locked { label: String, words: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1974,26 +2069,67 @@ pub struct ModelRow {
     /// What [`Action::PickModel`] takes: `None` gives each step its own back.
     pub runner: Option<String>,
     pub label: String,
-    /// The runner and what people call its provider.
+    /// The runner, what people call its provider, and the models that take over from it.
     pub detail: String,
     pub note: Option<ModelNote>,
     pub picked: bool,
+}
+
+impl ModelRow {
+    /// Whether it can be picked.
+    #[must_use]
+    pub const fn launches(&self) -> bool {
+        !matches!(self.note, Some(ModelNote::CannotLaunch { .. }))
+    }
+
+    /// What it reads in a list of `rows` that has no room for details: its model, its runner
+    /// while another row has the same model, and its mark. The one in force reads its model alone,
+    /// because the closed list shows it and its mark stands under the step.
+    #[must_use]
+    pub fn name_among(&self, rows: &[Self]) -> String {
+        if self.picked {
+            return self.label.clone();
+        }
+        let same = rows.iter().filter(|row| row.label == self.label).count() > 1;
+        let runner = self.runner.as_deref().filter(|_| same);
+        let note = self.note.as_ref().filter(|note| note.why().is_some());
+        let parts = std::iter::once(self.label.as_str()).chain(runner);
+        let parts = parts.chain(note.map(ModelNote::words));
+        parts.collect::<Vec<_>>().join(" · ")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelNote {
     /// The step's own.
     Default,
-    /// It cannot be picked: `words` say so in the row and `why` in full.
-    CannotLaunch { words: &'static str, why: String },
+    CannotLaunch {
+        words: &'static str,
+        why: String,
+    },
+    /// Its provider ran out of quota lately. It can be picked all the same.
+    RanOut {
+        why: String,
+    },
 }
 
 impl ModelNote {
+    /// The word or two at the end of the row.
     #[must_use]
     pub const fn words(&self) -> &'static str {
         match self {
             Self::Default => "Default",
             Self::CannotLaunch { words, .. } => words,
+            Self::RanOut { .. } => "Quota warning",
+        }
+    }
+
+    /// The same in full, for under the row.
+    #[must_use]
+    pub fn why(&self) -> Option<&str> {
+        match self {
+            Self::Default => None,
+            Self::CannotLaunch { why, .. } | Self::RanOut { why } => Some(why),
         }
     }
 }
@@ -2135,30 +2271,10 @@ fn choice(input: &WorkflowInputView, values: impl IntoIterator<Item = Choice>) -
 
 /// What people call the model a runner starts.
 fn model_label(runner: &ExecutionRunner) -> String {
-    match (&runner.model, &runner.effort) {
-        (Some(model), Some(effort)) => format!("{model} · {effort}"),
-        (Some(model), None) => model.clone(),
-        (None, _) => format!("{} default", runner.provider_name),
-    }
-}
-
-fn model_row(choice: &ExecutionRunner) -> ModelRow {
-    ModelRow {
-        runner: Some(choice.name.clone()),
-        label: model_label(choice),
-        detail: format!("{} · {}", choice.name, choice.provider_name),
-        note: choice
-            .blocked
-            .as_ref()
-            .map(|issue| ModelNote::CannotLaunch {
-                words: if issue.code == "provider_binary_not_found" {
-                    "Not installed"
-                } else {
-                    "Not available"
-                },
-                why: issue.message.clone(),
-            }),
-        picked: false,
+    let model = (runner.model.clone()).unwrap_or(format!("{} default", runner.provider_name));
+    match &runner.effort {
+        Some(effort) => format!("{model} · {effort}"),
+        None => model,
     }
 }
 

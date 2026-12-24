@@ -12,8 +12,8 @@ use std::fmt::Debug;
 
 use yunta_protocol::methods::{PreflightMode, RunRequest};
 use yunta_render::new_run::{
-    Action, BoxText, Call, Control, Field, FieldView, Focus, ModelPicker, ModelRow, Models, NewRun,
-    PillState, Question, Reaction, Target, TextBox, WayOut,
+    Action, BoxText, Call, Control, Field, FieldView, Focus, ModelNote, ModelPicker, ModelRow,
+    Models, NewRun, PillState, Question, Reaction, Target, TextBox, WayOut,
 };
 use yunta_testkit::new_run::{
     NewRunScript, ScriptCase, Sent, ShownPill, ShownPillState, ShownRun, Step, Verdict,
@@ -258,6 +258,10 @@ impl<'a> Screen<'a> {
                 let labels = outline.stops.iter().map(|stop| stop.label.clone());
                 same(&labels.collect(), stops)
             }
+            Step::WarningsShow { words } => {
+                let shown = self.model.warnings().into_iter().map(str::to_string);
+                same(&shown.collect(), words)
+            }
             Step::NoticeSays { words } => {
                 let said = self.model.notice().map(|notice| {
                     let parts = notice
@@ -316,11 +320,8 @@ impl<'a> Screen<'a> {
 
     fn pick_model(&mut self, path: Option<&str>, runner: &Option<String>) -> Outcome {
         let offers = |rows: &[ModelRow]| {
-            let mut free = rows.iter().filter(|row| match &row.note {
-                Some(note) => note.words() == "Default",
-                None => true,
-            });
-            free.any(|row| row.runner == *runner)
+            let cannot = |row: &ModelRow| matches!(row.note, Some(ModelNote::CannotLaunch { .. }));
+            rows.iter().any(|row| row.runner == *runner && !cannot(row))
         };
         let offered = match self
             .model

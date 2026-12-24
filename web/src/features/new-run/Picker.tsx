@@ -3,6 +3,7 @@ import { Dialog, Popover } from "radix-ui";
 import { type KeyboardEvent, type ReactNode, useCallback, useEffect, useRef } from "react";
 import { useNarrowScreen } from "../../lib/useNarrowScreen";
 import type { PillKind } from "./newRun";
+import { Words } from "./Words";
 
 export type PickerName = PillKind | "project" | "start_from";
 
@@ -135,16 +136,19 @@ export function RadioRow({
   label,
   detail = "",
   note,
-  cannot,
+  why,
+  off = false,
   picked,
   onPick,
 }: {
   label: string;
   detail?: string;
-  /** A word at its right. */
+  /** A word or two at its right. */
   note?: string | null | undefined;
-  /** Why it cannot be picked. It stays within reach, so a person can read this. */
-  cannot?: string | undefined;
+  /** What the note warns of, in full. */
+  why?: string | null | undefined;
+  /** It cannot be picked. It stays within reach, so a person can read why. */
+  off?: boolean;
   picked: boolean;
   onPick: () => void;
 }) {
@@ -154,14 +158,18 @@ export function RadioRow({
       type="button"
       role="radio"
       aria-checked={picked}
-      aria-disabled={cannot !== undefined}
-      title={cannot}
+      aria-disabled={off}
+      data-warns={why != null}
       className="picker-row"
-      onClick={cannot === undefined ? onPick : undefined}
+      onClick={off ? undefined : onPick}
     >
       <b>{label}</b> <small>{note}</small> {picked ? <Check aria-hidden /> : null}
       {detail ? <em>{detail}</em> : null}{" "}
-      {cannot === undefined ? null : <span className="sr-only">{cannot}</span>}
+      {why == null ? null : (
+        <em>
+          <Words of={why} />
+        </em>
+      )}
     </button>
   );
 }
@@ -174,6 +182,7 @@ export function SelectOf({
   changed = false,
   disabled = false,
   invalid,
+  describedBy,
   choices,
   onPick,
 }: {
@@ -184,6 +193,8 @@ export function SelectOf({
   disabled?: boolean;
   /** The id of the words that say what is wrong with the value. */
   invalid?: string | undefined;
+  /** The id of the words that say more of the value. */
+  describedBy?: string | undefined;
   choices: readonly { value: string; label: string; disabled?: boolean }[];
   onPick: (value: string) => void;
 }) {
@@ -196,7 +207,7 @@ export function SelectOf({
         disabled={disabled}
         aria-invalid={invalid !== undefined}
         aria-errormessage={invalid}
-        aria-describedby={invalid}
+        aria-describedby={invalid ?? describedBy}
         onChange={(event) => onPick(event.target.value)}
       >
         {choices.map((choice) => (

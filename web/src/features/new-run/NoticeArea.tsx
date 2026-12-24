@@ -1,10 +1,11 @@
-import { Fragment, type ReactNode, type Ref } from "react";
+import type { ReactNode, Ref } from "react";
 import { ErrorBanner } from "../../components/StateNotice";
 import type { RemediationAction } from "../../protocol/generated";
 import { useProjectInitMutation } from "../../protocol/queries";
 import type { Draft } from "./draft";
 import { type Notice, type WayOut, wayOutLabel } from "./newRun";
 import { ProjectSetup } from "./ProjectSetup";
+import { Words } from "./Words";
 
 /** What stops the start and the ways out of it, read out once when it comes. */
 export function NoticeArea({
@@ -108,13 +109,4 @@ function WayOutButton({ label, onTake }: { label: string; onTake: () => void }) 
       {rest.length > 0 ? <span className="roomy"> · {rest.join(" · ")}</span> : null}
     </button>
   );
-}
-
-/** The model's words, with what stands between backticks as code. */
-function Words({ of }: { of: string }) {
-  return of.split("`").map((part, position) => {
-    const Part = position % 2 === 1 ? "code" : Fragment;
-    // biome-ignore lint/suspicious/noArrayIndexKey: the parts of one sentence never move
-    return <Part key={position}>{part}</Part>;
-  });
 }

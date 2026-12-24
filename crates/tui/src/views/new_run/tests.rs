@@ -67,8 +67,9 @@ fn the_screen_runs_the_whole_script() {
     run_cases(&script, &script.cases, WIDE, &theme);
 }
 
-/// The first case looks at every part of the screen, and the other one at a notice with its ways
-/// out, on the smallest terminal, without color and without the glyphs of a rich one.
+/// The first case looks at every part of the screen, the second at a notice with its ways out and
+/// the last at the warnings, on the smallest terminal, without color and without the glyphs of a
+/// rich one.
 ///
 /// Reached by: `crates/render/src/new_run.rs`, `crates/testkit/data/new_run_script.json`
 #[test]
@@ -77,6 +78,7 @@ fn a_small_plain_terminal_shows_as_much() {
     let cases: Vec<ScriptCase> = [
         "opening_shows_the_screen_and_asks_once",
         "a_model_that_cannot_launch_offers_another",
+        "a_warning_is_said_and_stops_nothing",
     ]
     .iter()
     .map(|name| {
@@ -667,6 +669,11 @@ impl<'a> Driver<'a> {
                 self.close_lists();
                 same(&self.paint().stops, stops)
             }
+            Step::WarningsShow { words } => {
+                self.close_lists();
+                let words = words.iter().map(|words| self.plain(words)).collect();
+                same(&self.paint().warnings, &words)
+            }
             Step::NoticeSays { words } => {
                 self.close_lists();
                 let words = words.as_ref().map(|words| self.plain(words));
@@ -835,6 +842,7 @@ struct Painted {
     pills: Vec<PaintedPill>,
     summary: String,
     stops: Vec<String>,
+    warnings: Vec<String>,
     recent: Vec<ShownRun>,
     list: Option<PaintedList>,
 }
@@ -1111,6 +1119,15 @@ impl Painted {
             let link = [HIDE_DETAILS, DETAILS]
                 .into_iter()
                 .find(|link| words.ends_with(link));
+            if let Some(warning) = words.strip_prefix("! ") {
+                self.warnings.push(warning.to_string());
+                continue;
+            }
+            if let Some(warning) = self.warnings.last_mut().filter(|_| !words.is_empty()) {
+                warning.push(' ');
+                warning.push_str(words.trim_start());
+                continue;
+            }
             match link.filter(|_| !opened) {
                 _ if words.is_empty() => {}
                 Some(link) => {

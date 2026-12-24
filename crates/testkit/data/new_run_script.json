@@ -29,7 +29,7 @@
       "provider": "antigravity",
       "provider_name": "Antigravity",
       "model": "gemini-4-neon",
-      "fallback": []
+      "fallback": ["reviewer", "builder"]
     }
   ],
   "recent_runs": [
@@ -220,12 +220,13 @@
         ]
       },
       "steps": [
-        { "path": "plan", "runners": ["reviewer"] },
-        { "path": "implement", "runners": ["builder"] },
+        { "path": "plan", "runners": ["reviewer"], "loads": "run" },
+        { "path": "implement", "runners": ["builder"], "loads": "run" },
         {
           "path": "review",
           "runners": ["reviewer", "reviewer-alt"],
-          "locked": "This step requires multiple reviewers."
+          "locked": "This step requires multiple reviewers.",
+          "loads": "run"
         }
       ],
       "outline": {
@@ -295,7 +296,7 @@
           { "name": "plan", "kind": { "type": "document", "document": "tasks" }, "required": false }
         ]
       },
-      "steps": [{ "path": "change", "runners": ["builder"] }],
+      "steps": [{ "path": "change", "runners": ["builder"], "loads": "run" }],
       "outline": {
         "summary": "Edits in its own worktree and opens a PR to main.",
         "stops": [
@@ -329,7 +330,7 @@
           }
         ]
       },
-      "steps": [{ "path": "tidy", "runners": ["reviewer"] }],
+      "steps": [{ "path": "tidy", "runners": ["reviewer"], "loads": "run" }],
       "outline": {
         "summary": "Edits in its own worktree.",
         "stops": [
@@ -350,6 +351,26 @@
         "stops": [
           { "kind": "command", "label": "check", "mark": "ahead" },
           { "kind": "gate", "label": "review", "mark": "asks" }
+        ]
+      }
+    },
+    {
+      "listed": {
+        "name": "release",
+        "place": { "kind": "project" },
+        "description": "Writes the notes of a release and publishes them",
+        "node_count": 2,
+        "has_agents": true
+      },
+      "steps": [
+        { "path": "notes", "runners": ["reviewer"], "loads": "run" },
+        { "path": "publish/announce", "runners": ["reviewer"], "loads": "person" }
+      ],
+      "outline": {
+        "summary": "Edits in its own worktree and runs the acme/publish workflow.",
+        "stops": [
+          { "kind": "agent", "label": "notes", "mark": "ahead", "runners": ["reviewer"] },
+          { "kind": "call", "label": "publish", "mark": "ahead" }
         ]
       }
     }
@@ -393,6 +414,7 @@
           "stops": ["plan", "depth", "steps depend on depth", "implement", "review", "tests", "ship", "pr"]
         },
         { "step": "notice_says", "words": null },
+        { "step": "warnings_show", "words": [] },
         { "step": "nothing_sent" }
       ]
     },
@@ -607,9 +629,11 @@
           ],
           "cannot_launch": {
             "reviewer": {
-              "code": "provider_binary_not_found",
-              "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
-              "fix": "install the CLI, or set `providers.claude.command` to where it is installed"
+              "run": {
+                "code": "provider_binary_not_found",
+                "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
+                "fix": "install the CLI, or set `providers.claude.command` to where it is installed"
+              }
             }
           }
         },
@@ -632,9 +656,11 @@
           "step": "report",
           "cannot_launch": {
             "reviewer": {
-              "code": "provider_binary_not_found",
-              "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
-              "fix": "install the CLI, or set `providers.claude.command` to where it is installed"
+              "run": {
+                "code": "provider_binary_not_found",
+                "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
+                "fix": "install the CLI, or set `providers.claude.command` to where it is installed"
+              }
             }
           }
         },
@@ -674,9 +700,11 @@
           ],
           "cannot_launch": {
             "reviewer": {
-              "code": "provider_binary_not_found",
-              "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
-              "fix": "install the CLI, or set `providers.claude.command` to where it is installed"
+              "run": {
+                "code": "provider_binary_not_found",
+                "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
+                "fix": "install the CLI, or set `providers.claude.command` to where it is installed"
+              }
             }
           }
         },
@@ -703,9 +731,11 @@
           ],
           "cannot_launch": {
             "reviewer": {
-              "code": "provider_binary_not_found",
-              "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
-              "fix": "install the CLI, or set `providers.claude.command` to where it is installed"
+              "run": {
+                "code": "provider_binary_not_found",
+                "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
+                "fix": "install the CLI, or set `providers.claude.command` to where it is installed"
+              }
             }
           }
         },
@@ -752,9 +782,11 @@
           ],
           "cannot_launch": {
             "reviewer": {
-              "code": "provider_binary_not_found",
-              "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
-              "fix": "install the CLI, or set `providers.claude.command` to where it is installed"
+              "run": {
+                "code": "provider_binary_not_found",
+                "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
+                "fix": "install the CLI, or set `providers.claude.command` to where it is installed"
+              }
             }
           }
         },
@@ -778,9 +810,11 @@
           ],
           "cannot_launch": {
             "reviewer": {
-              "code": "provider_binary_not_found",
-              "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
-              "fix": "install the CLI, or set `providers.claude.command` to where it is installed"
+              "run": {
+                "code": "provider_binary_not_found",
+                "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
+                "fix": "install the CLI, or set `providers.claude.command` to where it is installed"
+              }
             }
           }
         },
@@ -1357,14 +1391,18 @@
           ],
           "cannot_launch": {
             "reviewer": {
-              "code": "policy_provider_denied",
-              "message": "provider `claude` is not allowed by organization policy (allowed: codex)",
-              "fix": "use a provider the organization policy allows"
+              "run": {
+                "code": "policy_provider_denied",
+                "message": "provider `claude` is not allowed by organization policy (allowed: codex)",
+                "fix": "use a provider the organization policy allows"
+              }
             },
             "reviewer-alt": {
-              "code": "policy_provider_denied",
-              "message": "provider `antigravity` is not allowed by organization policy (allowed: codex)",
-              "fix": "use a provider the organization policy allows"
+              "run": {
+                "code": "policy_provider_denied",
+                "message": "provider `antigravity` is not allowed by organization policy (allowed: codex)",
+                "fix": "use a provider the organization policy allows"
+              }
             }
           }
         },
@@ -1387,18 +1425,207 @@
           "step": "report",
           "cannot_launch": {
             "reviewer": {
-              "code": "policy_provider_denied",
-              "message": "provider `claude` is not allowed by organization policy (allowed: codex)",
-              "fix": "use a provider the organization policy allows"
+              "run": {
+                "code": "policy_provider_denied",
+                "message": "provider `claude` is not allowed by organization policy (allowed: codex)",
+                "fix": "use a provider the organization policy allows"
+              }
             },
             "reviewer-alt": {
-              "code": "policy_provider_denied",
-              "message": "provider `antigravity` is not allowed by organization policy (allowed: codex)",
-              "fix": "use a provider the organization policy allows"
+              "run": {
+                "code": "policy_provider_denied",
+                "message": "provider `antigravity` is not allowed by organization policy (allowed: codex)",
+                "fix": "use a provider the organization policy allows"
+              }
             }
           }
         },
         { "step": "notice_says", "words": null }
+      ]
+    },
+    {
+      "name": "a_model_is_offered_only_where_it_can_launch",
+      "rule": "A model that launches with the settings one step loads and not with those of another marks its pill for the second; the way out changes that step alone, and picking the model for all steps leaves that step with what it has.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "release" },
+        { "step": "preflight_sent", "workflow": "release" },
+        {
+          "step": "report",
+          "issues": [
+            {
+              "kind": {
+                "code": "provider",
+                "provider": "claude",
+                "issue": "person_loads_from_remote"
+              },
+              "message": "a remote caller cannot launch provider `claude` with `loads: person`",
+              "fix": "launch with `loads: run` and no `providers.<id>.loads: person`, or start the run on this machine",
+              "remediation": { "kind": "check_providers" }
+            }
+          ],
+          "cannot_launch": {
+            "reviewer": {
+              "person": {
+                "code": "person_loads_from_remote",
+                "message": "a remote caller cannot launch provider `claude` with `loads: person`",
+                "fix": "launch with `loads: run` and no `providers.<id>.loads: person`, or start the run on this machine"
+              }
+            },
+            "reviewer-alt": {
+              "person": {
+                "code": "person_loads_from_remote",
+                "message": "a remote caller cannot launch provider `antigravity` with `loads: person`",
+                "fix": "launch with `loads: run` and no `providers.<id>.loads: person`, or start the run on this machine"
+              }
+            }
+          }
+        },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "release", "state": "default" },
+            { "name": "Model", "label": "opus · high", "state": "problem" },
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" }
+          ]
+        },
+        {
+          "step": "notice_says",
+          "words": "Claude Code is not available here. A remote caller cannot launch provider `claude` with `loads: person`. Launch with `loads: run` and no `providers.<id>.loads: person`, or start the run on this machine."
+        },
+        { "step": "ways_out", "labels": ["Use gpt-6.2-sol · medium", "Check again"] },
+        { "step": "take_way_out", "label": "Use gpt-6.2-sol · medium" },
+        {
+          "step": "preflight_sent",
+          "workflow": "release",
+          "runners": { "publish/announce": "builder" }
+        },
+        {
+          "step": "report",
+          "cannot_launch": {
+            "reviewer": {
+              "person": {
+                "code": "person_loads_from_remote",
+                "message": "a remote caller cannot launch provider `claude` with `loads: person`",
+                "fix": "launch with `loads: run` and no `providers.<id>.loads: person`, or start the run on this machine"
+              }
+            },
+            "reviewer-alt": {
+              "person": {
+                "code": "person_loads_from_remote",
+                "message": "a remote caller cannot launch provider `antigravity` with `loads: person`",
+                "fix": "launch with `loads: run` and no `providers.<id>.loads: person`, or start the run on this machine"
+              }
+            }
+          }
+        },
+        { "step": "notice_says", "words": null },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "release", "state": "default" },
+            { "name": "Model", "label": "1 model changed", "state": "changed" },
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" }
+          ]
+        },
+        { "step": "pick_model", "runner": "reviewer" },
+        { "step": "nothing_sent" }
+      ]
+    },
+    {
+      "name": "a_run_that_calls_a_workflow_can_be_asked_at_every_gate",
+      "rule": "A run that calls another workflow can be asked at every gate with nothing to decide early: the gates of the called one are in no report, and asking at every gate reaches them.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "release" },
+        { "step": "preflight_sent", "workflow": "release" },
+        { "step": "report" },
+        { "step": "stops_show", "stops": ["notes", "publish"] },
+        { "step": "ask_at_every_gate", "on": true },
+        { "step": "preflight_sent", "workflow": "release", "ask_always": true },
+        { "step": "report" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "release", "state": "default" },
+            { "name": "Model", "label": "opus · high", "state": "default" },
+            { "name": "Decisions", "label": "Asks at every gate", "state": "changed" }
+          ]
+        },
+        { "step": "ask_at_every_gate", "on": false },
+        { "step": "preflight_sent", "workflow": "release" },
+        { "step": "report" },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "release", "state": "default" },
+            { "name": "Model", "label": "opus · high", "state": "default" },
+            { "name": "Decisions", "label": "Asks when needed", "state": "default" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_warning_is_said_and_stops_nothing",
+      "rule": "What a person should know and does not stop the run is said before the start: that some steps are out of reach of a pick, that the provider of a model in use ran out of quota, and what the report warns of. A model nobody uses says nothing there, and no warning marks a pill.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "report", "truncated": true },
+        {
+          "step": "warnings_show",
+          "words": [
+            "This run has more steps than the model picker lists. The rest keep their own models."
+          ]
+        },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        {
+          "step": "report",
+          "warnings": ["Fixed pins in .yunta/config.yaml match a starter template: reviewer."],
+          "ran_out": {
+            "reviewer": "Claude Code reported exhausted quota in this project within the last hour. Current balance is unknown."
+          }
+        },
+        {
+          "step": "warnings_show",
+          "words": [
+            "Claude Code reported exhausted quota in this project within the last hour. Current balance is unknown.",
+            "Fixed pins in .yunta/config.yaml match a starter template: reviewer."
+          ]
+        },
+        { "step": "notice_says", "words": null },
+        {
+          "step": "pills_show",
+          "pills": [
+            { "name": "Workflow", "label": "tidy", "state": "default" },
+            { "name": "Model", "label": "opus · high", "state": "default" },
+            { "name": "Options", "label": "Options", "state": "default" }
+          ]
+        },
+        { "step": "pick_model", "path": "tidy", "runner": "builder" },
+        { "step": "preflight_sent", "workflow": "tidy", "runners": { "tidy": "builder" } },
+        {
+          "step": "report",
+          "ran_out": {
+            "reviewer": "Claude Code reported exhausted quota in this project within the last hour. Current balance is unknown."
+          }
+        },
+        { "step": "warnings_show", "words": [] },
+        { "step": "pick_model", "path": "tidy", "runner": "reviewer" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        {
+          "step": "report",
+          "ran_out": {
+            "reviewer": "Claude Code reported exhausted quota in this project within the last hour. Current balance is unknown."
+          }
+        },
+        { "step": "type", "field": "request", "text": "Tidy the docs" },
+        { "step": "start" },
+        { "step": "start_sent", "workflow": "tidy", "request": "Tidy the docs" },
+        { "step": "run_started" }
       ]
     },
     {

@@ -17,7 +17,7 @@ use gpui::{
     deferred, div, linear_color_stop, linear_gradient, point, prelude::*, px, size, Animation,
     AnimationExt, AnyElement, App, AvailableSpace, Bounds, BoxShadow, Div, Element, ElementId,
     FontWeight, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, Role, ScrollHandle,
-    SharedString, Stateful, Window,
+    SharedString, Stateful, Text, Window,
 };
 use surco_tokens::Space;
 
@@ -325,6 +325,8 @@ pub(crate) struct OptionRow {
     pub(crate) title: SharedString,
     pub(crate) aside: SharedString,
     pub(crate) detail: SharedString,
+    /// What the aside warns of, in full. An aside with none is a plain fact.
+    pub(crate) why: SharedString,
     pub(crate) picked: bool,
     /// The row the arrows are on while the focus is elsewhere.
     pub(crate) active: bool,
@@ -339,6 +341,7 @@ impl OptionRow {
             title: title.into(),
             aside: SharedString::default(),
             detail: SharedString::default(),
+            why: SharedString::default(),
             picked: false,
             active: false,
             off: false,
@@ -346,7 +349,7 @@ impl OptionRow {
     }
 
     pub(crate) fn draw(self, t: &DesktopTheme) -> Stateful<Div> {
-        let said = [&self.aside, &self.detail]
+        let said = [&self.aside, &self.detail, &self.why]
             .into_iter()
             .filter(|part| !part.is_empty())
             .cloned()
@@ -410,35 +413,46 @@ impl OptionRow {
                             div()
                                 .flex_shrink_0()
                                 .text_size(t.scaled(12.))
-                                .text_color(if self.off {
-                                    t.tone_warning_fg()
-                                } else {
+                                .text_color(if self.why.is_empty() {
                                     t.ink_muted()
+                                } else {
+                                    t.tone_warning_fg()
                                 })
                                 .child(self.aside),
                         )
                     })
                     .child(check),
             )
-            .when(!self.detail.is_empty(), |row| {
-                row.child(
-                    div()
-                        .text_size(t.scaled(13.))
-                        .line_height(t.scaled(18.))
-                        .text_color(t.ink_muted())
-                        .child(self.detail),
-                )
-            })
+            .children(
+                [self.detail, self.why]
+                    .into_iter()
+                    .filter(|line| !line.is_empty())
+                    .map(|line| {
+                        div()
+                            .text_size(t.scaled(13.))
+                            .line_height(t.scaled(18.))
+                            .text_color(t.ink_muted())
+                            .child(line)
+                    }),
+            )
     }
 }
 
-/// A row that names a setting beside its control, with a line of words under both.
+/// A row that names a setting beside its control, with `words` under both.
 pub(crate) fn setting_row(
-    label: impl Into<SharedString>,
+    label: &str,
     control: impl IntoElement,
-    words: Option<SharedString>,
+    words: &str,
     t: &DesktopTheme,
 ) -> Div {
+    let words = (!words.is_empty()).then(|| {
+        let id = SharedString::from(format!("{label}-words"));
+        div()
+            .text_size(t.scaled(12.))
+            .line_height(t.scaled(18.))
+            .text_color(t.ink_muted())
+            .child(Text::new(id.into(), words.to_string().into()))
+    });
     div()
         .flex_shrink_0()
         .flex()
@@ -457,17 +471,11 @@ pub(crate) fn setting_row(
                         .flex_1()
                         .min_w_0()
                         .text_color(t.ink_primary())
-                        .child(label.into()),
+                        .child(SharedString::from(label.to_string())),
                 )
                 .child(control),
         )
-        .children(words.map(|words| {
-            div()
-                .text_size(t.scaled(12.))
-                .line_height(t.scaled(18.))
-                .text_color(t.ink_muted())
-                .child(words)
-        }))
+        .children(words)
 }
 
 /// A control that shows one of several values and opens the list of them.

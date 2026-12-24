@@ -15,13 +15,16 @@ import {
   type Field,
   type FieldView,
   type Focus,
+  type ModelNote,
   type ModelRow,
   NewRun,
+  nameAmong,
   PILL_NAMES,
   projectLabel,
   projectsToPick,
   type Question,
   type Reaction,
+  type StepModels,
   TEXT,
   titleText,
   type WayOut,
@@ -200,6 +203,8 @@ class Screen {
         return expect(this.model.outline()?.summary).toBe(step.words);
       case "stops_show":
         return expect(this.model.outline()?.stops.map((stop) => stop.label)).toEqual(step.stops);
+      case "warnings_show":
+        return expect(this.model.warnings()).toEqual(step.words);
       case "notice_says": {
         const said = this.model.notice()?.says.flatMap(({ lead, text }) => [lead, text]);
         return expect(said?.filter(Boolean).join(" ") ?? null).toBe(step.words ?? null);
@@ -563,6 +568,144 @@ describe("a choice", () => {
     const control = model.options().find((option) => option.input === "speed")?.control;
     if (control?.kind !== "choice") throw new Error("speed is no choice");
     expect(control.choices.some((choice) => choice.value === "")).toBe(offers);
+  });
+});
+
+describe("the models", () => {
+  const NOT_AVAILABLE = { code: "person_loads_from_remote", message: "not here", fix: "" };
+
+  /** The model with `workflow` picked and `verdict` on it. */
+  function on(workflow: string, verdict: Verdict): NewRun {
+    const model = opened(NewRun.of(TARGET));
+    const { send } = model.act({ kind: "pick_workflow", workflow });
+    if (send?.kind !== "preflight") throw new Error("the pick asks about the workflow");
+    model.checked(send.question, reportOf(send.params, "readiness", verdict));
+    return model;
+  }
+
+  function stepsOf(model: NewRun): ReadonlyArray<StepModels> {
+    const picker = model.modelPicker();
+    if (picker?.kind !== "steps") throw new Error("the workflow has several steps");
+    return picker.steps;
+  }
+
+  const blocked = (rows: ReadonlyArray<ModelRow>) =>
+    rows.filter((row) => row.note?.kind === "cannot_launch").map((row) => row.runner);
+
+  const AFTER = "Falls back to opus · high, then gpt-6.2-sol · medium";
+
+  // A launch that is refused ends there, and no other model is tried.
+  it("say what takes over from them, unless they cannot launch", () => {
+    const details = (verdict: Verdict) => {
+      const picker = on("tidy", verdict).modelPicker();
+      return picker?.kind === "step" && picker.rows.map((row) => row.detail);
+    };
+    const others = ["builder · Codex", "reviewer · Claude Code"];
+    expect(details({})).toEqual([...others, `reviewer-alt · Antigravity. ${AFTER}`]);
+    const cannot_launch = { "reviewer-alt": { run: NOT_AVAILABLE } };
+    expect(details({ cannot_launch })).toEqual([...others, "reviewer-alt · Antigravity"]);
+  });
+
+  it.each([
+    ["provider_binary_not_found", "Not installed"],
+    ["policy_provider_denied", "Not available"],
+    ["fallback_cannot_launch", "Fallback not available"],
+  ])("that cannot launch say why in full: %s", (code, words) => {
+    const stop = { code, message: "its program is not on `PATH`", fix: "" };
+    const picker = on("tidy", { cannot_launch: { builder: { run: stop } } }).modelPicker();
+    expect(picker?.kind === "step" && picker.rows[0]?.note).toEqual({
+      kind: "cannot_launch",
+      words,
+      why: "Its program is not on `PATH`.",
+    });
+  });
+
+  // The control of a step has room for its model alone.
+  it.each<[string, Verdict, string]>([
+    ["what takes over from it", {}, AFTER],
+    [
+      "that its provider ran out of quota",
+      { ran_out: { "reviewer-alt": "It ran out" } },
+      `Quota warning. ${AFTER}`,
+    ],
+    [
+      "that it cannot launch",
+      { cannot_launch: { "reviewer-alt": { run: NOT_AVAILABLE } } },
+      "Not available",
+    ],
+  ])("say under their step %s", (_, verdict, words) => {
+    const model = on("release", {});
+    const { send } = model.act({ kind: "pick_model", step: "notes", runner: "reviewer-alt" });
+    if (send?.kind !== "preflight") throw new Error("the pick asks about the workflow");
+    model.checked(send.question, reportOf(send.params, "readiness", verdict));
+    expect(stepsOf(model).map((step) => step.models.words)).toEqual([words, ""]);
+  });
+
+  it("go by their provider and effort while nobody named them", () => {
+    const model = on("tidy", {});
+    const { send } = model.act({ kind: "take", remedy: { kind: "check_again" } });
+    if (send?.kind !== "preflight") throw new Error("it checks again");
+    const report = reportOf(send.params, "readiness", {});
+    const [first, second] = report.execution?.choices ?? [];
+    if (!first || !second) throw new Error("the script has models");
+    Object.assign(first, { model: null, effort: null });
+    Object.assign(second, { model: null, effort: "low" });
+    model.checked(send.question, report);
+    const picker = model.modelPicker();
+    expect(picker?.kind === "step" && picker.rows.map((row) => row.label)).toEqual([
+      "Codex default",
+      "Claude Code default · low",
+      "gemini-4-neon",
+    ]);
+  });
+
+  // A list that opens from a control has no room for the detail of a row.
+  it("say in a short list their mark and what tells them from the rest", () => {
+    const row = (runner: string, label: string, note: ModelNote | null = null, picked = false) => ({
+      runner,
+      label,
+      detail: "",
+      note,
+      picked,
+    });
+    const ranOut: ModelNote = { kind: "ran_out", words: "Quota warning", why: "It ran out." };
+    const byDefault: ModelNote = { kind: "default", words: "Default", why: null };
+    const names = (rows: ReadonlyArray<ModelRow>) => rows.map((each) => nameAmong(each, rows));
+    const rows = [
+      row("builder", "gpt-6.2-sol"),
+      row("reviewer", "opus", ranOut),
+      row("triage", "haiku", byDefault),
+      row("fixer", "gpt-6.2-sol", ranOut),
+    ];
+    expect(names(rows)).toEqual([
+      "gpt-6.2-sol · builder",
+      "opus · Quota warning",
+      "haiku",
+      "gpt-6.2-sol · fixer · Quota warning",
+    ]);
+    const inForce = rows.map((each) => ({ ...each, picked: each.runner === "fixer" }));
+    expect(names(inForce)[3]).toBe("gpt-6.2-sol");
+  });
+
+  it("say once what a provider refused, however many steps use them", () => {
+    const ranOut = { reviewer: "Claude Code ran out", builder: "Codex ran out" };
+    expect(on("release", { ran_out: ranOut }).warnings()).toEqual(["Claude Code ran out"]);
+  });
+
+  it("are marked in the steps they cannot launch in, and for all steps when it is all", () => {
+    const cannot_launch = {
+      builder: { run: NOT_AVAILABLE },
+      reviewer: { person: NOT_AVAILABLE },
+      "reviewer-alt": { run: NOT_AVAILABLE, person: NOT_AVAILABLE },
+    };
+    const model = on("release", { cannot_launch });
+    const rows = stepsOf(model).map(({ models }) => (models.kind === "open" ? models.rows : []));
+    expect(rows.map(blocked)).toEqual([
+      ["builder", "reviewer-alt"],
+      ["reviewer", "reviewer-alt"],
+    ]);
+    const picker = model.modelPicker();
+    expect(picker?.kind === "steps" && blocked(picker.all)).toEqual(["reviewer-alt"]);
   });
 });
 

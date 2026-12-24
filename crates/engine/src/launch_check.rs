@@ -389,7 +389,7 @@ pub(crate) fn seed_runner(config: &Config, runner: Option<&RunnerName>) -> Optio
 /// counts even when the host resolves it as no provider, so the launch value reports it unknown:
 /// nothing else says a fallback names nothing, and a start is refused for it.
 #[must_use]
-fn runner_providers(config: &Config, runner: Option<&RunnerName>) -> Vec<ProviderId> {
+pub(crate) fn runner_providers(config: &Config, runner: Option<&RunnerName>) -> Vec<ProviderId> {
     let seed = seed_runner(config, runner);
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();

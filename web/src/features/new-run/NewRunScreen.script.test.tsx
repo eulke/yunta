@@ -410,6 +410,11 @@ class Driver {
         expect(stops.map((stop) => wordsOf(stop.querySelector("span")))).toEqual(step.stops);
         break;
       }
+      case "warnings_show": {
+        const warnings = [...document.querySelectorAll(".run-warning")].map(wordsOf);
+        expect(warnings).toEqual(step.words);
+        break;
+      }
       case "notice_says": {
         const says = [...(this.notice()?.querySelectorAll("p") ?? [])].map(wordsOf).join(" ");
         expect(says || null).toBe(step.words?.replaceAll("`", "") ?? null);

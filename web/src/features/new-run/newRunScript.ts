@@ -12,7 +12,6 @@ import { YuntaRpcError } from "../../protocol/client";
 import {
   type ExecutionRunner,
   type ExecutionStep,
-  type LaunchIssueView,
   PREFLIGHT_REFUSAL_RULE,
   type PreflightIssue,
   type PreflightIssueKind,
@@ -29,10 +28,17 @@ import type { PillState } from "./newRun";
 /** The field name a step uses for the text of the run. */
 export const REQUEST_FIELD = "request";
 
-/** What the daemon says of a request: what stops it, and the runners that cannot launch. */
+/** What the daemon says of a request. */
 export interface Verdict {
+  /** What stops it: none when it can start. */
   issues?: PreflightIssue[];
-  cannot_launch?: Record<string, LaunchIssueView>;
+  /** The runners that cannot launch, each with why under the `loads` of a step. */
+  cannot_launch?: Record<string, NonNullable<ExecutionRunner["blocked"]>>;
+  /** The runners whose provider ran out of quota lately, each with what is said of it. */
+  ran_out?: Record<string, string>;
+  /** The run has more steps than the report lists. */
+  truncated?: boolean;
+  warnings?: string[];
 }
 
 /** Every value a request carries. One a step leaves out is one the request does not hold. */
@@ -89,6 +95,7 @@ export type Step =
   | { step: "pills_show"; pills: ShownPill[] }
   | { step: "summary_says"; words: string }
   | { step: "stops_show"; stops: string[] }
+  | { step: "warnings_show"; words: string[] }
   | { step: "notice_says"; words?: string | null }
   | { step: "ways_out"; labels: string[] }
   | { step: "recents_show"; runs: { request: string; workflow: string }[] }
@@ -155,7 +162,8 @@ export function reportOf(run: RunRequest, mode: PreflightMode, verdict: Verdict)
   });
   const choices = SCRIPT.models.map((model) => {
     const blocked = verdict.cannot_launch?.[model.name];
-    return blocked ? { ...model, blocked } : model;
+    const warning = verdict.ran_out?.[model.name];
+    return { ...model, ...(blocked ? { blocked } : {}), ...(warning ? { warning } : {}) };
   });
   const issues = verdict.issues ?? [];
   return {
@@ -163,11 +171,15 @@ export function reportOf(run: RunRequest, mode: PreflightMode, verdict: Verdict)
     ok: issues.length === 0,
     workflow: run.workflow,
     base_sha: BASE_SHA,
-    warnings: [],
+    warnings: verdict.warnings ?? [],
     issues,
     project_initialized: true,
     inputs: workflow?.listed.inputs ?? [],
-    execution: { steps, choices: steps.length > 0 ? choices : [], truncated: false },
+    execution: {
+      steps,
+      choices: steps.length > 0 ? choices : [],
+      truncated: verdict.truncated ?? false,
+    },
     ...(workflow ? { outline: workflow.outline } : {}),
   };
 }

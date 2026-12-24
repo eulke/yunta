@@ -4081,10 +4081,12 @@ async fn config_get_reads_personal_overrides_and_refuses_a_project_mismatch() {
 async fn run_preview_shows_one_run_bindings_and_no_balance_promise() {
     let report = json!({
         "ok":true,"mode":"launch","workflow":"ticket","base_sha":"abcd","warnings":[],"issues":[],"inputs":[],"project_initialized":true,
-        "execution":{"steps":[{"path":"fix/work","runners":["cheap"]},{"path":"review","runners":["dual"],"locked":"Fixed review"}],
-        "choices":[{"name":"cheap","provider":"codex","provider_name":"Codex","model":"fast","effort":"medium","fallback":["spare"],"warning":"quota failure"},
+        "execution":{"steps":[{"path":"fix/work","runners":["cheap"],"loads":"run"},
+            {"path":"review","runners":["dual"],"locked":"Fixed review","loads":"person"}],
+        "choices":[{"name":"cheap","provider":"codex","provider_name":"Codex","model":"fast","effort":"medium","fallback":["spare"],"warning":"quota failure",
+             "blocked":{"person":{"code":"person_loads_from_remote","message":"not there","fix":"Load the run's settings."}}},
             {"name":"dual","provider":"claude","provider_name":"Claude Code","fallback":[],
-             "blocked":{"code":"policy_provider_denied","message":"policy","fix":"Pick another provider."}}],"truncated":false}
+             "blocked":{"person":{"code":"policy_provider_denied","message":"policy","fix":"Pick another provider."}}}],"truncated":false}
     });
     let tx = RecordingTransport::new(report);
     let args = argv(&[
@@ -4098,6 +4100,11 @@ async fn run_preview_shows_one_run_bindings_and_no_balance_promise() {
     ]);
     let output = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
     assert_eq!(output.exit_code, 0, "{output:?}");
+    let said = output
+        .stdout
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     for text in [
         "fix/work",
         "codex",
@@ -4105,20 +4112,16 @@ async fn run_preview_shows_one_run_bindings_and_no_balance_promise() {
         "spare",
         "quota failure",
         "Fixed review",
+        "blocked: policy",
         "credits are unknown",
         "--runner",
     ] {
-        assert!(
-            output
-                .stdout
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .contains(text),
-            "{text} missing from {}",
-            output.stdout
-        );
+        assert!(said.contains(text), "{text} missing from {said}");
     }
+    assert!(
+        !said.contains("not there"),
+        "a runner is blocked only in a step that starts on it: {said}"
+    );
     let calls = tx.recorded();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, Method::RunPreflight);

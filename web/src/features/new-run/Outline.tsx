@@ -1,15 +1,21 @@
+import { TriangleAlert } from "lucide-react";
 import { useState } from "react";
 import { RouteRail } from "../../components/RouteRail";
 import { repositoryName } from "../../components/RunTarget";
 import type { RunTarget } from "../../protocol/generated";
 import type { Draft } from "./draft";
 import { DETAILS, HIDE_DETAILS } from "./newRun";
+import { Words } from "./Words";
 
-/** What the run does, before it does it: its sentence, where it may write and its route. */
+/**
+ * What the run does, before it does it: its sentence, where it may write, its route and what to
+ * know before it starts.
+ */
 export function Outline({ draft }: { draft: Draft }) {
   const [detailed, setDetailed] = useState(false);
   const outline = draft.model.outline();
-  if (!outline) {
+  const warnings = draft.model.warnings();
+  if (!outline && warnings.length === 0) {
     return draft.isChecking() ? (
       <div className="run-outline run-outline-coming" aria-hidden />
     ) : null;
@@ -17,16 +23,28 @@ export function Outline({ draft }: { draft: Draft }) {
   const target = draft.model.report()?.target;
   return (
     <div className="run-outline">
-      <p>
-        {outline.summary}{" "}
-        {target ? (
-          <button type="button" aria-expanded={detailed} onClick={() => setDetailed(!detailed)}>
-            {detailed ? HIDE_DETAILS : DETAILS}
-          </button>
-        ) : null}
-      </p>
-      {target && detailed ? <Details target={target} /> : null}
-      <RouteRail stops={outline.stops} />
+      {outline ? (
+        <>
+          <p>
+            {outline.summary}{" "}
+            {target ? (
+              <button type="button" aria-expanded={detailed} onClick={() => setDetailed(!detailed)}>
+                {detailed ? HIDE_DETAILS : DETAILS}
+              </button>
+            ) : null}
+          </p>
+          {target && detailed ? <Details target={target} /> : null}
+          <RouteRail stops={outline.stops} />
+        </>
+      ) : null}
+      {warnings.map((warning) => (
+        <p key={warning} className="run-warning">
+          <TriangleAlert aria-hidden />
+          <span>
+            <Words of={warning} />
+          </span>
+        </p>
+      ))}
     </div>
   );
 }

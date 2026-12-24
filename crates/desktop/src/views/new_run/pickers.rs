@@ -584,22 +584,15 @@ impl NewRunView {
         let (all, by_step, steps) = match models {
             ModelPicker::Step { step, rows: models } => {
                 for model in models {
-                    let cannot = matches!(model.note, Some(ModelNote::CannotLaunch { .. }));
+                    let note = model.note.as_ref();
+                    let why = note.and_then(ModelNote::why).unwrap_or_default();
                     let name = model.runner.clone().unwrap_or_default();
                     let row = OptionRow {
-                        aside: model
-                            .note
-                            .as_ref()
-                            .map(|note| note.words().into())
-                            .unwrap_or_default(),
-                        detail: match &model.note {
-                            Some(ModelNote::CannotLaunch { why, .. }) => {
-                                format!("{}. {}", model.detail, why.replace('`', "")).into()
-                            }
-                            _ => model.detail.into(),
-                        },
+                        aside: note.map_or("", ModelNote::words).into(),
+                        why: why.replace('`', "").into(),
+                        off: !model.launches(),
+                        detail: model.detail.into(),
                         picked: model.picked,
-                        off: cannot,
                         ..OptionRow::new(format!("new-run-model-{name}"), model.label)
                     };
                     let action = Action::PickModel {
@@ -636,19 +629,22 @@ impl NewRunView {
             );
         }
         let select = select_of("new-run-models-all", "Model for all steps", !own, false);
-        self.setting("All steps", Choosing { select, values }, rows, t, cx);
+        let choosing = Choosing { select, values };
+        self.setting("All steps", "", choosing, rows, t, cx);
         rows.push(separator(t));
         for step in steps {
             match step.models {
                 Models::Open {
                     rows: models,
                     changed,
+                    words,
                 } => {
                     let label = format!("Model for {}", step.step);
                     let id = format!("new-run-models-{}", step.step);
                     let values = model_values(&models, Some(&step.step));
                     let select = select_of(id, label, changed, false);
-                    self.setting(step.step, Choosing { select, values }, rows, t, cx);
+                    let choosing = Choosing { select, values };
+                    self.setting(&step.step, &words, choosing, rows, t, cx);
                 }
                 Models::Locked { label, words } => {
                     let locked = div()
@@ -658,16 +654,18 @@ impl NewRunView {
                         .text_color(t.ink_muted())
                         .child(Icon::Lock.draw(t, 14., t.ink_muted()))
                         .child(SharedString::from(label));
-                    rows.push(setting_row(step.step, locked, Some(words.into()), t));
+                    rows.push(setting_row(&step.step, locked, &words, t));
                 }
             }
         }
         Some(heading)
     }
 
+    /// `choosing` beside its `label`, with `words` under both.
     fn setting(
         &mut self,
-        label: impl Into<SharedString>,
+        label: &str,
+        words: &str,
         choosing: Choosing,
         rows: &mut Rows,
         t: &DesktopTheme,
@@ -678,7 +676,7 @@ impl NewRunView {
         if let Some(handle) = handle {
             rows.stop(&id, &handle, false);
         }
-        rows.push(setting_row(label, select, None, t));
+        rows.push(setting_row(label, select, words, t));
     }
 
     fn decisions(&mut self, run: &NewRun, rows: &mut Rows, t: &DesktopTheme, cx: &Context<Self>) {
@@ -729,7 +727,8 @@ impl NewRunView {
                 early.answer.is_some(),
                 early.off,
             );
-            self.setting(early.question, Choosing { select, values }, rows, t, cx);
+            let choosing = Choosing { select, values };
+            self.setting(&early.question, "", choosing, rows, t, cx);
         }
     }
 
@@ -753,8 +752,8 @@ impl NewRunView {
                     let handle = self.handle(&id, cx);
                     rows.stop(&id, &handle, false);
                     let select = self.choice(run, &option, t, cx);
-                    let words = option.description.clone().map(SharedString::from);
-                    rows.push(setting_row(option.label.clone(), select, words, t));
+                    let words = option.description.as_deref().unwrap_or_default();
+                    rows.push(setting_row(&option.label, select, words, t));
                 }
                 Control::ShortText | Control::LongText => {
                     let Some(input) = self.text_of(&field).cloned() else {
@@ -979,17 +978,13 @@ fn select_of(
 fn model_values(rows: &[ModelRow], step: Option<&str>) -> Vec<Value> {
     rows.iter()
         .map(|row| {
-            let cannot = matches!(row.note, Some(ModelNote::CannotLaunch { .. }));
-            let label = match &row.note {
-                Some(note) if cannot => format!("{} · {}", row.label, note.words()),
-                _ => row.label.clone(),
-            };
+            let label = row.name_among(rows);
             let pick = Action::PickModel {
                 step: step.map(str::to_string),
                 runner: row.runner.clone(),
             };
             Value {
-                off: cannot,
+                off: !row.launches(),
                 ..Value::new(&label, row.picked, pick)
             }
         })

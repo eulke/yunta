@@ -1,5 +1,5 @@
 {
-  "protocol_version": 2,
+  "protocol_version": 3,
   "error_codes": [
     "invalid",
     "not_found",
@@ -2527,15 +2527,17 @@
             "description": "One configured binding. An omitted model leaves selection to the provider.",
             "properties": {
               "blocked": {
-                "anyOf": [
-                  {
+                "additionalProperties": false,
+                "description": "Why no session of this runner starts, by what the step `loads`: the organization's policy\nrefuses the runner, or this machine cannot launch its provider or one it falls back to.",
+                "properties": {
+                  "person": {
                     "$ref": "#/$defs/LaunchIssueView"
                   },
-                  {
-                    "type": "null"
+                  "run": {
+                    "$ref": "#/$defs/LaunchIssueView"
                   }
-                ],
-                "description": "Why no session of this runner starts: the organization's policy refuses it, or this\nmachine cannot launch its provider."
+                },
+                "type": "object"
               },
               "effort": {
                 "type": [
@@ -2544,6 +2546,7 @@
                 ]
               },
               "fallback": {
+                "description": "The runners that take over when this one's provider refuses the account, in order.",
                 "items": {
                   "type": "string"
                 },
@@ -2566,6 +2569,7 @@
                 "type": "string"
               },
               "warning": {
+                "description": "What its provider refused of late. A session may start all the same.",
                 "type": [
                   "string",
                   "null"
@@ -2582,6 +2586,10 @@
           },
           "ExecutionStep": {
             "properties": {
+              "loads": {
+                "$ref": "#/$defs/LoadsPolicy",
+                "description": "Whose settings the step's sessions load. A runner can launch under one and not the other."
+              },
               "locked": {
                 "type": [
                   "string",
@@ -2608,7 +2616,8 @@
             },
             "required": [
               "path",
-              "runners"
+              "runners",
+              "loads"
             ],
             "type": "object"
           },
@@ -2631,6 +2640,14 @@
               "fix"
             ],
             "type": "object"
+          },
+          "LoadsPolicy": {
+            "description": "Session configuration loading policy (`run` keeps personal CLI config out).",
+            "enum": [
+              "run",
+              "person"
+            ],
+            "type": "string"
           },
           "PreflightIssue": {
             "description": "One structured preflight blocker surfaced by `run.preflight`.",

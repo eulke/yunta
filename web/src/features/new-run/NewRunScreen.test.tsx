@@ -98,6 +98,8 @@ async function write(text: string) {
 }
 
 const title = () => screen.getByRole("heading", { level: 1 }).textContent;
+const describedBy = (control: Element) =>
+  document.getElementById(control.getAttribute("aria-describedby") ?? "")?.textContent;
 const words = () => screen.getAllByRole("alert").map((alert) => alert.textContent);
 const starts = (daemon: DaemonStub) => daemon.sentTo("run.start").map(({ params }) => params);
 
@@ -419,6 +421,38 @@ describe("under a hand and a keyboard", () => {
     await settle();
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(document.activeElement).toBe(pill);
+  });
+
+  // The mark of a model is two words, and nothing on a phone shows more under a pointer.
+  it("says in full why a model is marked and what takes over from it", async () => {
+    const after = "Falls back to opus · high, then gpt-6.2-sol · medium";
+    const verdict: Verdict = {
+      ran_out: { "reviewer-alt": "Antigravity ran out of quota." },
+      cannot_launch: { builder: { run: { code: "x", message: "`codex` is too old", fix: "" } } },
+    };
+    await open("/new?workflow=tidy", {}, verdict);
+    await user.click(screen.getByRole("button", { name: /^Model: / }));
+    const ranOut = screen.getByRole("radio", { name: /^gemini-4-neon/ });
+    expect(ranOut.textContent).toContain("Quota warning");
+    expect(ranOut.textContent).toContain(after);
+    expect(ranOut.textContent).toContain("Antigravity ran out of quota.");
+    const cannot = screen.getByRole("radio", { name: /^gpt-6.2-sol/ });
+    expect(cannot.textContent).toContain("Not available");
+    expect(cannot.textContent).toContain("codex is too old.");
+    cleanup();
+
+    await open("/new?workflow=release", {}, verdict);
+    await user.click(screen.getByRole("button", { name: /^Model: / }));
+    const notes = screen.getByRole<HTMLSelectElement>("combobox", { name: "Model for notes" });
+    const offered = [...notes.options].map((option) => [option.text, option.disabled]);
+    expect(offered).toEqual([
+      ["gpt-6.2-sol · medium · Not available", true],
+      ["opus · high", false],
+      ["gemini-4-neon · Quota warning", false],
+    ]);
+    await user.selectOptions(notes, "reviewer-alt");
+    expect(notes.selectedOptions[0]?.text).toBe("gemini-4-neon");
+    expect(describedBy(notes)).toBe(`Quota warning. ${after}`);
   });
 
   it("starts from inside a picker with the start keys", async () => {

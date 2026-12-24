@@ -53,14 +53,14 @@ Choose **New run** in the header or in **Runs**. Write what the run is for, then
 The buttons under the text hold the rest. Each one shows when there is something to choose:
 
 - **Workflow** lists what is installed, what this project defines and your own. Type to find one. Some workflows ask for other values instead of a request, and their fields take its place. Text they do not ask for stays as a note for the agents.
-- **Model** picks one model for all steps, or one for each step. The choice applies to this run only. A locked step keeps the one it has. Choose **Workflow default** to undo a choice.
-- **Decisions** answers a gate before the run reaches it. With **Ask at every gate**, nothing passes without you.
+- **Model** picks one model for all steps, or one for each step. The choice applies to this run only. A locked step keeps the one it has. Choose **Workflow default** to undo a choice. A model with a fallback names what takes over when its provider refuses the account.
+- **Decisions** answers a gate before the run reaches it. With **Ask at every gate**, nothing passes without you. That includes the workflows the run calls, whose gates the list does not show.
 - **Options** holds the values the workflow does not require. A value left at its default is not sent, so the workflow applies its own.
 
-The line under the box says what the run does and when it asks you. The steps below it show the same path, and **Details** lists the paths it writes, the protected ones and the repository. Until you write, **Start from a recent run** offers the request and workflow of an earlier one.
+The line under the box says what the run does and when it asks you. The steps below it show the same path, and **Details** lists the paths it writes, the protected ones and the repository. A warning under the steps does not stop the run. It says, for example, that the provider of a model in use ran out of quota in the last hour. Until you write, **Start from a recent run** offers the request and workflow of an earlier one.
 
 - **Start run** waits for no check. When a value is missing, the screen names it and moves you to its field.
-- When a model cannot launch on this machine, a notice says why and offers one that can. After you fix the provider, choose **Check again**. A warning beside a model describes a past refusal and cannot confirm the current balance. In **Providers**, administrators use **Probe** to check a provider's setup and **Test with one turn** to send it one paid turn.
+- When a model, or one it falls back to, cannot launch on this machine, a notice says why and offers one that can. After you fix the provider, choose **Check again**. A warning beside a model describes a past refusal and cannot confirm the current balance. In **Providers**, administrators use **Probe** to check a provider's setup and **Test with one turn** to send it one paid turn.
 - When a notice takes you to Settings, Providers or Workflow Studio, the request waits as you left it. Choose **Recheck and continue** to return to it, or **Discard setup** to drop it.
 - The run's page opens as soon as the daemon accepts the request, with a box to write to its agent.
 - While the app stays open, leaving the screen keeps the text and what you chose for each workflow. A start clears the text and the choices for its workflow. Without run access, the text stays and a notice says what is missing.

@@ -443,6 +443,19 @@
 .run-outline > .route-rail {
   margin-top: 10px;
 }
+.run-outline > .run-warning {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  gap: 8px;
+  margin-top: 10px;
+  color: var(--s-ink-body);
+  overflow-wrap: anywhere;
+}
+.run-warning > svg {
+  width: 16px;
+  height: 20px;
+  color: var(--s-tone-warning-fg);
+}
 /* The room of a sentence and a row of stops, shown as such only when the answer takes a while. */
 .run-outline-coming {
   height: 64px;
@@ -642,7 +655,7 @@
 .picker-row[aria-disabled="true"] > b {
   color: var(--s-ink-muted);
 }
-.picker-row[aria-disabled="true"] > small {
+.picker-row[data-warns="true"] > small {
   color: var(--s-tone-warning-fg);
 }
 .picker-set {

@@ -307,8 +307,10 @@ nodes:
             let plan = engine.preflight(&next_run).unwrap().execution;
             let builder = plan.choices.iter().find(|r| r.name == "builder").unwrap();
             assert_eq!(
-                builder.warning.is_some(),
-                cause == SessionFailureCause::QuotaExhausted
+                builder.warning.as_deref(),
+                (cause == SessionFailureCause::QuotaExhausted).then_some(
+                    "Claude Code reported exhausted quota in this project within the last hour. Current balance is unknown."
+                )
             );
 
             let refusal = |out: std::process::Output| -> String {
@@ -338,7 +340,7 @@ nodes:
             engine.set_active_policy(Some(policy));
             let plan = engine.preflight(&next_run).unwrap().execution;
             let builder = plan.choices.iter().find(|r| r.name == "builder").unwrap();
-            let blocked = builder.blocked.as_ref().unwrap();
+            let blocked = builder.cannot_launch_in(&plan.steps[0]).unwrap();
             assert_eq!(blocked.message, policy_words);
             assert!(blocked.code.starts_with("policy"), "{blocked:?}");
             assert!(builder.warning.is_none());
