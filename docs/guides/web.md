@@ -53,7 +53,7 @@ Choose **New run** in the header or in **Runs**. Write what the run is for, then
 The buttons under the text hold the rest. Each one shows when there is something to choose:
 
 - **Workflow** lists what is installed, what this project defines and your own. Type to find one. Some workflows ask for other values instead of a request, and their fields take its place. Text they do not ask for stays as a note for the agents.
-- **Model** picks one model for all steps, or one for each step. The choice applies to this run only. A locked step keeps the one it has. Choose **Workflow default** to undo a choice. A model with a fallback names what takes over when its provider refuses the account.
+- **Model** picks one model for all steps, or one for each step. The choice applies to this run only. A locked step keeps the one it has, and so does a step that cannot launch your choice. Choose **Workflow default** to undo a choice. A model with a fallback names what takes over when its provider refuses the account.
 - **Decisions** answers a gate before the run reaches it. With **Ask at every gate**, nothing passes without you. That includes the workflows the run calls, whose gates the list does not show.
 - **Options** holds the values the workflow does not require. A value left at its default is not sent, so the workflow applies its own.
 

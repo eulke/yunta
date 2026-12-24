@@ -225,8 +225,6 @@ interface Correction {
   /** The repository the stopped run worked in, when its record says so. */
   readonly repository: string | null;
   readonly idempotencyKey: string;
-  /** Whether the person chose to start from the stopped run's own commit. */
-  repeatsCommit: boolean;
 }
 
 /** What a person set for one workflow, never a default. */
@@ -279,8 +277,8 @@ export class NewRun {
   private workflows: ReadonlyArray<WorkflowSummaryView> | null = null;
   private recent: ReadonlyArray<RecentRun> = [];
 
-  /** `null` is the project's own. */
-  private branch: string | null = null;
+  /** The branch or the commit the run starts from. `null` is the project's own branch. */
+  private startsFrom: string | null = null;
   private uncommitted = false;
   /** By workflow, so picking another and coming back finds it as it was. */
   private readonly setups = new Map<string, Setup>();
@@ -319,7 +317,6 @@ export class NewRun {
       baseSha: stopped.base_sha,
       repository: stopped.target?.repository_id ?? null,
       idempotencyKey,
-      repeatsCommit: false,
     };
     return new NewRun(target, correction, (stopped.request ?? "").trim());
   }
@@ -389,7 +386,7 @@ export class NewRun {
         break;
       }
       case "start_from":
-        this.branch = this.project?.base === action.branch ? null : action.branch;
+        this.startsFrom = this.project?.base === action.branch ? null : action.branch;
         break;
       case "include_uncommitted":
         this.uncommitted = action.on;
@@ -507,7 +504,7 @@ export class NewRun {
         break;
       case "repeat_commit":
         if (this.subject.kind === "correction") {
-          this.subject.repeatsCommit = true;
+          this.startsFrom = this.subject.baseSha;
         }
         return this.sendStart();
       case "clear_models_and_decisions": {
@@ -649,7 +646,7 @@ export class NewRun {
     this.start = { kind: "ready" };
     this.text = "";
     this.textOpen = false;
-    this.branch = null;
+    this.startsFrom = null;
     this.uncommitted = false;
     this.asked = null;
     this.open = false;
@@ -738,7 +735,7 @@ export class NewRun {
       ...(setup.inputs.size ? { inputs: byName(setup.inputs) } : {}),
       ...(answers.size ? { gates: byName(answers) } : {}),
       ...(asksAtEveryGate ? { ask_always: true } : {}),
-      ...(this.branch !== null ? { base: this.branch } : {}),
+      ...(this.startsFrom !== null ? { base: this.startsFrom } : {}),
       ...(this.uncommitted ? { with_changes: true } : {}),
       ...(setup.runners.size ? { runners: byName(setup.runners) } : {}),
     };
@@ -912,13 +909,18 @@ export class NewRun {
     return input && fieldOf(input);
   }
 
+  /** Whether the person chose to start from the commit the stopped run started from. */
+  private repeatsTheCommit(): boolean {
+    return this.subject.kind === "correction" && this.startsFrom === this.subject.baseSha;
+  }
+
   /**
    * The commit a correction may not start from: the stopped run's own, unless the person chose to
    * repeat it or brings what no commit has.
    */
   private stoppedCommit(): string | null {
     const { subject } = this;
-    const leaves = subject.kind === "correction" && !subject.repeatsCommit && !this.uncommitted;
+    const leaves = subject.kind === "correction" && !this.repeatsTheCommit() && !this.uncommitted;
     return leaves ? subject.baseSha : null;
   }
 
@@ -926,7 +928,7 @@ export class NewRun {
     const answer = this.lastAnswer();
     return (
       answer !== null &&
-      (answer.run.base ?? null) === this.branch &&
+      (answer.run.base ?? null) === this.startsFrom &&
       answer.report.base_sha === this.stoppedCommit()
     );
   }
@@ -1016,25 +1018,27 @@ export class NewRun {
   }
 
   /**
-   * Whether the run calls another workflow. No report lists the gates of that one, and an agent of
-   * its own may settle them unless the run asks at every gate.
+   * Whether the run calls a workflow with agents. No report lists the gates of that one, and an
+   * agent of its own may settle them unless the run asks at every gate. The stops of the route do
+   * not say it: they fold a call with the other steps that wait on the same one.
    */
-  private callsAWorkflow(): boolean {
-    return this.outline()?.stops.some((stop) => stop.kind === "call") ?? false;
+  private callsAgents(): boolean {
+    return this.plan()?.steps.some((step) => step.path.includes("/")) ?? false;
   }
 
   // What it says.
 
   title(): Title {
     const correction = this.subject.kind === "correction";
-    const from = this.project && (this.branch ?? this.project.base);
+    const picked = this.repeatsTheCommit() ? "the same commit" : this.startsFrom;
+    const from = this.project && (picked ?? this.project.base);
     return {
       lead: correction ? "Run a correction" : "New run",
       project: this.project
         ? projectLabel(this.project.name, this.project.path)
         : this.target.project,
       from: from && `${from}${this.uncommitted ? " + uncommitted" : ""}`,
-      fromChanged: this.branch !== null || this.uncommitted,
+      fromChanged: this.startsFrom !== null || this.uncommitted,
       note: correction
         ? "Commit the correction before starting. The stopped run stays as it is."
         : null,
@@ -1191,7 +1195,7 @@ export class NewRun {
   private decisionsPill(): Pill | null {
     const everyGate = this.setup()?.asksAtEveryGate ?? false;
     const decisions = this.decisions();
-    if (decisions.length === 0 && !everyGate && !this.callsAWorkflow()) {
+    if (decisions.length === 0 && !everyGate && !this.callsAgents()) {
       return null;
     }
     const answers = this.setup()?.answers ?? new Map<string, string>();
@@ -1269,7 +1273,8 @@ export class NewRun {
     const issues = this.issues().filter((issue) => this.fieldNamed(issue) === null);
     const has = (code: PreflightIssueKind["code"]) =>
       issues.some((issue) => issue.kind.code === code);
-    const wayAround = has("provider") || has("policy_denied") ? this.wayAround() : null;
+    const stoppedProvider = has("provider") || has("gateway_unavailable");
+    const wayAround = stoppedProvider || has("policy_denied") ? this.wayAround() : null;
     for (const issue of issues) {
       const { kind } = issue;
       if (kind.code === "provider") {
@@ -1286,7 +1291,7 @@ export class NewRun {
     if (wayAround) {
       offerHere(wayAround);
     }
-    if (has("provider")) {
+    if (stoppedProvider) {
       offerHere({ kind: "check_again" });
     }
     if (this.correctsElsewhere()) {
@@ -1423,10 +1428,11 @@ export class NewRun {
           note: null,
           picked: !changed,
         },
-        ...plan.choices.map((choice) => ({
-          ...this.modelRow(choice, cannotLaunchInAny(choice, open)),
-          picked: choice.name === everyStepRuns,
-        })),
+        ...plan.choices.map((choice) => {
+          const row = this.modelRow(choice, cannotLaunchInAny(choice, open));
+          const note = leavesSome(choice, open) ?? row.note;
+          return { ...row, note, picked: choice.name === everyStepRuns };
+        }),
       ],
       byStep: changed && everyStepRuns === undefined,
       steps: plan.steps.map((step) => ({ step: step.path, models: this.stepModels(plan, step) })),
@@ -1434,24 +1440,38 @@ export class NewRun {
   }
 
   private stepModels(plan: ExecutionPlan, step: ExecutionStep): Models {
+    const inForce = this.choicesOf(step);
     if (step.locked == null) {
-      const [model] = this.choicesOf(step);
-      const said = model && this.saidOf(model, cannotLaunchIn(model, step));
+      const [model] = inForce;
+      const reads = plan.choices.filter((each) => model && modelLabel(each) === modelLabel(model));
+      const runner = model && reads.length > 1 ? runnerLabel(model) : "";
       return {
         kind: "open",
         rows: this.modelRows(plan, step),
         changed: this.pickedRunner(step) !== null,
-        words: [said?.note?.words, said?.after].filter(Boolean).join(". "),
+        words: [runner, model && this.wordsUnder(model, step)].filter(Boolean).join(". "),
       };
     }
     const models = step.runners.map((runner) => this.modelCalled(runner));
-    return models.length > 1
-      ? {
-          kind: "locked",
-          label: `${models.length} reviewers`,
-          words: `${models.slice(0, -1).join(", ")} and ${models.at(-1)}, by design of this step.`,
-        }
-      : { kind: "locked", label: models.join(""), words: step.locked };
+    const several = models.length > 1;
+    const why = several
+      ? `${models.slice(0, -1).join(", ")} and ${models.at(-1)}, by design of this step.`
+      : step.locked;
+    const said = inForce.flatMap((model) => {
+      const words = this.wordsUnder(model, step);
+      return words ? [several ? `${modelLabel(model)}: ${words}` : words] : [];
+    });
+    return {
+      kind: "locked",
+      label: several ? `${models.length} reviewers` : models.join(""),
+      words: [why, said.join(". ")].filter(Boolean).join(" "),
+    };
+  }
+
+  /** What a person should know of `model` in `step`: its mark, and what takes over from it. */
+  private wordsUnder(model: ExecutionRunner, step: ExecutionStep): string {
+    const { note, after } = this.saidOf(model, cannotLaunchIn(model, step));
+    return [note?.words, after].filter(Boolean).join(". ");
   }
 
   private modelRows(plan: ExecutionPlan, step: ExecutionStep): ReadonlyArray<ModelRow> {
@@ -1495,7 +1515,7 @@ export class NewRun {
     return {
       runner: choice.name,
       label: modelLabel(choice),
-      detail: [`${choice.name} · ${choice.provider_name}`, after].filter(Boolean).join(". "),
+      detail: [runnerLabel(choice), after].filter(Boolean).join(". "),
       note,
       picked: false,
     };
@@ -1552,7 +1572,7 @@ export class NewRun {
         rows.push({ branch, note: null });
       }
     }
-    const from = this.branch ?? project.base;
+    const from = this.startsFrom ?? project.base;
     const files = counted(project.uncommitted_files, "file", "files");
     return {
       branches: rows.map((row) => ({ ...row, picked: row.branch === from })),
@@ -1571,7 +1591,10 @@ export class NewRun {
 export interface Title {
   readonly lead: string;
   readonly project: string | null;
-  /** The branch, and the uncommitted changes when they are included. */
+  /**
+   * The branch or the commit the run starts from, and the uncommitted changes when they are
+   * included.
+   */
   readonly from: string | null;
   /** Whether `from` differs from what the project starts from. */
   readonly fromChanged: boolean;
@@ -1727,6 +1750,8 @@ export type ModelNote =
   | { readonly kind: "default"; readonly words: string; readonly why: null }
   /** It cannot be picked. */
   | { readonly kind: "cannot_launch"; readonly words: string; readonly why: string }
+  /** Some of the steps cannot have it. A pick for all of them leaves those as they are. */
+  | { readonly kind: "some_steps"; readonly words: string; readonly why: string }
   /** Its provider ran out of quota lately. It can be picked all the same. */
   | { readonly kind: "ran_out"; readonly words: string; readonly why: string };
 
@@ -1902,6 +1927,11 @@ function modelLabel(runner: ExecutionRunner): string {
   return runner.effort == null ? model : `${model} · ${runner.effort}`;
 }
 
+/** What tells a runner from another with the same model. */
+function runnerLabel(runner: ExecutionRunner): string {
+  return `${runner.name} · ${runner.provider_name}`;
+}
+
 /**
  * What `row` reads in a list of `rows` that has no room for details: its model, its runner while
  * another row has the same model, and its mark. The one in force reads its model alone, because
@@ -1930,6 +1960,22 @@ function cannotLaunchInAny(
   return stops.every((stop) => stop !== null) ? (stops[0] ?? null) : null;
 }
 
+/** Which of `steps` a pick of `model` for all of them leaves as they are, when it is not all. */
+function leavesSome(model: ExecutionRunner, steps: ReadonlyArray<ExecutionStep>): ModelNote | null {
+  const left = steps.filter((step) => cannotLaunchIn(model, step) !== null);
+  const [first] = left;
+  const stop = first && cannotLaunchIn(model, first);
+  if (!stop || left.length === steps.length) {
+    return null;
+  }
+  const keep =
+    left.length === 1
+      ? `\`${first.path}\` keeps its model.`
+      : `${left.length} steps keep their models.`;
+  const why = `${sentence(stop.message)} ${keep}`;
+  return { kind: "some_steps", words: "Not in every step", why };
+}
+
 /** Where workflows come from, in the order they list. */
 const WORKFLOW_HEADINGS = ["Installed", "This project", "Yours"] as const;
 
@@ -1942,16 +1988,17 @@ function comesFrom(workflow: WorkflowSummaryView): (typeof WORKFLOW_HEADINGS)[nu
 }
 
 /**
- * How far a workflow is from `search`, in lower case: its name, with or without where it comes
- * from, then what opens the name, what the name holds and what the description holds. -1 when
+ * How far a workflow is from `search`, in lower case: its name, then its name without where it
+ * comes from, what opens either, what the name holds and what the description holds. -1 when
  * nothing of it does.
  */
 function distanceTo({ name, description }: WorkflowSummaryView, search: string): number {
   const full = name.toLowerCase();
-  const names = [full, full.slice(full.lastIndexOf("/") + 1)];
+  const own = full.slice(full.lastIndexOf("/") + 1);
   return [
-    names.includes(search),
-    names.some((each) => each.startsWith(search)),
+    full === search,
+    own === search,
+    [full, own].some((each) => each.startsWith(search)),
     full.includes(search),
     description.toLowerCase().includes(search),
   ].indexOf(true);

@@ -10178,11 +10178,13 @@ mod new_run_script {
             open
         }
 
-        /// Picks the value that reads `label` in the select `id`.
+        /// Picks the value that reads `label` in the select `id`, with or without a mark after it.
         fn pick_value(&mut self, id: &str, label: &str) {
             self.click(id);
             let values = self.numbered(&format!("{id}-value-"));
-            let value = values.iter().find(|value| value.label == label);
+            let marked = format!("{label} · ");
+            let reads = |value: &&Painted| value.label == label || value.label.starts_with(&marked);
+            let value = values.iter().find(reads);
             let value = value.unwrap_or_else(|| panic!("`{id}` offers {values:?}"));
             self.click(&value.id);
             assert!(!self.at(id).open, "a value picked closes the list");

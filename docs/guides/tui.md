@@ -42,7 +42,7 @@ Press `s` from Inbox or Runs, write what the run is for and press `Enter`. The t
 `Tab` goes through the options under the text, and the arrows move among neighbours. `Enter` opens one, `Enter` again picks a row and `Esc` closes it:
 
 - The **workflow** comes first. Press `/` while the text is empty to go straight to the list, then type to find one. `Ctrl+O` edits the YAML of the workflow on the cursor. Some workflows ask for other values instead of a request, and their fields take its place. Text they do not ask for stays as a note for the agents.
-- The **model** applies to all steps, or to one step, for this run only. A locked step keeps the one it has. **Workflow default** undoes a choice. A model with a fallback names what takes over when its provider refuses the account.
+- The **model** applies to all steps, or to one step, for this run only. A locked step keeps the one it has, and so does a step that cannot launch your choice. **Workflow default** undoes a choice. A model with a fallback names what takes over when its provider refuses the account.
 - **Decisions** answers a gate before the run reaches it. With **Ask at every gate**, nothing passes without you. That includes the workflows the run calls, whose gates the list does not show.
 - **Options** holds the values the workflow does not require. A value left at its default is not sent, so the workflow applies its own.
 

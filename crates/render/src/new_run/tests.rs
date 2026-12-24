@@ -3,7 +3,7 @@
 //! step. The project, models and workflows are the script's, changed where a test says so.
 
 use yunta_domain::config::LoadsPolicy;
-use yunta_protocol::views::{LaunchIssueView, RunTargetView};
+use yunta_protocol::views::{LaunchIssueView, RouteStopKind, RunTargetView};
 use yunta_testkit::new_run::{NewRunScript, ScriptWorkflow, Verdict};
 
 use super::*;
@@ -196,6 +196,12 @@ fn issue(kind: PreflightIssueKind) -> PreflightIssue {
     }
 }
 
+fn no_gateway() -> PreflightIssue {
+    issue(PreflightIssueKind::GatewayUnavailable {
+        provider: "claude".into(),
+    })
+}
+
 fn no_claude() -> PreflightIssue {
     issue(PreflightIssueKind::Provider {
         provider: "claude".into(),
@@ -323,6 +329,27 @@ fn a_workflow_with_no_early_decision_has_the_pill_only_to_stop_asking_at_every_g
     );
 }
 
+/// No report lists the gates of a called workflow, and an agent of its own may settle them unless
+/// the run asks at every gate. The route folds that call with the steps that wait on the same one.
+#[test]
+fn a_run_that_calls_a_workflow_with_agents_can_be_asked_at_every_gate() {
+    for folded in [false, true] {
+        let mut screen = Screen::changed("release", |workflow| {
+            if folded {
+                let call = &mut workflow.outline.stops[1];
+                call.kind = RouteStopKind::Undecided;
+                call.label = "steps depend on notes".into();
+            }
+        });
+        screen.report(vec![], &[]);
+        assert_eq!(
+            screen.pill(PillKind::Decisions),
+            state("Asks when needed", PillState::Default),
+            "folded: {folded}"
+        );
+    }
+}
+
 #[test]
 fn the_options_pill_counts_what_is_off_and_what_changed() {
     let mut screen = Screen::changed("tidy", |workflow| {
@@ -434,15 +461,6 @@ fn an_issue_with_no_remedy_here_says_the_engines_words_and_where_to_settle_it() 
         ),
         ((cap, None), None),
         ((Kind::BaseRefInvalid, None), None),
-        (
-            (
-                Kind::GatewayUnavailable {
-                    provider: "claude".into(),
-                },
-                None,
-            ),
-            None,
-        ),
     ] {
         let mut screen = Screen::on("tidy");
         let said = format!("{kind:?}");
@@ -490,6 +508,17 @@ fn a_provider_that_did_not_run_says_why_in_the_engines_words() {
             "This is wrong. Do that."
         )]
     );
+    assert_eq!(ways_out, ["Use gpt-6.2-sol · medium", "Check again"]);
+}
+
+/// A gateway that does not answer stops the models behind it alone, as a program that is not
+/// installed does.
+#[test]
+fn a_gateway_that_does_not_answer_offers_another_model_and_to_check_again() {
+    let mut screen = Screen::on("tidy");
+    screen.report(vec![no_gateway()], &["reviewer"]);
+    let (says, ways_out) = screen.notice();
+    assert_eq!(says, [pair("This is wrong.", "Do that.")]);
     assert_eq!(ways_out, ["Use gpt-6.2-sol · medium", "Check again"]);
 }
 
@@ -849,6 +878,7 @@ fn a_search_puts_the_closest_workflow_first() {
     let mut screen = Screen::on("tidy");
     let listed = screen.script.summaries().remove(0);
     let listed = [
+        ("acme/release", "Cut a release of the pack"),
         ("acme/release-notes", "Write the notes"),
         ("acme/ship", "Tag a release"),
         ("announce", "Publish the notes of a release"),
@@ -869,12 +899,14 @@ fn a_search_puts_the_closest_workflow_first() {
         "release",
         "prerelease",
         "announce",
+        "acme/release",
         "acme/release-notes",
         "acme/ship",
     ];
     assert_eq!(found("release"), by_closeness);
     assert_eq!(found("Ship"), ["acme/ship"]);
-    assert_eq!(found("rel")[0], "acme/release-notes", "both names open so");
+    assert_eq!(found("acme/release")[0], "acme/release");
+    assert_eq!(found("rel")[0], "acme/release", "both names open so");
 }
 
 #[test]
@@ -975,6 +1007,7 @@ fn in_a_short_list_a_model_says_its_mark_and_what_tells_it_from_the_rest() {
     };
     let marked = "opus · high · Quota warning";
     let missing = "gemini-4-neon · Not installed";
+    let missing_in_one = "gemini-4-neon · Not in every step";
     let (builder, fixer) = (
         "gpt-6.2-sol · medium · builder",
         "gpt-6.2-sol · medium · fixer",
@@ -988,8 +1021,10 @@ fn in_a_short_list_a_model_says_its_mark_and_what_tells_it_from_the_rest() {
     );
     assert_eq!(
         names(&all),
-        ["Workflow default", builder, marked, "gemini-4-neon", fixer]
+        ["Workflow default", builder, marked, missing_in_one, fixer]
     );
+    let under = "gpt-6.2-sol · medium, changed: builder · Codex";
+    assert_eq!(screen.step_rows()[1], pair("publish/announce", under));
 }
 
 /// A fallback names a runner, or a provider for its own default model.
@@ -1083,7 +1118,7 @@ fn what_a_provider_refused_is_said_once_however_many_steps_use_it() {
 }
 
 /// Whether a model launches depends on whose settings the step loads. For all steps at once it is
-/// on offer while one of them can have it.
+/// on offer while one of them can have it, and says which ones it leaves as they are.
 #[test]
 fn each_step_marks_the_models_that_cannot_launch_in_it() {
     let mut screen = Screen::on("release");
@@ -1121,6 +1156,42 @@ fn each_step_marks_the_models_that_cannot_launch_in_it() {
         ]
     );
     assert_eq!(blocked(&all), ["reviewer-alt"]);
+    let some = |row: &ModelRow| match &row.note {
+        Some(ModelNote::SomeSteps { why }) => Some((row.label.clone(), why.clone())),
+        _ => None,
+    };
+    let keeps = |step: &str| format!("Its program is not on `PATH`. `{step}` keeps its model.");
+    assert_eq!(
+        all.iter().filter_map(some).collect::<Vec<_>>(),
+        [
+            pair("gpt-6.2-sol · medium", &keeps("notes")),
+            pair("opus · high", &keeps("publish/announce")),
+        ]
+    );
+    screen.pick_model(None, Some("builder"));
+    let rows = screen.step_rows();
+    let models = rows.iter().map(|(_, models)| models.as_str());
+    assert_eq!(
+        models.collect::<Vec<_>>(),
+        ["opus · high", "gpt-6.2-sol · medium, changed"]
+    );
+}
+
+#[test]
+fn a_model_for_all_steps_counts_the_ones_it_leaves_as_they_are() {
+    let mut screen = Screen::changed("release", |workflow| {
+        let notes = workflow.steps[0].clone();
+        workflow.steps.push(ExecutionStep {
+            path: "index".into(),
+            ..notes
+        });
+    });
+    screen.report(vec![], &["builder"]);
+    let Some(ModelPicker::Steps { all, .. }) = screen.model.model_picker() else {
+        panic!("release has several steps");
+    };
+    let why = "Its program is not on `PATH`. 2 steps keep their models.";
+    assert_eq!(all[1].note.as_ref().and_then(ModelNote::why), Some(why));
 }
 
 #[test]
@@ -1139,7 +1210,9 @@ fn the_models_of_several_steps_read_together_and_by_step() {
     };
     let review = (
         "review".to_string(),
-        "2 reviewers: opus · high and gemini-4-neon, by design of this step.".to_string(),
+        "2 reviewers: opus · high and gemini-4-neon, by design of this step. \
+         gemini-4-neon: Falls back to opus · high, then gpt-6.2-sol · medium"
+            .to_string(),
     );
     assert_eq!(all(&screen), (Some("Workflow default".into()), false));
     assert_eq!(
@@ -1165,15 +1238,51 @@ fn the_models_of_several_steps_read_together_and_by_step() {
     assert_eq!(screen.step_rows()[2], review, "a locked step keeps its own");
 }
 
+/// A locked step has no list to open, so what a list would say of its models stands under it.
+#[test]
+fn a_locked_step_says_what_a_person_should_know_of_each_of_its_models() {
+    let mut screen = Screen::on("acme/build");
+    let refused = |runner: &str| (runner.to_string(), "It ran out".to_string());
+    let after = "Falls back to opus · high, then gpt-6.2-sol · medium";
+    for (verdict, says) in [
+        (
+            Verdict {
+                ran_out: ["reviewer", "reviewer-alt"].map(refused).into(),
+                ..Verdict::default()
+            },
+            format!("opus · high: Quota warning. gemini-4-neon: Quota warning. {after}"),
+        ),
+        (
+            verdict(vec![], &["reviewer-alt"]),
+            "gemini-4-neon: Not installed".to_string(),
+        ),
+    ] {
+        screen.answer(verdict, |_| {});
+        let design = "2 reviewers: opus · high and gemini-4-neon, by design of this step.";
+        assert_eq!(
+            screen.step_rows()[2],
+            pair("review", &format!("{design} {says}"))
+        );
+    }
+}
+
 #[test]
 fn a_locked_step_with_one_model_says_its_own_reason() {
-    let mut screen = Screen::changed("acme/build", |workflow| {
-        workflow.steps[2].runners.pop();
-        workflow.steps[2].locked = Some("This step keeps its own model.".into());
-    });
-    screen.report(vec![], &[]);
-    let words = "opus · high: This step keeps its own model.";
-    assert_eq!(screen.step_rows()[2], pair("review", words));
+    for (runner, words) in [
+        ("reviewer", "opus · high: This step keeps its own model."),
+        (
+            "reviewer-alt",
+            "gemini-4-neon: This step keeps its own model. Falls back to opus · high, \
+             then gpt-6.2-sol · medium",
+        ),
+    ] {
+        let mut screen = Screen::changed("acme/build", |workflow| {
+            workflow.steps[2].runners = vec![runner.into()];
+            workflow.steps[2].locked = Some("This step keeps its own model.".into());
+        });
+        screen.report(vec![], &[]);
+        assert_eq!(screen.step_rows()[2], pair("review", words));
+    }
 }
 
 #[test]
@@ -1380,6 +1489,33 @@ fn a_correction_of_the_same_commit_starts_only_when_the_person_repeats_it() {
     let start = screen.start.expect("repeating it is starting it");
     assert_eq!(start.corrects, Some(stopped_run().id));
     assert_eq!(start.run.idempotency_key.as_deref(), Some("one-correction"));
+}
+
+/// The project's branch can move between the question and the press, so what repeats a commit
+/// names it. It is one more place to start from: the title says it, and a branch takes it back.
+#[test]
+fn repeating_a_commit_starts_from_it_until_a_branch_is_picked() {
+    let mut screen = correction();
+    screen.report(vec![], &[]);
+    screen.act(Action::Take(Remedy::RepeatCommit));
+    let start = screen.start.take().expect("repeating it is starting it");
+    assert_eq!(start.run.base, Some(stopped_run().base_sha));
+    let refused = ProtocolError::internal("try again later");
+    let _ = screen.model.start_failed(refused);
+    let title = screen.model.title();
+    let same = "Run a correction in payments-api from the same commit";
+    assert_eq!(
+        (title.to_string().as_str(), title.from_changed),
+        (same, true)
+    );
+    screen.act(Action::Take(Remedy::TryAgain));
+    assert_eq!(screen.start.take(), Some(start), "the same start goes out");
+    let _ = screen.model.start_failed(ProtocolError::internal("no"));
+    screen.act(Action::StartFrom("main".into()));
+    screen.act(Action::Start);
+    screen.report(vec![], &[]);
+    assert_eq!(screen.start, None, "it asks before it repeats it again");
+    assert!(screen.model.notice().is_some());
 }
 
 /// Only an answer says whether the fix is in the commit, and one from before the start may be old:

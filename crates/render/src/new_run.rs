@@ -33,8 +33,7 @@ use yunta_protocol::methods::{PreflightMode, RunPreflightParams, RunRequest, Run
 use yunta_protocol::views::{
     EarlyAnswer, EarlyDecision, ExecutionPlan, ExecutionRunner, ExecutionStep, LaunchIssueView,
     PreflightIssue, PreflightIssueKind, PreflightReport, ProjectView, RemediationAction,
-    RouteStopKind, RunOutline, RunView, WorkflowInputKind, WorkflowInputView, WorkflowPlace,
-    WorkflowSummaryView,
+    RunOutline, RunView, WorkflowInputKind, WorkflowInputView, WorkflowPlace, WorkflowSummaryView,
 };
 
 /// The label that opens what the summary leaves out, and the one that closes it.
@@ -237,8 +236,8 @@ pub struct NewRun {
 
     /// Trimmed, and one across workflows.
     text: String,
-    /// `None` is the project's own.
-    branch: Option<String>,
+    /// The branch or the commit the run starts from. `None` is the project's own branch.
+    starts_from: Option<String>,
     uncommitted: bool,
     /// By workflow, so picking another and coming back finds it as it was.
     setups: BTreeMap<String, Setup>,
@@ -273,8 +272,6 @@ struct Correction {
     /// The repository the stopped run worked in, when its record says so.
     repository: Option<ProjectId>,
     idempotency_key: String,
-    /// Whether the person chose to start from the stopped run's own commit.
-    repeats_commit: bool,
 }
 
 /// What a person set for one workflow, never a default.
@@ -341,7 +338,6 @@ impl NewRun {
             base_sha: stopped.base_sha.clone(),
             repository: (stopped.target.as_ref()).map(|target| target.repository_id.clone()),
             idempotency_key,
-            repeats_commit: false,
         };
         let text = stopped.request.as_deref().unwrap_or_default().trim();
         Self::of(target, Subject::Correction(correction), text.to_string())
@@ -355,7 +351,7 @@ impl NewRun {
             workflows: None,
             recent: Vec::new(),
             text,
-            branch: None,
+            starts_from: None,
             uncommitted: false,
             setups: BTreeMap::new(),
             typing: None,
@@ -428,7 +424,7 @@ impl NewRun {
             }
             Action::StartFrom(branch) => {
                 let own = self.project.as_ref().is_some_and(|p| p.base == branch);
-                self.branch = (!own).then_some(branch);
+                self.starts_from = (!own).then_some(branch);
                 None
             }
             Action::IncludeUncommitted(on) => {
@@ -575,8 +571,8 @@ impl NewRun {
                 self.give_runner(&blocked, Some(&runner));
             }
             Remedy::RepeatCommit => {
-                if let Subject::Correction(correction) = &mut self.subject {
-                    correction.repeats_commit = true;
+                if let Subject::Correction(correction) = &self.subject {
+                    self.starts_from = Some(correction.base_sha.clone());
                 }
                 return self.send_start();
             }
@@ -759,7 +755,7 @@ impl NewRun {
         self.start = Start::Ready;
         self.text.clear();
         self.text_open = false;
-        self.branch = None;
+        self.starts_from = None;
         self.uncommitted = false;
         self.asked = None;
         self.open = false;
@@ -856,7 +852,7 @@ impl NewRun {
                 setup.answers
             },
             ask_always: setup.asks_at_every_gate,
-            base: self.branch.clone(),
+            base: self.starts_from.clone(),
             with_changes: self.uncommitted,
             runners: setup.runners,
             work_item: None,
@@ -1028,12 +1024,20 @@ impl NewRun {
         self.input(input).map(field_of)
     }
 
+    /// Whether the person chose to start from the commit the stopped run started from.
+    fn repeats_the_commit(&self) -> bool {
+        match &self.subject {
+            Subject::Correction(run) => self.starts_from.as_ref() == Some(&run.base_sha),
+            Subject::Draft { .. } => false,
+        }
+    }
+
     /// The commit a correction may not start from: the stopped run's own, unless the person chose
     /// to repeat it or brings what no commit has.
     fn stopped_commit(&self) -> Option<&str> {
         match &self.subject {
-            Subject::Correction(correction) if !correction.repeats_commit && !self.uncommitted => {
-                Some(&correction.base_sha)
+            Subject::Correction(run) if !self.repeats_the_commit() && !self.uncommitted => {
+                Some(&run.base_sha)
             }
             _ => None,
         }
@@ -1041,7 +1045,7 @@ impl NewRun {
 
     fn starts_from_the_stopped_commit(&self) -> bool {
         self.last_answer().is_some_and(|answer| {
-            answer.run.base == self.branch
+            answer.run.base == self.starts_from
                 && self.stopped_commit() == Some(answer.report.base_sha.as_str())
         })
     }
@@ -1143,14 +1147,12 @@ impl NewRun {
             .map_or(&[], |outline| outline.decisions.as_slice())
     }
 
-    /// Whether the run calls another workflow. No report lists the gates of that one, and an
-    /// agent of its own may settle them unless the run asks at every gate.
-    fn calls_a_workflow(&self) -> bool {
-        let calls = |outline: &RunOutline| {
-            let mut stops = outline.stops.iter();
-            stops.any(|stop| stop.kind == RouteStopKind::Call)
-        };
-        self.outline().is_some_and(calls)
+    /// Whether the run calls a workflow with agents. No report lists the gates of that one, and an
+    /// agent of its own may settle them unless the run asks at every gate. The stops of the route
+    /// do not say it: they fold a call with the other steps that wait on the same one.
+    fn calls_agents(&self) -> bool {
+        let mut steps = self.plan().into_iter().flat_map(|plan| &plan.steps);
+        steps.any(|step| step.path.contains('/'))
     }
 
     // What it says.
@@ -1171,15 +1173,19 @@ impl NewRun {
                 .map(|project| project_label(&project.name, project.path.as_deref()).to_string())
                 .or_else(|| self.target.project.clone()),
             from: project.map(|project| {
-                let branch = self.branch.as_ref().unwrap_or(&project.base);
+                let from = match &self.starts_from {
+                    Some(_) if self.repeats_the_commit() => "the same commit",
+                    Some(from) => from,
+                    None => &project.base,
+                };
                 let with = if self.uncommitted {
                     " + uncommitted"
                 } else {
                     ""
                 };
-                format!("{branch}{with}")
+                format!("{from}{with}")
             }),
-            from_changed: self.branch.is_some() || self.uncommitted,
+            from_changed: self.starts_from.is_some() || self.uncommitted,
             note,
         }
     }
@@ -1359,7 +1365,7 @@ impl NewRun {
     fn decisions_pill(&self) -> Option<Pill> {
         let every_gate = self.setup().is_some_and(|setup| setup.asks_at_every_gate);
         let decisions = self.decisions();
-        if decisions.is_empty() && !every_gate && !self.calls_a_workflow() {
+        if decisions.is_empty() && !every_gate && !self.calls_agents() {
             return None;
         }
         let given: Vec<(&EarlyDecision, &OptionId)> = self
@@ -1447,7 +1453,12 @@ impl NewRun {
         let mut issues = self.issues();
         issues.retain(|issue| self.field_named(issue).is_none());
         let has = |kind: fn(&PreflightIssueKind) -> bool| issues.iter().any(|i| kind(&i.kind));
-        let stopped_provider = has(|kind| matches!(kind, PreflightIssueKind::Provider { .. }));
+        let stopped_provider = has(|kind| {
+            matches!(
+                kind,
+                PreflightIssueKind::Provider { .. } | PreflightIssueKind::GatewayUnavailable { .. }
+            )
+        });
         let way_around = self.way_around().filter(|_| {
             stopped_provider || has(|kind| matches!(kind, PreflightIssueKind::PolicyDenied { .. }))
         });
@@ -1635,9 +1646,13 @@ impl NewRun {
             note: None,
             picked: !changed,
         }];
-        rows.extend(plan.choices.iter().map(|choice| ModelRow {
-            picked: same == Some(choice.name.as_str()),
-            ..self.model_row(choice, choice.cannot_launch_in_any(open.iter().copied()))
+        rows.extend(plan.choices.iter().map(|choice| {
+            let row = self.model_row(choice, choice.cannot_launch_in_any(open.iter().copied()));
+            ModelRow {
+                note: leaves_some(choice, &open).or(row.note),
+                picked: same == Some(choice.name.as_str()),
+                ..row
+            }
         }));
         Some(ModelPicker::Steps {
             all: rows,
@@ -1654,30 +1669,52 @@ impl NewRun {
     }
 
     fn step_models(&self, plan: &ExecutionPlan, step: &ExecutionStep) -> Models {
+        let in_force = self.choices_of(step);
         let Some(reason) = &step.locked else {
-            let said = self.choices_of(step).into_iter().next();
-            let said = said.map(|model| self.said_of(model, model.cannot_launch_in(step)));
-            let (note, after) = said.unwrap_or_default();
-            let note = note.map(|note| note.words().to_string());
+            let words = in_force.first().map(|model| {
+                let label = model_label(model);
+                let reads = |each: &&ExecutionRunner| model_label(each) == label;
+                let same = plan.choices.iter().filter(reads).count() > 1;
+                let runner = same.then(|| runner_label(model));
+                let words = runner.into_iter().chain(self.words_under(model, step));
+                words.collect::<Vec<_>>().join(". ")
+            });
             return Models::Open {
                 rows: self.model_rows(plan, step),
                 changed: self.picked_runner(step).is_some(),
-                words: note.into_iter().chain(after).collect::<Vec<_>>().join(". "),
+                words: words.unwrap_or_default(),
             };
         };
         let models: Vec<String> = (step.runners.iter())
             .map(|runner| self.model_called(runner))
             .collect();
-        match models.as_slice() {
-            [first @ .., last] if !first.is_empty() => Models::Locked {
-                label: format!("{} reviewers", models.len()),
-                words: format!("{} and {last}, by design of this step.", first.join(", ")),
-            },
-            _ => Models::Locked {
-                label: models.concat(),
-                words: reason.clone(),
-            },
+        let (label, why) = match models.as_slice() {
+            [first @ .., last] if !first.is_empty() => (
+                format!("{} reviewers", models.len()),
+                format!("{} and {last}, by design of this step.", first.join(", ")),
+            ),
+            _ => (models.concat(), reason.clone()),
+        };
+        let said = in_force.into_iter().filter_map(|model| {
+            let words = self.words_under(model, step)?;
+            Some(match models.len() {
+                1 => words,
+                _ => format!("{}: {words}", model_label(model)),
+            })
+        });
+        let said = said.collect::<Vec<_>>().join(". ");
+        Models::Locked {
+            label,
+            words: format!("{why} {said}").trim_end().to_string(),
         }
+    }
+
+    /// What a person should know of `model` in `step`: its mark, and what takes over from it.
+    fn words_under(&self, model: &ExecutionRunner, step: &ExecutionStep) -> Option<String> {
+        let (note, after) = self.said_of(model, model.cannot_launch_in(step));
+        let note = note.map(|note| note.words().to_string());
+        let words: Vec<String> = note.into_iter().chain(after).collect();
+        (!words.is_empty()).then(|| words.join(". "))
     }
 
     fn model_rows(&self, plan: &ExecutionPlan, step: &ExecutionStep) -> Vec<ModelRow> {
@@ -1722,9 +1759,8 @@ impl NewRun {
 
     /// The row of `choice`, which `stop` keeps from launching.
     fn model_row(&self, choice: &ExecutionRunner, stop: Option<&LaunchIssueView>) -> ModelRow {
-        let own = format!("{} · {}", choice.name, choice.provider_name);
         let (note, after) = self.said_of(choice, stop);
-        let detail = std::iter::once(own).chain(after);
+        let detail = std::iter::once(runner_label(choice)).chain(after);
         ModelRow {
             runner: Some(choice.name.clone()),
             label: model_label(choice),
@@ -1789,7 +1825,7 @@ impl NewRun {
     #[must_use]
     pub fn start_from_picker(&self) -> Option<StartFromPicker> {
         let project = self.project.as_ref()?;
-        let from = self.branch.as_ref().unwrap_or(&project.base);
+        let from = self.starts_from.as_ref().unwrap_or(&project.base);
         let own = |branch: &&String| **branch == project.base;
         let checked_out = |branch: &&String| Some(*branch) == project.checked_out.as_ref();
         let rest = project.branches.iter();
@@ -1828,7 +1864,8 @@ impl NewRun {
 pub struct Title {
     pub lead: &'static str,
     pub project: Option<String>,
-    /// The branch, and the uncommitted changes when they are included.
+    /// The branch or the commit the run starts from, and the uncommitted changes when they are
+    /// included.
     pub from: Option<String>,
     /// Whether [`Self::from`] differs from what the project starts from.
     pub from_changed: bool,
@@ -2104,6 +2141,10 @@ pub enum ModelNote {
         words: &'static str,
         why: String,
     },
+    /// Some of the steps cannot have it. A pick for all of them leaves those as they are.
+    SomeSteps {
+        why: String,
+    },
     /// Its provider ran out of quota lately. It can be picked all the same.
     RanOut {
         why: String,
@@ -2117,6 +2158,7 @@ impl ModelNote {
         match self {
             Self::Default => "Default",
             Self::CannotLaunch { words, .. } => words,
+            Self::SomeSteps { .. } => "Not in every step",
             Self::RanOut { .. } => "Quota warning",
         }
     }
@@ -2126,7 +2168,9 @@ impl ModelNote {
     pub fn why(&self) -> Option<&str> {
         match self {
             Self::Default => None,
-            Self::CannotLaunch { why, .. } | Self::RanOut { why } => Some(why),
+            Self::CannotLaunch { why, .. } | Self::SomeSteps { why } | Self::RanOut { why } => {
+                Some(why)
+            }
         }
     }
 }
@@ -2275,15 +2319,35 @@ fn model_label(runner: &ExecutionRunner) -> String {
     }
 }
 
-/// How far `workflow` is from `search`, in lower case: its name, with or without where it comes
-/// from, then what opens the name, what the name holds and what the description holds. `None` when
+/// What tells a runner from another with the same model.
+fn runner_label(runner: &ExecutionRunner) -> String {
+    format!("{} · {}", runner.name, runner.provider_name)
+}
+
+/// Which of `steps` a pick of `model` for all of them leaves as they are, when it is not all.
+fn leaves_some(model: &ExecutionRunner, steps: &[&ExecutionStep]) -> Option<ModelNote> {
+    let stop = |step: &&ExecutionStep| Some((step.path.clone(), model.cannot_launch_in(step)?));
+    let left: Vec<(String, &LaunchIssueView)> = steps.iter().filter_map(stop).collect();
+    let (first, issue) = left.first().filter(|_| left.len() < steps.len())?;
+    let keep = match left.len() {
+        1 => format!("`{first}` keeps its model."),
+        several => format!("{several} steps keep their models."),
+    };
+    Some(ModelNote::SomeSteps {
+        why: format!("{} {keep}", sentence(&issue.message)),
+    })
+}
+
+/// How far `workflow` is from `search`, in lower case: its name, then its name without where it
+/// comes from, what opens either, what the name holds and what the description holds. `None` when
 /// nothing of it does.
 fn distance(workflow: &WorkflowSummaryView, search: &str) -> Option<usize> {
     let name = workflow.name.to_lowercase();
-    let names = [name.as_str(), name.rsplit('/').next().unwrap_or_default()];
+    let own = name.rsplit('/').next().unwrap_or_default();
     let holds = [
-        names.contains(&search),
-        names.iter().any(|name| name.starts_with(search)),
+        name == search,
+        own == search,
+        name.starts_with(search) || own.starts_with(search),
         name.contains(search),
         workflow.description.to_lowercase().contains(search),
     ];

@@ -461,6 +461,23 @@ describe("a correction", () => {
     expect(again.send?.params).toEqual(start.send?.params);
   });
 
+  // The project's branch can move between the question and the press, so what repeats a commit
+  // names it. It is one more place to start from: the title says it, and a branch takes it back.
+  it("repeats the stopped run's commit until a branch is picked", () => {
+    const model = correction();
+    answerTo(model, model.act({ kind: "start" }));
+    const repeat = model.act({ kind: "take", remedy: { kind: "repeat_commit" } });
+    expect(repeat.send?.params).toMatchObject({ base: STOPPED.base_sha });
+    model.startFailed({ fix: "try again later" });
+    const title = model.title();
+    expect(titleText(title)).toBe("Run a correction in payments-api from the same commit");
+    expect(title.fromChanged).toBe(true);
+    model.act({ kind: "start_from", branch: "main" });
+    const asks = model.act({ kind: "start" });
+    expect(answerTo(model, asks).send, "it asks before it repeats it again").toBeNull();
+    expect(model.notice()?.says[0]?.lead).toBe("The commit has not changed.");
+  });
+
   // Only an answer says whether the fix is in the commit, and one from before the start may be old:
   // a correction that goes out without it can repeat the run that failed, step by step.
   it("asks which commit it starts from before it goes out", () => {
@@ -558,6 +575,7 @@ describe("a search of workflows", () => {
     const model = NewRun.of(TARGET);
     model.workflowsListed(
       [
+        ["acme/release", "Cut a release of the pack"],
         ["acme/release-notes", "Write the notes"],
         ["acme/ship", "Tag a release"],
         ["announce", "Publish the notes of a release"],
@@ -571,11 +589,13 @@ describe("a search of workflows", () => {
       "release",
       "prerelease",
       "announce",
+      "acme/release",
       "acme/release-notes",
       "acme/ship",
     ]);
     expect(found("Ship")).toEqual(["acme/ship"]);
-    expect(found("rel")[0]).toBe("acme/release-notes");
+    expect(found("acme/release")[0]).toBe("acme/release");
+    expect(found("rel")[0]).toBe("acme/release");
   });
 });
 
@@ -603,13 +623,26 @@ describe("a choice", () => {
 describe("the models", () => {
   const NOT_AVAILABLE = { code: "person_loads_from_remote", message: "not here", fix: "" };
 
-  /** The model with `workflow` picked and `verdict` on it. */
-  function on(workflow: string, verdict: Verdict): NewRun {
+  type Plan = NonNullable<PreflightReport["execution"]>;
+
+  /** The model with `workflow` picked and `verdict` on it, whose plan is as `change` leaves it. */
+  function on(workflow: string, verdict: Verdict, change: (plan: Plan) => void = () => {}): NewRun {
     const model = opened(NewRun.of(TARGET));
-    const { send } = model.act({ kind: "pick_workflow", workflow });
-    if (send?.kind !== "preflight") throw new Error("the pick asks about the workflow");
-    model.checked(send.question, reportOf(send.params, "readiness", verdict));
+    model.act({ kind: "pick_workflow", workflow });
+    const { send } = model.act({ kind: "take", remedy: { kind: "check_again" } });
+    if (send?.kind !== "preflight") throw new Error("it checks again");
+    const report = reportOf(send.params, "readiness", verdict);
+    if (!report.execution) throw new Error("the report has a plan");
+    change(report.execution);
+    model.checked(send.question, report);
     return model;
+  }
+
+  /** The step or the runner at `at`, which the script has. */
+  function had<T>(all: readonly T[], at: number): T {
+    const one = all[at];
+    if (one === undefined) throw new Error(`the script has no ${at}`);
+    return one;
   }
 
   function stepsOf(model: NewRun): ReadonlyArray<StepModels> {
@@ -671,15 +704,10 @@ describe("the models", () => {
   });
 
   it("go by their provider and effort while nobody named them", () => {
-    const model = on("tidy", {});
-    const { send } = model.act({ kind: "take", remedy: { kind: "check_again" } });
-    if (send?.kind !== "preflight") throw new Error("it checks again");
-    const report = reportOf(send.params, "readiness", {});
-    const [first, second] = report.execution?.choices ?? [];
-    if (!first || !second) throw new Error("the script has models");
-    Object.assign(first, { model: null, effort: null });
-    Object.assign(second, { model: null, effort: "low" });
-    model.checked(send.question, report);
+    const model = on("tidy", {}, ({ choices }) => {
+      choices[0] = { ...had(choices, 0), model: null, effort: null };
+      choices[1] = { ...had(choices, 1), model: null, effort: "low" };
+    });
     const picker = model.modelPicker();
     expect(picker?.kind === "step" && picker.rows.map((row) => row.label)).toEqual([
       "Codex default",
@@ -735,6 +763,115 @@ describe("the models", () => {
     ]);
     const picker = model.modelPicker();
     expect(picker?.kind === "steps" && blocked(picker.all)).toEqual(["reviewer-alt"]);
+  });
+
+  // A pick for all steps leaves the ones that cannot have it as they are, and says so first.
+  it("say for all steps which ones a pick leaves as they are", () => {
+    const cannot_launch = {
+      builder: { run: NOT_AVAILABLE },
+      reviewer: { person: NOT_AVAILABLE },
+    };
+    const model = on("release", { cannot_launch });
+    const picker = model.modelPicker();
+    if (picker?.kind !== "steps") throw new Error("the workflow has several steps");
+    const note = (step: string): ModelNote => ({
+      kind: "some_steps",
+      words: "Not in every step",
+      why: `Not here. \`${step}\` keeps its model.`,
+    });
+    expect(picker.all.map((row) => row.note)).toEqual([
+      null,
+      note("notes"),
+      note("publish/announce"),
+      null,
+    ]);
+    expect(picker.all.map((row) => nameAmong(row, picker.all))).toContain(
+      "gpt-6.2-sol · medium · Not in every step",
+    );
+    model.act({ kind: "pick_model", step: null, runner: "builder" });
+    expect(stepsOf(model).map(({ models }) => models.kind === "open" && models.changed)).toEqual([
+      false,
+      true,
+    ]);
+  });
+
+  it("count for all steps the ones a pick leaves as they are when they are several", () => {
+    const cannot_launch = { builder: { run: NOT_AVAILABLE } };
+    const model = on("release", { cannot_launch }, ({ steps }) => {
+      steps.push({ ...had(steps, 0), path: "index" });
+    });
+    const picker = model.modelPicker();
+    expect(picker?.kind === "steps" && picker.all[1]?.note?.why).toBe(
+      "Not here. 2 steps keep their models.",
+    );
+  });
+
+  // A locked step has no list to open, so what a list would say of its models stands under it.
+  it("say under a locked step what a person should know of each of them", () => {
+    const ran_out = { reviewer: "It ran out", "reviewer-alt": "It ran out" };
+    const cannot_launch = { "reviewer-alt": { run: NOT_AVAILABLE } };
+    const design = "opus · high and gemini-4-neon, by design of this step.";
+    const words = (verdict: Verdict) => stepsOf(on("acme/build", verdict))[2]?.models.words;
+    expect(words({})).toBe(`${design} gemini-4-neon: ${AFTER}`);
+    expect(words({ ran_out })).toBe(
+      `${design} opus · high: Quota warning. gemini-4-neon: Quota warning. ${AFTER}`,
+    );
+    expect(words({ cannot_launch })).toBe(`${design} gemini-4-neon: Not available`);
+  });
+
+  it.each([
+    ["reviewer", "opus · high", "This step keeps its own model."],
+    ["reviewer-alt", "gemini-4-neon", `This step keeps its own model. ${AFTER}`],
+  ])("say why a step locked on one keeps it: %s", (runner, label, words) => {
+    const model = on("acme/build", {}, ({ steps }) => {
+      const locked = "This step keeps its own model.";
+      steps[2] = { ...had(steps, 2), runners: [runner], locked };
+    });
+    expect(stepsOf(model)[2]?.models).toEqual({ kind: "locked", label, words });
+  });
+
+  // The control of the step reads the model alone, and a list tells the two apart by their runner.
+  it("say under their step the runner in force while another has the same model", () => {
+    const model = on("release", {}, ({ choices }) => {
+      choices.push({ ...had(choices, 0), name: "fixer" });
+    });
+    model.act({ kind: "pick_model", step: "notes", runner: "builder" });
+    expect(stepsOf(model).map((step) => step.models.words)).toEqual(["builder · Codex", ""]);
+  });
+});
+
+describe("asking at every gate", () => {
+  // No report lists the gates of a called workflow, and an agent of its own may settle them. The
+  // route folds that call with the steps that wait on the same one.
+  it.each([false, true])("is on offer where a called workflow has agents, folded: %s", (folded) => {
+    const model = opened(NewRun.of(TARGET));
+    const { send } = model.act({ kind: "pick_workflow", workflow: "release" });
+    if (send?.kind !== "preflight") throw new Error("the pick asks about the workflow");
+    const report = reportOf(send.params, "readiness", {});
+    const call = report.outline?.stops[1];
+    expect(call?.kind).toBe("call");
+    if (call && folded) call.kind = "undecided";
+    model.checked(send.question, report);
+    const pill = model.pills().find((each) => each.kind === "decisions");
+    expect(pill).toMatchObject({ label: "Asks when needed", state: "default" });
+  });
+});
+
+describe("a gateway that does not answer", () => {
+  // It stops the models behind it alone, as a program that is not installed does.
+  it("offers another model and to check again", () => {
+    const model = opened(NewRun.of(TARGET));
+    const { send } = model.act({ kind: "pick_workflow", workflow: "tidy" });
+    if (send?.kind !== "preflight") throw new Error("the pick asks about the workflow");
+    const stop = { code: "gateway_unavailable", message: "nothing answers", fix: "start it" };
+    const issue = { ...stop, kind: { code: "gateway_unavailable", provider: "claude" } } as const;
+    const verdict: Verdict = { issues: [issue], cannot_launch: { reviewer: { run: stop } } };
+    model.checked(send.question, reportOf(send.params, "readiness", verdict));
+    expect(model.notice()?.says).toEqual([{ lead: "Nothing answers.", text: "Start it." }]);
+    expect(model.notice()?.waysOut.map(wayOutLabel)).toEqual([
+      "Use gpt-6.2-sol · medium",
+      "Check again",
+    ]);
   });
 });
 
