@@ -86,6 +86,7 @@ use crate::exec_loop::{
     ProviderFactory, RunEventSink, VoiceSink, DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::knowledge::KnowledgeRegistry;
+use crate::launch_check::LoopbackGateway;
 use crate::merge_queue::QueueJudgment;
 use crate::packs::PackManager;
 use crate::projection::{
@@ -6520,41 +6521,50 @@ impl Engine {
             });
         };
         let check = crate::launch_check::LaunchCheck::new(self, &launches.config, is_remote);
+        let mut stopped = Vec::new();
         for (provider, loads) in &launches.launches {
             let found = check.unreachable_gateway(provider, *loads).await;
-            let issues_of = |id: &ProviderId| -> Vec<PreflightIssue> {
-                match &found {
-                    Ok(None) => Vec::new(),
-                    Ok(Some(gateway)) => {
-                        vec![gateway_unavailable_issue(id, &gateway.origin, is_remote)]
-                    }
-                    Err(issues) => (issues.iter().cloned().map(LaunchIssue::from))
-                        .map(|issue| launch_preflight_issue(id, &issue, is_remote))
-                        .collect(),
-                }
+            stopped.extend(found.transpose().map(|found| (provider, found)));
+        }
+        let issues_of =
+            |id: &ProviderId, found: &Result<LoopbackGateway, Vec<ProviderIssue>>| match found {
+                Ok(gateway) => vec![gateway_unavailable_issue(id, &gateway.origin, is_remote)],
+                Err(issues) => (issues.iter().cloned().map(LaunchIssue::from))
+                    .map(|issue| launch_preflight_issue(id, &issue, is_remote))
+                    .collect(),
             };
-            let stops_too = |id: &ProviderId, loads: LoadsPolicy| {
-                let gateway = found.as_ref().ok().and_then(Option::as_ref);
-                same_profile(&launches.config, id, provider)
-                    || gateway.is_some_and(|gateway| check.dials(id, loads, gateway))
-            };
-            crate::execution::block_choices(
-                &mut report.execution,
-                &launches.config,
-                |id, loads| {
-                    let issue = issues_of(id).into_iter().next()?;
-                    stops_too(id, loads).then(|| LaunchIssueView {
-                        code: issue.kind.rule().to_owned(),
-                        message: issue.message,
-                        fix: issue.fix,
-                    })
-                },
-            );
-            for issue in issues_of(provider) {
+        for (provider, found) in &stopped {
+            for issue in issues_of(provider, found) {
                 if !report.issues.contains(&issue) {
                     report.issues.push(issue);
                 }
             }
+        }
+        if !stopped.is_empty() {
+            let cfg = &launches.config;
+            // One local gateway can serve several providers, so a choice is stopped by the
+            // addresses it dials. One whose URL is not read here is stopped with its profile.
+            let silent: BTreeSet<_> = (stopped.iter())
+                .filter_map(|(_, found)| found.as_ref().ok())
+                .flat_map(|gateway| &gateway.targets)
+                .collect();
+            let is_silent =
+                |own: &LoopbackGateway| own.targets.iter().all(|at| silent.contains(at));
+            let stop = |id: &ProviderId, loads: LoadsPolicy| {
+                let own = check.loopback_gateway(id, loads).filter(is_silent);
+                let found = own.map(Ok).or_else(|| {
+                    let mut stopped = stopped.iter();
+                    let same = stopped.find(|(provider, _)| same_profile(cfg, id, provider));
+                    same.map(|(_, found)| found.clone())
+                })?;
+                let issue = issues_of(id, &found).into_iter().next()?;
+                Some(LaunchIssueView {
+                    code: issue.kind.rule().to_owned(),
+                    message: issue.message,
+                    fix: issue.fix,
+                })
+            };
+            crate::execution::block_choices(&mut report.execution, cfg, stop);
         }
         Ok(CheckedPreflight {
             report,

@@ -452,65 +452,125 @@ async fn a_gateway_that_does_not_answer_blocks_the_runners_behind_it() {
 }
 
 /// One local gateway can serve several providers. When nothing answers there, it stops the runners
-/// of every one of them, each in the name of its own provider, and picking one of them would be
-/// refused the same. A provider whose gateway answers starts the run.
+/// of every one of them, and each says it as its own start would be refused: in the name of its
+/// provider, with the URL that provider gives the gateway. One whose gateway answers starts.
 /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/execution.rs`, `crates/engine/src/launch_check.rs`
 #[tokio::test]
 async fn a_silent_gateway_blocks_every_provider_that_dials_it() {
     let fx = launchable_fixture();
     let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let live_port = live.local_addr().unwrap().port();
-    let profile = |name: &str, cli: &str, port: u16| {
-        format!("  {name}:\n    cli: {cli}\n    gateway:\n      url: \"http://127.0.0.1:{port}\"\n      access: private\n")
-    };
     let silent = silent_port();
-    let profiles = [
-        profile("claude-corp", "claude", silent),
-        profile("claude-lab", "claude", silent) + "    env: { LAB: \"1\" }\n",
-        profile("codex-corp", "codex", silent),
-        profile("codex-lab", "codex", live_port),
-    ];
-    let organization = format!("version: 1\nproviders:\n{}", profiles.concat());
-    write(&fx, ORG_CONFIG_PATH, &organization);
-    let project = "version: 1\nrunners:\n  builder: { provider: claude-corp }\n  codex: { provider: codex-corp }\n  lab: { provider: claude-lab }\n  live: { provider: codex-lab }\n";
-    write(&fx, PROJECT_CONFIG_PATH, project);
-    let picking = |runner: &str| RunRequest {
+    bind_runners(
+        &fx,
+        &[
+            ("builder", "claude", "localhost", silent),
+            ("codex", "codex", "127.0.0.1", silent),
+            ("lab", "claude", "127.0.0.1", silent),
+            (
+                "live",
+                "codex",
+                "127.0.0.1",
+                live.local_addr().unwrap().port(),
+            ),
+        ],
+    );
+    let report = preflight(&fx, &named("launch"), PreflightMode::Launch).await;
+    for runner in ["builder", "codex", "lab"] {
+        let refused = refused_on(&fx, runner).await;
+        assert!(refused.is_some(), "{runner} starts");
+        assert_eq!(blocked_at(&report, runner), refused);
+    }
+    assert_eq!(blocked_at(&report, "live"), None);
+    assert_eq!(refused_on(&fx, "live").await, None);
+}
+
+/// `localhost` is two addresses. One step can find that nothing answers at the first and another
+/// step at the second, and then a choice that dials both cannot launch. While only one is known to
+/// be silent the other may answer, so the choice stays free.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/launch_check.rs`
+#[tokio::test]
+async fn a_choice_that_dials_two_addresses_is_blocked_once_both_are_silent() {
+    let fx = launchable_fixture();
+    let silent = silent_port();
+    bind_runners(
+        &fx,
+        &[
+            ("builder", "claude", "127.0.0.1", silent),
+            ("second", "claude", "[::1]", silent),
+            ("both", "codex", "localhost", silent),
+        ],
+    );
+    let post = "  post:\n    kind: agent\n    runner: second\n    after: [work]\n    prompt: Post the summary\n    outputs:\n      summary: text\n";
+    write(
+        &fx,
+        "repo/.yunta/workflows/post.yaml",
+        &format!("{LAUNCH_WORKFLOW}{post}"),
+    );
+    let one = preflight(&fx, &named("launch"), PreflightMode::Launch).await;
+    assert_eq!(blocked_at(&one, "both"), None);
+    let two = preflight(&fx, &named("post"), PreflightMode::Launch).await;
+    let refused = refused_on(&fx, "both").await;
+    assert!(refused.is_some(), "both starts");
+    assert_eq!(blocked_at(&two, "both"), refused);
+}
+
+/// A gateway URL a host file prints is read only for the providers a run uses, and what stops one
+/// of them stops the other names of its profile.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/launch_check.rs`
+#[tokio::test]
+async fn a_silent_gateway_a_host_file_prints_blocks_every_name_of_its_provider() {
+    let fx = launchable_fixture();
+    let printed = fx.tmp.path().join("gateway-url");
+    std::fs::write(&printed, format!("http://127.0.0.1:{}", silent_port())).unwrap();
+    let corp = format!(
+        "version: 1\nproviders:\n  claude-corp:\n    cli: claude\n    gateway:\n      file: \"{}\"\n      access: private\n",
+        printed.display()
+    );
+    write(&fx, ORG_CONFIG_PATH, &corp);
+    let named_so = format!("{PROJECT_CONFIG}  corp: {{ provider: claude-corp }}\n");
+    write(&fx, PROJECT_CONFIG_PATH, &named_so);
+    let report = preflight(&fx, &named("launch"), PreflightMode::Launch).await;
+    let refused = refused_on(&fx, "corp").await;
+    assert!(refused.is_some(), "corp starts");
+    assert_eq!(blocked_at(&report, "corp"), refused);
+}
+
+/// Declares each `(runner, cli, host, port)`: a runner of its own provider, of that CLI, behind a
+/// gateway at that address.
+fn bind_runners(fx: &Fixture, bound: &[(&str, &str, &str, u16)]) {
+    let mut providers = String::from("version: 1\nproviders:\n");
+    let mut runners = String::from("version: 1\nrunners:\n");
+    for (runner, cli, host, port) in bound {
+        providers.push_str(&format!(
+            "  {cli}-{runner}:\n    cli: {cli}\n    gateway:\n      url: \"http://{host}:{port}\"\n      access: private\n"
+        ));
+        runners.push_str(&format!("  {runner}: {{ provider: {cli}-{runner} }}\n"));
+    }
+    write(fx, ORG_CONFIG_PATH, &providers);
+    write(fx, PROJECT_CONFIG_PATH, &runners);
+}
+
+/// What the choice `runner` says against the first step of `report`: a message and its fix.
+fn blocked_at(report: &PreflightReport, runner: &str) -> Option<(String, String)> {
+    let mut choices = report.execution.choices.iter();
+    let choice = choices.find(|choice| choice.name.as_str() == runner);
+    let stop = choice
+        .unwrap()
+        .cannot_launch_in(&report.execution.steps[0])?;
+    Some((stop.message.clone(), stop.fix.clone()))
+}
+
+/// What a start of `launch` with `runner` in its step is refused with, when it is.
+async fn refused_on(fx: &Fixture, runner: &str) -> Option<(String, String)> {
+    let request = RunRequest {
         runners: BTreeMap::from([("work".into(), RunnerName::parse(runner).unwrap())]),
         ..named("launch")
     };
-    let gateways = |report: &PreflightReport| -> Vec<PreflightIssueKind> {
-        report
-            .issues
-            .iter()
-            .map(|issue| issue.kind.clone())
-            .collect()
-    };
-    let silent = |provider: &str| PreflightIssueKind::GatewayUnavailable {
-        provider: provider.to_string(),
-    };
-    let report = preflight(&fx, &named("launch"), PreflightMode::Launch).await;
-    assert_eq!(gateways(&report), [silent("claude-corp")], "{report:#?}");
-    let step = &report.execution.steps[0];
-    let stopped: Vec<_> = (report.execution.choices.iter())
-        .map(|choice| {
-            let stop = choice.cannot_launch_in(step);
-            let says = stop.map(|stop| (stop.message.clone(), stop.fix.clone()));
-            (choice.name.as_str(), says)
-        })
-        .collect();
-    let mut refused = Vec::new();
-    for runner in ["builder", "codex", "lab"] {
-        let report = preflight(&fx, &picking(runner), PreflightMode::Launch).await;
-        let [issue] = report.issues.as_slice() else {
-            panic!("the gateway alone stops {runner}: {report:#?}");
-        };
-        refused.push((runner, Some((issue.message.clone(), issue.fix.clone()))));
-    }
-    refused.push(("live", None));
-    assert_eq!(stopped, refused);
-    assert!(preflight(&fx, &picking("live"), PreflightMode::Launch)
-        .await
-        .ok());
+    let report = preflight(fx, &request, PreflightMode::Launch).await;
+    let mut issues = report.issues.into_iter();
+    let issue = issues.next()?;
+    assert_eq!(issues.next(), None, "the gateway alone stops {runner}");
+    Some((issue.message, issue.fix))
 }
 
 /// Starts `launch` anyway, passes its gate, and returns the issues its launch is refused with,

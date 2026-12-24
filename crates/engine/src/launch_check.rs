@@ -55,12 +55,25 @@ pub struct LaunchCheck<'a> {
     remote: bool,
 }
 
-/// A declared loopback gateway nothing answers at.
+/// A declared gateway on this machine. Not the built-in gateway, which the daemon serves itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnreachableGateway {
+pub struct LoopbackGateway {
     pub origin: String,
-    /// Every address it was dialed at.
-    targets: Vec<SocketAddr>,
+    /// Every address it is dialed at.
+    pub targets: Vec<SocketAddr>,
+}
+
+impl LoopbackGateway {
+    fn of(gateway: Option<&ResolvedProviderGateway>) -> Option<Self> {
+        let Some(gateway @ ResolvedProviderGateway::Declared { url, .. }) = gateway else {
+            return None;
+        };
+        let targets = gateway.endpoint().loopback_targets;
+        (!targets.is_empty()).then(|| Self {
+            origin: url.origin.clone(),
+            targets,
+        })
+    }
 }
 
 impl<'a> LaunchCheck<'a> {
@@ -227,7 +240,7 @@ impl<'a> LaunchCheck<'a> {
         &self,
         provider: &ProviderId,
         loads: LoadsPolicy,
-    ) -> Result<Option<UnreachableGateway>, Vec<ProviderIssue>> {
+    ) -> Result<Option<LoopbackGateway>, Vec<ProviderIssue>> {
         let Some(request) = self.request(provider, loads) else {
             return Ok(None);
         };
@@ -239,43 +252,28 @@ impl<'a> LaunchCheck<'a> {
         };
         let gateway_url = read_gateway_source(source.as_ref(), request.host_paths).await;
         let resolved = resolve_provider(&request, gateway_url)?;
-        let Some(gateway @ ResolvedProviderGateway::Declared { url, .. }) = &resolved.gateway
-        else {
+        let Some(gateway) = LoopbackGateway::of(resolved.gateway.as_ref()) else {
             return Ok(None);
         };
-        let targets = gateway.endpoint().loopback_targets;
-        if targets.is_empty() {
-            return Ok(None);
-        }
         let timeout = Duration::from_millis(PREFLIGHT_LOOPBACK_PROBE_TIMEOUT_MS);
-        for target in &targets {
+        for target in &gateway.targets {
             let dial = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(*target));
             if matches!(dial.await, Ok(Ok(_))) {
                 return Ok(None);
             }
         }
-        Ok(Some(UnreachableGateway {
-            origin: url.origin.clone(),
-            targets,
-        }))
+        Ok(Some(gateway))
     }
 
-    /// Whether a session of `provider` under `loads` would dial no address but the ones nothing
-    /// answered at for `gateway`: one local gateway can serve several providers. A URL a host
-    /// source prints is not read for this answer.
+    /// The declared loopback gateway a session of `provider` under `loads` would dial, undialed.
+    /// `None` also for one whose URL a host source prints, which is not read for this answer.
     #[must_use]
-    pub fn dials(
+    pub fn loopback_gateway(
         &self,
         provider: &ProviderId,
         loads: LoadsPolicy,
-        gateway: &UnreachableGateway,
-    ) -> bool {
-        let network = self.resolved_network(provider, loads);
-        let Some(own) = network.and_then(|network| network.gateway) else {
-            return false;
-        };
-        let targets = own.endpoint().loopback_targets;
-        !targets.is_empty() && targets.iter().all(|at| gateway.targets.contains(at))
+    ) -> Option<LoopbackGateway> {
+        LoopbackGateway::of(self.resolved_network(provider, loads)?.gateway.as_ref())
     }
 }
 
