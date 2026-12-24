@@ -38,6 +38,7 @@ const DELETED_WITH_RUN: &[&str] = &[
     "runs",
     "run_snapshots",
     "run_voice",
+    "side_chat",
     "decisions",
     "decision_runs",
     "run_open_findings",
@@ -455,6 +456,11 @@ impl SqliteStore {
                 continue;
             };
             crate::traits::check_deletable(run_id, &status, allow_stopped)?;
+            tx.prepare_cached(
+                "DELETE FROM gateway_run_usage
+                 WHERE run_id IN (SELECT ledger FROM side_chat WHERE run_id = ?1)",
+            )?
+            .execute([rid])?;
             for table in DELETED_WITH_RUN {
                 tx.prepare_cached(&format!("DELETE FROM {table} WHERE run_id = ?1"))?
                     .execute([rid])?;

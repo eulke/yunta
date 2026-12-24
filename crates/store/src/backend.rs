@@ -1406,6 +1406,63 @@ impl ControlStore {
         dispatch_store!(self, voice_before(run, session, before, limit))
     }
 
+    pub fn open_side_exchange(
+        &self,
+        question: &crate::side_chat::SideQuestion,
+    ) -> Result<crate::side_chat::SideChatOpening, StoreError> {
+        dispatch_store!(self, open_side_exchange(question))
+    }
+
+    pub fn write_side_exchange(
+        &self,
+        chat: &crate::side_chat::SideChatKey,
+        id: u64,
+        body: &str,
+        open: bool,
+        lost_before: Timestamp,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(self, write_side_exchange(chat, id, body, open, lost_before))
+    }
+
+    pub fn charge_side_exchange(
+        &self,
+        chat: &crate::side_chat::SideChatKey,
+        id: u64,
+        charge: crate::side_chat::SideChatCharge,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(self, charge_side_exchange(chat, id, charge))
+    }
+
+    pub fn side_exchanges(
+        &self,
+        chat: &crate::side_chat::SideChatKey,
+    ) -> Result<Vec<crate::side_chat::SideChatRecord>, StoreError> {
+        dispatch_store!(self, side_exchanges(chat))
+    }
+
+    pub fn open_side_chats(
+        &self,
+        run: &RunId,
+    ) -> Result<Vec<crate::side_chat::SideChatKey>, StoreError> {
+        dispatch_store!(self, open_side_chats(run))
+    }
+
+    pub fn side_chat_charges(
+        &self,
+        person: &str,
+        day_start: Timestamp,
+    ) -> Result<Vec<(Timestamp, u64)>, StoreError> {
+        dispatch_store!(self, side_chat_charges(person, day_start))
+    }
+
+    pub fn side_ledger_is_open(
+        &self,
+        ledger: &RunId,
+        lost_before: Timestamp,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(self, side_ledger_is_open(ledger, lost_before))
+    }
+
     pub fn upsert_web_sessions(
         &self,
         rows: &[crate::server_state::PersistedWebSessionRow],

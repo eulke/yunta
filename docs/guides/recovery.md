@@ -58,7 +58,7 @@ yunta migrate --postgres-url "$YUNTA_POSTGRES_URL" --apply
 
 ## Rebuild projections from the event log
 
-If a crash interrupts writes, rebuild derived tables (`runs`, `run_snapshots`, `decisions`, and run `object_refs`) deterministically from the immutable event log. What agents said is a record of its own: a rebuild leaves it as it is, and a backup holds it.
+If a crash interrupts writes, rebuild derived tables (`runs`, `run_snapshots`, `decisions`, and run `object_refs`) deterministically from the immutable event log. What agents said and what people asked about a run are records of their own: a rebuild leaves them as they are, and a backup holds them.
 
 ```sh
 yunta doctor --rebuild
@@ -165,6 +165,8 @@ yunta restore /path/to/backup.tar.gz
 
 > [!WARNING]
 > Always stop the daemon before running `yunta restore`. Restore acquires exclusive socket and database locks, validates every SHA-256 checksum and `PRAGMA integrity_check` inside a private staging directory (rejecting path traversal, symlinks, and unlisted entries), cleans stale `-wal`/`-shm` sidecars, and atomically swaps `yunta.db`, `signing.key`, and `objects/`.
+
+A backup also holds what each person asked in the side chat of a run and what they were told. No method of the daemon shows one person's questions to another, but whoever can open the backup can read them.
 
 Export a redacted diagnostic bundle for bug reports or incident triage:
 

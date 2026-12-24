@@ -1993,3 +1993,189 @@ fn postgres_voice_is_kept_beside_the_log_and_goes_with_its_run() {
         .unwrap()
     });
 }
+
+/// What two people ask about two runs, over one store that is opened again and again.
+///
+/// One question of a person is open in a run at a time, and one lost to its daemon gives way to
+/// the next. An exchange is written only while it is open and in its time. Its reservation
+/// counts against the person's day until its cost takes its place. The words go with the run,
+/// with what the gateway counted under their id; the charge stays until its day is over.
+fn kept_side_chats(open: impl Fn() -> yunta_store::backend::ControlStore) {
+    use yunta_store::side_chat::{
+        SideChatCharge, SideChatKey, SideChatLimits, SideChatOpening, SideQuestion,
+    };
+
+    /// 2 minutes: how long this test lets a question stay open.
+    const TURN_MS: i64 = 120_000;
+    /// 24 hours: the day of this test.
+    const DAY_MS: i64 = 86_400_000;
+    let start = 1_700_000_000_000_i64;
+    let first = RunId::example();
+    let second = RunId::parse("01J00000000000000000000021").unwrap();
+    let ledger = |n: u32| RunId::parse(format!("01J000000000000000000001{n:02}")).unwrap();
+    let chat = |run: &RunId, person: &str| SideChatKey {
+        run: run.clone(),
+        person: person.to_string(),
+    };
+    let lost_before = |at: i64| Timestamp::from_millis(at - TURN_MS);
+    let ask = |chat: &SideChatKey, at: i64, n: u32, ceiling: Option<u64>| {
+        open()
+            .open_side_exchange(&SideQuestion {
+                chat: chat.clone(),
+                at: Timestamp::from_millis(at),
+                body: format!("question {n}"),
+                ledger: ledger(n),
+                reserved: 60,
+                limits: SideChatLimits {
+                    lost_before: lost_before(at),
+                    day_start: Timestamp::from_millis(at - DAY_MS),
+                    day_ceiling: ceiling,
+                },
+            })
+            .unwrap()
+    };
+    let ana = chat(&first, "ana");
+    let ben = chat(&first, "ben");
+    let ana_elsewhere = chat(&second, "ana");
+
+    assert_eq!(ask(&ana, start, 1, None), SideChatOpening::RunGone);
+    open().append(&run_created_event(&first)).unwrap();
+    open().append(&run_created_event(&second)).unwrap();
+
+    assert_eq!(ask(&ana, start, 1, None), SideChatOpening::Opened(1));
+    assert_eq!(ask(&ana, start + 1, 2, None), SideChatOpening::Busy);
+    assert_eq!(ask(&ben, start + 1, 2, None), SideChatOpening::Opened(1));
+    assert_eq!(
+        open().open_side_chats(&first).unwrap(),
+        [ana.clone(), ben.clone()]
+    );
+    for (n, live) in [(1, true), (2, true), (3, false)] {
+        let at = lost_before(start + 2);
+        assert_eq!(open().side_ledger_is_open(&ledger(n), at).unwrap(), live);
+    }
+
+    // The reservation of the open question takes the room the second one needs.
+    assert_eq!(
+        ask(&ana_elsewhere, start + 2, 4, Some(119)),
+        SideChatOpening::OverCeiling
+    );
+    let cost = SideChatCharge {
+        weighted_tokens: 40,
+        cost_usd: Some(0.25),
+    };
+    open().charge_side_exchange(&ana, 1, cost).unwrap();
+    assert_eq!(
+        ask(&ana_elsewhere, start + 2, 4, Some(119)),
+        SideChatOpening::Opened(1)
+    );
+    assert_eq!(
+        open()
+            .side_chat_charges("ana", Timestamp::from_millis(start))
+            .unwrap(),
+        [
+            (Timestamp::from_millis(start), 40),
+            (Timestamp::from_millis(start + 2), 60),
+        ]
+    );
+
+    let write = |chat: &SideChatKey, id, body: &str, still, at| {
+        open()
+            .write_side_exchange(chat, id, body, still, lost_before(at))
+            .unwrap()
+    };
+    assert!(write(&ana, 1, "half", true, start + 3));
+    assert!(write(&ana, 1, "whole", false, start + 4));
+    assert!(!write(&ana, 1, "late", false, start + 5), "it had ended");
+    assert!(
+        !write(&ben, 1, "late", false, start + 1 + TURN_MS + 1),
+        "out of time"
+    );
+    assert!(!write(&ben, 7, "none", true, start + 5), "nobody asked it");
+    let kept = open().side_exchanges(&ana).unwrap();
+    let [first_of_ana] = <[_; 1]>::try_from(kept).unwrap();
+    assert_eq!((first_of_ana.id, first_of_ana.open), (1, false));
+    assert_eq!(
+        (first_of_ana.body.as_str(), first_of_ana.charge),
+        ("whole", cost)
+    );
+
+    // The question of a daemon that died stops nobody, and keeps what it reserved.
+    let later = start + 1 + TURN_MS + 1;
+    assert_eq!(ask(&ben, later, 5, None), SideChatOpening::Opened(2));
+    let kept = open().side_exchanges(&ben).unwrap();
+    let [lost, asked_again] = <[_; 2]>::try_from(kept).unwrap();
+    assert_eq!((lost.open, asked_again.open), (false, true));
+    assert_eq!(lost.body, "question 2");
+    assert_eq!(lost.charge.weighted_tokens, 60);
+
+    let store = open();
+    store
+        .add_gateway_run_usage(ledger(1).as_str(), 500, start, Some(1_000))
+        .unwrap();
+    store.rebuild_projections().unwrap();
+    assert_eq!(
+        store.side_exchanges(&ana).unwrap().len(),
+        1,
+        "no event holds it"
+    );
+    store
+        .append_next_batch(
+            &first,
+            Timestamp::from_millis(start + 100),
+            vec![(Actor::engine(), EventBody::RunClosed)],
+        )
+        .unwrap();
+    store
+        .delete_runs_records_with_public_event(std::slice::from_ref(&first), false, None)
+        .unwrap();
+    drop(store);
+    for person in [&ana, &ben] {
+        assert_eq!(open().side_exchanges(person).unwrap(), []);
+    }
+    assert_eq!(open().side_exchanges(&ana_elsewhere).unwrap().len(), 1);
+    assert_eq!(open().get_gateway_run_usage(ledger(1).as_str()).unwrap(), 0);
+    assert!(!write(&ben, 2, "outlives its run", false, later));
+    let since = Timestamp::from_millis(start);
+    assert_eq!(open().side_chat_charges("ana", since).unwrap().len(), 2);
+
+    // A day later the charge of the run that is gone counts for nobody, and is dropped. The one
+    // of a run that is still here stays with its exchange.
+    let next_day = start + DAY_MS + 3;
+    assert_eq!(
+        ask(&ana_elsewhere, next_day, 6, None),
+        SideChatOpening::Opened(2)
+    );
+    assert_eq!(
+        open().side_chat_charges("ana", since).unwrap(),
+        [
+            (Timestamp::from_millis(start + 2), 60),
+            (Timestamp::from_millis(next_day), 60),
+        ]
+    );
+}
+
+/// Reached by: `crates/store/src/sqlite.rs`, `crates/store/src/migrations.rs`
+#[test]
+fn sqlite_side_chats_are_paid_from_the_day_and_go_with_their_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    kept_side_chats(|| {
+        yunta_store::backend::ControlStore::open_sqlite(tmp.path().join("side.db")).unwrap()
+    });
+}
+
+/// Reached by: `crates/store/src/postgres/mod.rs`, `crates/store/src/migrations.rs`
+#[test]
+fn postgres_side_chats_are_paid_from_the_day_and_go_with_their_run() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let schema = unique_test_schema("side");
+    kept_side_chats(|| {
+        yunta_store::backend::ControlStore::connect_postgres(PostgresConfig {
+            dsn: dsn.clone(),
+            schema: schema.clone(),
+            ..PostgresConfig::default()
+        })
+        .unwrap()
+    });
+}

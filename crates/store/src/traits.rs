@@ -428,6 +428,10 @@ pub(crate) fn assert_every_table_of_a_run_is_deleted(with_run_id: &[String], del
             "says that a schedule fired at its hour; the deletion clears the run it names",
         ),
         (
+            "side_chat_spending",
+            "what a person was charged for asking, which counts in their day after the run is gone",
+        ),
+        (
             "tracked_prs",
             "follows a pull request, which goes on in the forge without its run",
         ),

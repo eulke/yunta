@@ -13,6 +13,7 @@
 //! - `webhooks_schedules`: PostgreSQL cron schedules, overlap queues, webhooks, and outbox delivery retries.
 //! - `learning_metrics`: PostgreSQL learning signals/proposals, flaky tests, and aggregate metrics summaries.
 //! - `merge_initiatives`: PostgreSQL merge queue, tracked pull requests, and multi-repository initiatives.
+//! - `side_chat`: PostgreSQL persistence for what people asked about a run on the side.
 //! - `voice`: PostgreSQL persistence for what the agents of a run said and did.
 
 pub mod leader;
@@ -21,6 +22,7 @@ pub mod merge_initiatives;
 pub mod migrations;
 pub mod pubsub;
 pub mod server_state;
+pub mod side_chat;
 pub mod tokens_audit;
 pub mod voice;
 pub mod webhooks_schedules;
@@ -87,6 +89,7 @@ const DELETED_WITH_RUN: &[&str] = &[
     "runs",
     "run_snapshots",
     "run_voice",
+    "side_chat",
     "decisions",
     "decision_runs",
     "run_starters",
@@ -660,6 +663,13 @@ impl PostgresStore {
                     continue;
                 };
                 crate::traits::check_deletable(run_id, row.get(0), allow_stopped)?;
+                tx.execute(
+                    "DELETE FROM gateway_run_usage
+                     WHERE run_id IN (SELECT ledger FROM side_chat WHERE run_id = $1)",
+                    &[&rid],
+                )
+                .await
+                .map_err(pg_err)?;
                 for table in DELETED_WITH_RUN {
                     tx.execute(
                         &format!("DELETE FROM {table} WHERE run_id = $1"),

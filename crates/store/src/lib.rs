@@ -13,6 +13,7 @@
 //! - `sqlite`: WAL-mode [`sqlite::SqliteStore`] updating derived tables transactionally and rebuilding projections from the log.
 //! - `server_state`: Durable SQLite persistence for tokens, audit, projects, schedules, webhooks/outbox, run starters, policy bundles, spend buckets, and run snapshots.
 //! - `voice`: What the agents of a run said and did, one [`voice::VoiceRecord`] per stretch of prose or tool call. No event holds it.
+//! - `side_chat`: What each person asked about a run on the side, and what answering cost. No event holds it.
 //! - `postgres`: Real PostgreSQL Control Store ([`postgres::PostgresStore`], migrations, `pg_try_advisory_lock` leader election, and `LISTEN`/`NOTIFY` pub/sub).
 
 pub mod backend;
@@ -22,6 +23,7 @@ pub mod migrations;
 pub mod postgres;
 pub mod s3;
 pub mod server_state;
+pub mod side_chat;
 pub mod sqlite;
 pub mod traits;
 pub mod voice;

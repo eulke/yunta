@@ -27,7 +27,7 @@ pub(crate) const PRE_MIGRATE_BACKUP_MODE: u32 = 0o600;
 const PRIVATE_BACKUP_DIR_MODE: u32 = 0o700;
 
 /// Current SQLite schema version supported by this build.
-pub const SCHEMA_VERSION: u32 = 12;
+pub const SCHEMA_VERSION: u32 = 13;
 
 /// Current derived-projection format version stored in `meta.projection_version`. Two, because
 /// a stored run snapshot keys its grants by cap and node, and a snapshot that keyed them by cap
@@ -578,6 +578,33 @@ pub(crate) const RUN_VOICE_SQL: &str = "CREATE TABLE IF NOT EXISTS run_voice (
     PRIMARY KEY (run_id, session_id, first_seq)
 );";
 
+pub(crate) const SIDE_CHAT_SQL: &str = "CREATE TABLE IF NOT EXISTS side_chat (
+    run_id TEXT NOT NULL,
+    person TEXT NOT NULL,
+    id BIGINT NOT NULL,
+    at BIGINT NOT NULL,
+    open BOOLEAN NOT NULL,
+    body TEXT NOT NULL,
+    ledger TEXT NOT NULL,
+    PRIMARY KEY (run_id, person, id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_side_chat_open
+    ON side_chat(run_id, person) WHERE open;
+
+CREATE TABLE IF NOT EXISTS side_chat_spending (
+    run_id TEXT NOT NULL,
+    person TEXT NOT NULL,
+    id BIGINT NOT NULL,
+    at BIGINT NOT NULL,
+    weighted_tokens BIGINT NOT NULL,
+    cost_usd DOUBLE PRECISION,
+    PRIMARY KEY (run_id, person, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_side_chat_spending_day
+    ON side_chat_spending(person, at);";
+
 const MIGRATION_SQL_PARTS: &[&[&str]] = &[
     &[MIGRATION_1_SQL],
     &[MIGRATION_2_SQL],
@@ -605,6 +632,7 @@ const MIGRATION_SQL_PARTS: &[&[&str]] = &[
     &[MIGRATION_10_SQL],
     &[WORKSPACE_EVENTS_SQL],
     &[RUN_VOICE_SQL],
+    &[SIDE_CHAT_SQL],
 ];
 
 /// Returns the ordered forward-only SQLite [`Migrations`] bundle.
@@ -626,6 +654,7 @@ pub fn sqlite_migrations() -> Migrations<'static> {
         M::up_with_hook("", add_gateway_reservation_column),
         M::up(WORKSPACE_EVENTS_SQL),
         M::up(RUN_VOICE_SQL),
+        M::up(SIDE_CHAT_SQL),
     ])
 }
 
@@ -2023,6 +2052,7 @@ mod tests {
             "a7bd28bda48db47b49bf276ca18d66a05a68561ab2b77a1682b731a73f1a553f",
             "668d719194f81f67ed317403eeed9a6a61d1657829a4e8ffea663fb9f228a7c1",
             "251ae1c27cfd9c7f2ef4ffec16c6dca8f71c8393e515e07831e7314e601ad567",
+            "8e1f4206a6b735c7104ebc2a71d11fee702187d356e60526e0a446b7ee4cc7ec",
         ];
         assert_eq!(MIGRATION_SQL_PARTS.len(), expected.len());
         assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());
