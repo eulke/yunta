@@ -2301,6 +2301,8 @@ impl DaemonConnection {
                             json!(DecisionGetParams {
                                 run_id,
                                 decision_id,
+                                text: None,
+                                notes: Vec::new(),
                             }),
                         )
                         .await?;
@@ -2904,6 +2906,7 @@ impl DaemonConnection {
                                     option,
                                     text,
                                     answers,
+                                    notes: Vec::new(),
                                     delegated_actor: None,
                                     expected_revision,
                                 }

@@ -1,16 +1,178 @@
 //! Person notes on gate decisions: passage validation, line extraction,
 //! routing to owed visits or tasks, round-over-round diffing, and answer enforcement.
+//!
+//! The text of an answer that sends work back is a note too, on the whole decision
+//! ([`Part::Decision`]). It is read from the recorded answer by `DecisionNotes`, never recorded
+//! a second time, so the answer and what the agent is told cannot differ.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use yunta_domain::document::{split_lines, Part, Passage, TasksDocument};
-use yunta_domain::event::NoteKey;
-use yunta_domain::id::{NodePath, SessionId, TaskId};
+use yunta_domain::event::{DecisionKind, DecisionOption, Event, EventBody, NoteKey};
+use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, SessionId, TaskId};
 use yunta_domain::workflow::{NodeKind, Workflow};
 use yunta_protocol::error::ProtocolError;
+use yunta_protocol::methods::PartNote;
 use yunta_protocol::views::{NoteAnswerView, NoteDestination, NoteState, PartDiffState};
 
 pub use yunta_workspace::diff::parse_unified_diff_lines;
+
+/// What a person is about to answer a decision with, for the view to say where each piece goes.
+#[derive(Debug, Clone, Default)]
+pub struct AnswerDraft {
+    pub text: Option<String>,
+    pub notes: Vec<PartNote>,
+}
+
+impl AnswerDraft {
+    /// The parts the draft speaks about, the whole decision first.
+    pub(crate) fn parts(&self) -> impl Iterator<Item = (Part, Option<Passage>)> + '_ {
+        let text = self.text.as_deref().is_some_and(|t| !t.trim().is_empty());
+        text.then_some((Part::Decision, None)).into_iter().chain(
+            self.notes
+                .iter()
+                .filter(|note| kept_text(note).is_some())
+                .map(|note| (note.part.clone(), note.passage)),
+        )
+    }
+}
+
+/// The text a note keeps. A note with nothing written takes back the one on the same part.
+pub(crate) fn kept_text(note: &PartNote) -> Option<&str> {
+    (!note.text.trim().is_empty()).then_some(note.text.as_str())
+}
+
+/// A decision as it opened, with what decides which step an answer to it sends back to work.
+struct OpenedDecision {
+    kind: DecisionKind,
+    node: NodePath,
+    /// The step's last visit failed. A delivery judged again opens a failure decision on a step
+    /// that finished, and an answer to that one visits no step.
+    visit_failed: bool,
+    menu: Vec<DecisionOption>,
+}
+
+impl OpenedDecision {
+    fn sent_back(&self, option: &OptionId) -> Option<&NodePath> {
+        let chosen = self.menu.iter().find(|entry| &entry.id == option);
+        if let Some(target) = chosen.and_then(|entry| entry.to.as_ref()) {
+            return Some(target);
+        }
+        // `rebind` swaps the runner of the failed step, then visits it as `retry` does.
+        let visits_again = self.kind == DecisionKind::Failure
+            && self.visit_failed
+            && matches!(option.as_str(), "retry" | "rebind");
+        visits_again.then_some(&self.node)
+    }
+}
+
+/// What people wrote on the decisions of a run, read from its events: the notes on the parts a
+/// decision shows, and the text of each answer that sends work back.
+#[derive(Default)]
+pub(crate) struct DecisionNotes {
+    opened: BTreeMap<DecisionId, OpenedDecision>,
+    notes: BTreeMap<DecisionId, BTreeMap<NoteKey, Digest>>,
+}
+
+impl DecisionNotes {
+    pub(crate) fn read(events: &[Event]) -> Self {
+        let mut read = Self::default();
+        let mut failed: BTreeSet<&NodePath> = BTreeSet::new();
+        for event in events {
+            match &event.body {
+                EventBody::NodeFailed { node, .. } => {
+                    failed.insert(node);
+                }
+                EventBody::NodeStarted { node, .. } | EventBody::NodeFinished { node, .. } => {
+                    failed.remove(node);
+                }
+                EventBody::DecisionOpened {
+                    decision,
+                    decision_kind,
+                    node,
+                    menu,
+                    ..
+                } => {
+                    read.opened.insert(
+                        decision.clone(),
+                        OpenedDecision {
+                            kind: *decision_kind,
+                            node: node.clone(),
+                            visit_failed: failed.contains(node),
+                            menu: menu.clone(),
+                        },
+                    );
+                }
+                EventBody::DecisionNoted {
+                    decision,
+                    part,
+                    passage,
+                    text,
+                } => {
+                    let key = NoteKey {
+                        decision: decision.clone(),
+                        part: part.clone(),
+                        passage: *passage,
+                        author: event.actor.id.clone(),
+                    };
+                    let on_decision = read.notes.entry(decision.clone()).or_default();
+                    match text {
+                        Some(digest) => on_decision.insert(key, digest.clone()),
+                        None => on_decision.remove(&key),
+                    };
+                }
+                EventBody::DecisionResolved {
+                    decision,
+                    option,
+                    text: Some(digest),
+                    ..
+                } if read.sent_back(decision, option).is_some() => {
+                    read.notes.entry(decision.clone()).or_default().insert(
+                        NoteKey {
+                            decision: decision.clone(),
+                            part: Part::Decision,
+                            passage: None,
+                            author: event.actor.id.clone(),
+                        },
+                        digest.clone(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        read
+    }
+
+    /// The notes on `decision`, the one on the whole decision first.
+    pub(crate) fn on(&self, decision: &DecisionId) -> Option<&BTreeMap<NoteKey, Digest>> {
+        self.notes.get(decision)
+    }
+
+    /// Whether `author` left on `decision` what `notes` say, the last one on a part counting.
+    pub(crate) fn holds(&self, decision: &DecisionId, notes: &[PartNote], author: &str) -> bool {
+        let said: BTreeMap<NoteKey, Option<Digest>> = notes
+            .iter()
+            .map(|note| {
+                let key = NoteKey {
+                    decision: decision.clone(),
+                    part: note.part.clone(),
+                    passage: note.passage,
+                    author: author.to_string(),
+                };
+                (key, kept_text(note).map(|t| Digest::of_bytes(t.as_bytes())))
+            })
+            .collect();
+        said.iter().all(|(key, digest)| {
+            self.on(decision).and_then(|kept| kept.get(key)) == digest.as_ref()
+        })
+    }
+
+    /// The step `option` of `decision` sends back to work, if any. The text of that answer goes to
+    /// the agents of that step.
+    pub(crate) fn sent_back(&self, decision: &DecisionId, option: &OptionId) -> Option<&NodePath> {
+        self.opened.get(decision)?.sent_back(option)
+    }
+}
 
 /// Resolves the numbered lines or items of `part` from `plan`, `proof_files`, and `diff_files`.
 pub fn part_lines(
@@ -176,6 +338,10 @@ pub(crate) fn validate_part_exists_with_task_proofs(
     shown_count: Option<usize>,
 ) -> Result<(), ProtocolError> {
     match part {
+        Part::Decision => Err(ProtocolError::invalid(
+            "note_on_whole_decision",
+            "write what you say about the whole decision as the text of your answer; a note is on one part of what it shows",
+        )),
         Part::Plan | Part::OutOfScope | Part::Risks | Part::Choices | Part::Findings => Ok(()),
         Part::Finding { id } => {
             if let Some(ids) = finding_ids {
@@ -576,8 +742,8 @@ pub(crate) fn trace_exported_output_producer(
     ExportProducerTrace::ExternalOrUnresolved
 }
 
-/// Computes where one note goes under a decision option (`option_to` = `Some(X)` for `to: X`,
-/// `None` for a continuing option without `to`), matching the four-row routing table.
+/// Computes where one note goes under a decision option (`option_to` is the step that option
+/// sends back to work, `None` for one that continues), matching the four-row routing table.
 pub fn route_note_for_option(
     part: &Part,
     passage: Option<Passage>,
@@ -592,23 +758,19 @@ pub fn route_note_for_option(
     if let Some(target_path) = option_to {
         // Rows 1 & 2: Explicit revision route shared with `collect_carried_notes`.
         let effective_target = explicit_revision_target(part, target_path, spec_writer_node);
-        let is_cmd = workflow
+        let reaches_no_agent = workflow
             .nodes
             .get(&effective_target.leaf())
-            .is_some_and(|n| matches!(n.kind, NodeKind::Command(_)));
+            .is_some_and(|n| !n.runs_session() && !matches!(n.kind, NodeKind::Call(_)));
         return NoteDestination {
             part: part.clone(),
             passage,
-            target_kind: if is_cmd {
+            target_kind: if reaches_no_agent {
                 "no_session".to_string()
             } else {
                 "node".to_string()
             },
-            target_name: if is_cmd {
-                None
-            } else {
-                Some(effective_target.to_string())
-            },
+            target_name: (!reaches_no_agent).then(|| effective_target.to_string()),
             builder_cannot_edit_proof: false,
         };
     }

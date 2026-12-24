@@ -454,6 +454,19 @@
       "description": "Closed set of addressable parts of a document or gate `shows` item.",
       "oneOf": [
         {
+          "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
+          "properties": {
+            "kind": {
+              "const": "decision",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "kind": {
               "const": "plan",

@@ -3136,8 +3136,12 @@ impl Dispatcher {
                     &p.run_id,
                     "read decision for run",
                 )?;
+                let draft = yunta_engine::notes::AnswerDraft {
+                    text: p.text,
+                    notes: p.notes,
+                };
                 let mut decision =
-                    eng.get_decision_for_reader(&p.run_id, &p.decision_id, auth.remote)?;
+                    eng.get_decision_for_reader(&p.run_id, &p.decision_id, &draft, auth.remote)?;
                 self.project_handoff_entry_gate_decision(
                     &catalog,
                     auth,
@@ -10171,7 +10175,8 @@ fn decision_for_reader(
     remote: bool,
 ) -> Result<yunta_protocol::views::DecisionView, ProtocolError> {
     if remote {
-        eng.get_decision_for_reader(&view.run, &view.id, true)
+        let nothing_drafted = yunta_engine::notes::AnswerDraft::default();
+        eng.get_decision_for_reader(&view.run, &view.id, &nothing_drafted, true)
     } else {
         Ok(view)
     }

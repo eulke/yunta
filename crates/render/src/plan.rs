@@ -21,8 +21,8 @@ use yunta_protocol::methods::DecisionResolveResult;
 use yunta_protocol::thread::RunPlan;
 use yunta_protocol::views::{
     BaseCriterionView, ConfigDriftView, DecisionMenuEntry, DecisionView, DocumentDelivererView,
-    FindingView, LaunchIssueView, NoteState, NoteView, PartDiffState, RecommendationView,
-    RoundComparisonView, RunnerChangeView,
+    FindingView, LaunchIssueView, NoteDestination, NoteState, NoteView, PartDiffState,
+    RecommendationView, RoundComparisonView, RunnerChangeView,
 };
 
 use crate::blocks::{
@@ -2061,6 +2061,37 @@ pub fn format_missing_required_questions(missing_ids: &[String]) -> String {
     )
 }
 
+/// What a note is on, with the lines it quotes.
+#[must_use]
+pub fn note_anchor(part: &Part, passage: Option<Passage>) -> String {
+    match passage {
+        Some(p) => format!("{part} (lines {}..{})", p.start, p.end),
+        None => part.to_string(),
+    }
+}
+
+/// Where one note goes, or the text of an answer that sends work back, and what the agent there
+/// cannot do about it.
+#[must_use]
+pub fn note_destination_lines(dest: &NoteDestination) -> Vec<String> {
+    let anchor = note_anchor(&dest.part, dest.passage);
+    let target = match (&dest.target_kind[..], dest.target_name.as_deref()) {
+        ("no_session" | "none", _) => "reaches no session".to_string(),
+        (kind, Some(name)) => format!("{kind} `{name}`"),
+        (kind, None) => kind.to_string(),
+    };
+    let mut lines = vec![match dest.part {
+        Part::Decision => format!("Your text -> {target}."),
+        _ => format!("Note {anchor} -> {target}."),
+    }];
+    if dest.builder_cannot_edit_proof {
+        lines.push(format!(
+            "Warning: builder cannot edit proof files for {anchor}; adjust the plan to change proofs."
+        ));
+    }
+    lines
+}
+
 /// Builds the full list of consequence disclosure lines shown in a Plan Review
 /// 2-step confirmation footer so routing, proof restrictions, accepted major
 /// findings, and unopened places stay owned by `yunta-render`.
@@ -2109,23 +2140,7 @@ pub fn format_confirm_consequences_with_answers(
             lines.push(format!("Answered {answered} of {total} {noun}."));
         }
     }
-    for dest in &entry.note_routing {
-        let anchor = match dest.passage {
-            Some(p) => format!("{} (lines {}..{})", dest.part, p.start, p.end),
-            None => dest.part.to_string(),
-        };
-        let target = match (&dest.target_kind[..], dest.target_name.as_deref()) {
-            ("no_session" | "none", _) => "reaches no session".to_string(),
-            (kind, Some(name)) => format!("{kind} `{name}`"),
-            (kind, None) => kind.to_string(),
-        };
-        lines.push(format!("Note {anchor} -> {target}."));
-        if dest.builder_cannot_edit_proof {
-            lines.push(format!(
-                "Warning: builder cannot edit proof files for {anchor}; adjust the plan to change proofs."
-            ));
-        }
-    }
+    lines.extend(entry.note_routing.iter().flat_map(note_destination_lines));
     let open_majors: Vec<&FindingView> = view
         .findings
         .iter()

@@ -205,18 +205,21 @@ nodes:
         let cli_run: Value = serde_json::from_str(&cli_start.stdout).unwrap();
         let cli_run_id = cli_run["id"].as_str().unwrap().to_string();
 
-        let cli_decide = run_cli_with_transport(
+        let cli_note = run_cli_with_transport(
             &argv(&[
                 "--json",
                 "decide",
                 &cli_run_id,
-                "go",
                 "--note",
                 "plan",
                 "Looks sharp",
-                "--text",
-                "Ship it",
             ]),
+            &cli_tx,
+        )
+        .await;
+        assert_eq!(cli_note.exit_code, 0, "{}", cli_note.stderr);
+        let cli_decide = run_cli_with_transport(
+            &argv(&["--json", "decide", &cli_run_id, "go", "--text", "Ship it"]),
             &cli_tx,
         )
         .await;

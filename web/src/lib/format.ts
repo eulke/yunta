@@ -199,6 +199,8 @@ export function formatLinesParam(passage: Passage | null | undefined): string | 
 
 export function formatPartLabel(part: Part): string {
   switch (part.kind) {
+    case "decision":
+      return "The whole decision";
     case "plan":
       return "Plan overview";
     case "task":
@@ -234,6 +236,7 @@ export function formatPartLabel(part: Part): string {
 
 export function partKey(part: Part): string {
   switch (part.kind) {
+    case "decision":
     case "plan":
     case "choices":
     case "out_of_scope":

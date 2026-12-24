@@ -12,7 +12,7 @@ use surco_tokens::Tone;
 use yunta_domain::document::{split_lines, DocumentKind, Part, Passage, QuestionType};
 use yunta_domain::event::{DecisionKind, Event, EventBody, RunStatus, StopReason};
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::Method;
+use yunta_protocol::methods::{Method, PartNote};
 use yunta_protocol::views::{
     DecisionSummaryView, DecisionView, Page, PreflightReport, RunView, VoiceMessage,
 };
@@ -1002,8 +1002,7 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
     }
     // 1. Validate EVERY `--note` address/body and `--answers` file atomically BEFORE any mutation.
     let (note_pairs, _) = args.notes.as_chunks::<2>();
-    let mut parsed_notes: Vec<(Part, Option<Passage>, String)> =
-        Vec::with_capacity(note_pairs.len());
+    let mut notes: Vec<PartNote> = Vec::with_capacity(note_pairs.len());
     for [addr, body] in note_pairs {
         let trimmed = body.trim();
         if trimmed.is_empty() {
@@ -1024,7 +1023,11 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
             Ok(parsed) => parsed,
             Err(err) => return ctx.render_error(&err),
         };
-        parsed_notes.push((part, passage, body.clone()));
+        notes.push(PartNote {
+            part,
+            passage,
+            text: body.clone(),
+        });
     }
 
     let answers: BTreeMap<String, Value> = if let Some(path) = args.answers {
@@ -1111,7 +1114,7 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
     };
 
     if let Some(ref place) = args.mark_opened {
-        if args.option.is_none() && parsed_notes.is_empty() && answers.is_empty() {
+        if args.option.is_none() && notes.is_empty() && answers.is_empty() {
             return ctx
                 .exec(
                     Method::DecisionMarkOpened,
@@ -1139,19 +1142,22 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
     }
 
     let mut canonical_run = args.run.clone();
+    let mut goes_to = String::new();
     // 3. When mutating notes or resolving, fetch DecisionView up front and validate EVERY anchor,
     //    passage bound, answer type, required question, and option BEFORE writing note #1 or bumping reviewRev.
-    if !parsed_notes.is_empty() || args.option.is_some() || !answers.is_empty() {
-        let dec_val = match ctx
-            .invoke(
-                Method::DecisionGet,
-                json!({
-                    "run_id": args.run,
-                    "decision_id": target_decision,
-                }),
-            )
-            .await
-        {
+    if !notes.is_empty() || args.option.is_some() || !answers.is_empty() {
+        // An answer is read back with what it is about to say, so the menu tells where that goes.
+        let shown = if args.option.is_some() {
+            json!({
+                "run_id": args.run,
+                "decision_id": target_decision,
+                "text": args.text,
+                "notes": notes,
+            })
+        } else {
+            json!({ "run_id": args.run, "decision_id": target_decision })
+        };
+        let dec_val = match ctx.invoke(Method::DecisionGet, shown).await {
             Ok(v) => v,
             Err(err) => return ctx.render_error(&err),
         };
@@ -1167,63 +1173,34 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
         };
         canonical_run = dec_view.run.as_str().to_string();
         let allow_server_idempotent_retry =
-            explicit_decision && parsed_notes.is_empty() && args.option.is_some() && !dec_view.open;
+            explicit_decision && args.option.is_some() && !dec_view.open;
         if !allow_server_idempotent_retry {
             if let Err(err) = validate_decide_batch_against_view(
                 &dec_view,
-                &parsed_notes,
+                &notes,
                 args.option.as_deref(),
                 &answers,
             ) {
                 return ctx.render_error(&err);
             }
         }
+        let chosen = dec_view
+            .menu
+            .iter()
+            .find(|entry| dec_view.open && args.option.as_deref() == Some(entry.option.as_str()));
+        for line in chosen
+            .iter()
+            .flat_map(|entry| &entry.note_routing)
+            .flat_map(yunta_render::plan::note_destination_lines)
+        {
+            goes_to.push_str(&line);
+            goes_to.push('\n');
+        }
     }
 
-    let submitted_notes = parsed_notes.clone();
-    let last_decision_val: Option<Value> = if parsed_notes.len() > 1 {
-        let batch: Vec<Value> = parsed_notes
-            .into_iter()
-            .map(|(part, passage, body)| {
-                json!({
-                    "run_id": canonical_run,
-                    "decision_id": target_decision,
-                    "part": part,
-                    "passage": passage,
-                    "text": body,
-                })
-            })
-            .collect();
-        match ctx
-            .invoke(Method::DecisionNote, json!({ "batch": batch }))
-            .await
-        {
-            Ok(val) => Some(val),
-            Err(err) => return ctx.render_error(&err),
-        }
-    } else if let Some((part, passage, body)) = parsed_notes.into_iter().next() {
-        match ctx
-            .invoke(
-                Method::DecisionNote,
-                json!({
-                    "run_id": canonical_run,
-                    "decision_id": target_decision,
-                    "part": part,
-                    "passage": passage,
-                    "text": body,
-                }),
-            )
-            .await
-        {
-            Ok(val) => Some(val),
-            Err(err) => return ctx.render_error(&err),
-        }
-    } else {
-        None
-    };
-
     if let Some(opt) = args.option {
-        let interactive = ctx.stream.stdout_tty && !ctx.flags.json && !ctx.flags.tsv;
+        let human = !ctx.flags.json && !ctx.flags.tsv;
+        let interactive = ctx.stream.stdout_tty && human;
         let mut output = ctx
             .exec(
                 Method::DecisionResolve,
@@ -1233,32 +1210,56 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
                     "option": opt,
                     "text": args.text,
                     "answers": answers,
+                    "notes": notes,
                     "return_after_commit": interactive,
                     "supports_criterion_scopes": true,
                 }),
             )
             .await;
+        if human && output.exit_code == 0 {
+            output.stdout.insert_str(0, &goes_to);
+        }
         if interactive && output.exit_code == 0 {
             output
                 .stdout
                 .insert_str(0, &format!("Decision {target_decision} recorded.\n"));
         }
         output
-    } else if let Some(val) = last_decision_val {
-        if ctx.flags.tsv && !submitted_notes.is_empty() {
+    } else if !notes.is_empty() {
+        let batch: Vec<Value> = notes
+            .iter()
+            .map(|note| {
+                json!({
+                    "run_id": canonical_run,
+                    "decision_id": target_decision,
+                    "part": note.part,
+                    "passage": note.passage,
+                    "text": note.text,
+                })
+            })
+            .collect();
+        let val = match ctx
+            .invoke(Method::DecisionNote, json!({ "batch": batch }))
+            .await
+        {
+            Ok(val) => val,
+            Err(err) => return ctx.render_error(&err),
+        };
+        if ctx.flags.tsv {
             if let Ok(dec) = serde_json::from_value::<DecisionView>(val.clone()) {
                 let mut out = String::new();
-                for (part, passage, body) in &submitted_notes {
-                    let (p_start, p_end) = passage.map_or((String::new(), String::new()), |p| {
-                        (p.start.to_string(), p.end.to_string())
-                    });
+                for note in &notes {
+                    let (p_start, p_end) =
+                        note.passage.map_or((String::new(), String::new()), |p| {
+                            (p.start.to_string(), p.end.to_string())
+                        });
                     out.push_str(&super::tsv_line(&[
                         dec.run.as_str().to_string(),
                         dec.id.as_str().to_string(),
-                        part.to_string(),
+                        note.part.to_string(),
                         p_start,
                         p_end,
-                        body.clone(),
+                        note.text.clone(),
                     ]));
                 }
                 return CliOutput::ok(out);
@@ -1425,7 +1426,7 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
 
 fn validate_decide_batch_against_view(
     dec: &DecisionView,
-    notes: &[(Part, Option<Passage>, String)],
+    notes: &[PartNote],
     option: Option<&str>,
     answers: &BTreeMap<String, Value>,
 ) -> Result<(), ProtocolError> {
@@ -1435,8 +1436,8 @@ fn validate_decide_batch_against_view(
             format!("decision `{}` is already resolved", dec.id.as_str()),
         ));
     }
-    for (part, passage, _) in notes {
-        validate_note_anchor_on_view(dec, part, *passage)?;
+    for note in notes {
+        validate_note_anchor_on_view(dec, &note.part, note.passage)?;
     }
     if let Some(qdoc) = &dec.questions {
         for (qid, val) in answers {
@@ -1534,7 +1535,7 @@ fn validate_note_anchor_on_view(
         ));
     }
     let line_count: Option<usize> = match part {
-        Part::Plan | Part::Choices | Part::Findings | Part::Shown { .. } => None,
+        Part::Decision | Part::Plan | Part::Choices | Part::Findings | Part::Shown { .. } => None,
         Part::Task { task } => {
             let exists = dec
                 .plan
@@ -1935,55 +1936,55 @@ mod tests {
         // the flattened default `view.plan` / `view.proof_files` which hold `beta`) must pass
         // CLI preflight so the server's atomic `decision.note` batch validates them per-slot.
         let notes = vec![
-            (
-                Part::QualifiedShown {
+            PartNote {
+                part: Part::QualifiedShown {
                     index: 1,
                     inner: Box::new(Part::ProofFile {
                         task: TaskId::parse("alpha").unwrap(),
                         path: "tests/alpha.txt".into(),
                     }),
                 },
-                Some(Passage { start: 1, end: 2 }),
-                "revise alpha proof".into(),
-            ),
-            (
-                Part::QualifiedShown {
+                passage: Some(Passage { start: 1, end: 2 }),
+                text: "revise alpha proof".into(),
+            },
+            PartNote {
+                part: Part::QualifiedShown {
                     index: 1,
                     inner: Box::new(Part::Task {
                         task: TaskId::parse("alpha").unwrap(),
                     }),
                 },
-                None,
-                "revise alpha task".into(),
-            ),
+                passage: None,
+                text: "revise alpha task".into(),
+            },
         ];
         validate_decide_batch_against_view(&view, &notes, None, &BTreeMap::new())
             .expect("qualified shown anchors must pass CLI preflight");
 
         // Index 0 must still fail immediately.
-        let bad_index = vec![(
-            Part::QualifiedShown {
+        let bad_index = vec![PartNote {
+            part: Part::QualifiedShown {
                 index: 0,
                 inner: Box::new(Part::Plan),
             },
-            None,
-            "bad".into(),
-        )];
+            passage: None,
+            text: "bad".into(),
+        }];
         let err = validate_decide_batch_against_view(&view, &bad_index, None, &BTreeMap::new())
             .expect_err("index 0 must be rejected");
         assert_eq!(err.rule.as_deref(), Some("unknown_part"));
 
         // Passages on non-passage qualified parts must still fail immediately.
-        let bad_passage = vec![(
-            Part::QualifiedShown {
+        let bad_passage = vec![PartNote {
+            part: Part::QualifiedShown {
                 index: 1,
                 inner: Box::new(Part::Task {
                     task: TaskId::parse("alpha").unwrap(),
                 }),
             },
-            Some(Passage { start: 1, end: 1 }),
-            "bad passage".into(),
-        )];
+            passage: Some(Passage { start: 1, end: 1 }),
+            text: "bad passage".into(),
+        }];
         let err = validate_decide_batch_against_view(&view, &bad_passage, None, &BTreeMap::new())
             .expect_err("passage on qualified task part must be rejected");
         assert_eq!(err.rule.as_deref(), Some("passage_not_accepted"));

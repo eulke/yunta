@@ -543,7 +543,9 @@ export type DecisionDeadline = {
 
 export type DecisionGetParams = {
   decision_id: DecisionId;
+  notes?: Array<PartNote> | undefined;
   run_id: RunId;
+  text?: string | null | undefined;
 };
 
 export type DecisionId = string;
@@ -607,6 +609,7 @@ export type DecisionResolveParams = {
   decision_id: DecisionId;
   delegated_actor?: DelegatedActor | null | undefined;
   expected_revision?: number | null | undefined;
+  notes?: Array<PartNote> | undefined;
   option: OptionId;
   return_after_commit?: boolean | undefined;
   run_id: RunId;
@@ -2264,6 +2267,8 @@ export type PackSummary = {
 };
 
 export type Part = {
+  kind: "decision";
+} | {
   kind: "plan";
 } | {
   kind: "task";
@@ -2309,6 +2314,12 @@ export type Part = {
 };
 
 export type PartDiffState = "new" | "stands" | "changed" | "gone" | "settled";
+
+export type PartNote = {
+  part: Part;
+  passage?: Passage | null | undefined;
+  text: string;
+};
 
 export type Passage = {
   end: number;

@@ -947,6 +947,8 @@ async fn prepare_slack_public_event(
                     &DecisionGetParams {
                         run_id: ev.run_id.clone(),
                         decision_id: dec_id.clone(),
+                        text: None,
+                        notes: Vec::new(),
                     },
                 )
                 .await?;
@@ -2946,6 +2948,8 @@ async fn handle_slack_message_shortcut(
             &DecisionGetParams {
                 run_id: run_id.clone(),
                 decision_id: decision_id.clone(),
+                text: None,
+                notes: Vec::new(),
             },
         )
         .await
@@ -3144,6 +3148,8 @@ async fn open_slack_confirmation_modal(
             &DecisionGetParams {
                 run_id: run_id.clone(),
                 decision_id: decision_id.clone(),
+                text: None,
+                notes: Vec::new(),
             },
         )
         .await
@@ -3372,6 +3378,8 @@ async fn handle_slack_view_submission(
             &DecisionGetParams {
                 run_id: pending.run_id.clone(),
                 decision_id: pending.decision_id.clone(),
+                text: None,
+                notes: Vec::new(),
             },
         )
         .await
@@ -3424,6 +3432,7 @@ async fn handle_slack_view_submission(
         option: pending.option.clone(),
         text: modal_note.or(pending.text.clone()),
         answers: BTreeMap::new(),
+        notes: Vec::new(),
         delegated_actor: Some(delegated),
         expected_revision: Some(pending.review_rev),
     };

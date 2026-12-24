@@ -502,6 +502,8 @@ impl Effect {
             } => to_json(DecisionGetParams {
                 run_id: run_id.clone(),
                 decision_id: decision_id.clone(),
+                text: None,
+                notes: Vec::new(),
             }),
             Self::MarkDecisionOpened {
                 run_id,
@@ -544,6 +546,7 @@ impl Effect {
                     option: option.clone(),
                     text: text.clone(),
                     answers: answers.clone().unwrap_or_default(),
+                    notes: Vec::new(),
                     delegated_actor: None,
                     expected_revision: *expected_revision,
                 },

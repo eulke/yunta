@@ -53,7 +53,7 @@ use yunta_protocol::methods::{
     KnowledgeResolveResult, KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSyncParams,
     KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult, LearningSignalsParams,
     LearningSignalsResult, LearningTriggerParams, LearningTriggerResult, MetricsExportResult,
-    MetricsFlakyResult, PreflightMode, RunDeleteParams, RunDeleteResult, RunGrantParams,
+    MetricsFlakyResult, PartNote, PreflightMode, RunDeleteParams, RunDeleteResult, RunGrantParams,
     RunGrantResult, RunPruneParams, RunPruneResult, RunRequest, RunResumeParams, RunStartParams,
     RunVoiceParams, SessionMessageParams, WorkspacePreviewParams,
 };
@@ -90,10 +90,11 @@ use crate::exec_loop::{
 use crate::knowledge::KnowledgeRegistry;
 use crate::launch_check::LoopbackGateway;
 use crate::merge_queue::QueueJudgment;
+use crate::notes::AnswerDraft;
 use crate::packs::PackManager;
 use crate::projection::{
-    compute_stats, decision_diff_files, load_questions_document_for_decision,
-    project_decision_view, project_run_plan, project_run_view, verify_run_receipt,
+    compute_stats, decision_diff_files, load_questions_document_for_decision, project_run_plan,
+    project_run_view, verify_run_receipt,
 };
 use crate::rag::{RagBroker, RagQueryContext, RagQueryResult};
 use crate::recent::Recent;
@@ -932,6 +933,32 @@ const MAX_WORKER_TRANSITION_RETRIES: usize = 4;
 
 /// Thirty seconds tolerates six missed heartbeats at the default worker cadence.
 pub const DEFAULT_WORKER_HEARTBEAT_TIMEOUT_MS: i64 = 30_000;
+
+/// The one decision a batch of notes is on, and the notes.
+fn notes_on_one_decision(
+    notes: &[DecisionNoteParams],
+) -> Result<(&RunId, &DecisionId, Vec<PartNote>), ProtocolError> {
+    let Some(first) = notes.first() else {
+        return Err(ProtocolError::invalid(
+            "empty_note_batch",
+            "at least one note is required",
+        ));
+    };
+    if notes
+        .iter()
+        .any(|note| note.run_id != first.run_id || note.decision_id != first.decision_id)
+    {
+        return Err(ProtocolError::invalid(
+            "mixed_note_batch",
+            "all notes in an atomic batch must target the same run and decision",
+        ));
+    }
+    Ok((
+        &first.run_id,
+        &first.decision_id,
+        notes.iter().map(DecisionNoteParams::part_note).collect(),
+    ))
+}
 
 fn effective_object_size_limit(cfg: &RunConfig) -> u64 {
     if cfg.limits.object_size.0 == 0 {
@@ -9180,37 +9207,28 @@ impl Engine {
         &self,
         notes: &[DecisionNoteParams],
     ) -> Result<(), ProtocolError> {
-        let Some(first) = notes.first() else {
-            return Err(ProtocolError::invalid(
-                "empty_note_batch",
-                "at least one note is required",
-            ));
-        };
-        for note in notes.iter().skip(1) {
-            if note.run_id != first.run_id || note.decision_id != first.decision_id {
-                return Err(ProtocolError::invalid(
-                    "mixed_note_batch",
-                    "all notes in an atomic batch must target the same run and decision",
-                ));
-            }
-        }
-        let events = self.events_for_run(&first.run_id)?;
-        let mut state = RunState::default();
-        let mut ever_opened = false;
-        for ev in &events {
-            if matches!(
-                &ev.body,
-                EventBody::DecisionOpened { decision, .. } if decision == &first.decision_id
-            ) {
-                ever_opened = true;
-            }
-            state = fold(state, ev);
-        }
+        let (run_id, decision_id, notes) = notes_on_one_decision(notes)?;
+        let events = self.events_for_run(run_id)?;
+        let state = events.iter().fold(RunState::default(), fold);
+        self.check_notes(run_id, decision_id, &events, &state, &notes)
+    }
+
+    /// Checks that a decision takes notes and that each of `notes` is on something it shows.
+    /// Every note a person writes passes here: one kept before answering, one recorded with the
+    /// answer, and one a person is about to answer with.
+    fn check_notes(
+        &self,
+        run_id: &RunId,
+        decision_id: &DecisionId,
+        events: &[Event],
+        state: &RunState,
+        notes: &[PartNote],
+    ) -> Result<(), ProtocolError> {
+        let ever_opened = events.iter().any(|ev| {
+            matches!(&ev.body, EventBody::DecisionOpened { decision, .. } if decision == decision_id)
+        });
         if !ever_opened {
-            return Err(ProtocolError::not_found(
-                "decision",
-                first.decision_id.as_str(),
-            ));
+            return Err(ProtocolError::not_found("decision", decision_id.as_str()));
         }
         if state.status.is_final() {
             return Err(ProtocolError::refused(
@@ -9218,7 +9236,7 @@ impl Engine {
                 "cannot leave a note on a finished or closed run",
             ));
         }
-        let Some(open_dec) = state.open_decisions.get(&first.decision_id) else {
+        let Some(open_dec) = state.open_decisions.get(decision_id) else {
             return Err(ProtocolError::refused(
                 "decision_not_open",
                 "notes are accepted only on open gate decisions",
@@ -9227,74 +9245,99 @@ impl Engine {
         if open_dec.kind != DecisionKind::Gate {
             return Err(ProtocolError::refused(
                 "not_a_gate",
-                "notes are accepted only on `gate` decisions",
+                "notes are accepted only on `gate` decisions; write what you say here as the text of your answer",
             ));
         }
-        let wf = self.workflow_for_node_path(&first.run_id, &events, &open_dec.node);
+        let wf = self.workflow_for_node_path(run_id, events, &open_dec.node);
         if open_dec.node.parent().is_some() && wf.is_none() {
             return Err(ProtocolError::new(
                 ErrorCode::Unavailable,
                 Some("missing_call_workflow"),
                 format!(
-                    "cannot validate notes on child gate `{}` because its recorded sub-workflow definition is unavailable",
+                    "cannot leave notes on child gate `{}` because its recorded sub-workflow definition is unavailable",
                     open_dec.node
                 ),
             ));
         }
-        let mut shown_count: usize = 0;
-        if let Some(w) = &wf {
-            if let Some(n) = w.nodes.get(&open_dec.node.leaf()) {
-                if let NodeKind::Gate(g) = &n.kind {
-                    if g.external.is_some() {
-                        return Err(ProtocolError::refused(
-                            "external_gate_no_notes",
-                            "external gates do not accept notes; comment on the pull request instead",
-                        ));
-                    }
-                    shown_count = g.shows.len();
-                }
-            }
+        let gate =
+            wf.as_ref().and_then(
+                |w| match w.nodes.get(&open_dec.node.leaf()).map(|n| &n.kind) {
+                    Some(NodeKind::Gate(gate)) => Some(gate),
+                    _ => None,
+                },
+            );
+        if gate.is_some_and(|g| g.external.is_some()) {
+            return Err(ProtocolError::refused(
+                "external_gate_no_notes",
+                "external gates do not accept notes; comment on the pull request instead",
+            ));
         }
-        let (current_view, slot_ctx) = crate::projection::project_decision_view_with_slots(
-            &first.run_id,
-            &first.decision_id,
-            &events,
+        let shown_count = gate.map_or(0, |g| g.shows.len());
+        let (shown, slots) = crate::projection::project_decision_view_with_slots(
+            run_id,
+            decision_id,
+            events,
             wf.as_ref(),
             self.blobs.as_ref(),
+            &AnswerDraft::default(),
         )?;
-        let diff_files = decision_diff_files(&first.decision_id, &events, self.blobs.as_ref());
-        let finding_ids: Vec<&str> = current_view
-            .findings
-            .iter()
-            .map(|f| f.id.as_str())
-            .collect();
-        for params in notes {
-            let (part_plan, part_proofs, part_task_proofs) = crate::projection::resolve_part_docs(
-                &params.part,
-                current_view.plan.as_ref(),
-                &current_view.proof_files,
-                &slot_ctx.default_task_proof_files,
-                &slot_ctx.shown_slots,
+        let diff_files = decision_diff_files(decision_id, events, self.blobs.as_ref());
+        let finding_ids: Vec<&str> = shown.findings.iter().map(|f| f.id.as_str()).collect();
+        for note in notes {
+            let (plan, proof_files, task_proof_files) = crate::projection::resolve_part_docs(
+                &note.part,
+                shown.plan.as_ref(),
+                &shown.proof_files,
+                &slots.default_task_proof_files,
+                &slots.shown_slots,
             );
             crate::notes::validate_part_exists_with_task_proofs(
-                &params.part,
-                part_plan,
-                part_proofs,
-                Some(part_task_proofs),
+                &note.part,
+                plan,
+                proof_files,
+                Some(task_proof_files),
                 &diff_files,
                 Some(&finding_ids),
                 Some(shown_count),
             )?;
-            let _extracted = crate::notes::extract_passage_with_task_proofs(
-                &params.part,
-                params.passage,
-                part_plan,
-                part_proofs,
-                Some(part_task_proofs),
+            crate::notes::extract_passage_with_task_proofs(
+                &note.part,
+                note.passage,
+                plan,
+                proof_files,
+                Some(task_proof_files),
                 &diff_files,
             )?;
         }
         Ok(())
+    }
+
+    /// The events that record `notes`, already checked, with their text stored.
+    fn note_events(
+        &self,
+        decision_id: &DecisionId,
+        notes: &[PartNote],
+        object_limit: u64,
+        actor: &Actor,
+    ) -> Result<Vec<(Actor, EventBody)>, ProtocolError> {
+        notes
+            .iter()
+            .map(|note| {
+                let text = crate::notes::kept_text(note)
+                    .map(|text| self.blobs.put(text.as_bytes(), object_limit))
+                    .transpose()
+                    .map_err(store_err)?;
+                Ok((
+                    actor.clone(),
+                    EventBody::DecisionNoted {
+                        decision: decision_id.clone(),
+                        part: note.part.clone(),
+                        passage: note.passage,
+                        text,
+                    },
+                ))
+            })
+            .collect()
     }
 
     /// Validates and commits a batch of notes on one open non-external `gate` decision
@@ -9304,165 +9347,30 @@ impl Engine {
         notes: &[DecisionNoteParams],
         actor: Actor,
     ) -> Result<DecisionView, ProtocolError> {
-        let Some(first) = notes.first() else {
-            return Err(ProtocolError::invalid(
-                "empty_note_batch",
-                "at least one note is required",
-            ));
-        };
-        for note in notes.iter().skip(1) {
-            if note.run_id != first.run_id || note.decision_id != first.decision_id {
-                return Err(ProtocolError::invalid(
-                    "mixed_note_batch",
-                    "all notes in an atomic batch must target the same run and decision",
-                ));
-            }
-        }
+        let (run_id, decision_id, notes) = notes_on_one_decision(notes)?;
 
         /// Maximum compare-and-swap retry attempts for concurrent note batches on an open gate.
         const MAX_NOTE_BATCH_CAS_ATTEMPTS: usize = 3;
 
         for _attempt in 0..MAX_NOTE_BATCH_CAS_ATTEMPTS {
-            let events = self.events_for_run(&first.run_id)?;
-            let expected_last_seq = events.last().map_or(0, |e| e.seq.get());
-            let mut state = RunState::default();
-            let mut ever_opened = false;
-            for ev in &events {
-                if matches!(
-                    &ev.body,
-                    EventBody::DecisionOpened { decision, .. } if decision == &first.decision_id
-                ) {
-                    ever_opened = true;
-                }
-                state = fold(state, ev);
-            }
-            if !ever_opened {
-                return Err(ProtocolError::not_found(
-                    "decision",
-                    first.decision_id.as_str(),
-                ));
-            }
-            if state.status.is_final() {
-                return Err(ProtocolError::refused(
-                    "run_closed",
-                    "cannot leave a note on a finished or closed run",
-                ));
-            }
-            let Some(open_dec) = state.open_decisions.get(&first.decision_id) else {
-                return Err(ProtocolError::refused(
-                    "decision_not_open",
-                    "notes are accepted only on open gate decisions",
-                ));
-            };
-            if open_dec.kind != DecisionKind::Gate {
-                return Err(ProtocolError::refused(
-                    "not_a_gate",
-                    "notes are accepted only on `gate` decisions",
-                ));
-            }
-            let wf = self.workflow_for_node_path(&first.run_id, &events, &open_dec.node);
-            if open_dec.node.parent().is_some() && wf.is_none() {
-                return Err(ProtocolError::new(
-                    ErrorCode::Unavailable,
-                    Some("missing_call_workflow"),
-                    format!(
-                        "cannot leave notes on child gate `{}` because its recorded sub-workflow definition is unavailable",
-                        open_dec.node
-                    ),
-                ));
-            }
-            let mut shown_count: usize = 0;
-            if let Some(w) = &wf {
-                if let Some(n) = w.nodes.get(&open_dec.node.leaf()) {
-                    if let NodeKind::Gate(g) = &n.kind {
-                        if g.external.is_some() {
-                            return Err(ProtocolError::refused(
-                                "external_gate_no_notes",
-                                "external gates do not accept notes; comment on the pull request instead",
-                            ));
-                        }
-                        shown_count = g.shows.len();
-                    }
-                }
-            }
-
-            let (current_view, slot_ctx) = crate::projection::project_decision_view_with_slots(
-                &first.run_id,
-                &first.decision_id,
-                &events,
-                wf.as_ref(),
-                self.blobs.as_ref(),
+            let events = self.events_for_run(run_id)?;
+            let state = events.iter().fold(RunState::default(), fold);
+            self.check_notes(run_id, decision_id, &events, &state, &notes)?;
+            let items = self.note_events(
+                decision_id,
+                &notes,
+                effective_object_size_limit(&state.config),
+                &actor,
             )?;
-            let diff_files = decision_diff_files(&first.decision_id, &events, self.blobs.as_ref());
-            let finding_ids: Vec<&str> = current_view
-                .findings
-                .iter()
-                .map(|f| f.id.as_str())
-                .collect();
-
-            // Validate every note in the batch before persisting any blob or event.
-            for params in notes {
-                let (part_plan, part_proofs, part_task_proofs) =
-                    crate::projection::resolve_part_docs(
-                        &params.part,
-                        current_view.plan.as_ref(),
-                        &current_view.proof_files,
-                        &slot_ctx.default_task_proof_files,
-                        &slot_ctx.shown_slots,
-                    );
-                crate::notes::validate_part_exists_with_task_proofs(
-                    &params.part,
-                    part_plan,
-                    part_proofs,
-                    Some(part_task_proofs),
-                    &diff_files,
-                    Some(&finding_ids),
-                    Some(shown_count),
-                )?;
-                let _extracted = crate::notes::extract_passage_with_task_proofs(
-                    &params.part,
-                    params.passage,
-                    part_plan,
-                    part_proofs,
-                    Some(part_task_proofs),
-                    &diff_files,
-                )?;
-            }
-
-            let obj_limit = effective_object_size_limit(&state.config);
-            let mut items = Vec::with_capacity(notes.len());
-            for params in notes {
-                let text_digest = if params.text.trim().is_empty() {
-                    None
-                } else {
-                    let d = self
-                        .blobs
-                        .put(params.text.as_bytes(), obj_limit)
-                        .map_err(store_err)?;
-                    Some(d)
-                };
-                items.push((
-                    actor.clone(),
-                    EventBody::DecisionNoted {
-                        decision: params.decision_id.clone(),
-                        part: params.part.clone(),
-                        passage: params.passage,
-                        text: text_digest,
-                    },
-                ));
-            }
-
-            match self.store.append_checked_batch(
-                &first.run_id,
-                expected_last_seq,
-                (self.clock)(),
-                items,
-            ) {
+            match self
+                .store
+                .append_checked_batch(run_id, state.last_seq, (self.clock)(), items)
+            {
                 Ok(Some(_)) => {
-                    self.emit_run_event(&first.run_id);
-                    return self.get_decision(&first.run_id, &first.decision_id);
+                    self.emit_run_event(run_id);
+                    return self.get_decision(run_id, decision_id);
                 }
-                Ok(None) => return Err(ProtocolError::not_found("run", first.run_id.as_str())),
+                Ok(None) => return Err(ProtocolError::not_found("run", run_id.as_str())),
                 Err(StoreError::SequenceMismatch { .. }) => {
                     // Concurrent event landed (possibly resolving the gate); re-validate on fresh state.
                     continue;
@@ -9479,7 +9387,7 @@ impl Engine {
 
         Err(ProtocolError::conflict(
             "concurrent_review_update",
-            serde_json::json!({ "decision_id": first.decision_id.as_str() }),
+            serde_json::json!({ "decision_id": decision_id.as_str() }),
             "concurrent updates changed the review while saving notes; retry",
         ))
     }
@@ -9638,6 +9546,12 @@ impl Engine {
                             .map(|p| Digest::of_bytes(p.as_bytes()))
                                 == *existing_text
                     };
+                    let same_answer = same_answer
+                        && crate::notes::DecisionNotes::read(events).holds(
+                            decision,
+                            &params.notes,
+                            &ev.actor.id,
+                        );
                     // Unversioned equivalent answers are idempotent across authorized callers.
                     let same_answer = same_answer
                         && (expected_revision.is_none()
@@ -9793,6 +9707,15 @@ impl Engine {
                 "Only a question accepts structured answers",
             ));
         }
+        if !params.notes.is_empty() {
+            self.check_notes(
+                &params.run_id,
+                &params.decision_id,
+                &events,
+                &state,
+                &params.notes,
+            )?;
+        }
         let resolved_answers = if open_dec.kind == DecisionKind::Questions {
             if let Some(qdoc) = load_questions_document_for_decision(
                 self.blobs.as_ref(),
@@ -9904,9 +9827,10 @@ impl Engine {
             checked_revision: Some(state.last_seq),
             how: DecisionResolutionHow::Person,
         };
-        // The last answer unblocks scheduling. Make its grant or waiver visible
+        // The last answer unblocks scheduling. Make its notes and its grant or waiver visible
         // in the same transaction so another driver cannot observe half a reply.
-        let mut batch = vec![(actor.clone(), resolved_body)];
+        let mut batch = self.note_events(&params.decision_id, &params.notes, obj_limit, &actor)?;
+        batch.push((actor.clone(), resolved_body));
         match open_dec.kind {
             DecisionKind::Gate => {
                 if will_close_untrusted_entry {
@@ -12647,10 +12571,11 @@ impl Engine {
         run_id: &RunId,
         decision_id: &DecisionId,
     ) -> Result<DecisionView, ProtocolError> {
-        self.get_decision_for_reader(run_id, decision_id, false)
+        self.get_decision_for_reader(run_id, decision_id, &AnswerDraft::default(), false)
     }
 
-    /// Returns the hydrated [`DecisionView`] for `(run_id, decision_id)`. A `remote` reader's view
+    /// Returns the hydrated [`DecisionView`] for `(run_id, decision_id)`. While the decision is
+    /// open, its menu says where what `draft` holds would go. A `remote` reader's view
     /// is projected from events redacted for a remote reader, so it holds no daemon-side detail
     /// of a launch, and why `rebind` is withheld reads as a remote reader may read it. What an
     /// open decision offers that the configuration or the organization decides is read now: the
@@ -12659,9 +12584,20 @@ impl Engine {
         &self,
         run_id: &RunId,
         decision_id: &DecisionId,
+        draft: &AnswerDraft,
         remote: bool,
     ) -> Result<DecisionView, ProtocolError> {
         let events = self.events_for_run(run_id)?;
+        let state = events.iter().fold(RunState::default(), fold);
+        let answered = AnswerDraft::default();
+        let draft = if state.open_decisions.contains_key(decision_id) {
+            draft
+        } else {
+            &answered
+        };
+        if !draft.notes.is_empty() {
+            self.check_notes(run_id, decision_id, &events, &state, &draft.notes)?;
+        }
         let mut read = events.clone();
         if remote {
             for event in &mut read {
@@ -12669,13 +12605,18 @@ impl Engine {
             }
         }
         let wf = self.workflow_for_run(run_id);
-        let mut view =
-            project_decision_view(run_id, decision_id, &read, wf.as_ref(), self.blobs.as_ref())?;
+        let (mut view, _) = crate::projection::project_decision_view_with_slots(
+            run_id,
+            decision_id,
+            &read,
+            wf.as_ref(),
+            self.blobs.as_ref(),
+            draft,
+        )?;
         let lists = |option: &str| view.menu.iter().any(|e| e.option.as_str() == option);
         let rebind = view.kind == DecisionKind::Failure && lists("rebind");
         let grant = view.kind == DecisionKind::Cap && lists("grant");
         if view.open && (rebind || grant) {
-            let state = events.iter().fold(RunState::default(), fold);
             if rebind {
                 let drift = self.live_drift(run_id, &state, &events, &view.node, remote);
                 show_live_drift(&mut view, &state, drift);
@@ -21638,7 +21579,7 @@ nodes:
         for (i, event) in log.iter_mut().enumerate() {
             event.seq = yunta_domain::id::Seq::new(i as u64 + 1).unwrap();
         }
-        let projected = project_decision_view(
+        let projected = crate::projection::project_decision_view(
             &run.id,
             &approve_dec,
             &log,
@@ -21681,6 +21622,7 @@ nodes:
                     option: OptionId::parse("go").unwrap(),
                     text: None,
                     answers: BTreeMap::new(),
+                    notes: Vec::new(),
                     delegated_actor: None,
                     expected_revision: None,
                 },
@@ -22349,6 +22291,7 @@ nodes:
                     option: OptionId::parse(choice).unwrap(),
                     text: None,
                     answers: BTreeMap::new(),
+                    notes: Vec::new(),
                     delegated_actor: None,
                     expected_revision: Some(run.revision),
                 },
@@ -23066,6 +23009,7 @@ nodes:
                         option: OptionId::parse(option).unwrap(),
                         text: None,
                         answers: BTreeMap::new(),
+                        notes: Vec::new(),
                         delegated_actor: None,
                         expected_revision: Some(run.revision),
                     },
@@ -23168,6 +23112,7 @@ nodes:
                         option: OptionId::parse("approve").unwrap(),
                         text: None,
                         answers: BTreeMap::new(),
+                        notes: Vec::new(),
                         delegated_actor: None,
                         expected_revision: None,
                     },
@@ -23266,6 +23211,7 @@ nodes:
             option: OptionId::parse("accept").unwrap(),
             text: None,
             answers: BTreeMap::new(),
+            notes: Vec::new(),
             delegated_actor: None,
             expected_revision: Some(run.revision),
         };

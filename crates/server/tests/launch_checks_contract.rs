@@ -603,6 +603,7 @@ async fn launch_refusal(engine: &Engine) -> Vec<Said> {
                 option: OptionId::parse("go").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 delegated_actor: None,
                 expected_revision: None,
             },

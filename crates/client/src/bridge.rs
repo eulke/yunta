@@ -645,6 +645,7 @@ pub async fn execute_bridge_command(
                         option,
                         text,
                         answers: BTreeMap::new(),
+                        notes: Vec::new(),
                         delegated_actor,
                         expected_revision: None,
                     }),
@@ -763,7 +764,9 @@ pub async fn execute_bridge_command(
 #[must_use]
 pub fn canonical_place_id_for_part(part: &Part) -> String {
     match part {
-        Part::Plan | Part::Shape { .. } | Part::Shown { .. } => "overview".to_string(),
+        Part::Decision | Part::Plan | Part::Shape { .. } | Part::Shown { .. } => {
+            "overview".to_string()
+        }
         Part::Task { task }
         | Part::Change { task, .. }
         | Part::Proof { task }

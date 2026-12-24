@@ -339,6 +339,8 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
             &DecisionGetParams {
                 run_id: run_b.id.clone(),
                 decision_id: dec_b.clone(),
+                text: None,
+                notes: Vec::new(),
             },
         )
         .await
@@ -658,6 +660,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
                 option: yunta_domain::id::OptionId::parse("approve").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -1487,6 +1490,7 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
                 text: None,
                 answers: BTreeMap::new(),
                 expected_revision: None,
+                notes: Vec::new(),
                 delegated_actor: None,
             },
         )

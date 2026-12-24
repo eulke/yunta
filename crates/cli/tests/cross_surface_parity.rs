@@ -304,18 +304,14 @@ nodes:
         let run: Value = serde_json::from_str(&start.stdout).unwrap();
         let run_id = run["id"].as_str().unwrap().to_string();
 
+        let noted = run_cli_with_transport(
+            &argv(&["--json", "decide", &run_id, "--note", "plan", "Looks sharp"]),
+            &tx,
+        )
+        .await;
+        assert_eq!(noted.exit_code, 0, "stderr: {}", noted.stderr);
         let decide = run_cli_with_transport(
-            &argv(&[
-                "--json",
-                "decide",
-                &run_id,
-                "go",
-                "--note",
-                "plan",
-                "Looks sharp",
-                "--text",
-                "Ship it",
-            ]),
+            &argv(&["--json", "decide", &run_id, "go", "--text", "Ship it"]),
             &tx,
         )
         .await;
@@ -338,138 +334,117 @@ nodes:
             .unwrap()
     }
 
-    async fn mcp_send_recv(
-        wr: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
-        rd: &mut BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
-        msg: Value,
-    ) -> Value {
-        wr.write_all(format!("{msg}\n").as_bytes()).await.unwrap();
-        wr.flush().await.unwrap();
-        let mut line = String::new();
-        let n = rd.read_line(&mut line).await.unwrap();
-        assert!(n > 0, "unexpected MCP EOF");
-        serde_json::from_str::<Value>(line.trim()).unwrap()
+    /// An MCP client on a server of its own over `daemon`.
+    struct McpClient {
+        requests: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        replies: BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        server: tokio::task::JoinHandle<()>,
+        asked: u64,
+    }
+
+    impl McpClient {
+        async fn connect(daemon: &LocalDaemon) -> Self {
+            let tx =
+                SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Mcp, false);
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (server_rd, server_wr) = tokio::io::split(server_io);
+            let (client_rd, requests) = tokio::io::split(client_io);
+            let server = tokio::spawn(async move {
+                let _ = McpServer::new(tx)
+                    .serve_transport(server_rd, server_wr)
+                    .await;
+            });
+            let mut client = Self {
+                requests,
+                replies: BufReader::new(client_rd),
+                server,
+                asked: 0,
+            };
+            client
+                .ask(
+                    "initialize",
+                    json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": { "name": "parity-mcp", "version": "0.1.0" }
+                    }),
+                )
+                .await;
+            client
+                .send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+                .await;
+            client
+        }
+
+        async fn send(&mut self, message: Value) {
+            self.requests
+                .write_all(format!("{message}\n").as_bytes())
+                .await
+                .unwrap();
+            self.requests.flush().await.unwrap();
+        }
+
+        async fn ask(&mut self, method: &str, params: Value) -> Value {
+            let id = self.asked;
+            self.asked += 1;
+            self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+                .await;
+            let mut line = String::new();
+            let n = self.replies.read_line(&mut line).await.unwrap();
+            assert!(n > 0, "unexpected MCP EOF");
+            serde_json::from_str::<Value>(line.trim()).unwrap()
+        }
+
+        async fn call(&mut self, tool: &str, arguments: Value) -> Value {
+            self.ask("tools/call", json!({"name": tool, "arguments": arguments}))
+                .await
+        }
+
+        async fn close(mut self) {
+            let _ = self.requests.shutdown().await;
+            drop(self.requests);
+            drop(self.replies);
+            let _ = self.server.await;
+        }
     }
 
     async fn drive_mcp(fix: &DaemonFixture) -> Vec<Event> {
-        let tx =
-            SocketRpcTransport::new(fix.daemon.socket_path().to_path_buf(), Surface::Mcp, false);
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let (server_rd, server_wr) = tokio::io::split(server_io);
-        let (client_rd, mut client_wr) = tokio::io::split(client_io);
-        let mut reader = BufReader::new(client_rd);
-        let task = tokio::spawn(async move {
-            let _ = McpServer::new(tx)
-                .serve_transport(server_rd, server_wr)
-                .await;
-        });
-
-        let _ = mcp_send_recv(
-            &mut client_wr,
-            &mut reader,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 0,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": {},
-                    "clientInfo": { "name": "parity-mcp", "version": "0.1.0" }
-                }
-            }),
-        )
-        .await;
-        client_wr
-            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
-            .await
-            .unwrap();
-        client_wr.flush().await.unwrap();
-
-        let started = mcp_send_recv(
-            &mut client_wr,
-            &mut reader,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": "run_start",
-                    "arguments": { "workflow": "parity", "request": "Ship parity" }
-                }
-            }),
-        )
-        .await;
+        let mut mcp = McpClient::connect(&fix.daemon).await;
+        let started = mcp
+            .call(
+                "run_start",
+                json!({ "workflow": "parity", "request": "Ship parity" }),
+            )
+            .await;
         assert_eq!(started["result"]["isError"], Value::Bool(false));
         let run_view = &started["result"]["structuredContent"];
         let run_id = run_view["id"].as_str().unwrap().to_string();
         let dec_id = run_view["decisions"][0]["id"].as_str().unwrap().to_string();
 
-        let noted = mcp_send_recv(
-            &mut client_wr,
-            &mut reader,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {
-                    "name": "decision_note",
-                    "arguments": {
-                        "run_id": run_id,
-                        "decision_id": dec_id,
-                        "part": { "kind": "plan" },
-                        "passage": null,
-                        "text": "Looks sharp"
-                    }
-                }
-            }),
-        )
-        .await;
+        let noted = mcp
+            .call(
+                "decision_note",
+                json!({
+                    "run_id": run_id,
+                    "decision_id": dec_id,
+                    "part": { "kind": "plan" },
+                    "passage": null,
+                    "text": "Looks sharp"
+                }),
+            )
+            .await;
         assert_eq!(noted["result"]["isError"], Value::Bool(false));
 
-        let step1 = mcp_send_recv(
-            &mut client_wr,
-            &mut reader,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": "decision_resolve",
-                    "arguments": {
-                        "run_id": run_id,
-                        "decision_id": dec_id,
-                        "option": "go",
-                        "text": "Ship it"
-                    }
-                }
-            }),
-        )
-        .await;
-        let token = step1["error"]["data"]["confirmation_token"]
-            .as_str()
-            .expect("MCP step-1 confirmation_token")
-            .to_string();
-
-        let resolved = mcp_send_recv(
-            &mut client_wr,
-            &mut reader,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "tools/call",
-                "params": {
-                    "name": "decision_resolve",
-                    "arguments": {
-                        "run_id": run_id,
-                        "decision_id": dec_id,
-                        "option": "go",
-                        "text": "Ship it",
-                        "confirmation_token": token
-                    }
-                }
-            }),
-        )
-        .await;
+        let mut answer = json!({
+            "run_id": run_id,
+            "decision_id": dec_id,
+            "option": "go",
+            "text": "Ship it"
+        });
+        let step1 = mcp.call("decision_resolve", answer.clone()).await;
+        answer["confirmation_token"] = step1["error"]["data"]["confirmation_token"].clone();
+        assert!(answer["confirmation_token"].is_string(), "{step1}");
+        let resolved = mcp.call("decision_resolve", answer).await;
         assert_eq!(resolved["result"]["isError"], Value::Bool(false));
         let pr_num = resolved["result"]["structuredContent"]["run"]["pull_request"]["number"]
             .as_u64()
@@ -478,43 +453,99 @@ nodes:
             .set_state(pr_num, PullRequestState::Approved)
             .unwrap();
 
-        let synced = mcp_send_recv(
-            &mut client_wr,
-            &mut reader,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 5,
-                "method": "tools/call",
-                "params": { "name": "run_sync", "arguments": { "run_id": run_id } }
-            }),
-        )
-        .await;
+        let synced = mcp.call("run_sync", json!({ "run_id": run_id })).await;
         assert_eq!(synced["result"]["isError"], Value::Bool(false));
-
-        let verified = mcp_send_recv(
-            &mut client_wr,
-            &mut reader,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 6,
-                "method": "tools/call",
-                "params": { "name": "run_verify", "arguments": { "run_id": run_id } }
-            }),
-        )
-        .await;
+        let verified = mcp.call("run_verify", json!({ "run_id": run_id })).await;
         assert_eq!(
             verified["result"]["structuredContent"]["ok"],
             Value::Bool(true)
         );
-
-        let _ = client_wr.shutdown().await;
-        drop(client_wr);
-        drop(reader);
-        let _ = task.await;
+        mcp.close().await;
 
         fix.engine
             .events_for_run(&RunId::parse(&run_id).unwrap())
             .unwrap()
+    }
+
+    /// Whoever answers from a terminal or through an agent reads where the text and each note go,
+    /// and both record the notes with the answer.
+    /// Reached by: `crates/engine/src/projection.rs`, `crates/render/src/plan.rs`
+    #[tokio::test]
+    async fn an_answer_that_sends_work_back_says_where_its_words_go() {
+        let tmp = TempDir::new().unwrap();
+        let fix = setup_daemon(tmp.path(), "answer").await;
+        let tx =
+            SocketRpcTransport::new(fix.daemon.socket_path().to_path_buf(), Surface::Cli, false);
+        let start =
+            run_cli_with_transport(&argv(&["--json", "run", "parity", "Ship it"]), &tx).await;
+        let run: Value = serde_json::from_str(&start.stdout).unwrap();
+        let run_id = run["id"].as_str().unwrap().to_string();
+        let recorded = || {
+            let id = RunId::parse(&run_id).unwrap();
+            fix.engine.events_for_run(&id).unwrap()
+        };
+        let destinations = ["Your text -> node `plan`.", "Note plan -> node `plan`."];
+
+        let answered = run_cli_with_transport(
+            &argv(&[
+                "decide",
+                &run_id,
+                "adjust",
+                "--text",
+                "Start from the tests.",
+                "--note",
+                "plan",
+                "Shorter summary.",
+            ]),
+            &tx,
+        )
+        .await;
+        assert_eq!(answered.exit_code, 0, "{}", answered.stderr);
+        for line in destinations {
+            assert!(answered.stdout.contains(line), "{}", answered.stdout);
+        }
+
+        let gate = fix.engine.get_run(&RunId::parse(&run_id).unwrap()).unwrap();
+        let gate = gate.decisions.iter().find(|d| d.open).unwrap().id.clone();
+        let mut mcp = McpClient::connect(&fix.daemon).await;
+        let mut answer = json!({
+            "run_id": run_id,
+            "decision_id": gate,
+            "option": "adjust",
+            "text": "Now the errors.",
+            "notes": [{ "part": { "kind": "plan" }, "text": "One more thing." }],
+        });
+        let before = recorded().len();
+        let preview = mcp.call("decision_resolve", answer.clone()).await;
+        let consequences = preview["error"]["data"]["consequences"].to_string();
+        for line in destinations
+            .into_iter()
+            .chain(["One more thing.", "Now the errors."])
+        {
+            assert!(consequences.contains(line), "{preview}");
+        }
+        assert_eq!(recorded().len(), before);
+
+        // Approval is of the words shown, so changed notes need another preview.
+        answer["confirmation_token"] = preview["error"]["data"]["confirmation_token"].clone();
+        let mut changed = answer.clone();
+        changed["notes"][0]["text"] = json!("Another thing.");
+        let refused = mcp.call("decision_resolve", changed).await;
+        assert_eq!(
+            refused["error"]["data"]["code"],
+            "confirmation_token_mismatch"
+        );
+        assert_eq!(recorded().len(), before);
+        let resolved = mcp.call("decision_resolve", answer).await;
+        assert_eq!(resolved["result"]["isError"], false, "{resolved}");
+        mcp.close().await;
+
+        let events = recorded();
+        for pair in events.windows(2) {
+            if let EventBody::DecisionResolved { .. } = pair[1].body {
+                assert!(matches!(pair[0].body, EventBody::DecisionNoted { .. }));
+            }
+        }
     }
 
     async fn drive_tui(fix: &DaemonFixture) -> Vec<Event> {
@@ -751,6 +782,7 @@ nodes:
                     text: Some("Ship it".into()),
                     answers: Default::default(),
                     expected_revision: Some(started.revision + 1),
+                    notes: Vec::new(),
                     delegated_actor: None,
                 },
             )
@@ -1067,89 +1099,29 @@ nodes:
 
         // 2. MCP: `run_preflight` -> `project_init` -> `run_start`.
         let mcp_events = {
-            let tx = SocketRpcTransport::new(
-                mcp_fix.daemon.socket_path().to_path_buf(),
-                Surface::Mcp,
-                false,
-            );
-            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-            let (server_rd, server_wr) = tokio::io::split(server_io);
-            let (client_rd, mut client_wr) = tokio::io::split(client_io);
-            let mut reader = BufReader::new(client_rd);
-            let task = tokio::spawn(async move {
-                let _ = McpServer::new(tx)
-                    .serve_transport(server_rd, server_wr)
-                    .await;
-            });
-            let _ = mcp_send_recv(
-                &mut client_wr,
-                &mut reader,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 0,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2025-06-18",
-                        "capabilities": {},
-                        "clientInfo": { "name": "parity-mcp", "version": "0.1.0" }
-                    }
-                }),
-            )
-            .await;
-            client_wr
-                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
-                .await
-                .unwrap();
-            client_wr.flush().await.unwrap();
-
-            let pre = mcp_send_recv(
-                &mut client_wr,
-                &mut reader,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": { "name": "run_preflight", "arguments": { "workflow": "onboard" } }
-                }),
-            )
-            .await;
+            let mut mcp = McpClient::connect(&mcp_fix.daemon).await;
+            let pre = mcp
+                .call("run_preflight", json!({ "workflow": "onboard" }))
+                .await;
             let pre_report: PreflightReport =
                 serde_json::from_value(pre["result"]["structuredContent"].clone()).unwrap();
             assert_project_not_initialized_report("mcp", &pre_report);
 
-            let init_resp = mcp_send_recv(
-                &mut client_wr,
-                &mut reader,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/call",
-                    "params": { "name": "project_init", "arguments": { "force": false, "dry_run": false } }
-                }),
-            )
-            .await;
+            let init_resp = mcp
+                .call("project_init", json!({ "force": false, "dry_run": false }))
+                .await;
             assert_eq!(init_resp["result"]["isError"], Value::Bool(false));
 
-            let started = mcp_send_recv(
-                &mut client_wr,
-                &mut reader,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "run_start",
-                        "arguments": { "workflow": "onboard", "request": "Onboard parity" }
-                    }
-                }),
-            )
-            .await;
+            let started = mcp
+                .call(
+                    "run_start",
+                    json!({ "workflow": "onboard", "request": "Onboard parity" }),
+                )
+                .await;
             assert_eq!(started["result"]["isError"], Value::Bool(false));
             let run: RunView =
                 serde_json::from_value(started["result"]["structuredContent"].clone()).unwrap();
-            drop(client_wr);
-            drop(reader);
-            let _ = task.await;
+            mcp.close().await;
             let events = mcp_fix.engine.events_for_run(&run.id).unwrap();
             assert_auto_model_run_artifacts("mcp", &mcp_fix, &run.id, &events);
             events

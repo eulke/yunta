@@ -1027,6 +1027,24 @@ pub struct DecisionListParams {
 pub struct DecisionGetParams {
     pub run_id: RunId,
     pub decision_id: DecisionId,
+    /// The text the reader is about to answer with. Each option of the menu then says where it
+    /// would go, under the part `decision`. Nothing is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The notes the reader is about to answer with, checked as `decision.resolve` checks them.
+    /// Each option of the menu then says where they would go. Nothing is recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<PartNote>,
+}
+
+/// What a person writes about one part of what a gate shows. Empty text takes back the note the
+/// same person left on the same part.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PartNote {
+    pub part: Part,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passage: Option<Passage>,
+    pub text: String,
 }
 
 /// Parameters for `decision.note`.
@@ -1040,6 +1058,18 @@ pub struct DecisionNoteParams {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_actor: Option<DelegatedActor>,
+}
+
+impl DecisionNoteParams {
+    /// The note, apart from the decision it is on.
+    #[must_use]
+    pub fn part_note(&self) -> PartNote {
+        PartNote {
+            part: self.part.clone(),
+            passage: self.passage,
+            text: self.text.clone(),
+        }
+    }
 }
 
 /// Request payload for `decision.note`, accepting either one note or a `{ batch: [...] }` list.
@@ -1100,6 +1130,9 @@ pub struct DecisionResolveParams {
     pub text: Option<String>,
     #[serde(default)]
     pub answers: BTreeMap<String, serde_json::Value>,
+    /// Notes recorded with the answer, all or none, under the rules of `decision.note`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<PartNote>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_actor: Option<DelegatedActor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

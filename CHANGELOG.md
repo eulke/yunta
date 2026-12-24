@@ -2,6 +2,13 @@
 
 All notable product releases of Yunta are documented here.
 
+## Unreleased
+
+### Answering a decision
+- What a person writes with an answer that sends work back reaches the agent that does the work, as the first note it must answer. It is the text of a gate's option with `to`, and of the retry of a failed step, where each task of the step reads it.
+- `decision.resolve` takes `notes`, recorded with the answer in one transaction under the rules of `decision.note`. `yunta decide <run-id> <option> --note PART TEXT` sends them there, so a refused answer leaves no note behind, and MCP's `decision_resolve` takes them too.
+- `decision.get` takes the text and the notes about to be sent and says where each would go under every option. `yunta decide` and the preview of `decision_resolve` print it.
+
 ## 0.2.0
 
 ### Reviewing work and configuring runs

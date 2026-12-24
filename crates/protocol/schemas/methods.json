@@ -4148,6 +4148,19 @@
             "description": "Closed set of addressable parts of a document or gate `shows` item.",
             "oneOf": [
               {
+                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
+                "properties": {
+                  "kind": {
+                    "const": "decision",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
                 "properties": {
                   "kind": {
                     "const": "plan",
@@ -5813,6 +5826,19 @@
           "Part": {
             "description": "Closed set of addressable parts of a document or gate `shows` item.",
             "oneOf": [
+              {
+                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
+                "properties": {
+                  "kind": {
+                    "const": "decision",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
               {
                 "properties": {
                   "kind": {
@@ -7493,6 +7519,19 @@
           "Part": {
             "description": "Closed set of addressable parts of a document or gate `shows` item.",
             "oneOf": [
+              {
+                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
+                "properties": {
+                  "kind": {
+                    "const": "decision",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
               {
                 "properties": {
                   "kind": {
@@ -9210,6 +9249,19 @@
           "Part": {
             "description": "Closed set of addressable parts of a document or gate `shows` item.",
             "oneOf": [
+              {
+                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
+                "properties": {
+                  "kind": {
+                    "const": "decision",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
               {
                 "properties": {
                   "kind": {
@@ -10931,6 +10983,19 @@
             "description": "Closed set of addressable parts of a document or gate `shows` item.",
             "oneOf": [
               {
+                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
+                "properties": {
+                  "kind": {
+                    "const": "decision",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
                 "properties": {
                   "kind": {
                     "const": "plan",
@@ -12626,6 +12691,19 @@
           "Part": {
             "description": "Closed set of addressable parts of a document or gate `shows` item.",
             "oneOf": [
+              {
+                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
+                "properties": {
+                  "kind": {
+                    "const": "decision",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
               {
                 "properties": {
                   "kind": {
@@ -14566,6 +14644,19 @@
             "description": "Closed set of addressable parts of a document or gate `shows` item.",
             "oneOf": [
               {
+                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
+                "properties": {
+                  "kind": {
+                    "const": "decision",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
                 "properties": {
                   "kind": {
                     "const": "plan",
@@ -16248,6 +16339,19 @@
           "Part": {
             "description": "Closed set of addressable parts of a document or gate `shows` item.",
             "oneOf": [
+              {
+                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
+                "properties": {
+                  "kind": {
+                    "const": "decision",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
               {
                 "properties": {
                   "kind": {
@@ -21810,6 +21914,19 @@
           "Part": {
             "description": "Closed set of addressable parts of a document or gate `shows` item.",
             "oneOf": [
+              {
+                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
+                "properties": {
+                  "kind": {
+                    "const": "decision",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
               {
                 "properties": {
                   "kind": {
@@ -27665,8 +27782,317 @@
             "description": "Unique ULID identifier of a decision waiting on a person or rule.",
             "type": "string"
           },
+          "FindingId": {
+            "description": "Unique ULID identifier of a review finding.",
+            "type": "string"
+          },
+          "Part": {
+            "description": "Closed set of addressable parts of a document or gate `shows` item.",
+            "oneOf": [
+              {
+                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
+                "properties": {
+                  "kind": {
+                    "const": "decision",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "plan",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "task",
+                    "type": "string"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "change",
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task",
+                  "path"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "shape",
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "name"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "proof",
+                    "type": "string"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "proof_file",
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task",
+                  "path"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "choices",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "id": {
+                    "$ref": "#/$defs/TaskId"
+                  },
+                  "kind": {
+                    "const": "choice",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "out_of_scope",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "risks",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "findings",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "id": {
+                    "$ref": "#/$defs/FindingId"
+                  },
+                  "kind": {
+                    "const": "finding",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "changed_file",
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "path"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "index": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "const": "shown",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "index"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Disambiguated part inside the `index`-th shown item (`shown:<n>#<part>`).",
+                "properties": {
+                  "index": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "inner": {
+                    "$ref": "#/$defs/Part"
+                  },
+                  "kind": {
+                    "const": "qualified_shown",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "index",
+                  "inner"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "PartNote": {
+            "description": "What a person writes about one part of what a gate shows. Empty text takes back the note the\nsame person left on the same part.",
+            "properties": {
+              "part": {
+                "$ref": "#/$defs/Part"
+              },
+              "passage": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Passage"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "part",
+              "text"
+            ],
+            "type": "object"
+          },
+          "Passage": {
+            "description": "Inclusive 1-based range of consecutive lines or list items inside a [`Part`].\n\nNot Surco's `Span`, which is a styled text run.",
+            "properties": {
+              "end": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "start",
+              "end"
+            ],
+            "type": "object"
+          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          },
+          "TaskId": {
+            "description": "Identifier of a task inside a tasks document or choice inside a plan.",
             "type": "string"
           }
         },
@@ -27676,8 +28102,22 @@
           "decision_id": {
             "$ref": "#/$defs/DecisionId"
           },
+          "notes": {
+            "description": "The notes the reader is about to answer with, checked as `decision.resolve` checks them.\nEach option of the menu then says where they would go. Nothing is recorded.",
+            "items": {
+              "$ref": "#/$defs/PartNote"
+            },
+            "type": "array"
+          },
           "run_id": {
             "$ref": "#/$defs/RunId"
+          },
+          "text": {
+            "description": "The text the reader is about to answer with. Each option of the menu then says where it\nwould go, under the part `decision`. Nothing is recorded.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -28237,6 +28677,19 @@
             "description": "Closed set of addressable parts of a document or gate `shows` item.",
             "oneOf": [
               {
+                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
+                "properties": {
+                  "kind": {
+                    "const": "decision",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
                 "properties": {
                   "kind": {
                     "const": "plan",
@@ -28661,6 +29114,7 @@
             "description": "Comparison between the current gate round and the round before it.",
             "properties": {
               "answer_text": {
+                "description": "The text of an answer that sent no work back. One that did is the first of `notes`, with\nwhat the agent answered to it.",
                 "type": [
                   "string",
                   "null"
@@ -29261,6 +29715,19 @@
           "Part": {
             "description": "Closed set of addressable parts of a document or gate `shows` item.",
             "oneOf": [
+              {
+                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
+                "properties": {
+                  "kind": {
+                    "const": "decision",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
               {
                 "properties": {
                   "kind": {
@@ -30102,6 +30569,19 @@
             "description": "Closed set of addressable parts of a document or gate `shows` item.",
             "oneOf": [
               {
+                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
+                "properties": {
+                  "kind": {
+                    "const": "decision",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
                 "properties": {
                   "kind": {
                     "const": "plan",
@@ -30526,6 +31006,7 @@
             "description": "Comparison between the current gate round and the round before it.",
             "properties": {
               "answer_text": {
+                "description": "The text of an answer that sent no work back. One that did is the first of `notes`, with\nwhat the agent answered to it.",
                 "type": [
                   "string",
                   "null"
@@ -31074,12 +31555,321 @@
             ],
             "type": "object"
           },
+          "FindingId": {
+            "description": "Unique ULID identifier of a review finding.",
+            "type": "string"
+          },
           "OptionId": {
             "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
           },
+          "Part": {
+            "description": "Closed set of addressable parts of a document or gate `shows` item.",
+            "oneOf": [
+              {
+                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
+                "properties": {
+                  "kind": {
+                    "const": "decision",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "plan",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "task",
+                    "type": "string"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "change",
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task",
+                  "path"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "shape",
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "name"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "proof",
+                    "type": "string"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "proof_file",
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task",
+                  "path"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "choices",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "id": {
+                    "$ref": "#/$defs/TaskId"
+                  },
+                  "kind": {
+                    "const": "choice",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "out_of_scope",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "risks",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "findings",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "id": {
+                    "$ref": "#/$defs/FindingId"
+                  },
+                  "kind": {
+                    "const": "finding",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "changed_file",
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "path"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "index": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "const": "shown",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "index"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Disambiguated part inside the `index`-th shown item (`shown:<n>#<part>`).",
+                "properties": {
+                  "index": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "inner": {
+                    "$ref": "#/$defs/Part"
+                  },
+                  "kind": {
+                    "const": "qualified_shown",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "index",
+                  "inner"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "PartNote": {
+            "description": "What a person writes about one part of what a gate shows. Empty text takes back the note the\nsame person left on the same part.",
+            "properties": {
+              "part": {
+                "$ref": "#/$defs/Part"
+              },
+              "passage": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Passage"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "part",
+              "text"
+            ],
+            "type": "object"
+          },
+          "Passage": {
+            "description": "Inclusive 1-based range of consecutive lines or list items inside a [`Part`].\n\nNot Surco's `Span`, which is a styled text run.",
+            "properties": {
+              "end": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "start",
+              "end"
+            ],
+            "type": "object"
+          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          },
+          "TaskId": {
+            "description": "Identifier of a task inside a tasks document or choice inside a plan.",
             "type": "string"
           }
         },
@@ -31111,6 +31901,13 @@
               "integer",
               "null"
             ]
+          },
+          "notes": {
+            "description": "Notes recorded with the answer, all or none, under the rules of `decision.note`.",
+            "items": {
+              "$ref": "#/$defs/PartNote"
+            },
+            "type": "array"
           },
           "option": {
             "$ref": "#/$defs/OptionId"
@@ -31618,6 +32415,19 @@
           "Part": {
             "description": "Closed set of addressable parts of a document or gate `shows` item.",
             "oneOf": [
+              {
+                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
+                "properties": {
+                  "kind": {
+                    "const": "decision",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
               {
                 "properties": {
                   "kind": {
@@ -55708,6 +56518,19 @@
             "description": "Closed set of addressable parts of a document or gate `shows` item.",
             "oneOf": [
               {
+                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
+                "properties": {
+                  "kind": {
+                    "const": "decision",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
                 "properties": {
                   "kind": {
                     "const": "plan",
@@ -59200,6 +60023,19 @@
           "Part": {
             "description": "Closed set of addressable parts of a document or gate `shows` item.",
             "oneOf": [
+              {
+                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
+                "properties": {
+                  "kind": {
+                    "const": "decision",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
               {
                 "properties": {
                   "kind": {

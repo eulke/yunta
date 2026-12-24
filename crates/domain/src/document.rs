@@ -511,6 +511,9 @@ impl TextDocument {
 )]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Part {
+    /// The decision as a whole: what a person writes with an answer that sends work back. It
+    /// comes first, so an agent meets it before the notes on single parts.
+    Decision,
     Plan,
     Task {
         task: TaskId,
@@ -589,6 +592,7 @@ impl Part {
             });
         }
         match raw {
+            "decision" => return Ok(Self::Decision),
             "plan" => return Ok(Self::Plan),
             "choices" => return Ok(Self::Choices),
             "out_of_scope" => return Ok(Self::OutOfScope),
@@ -698,7 +702,8 @@ impl Part {
             | Self::ChangedFile { .. }
             | Self::Shown { .. } => true,
             Self::QualifiedShown { inner, .. } => inner.accepts_passage(),
-            Self::Plan
+            Self::Decision
+            | Self::Plan
             | Self::Task { .. }
             | Self::Choices
             | Self::Choice { .. }
@@ -711,6 +716,7 @@ impl Part {
 impl fmt::Display for Part {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Decision => f.write_str("decision"),
             Self::Plan => f.write_str("plan"),
             Self::Task { task } => write!(f, "task:{task}"),
             Self::Change { task, path } => write!(f, "task:{task}:{path}"),
@@ -1135,6 +1141,10 @@ mod tests {
 
         assert!(Passage::parse_address("2@risks").is_ok());
         assert!(Passage::parse_address("1@plan").is_err());
+
+        assert_eq!(Part::parse("decision").unwrap().to_string(), "decision");
+        assert!(Passage::parse_address("1@decision").is_err());
+        assert!(Part::Decision < Part::Plan);
 
         let qualified = Part::parse("shown:2#task:add-parser").unwrap();
         assert_eq!(qualified.to_string(), "shown:2#task:add-parser");

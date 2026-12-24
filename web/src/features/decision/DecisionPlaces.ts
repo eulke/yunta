@@ -48,6 +48,7 @@ export function findingRelatesToTask(finding: FindingView, task: TaskItem): bool
 
 export function placeIdForPart(part: Part): string {
   switch (part.kind) {
+    case "decision":
     case "plan":
       return "overview";
     case "task":

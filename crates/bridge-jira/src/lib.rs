@@ -1354,6 +1354,8 @@ async fn build_jira_outbound_action(
                     &DecisionGetParams {
                         run_id: ev.run_id.clone(),
                         decision_id: did.clone(),
+                        text: None,
+                        notes: Vec::new(),
                     },
                 )
                 .await?;

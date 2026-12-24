@@ -19,16 +19,17 @@ use yunta_domain::workflow::parse_workflow;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_engine::notes::{
     compare_passage_across_rounds, derive_note_state, extract_passage, route_note_for_option,
-    unanswered_notes_for_session,
+    unanswered_notes_for_session, AnswerDraft,
 };
 use yunta_forge::port::{InMemoryForge, PullRequestState};
 use yunta_protocol::error::ErrorCode;
-use yunta_protocol::methods::{DecisionNoteParams, DecisionResolveParams, RunRequest};
+use yunta_protocol::methods::{DecisionNoteParams, DecisionResolveParams, PartNote, RunRequest};
 use yunta_protocol::views::{
-    ExpectedRevision, NoteAnswerView, NoteState, PartDiffState, WorkflowPlace,
+    ExpectedRevision, NoteAnswerView, NoteState, PartDiffState, RunView, WorkflowPlace,
 };
 use yunta_store::sqlite::SqliteStore;
 use yunta_store::traits::EventStore;
+use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
 use yunta_workspace::git::HermeticGit;
 
 fn fixed_clock() -> Clock {
@@ -488,6 +489,7 @@ nodes:
                 option: OptionId::parse("adjust").unwrap(),
                 text: Some("Please tighten".into()),
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -512,6 +514,7 @@ nodes:
                 option: OptionId::parse("go").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -643,6 +646,7 @@ nodes:
         option: OptionId::parse("accept").unwrap(),
         text: Some("The tests pass".into()),
         answers: BTreeMap::new(),
+        notes: Vec::new(),
         delegated_actor: None,
         expected_revision: Some(run.revision),
     };
@@ -705,18 +709,22 @@ async fn changed_gate_reply_or_revision_conflicts_without_repeating_the_effect()
     for request in [
         DecisionResolveParams {
             option: OptionId::parse("decline").unwrap(),
+            notes: Vec::new(),
             ..original.clone()
         },
         DecisionResolveParams {
+            notes: Vec::new(),
             expected_revision: Some(original.expected_revision.unwrap() - 1),
             ..original.clone()
         },
         DecisionResolveParams {
             text: Some("The tests fail".into()),
+            notes: Vec::new(),
             ..original.clone()
         },
         DecisionResolveParams {
             text: Some("The tests fail".into()),
+            notes: Vec::new(),
             expected_revision: None,
             ..original.clone()
         },
@@ -961,4 +969,397 @@ async fn ten_node_noop_workflow_fixed_cost_per_node_stays_fast() {
         per_node_ms < 200.0,
         "10-node no-op fixed cost too high: {per_node_ms:.2} ms/node ({elapsed_ms:.2} ms total)"
     );
+}
+
+/// A project whose `plan` agent writes a plan that the gate `approve` shows, with every prompt the
+/// agents receive kept in the trace, and the run at its first decision.
+struct PlanAtItsGate {
+    _tmp: TempDir,
+    engine: Engine,
+    trace: Arc<TestProviderTrace>,
+    run: RunView,
+}
+
+impl PlanAtItsGate {
+    async fn open() -> Self {
+        Self::open_with("planned", ProtocolTestMode::AutoFulfill).await
+    }
+
+    /// The first decision of `workflow`: `planned`, or `built`, whose step `work` runs the tasks
+    /// of the plan.
+    async fn open_with(workflow: &str, agents: ProtocolTestMode) -> Self {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".yunta/workflows")).unwrap();
+        std::fs::write(repo.join("README.md"), "base\n").unwrap();
+        std::fs::write(
+            repo.join(".yunta/config.yaml"),
+            "version: 1\nrunners: {builder: {provider: codex}}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join(".yunta/workflows/planned.yaml"),
+            r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  approve:
+    kind: gate
+    shows: [nodes.plan.tasks]
+    ask: always
+    options:
+      - {id: go, label: Approve}
+      - {id: adjust, label: Adjust, to: plan, max: 2}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join(".yunta/workflows/built.yaml"),
+            r#"version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  plan: {kind: agent, prompt: Plan, outputs: {tasks: tasks}}
+  work: {kind: tasks, plan: nodes.plan.tasks, prompt: Do it}
+"#,
+        )
+        .unwrap();
+        let git = HermeticGit::new(
+            tmp.path().join("git-init"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
+        git.run(&repo, &["init", "-b", "main"]).unwrap();
+        git.commit_all(&repo, "initial").unwrap();
+        let engine = Engine::open(
+            repo,
+            tmp.path().join("person"),
+            tmp.path().join("data"),
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap();
+        let trace = TestProviderTrace::new();
+        engine.set_provider_factory(ProtocolTestProvider::factory(agents, trace.clone()));
+        let run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: workflow.into(),
+                    ..Default::default()
+                },
+                alice(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run.status, RunStatus::Waiting);
+        Self {
+            _tmp: tmp,
+            engine,
+            trace,
+            run,
+        }
+    }
+
+    /// The answer `option` with `text` to the decision that is open in `run`, signed over its
+    /// revision.
+    fn answer(run: &RunView, option: &str, text: &str) -> DecisionResolveParams {
+        DecisionResolveParams {
+            run_id: run.id.clone(),
+            decision_id: open_decision(run),
+            option: OptionId::parse(option).unwrap(),
+            text: Some(text.into()),
+            answers: BTreeMap::new(),
+            notes: Vec::new(),
+            delegated_actor: None,
+            expected_revision: Some(run.revision),
+        }
+    }
+
+    fn recorded(&self) -> Vec<EventBody> {
+        let events = self.engine.events_for_run(&self.run.id).unwrap();
+        events.into_iter().map(|event| event.body).collect()
+    }
+
+    fn first_task(&self) -> TaskId {
+        let gate = open_decision(&self.run);
+        let shown = self.engine.get_decision(&self.run.id, &gate).unwrap();
+        shown.plan.unwrap().tasks[0].id.clone()
+    }
+
+    fn last_prompt(&self) -> String {
+        self.trace
+            .received_prompts
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap()
+    }
+}
+
+fn alice() -> Actor {
+    Actor::person("alice", Surface::Cli)
+}
+
+fn open_decision(run: &RunView) -> DecisionId {
+    run.decisions.iter().find(|d| d.open).unwrap().id.clone()
+}
+
+/// The words a person sends with an answer that sends work back are what the next visit is
+/// about, so its agent owes them an answer before anything else.
+///
+/// Reached by: `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/projection.rs`
+#[tokio::test]
+async fn the_text_of_an_answer_that_sends_work_back_reaches_the_agent_that_does_it() {
+    let at = PlanAtItsGate::open().await;
+    let words = "Add a proof that attempts 0 to 4 keep today's delays.";
+    let gate = open_decision(&at.run);
+    at.engine
+        .note_decision(
+            &DecisionNoteParams {
+                run_id: at.run.id.clone(),
+                decision_id: gate.clone(),
+                part: Part::Plan,
+                passage: None,
+                text: "Say it in the summary too.".into(),
+                delegated_actor: None,
+            },
+            alice(),
+        )
+        .unwrap();
+    let noted = at.engine.get_run(&at.run.id).unwrap();
+    let back = at
+        .engine
+        .resolve_decision(&PlanAtItsGate::answer(&noted, "adjust", words), alice())
+        .await
+        .unwrap();
+
+    let prompt = at.last_prompt();
+    let owed = prompt
+        .split_once("### Carried Person Notes (answer each via `answer_note`)")
+        .map(|(_, notes)| notes)
+        .unwrap_or_else(|| panic!("the next visit owes no note:\n{prompt}"));
+    let first = owed
+        .lines()
+        .find(|line| line.starts_with("- Note #1"))
+        .unwrap();
+    assert!(first.contains(words), "{owed}");
+    assert!(owed.contains("Say it in the summary too."), "{owed}");
+
+    // The person reads the agent's answer where they read the round before.
+    let round = at
+        .engine
+        .get_decision(&back.id, &open_decision(&back))
+        .unwrap()
+        .previous_round
+        .unwrap();
+    let whole = round.notes.first().unwrap();
+    assert_eq!(whole.text, words);
+    assert_eq!(whole.state, NoteState::Carried);
+    assert_eq!(whole.answers.len(), 1);
+    assert_eq!(
+        at.engine.get_decision(&at.run.id, &gate).unwrap().notes[0].text,
+        words
+    );
+}
+
+/// What a person wrote about single parts travels inside the answer: recorded with it in one step
+/// or not at all, and read by the agent after the words on the whole decision.
+#[tokio::test]
+async fn notes_sent_with_an_answer_are_recorded_with_it_or_not_at_all() {
+    let at = PlanAtItsGate::open().await;
+    let task = at.first_task();
+    let on_task = PartNote {
+        part: Part::Task { task: task.clone() },
+        passage: None,
+        text: "Name the retry policy.".into(),
+    };
+    let mut answer = PlanAtItsGate::answer(&at.run, "adjust", "Start from the tests.");
+    let before = at.recorded().len();
+
+    for (part, rule) in [
+        (
+            Part::Task {
+                task: TaskId::parse("no-such-task").unwrap(),
+            },
+            "not_found",
+        ),
+        (Part::Decision, "note_on_whole_decision"),
+    ] {
+        answer.notes = vec![
+            on_task.clone(),
+            PartNote {
+                part,
+                passage: None,
+                text: "Lost?".into(),
+            },
+        ];
+        let refused = at.engine.resolve_decision(&answer, alice()).await;
+        assert_eq!(refused.unwrap_err().rule.as_deref(), Some(rule));
+        assert_eq!(
+            at.recorded().len(),
+            before,
+            "a refused answer left something"
+        );
+    }
+
+    answer.notes = vec![on_task.clone()];
+    at.engine.resolve_decision(&answer, alice()).await.unwrap();
+    let recorded = at.recorded();
+    assert!(
+        matches!(
+            &recorded[before..before + 2],
+            [
+                EventBody::DecisionNoted { part: Part::Task { .. }, .. },
+                EventBody::DecisionResolved { checked_revision, .. },
+            ] if *checked_revision == answer.expected_revision
+        ),
+        "{:?}",
+        &recorded[before..before + 2]
+    );
+    let prompt = at.last_prompt();
+    let whole = prompt.find("- Note #1 on `decision`: Start from the tests.");
+    let part = prompt.find(&format!(
+        "- Note #2 on `task:{task}`: Name the retry policy."
+    ));
+    assert!(whole.is_some() && whole < part, "{prompt}");
+
+    // The same answer sent again is the answer that was recorded; other words are not.
+    let settled = at.recorded().len();
+    at.engine.resolve_decision(&answer, alice()).await.unwrap();
+    assert_eq!(at.recorded().len(), settled);
+    answer.notes[0].text = "Name another thing.".into();
+    let conflict = at.engine.resolve_decision(&answer, alice()).await;
+    assert_eq!(
+        conflict.unwrap_err().rule.as_deref(),
+        Some("decision_already_resolved")
+    );
+}
+
+/// Before a person sends an answer, its menu says where the text and each note would go under each
+/// option, and reading it records nothing.
+#[tokio::test]
+async fn an_answer_about_to_be_sent_says_where_each_note_goes() {
+    let at = PlanAtItsGate::open().await;
+    let part = Part::Task {
+        task: at.first_task(),
+    };
+    let before = at.recorded().len();
+    let draft = AnswerDraft {
+        text: Some("Start from the tests.".into()),
+        notes: vec![PartNote {
+            part: part.clone(),
+            passage: None,
+            text: "Name the retry policy.".into(),
+        }],
+    };
+    let decision = open_decision(&at.run);
+    let shown = at
+        .engine
+        .get_decision_for_reader(&at.run.id, &decision, &draft, false)
+        .unwrap();
+    let destinations = |option: &str| -> Vec<(Part, String, Option<String>)> {
+        let entry = shown.menu.iter().find(|e| e.option.as_str() == option);
+        entry
+            .unwrap()
+            .note_routing
+            .iter()
+            .map(|d| (d.part.clone(), d.target_kind.clone(), d.target_name.clone()))
+            .collect()
+    };
+    let to_plan = |part: Part| (part, "node".to_string(), Some("plan".to_string()));
+    assert_eq!(
+        destinations("adjust"),
+        [to_plan(Part::Decision), to_plan(part.clone())]
+    );
+    // Going on sends no work back: the text stays with the answer, the note goes to its task.
+    assert_eq!(
+        destinations("go"),
+        [(part, "task".to_string(), Some(at.first_task().to_string()))]
+    );
+    assert!(shown.notes.is_empty());
+    assert_eq!(at.recorded().len(), before);
+}
+
+/// A step that failed is done again by its own agent, who reads what the person said of it. The
+/// decision is no gate, so it takes no notes on parts.
+#[tokio::test]
+async fn the_text_of_a_retry_reaches_the_step_that_failed() {
+    let at = PlanAtItsGate::open_with(
+        "planned",
+        ProtocolTestMode::TurnErrorOnly {
+            message: "the model stopped".into(),
+            fail_count: 1,
+        },
+    )
+    .await;
+    let mut answer = PlanAtItsGate::answer(&at.run, "retry", "Leave the config alone.");
+    let before = at.recorded().len();
+    answer.notes = vec![PartNote {
+        part: Part::Plan,
+        passage: None,
+        text: "Lost?".into(),
+    }];
+    let refused = at.engine.resolve_decision(&answer, alice()).await;
+    assert_eq!(refused.unwrap_err().rule.as_deref(), Some("not_a_gate"));
+    assert_eq!(at.recorded().len(), before);
+
+    answer.notes.clear();
+    at.engine.resolve_decision(&answer, alice()).await.unwrap();
+    let prompt = at.last_prompt();
+    assert!(
+        prompt.contains("- Note #1 on `decision`: Leave the config alone."),
+        "{prompt}"
+    );
+}
+
+/// What a person says of a step made of tasks is for each task of it: one task that answers does
+/// not take the words away from the next.
+#[tokio::test]
+async fn the_text_of_a_retry_reaches_every_task_of_the_step() {
+    let outside = TempDir::new().unwrap();
+    let ready = outside.path().join("ready");
+    let mut plan = sample_plan_with_code();
+    plan.tasks.truncate(2);
+    let first_passes_once_ready = format!("test -e '{}'", ready.display());
+    let checks = [first_passes_once_ready, "false".to_string()];
+    for (task, check) in plan.tasks.iter_mut().zip(checks) {
+        task.depends_on.clear();
+        task.criteria = vec![TaskCriterion::Cmd {
+            cmd: check,
+            proves: "the service is up".into(),
+            proof: Vec::new(),
+            guard: false,
+            environment: None,
+        }];
+    }
+    let tasks: Vec<TaskId> = plan.tasks.iter().map(|task| task.id.clone()).collect();
+    let at = PlanAtItsGate::open_with(
+        "built",
+        ProtocolTestMode::AutoFulfillWithPlan {
+            plan: Box::new(plan),
+        },
+    )
+    .await;
+    std::fs::write(&ready, "").unwrap();
+    let seen = at.trace.received_prompts.lock().unwrap().len();
+    at.engine
+        .resolve_decision(
+            &PlanAtItsGate::answer(&at.run, "retry", "The service is up now."),
+            alice(),
+        )
+        .await
+        .unwrap();
+    let prompts = at.trace.received_prompts.lock().unwrap()[seen..].to_vec();
+    for task in &tasks {
+        assert!(
+            prompts.iter().any(|prompt| {
+                prompt.contains(&format!("### Current Task (`{task}`)"))
+                    && prompt.contains("- Note #1 on `decision`: The service is up now.")
+            }),
+            "{task} was not told:\n{}",
+            prompts.join("\n=====\n")
+        );
+    }
 }

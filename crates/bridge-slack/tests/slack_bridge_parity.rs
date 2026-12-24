@@ -208,6 +208,8 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
             &DecisionGetParams {
                 run_id: run_b.id.clone(),
                 decision_id: dec_b.clone(),
+                text: None,
+                notes: Vec::new(),
             },
         )
         .await
@@ -1822,6 +1824,7 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
                 text: None,
                 answers: BTreeMap::new(),
                 expected_revision: None,
+                notes: Vec::new(),
                 delegated_actor: None,
             },
         )
@@ -1847,6 +1850,8 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
             &DecisionGetParams {
                 run_id: run_b.id.clone(),
                 decision_id: dec_b.clone(),
+                text: None,
+                notes: Vec::new(),
             },
         )
         .await

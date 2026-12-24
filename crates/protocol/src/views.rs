@@ -490,6 +490,8 @@ pub enum PartDiffState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RoundComparisonView {
     pub option_taken: OptionId,
+    /// The text of an answer that sent no work back. One that did is the first of `notes`, with
+    /// what the agent answered to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_text: Option<String>,
     pub notes: Vec<NoteView>,

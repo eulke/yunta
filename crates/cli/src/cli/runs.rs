@@ -97,13 +97,13 @@ pub struct DecideArgs {
     /// Explicit decision id when several are open.
     #[arg(long, value_name = "ID")]
     pub decision: Option<String>,
-    /// Optional response note for the chosen option.
+    /// What you say with the chosen option. An option that sends work back takes it to the agent.
     #[arg(short, long, value_name = "TEXT", requires = "option")]
     pub text: Option<String>,
     /// JSON file containing structured question answers.
     #[arg(long, value_name = "FILE", requires = "option")]
     pub answers: Option<PathBuf>,
-    /// Attach a note to a plan part (`[lines@]part text`).
+    /// Attach a note to a plan part (`[lines@]part text`). With an option it goes in the answer.
     #[arg(
         short = 'n',
         long = "note",

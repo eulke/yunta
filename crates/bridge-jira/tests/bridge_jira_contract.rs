@@ -1433,6 +1433,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 expected_revision: None,
+                notes: Vec::new(),
                 delegated_actor: None,
             },
         )
@@ -1475,6 +1476,8 @@ nodes:
             &yunta_protocol::methods::DecisionGetParams {
                 run_id: run_b.id.clone(),
                 decision_id: dec_b.clone(),
+                text: None,
+                notes: Vec::new(),
             },
         )
         .await

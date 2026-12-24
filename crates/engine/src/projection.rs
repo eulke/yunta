@@ -29,7 +29,7 @@ use yunta_store::traits::BlobStore;
 
 use crate::notes::{
     compare_passage_across_rounds, derive_note_state, parse_unified_diff_lines,
-    route_note_for_option,
+    route_note_for_option, AnswerDraft,
 };
 use crate::tools::validate::validate_spec_against_plan;
 use crate::workflows::sha256_hex;
@@ -963,18 +963,27 @@ pub fn project_decision_view<B: BlobStore>(
     workflow: Option<&Workflow>,
     blobs: &B,
 ) -> Result<DecisionView, ProtocolError> {
-    project_decision_view_with_slots(run_id, decision_id, events, workflow, blobs)
-        .map(|(view, _)| view)
+    project_decision_view_with_slots(
+        run_id,
+        decision_id,
+        events,
+        workflow,
+        blobs,
+        &AnswerDraft::default(),
+    )
+    .map(|(view, _)| view)
 }
 
 /// Projects [`DecisionView`] alongside the per-slot resolved documents for a gate's 1-based
-/// `shows:` list so note validation, passage quoting, and note routing share one resolver.
+/// `shows:` list so note validation, passage quoting, and note routing share one resolver. The
+/// menu says where the notes left so far go, and what `draft` holds with them.
 pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
     run_id: &RunId,
     decision_id: &DecisionId,
     events: &[Event],
     workflow: Option<&Workflow>,
     blobs: &B,
+    draft: &AnswerDraft,
 ) -> Result<(DecisionView, DecisionSlotContext), ProtocolError> {
     let mut request_question = None;
     let mut infrastructure = BTreeMap::new();
@@ -1018,7 +1027,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
     )> = Vec::new();
     let mut document_deliverers: BTreeMap<String, DocumentDelivererView> = BTreeMap::new();
     let mut base_criteria: Vec<BaseCriterionView> = Vec::new();
-    let mut notes_by_decision: BTreeMap<DecisionId, BTreeMap<NoteKey, Digest>> = BTreeMap::new();
+    let decision_notes = crate::notes::DecisionNotes::read(events);
     let mut note_answers: BTreeMap<NoteKey, Vec<NoteAnswerView>> = BTreeMap::new();
     let mut failed_sessions: BTreeSet<SessionId> = BTreeSet::new();
     let mut session_commits: BTreeMap<SessionId, String> = BTreeMap::new();
@@ -1328,25 +1337,6 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                     target_opened_seq = ev.seq.get();
                     raw_menu = menu.clone();
                     open = true;
-                }
-            }
-            EventBody::DecisionNoted {
-                decision,
-                part,
-                passage,
-                text,
-            } => {
-                let key = NoteKey {
-                    decision: decision.clone(),
-                    part: part.clone(),
-                    passage: *passage,
-                    author: ev.actor.id.clone(),
-                };
-                let map = notes_by_decision.entry(decision.clone()).or_default();
-                if let Some(d) = text {
-                    map.insert(key, d.clone());
-                } else {
-                    map.remove(&key);
                 }
             }
             EventBody::NoteAnswered {
@@ -2444,10 +2434,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         })
         .unwrap_or_default();
 
-    let raw_notes = notes_by_decision
-        .get(decision_id)
-        .cloned()
-        .unwrap_or_default();
+    let raw_notes = decision_notes.on(decision_id).cloned().unwrap_or_default();
 
     let leaf_str = node.leaf();
     let downstream_next_nodes: Vec<NodePath> = effective_workflow
@@ -2519,13 +2506,33 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         false
     };
 
+    let mut spoken_of: Vec<(
+        yunta_domain::document::Part,
+        Option<yunta_domain::document::Passage>,
+    )> = raw_notes
+        .keys()
+        .map(|k| (k.part.clone(), k.passage))
+        .collect();
+    for about in draft.parts() {
+        if !spoken_of.contains(&about) {
+            spoken_of.push(about);
+        }
+    }
+    // What a person says of the whole decision comes first, as the agent reads it.
+    spoken_of.sort_by_key(|(part, _)| *part != yunta_domain::document::Part::Decision);
+
     let mut menu_entries = Vec::new();
     for opt in &raw_menu {
+        let sent_back = decision_notes.sent_back(decision_id, &opt.id);
         let routing: Vec<_> = if let Some(wf) = effective_workflow {
-            raw_notes
-                .keys()
-                .map(|k| {
-                    let (route_plan, route_spec_writer, route_unstarted) = match &k.part {
+            spoken_of
+                .iter()
+                // The text of an answer that sends no work back stays with the answer.
+                .filter(|(part, _)| {
+                    sent_back.is_some() || *part != yunta_domain::document::Part::Decision
+                })
+                .map(|(part, passage)| {
+                    let (route_plan, route_spec_writer, route_unstarted) = match part {
                         yunta_domain::document::Part::QualifiedShown { index, .. }
                             if !shown_slots.is_empty() =>
                         {
@@ -2554,9 +2561,9 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                         _ => (plan.as_ref(), spec_writer_node.as_ref(), &unstarted_tasks),
                     };
                     let mut dest = route_note_for_option(
-                        &k.part,
-                        k.passage,
-                        opt.to.as_ref(),
+                        part,
+                        *passage,
+                        sent_back,
                         wf,
                         route_plan,
                         route_spec_writer,
@@ -2575,7 +2582,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                                     // report `no_session` (`ReachedNoSession`) rather than falsely
                                     // advertising delivery to unrelated sessions inside the call.
                                     let note_export: Option<(&NodePath, &yunta_domain::id::OutputName)> =
-                                        match &k.part {
+                                        match part {
                                             yunta_domain::document::Part::QualifiedShown {
                                                 index,
                                                 ..
@@ -2849,7 +2856,10 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             }
             let prev_shown_slots = resolve_shown_slots_at(prev_opened_seq);
             let prev_diff_files = decision_diff_files(&prev_id, events, blobs);
-            let prev_raw = notes_by_decision.get(&prev_id).cloned().unwrap_or_default();
+            let prev_raw = decision_notes.on(&prev_id).cloned().unwrap_or_default();
+            let text_is_a_note = prev_raw
+                .keys()
+                .any(|k| k.part == yunta_domain::document::Part::Decision);
             let prev_notes: Vec<NoteView> = prev_raw
                 .iter()
                 .enumerate()
@@ -2910,7 +2920,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 .collect();
             RoundComparisonView {
                 option_taken: opt_taken,
-                answer_text: ans_text,
+                answer_text: ans_text.filter(|_| !text_is_a_note),
                 notes: prev_notes,
                 part_changes: match (&effective_prev_plan, &plan) {
                     (Some(before), Some(after)) => {
@@ -4608,8 +4618,15 @@ nodes:
             ),
         ];
 
-        let (view, slot_ctx) =
-            project_decision_view_with_slots(&run_id, &dec_id, &events, Some(&wf), &blobs).unwrap();
+        let (view, slot_ctx) = project_decision_view_with_slots(
+            &run_id,
+            &dec_id,
+            &events,
+            Some(&wf),
+            &blobs,
+            &AnswerDraft::default(),
+        )
+        .unwrap();
 
         // 1. Mismatched `(beta, tests/shared.rs)` on slot 1 must be rejected with NotFound.
         let (part_plan, part_proofs, part_task_proofs) = resolve_part_docs(
@@ -4901,6 +4918,7 @@ nodes:
             &events_unqual,
             Some(&root_wf),
             &blobs,
+            &AnswerDraft::default(),
         )
         .unwrap();
         let approve = view_unqual
@@ -5017,6 +5035,7 @@ nodes:
             &events_sub,
             Some(&root_wf),
             &blobs,
+            &AnswerDraft::default(),
         )
         .unwrap();
         let revise = view_sub
@@ -5132,9 +5151,15 @@ nodes:
             ),
         ];
 
-        let (view, slot_ctx) =
-            project_decision_view_with_slots(&run_id, &dec_id, &events, Some(&root_wf), &blobs)
-                .unwrap();
+        let (view, slot_ctx) = project_decision_view_with_slots(
+            &run_id,
+            &dec_id,
+            &events,
+            Some(&root_wf),
+            &blobs,
+            &AnswerDraft::default(),
+        )
+        .unwrap();
         assert!(
             slot_ctx.shown_slots.is_empty(),
             "missing child workflow blob must NOT inherit colliding root gate's `shows:` slots"

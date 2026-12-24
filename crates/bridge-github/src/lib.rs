@@ -509,6 +509,8 @@ pub(crate) async fn prepare_github_public_event(
                     &DecisionGetParams {
                         run_id: ev.run_id.clone(),
                         decision_id: dec_id.clone(),
+                        text: None,
+                        notes: Vec::new(),
                     },
                 )
                 .await?;
