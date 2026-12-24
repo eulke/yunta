@@ -1,5 +1,6 @@
-//! What a run does, as a person reads it: one sentence, the stops of its route and the decisions
-//! that can be settled before it starts.
+//! What a run does, as a person reads it: one sentence, the stops of its route, the decisions
+//! that can be settled before it starts and, once it is on its way, where it is and whether it
+//! needs its reader.
 //!
 //! The same reading serves a request nobody started and a run on its way, so the route a person
 //! saw before the start is the one they follow after it. Screens paint it as it comes: none of
@@ -9,6 +10,11 @@
 //! answer given at the start decides the steps after its gate before the run reaches it, for as
 //! long as the scheduler would take that answer. A step no walk contains shows by what it does:
 //! an invariant always, a repair on standby once the run owes it a visit.
+//!
+//! [`Progress`] says the last two over the same route as the rail, so the words and the stops
+//! never disagree. It promises a stop for a person only when the walk is certain of it: a gate
+//! that waits on an undecided step, or on a workflow the run has not entered, may never come, and
+//! `Nothing for you right now` is all that can be said of it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,15 +24,16 @@ use serde::{Deserialize, Serialize};
 use crate::check::CheckedWorkflow;
 use crate::document::DocumentKind;
 use crate::expr::{collect_refs, ValueEnv};
-use crate::fold::RunState;
-use crate::id::{GateId, NodeId, NodePath, RunnerName};
+use crate::event::{DecisionKind, RunOutcome, RunStatus};
+use crate::fold::{OpenDecision, RunState};
+use crate::id::{DecisionId, GateId, NodeId, NodePath, RunnerName, Timestamp};
 use crate::scheduler::{
-    asks_always, foreseen_walk, nodes_inputs_rule_out, standing_given_answer, walk_progress, Visit,
-    Walk,
+    asks_always, expiry_option, foreseen_walk, nodes_inputs_rule_out, project_call_state,
+    standing_given_answer, walk_progress, Visit, Walk,
 };
 use crate::workflow::{
     GateNode, GateOption, IfMissing, InputType, Node, NodeKind, OutputType, PullRequestNode,
-    ReadKind, WorkflowInput,
+    ReadKind, TaskPlanSource, WorkflowInput,
 };
 
 /// What a run of a request does, said before it starts.
@@ -575,7 +582,7 @@ impl<'a> Route<'a> {
         }
         if shows_findings(gate) {
             "to settle the findings".to_owned()
-        } else if gate.shows.iter().any(|read| read.kind == ReadKind::Changes) {
+        } else if shows_changes(gate) {
             "to approve the changes".to_owned()
         } else if gate.shows.iter().any(|read| self.is_plan(&read.kind)) {
             "to approve the plan".to_owned()
@@ -605,6 +612,21 @@ impl<'a> Route<'a> {
             _ => None,
         };
         matches!(document, Some(DocumentKind::Tasks | DocumentKind::Spec))
+    }
+
+    /// The step whose tasks the gate shows. Not a proof written for them, nor a document that
+    /// reached the workflow as an input.
+    fn plan_shown(&self, gate: &'a GateNode) -> Option<&'a NodeId> {
+        gate.shows.iter().find_map(|read| match &read.kind {
+            ReadKind::NodeOutput { node, output, .. } => {
+                writes_a_plan(self.plan.declared_outputs_for(node).get(output)).then_some(node)
+            }
+            _ => None,
+        })
+    }
+
+    fn step(&self, id: &NodeId) -> Option<&RouteStep<'a>> {
+        self.steps.iter().find(|step| step.id == id)
     }
 
     fn asks_only_about_findings(&self, pull_request: Option<&PullRequest<'_>>) -> bool {
@@ -737,6 +759,397 @@ fn shows_findings(gate: &GateNode) -> bool {
     gate.shows
         .iter()
         .any(|read| read.kind == ReadKind::Findings)
+}
+
+fn writes_a_plan(output: Option<&OutputType>) -> bool {
+    matches!(output, Some(OutputType::Document(DocumentKind::Tasks)))
+}
+
+fn shows_changes(gate: &GateNode) -> bool {
+    gate.shows.iter().any(|read| read.kind == ReadKind::Changes)
+}
+
+/// The step as a person reads it: `plan`, and `repair / plan` for one a called workflow runs.
+#[must_use]
+pub fn step_name(node: &NodePath) -> String {
+    node.as_str().replace('/', " / ")
+}
+
+/// Whether the run needs the reader, and when: `Nothing for you until the plan is ready`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Outlook {
+    pub text: String,
+    /// When what the text says happens by itself. A screen adds it in the reader's own clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Timestamp>,
+}
+
+impl From<String> for Outlook {
+    fn from(text: String) -> Self {
+        Self { text, at: None }
+    }
+}
+
+impl From<&str> for Outlook {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+/// The plans a step wrote. The state keeps the last document of a step and not the visit that
+/// wrote it, so who reads the log says it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlansWritten {
+    pub rounds: u32,
+    /// Whether the last one is of the visit the step is in.
+    pub in_this_visit: bool,
+}
+
+/// The person the words are for.
+#[derive(Debug, Clone, Copy)]
+pub struct Reader<'a> {
+    /// The open decisions they can answer.
+    pub answers: &'a BTreeSet<DecisionId>,
+    /// Whether the plan under way answers words they wrote.
+    pub wrote_the_note: bool,
+}
+
+/// The pull request a run left, as the forge last said.
+#[derive(Debug, Clone, Copy)]
+pub struct PullRequestNews<'a> {
+    pub number: u64,
+    /// `open`, or the option of an external gate its state stands for: `merged`.
+    pub state: &'a str,
+    /// The last try to read it failed.
+    pub stale: bool,
+}
+
+/// A run on its way with what only its log tells, to say in a few words where it is and whether
+/// it needs a person. Not [`RunState`], which holds no workflow.
+#[derive(Debug, Clone, Copy)]
+pub struct Progress<'a> {
+    pub state: &'a RunState,
+    pub plan: &'a CheckedWorkflow,
+    /// The workflow of each call the run is in, by the path of the call.
+    pub calls: &'a BTreeMap<NodePath, CheckedWorkflow>,
+    pub plans: &'a BTreeMap<NodePath, PlansWritten>,
+    /// What the run's own checks go by, when the open failure is theirs: `tests`.
+    pub red_checks: Option<&'a str>,
+}
+
+/// The next stop of a run for a person.
+enum NextAsk {
+    At { gate: String, shows: Option<Shown> },
+    /// A gate that comes or not, depending on what the run does before it.
+    Maybe,
+}
+
+enum Shown {
+    Plan,
+    PlanAgain,
+}
+
+impl<'a> Progress<'a> {
+    /// The open decision the words are about: the first the reader can answer, else the first.
+    #[must_use]
+    pub fn decision_for(&self, reader: &Reader<'_>) -> Option<&'a OpenDecision> {
+        self.state
+            .open_decisions
+            .values()
+            .min_by_key(|open| (!reader.answers.contains(&open.decision), open.opened_at_seq))
+    }
+
+    /// The workflow whose step the path names.
+    #[must_use]
+    pub fn plan_of(&self, node: &NodePath) -> Option<&'a CheckedWorkflow> {
+        match node.parent() {
+            None => Some(self.plan),
+            Some(call) => self.calls.get(&call),
+        }
+    }
+
+    /// The label of the option the decision takes by itself when nobody answers in time.
+    #[must_use]
+    pub fn answers_itself(&self, open: &'a OpenDecision) -> Option<&'a str> {
+        let option = expiry_option(open, self.plan_of(&open.node)?)?;
+        open.menu
+            .iter()
+            .find(|entry| entry.id == *option)
+            .map(|entry| entry.label.as_str())
+    }
+
+    /// Where the run is, in a few words: `Planning`, `The plan is ready for you`, `tests failed`.
+    #[must_use]
+    pub fn moment(&self, reader: &Reader<'_>) -> String {
+        match self.state.status {
+            RunStatus::Finished if self.state.outcome == Some(RunOutcome::NoChanges) => {
+                "Finished without changes".to_owned()
+            }
+            RunStatus::Finished => "Delivered".to_owned(),
+            RunStatus::Closed => "Closed".to_owned(),
+            RunStatus::Stopped => "Stopped".to_owned(),
+            RunStatus::Running | RunStatus::Waiting => match self.decision_for(reader) {
+                Some(open) => self.asking(open, reader),
+                None => self.working(reader),
+            },
+        }
+    }
+
+    fn asking(&self, open: &OpenDecision, reader: &Reader<'_>) -> String {
+        let name = step_name(&open.node);
+        if open.kind == DecisionKind::Failure {
+            return format!("{} failed", self.red_checks.unwrap_or(&name));
+        }
+        let whom = if reader.answers.contains(&open.decision) {
+            "you"
+        } else {
+            "an approver"
+        };
+        let gate = (open.kind == DecisionKind::Gate)
+            .then(|| self.plan_of(&open.node))
+            .flatten()
+            .and_then(|plan| match &plan.workflow.nodes.get(&open.node.leaf())?.kind {
+                NodeKind::Gate(gate) => Some((plan, gate)),
+                _ => None,
+            });
+        match gate {
+            Some((_, gate)) if shows_changes(gate) => format!("The change is ready for {whom}"),
+            Some((plan, gate)) => match Route::of(self.state, plan).plan_shown(gate) {
+                Some(writer) => match self.rounds_of(&beside(&open.node, writer)) {
+                    0 | 1 => format!("The plan is ready for {whom}"),
+                    round => format!("Round {round} is ready for {whom}"),
+                },
+                None => format!("{name} asks {whom}"),
+            },
+            None => format!("{name} asks {whom}"),
+        }
+    }
+
+    fn rounds_of(&self, writer: &NodePath) -> u32 {
+        self.plans.get(writer).map_or(0, |plans| plans.rounds)
+    }
+
+    /// What the run works on. With several steps at work, a plan goes first and its building
+    /// next, whoever started before.
+    fn working(&self, reader: &Reader<'_>) -> String {
+        let mut at_work: Vec<_> = self
+            .state
+            .nodes
+            .iter()
+            .filter(|(path, visit)| visit.in_flight && !self.state.active_calls.contains_key(path))
+            .map(|(path, visit)| (visit.last_started_seq, path))
+            .collect();
+        at_work.sort_unstable();
+        let mut builds = false;
+        for (_, path) in &at_work {
+            let written = self.plans.get(*path).copied().unwrap_or_default();
+            let (plans, tasks) = self.does_with_a_plan(path);
+            if plans && !written.in_this_visit {
+                return match (written.rounds, reader.wrote_the_note) {
+                    (0, _) => "Planning".to_owned(),
+                    (_, true) => "Planning again with your note".to_owned(),
+                    (_, false) => "Planning again".to_owned(),
+                };
+            }
+            builds |= tasks;
+        }
+        if builds {
+            return "Building the plan".to_owned();
+        }
+        at_work
+            .first()
+            .map(|(_, path)| step_name(path))
+            .or_else(|| self.next_step(&Route::of(self.state, self.plan), None))
+            .map_or_else(|| "Working".to_owned(), |step| format!("At {step}"))
+    }
+
+    /// Whether the step writes a plan, and whether it builds one. A step that plans for itself
+    /// does both.
+    fn does_with_a_plan(&self, path: &NodePath) -> (bool, bool) {
+        let step = self
+            .plan_of(path)
+            .and_then(|plan| Some((plan, plan.workflow.nodes.get(&path.leaf())?)));
+        match step {
+            Some((_, node)) if matches!(node.kind, NodeKind::Tasks(_)) => {
+                let for_itself = matches!(&node.kind, NodeKind::Tasks(tasks) if matches!(tasks.plan, TaskPlanSource::SelfPlan));
+                (for_itself, true)
+            }
+            Some((plan, _)) => {
+                let outputs = plan.declared_outputs_for(&path.leaf());
+                (outputs.values().any(|kind| writes_a_plan(Some(kind))), false)
+            }
+            None => (false, false),
+        }
+    }
+
+    /// The first step nobody started yet, while the run is between two.
+    fn next_step(&self, route: &Route<'_>, within: Option<&NodePath>) -> Option<String> {
+        route.steps.iter().find_map(|step| {
+            let path = inside(within, step.id);
+            match step.mark {
+                RouteStopMark::Running => {
+                    self.in_the_call(&path, |called| self.next_step(called, Some(&path)))
+                }
+                RouteStopMark::Ahead | RouteStopMark::Asks if route.runs_for_certain(step) => {
+                    Some(step_name(&path))
+                }
+                _ => None,
+            }
+        })
+    }
+
+    /// The route of the workflow the call runs, when the run is in it.
+    fn in_the_call<T>(
+        &self,
+        call: &NodePath,
+        read: impl FnOnce(&Route<'_>) -> Option<T>,
+    ) -> Option<T> {
+        let plan = self.calls.get(call)?;
+        let frame = self.state.active_calls.get(call)?;
+        let state = project_call_state(self.state, call, frame);
+        read(&Route::of(&state, plan))
+    }
+
+    /// Whether the run needs the reader, and when.
+    #[must_use]
+    pub fn outlook(
+        &self,
+        reader: &Reader<'_>,
+        pull_request: Option<PullRequestNews<'_>>,
+    ) -> Outlook {
+        match self.state.status {
+            RunStatus::Finished | RunStatus::Closed => self.left_behind(pull_request).into(),
+            RunStatus::Stopped => "It goes on when you resume it".into(),
+            RunStatus::Running | RunStatus::Waiting => match self.decision_for(reader) {
+                Some(open) => self.waits_on(open, reader),
+                None => match self.next_ask(&Route::of(self.state, self.plan), None) {
+                    None => "Nothing for you unless something fails".into(),
+                    Some(NextAsk::Maybe) => "Nothing for you right now".into(),
+                    Some(NextAsk::At { shows, gate }) => match shows {
+                        Some(Shown::Plan) => "Nothing for you until the plan is ready".into(),
+                        Some(Shown::PlanAgain) => {
+                            "Nothing for you until the new plan is ready".into()
+                        }
+                        None => format!("Nothing for you until {gate}").into(),
+                    },
+                },
+            },
+        }
+    }
+
+    fn waits_on(&self, open: &'a OpenDecision, reader: &Reader<'_>) -> Outlook {
+        if !reader.answers.contains(&open.decision) {
+            return "Waiting for an approver".into();
+        }
+        if let (Some(option), Some(at)) = (self.answers_itself(open), open.expires_at) {
+            return Outlook {
+                text: format!("Answers itself with {option}"),
+                at: Some(at),
+            };
+        }
+        let committed = self.state.has_changes();
+        match open.kind {
+            DecisionKind::Gate if !committed => "Nothing is written until you answer".into(),
+            DecisionKind::Gate if self.holds_the_pull_request(&open.node) => {
+                "No pull request until you answer".into()
+            }
+            DecisionKind::Failure if committed => "The change is safe on the run's branch".into(),
+            _ => "The run waits for your answer".into(),
+        }
+    }
+
+    /// Whether the pull request of the run waits on the step: on the gate itself, or on the call
+    /// it is in.
+    fn holds_the_pull_request(&self, node: &NodePath) -> bool {
+        std::iter::successors(Some(node.clone()), NodePath::parent).any(|path| {
+            self.plan_of(&path).is_some_and(|plan| {
+                Route::of(self.state, plan)
+                    .pull_request(None)
+                    .is_some_and(|pull_request| pull_request.waits_on(&path.leaf()))
+            })
+        })
+    }
+
+    fn next_ask(&self, route: &Route<'_>, within: Option<&NodePath>) -> Option<NextAsk> {
+        let in_order = route.plan.topo_order.iter();
+        in_order.filter_map(|id| route.step(id)).find_map(|step| {
+            let path = inside(within, step.id);
+            match (&step.node.kind, step.mark) {
+                (NodeKind::Gate(gate), RouteStopMark::Asks) => Some(NextAsk::At {
+                    gate: step_name(&path),
+                    shows: route.plan_shown(gate).map(|writer| {
+                        let plans = self.plans.get(&beside(&path, writer)).copied();
+                        let plans = plans.unwrap_or_default();
+                        let one_more = !plans.in_this_visit
+                            && route
+                                .step(writer)
+                                .is_some_and(|step| step.mark != RouteStopMark::Done);
+                        if plans.rounds + u32::from(one_more) > 1 {
+                            Shown::PlanAgain
+                        } else {
+                            Shown::Plan
+                        }
+                    }),
+                }),
+                (NodeKind::Gate(_), RouteStopMark::Ahead)
+                    if route.walk.unresolved.contains(step.id)
+                        && route.stops_for_a_person(step.node) =>
+                {
+                    Some(NextAsk::Maybe)
+                }
+                (NodeKind::Gate(gate), RouteStopMark::Answered) if shows_findings(gate) => {
+                    Some(NextAsk::Maybe)
+                }
+                (NodeKind::Call(_), RouteStopMark::Running) => {
+                    self.in_the_call(&path, |called| self.next_ask(called, Some(&path)))
+                }
+                (NodeKind::Call(_), RouteStopMark::Ahead) if route.plan.may_ask_inside(step.id) => {
+                    Some(NextAsk::Maybe)
+                }
+                _ => None,
+            }
+        })
+    }
+
+    /// What a run that ended left.
+    fn left_behind(&self, pull_request: Option<PullRequestNews<'_>>) -> String {
+        if let Some(PullRequestNews {
+            number,
+            state,
+            stale,
+        }) = pull_request
+        {
+            let became = match state {
+                "merged" => "was merged",
+                "closed" => "was closed",
+                _ if stale => "was open when the forge last answered",
+                "approved" => "is approved",
+                "changes_requested" => "asks for changes",
+                _ => "is open",
+            };
+            return format!("Pull request #{number} {became}");
+        }
+        if self.state.status == RunStatus::Closed {
+            return "Closed without a pull request".to_owned();
+        }
+        if self.state.outcome == Some(RunOutcome::NoChanges) {
+            return "It ended without changes".to_owned();
+        }
+        self.state.bound_branch.as_deref().map_or_else(
+            || "The change is on the run's branch".to_owned(),
+            |branch| format!("The change is on branch {branch}"),
+        )
+    }
+}
+
+/// The step of the workflow the call runs, or of the run's own.
+fn inside(call: Option<&NodePath>, step: &NodeId) -> NodePath {
+    call.map_or_else(|| NodePath::from_node(step), |call| call.join(step))
+}
+
+/// Another step of the workflow `node` is in.
+fn beside(node: &NodePath, step: &NodeId) -> NodePath {
+    inside(node.parent().as_ref(), step)
 }
 
 /// `a`, `a and b`, `a, b and c`.
@@ -938,6 +1351,12 @@ nodes:
     struct Run {
         state: RunState,
         plan: CheckedWorkflow,
+        calls: BTreeMap<NodePath, CheckedWorkflow>,
+        plans: BTreeMap<NodePath, PlansWritten>,
+        red_checks: Option<&'static str>,
+        /// When the decisions it opens are due.
+        due: Option<Timestamp>,
+        note_is_theirs: bool,
         seq: Seq,
     }
 
@@ -947,6 +1366,11 @@ nodes:
             let mut run = Self {
                 state: RunState::default(),
                 plan,
+                calls: BTreeMap::new(),
+                plans: BTreeMap::new(),
+                red_checks: None,
+                due: None,
+                note_is_theirs: false,
                 seq: Seq::FIRST,
             };
             run.log(EventBody::RunCreated {
@@ -990,6 +1414,9 @@ nodes:
 
         fn starts(&mut self, node: &str) {
             let node = NodePath::parse(node).unwrap();
+            if let Some(written) = self.plans.get_mut(&node) {
+                written.in_this_visit = false;
+            }
             self.log(EventBody::NodeStarted {
                 visit: self.visit(&node) + 1,
                 node,
@@ -1049,16 +1476,10 @@ nodes:
         }
 
         fn passes_its_checks(&mut self) {
-            let commit = format!("commit-{}", self.seq.get());
-            self.log(EventBody::CommitRecorded {
-                sha: commit.clone(),
-                node: NodePath::parse("fix").unwrap(),
-                task: None,
-                step: StepId::example(),
-            });
+            self.commits();
             self.log(EventBody::DeliveryJudged {
                 step: StepId::example(),
-                commit,
+                commit: self.state.head_commit.clone(),
                 delivery_point: "ship".into(),
                 results: Vec::new(),
                 includes_enclosing_invariants: true,
@@ -1078,17 +1499,98 @@ nodes:
         }
 
         fn opens_a_decision_at(&mut self, node: &str, menu: Vec<DecisionOption>) {
+            self.opens(DecisionKind::Gate, DecisionId::example(), node, menu);
+        }
+
+        fn opens(
+            &mut self,
+            decision_kind: DecisionKind,
+            decision: DecisionId,
+            node: &str,
+            menu: Vec<DecisionOption>,
+        ) {
             self.log(EventBody::DecisionOpened {
-                decision: DecisionId::example(),
-                decision_kind: DecisionKind::Gate,
+                decision,
+                decision_kind,
                 node: NodePath::parse(node).unwrap(),
                 menu,
                 commit: None,
-                expires_at: None,
+                expires_at: self.due,
                 parked_session: None,
                 discarded_auto: None,
                 allowed_approvers: None,
             });
+        }
+
+        fn commits(&mut self) {
+            self.log(EventBody::CommitRecorded {
+                sha: format!("commit-{}", self.seq.get()),
+                node: NodePath::parse("fix").unwrap(),
+                task: None,
+                step: StepId::example(),
+            });
+        }
+
+        /// The step delivers its plan, in the visit it is in.
+        fn plans(&mut self, node: &str) {
+            let node = NodePath::parse(node).unwrap();
+            let written = self.plans.entry(node).or_default();
+            written.rounds += 1;
+            written.in_this_visit = true;
+        }
+
+        /// The run enters the workflow of the call, whose steps are `source`.
+        fn enters(&mut self, call: &str, source: &str) {
+            self.starts(call);
+            let node = NodePath::parse(call).unwrap();
+            self.calls.insert(node.clone(), checked(source));
+            self.log(EventBody::CallEntered {
+                node,
+                visit: 1,
+                workflow: WorkflowName::parse("audit").unwrap(),
+                workflow_digest: Digest::example(),
+                inputs: BTreeMap::new(),
+                given_gates: BTreeMap::new(),
+                call_depth: 1,
+                workflow_pack: None,
+                workflow_pack_digest: None,
+                input_documents: BTreeMap::new(),
+                prompt_files: BTreeMap::new(),
+            });
+        }
+
+        fn is_over(&mut self, outcome: RunOutcome) {
+            self.log(EventBody::RunFinished {
+                outcome,
+                receipt: Digest::example(),
+            });
+        }
+
+        fn progress(&self) -> Progress<'_> {
+            Progress {
+                state: &self.state,
+                plan: &self.plan,
+                calls: &self.calls,
+                plans: &self.plans,
+                red_checks: self.red_checks,
+            }
+        }
+
+        /// Its moment and its outlook for somebody who can answer whatever it asks.
+        fn says(&self) -> (String, String) {
+            let answers = self.state.open_decisions.keys().cloned().collect();
+            self.says_to(&Reader {
+                answers: &answers,
+                wrote_the_note: self.note_is_theirs,
+            })
+        }
+
+        fn says_to(&self, reader: &Reader<'_>) -> (String, String) {
+            let progress = self.progress();
+            (
+                progress.moment(reader),
+                progress.outlook(reader, None).text,
+            )
         }
 
         fn is_answered(&mut self, option: &str) {
@@ -1492,10 +1994,7 @@ nodes:
 
         let ends = |run: &mut Run| {
             run.does("accept");
-            run.log(EventBody::RunFinished {
-                outcome: RunOutcome::Delivered,
-                receipt: Digest::example(),
-            });
+            run.is_over(RunOutcome::Delivered);
             run.route()
         };
         let on_findings = repairs_when("open(\"major\") > 0");
@@ -1520,6 +2019,300 @@ nodes:
             ends(&mut repaired),
             "write (done), repair (done), accept (done)"
         );
+    }
+
+    /// What a run says of itself: `moment · outlook`.
+    #[track_caller]
+    fn says(run: &Run, moment: &str, outlook: &str) {
+        assert_eq!(run.says(), (moment.to_owned(), outlook.to_owned()));
+    }
+
+    /// The thorough route of the pack, from its plan on.
+    fn planning() -> Run {
+        let mut run = Run::start(&source("fragua"), "kind=bug, depth=thorough");
+        run.does("sort");
+        run.does("kind");
+        run.does("depth");
+        run.starts("plan");
+        run
+    }
+
+    /// The same, at the gate that shows the plan.
+    fn at_the_plan() -> Run {
+        let mut run = planning();
+        run.plans("plan");
+        run.finishes("plan");
+        run.does("spec");
+        run.asks_at("approve-plan");
+        run
+    }
+
+    #[test]
+    fn while_it_plans_nothing_is_for_the_reader_until_the_plan_is_ready() {
+        let mut run = planning();
+        says(&run, "Planning", "Nothing for you until the plan is ready");
+        run.plans("plan");
+        run.finishes("plan");
+        run.starts("spec");
+        says(&run, "At spec", "Nothing for you until the plan is ready");
+    }
+
+    #[test]
+    fn at_the_plan_nothing_is_written_until_the_reader_answers() {
+        says(
+            &at_the_plan(),
+            "The plan is ready for you",
+            "Nothing is written until you answer",
+        );
+    }
+
+    #[test]
+    fn a_plan_sent_back_is_written_again_with_the_note_of_whoever_sent_it() {
+        let mut run = at_the_plan();
+        run.is_answered("adjust");
+        run.is_sent("approve-plan", "plan");
+        run.starts("plan");
+        let until = "Nothing for you until the new plan is ready";
+        says(&run, "Planning again", until);
+        run.note_is_theirs = true;
+        says(&run, "Planning again with your note", until);
+        run.plans("plan");
+        run.finishes("plan");
+        run.starts("spec");
+        says(&run, "At spec", until);
+        run.finishes("spec");
+        run.asks_at("approve-plan");
+        says(
+            &run,
+            "Round 2 is ready for you",
+            "Nothing is written until you answer",
+        );
+    }
+
+    #[test]
+    fn while_it_builds_the_next_gate_is_named() {
+        let mut run = at_the_plan();
+        run.is_answered("approve");
+        run.finishes("approve-plan");
+        run.starts("implement");
+        says(&run, "Building the plan", "Nothing for you until ship");
+        run.finishes("implement");
+        run.starts("review-thorough");
+        says(&run, "At review-thorough", "Nothing for you until ship");
+        run.finishes("review-thorough");
+        run.commits();
+        says(&run, "At tests", "Nothing for you until ship");
+    }
+
+    #[test]
+    fn a_step_that_plans_for_itself_plans_and_then_builds() {
+        let mut run = Run::start(&source("fix"), "");
+        run.starts("fix");
+        says(&run, "Planning", "Nothing for you until ship");
+        run.plans("fix");
+        says(&run, "Building the plan", "Nothing for you until ship");
+    }
+
+    #[test]
+    fn a_gate_that_may_not_come_promises_nothing() {
+        let mut run = Run::start(&source("fragua"), "");
+        run.starts("sort");
+        says(&run, "At sort", "Nothing for you right now");
+        // Answered at the start, and asked again when a finding is open.
+        let mut run = Run::start(&source("fix"), "ship=ship");
+        run.starts("fix");
+        says(&run, "Planning", "Nothing for you unless something fails");
+        let mut run = Run::start(&source("fragua"), "kind=bug, depth=quick, ship=ship");
+        run.starts("sort");
+        says(&run, "At sort", "Nothing for you right now");
+    }
+
+    #[test]
+    fn with_no_gate_ahead_only_a_failure_needs_the_reader() {
+        let edits = "kind: agent, permissions: edit, scope: tree, prompt: Write it.";
+        let mut run = Run::start(&of(&format!("  write: {{{edits}}}\n")), "");
+        says(&run, "At write", "Nothing for you unless something fails");
+        run.starts("write");
+        says(&run, "At write", "Nothing for you unless something fails");
+    }
+
+    #[test]
+    fn no_pull_request_opens_before_the_gate_it_waits_on_is_answered() {
+        let mut run = Run::start(&source("fix"), "");
+        run.does("fix");
+        run.passes_its_checks();
+        run.asks_at("ship");
+        says(
+            &run,
+            "The change is ready for you",
+            "No pull request until you answer",
+        );
+        // A gate nothing is delivered after.
+        let write = "  write: {kind: agent, permissions: edit, scope: tree, prompt: Write it.}\n";
+        let mut run = Run::start(&of(&format!("{write}{}", gate("accept", ", after: [write]"))), "");
+        run.does("write");
+        run.commits();
+        run.asks_at("accept");
+        says(&run, "accept asks you", "The run waits for your answer");
+    }
+
+    #[test]
+    fn a_failure_after_a_commit_leaves_the_change_on_its_branch() {
+        let mut run = Run::start(&source("fix"), "");
+        run.starts("fix");
+        run.fails("fix");
+        run.opens(DecisionKind::Failure, DecisionId::example(), "fix", Vec::new());
+        says(&run, "fix failed", "The run waits for your answer");
+        run.commits();
+        says(&run, "fix failed", "The change is safe on the run's branch");
+        // The run's own checks fail where the change is delivered, and go by their own name.
+        run.red_checks = Some("tests");
+        says(&run, "tests failed", "The change is safe on the run's branch");
+    }
+
+    #[test]
+    fn any_other_decision_waits_for_the_answer() {
+        for kind in [DecisionKind::Questions, DecisionKind::Scope, DecisionKind::Cap] {
+            let mut run = Run::start(&source("fix"), "");
+            run.starts("fix");
+            run.commits();
+            run.opens(kind, DecisionId::example(), "fix", Vec::new());
+            says(&run, "fix asks you", "The run waits for your answer");
+        }
+    }
+
+    #[test]
+    fn a_decision_that_answers_itself_says_with_what_and_when() {
+        let due = Timestamp::example();
+        let gates = gate("look", ", expires: 3h, on_expiry: no");
+        let mut run = Run::start(&of(&gates), "");
+        run.due = Some(due);
+        run.asks_at("look");
+        let decision = DecisionId::example();
+        let answers = BTreeSet::from([decision.clone()]);
+        let reader = Reader {
+            answers: &answers,
+            wrote_the_note: false,
+        };
+        assert_eq!(
+            run.progress().outlook(&reader, None),
+            Outlook {
+                text: "Answers itself with No".into(),
+                at: Some(due),
+            }
+        );
+        // One that holds a note waits for the person who wrote it.
+        run.log(EventBody::DecisionNoted {
+            decision,
+            part: crate::document::Part::Decision,
+            passage: None,
+            text: Some(Digest::example()),
+        });
+        assert_eq!(
+            run.progress().outlook(&reader, None),
+            "Nothing is written until you answer".into()
+        );
+    }
+
+    #[test]
+    fn a_reader_who_cannot_answer_reads_who_can() {
+        let reader = Reader {
+            answers: &BTreeSet::new(),
+            wrote_the_note: false,
+        };
+        assert_eq!(
+            at_the_plan().says_to(&reader),
+            (
+                "The plan is ready for an approver".to_owned(),
+                "Waiting for an approver".to_owned()
+            )
+        );
+    }
+
+    /// Of two open decisions the reader reads about the one that is theirs.
+    #[test]
+    fn of_two_decisions_the_words_are_about_the_one_the_reader_can_answer() {
+        let mut run = Run::start(&source("fix"), "");
+        run.starts("fix");
+        let second = DecisionId::parse("01J00000000000000000000009").unwrap();
+        run.opens(DecisionKind::Scope, DecisionId::example(), "first", Vec::new());
+        run.opens(DecisionKind::Questions, second.clone(), "second", Vec::new());
+        assert_eq!(run.says().0, "first asks you");
+        let reader = Reader {
+            answers: &BTreeSet::from([second]),
+            wrote_the_note: false,
+        };
+        assert_eq!(run.says_to(&reader).0, "second asks you");
+    }
+
+    #[test]
+    fn a_gate_inside_a_called_workflow_is_the_next_stop_too() {
+        let called = of(&format!(
+            "  look: {{kind: command, script: 'true'}}\n{}",
+            gate("agree", ", after: [look]")
+        ));
+        let ship = gate("ship", ", after: [audit]");
+        let mut run = Run::start(&of(&format!("  audit: {{kind: call, workflow: audit}}\n{ship}")), "");
+        run.enters("audit", &called);
+        says(&run, "At audit / look", "Nothing for you until audit / agree");
+        run.starts("audit/look");
+        says(&run, "At audit / look", "Nothing for you until audit / agree");
+        run.finishes("audit/look");
+        run.starts("audit/agree");
+        run.opens_a_decision_at("audit/agree", Vec::new());
+        says(
+            &run,
+            "audit / agree asks you",
+            "Nothing is written until you answer",
+        );
+        run.is_answered("yes");
+        run.finishes("audit/agree");
+        says(&run, "At ship", "Nothing for you until ship");
+    }
+
+    #[test]
+    fn a_run_that_stopped_or_ended_says_what_it_left() {
+        let mut run = Run::start(&source("fix"), "");
+        run.log(EventBody::RunStopped {
+            reason: crate::event::StopReason::Person,
+        });
+        says(&run, "Stopped", "It goes on when you resume it");
+        run.log(EventBody::RunClosed);
+        says(&run, "Closed", "Closed without a pull request");
+
+        let mut run = Run::start(&source("fix"), "");
+        run.is_over(RunOutcome::NoChanges);
+        says(&run, "Finished without changes", "It ended without changes");
+
+        let mut run = Run::start(&source("fix"), "");
+        run.log(EventBody::BranchBound {
+            branch_name: "yunta/fix".into(),
+            remote: "origin".into(),
+        });
+        run.is_over(RunOutcome::Delivered);
+        says(&run, "Delivered", "The change is on branch yunta/fix");
+        let nobody = Reader {
+            answers: &BTreeSet::new(),
+            wrote_the_note: false,
+        };
+        for (state, stale, became) in [
+            ("open", false, "is open"),
+            ("open", true, "was open when the forge last answered"),
+            ("approved", false, "is approved"),
+            ("changes_requested", false, "asks for changes"),
+            ("merged", true, "was merged"),
+            ("closed", false, "was closed"),
+        ] {
+            let news = PullRequestNews {
+                number: 212,
+                state,
+                stale,
+            };
+            assert_eq!(
+                run.progress().outlook(&nobody, Some(news)).text,
+                format!("Pull request #212 {became}")
+            );
+        }
     }
 
     #[test]

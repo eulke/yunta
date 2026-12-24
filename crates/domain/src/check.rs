@@ -149,6 +149,8 @@ pub struct CheckedWorkflow {
     pub call_outputs: IndexMap<NodeId, IndexMap<OutputName, OutputType>>,
     /// Calls whose forward walk can edit, including through a nested call.
     writing_calls: BTreeSet<NodeId>,
+    /// Calls whose workflow has a gate a person may have to answer, also in a nested call.
+    asking_calls: BTreeSet<NodeId>,
     scalar_outputs: BTreeSet<OutputName>,
 }
 
@@ -168,6 +170,11 @@ impl CheckedWorkflow {
     /// Calls contribute the capabilities of their checked workflows to delivery ordering.
     pub(crate) fn can_edit(&self, id: &NodeId, node: &Node) -> bool {
         node.writes_tree() || self.writing_calls.contains(id)
+    }
+
+    /// Whether a person may be asked inside the call, known before it is entered.
+    pub(crate) fn may_ask_inside(&self, call: &NodeId) -> bool {
+        self.asking_calls.contains(call)
     }
 
     /// Returns declared outputs for `node`, including resolved outputs of `NodeKind::Call` nodes.
@@ -310,6 +317,7 @@ fn check_workflow_with_callees<const WITH_CALLEES: bool>(
 
 struct WorkflowAnalysis {
     writing_calls: BTreeSet<NodeId>,
+    asking_calls: BTreeSet<NodeId>,
     forward_deps: IndexMap<NodeId, BTreeSet<NodeId>>,
     topo_order: Vec<NodeId>,
     invariants: Vec<NodeId>,
@@ -330,6 +338,7 @@ impl WorkflowAnalysis {
             ignore_given_gates: false,
             call_outputs: self.call_outputs,
             writing_calls: self.writing_calls,
+            asking_calls: self.asking_calls,
             scalar_outputs: self.scalar_outputs,
         }
     }
@@ -415,6 +424,7 @@ fn call_memo_key(path: Option<&NodePath>, target: &str, depth: u32) -> String {
 #[derive(Clone)]
 struct CachedCallCheck {
     can_edit: bool,
+    can_ask: bool,
     non_scalar_outputs: BTreeSet<OutputName>,
     reachable: BTreeSet<String>,
     required_ancestors: BTreeSet<String>,
@@ -662,6 +672,7 @@ fn workflow_graph<'a, const WITH_CALLEES: bool>(
 
     let analysis = WorkflowAnalysis {
         writing_calls: BTreeSet::new(),
+        asking_calls: BTreeSet::new(),
         forward_deps,
         topo_order,
         invariants,
@@ -2424,6 +2435,9 @@ fn check_known_names<const WITH_CALLEES: bool>(
                     if cached.can_edit {
                         checked.writing_calls.insert(id.clone());
                     }
+                    if cached.can_ask {
+                        checked.asking_calls.insert(id.clone());
+                    }
                     if !cached.non_scalar_outputs.is_empty() {
                         checked
                             .call_non_scalar_outputs
@@ -2476,6 +2490,16 @@ fn check_known_names<const WITH_CALLEES: bool>(
                 if can_edit {
                     checked.writing_calls.insert(id.clone());
                 }
+                let can_ask = child_res.as_ref().is_ok_and(|child| {
+                    callee.nodes.iter().any(|(name, step)| {
+                        !step.common.standby
+                            && (matches!(&step.kind, NodeKind::Gate(gate) if gate.external.is_none())
+                                || child.asking_calls.contains(name))
+                    })
+                });
+                if can_ask {
+                    checked.asking_calls.insert(id.clone());
+                }
                 let non_scalar_outputs: BTreeSet<OutputName> = child_res
                     .as_ref()
                     .map(|child| {
@@ -2511,6 +2535,7 @@ fn check_known_names<const WITH_CALLEES: bool>(
                     }) {
                         entries.push(CachedCallCheck {
                             can_edit,
+                            can_ask,
                             non_scalar_outputs,
                             reachable: child_reachable,
                             required_ancestors,

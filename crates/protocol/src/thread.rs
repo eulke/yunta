@@ -16,6 +16,8 @@ use yunta_domain::document::{PlanChoice, TasksDocument};
 use yunta_domain::event::{DecisionKind, RunFollows};
 use yunta_domain::id::{DecisionId, Digest, NodePath, RunId, SessionId, TaskId, Timestamp};
 
+pub use yunta_domain::outline::Outlook;
+
 use crate::views::{BaseCriterionView, DeliveryView, FindingView, PullRequestView};
 
 /// A run as a person reads it from top to bottom, worded once so every screen shows the same
@@ -30,15 +32,6 @@ pub struct RunThread {
     pub entries: Vec<ThreadEntry>,
     /// Who can take the reader's words now, the first by default. Empty when nobody can.
     pub addressees: Vec<Addressee>,
-}
-
-/// Whether the run needs the reader, and when: `Nothing for you until the plan is ready`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct Outlook {
-    pub text: String,
-    /// When what the text says happens by itself. A screen adds it in the reader's own clock.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub at: Option<Timestamp>,
 }
 
 /// One row of the thread.
