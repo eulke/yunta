@@ -311,6 +311,7 @@ enum Start {
     Ready,
     /// A correction asked which commit it starts from, and goes out on the answer.
     Asking(RunRequest),
+    /// The request as the screen holds it. The one sent can name a commit where this has a branch.
     InFlight(RunRequest),
     /// It was not sent: this field needs a value.
     Unfilled(Field),
@@ -639,11 +640,18 @@ impl NewRun {
                 Some(correction.idempotency_key.clone()),
             ),
         };
+        // The branch can move before the daemon has the start, so a correction names the commit it
+        // checked.
+        let base = match (self.stopped_commit(), self.last_answer()) {
+            (Some(_), Some(answer)) => Some(answer.report.base_sha.clone()),
+            _ => run.base.clone(),
+        };
         self.start = Start::InFlight(run.clone());
         Reaction {
             send: Some(Call::Start(Box::new(RunStartParams {
                 corrects,
                 run: RunRequest {
+                    base,
                     idempotency_key,
                     ..run
                 },
@@ -822,6 +830,13 @@ impl NewRun {
                 picked.or_else(|| offered.first().map(|workflow| workflow.name.as_str()))
             }
         }
+    }
+
+    /// Whether nobody said yet which workflows there are, so there is none to start. A correction
+    /// knows its own.
+    #[must_use]
+    pub const fn awaits_workflows(&self) -> bool {
+        matches!(self.subject, Subject::Draft { .. }) && self.workflows.is_none()
     }
 
     /// The last report about the workflow on screen, for what its details list.
@@ -1123,10 +1138,11 @@ impl NewRun {
     }
 
     /// A model that can take the place of the ones that cannot launch in every step they stop:
-    /// one another step of the run uses, else the first. `None` when a step that keeps its own
-    /// reviewers is stopped too, since no pick starts that run.
+    /// one another step of the run uses, else the first. `None` when no pick is sure to start the
+    /// run: a step that keeps its own reviewers is stopped too, or the report leaves out steps
+    /// that may be.
     fn way_around(&self) -> Option<Remedy> {
-        let plan = self.plan()?;
+        let plan = self.plan().filter(|plan| !plan.truncated)?;
         let blocked = self.blocked_steps();
         if blocked.is_empty() || blocked.iter().any(|step| step.locked.is_some()) {
             return None;

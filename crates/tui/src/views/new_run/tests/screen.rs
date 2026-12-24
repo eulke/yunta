@@ -71,7 +71,8 @@ impl Driver<'_> {
         self.paint().rows.iter().any(|row| row.contains(words))
     }
 
-    fn picks_project(&mut self, project: &str) {
+    /// Opens the list of the projects.
+    fn opens_projects(&mut self) {
         self.reach(|seen| {
             seen.on.as_deref().is_some_and(|on| {
                 on.starts_with(
@@ -86,6 +87,10 @@ impl Driver<'_> {
         })
         .expect("the title offers the projects");
         self.press(KeyCode::Enter);
+    }
+
+    fn picks_project(&mut self, project: &str) {
+        self.opens_projects();
         self.take_row(project).expect("the list has the project");
     }
 
@@ -863,6 +868,36 @@ fn what_arrives_while_a_person_writes_changes_neither_the_text_nor_the_focus() {
     assert_eq!(driver.paint().focus, Some(Focused::Text));
     driver.press(KeyCode::Char('!'));
     assert_eq!(driver.text(), "Round refunds to the cen!t");
+}
+
+/// Until the workflows arrive there is none to start: the key bar offers no start, and no key
+/// sends one. The same keys start with what was written once they are here.
+#[test]
+fn no_key_starts_before_the_workflows_arrive() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "tidy");
+    driver.tell(News::ProjectsLoaded(vec![ListedProject::parse("docs")]));
+    driver.opens_projects();
+    driver.reach_row("docs").expect("the list has the project");
+    // Nobody answers what this pick asks.
+    let _ = (driver.app).handle_key(KeyEvent::plain(KeyCode::Enter), false);
+    driver.sent.clear();
+    driver.writes(TEXT);
+    assert!(driver.shows("Loading workflows…"));
+    let offers = |words: &str| Step::StartSays {
+        words: words.to_string(),
+    };
+    driver.does(offers(""));
+    driver.press(KeyCode::Enter);
+    driver.key(control('s'));
+    driver.does(Step::NothingSent {});
+    driver.tell(News::WorkflowsLoaded {
+        project: Some("docs".into()),
+        workflows: script.summaries(),
+    });
+    driver.does(offers("Start run"));
+    driver.press(KeyCode::Enter);
+    assert_eq!(driver.start_sent().run.request.as_deref(), Some(TEXT));
 }
 
 #[test]

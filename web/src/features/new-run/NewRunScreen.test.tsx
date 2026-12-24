@@ -475,6 +475,29 @@ describe("under a hand and a keyboard", () => {
     expect(starts(daemon)).toHaveLength(1);
   });
 
+  // There is no workflow to start yet, and a button that looks ready would swallow the press.
+  it("keeps the start off until the workflows arrive", async () => {
+    let arrive = (_: unknown) => {};
+    const listed = new Promise((resolve) => {
+      arrive = resolve;
+    });
+    const { daemon } = await open("/new", { answers: { "workflow.list": () => listed } });
+    await write("Round refunds");
+    const isOff = () => {
+      const button = screen.getByRole("button", { name: "Start run" });
+      return button.getAttribute("aria-disabled") === "true";
+    };
+    expect(screen.getByRole("status").textContent).toBe("Loading workflows…");
+    expect(isOff()).toBe(true);
+    await press("Start run");
+    expect(starts(daemon)).toEqual([]);
+    arrive({ items: scriptSummaries() });
+    await settle();
+    expect(isOff()).toBe(false);
+    await press("Start run");
+    expect(starts(daemon)).toEqual([expect.objectContaining({ request: "Round refunds" })]);
+  });
+
   // A notice that lands between the press and its click would move the button from under it.
   it("keeps an answer back while the start is pressed", async () => {
     const { daemon } = await open("/new?workflow=tidy");

@@ -260,6 +260,7 @@ type Start =
   | { readonly kind: "ready" }
   /** A correction asked which commit it starts from, and goes out on the answer. */
   | { readonly kind: "asking"; readonly run: RunRequest }
+  /** The request as the screen holds it. The one sent can name a commit where this has a branch. */
   | { readonly kind: "in_flight"; readonly run: RunRequest }
   /** It was not sent: this field needs a value. */
   | { readonly kind: "unfilled"; readonly field: Field }
@@ -560,8 +561,11 @@ export class NewRun {
       this.subject.kind === "correction"
         ? { corrects: this.subject.run, idempotency_key: this.subject.idempotencyKey }
         : {};
+    // The branch can move before the daemon has the start, so a correction names the commit it
+    // checked.
+    const base = this.stoppedCommit() === null ? run.base : this.lastAnswer()?.report.base_sha;
     return {
-      send: { kind: "start", params: { ...run, ...correction, return_after_commit: true } },
+      send: { kind: "start", params: { ...run, ...correction, base, return_after_commit: true } },
       focus: null,
     };
   }
@@ -706,6 +710,14 @@ export class NewRun {
       return picked;
     }
     return this.workflows?.[0]?.name ?? null;
+  }
+
+  /**
+   * Whether nobody said yet which workflows there are, so there is none to start. A correction
+   * knows its own.
+   */
+  awaitsWorkflows(): boolean {
+    return this.subject.kind === "draft" && this.workflows === null;
   }
 
   /** The last report about the workflow on screen, for what its details list. */
@@ -1003,15 +1015,16 @@ export class NewRun {
 
   /**
    * A model that can take the place of the ones that cannot launch in every step they stop: one
-   * another step of the run uses, else the first. `null` when a step that keeps its own reviewers
-   * is stopped too, since no pick starts that run.
+   * another step of the run uses, else the first. `null` when no pick is sure to start the run: a
+   * step that keeps its own reviewers is stopped too, or the report leaves out steps that may be.
    */
   private wayAround(): Remedy | null {
+    const plan = this.plan();
     const blocked = this.blockedSteps();
-    if (blocked.length === 0 || blocked.some((step) => step.locked != null)) {
+    if (!plan || plan.truncated || !blocked.length || blocked.some((step) => step.locked != null)) {
       return null;
     }
-    const launch = (this.plan()?.choices ?? []).filter(
+    const launch = plan.choices.filter(
       (choice) => !blocked.some((step) => cannotLaunchIn(choice, step)),
     );
     const used = (choice: ExecutionRunner) =>

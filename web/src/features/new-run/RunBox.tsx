@@ -273,7 +273,7 @@ function StartButton({
       type="button"
       className="start"
       aria-label={label}
-      aria-disabled={withheld || starting}
+      aria-disabled={withheld || starting || draft.model.awaitsWorkflows()}
       onMouseDown={(event) => event.preventDefault()}
       onClick={onStart}
     >

@@ -1588,6 +1588,47 @@
       ]
     },
     {
+      "name": "a_run_too_long_to_list_offers_no_model",
+      "rule": "The report lists the first steps of a very long run alone, and one it leaves out may be stopped too, so no model is offered in place of one that cannot launch.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        {
+          "step": "report",
+          "truncated": true,
+          "issues": [
+            {
+              "kind": {
+                "code": "provider",
+                "provider": "claude",
+                "issue": "provider_binary_not_found",
+                "binary": "claude"
+              },
+              "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
+              "fix": "install the CLI, or set `providers.claude.command` to where it is installed",
+              "remediation": { "kind": "check_providers" }
+            }
+          ],
+          "cannot_launch": {
+            "reviewer": {
+              "run": {
+                "code": "provider_binary_not_found",
+                "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
+                "fix": "install the CLI, or set `providers.claude.command` to where it is installed"
+              }
+            }
+          }
+        },
+        {
+          "step": "notice_says",
+          "words": "Claude Code is not available here. `claude` is not on PATH. Install it."
+        },
+        { "step": "ways_out", "labels": ["Check again"] }
+      ]
+    },
+    {
       "name": "a_run_that_calls_a_workflow_can_be_asked_at_every_gate",
       "rule": "A run that calls another workflow can be asked at every gate with nothing to decide early: the gates of the called one are in no report, and asking at every gate reaches them.",
       "steps": [

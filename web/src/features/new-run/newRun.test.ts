@@ -479,10 +479,13 @@ describe("a correction", () => {
   });
 
   // Only an answer says whether the fix is in the commit, and one from before the start may be old:
-  // a correction that goes out without it can repeat the run that failed, step by step.
+  // a correction that goes out without it can repeat the run that failed, step by step. The start
+  // names the commit of that answer, since the branch can move before the daemon has it, and the
+  // title goes on naming the branch.
   it("asks which commit it starts from before it goes out", () => {
     for (const answeredBefore of [false, true]) {
       const model = NewRun.correcting(TARGET, STOPPED, "key");
+      model.projectRead(SCRIPT.project);
       model.workflowsListed(scriptSummaries());
       const opening = model.act({ kind: "open" });
       if (answeredBefore) {
@@ -494,8 +497,10 @@ describe("a correction", () => {
       expect(model.isStarting()).toBe(true);
       expect(model.startLabel()).toBe("Starting…");
       const start = answerTo(model, asks, "def5678");
-      expect(start.send?.params).toMatchObject({ corrects: STOPPED.id });
+      expect(start.send?.params).toMatchObject({ corrects: STOPPED.id, base: "def5678" });
       expect(model.notice()).toBeNull();
+      model.startFailed({ fix: "try again later" });
+      expect(titleText(model.title())).toBe("Run a correction in payments-api from main");
     }
   });
 
@@ -985,6 +990,20 @@ describe("what the daemon answers", () => {
     });
     model.startFailed(refusal);
     expect(model.act({ kind: "open" }).send?.kind).toBe("preflight");
+  });
+
+  // A person who writes before the list arrives has seen no workflow, so no press starts one for
+  // them. A correction knows its own.
+  it("starts nothing before the workflows are listed", () => {
+    const model = NewRun.of(TARGET);
+    model.act({ kind: "open" });
+    model.act({ kind: "type", field: TEXT, text: "Round refunds" });
+    expect(model.awaitsWorkflows()).toBe(true);
+    expect(model.act({ kind: "start" })).toEqual({ send: null, focus: null });
+    model.workflowsListed(scriptSummaries());
+    expect(model.awaitsWorkflows()).toBe(false);
+    expect(model.act({ kind: "start" }).send?.kind).toBe("start");
+    expect(NewRun.correcting(TARGET, STOPPED, "key").awaitsWorkflows()).toBe(false);
   });
 
   it("keeps the workflow and the text on screen when a list arrives again in another order", () => {

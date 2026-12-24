@@ -986,7 +986,7 @@ impl View<'_> {
         }
         let start = ("Ctrl+S", "start");
         let back = ("Esc", "back");
-        let hints = match (&screen.place, screen.written()) {
+        let mut hints = match (&screen.place, screen.written()) {
             (_, Some(Field::Text)) => {
                 let mut hints = vec![
                     ("Enter", "start"),
@@ -1009,6 +1009,9 @@ impl View<'_> {
             }
             (_, None) => vec![("Enter", "open"), ("Arrows", "move"), start, back],
         };
+        if screen.run.awaits_workflows() {
+            hints.retain(|(_, does)| *does != "start");
+        }
         (MODE, hints)
     }
 }

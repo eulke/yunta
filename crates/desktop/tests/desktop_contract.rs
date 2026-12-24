@@ -9491,6 +9491,8 @@ mod new_run_script {
         runs: Mutex<Vec<RunView>>,
         /// What `workspace.list` answers.
         workspaces: Mutex<Vec<Workspace>>,
+        /// Held by a test to keep `workflow.list` from answering.
+        listing: Arc<tokio::sync::Mutex<()>>,
         sent: Mutex<VecDeque<Request>>,
         preflights: Mutex<Asked>,
         starts: Mutex<Asked>,
@@ -9567,6 +9569,7 @@ mod new_run_script {
                 maintenance: Mutex::default(),
                 runs: Mutex::new(runs),
                 workspaces: Mutex::new(vec![workspace]),
+                listing: Arc::default(),
                 sent: Mutex::default(),
                 preflights: Mutex::default(),
                 starts: Mutex::default(),
@@ -9755,7 +9758,10 @@ mod new_run_script {
                         }
                         Ok(json!(project))
                     }
-                    Method::WorkflowList => listed(json!(self.script.summaries())),
+                    Method::WorkflowList => {
+                        drop(self.listing.lock().await);
+                        listed(json!(self.script.summaries()))
+                    }
                     Method::WorkspaceList => Ok(json!(WorkspaceListResult {
                         items: self.workspaces.lock().unwrap().clone(),
                         can_manage: true,
@@ -11397,9 +11403,39 @@ mod new_run_script {
         );
     }
 
-    /// A person who may not start a run here reads why, and the start is off: it is the one case
-    /// where it is. They can still write, and once they may start, the screen checks what they
-    /// wrote and lets them.
+    /// A person can write before the workflows of a project arrive. There is none to start, so the
+    /// start is off and no press sends one. Once they arrive it starts with what was written.
+    ///
+    /// Reached by: `crates/render/src/new_run.rs`
+    #[gpui::test]
+    fn the_start_is_off_until_the_workflows_arrive(cx: &mut TestAppContext) {
+        let daemon = ScriptDaemon::new(script());
+        let projects = ["payments-api", "docs"];
+        *daemon.workspaces.lock().unwrap() = vec![workspace(WORKSPACE, &projects, Access::Run)];
+        let mut desk = Desk::on(cx, daemon);
+        desk.press_new();
+        desk.sent_runs();
+        let listing = Arc::clone(&desk.daemon.listing).try_lock_owned().unwrap();
+        desk.go_to_project(WORKSPACE, "docs");
+        desk.click("new-run-text");
+        desk.cx.simulate_input("Round refunds");
+        desk.settle();
+        assert_eq!(desk.at("new-run-coming").says(), "Loading workflows…");
+        assert_eq!(desk.at("new-run-start").description, "Unavailable");
+        desk.click("new-run-start");
+        desk.press(&primary("enter"));
+        desk.nothing_sent();
+        drop(listing);
+        desk.settle();
+        assert_eq!(desk.at("new-run-start").description, "");
+        desk.sent_runs();
+        desk.click("new-run-start");
+        let start = desk.next_start();
+        assert_eq!(start.run.request.as_deref(), Some("Round refunds"));
+    }
+
+    /// A person who may not start a run here reads why, and the start is off. They can still
+    /// write, and once they may start, the screen checks what they wrote and lets them.
     #[gpui::test]
     fn a_person_who_may_not_start_reads_why(cx: &mut TestAppContext) {
         let read = "You have read access to this project.";

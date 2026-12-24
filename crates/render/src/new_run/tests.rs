@@ -1581,7 +1581,9 @@ fn repeating_a_commit_starts_from_it_until_a_branch_is_picked() {
 }
 
 /// Only an answer says whether the fix is in the commit, and one from before the start may be old:
-/// a correction that goes out without it can repeat the run that failed, step by step.
+/// a correction that goes out without it can repeat the run that failed, step by step. The start
+/// names the commit of that answer, since the branch can move before the daemon has it, and the
+/// title goes on naming the branch.
 #[test]
 fn a_correction_asks_which_commit_it_starts_from_before_it_goes_out() {
     for answered_before in [false, true] {
@@ -1600,6 +1602,10 @@ fn a_correction_asks_which_commit_it_starts_from_before_it_goes_out() {
         let start = screen.start.take().expect("the start is sent");
         assert_eq!(start.corrects, Some(stopped_run().id));
         assert_eq!(screen.model.notice(), None);
+        assert_eq!(start.run.base.as_deref(), Some("fed9876"));
+        let _ = screen.model.start_failed(ProtocolError::internal("no"));
+        let title = "Run a correction in payments-api from main";
+        assert_eq!(screen.model.title().to_string(), title);
     }
 }
 
@@ -1773,6 +1779,26 @@ fn workflows_that_arrive_after_the_screen_opens_ask_the_first_question() {
         panic!("the list is asked about: {listed:?}");
     };
     assert_eq!(params.run.workflow, "acme/build");
+}
+
+/// A person who writes before the list arrives has seen no workflow, so no press starts one for
+/// them. A correction knows its own.
+#[test]
+fn nothing_starts_before_the_workflows_are_listed() {
+    let mut model = NewRun::new(Target::default());
+    let _ = model.act(Action::Open);
+    let _ = model.act(Action::Type {
+        field: Field::Text,
+        text: "Round refunds".into(),
+    });
+    assert!(model.awaits_workflows());
+    assert_eq!(model.act(Action::Start), Reaction::default());
+    let _ = model.workflows_listed(script().summaries());
+    assert!(!model.awaits_workflows());
+    let start = model.act(Action::Start);
+    assert!(matches!(start.send, Some(Call::Start(_))), "{start:?}");
+    let correction = NewRun::correcting(Target::default(), &stopped_run(), "key".into());
+    assert!(!correction.awaits_workflows());
 }
 
 /// A list read again may come in another order: the workflow a person is looking at stays, and

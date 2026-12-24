@@ -719,7 +719,7 @@ impl NewRunView {
         } else {
             SendFace::Keys(label)
         };
-        let off = *access != StartAccess::Granted;
+        let off = *access != StartAccess::Granted || run.awaits_workflows();
         send_button("new-run-start", face, off, t)
             .track_focus(&handle)
             .when(!off, |button| {
