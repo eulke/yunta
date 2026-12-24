@@ -368,10 +368,10 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
     state.last_seq = event.seq.get();
 
     match &event.body {
-        EventBody::RunFollows { run, continues } => {
+        EventBody::RunFollows { run, includes } => {
             state.follows = Some(RunFollows {
                 run: run.clone(),
-                continues: *continues,
+                includes: includes.clone(),
             });
         }
         EventBody::RunCreated {

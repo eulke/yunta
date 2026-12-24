@@ -459,6 +459,7 @@ pub fn project_run_view(
                     head_branch: head_branch.clone(),
                     base_branch: base_branch.clone(),
                     state: "open".to_string(),
+                    merge_commit: None,
                 });
             }
             EventBody::PullRequestChanged { state: st, .. } => {

@@ -69,14 +69,17 @@ pub enum RunOutcome {
     NoChanges,
 }
 
-/// The earlier run a run follows, and where that leaves its start, as its event says. Not a call,
-/// whose workflow is part of the run that calls it.
+/// The earlier run a run follows, and whose change that leaves in its start, as its event says.
+/// Not a call, whose workflow is part of the run that calls it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunFollows {
+    /// The run the person followed.
     pub run: RunId,
-    /// Whether the run starts from the commit `run` delivered, so what it delivers holds both
-    /// changes. `false` starts from the project's base, or from one the request names.
-    pub continues: bool,
+    /// The run whose change the first commit holds and the project's base does not, so what this
+    /// one delivers holds both: `run`, or the one `run` started from when it left no change of its
+    /// own. Absent when the project's base has everything the run starts from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub includes: Option<RunId>,
 }
 
 /// What the gate that shows a run's changes and its pull request say of a run that started from
@@ -86,8 +89,8 @@ pub struct RunFollows {
 pub fn included_change(events: &[Event]) -> Option<String> {
     events.iter().find_map(|event| match &event.body {
         EventBody::RunFollows {
-            run,
-            continues: true,
+            includes: Some(run),
+            ..
         } => Some(format!("Includes the change of {}", run.short_id())),
         _ => None,
     })
@@ -921,7 +924,8 @@ pub enum EventBody {
     /// stopped, or the next request after one that finished.
     RunFollows {
         run: RunId,
-        continues: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        includes: Option<RunId>,
     },
     RunStopped {
         reason: StopReason,

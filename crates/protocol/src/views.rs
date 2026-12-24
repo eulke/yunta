@@ -593,14 +593,20 @@ pub struct DeliveryView {
     pub command_ms: u64,
 }
 
-/// Pull request summary attached to a run.
+/// The pull request a run opened, as its log leaves it, and once the run ended as the forge last
+/// said, which can change with the revision the run had.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PullRequestView {
     pub number: u64,
     pub url: String,
     pub head_branch: String,
+    /// The branch it asks to merge into.
     pub base_branch: String,
+    /// `open`, `approved`, `changes_requested`, `merged` or `closed`.
     pub state: String,
+    /// The commit it left on `base_branch`, once the forge said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_commit: Option<String>,
 }
 
 /// Incremental change emitted on `run:<id>` subscriptions.
@@ -1581,7 +1587,7 @@ pub struct PreflightReport {
     /// The commit the run would start from. `None` when the request's base names no commit, which
     /// an issue says.
     pub base_sha: Option<String>,
-    /// The earlier run the request follows, and whether the run would start from its change.
+    /// The earlier run the request follows, and whose change the run would start from.
     pub follows: Option<RunFollows>,
     pub warnings: Vec<String>,
     pub issues: Vec<PreflightIssue>,
@@ -1608,7 +1614,7 @@ struct PreflightReportJson {
     /// The commit the run would start from, absent when the request's base names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base_sha: Option<String>,
-    /// The earlier run the request follows, and whether the run would start from its change.
+    /// The earlier run the request follows, and whose change the run would start from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     follows: Option<RunFollows>,
     warnings: Vec<String>,

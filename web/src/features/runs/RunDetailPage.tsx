@@ -355,7 +355,11 @@ export function RunDetailPage({
           <Link className={rowAction} to="/runs/$runId" params={{ runId: run.follows.run }}>
             {shortRunId(run.follows.run)}
           </Link>
-          {run.follows.continues ? " and starts from its change" : null}
+          {run.follows.includes == null
+            ? null
+            : run.follows.includes === run.follows.run
+              ? " and includes its change"
+              : ` and includes the change of ${shortRunId(run.follows.includes)}`}
         </p>
       ) : null}
       {followedBy.map((item) => (

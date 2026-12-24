@@ -17,9 +17,10 @@
 // A correction is the exception. The daemon starts one from any commit, the one that failed
 // included, so its start asks first and goes out on the answer. The press is kept meanwhile.
 //
-// A run that follows a finished one starts where the daemon says: from the change that run
-// delivered, or from the project's branch once that has it. The screen names the place only when a
-// report did, and a start names no commit, since naming one leaves the earlier change behind.
+// A run that follows another one starts where the daemon says: from the change the earlier one
+// leaves, or from the project's branch once that has it. The screen names that change only when a
+// report did, and the start after a finished run names no commit, so one that merged since the
+// last report counts.
 //
 // A pick is held only where it differs from what the workflow or the project says, so no request
 // carries a default and applying the default stays the daemon's. What is painted is derived from
@@ -226,26 +227,27 @@ interface Followed {
   readonly kind: "next";
   readonly run: string;
   readonly workflow: string;
-  readonly left: Left;
+  /**
+   * The commit it started from, when it stopped: this one corrects it, from another commit. `null`
+   * for a run that finished.
+   */
+  readonly stoppedAt: string | null;
+  /** The branch it delivered to, when it names one. */
+  readonly branch: string | null;
+  /**
+   * The run whose change one that names no branch starts from, unless the project's branch has it:
+   * the followed one, or the one it started from when it made none.
+   */
+  includes: string | null;
+  /**
+   * Whether the last report says `includes`. Until one does, and when the change is gone, it is
+   * what the earlier run's own record says.
+   */
+  told: boolean;
   /** The repository it worked in, when its record says so. */
   readonly repository: string | null;
   readonly idempotencyKey: string;
 }
-
-/** What an earlier run left to start from. */
-type Left =
-  /** It stopped, so the next one corrects it, from another commit than this one. */
-  | { readonly kind: "stopped"; readonly baseSha: string }
-  | {
-      readonly kind: "finished";
-      /** Where people find what it delivered: its branch, or the run when it names none. */
-      readonly change: string;
-      /**
-       * Whether a run that names no branch starts from that change. `null` while no report says,
-       * or when the last one found the change gone.
-       */
-      continues: boolean | null;
-    };
 
 /** What a person set for one workflow, never a default. */
 interface Setup {
@@ -333,17 +335,15 @@ export class NewRun {
    */
   static following(target: Target, earlier: RunView, idempotencyKey: string): NewRun {
     const finished = earlier.status === "finished";
+    const delivered = finished && earlier.outcome !== "no_changes";
     const followed: Followed = {
       kind: "next",
       run: earlier.id,
       workflow: earlier.workflow,
-      left: finished
-        ? {
-            kind: "finished",
-            change: earlier.branch ?? `run ${shortRunId(earlier.id)}`,
-            continues: null,
-          }
-        : { kind: "stopped", baseSha: earlier.base_sha },
+      stoppedAt: finished ? null : earlier.base_sha,
+      branch: earlier.branch ?? null,
+      includes: delivered ? earlier.id : (earlier.follows?.includes ?? null),
+      told: false,
       repository: earlier.target?.repository_id ?? null,
       idempotencyKey,
     };
@@ -959,23 +959,32 @@ export class NewRun {
   }
 
   /**
-   * Keeps what `report` says of where a run that follows a finished one starts, when `run`, the
+   * Keeps what `report` says of where a run that follows another one starts, when `run`, the
    * request it judged, left that to the daemon.
    */
   private learnWhereItStarts(run: RunRequest, report: PreflightReport): void {
-    const left = this.followed()?.left;
-    if (left?.kind === "finished" && run.base == null) {
-      left.continues = report.follows?.continues ?? null;
+    const earlier = this.followed();
+    if (earlier === null || run.base != null) {
+      return;
+    }
+    earlier.told = report.follows != null;
+    if (report.follows != null) {
+      earlier.includes = report.follows.includes ?? null;
     }
   }
 
   /**
-   * Where people find the change of the finished run, unless the project's branch has it. One that
-   * is gone counts, so a person can leave it for a branch.
+   * Where people find the change to start from, unless the project's branch has it: the branch of
+   * the followed run, or the run that made it. One that is gone counts, so a person can leave it
+   * for a branch.
    */
   private changeToStartFrom(): string | null {
-    const left = this.followed()?.left;
-    return left?.kind === "finished" && left.continues !== false ? left.change : null;
+    const earlier = this.followed();
+    if (earlier === null || earlier.includes === null) {
+      return null;
+    }
+    const ownBranch = earlier.includes === earlier.run ? earlier.branch : null;
+    return ownBranch ?? `run ${shortRunId(earlier.includes)}`;
   }
 
   /** Where a request that names no branch starts, or `null` while no report says it. */
@@ -989,8 +998,7 @@ export class NewRun {
 
   /** The commit the stopped run this one corrects started from. */
   private baseOfTheStoppedRun(): string | null {
-    const left = this.followed()?.left;
-    return left?.kind === "stopped" ? left.baseSha : null;
+    return this.followed()?.stoppedAt ?? null;
   }
 
   /** Whether the person chose to start from the commit the stopped run started from. */
@@ -1144,26 +1152,32 @@ export class NewRun {
   }
 
   private leadAndNote(): Pick<Title, "lead" | "note"> {
-    const left = this.followed()?.left;
-    if (!left) {
+    const earlier = this.followed();
+    if (earlier === null) {
       return { lead: "New run", note: null };
     }
-    if (left.kind === "stopped") {
-      return {
-        lead: "Run a correction",
-        note: "Commit the correction before starting. The stopped run stays as it is.",
-      };
+    const lead = earlier.stoppedAt === null ? "Follow-up run" : "Run a correction";
+    return { lead, note: this.noteAfter(earlier) };
+  }
+
+  /**
+   * The line under the title of a run that follows `earlier`: whose change it takes in, when the
+   * person left that to the daemon, and else what happens to the earlier run.
+   */
+  private noteAfter({ run, stoppedAt, includes, told }: Followed): string {
+    const said = told && this.startsFrom === null;
+    if (stoppedAt !== null) {
+      return said && includes !== null
+        ? "Starts from the change of that run, like the stopped one, and delivers it as well."
+        : "Commit the correction before starting. The stopped run stays as it is.";
     }
-    const lead = "Follow-up run";
-    if (this.startsFrom !== null || left.continues === null) {
-      return { lead, note: "The finished run stays as it is." };
+    if (!said) {
+      return "The finished run stays as it is.";
     }
-    return {
-      lead,
-      note: left.continues
-        ? "Starts from the change of the finished run and delivers it as well."
-        : "Your project's branch has everything the finished run delivered.",
-    };
+    if (includes === null) {
+      return "Your project's branch has everything the finished run delivered.";
+    }
+    return `Starts from the change of ${includes === run ? "the finished run" : "that run"} and delivers it as well.`;
   }
 
   /** The text, in the role the workflow gives it. */

@@ -630,13 +630,10 @@ async fn workspace_correction_preserves_route_and_request_identity() {
     let mut by_short_id = correction.clone();
     by_short_id["follows"] = json!(source[source.len() - 6..]);
     let report = rpc_ok(&d, &alice, "run.preflight", by_short_id.clone()).await;
-    assert_eq!(report["follows"], json!({"run":source, "continues":false}));
+    assert_eq!(report["follows"], json!({"run":source}));
     let corrected = rpc_ok(&d, &alice, "run.start", correction.clone()).await;
     assert_ne!(corrected["id"], original["id"]);
-    assert_eq!(
-        corrected["follows"],
-        json!({"run":original["id"], "continues":false})
-    );
+    assert_eq!(corrected["follows"], json!({"run":original["id"]}));
     assert_eq!(corrected["project"], "shop");
     assert_eq!(corrected["target"]["workspace"], "checkout");
     assert_ne!(

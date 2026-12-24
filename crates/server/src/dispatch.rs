@@ -129,6 +129,9 @@ const MAX_FINISHED_PUBLISHED_RUNS: usize = 256;
 #[derive(Debug, Clone)]
 struct PublishedRunEntry {
     run_rev: u64,
+    /// The only part of a view that can change at the revision told: the forge goes on answering
+    /// about the pull request of a run whose log is closed.
+    pull_request: Option<yunta_protocol::views::PullRequestView>,
     decisions_rev: Option<u64>,
     open_decisions: Vec<yunta_protocol::views::DecisionSummaryView>,
     is_final: bool,
@@ -2736,6 +2739,7 @@ impl Dispatcher {
                 let eng =
                     self.engine_for_run_store_backed_authorized(auth, &p.run_id, "read run")?;
                 let mut run = eng.get_run(&p.run_id)?;
+                eng.follow_pull_request(&run);
                 self.show_decision_permissions(&catalog, auth, &mut run);
                 to_val(run)
             }
@@ -9384,13 +9388,14 @@ fn push_and_broadcast_voice_frame(
     let _ = events_tx.send(notif);
 }
 
-/// Tells subscribers of `run`: its snapshot when it is newer than the last one told, and its open
-/// decisions when they differ from the last ones told, or when `force_decisions` asks and nobody
-/// was told them at that revision. A view older than one already told says nothing of its own: a
-/// caller that read the run before a later event was written would otherwise take the decision
-/// that event opened off every subscriber's list. Forced, it tells the newest view's decisions
-/// when nobody was told them. Each notice is sent under the tracker's lock, so notices reach the
-/// channel in the order their revisions were compared.
+/// Tells subscribers of `run`: its snapshot when it is newer than the last one told or its pull
+/// request went on since, and its open decisions when they differ from the last ones told, or
+/// when `force_decisions` asks and nobody was told them at that revision. A view older than one
+/// already told says nothing of its own: a caller that read the run before a later event was
+/// written would otherwise take the decision that event opened off every subscriber's list.
+/// Forced, it tells the newest view's decisions when nobody was told them. Each notice is sent
+/// under the tracker's lock, so notices reach the channel in the order their revisions were
+/// compared.
 fn broadcast_run_change(
     events_tx: &broadcast::Sender<RpcNotification>,
     last_published_rev: &Mutex<PublishedRunState>,
@@ -9417,7 +9422,8 @@ fn broadcast_run_change(
         }
         return;
     }
-    let emit_run = prev.is_none_or(|p| p.run_rev < run.revision);
+    let emit_run =
+        prev.is_none_or(|p| p.run_rev < run.revision || p.pull_request != run.pull_request);
     let already_sent_decisions = prev.is_some_and(|p| {
         p.decisions_rev == Some(run.revision) && p.open_decisions == open_decisions
     });
@@ -9440,6 +9446,7 @@ fn broadcast_run_change(
         run.id.clone(),
         PublishedRunEntry {
             run_rev: run.revision,
+            pull_request: run.pull_request.clone(),
             decisions_rev,
             open_decisions: open_decisions.clone(),
             is_final: run.status.is_final(),
@@ -10374,7 +10381,7 @@ mod run_change_tests {
     use yunta_domain::event::DecisionKind;
     use yunta_domain::id::NodePath;
     use yunta_protocol::views::{
-        DecisionSummaryView, RouteView, RunView, SubscriptionEvent, UsageView,
+        DecisionSummaryView, PullRequestView, RouteView, RunView, SubscriptionEvent, UsageView,
     };
 
     fn run_at(revision: u64, gate_open: bool) -> RunView {
@@ -10453,6 +10460,35 @@ mod run_change_tests {
 
         broadcast_run_change(&tx, &tracker, &run_at(4, false), false);
         assert_eq!(told(&mut rx), ["run at 4", "0 open at 4"]);
+    }
+
+    /// The pull request of a finished run goes on after its last event, so whoever follows the
+    /// run hears that it merged, once, at the revision the run ended with.
+    #[test]
+    fn a_pull_request_that_goes_on_after_the_run_is_told_at_the_same_revision() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let tracker = Mutex::new(PublishedRunState::default());
+        let finished = |state: &str| RunView {
+            status: RunStatus::Finished,
+            pull_request: Some(PullRequestView {
+                number: 212,
+                url: "https://example.com/pull/212".into(),
+                head_branch: "yunta/retry".into(),
+                base_branch: "main".into(),
+                state: state.into(),
+                merge_commit: None,
+            }),
+            ..run_at(9, false)
+        };
+        for (state, tells) in [
+            ("open", vec!["run at 9"]),
+            ("open", vec![]),
+            ("merged", vec!["run at 9"]),
+            ("merged", vec![]),
+        ] {
+            broadcast_run_change(&tx, &tracker, &finished(state), false);
+            assert_eq!(told(&mut rx), tells, "{state}");
+        }
     }
 
     /// Nobody is told an empty list when a run is first seen, so a forced call tells it. Forced

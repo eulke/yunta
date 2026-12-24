@@ -67,9 +67,11 @@ The failure menu shows the correction preflight to operators who can start a run
 `yunta run <workflow> --follows <run-id> "<request>"` starts the next request after a run that finished, with the same project, workspace and workflow. Any unique end of the run ID will do.
 
 - If the earlier run left a change that is not in the project's base branch, the new run starts from that change, whether its pull request is open or closed or the change stays on the run's branch. What it delivers holds both changes. The gate that shows its changes and its pull request say `Includes the change of <run>`. That gate's diff shows only what the new run adds.
-- If the earlier run changed nothing, its commit is in the base branch, or its pull request is merged, the new run starts from the project's base branch. Yunta reads the pull request from the forge before it decides, and uses the last state it recorded when the forge does not answer.
-- With `--base REF`, the new run starts there and does not carry the earlier change.
-- If the commit of the earlier run is no longer in the repository, nothing starts. Name a branch with `--base`.
+- If the earlier run stopped or changed nothing, but had started from the change of another run, the new run starts from that change too.
+- If the base branch has that change, the new run starts from the base branch. Yunta reads the pull request from the forge before it decides, so a squash or a rebase counts. When the forge does not answer, the last state Yunta knows holds.
+- If the change was merged on the remote and your base branch does not have it yet, Yunta fetches the remote's branch and starts the new run there. Your own branch stays where it is. When it has commits the remote's branch lacks, the new run starts from the change itself.
+- With `--base REF`, the new run starts there.
+- If the commit of that change is no longer in the repository, nothing starts. Name a branch with `--base`.
 
 Add `--preflight` to see where the run would start. The earlier run stays as it is, and `yunta status <run-id>` of the new one names it.
 

@@ -14,9 +14,10 @@
 //! A correction is the exception. The daemon starts one from any commit, the one that failed
 //! included, so its start asks first and goes out on the answer. The press is kept meanwhile.
 //!
-//! A run that follows a finished one starts where the daemon says: from the change that run
-//! delivered, or from the project's branch once that has it. The screen names the place only when
-//! a report did, and a start names no commit, since naming one leaves the earlier change behind.
+//! A run that follows another one starts where the daemon says: from the change the earlier one
+//! leaves, or from the project's branch once that has it. The screen names that change only when
+//! a report did, and the start after a finished run names no commit, so one that merged since the
+//! last report counts.
 //!
 //! A pick is held only where it differs from what the workflow or the project says, so no request
 //! carries a default and applying the default stays the daemon's. What is painted is derived from
@@ -31,7 +32,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
-use yunta_domain::event::RunStatus;
+use yunta_domain::event::{RunOutcome, RunStatus};
 use yunta_domain::id::{GateId, OptionId, ProjectId, RunId, RunnerName};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{PreflightMode, RunPreflightParams, RunRequest, RunStartParams};
@@ -273,24 +274,20 @@ enum Subject {
 struct Followed {
     run: RunId,
     workflow: String,
-    left: Left,
+    /// The commit it started from, when it stopped: this one corrects it, from another commit.
+    /// `None` for a run that finished.
+    stopped_at: Option<String>,
+    /// The branch it delivered to, when it names one.
+    branch: Option<String>,
+    /// The run whose change one that names no branch starts from, unless the project's branch has
+    /// it: the followed one, or the one it started from when it made none.
+    includes: Option<RunId>,
+    /// Whether the last report says `includes`. Until one does, and when the change is gone, it is
+    /// what the earlier run's own record says.
+    told: bool,
     /// The repository it worked in, when its record says so.
     repository: Option<ProjectId>,
     idempotency_key: String,
-}
-
-/// What an earlier run left to start from.
-#[derive(Debug, Clone)]
-enum Left {
-    /// It stopped, so the next one corrects it, from another commit than this one.
-    Stopped { base_sha: String },
-    Finished {
-        /// Where people find what it delivered: its branch, or the run when it names none.
-        change: String,
-        /// Whether a run that names no branch starts from that change. `None` while no report
-        /// says, or when the last one found the change gone.
-        continues: Option<bool>,
-    },
 }
 
 /// What a person set for one workflow, never a default.
@@ -353,30 +350,25 @@ impl NewRun {
     /// `idempotency_key`, so a retry cannot start two runs.
     #[must_use]
     pub fn following(target: Target, earlier: &RunView, idempotency_key: String) -> Self {
-        let (left, text) = if earlier.status == RunStatus::Finished {
-            let run = || format!("run {}", earlier.id.short_id());
-            let finished = Left::Finished {
-                change: earlier.branch.clone().unwrap_or_else(run),
-                continues: None,
-            };
-            (finished, "")
-        } else {
-            let stopped = Left::Stopped {
-                base_sha: earlier.base_sha.clone(),
-            };
-            (
-                stopped,
-                earlier.request.as_deref().unwrap_or_default().trim(),
-            )
-        };
+        let finished = earlier.status == RunStatus::Finished;
+        let delivered = finished && earlier.outcome != Some(RunOutcome::NoChanges);
         let followed = Followed {
             run: earlier.id.clone(),
             workflow: earlier.workflow.clone(),
-            left,
+            stopped_at: (!finished).then(|| earlier.base_sha.clone()),
+            branch: earlier.branch.clone(),
+            includes: if delivered {
+                Some(earlier.id.clone())
+            } else {
+                (earlier.follows.as_ref()).and_then(|follows| follows.includes.clone())
+            },
+            told: false,
             repository: (earlier.target.as_ref()).map(|target| target.repository_id.clone()),
             idempotency_key,
         };
-        Self::of(target, Subject::Next(followed), text.to_string())
+        let request = earlier.request.as_deref().filter(|_| !finished);
+        let text = request.unwrap_or_default().trim().to_string();
+        Self::of(target, Subject::Next(followed), text)
     }
 
     fn of(target: Target, subject: Subject, text: String) -> Self {
@@ -459,7 +451,7 @@ impl NewRun {
                 None
             }
             Action::StartFrom(branch) => {
-                let own = self.starts_unasked_from() == Some(branch.as_str());
+                let own = self.starts_unasked_from().as_deref() == Some(branch.as_str());
                 self.starts_from = (!own).then_some(branch);
                 None
             }
@@ -1079,40 +1071,38 @@ impl NewRun {
         }
     }
 
-    /// Keeps what `report` says of where a run that follows a finished one starts, when `run`,
-    /// the request it judged, left that to the daemon.
+    /// Keeps what `report` says of where a run that follows another one starts, when `run`, the
+    /// request it judged, left that to the daemon.
     fn learn_where_it_starts(&mut self, run: &RunRequest, report: &PreflightReport) {
         if let (None, Subject::Next(earlier)) = (&run.base, &mut self.subject) {
-            if let Left::Finished { continues, .. } = &mut earlier.left {
-                *continues = report.follows.as_ref().map(|follows| follows.continues);
+            earlier.told = report.follows.is_some();
+            if let Some(follows) = &report.follows {
+                earlier.includes.clone_from(&follows.includes);
             }
         }
     }
 
-    /// Where people find the change of the finished run, unless the project's branch has it. One
-    /// that is gone counts, so a person can leave it for a branch.
-    fn change_to_start_from(&self) -> Option<&str> {
-        match &self.followed()?.left {
-            Left::Finished { change, continues } if *continues != Some(false) => Some(change),
-            _ => None,
-        }
+    /// Where people find the change to start from, unless the project's branch has it: the branch
+    /// of the followed run, or the run that made it. One that is gone counts, so a person can
+    /// leave it for a branch.
+    fn change_to_start_from(&self) -> Option<String> {
+        let earlier = self.followed()?;
+        let by = earlier.includes.as_ref()?;
+        let own_branch = earlier.branch.clone().filter(|_| *by == earlier.run);
+        Some(own_branch.unwrap_or_else(|| format!("run {}", by.short_id())))
     }
 
     /// Where a request that names no branch starts, or `None` while no report says it.
-    fn starts_unasked_from(&self) -> Option<&str> {
-        let base = || self.project.as_ref().map(|project| project.base.as_str());
+    fn starts_unasked_from(&self) -> Option<String> {
         match self.change_to_start_from() {
             Some(change) => self.last_answer().map(|_| change),
-            None => base(),
+            None => self.project.as_ref().map(|project| project.base.clone()),
         }
     }
 
     /// The commit the stopped run this one corrects started from.
     fn base_of_the_stopped_run(&self) -> Option<&str> {
-        match &self.followed()?.left {
-            Left::Stopped { base_sha } => Some(base_sha),
-            Left::Finished { .. } => None,
-        }
+        self.followed()?.stopped_at.as_deref()
     }
 
     /// Whether the person chose to start from the commit the stopped run started from.
@@ -1257,34 +1247,19 @@ impl NewRun {
 
     #[must_use]
     pub fn title(&self) -> Title {
-        let (lead, note) = match self.followed().map(|earlier| &earlier.left) {
-            None => ("New run", None),
-            Some(Left::Stopped { .. }) => (
-                "Run a correction",
-                Some("Commit the correction before starting. The stopped run stays as it is."),
-            ),
-            Some(Left::Finished { continues, .. }) => (
-                "Follow-up run",
-                Some(match continues.filter(|_| self.starts_from.is_none()) {
-                    Some(true) => {
-                        "Starts from the change of the finished run and delivers it as well."
-                    }
-                    Some(false) => {
-                        "Your project's branch has everything the finished run delivered."
-                    }
-                    None => "The finished run stays as it is.",
-                }),
-            ),
-        };
         let project = self.project.as_ref();
         Title {
-            lead,
+            lead: match self.followed().map(|earlier| &earlier.stopped_at) {
+                None => "New run",
+                Some(Some(_)) => "Run a correction",
+                Some(None) => "Follow-up run",
+            },
             project: project
                 .map(|project| project_label(&project.name, project.path.as_deref()).to_string())
                 .or_else(|| self.target.project.clone()),
             from: project.and_then(|_| {
-                let from = match self.starts_from.as_deref() {
-                    Some(_) if self.repeats_the_commit() => "the same commit",
+                let from = match self.starts_from.clone() {
+                    Some(_) if self.repeats_the_commit() => "the same commit".to_string(),
                     Some(from) => from,
                     None => self.starts_unasked_from()?,
                 };
@@ -1296,7 +1271,27 @@ impl NewRun {
                 Some(format!("{from}{with}"))
             }),
             from_changed: self.starts_from.is_some() || self.uncommitted,
-            note,
+            note: self.followed().map(|earlier| self.note_after(earlier)),
+        }
+    }
+
+    /// The line under the title of a run that follows `earlier`: whose change it takes in, when
+    /// the person left that to the daemon, and else what happens to the earlier run.
+    fn note_after(&self, earlier: &Followed) -> &'static str {
+        let said = earlier.told && self.starts_from.is_none();
+        match (&earlier.stopped_at, &earlier.includes) {
+            (Some(_), Some(_)) if said => {
+                "Starts from the change of that run, like the stopped one, and delivers it as well."
+            }
+            (Some(_), _) => {
+                "Commit the correction before starting. The stopped run stays as it is."
+            }
+            (None, _) if !said => "The finished run stays as it is.",
+            (None, Some(by)) if *by == earlier.run => {
+                "Starts from the change of the finished run and delivers it as well."
+            }
+            (None, Some(_)) => "Starts from the change of that run and delivers it as well.",
+            (None, None) => "Your project's branch has everything the finished run delivered.",
         }
     }
 
@@ -1959,10 +1954,14 @@ impl NewRun {
     #[must_use]
     pub fn start_from_picker(&self) -> Option<StartFromPicker> {
         let project = self.project.as_ref()?;
-        let from = (self.starts_from.as_deref()).or_else(|| self.starts_unasked_from());
+        let from = self
+            .starts_from
+            .clone()
+            .or_else(|| self.starts_unasked_from());
+        let change = self.change_to_start_from();
         let checked_out = project.checked_out.as_deref();
         let named = [
-            (self.change_to_start_from(), "Finished run"),
+            (change.as_deref(), "Finished run"),
             (Some(project.base.as_str()), "Project default"),
             (checked_out, "Checked out"),
         ];
@@ -1979,7 +1978,7 @@ impl NewRun {
                 branches.push(BranchRow {
                     branch: branch.to_string(),
                     note,
-                    picked: from == Some(branch),
+                    picked: from.as_deref() == Some(branch),
                 });
             }
         }

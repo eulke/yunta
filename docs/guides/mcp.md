@@ -74,7 +74,7 @@ The practice check exits with status 7 twice. A successful tool call means the a
 
 For a workspace correction, ask the assistant to read the stopped run with `run_get`. Use the same workflow, project, and workspace for `run_preflight` and `run_start`. Pass the stopped run ID as `follows` to both. Omit `work_item` so Yunta assigns a new one.
 
-A finished run takes the next request the same way: pass its ID as `follows` with the text of the request. The report's `follows.continues` says whether the run starts from the change of that run, by the rules in [Follow a finished run](cli.md#follow-a-finished-run).
+A finished run takes the next request the same way: pass its ID as `follows` with the text of the request. When the run starts from an earlier change and delivers it as well, the report's `follows.includes` names the run that made it, by the rules in [Follow a finished run](cli.md#follow-a-finished-run).
 
 The first `decision_resolve` call omits `confirmation_token`. Its `-32002` response is a preview. The error data includes the option, answers, feedback text, notes, consequences, review revision and a single-use token. The consequences say which step reads the text and each note. The decision stays open. Check the destination, option, input, and consequences before you approve. The assistant repeats the same request with the token only after you agree.
 

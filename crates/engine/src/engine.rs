@@ -97,6 +97,7 @@ use crate::projection::{
     compute_stats, decision_diff_files, load_questions_document_for_decision, project_run_plan,
     project_run_view, verify_run_receipt,
 };
+use crate::pull_request::EndedPullRequests;
 use crate::rag::{RagBroker, RagQueryContext, RagQueryResult};
 use crate::recent::Recent;
 use crate::workflows::{sha256_hex, WorkflowStore};
@@ -1740,6 +1741,7 @@ pub struct Engine {
     extra_redaction_secrets: Arc<Mutex<Option<ExtraSecretsHook>>>,
     pub(crate) quota_notices: Arc<crate::execution::QuotaNotices>,
     run_prs: Arc<Mutex<BTreeMap<RunId, u64>>>,
+    pub(crate) ended_pull_requests: Arc<EndedPullRequests>,
     run_pushed_shas: Arc<Mutex<BTreeMap<(RunId, String), String>>>,
     worker_control_signals: Arc<Mutex<BTreeMap<RunId, PendingWorkerSignals>>>,
     worker_lease_ttl_ms: Arc<std::sync::atomic::AtomicI64>,
@@ -1947,6 +1949,7 @@ impl Engine {
             extra_redaction_secrets: Arc::new(Mutex::new(None)),
             quota_notices: Arc::default(),
             run_prs: Arc::new(Mutex::new(BTreeMap::new())),
+            ended_pull_requests: Arc::default(),
             run_pushed_shas: Arc::new(Mutex::new(BTreeMap::new())),
             worker_control_signals: Arc::new(Mutex::new(BTreeMap::new())),
             worker_lease_ttl_ms: Arc::new(std::sync::atomic::AtomicI64::new(
@@ -2057,6 +2060,7 @@ impl Engine {
             extra_redaction_secrets: Arc::clone(&self.extra_redaction_secrets),
             quota_notices: Arc::clone(&self.quota_notices),
             run_prs: Arc::clone(&self.run_prs),
+            ended_pull_requests: Arc::clone(&self.ended_pull_requests),
             run_pushed_shas: Arc::clone(&self.run_pushed_shas),
             worker_control_signals: Arc::clone(&self.worker_control_signals),
             worker_lease_ttl_ms: Arc::clone(&self.worker_lease_ttl_ms),
@@ -3924,6 +3928,17 @@ impl Engine {
         }
     }
 
+    /// [`Self::default_base`] as a person names it: the branch checked out instead of `HEAD`.
+    pub(crate) fn base_branch(&self, cfg: &Config) -> String {
+        match self.default_base(cfg) {
+            "HEAD" => {
+                let checked_out = self.workspace.git().current_branch(&self.project_root);
+                checked_out.ok().flatten().unwrap_or_else(|| "HEAD".into())
+            }
+            configured => configured.to_owned(),
+        }
+    }
+
     /// What a run of this project can start from, as far as git reads its checkout: a directory
     /// with no repository answers with no branches and nothing uncommitted. `path` is where the
     /// project lives, for a reader who may see it.
@@ -3934,11 +3949,7 @@ impl Engine {
         let has_config = !matches!(loaded.project, ConfigLayerLoadState::Absent);
         let config = self.config_with_policy(loaded.effective);
         let checked_out = git.current_branch(&self.project_root).ok().flatten();
-        let base = match self.default_base(&config) {
-            "HEAD" => checked_out.as_deref().unwrap_or("HEAD"),
-            configured => configured,
-        }
-        .to_owned();
+        let base = self.base_branch(&config);
         let uncommitted_files = self
             .can_carry_changes()
             .then(|| git.status_paths(&self.project_root).ok())
@@ -5632,9 +5643,8 @@ impl Engine {
             .is_ok()
         {
             let remote_auth = self.remote_git_auth();
-            let tracking_ref = format!("refs/remotes/{remote}/{target_branch}");
-            let fetch_refspec = format!("+refs/heads/{target_branch}:{tracking_ref}");
-            git.fetch_with_auth(&self.project_root, remote, &fetch_refspec, &remote_auth)
+            let tracking_ref = git
+                .fetch_branch_with_auth(&self.project_root, remote, target_branch, &remote_auth)
                 .map_err(|e| {
                     format!("failed fetching target branch `{target_branch}` from `{remote}`: {e}")
                 })?;
@@ -7867,7 +7877,7 @@ impl Engine {
                 }
                 Err(NoStartPoint::Base(_)) => (
                     "0000000000000000000000000000000000000000".to_string(),
-                    followed.as_ref().map(|followed| followed.link(false)),
+                    followed.as_ref().map(|followed| followed.link(None)),
                 ),
             };
 
@@ -7961,8 +7971,8 @@ impl Engine {
                 ))
             } else {
                 let mut batch = vec![(created.actor.clone(), created.body)];
-                if let Some(RunFollows { run, continues }) = follows {
-                    batch.push((created.actor, EventBody::RunFollows { run, continues }));
+                if let Some(RunFollows { run, includes }) = follows {
+                    batch.push((created.actor, EventBody::RunFollows { run, includes }));
                 }
                 self.store
                     .append_admitted_batch(&run_id, created.at, batch, cfg.run.limits.parallel_runs)
@@ -10233,7 +10243,8 @@ impl Engine {
         Ok((rebound, granted))
     }
 
-    /// Queries the forge for the run's PR and resolves any matching open `external` gate.
+    /// Asks the forge about the run's pull request. The answer resolves the open `external` gate
+    /// it matches, and once the run ended it shows in the run's view.
     pub async fn sync_run(&self, run_id: &RunId, actor: Actor) -> Result<RunView, ProtocolError> {
         let pr_num = self.existing_pr_for_run(run_id);
         if let Some(num) = pr_num {
@@ -10256,12 +10267,12 @@ impl Engine {
                 })?;
             {
                 let pr = fetched;
+                let events = self.events_for_run(run_id)?;
+                let state = events.iter().fold(RunState::default(), fold);
+                if state.status.is_final() {
+                    return self.keep_forge_answer(run_id, &pr);
+                }
                 if let Some(opt_name) = pr.state.gate_option_name() {
-                    let events = self.events_for_run(run_id)?;
-                    let mut state = RunState::default();
-                    for ev in &events {
-                        state = fold(state, ev);
-                    }
                     let matching_gate = state.open_decisions.values().find_map(|d| {
                         if d.kind != DecisionKind::Gate {
                             return None;
@@ -10578,6 +10589,7 @@ impl Engine {
         if let Ok(mut m) = self.run_prs.lock() {
             m.remove(run_id);
         }
+        self.ended_pull_requests.forget(run_id);
         if let Ok(mut m) = self.worker_control_signals.lock() {
             m.remove(run_id);
         }
@@ -12483,6 +12495,7 @@ impl Engine {
             });
         let mut view =
             project_run_view(run_id, &events, wf, req, &|digest| self.recent_blob(digest));
+        self.ended_pull_requests.show_in(&mut view);
         if let Some(follows) = &view.follows {
             if self
                 .store_arc()
@@ -15283,13 +15296,11 @@ impl Engine {
                     .is_ok()
                 {
                     let remote_auth = self.remote_git_auth();
-                    let fetch_refspec =
-                        format!("+refs/heads/{branch_name}:refs/remotes/{remote}/{branch_name}");
                     // best-effort: fetch remote PR branch commit before re-verifying SHA.
-                    let _ = git.fetch_with_auth(
+                    let _ = git.fetch_branch_with_auth(
                         &self.project_root,
                         remote,
-                        &fetch_refspec,
+                        branch_name,
                         &remote_auth,
                     );
                     resolve()

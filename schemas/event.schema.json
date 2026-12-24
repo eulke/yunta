@@ -725,8 +725,15 @@
         {
           "description": "The run follows an earlier one of its project and workflow: a correction of one that\nstopped, or the next request after one that finished.",
           "properties": {
-            "continues": {
-              "type": "boolean"
+            "includes": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RunId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "kind": {
               "const": "run_follows",
@@ -738,8 +745,7 @@
           },
           "required": [
             "kind",
-            "run",
-            "continues"
+            "run"
           ],
           "type": "object"
         },

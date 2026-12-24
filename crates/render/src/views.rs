@@ -1023,15 +1023,25 @@ fn format_workflow_input_line(input: &WorkflowInputView) -> String {
     }
 }
 
-/// The earlier run a run or a request follows, and whether it starts from the change of that one.
+/// Whose change a run holds besides its own, said beside the run it follows: `its change`, or the
+/// run that made it when the followed one passed it on.
+#[must_use]
+pub fn whose_change(follows: &RunFollows) -> Option<String> {
+    let by = follows.includes.as_ref()?;
+    Some(if *by == follows.run {
+        "its change".to_string()
+    } else {
+        format!("the change of {}", by.short_id())
+    })
+}
+
+/// The earlier run a run or a request follows, and whose change it starts from.
 fn append_followed_run(facts: &mut Vec<KeyValueRow>, follows: Option<&RunFollows>) {
     let Some(follows) = follows else {
         return;
     };
     facts.push(kv_code("follows", follows.run.as_str()));
-    if follows.continues {
-        facts.push(kv("starts from", "the change of the run it follows"));
-    }
+    facts.extend(whose_change(follows).map(|change| kv("includes", change)));
 }
 
 fn preflight_header(report: &PreflightReport) -> Document {

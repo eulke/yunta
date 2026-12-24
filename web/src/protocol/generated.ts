@@ -105,7 +105,7 @@ export type AddresseeKind = {
   kind: "next_agent";
   node: NodePath;
 } | {
-  continues: boolean;
+  includes?: RunId | null | undefined;
   kind: "next_run";
 };
 
@@ -824,7 +824,7 @@ export type EventBody = {
   workflow_pack?: string | null | undefined;
   workflow_pack_digest?: Digest | null | undefined;
 } | {
-  continues: boolean;
+  includes?: RunId | null | undefined;
   kind: "run_follows";
   run: RunId;
 } | {
@@ -2762,6 +2762,7 @@ export type PublicEventRecord = {
 export type PullRequestView = {
   base_branch: string;
   head_branch: string;
+  merge_commit?: string | null | undefined;
   number: number;
   state: string;
   url: string;
@@ -2986,7 +2987,7 @@ export type RunEventsParams = {
 };
 
 export type RunFollows = {
-  continues: boolean;
+  includes?: RunId | null | undefined;
   run: RunId;
 };
 

@@ -588,28 +588,36 @@ describe("a correction", () => {
   });
 });
 
-describe("a run that follows a finished one", () => {
-  /** The follow-up a person is on, once a report says whether it `continues` the earlier change. */
-  function followUp(continues: boolean): NewRun {
-    const model = NewRun.following(TARGET, FINISHED, "key");
+describe("a run that follows another one", () => {
+  /** The run whose change the earlier one started from. */
+  const FIRST = "01JX4VQ8R1NTZQ7B9M3H5K2C9X";
+  const AFTER_FIRST = { run: FIRST, includes: FIRST };
+
+  /** The screen that follows `earlier`, with the question it opens with. */
+  function following(earlier: RunView): [NewRun, Reaction] {
+    const model = NewRun.following(TARGET, earlier, "key");
     model.projectRead(SCRIPT.project);
     model.workflowsListed(scriptSummaries());
-    saysWhere(model, model.act({ kind: "open" }), continues);
+    return [model, model.act({ kind: "open" })];
+  }
+
+  /** The follow-up a person is on, once a report says whose change it `includes`. */
+  function followUp(includes?: string): NewRun {
+    const [model, opening] = following(FINISHED);
+    saysWhere(model, opening, includes);
     return model;
   }
 
-  function saysWhere(model: NewRun, { send }: Reaction, continues: boolean): void {
+  function saysWhere(model: NewRun, { send }: Reaction, includes?: string): void {
     if (send?.kind !== "preflight") throw new Error("a question goes out");
-    expect(send.params.follows).toBe(FINISHED.id);
-    const follows = { run: FINISHED.id, continues };
+    const follows = { run: String(send.params.follows), includes };
     model.checked(send.question, { ...reportOf(send.params, "readiness", {}), follows });
   }
 
   // Its own request is done and its commit needs no fix, so the box is empty and the start goes out
-  // at once. It names no commit, because the daemon starts a run that names one without the earlier
-  // change.
+  // at once. It names no commit, so the daemon looks where the change is when it has the start.
   it("starts where the daemon says", () => {
-    const model = followUp(true);
+    const model = followUp(FINISHED.id);
     const title = model.title();
     expect(titleText(title)).toBe("Follow-up run in payments-api from yunta/round-refunds");
     expect(title.fromChanged).toBe(false);
@@ -627,7 +635,7 @@ describe("a run that follows a finished one", () => {
   });
 
   it("starts from the project's branch once that has the change", () => {
-    const model = followUp(false);
+    const model = followUp();
     expect(titleText(model.title())).toBe("Follow-up run in payments-api from main");
     expect(model.title().note).toBe(
       "Your project's branch has everything the finished run delivered.",
@@ -635,32 +643,55 @@ describe("a run that follows a finished one", () => {
     expect(model.startFromPicker()?.branches[0]).toMatchObject({ branch: "main", picked: true });
   });
 
+  // A run that stopped or changed nothing leaves the change it started from. Neither of its own
+  // names leads there, so the screen names the run that made it.
+  it.each([
+    [
+      { ...FINISHED, outcome: "no_changes" as const, follows: AFTER_FIRST },
+      "Follow-up run in payments-api from run 5K2C9X",
+      "Starts from the change of that run and delivers it as well.",
+    ],
+    [
+      { ...STOPPED, follows: AFTER_FIRST },
+      "Run a correction in payments-api from run 5K2C9X",
+      "Starts from the change of that run, like the stopped one, and delivers it as well.",
+    ],
+  ])("starts from the change the earlier one started from", (earlier, title, note) => {
+    const [model, opening] = following(earlier);
+    expect(model.title().from, "no report says where yet").toBeNull();
+    saysWhere(model, opening, FIRST);
+    expect(titleText(model.title())).toBe(title);
+    expect(model.title().note).toBe(note);
+    const [first] = model.startFromPicker()?.branches ?? [];
+    expect(first).toEqual({ branch: "run 5K2C9X", note: "Finished run", picked: true });
+  });
+
   // A change that is no longer in the repository starts nothing, and the way out is a branch, so
   // the title still names the place and the picker opens from it.
-  it("can start from a branch when the change is gone", () => {
-    const model = NewRun.following(TARGET, FINISHED, "key");
-    model.projectRead(SCRIPT.project);
-    model.workflowsListed(scriptSummaries());
-    const opening = model.act({ kind: "open" });
+  it.each([
+    [FINISHED, "yunta/round-refunds"],
+    [{ ...STOPPED, follows: AFTER_FIRST }, "run 5K2C9X"],
+  ])("can start from a branch when the change is gone", (earlier, place) => {
+    const [model, opening] = following(earlier);
     expect(model.title().from, "no report says where yet").toBeNull();
     answerTo(model, opening, null);
     expect(model.notice()).not.toBeNull();
-    expect(model.title().from).toBe("yunta/round-refunds");
+    expect(model.title().from).toBe(place);
     const asks = model.act({ kind: "start_from", branch: "main" });
     expect(asks.send?.params).toMatchObject({ base: "main" });
-    answerTo(model, asks);
+    answerTo(model, asks, "def5678");
     expect(model.notice()).toBeNull();
   });
 
   it("can leave the change of the finished run, and take it back", () => {
-    const model = followUp(true);
+    const model = followUp(FINISHED.id);
     const offered = () => model.startFromPicker()?.branches.slice(0, 2);
     const rows = (change: boolean) => [
       { branch: "yunta/round-refunds", note: "Finished run", picked: change },
       { branch: "main", note: "Project default", picked: !change },
     ];
     expect(offered()).toEqual(rows(true));
-    saysWhere(model, model.act({ kind: "start_from", branch: "main" }), false);
+    saysWhere(model, model.act({ kind: "start_from", branch: "main" }));
     expect(offered()).toEqual(rows(false));
     expect(titleText(model.title())).toBe("Follow-up run in payments-api from main");
     model.act({ kind: "start_from", branch: "yunta/round-refunds" });

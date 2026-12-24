@@ -1855,6 +1855,7 @@ mod tests {
             head_branch: "yunta/pr-42".into(),
             base_branch: "main".into(),
             state: "open".into(),
+            merge_commit: None,
         });
         *list_items.lock().await = vec![
             serde_json::to_value(make_github_run_view(

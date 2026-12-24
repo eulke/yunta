@@ -205,8 +205,15 @@ mod tests {
         use crate::method_views::render_method_result;
 
         let earlier = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
-        for (continues, starts_from) in [(true, 1), (false, 0)] {
-            let follows = serde_json::json!({ "run": earlier, "continues": continues });
+        for (includes, told) in [
+            (Some(earlier), Some("its change")),
+            (
+                Some("01ARZ3NDEKTSV4RRFFQ69G7QK2"),
+                Some("the change of 9G7QK2"),
+            ),
+            (None, None),
+        ] {
+            let follows = serde_json::json!({ "run": earlier, "includes": includes });
             let run = serde_json::json!({
                 "id": "01J00000000000000000000009", "revision": 5, "workflow": "ship",
                 "status": "running", "base_sha": "abc1234", "head_commit": "abc1234",
@@ -222,8 +229,10 @@ mod tests {
                 let page = render_method_result(method, &answer).unwrap();
                 let shown = plain_terminal(140, GlyphSet::Unicode).draw(&page);
                 assert!(shown.contains(earlier), "{shown}");
-                let told = shown.matches("the change of the run it follows").count();
-                assert_eq!(told, starts_from, "{shown}");
+                match told {
+                    Some(change) => assert!(shown.contains(change), "{shown}"),
+                    None => assert!(!shown.contains("includes"), "{shown}"),
+                }
             }
         }
     }

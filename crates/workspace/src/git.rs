@@ -1046,6 +1046,22 @@ impl HermeticGit {
         Ok(())
     }
 
+    /// Fetches `branch` of `remote` into its remote-tracking branch, whose name it returns. The
+    /// branches a person works on stay where they are.
+    pub fn fetch_branch_with_auth(
+        &self,
+        repo: &Path,
+        remote: &str,
+        branch: &str,
+        auth: &RemoteGitAuth,
+    ) -> Result<String, WorkspaceError> {
+        validate_branch_name(branch)?;
+        let tracking = tracking_branch(remote, branch);
+        let refspec = format!("+refs/heads/{branch}:{tracking}");
+        self.fetch_with_auth(repo, remote, &refspec, auth)?;
+        Ok(tracking)
+    }
+
     /// Resolves the remote's default branch from `refs/remotes/<remote>/HEAD` when available.
     #[must_use]
     pub fn default_remote_branch(&self, repo: &Path, remote: &str) -> Option<String> {
@@ -1480,6 +1496,12 @@ fn write_ephemeral_token_file(
     tmp.write_all(b"\n")?;
     tmp.flush()?;
     Ok(tmp.into_temp_path())
+}
+
+/// Where a repository keeps `branch` as it last read it from `remote`.
+#[must_use]
+pub fn tracking_branch(remote: &str, branch: &str) -> String {
+    format!("refs/remotes/{remote}/{branch}")
 }
 
 /// Validates a short local git branch name via [`yunta_domain::naming::is_valid_git_branch_ref`].

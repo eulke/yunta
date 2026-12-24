@@ -1,23 +1,26 @@
 //! Where a run that follows an earlier one starts, one test per state the earlier run can be in,
-//! over a real repository and an in-memory forge.
+//! over a real repository, a remote of it and an in-memory forge.
 //!
-//! Every run appends one line to `work.txt`, so the line count of what a run delivers says whose
+//! Most runs append one line to `work.txt`, so the line count of what a run delivers says whose
 //! changes it holds.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use tempfile::TempDir;
 use yunta_domain::event::{Actor, RunFollows, RunOutcome, RunStatus, Surface};
 use yunta_domain::fold::{fold, RunState};
-use yunta_domain::id::{RunId, Timestamp};
+use yunta_domain::id::{OptionId, RunId, Timestamp};
 use yunta_engine::engine::{Admission, Clock, Engine};
 use yunta_forge::port::{ForgePort, InMemoryForge, PullRequestState};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_protocol::methods::{PreflightMode, RunRequest, RunStartParams};
-use yunta_protocol::views::{PreflightIssueKind, PreflightReport, RunView};
+use yunta_protocol::methods::{
+    DecisionResolveParams, PreflightMode, RunDeleteParams, RunRequest, RunStartParams,
+};
+use yunta_protocol::views::{DecisionView, PreflightIssueKind, PreflightReport, RunView};
 use yunta_testkit::agent_double::ProtocolTestProvider;
 use yunta_workspace::git::HermeticGit;
 
@@ -46,6 +49,13 @@ nodes:
   look: {kind: command, script: \"true\"}
 ";
 
+/// Adds a file, and changes nothing once it is there.
+const ONCE: &str = "version: 1
+defaults: {runner: builder, on_failure: {\"*\": ask}}
+nodes:
+  edit: {kind: command, permissions: edit, scope: tree, script: \"test -f once.txt || echo line > once.txt\"}
+";
+
 /// Adds a file named after how many there are, and shows it at a gate.
 const REVIEWED: &str = "version: 1
 defaults: {runner: builder, on_failure: {\"*\": ask}}
@@ -56,11 +66,13 @@ nodes:
 
 /// A repository with one commit on `main`, its daemon's engine and its forge.
 struct Shop {
-    _tmp: TempDir,
+    tmp: TempDir,
     repo: PathBuf,
     git: HermeticGit,
-    engine: Engine,
+    engine: Arc<Engine>,
     forge: Arc<InMemoryForge>,
+    /// The time, which passes only when a test says so.
+    now: Arc<AtomicI64>,
 }
 
 impl Shop {
@@ -78,6 +90,7 @@ impl Shop {
             ("edit", EDIT),
             ("ship", SHIP),
             ("look", LOOK),
+            ("once", ONCE),
             ("reviewed", REVIEWED),
         ] {
             std::fs::write(repo.join(format!(".yunta/workflows/{name}.yaml")), source).unwrap();
@@ -87,7 +100,11 @@ impl Shop {
         git.run(&repo, &["init", "-b", "main"]).unwrap();
         git.commit_all(&repo, "initial").unwrap();
         let forge = Arc::new(InMemoryForge::new());
-        let clock: Clock = Arc::new(|| Timestamp::from_millis(1_700_000_000_000));
+        let now = Arc::new(AtomicI64::new(1_700_000_000_000));
+        let clock: Clock = {
+            let now = Arc::clone(&now);
+            Arc::new(move || Timestamp::from_millis(now.load(Ordering::SeqCst)))
+        };
         let engine = Engine::open(
             repo.clone(),
             tmp.path().join("person"),
@@ -100,11 +117,12 @@ impl Shop {
         .unwrap();
         engine.set_provider_factory(ProtocolTestProvider::auto_fulfill_factory());
         Self {
-            _tmp: tmp,
+            tmp,
             repo,
             git,
-            engine,
+            engine: Arc::new(engine),
             forge,
+            now,
         }
     }
 
@@ -179,6 +197,89 @@ impl Shop {
         self.git.rev_parse(&self.repo, "main").unwrap()
     }
 
+    /// Gives the repository a remote with its `main`, and returns the clone somebody else works
+    /// in: what they push reaches this repository only when it is fetched.
+    fn share(&self) -> PathBuf {
+        let [origin, other] = ["origin.git", "other"].map(|name| self.tmp.path().join(name));
+        let (origin, clone) = (origin.to_str().unwrap(), other.to_str().unwrap());
+        let git = |args: &[&str]| self.git.run(&self.repo, args).unwrap();
+        git(&["init", "--bare", "-b", "main", origin]);
+        git(&["remote", "add", "origin", origin]);
+        git(&["push", "origin", "main"]);
+        git(&["clone", origin, clone]);
+        other
+    }
+
+    /// Squashes the pull request of `run` into `branch` of the remote from `other`, and returns
+    /// the commit that leaves there.
+    fn merge_elsewhere(&self, other: &Path, run: &RunView, branch: &str) -> String {
+        std::fs::write(other.join("work.txt"), "line\n").unwrap();
+        self.git.commit_all(other, "Ship (#1)").unwrap();
+        let target = format!("HEAD:refs/heads/{branch}");
+        self.git.run(other, &["push", "origin", &target]).unwrap();
+        let merge = self.git.rev_parse(other, "HEAD").unwrap();
+        self.forge.set_base_branch(number(run), branch).unwrap();
+        self.merged_as(run, Some(merge.clone()));
+        merge
+    }
+
+    /// The forge says from here on that the pull request of `run` merged as `commit`.
+    fn merged_as(&self, run: &RunView, commit: Option<String>) {
+        let merged = PullRequestState::Merged;
+        self.forge.set_state(number(run), merged).unwrap();
+        self.forge
+            .set_merge_commit_sha(number(run), commit)
+            .unwrap();
+    }
+
+    async fn stop(&self, run: &RunView) -> RunView {
+        let alice = Actor::person("alice", Surface::Cli);
+        self.engine.stop_run(&run.id, alice).await.unwrap()
+    }
+
+    /// Somebody reads `run`: whether that asked the forge, and what the pull request shows after
+    /// the answer.
+    async fn read(&self, run: &RunId) -> (bool, String) {
+        let state = || {
+            self.engine
+                .get_run(run)
+                .unwrap()
+                .pull_request
+                .unwrap()
+                .state
+        };
+        let shown = self.engine.get_run(run).unwrap();
+        match self.engine.follow_pull_request(&shown) {
+            Some(question) => {
+                question.await.unwrap();
+                (true, state())
+            }
+            None => (false, state()),
+        }
+    }
+
+    /// The gate `run` waits at, as a person reads it.
+    fn gate(&self, run: &RunView) -> DecisionView {
+        let open = run.decisions.iter().find(|decision| decision.open).unwrap();
+        self.engine.get_decision(&run.id, &open.id).unwrap()
+    }
+
+    /// Approves the gate `run` waits at.
+    async fn approve(&self, run: &RunView) -> RunView {
+        let approve = DecisionResolveParams {
+            run_id: run.id.clone(),
+            decision_id: self.gate(run).id,
+            option: OptionId::parse("ok").unwrap(),
+            text: None,
+            notes: Vec::new(),
+            answers: Default::default(),
+            delegated_actor: None,
+            expected_revision: Some(run.revision),
+        };
+        let alice = Actor::person("alice", Surface::Cli);
+        self.engine.resolve_decision(&approve, alice).await.unwrap()
+    }
+
     /// The lines of `work.txt` in the commit `run` delivered.
     fn lines(&self, run: &RunView) -> usize {
         let file = format!("{}:work.txt", run.head_commit);
@@ -186,14 +287,20 @@ impl Shop {
         shown.stdout.lines().count()
     }
 
-    /// Asserts that `later` starts at `base`, whether it carries the change of `earlier`, and
-    /// that its log alone says both.
-    fn assert_starts(&self, later: &RunView, earlier: &RunView, base: &str, continues: bool) {
+    /// Asserts that `later` follows `earlier` from `base`, whose change it `includes`, and that
+    /// its log alone says all three.
+    fn assert_starts(
+        &self,
+        later: &RunView,
+        earlier: &RunView,
+        base: &str,
+        includes: Option<&RunView>,
+    ) {
         let follows = RunFollows {
             run: earlier.id.clone(),
-            continues,
+            includes: includes.map(|run| run.id.clone()),
         };
-        assert_eq!(later.status, RunStatus::Finished, "{later:#?}");
+        assert!(later.failures.is_empty(), "{later:#?}");
         assert_eq!(later.base_sha, base);
         assert_eq!(later.follows.as_ref(), Some(&follows));
         let events = self.engine.events_for_run(&later.id).unwrap();
@@ -215,17 +322,27 @@ async fn a_run_that_follows_a_stopped_one_starts_from_the_project_base() {
     assert_eq!(waiting.status, RunStatus::Waiting);
     let refused = shop.after(&waiting).await.unwrap_err();
     assert_eq!(refused.rule.as_deref(), Some("followed_run"));
-    let alice = Actor::person("alice", Surface::Cli);
-    let stopped = shop.engine.stop_run(&waiting.id, alice).await.unwrap();
+    let stopped = shop.stop(&waiting).await;
     std::fs::write(shop.repo.join("fix.txt"), "fix\n").unwrap();
     shop.git.commit_all(&shop.repo, "fix").unwrap();
     let later = shop.after(&stopped).await.unwrap();
-    assert_eq!(later.base_sha, shop.main());
-    let follows = RunFollows {
-        run: stopped.id,
-        continues: false,
-    };
-    assert_eq!(later.follows, Some(follows));
+    shop.assert_starts(&later, &stopped, &shop.main(), None);
+}
+
+/// A follow-up asks for something about the change it starts from, so starting it over keeps
+/// that change. The gate names the run that made it, not the stopped one, whose work is left out.
+#[tokio::test]
+async fn starting_a_stopped_follow_up_over_keeps_the_change_it_was_about() {
+    let shop = Shop::open();
+    let first = shop.run("reviewed").await;
+    let first = shop.approve(&first).await;
+    let second = shop.after(&first).await.unwrap();
+    let stopped = shop.stop(&second).await;
+    let third = shop.after(&stopped).await.unwrap();
+    shop.assert_starts(&third, &stopped, &first.head_commit, Some(&first));
+    let includes = format!("Includes the change of {}.", first.id.short_id());
+    let question = shop.gate(&third).question;
+    assert!(question.ends_with(&includes), "{question}");
 }
 
 #[tokio::test]
@@ -234,7 +351,26 @@ async fn a_run_that_follows_one_that_changed_nothing_starts_from_the_project_bas
     let earlier = shop.run("look").await;
     assert_eq!(earlier.outcome, Some(RunOutcome::NoChanges));
     let later = shop.after(&earlier).await.unwrap();
-    shop.assert_starts(&later, &earlier, &shop.main(), false);
+    shop.assert_starts(&later, &earlier, &shop.main(), None);
+}
+
+/// Nothing says that a change is missing when a run that made none passes it on, so the run
+/// after it starts from it too, also once the run that made it was deleted.
+#[tokio::test]
+async fn a_follow_up_that_changed_nothing_passes_on_the_change_it_started_from() {
+    let shop = Shop::open();
+    let first = shop.run("once").await;
+    let second = shop.after(&first).await.unwrap();
+    assert_eq!(second.outcome, Some(RunOutcome::NoChanges));
+    let third = shop.after(&second).await.unwrap();
+    shop.assert_starts(&third, &second, &first.head_commit, Some(&first));
+    let delete = RunDeleteParams {
+        run_id: first.id.clone(),
+        force: true,
+    };
+    shop.engine.delete_run(&delete).await.unwrap();
+    let fourth = shop.after(&second).await.unwrap();
+    shop.assert_starts(&fourth, &second, &first.head_commit, Some(&first));
 }
 
 #[tokio::test]
@@ -244,7 +380,7 @@ async fn a_run_that_follows_a_change_kept_on_its_branch_starts_from_that_change(
     assert_eq!(earlier.outcome, Some(RunOutcome::Delivered));
     let report = shop.report_after(&earlier).await;
     let later = shop.after(&earlier).await.unwrap();
-    shop.assert_starts(&later, &earlier, &earlier.head_commit, true);
+    shop.assert_starts(&later, &earlier, &earlier.head_commit, Some(&earlier));
     assert_eq!(shop.lines(&later), 2, "it delivers both changes");
     assert_eq!(
         (report.base_sha, report.follows),
@@ -260,7 +396,7 @@ async fn a_run_that_follows_an_open_or_closed_pull_request_starts_from_its_chang
         let earlier = shop.run("ship").await;
         shop.forge.set_state(number(&earlier), state).unwrap();
         let later = shop.after(&earlier).await.unwrap();
-        shop.assert_starts(&later, &earlier, &earlier.head_commit, true);
+        shop.assert_starts(&later, &earlier, &earlier.head_commit, Some(&earlier));
         let opened = shop.forge.get_pull_request(number(&later)).unwrap();
         assert_eq!(opened.base_branch, "main", "{state:?}");
         let includes = format!("Includes the change of {}.", earlier.id.short_id());
@@ -269,19 +405,75 @@ async fn a_run_that_follows_an_open_or_closed_pull_request_starts_from_its_chang
 }
 
 /// A squash leaves the change in the base under another commit, so git alone would say the base
-/// does not have it: the forge's word counts.
+/// does not have it: the forge says which commit that is.
 #[tokio::test]
 async fn a_run_that_follows_a_squash_merged_pull_request_starts_from_the_project_base() {
     let shop = Shop::open();
     let earlier = shop.run("ship").await;
     std::fs::write(shop.repo.join("work.txt"), "line\n").unwrap();
     shop.git.commit_all(&shop.repo, "Ship (#1)").unwrap();
-    let merged = PullRequestState::Merged;
-    shop.forge.set_state(number(&earlier), merged).unwrap();
+    shop.merged_as(&earlier, Some(shop.main()));
     let later = shop.after(&earlier).await.unwrap();
-    shop.assert_starts(&later, &earlier, &shop.main(), false);
+    shop.assert_starts(&later, &earlier, &shop.main(), None);
     let body = shop.forge.get_pull_request(number(&later)).unwrap().body;
     assert!(!body.contains("Includes the change of"), "{body}");
+}
+
+/// The usual way a pull request merges leaves the person's own branch behind. The change is on
+/// the branch of the remote, and the person's stays theirs to move.
+#[tokio::test]
+async fn a_run_that_follows_a_change_merged_on_the_remote_starts_from_the_remote_branch() {
+    let shop = Shop::open();
+    let other = shop.share();
+    let earlier = shop.run("ship").await;
+    let merge = shop.merge_elsewhere(&other, &earlier, "main");
+    let before = shop.main();
+    let later = shop.after(&earlier).await.unwrap();
+    shop.assert_starts(&later, &earlier, &merge, None);
+    assert_eq!(shop.lines(&later), 2);
+    assert_eq!(shop.main(), before);
+}
+
+/// Starting from the project's base would drop the change, and starting from the remote's branch
+/// would drop work of the person's own or land on a branch that is not the project's.
+#[tokio::test]
+async fn a_merge_no_run_can_start_from_leaves_the_change_itself() {
+    for obstacle in [
+        "main has work of its own",
+        "the remote cannot be read",
+        "another branch took it",
+        "the forge names no commit",
+    ] {
+        let shop = Shop::open();
+        let other = shop.share();
+        let earlier = shop.run("ship").await;
+        let branch = match obstacle {
+            "another branch took it" => "next",
+            _ => "main",
+        };
+        shop.merge_elsewhere(&other, &earlier, branch);
+        match obstacle {
+            "main has work of its own" => {
+                std::fs::write(shop.repo.join("mine.txt"), "mine\n").unwrap();
+                shop.git.commit_all(&shop.repo, "mine").unwrap();
+            }
+            "the remote cannot be read" => {
+                std::fs::remove_dir_all(shop.tmp.path().join("origin.git")).unwrap();
+            }
+            "the forge names no commit" => shop.merged_as(&earlier, None),
+            _ => {}
+        }
+        let report = shop.report_after(&earlier).await;
+        let follows = RunFollows {
+            run: earlier.id.clone(),
+            includes: Some(earlier.id),
+        };
+        assert_eq!(
+            (report.base_sha, report.follows),
+            (Some(earlier.head_commit), Some(follows)),
+            "{obstacle}"
+        );
+    }
 }
 
 /// The state the log last recorded stands while the forge does not answer: here an open pull
@@ -290,12 +482,11 @@ async fn a_run_that_follows_a_squash_merged_pull_request_starts_from_the_project
 async fn a_forge_that_does_not_answer_leaves_the_last_known_state() {
     let shop = Shop::open();
     let earlier = shop.run("ship").await;
-    let merged = PullRequestState::Merged;
-    shop.forge.set_state(number(&earlier), merged).unwrap();
+    shop.merged_as(&earlier, None);
     shop.forge
         .fail_next_get_pr_with_transport(number(&earlier), "timed out");
     let later = shop.after(&earlier).await.unwrap();
-    shop.assert_starts(&later, &earlier, &earlier.head_commit, true);
+    shop.assert_starts(&later, &earlier, &earlier.head_commit, Some(&earlier));
 }
 
 #[tokio::test]
@@ -308,7 +499,7 @@ async fn a_run_that_follows_a_change_already_in_the_base_starts_from_the_project
     std::fs::write(shop.repo.join("next.txt"), "next\n").unwrap();
     shop.git.commit_all(&shop.repo, "next").unwrap();
     let later = shop.after(&earlier).await.unwrap();
-    shop.assert_starts(&later, &earlier, &shop.main(), false);
+    shop.assert_starts(&later, &earlier, &shop.main(), None);
 }
 
 /// Starting from the project's base instead would drop a change the person counts on, so the
@@ -343,7 +534,7 @@ async fn a_run_that_follows_a_change_that_is_gone_is_refused() {
         ..Shop::request("edit")
     };
     let later = shop.start(Some(&earlier.id), named).await.unwrap();
-    shop.assert_starts(&later, &earlier, &shop.main(), false);
+    shop.assert_starts(&later, &earlier, &shop.main(), None);
 }
 
 /// The forge is not asked either: nothing it says moves a start whose base is named.
@@ -357,10 +548,27 @@ async fn a_base_the_person_names_wins_over_the_change_of_the_earlier_run() {
         ..Shop::request("ship")
     };
     let later = shop.start(Some(&earlier.id), named).await.unwrap();
-    shop.assert_starts(&later, &earlier, &shop.main(), false);
+    shop.assert_starts(&later, &earlier, &shop.main(), None);
     assert_eq!(shop.lines(&later), 1);
     let asked_since = shop.forge.get_pull_request_calls(number(&earlier));
     assert_eq!(asked_since, asked);
+}
+
+/// What a run delivers besides its own change follows from the commit it starts at, not from who
+/// chose that commit, so a person who names the branch of the earlier run reads it too.
+#[tokio::test]
+async fn a_named_base_that_holds_the_change_of_the_earlier_run_says_so() {
+    let shop = Shop::open();
+    let earlier = shop.run("ship").await;
+    let named = RunRequest {
+        base: earlier.branch.clone(),
+        ..Shop::request("ship")
+    };
+    let later = shop.start(Some(&earlier.id), named).await.unwrap();
+    shop.assert_starts(&later, &earlier, &earlier.head_commit, Some(&earlier));
+    let body = shop.forge.get_pull_request(number(&later)).unwrap().body;
+    let includes = format!("Includes the change of {}.", earlier.id.short_id());
+    assert!(body.contains(&includes), "{body}");
 }
 
 /// Work in a workspace belongs to its members, so a run in one is followed there and nowhere
@@ -417,30 +625,72 @@ async fn a_request_key_used_twice_gives_one_run() {
 async fn the_gate_that_shows_the_changes_says_whose_else_they_include() {
     let shop = Shop::open();
     let first = shop.run("reviewed").await;
-    let question = |run: &RunView| {
-        let open = run.decisions.iter().find(|decision| decision.open).unwrap();
-        let view = shop.engine.get_decision(&run.id, &open.id).unwrap();
-        (open.id.clone(), view)
-    };
-    let (decision, shown) = question(&first);
+    let shown = shop.gate(&first);
     assert!(!shown.question.contains("Includes"), "{}", shown.question);
-    let approve = yunta_protocol::methods::DecisionResolveParams {
-        run_id: first.id.clone(),
-        decision_id: decision,
-        option: yunta_domain::id::OptionId::parse("ok").unwrap(),
-        text: None,
-        notes: Vec::new(),
-        answers: Default::default(),
-        delegated_actor: None,
-        expected_revision: Some(first.revision),
-    };
-    let alice = Actor::person("alice", Surface::Cli);
-    let earlier = shop.engine.resolve_decision(&approve, alice).await.unwrap();
+    let earlier = shop.approve(&first).await;
     assert_eq!(earlier.status, RunStatus::Finished);
     let later = shop.after(&earlier).await.unwrap();
-    let (_, shown) = question(&later);
+    let shown = shop.gate(&later);
     let includes = format!("Includes the change of {}.", earlier.id.short_id());
     assert!(shown.question.ends_with(&includes), "{}", shown.question);
     let changed: Vec<_> = shown.diff_files.keys().collect();
     assert_eq!(changed, ["work-2.txt"]);
+}
+
+/// However many readers a finished run has, the forge hears one question every `forge.poll`, and
+/// none once the pull request merged, which is its end.
+/// Reached by: `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn whoever_reads_a_finished_run_learns_what_became_of_its_pull_request() {
+    let shop = Shop::open();
+    let finished = shop.run("ship").await;
+    for (seconds, says, read) in [
+        (0, PullRequestState::Approved, (true, "approved")),
+        (59, PullRequestState::Closed, (false, "approved")),
+        (1, PullRequestState::Closed, (true, "closed")),
+        (60, PullRequestState::Merged, (true, "merged")),
+        (60, PullRequestState::Merged, (false, "merged")),
+    ] {
+        shop.now.fetch_add(seconds * 1_000, Ordering::SeqCst);
+        shop.forge.set_state(number(&finished), says).unwrap();
+        let (asked, state) = shop.read(&finished.id).await;
+        assert_eq!((asked, state.as_str()), read, "{says:?} after {seconds}s");
+    }
+}
+
+#[tokio::test]
+async fn a_project_that_never_polls_its_forge_asks_nothing_when_a_run_is_read() {
+    let shop = Shop::open();
+    let finished = shop.run("ship").await;
+    let config = shop.repo.join(".yunta/config.yaml");
+    let quiet = "version: 1\nrunners: {builder: {provider: codex}}\nforge: {poll: 0s}\n";
+    std::fs::write(config, quiet).unwrap();
+    assert_eq!(shop.read(&finished.id).await, (false, "open".to_string()));
+}
+
+/// The log of a run that ended is closed and its receipt vouches for it as it stands, so what
+/// the forge says afterwards shows in the run's view and writes nothing.
+/// Reached by: `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_finished_run_says_what_became_of_its_pull_request() {
+    let shop = Shop::open();
+    let finished = shop.run("ship").await;
+    let log = shop.engine.events_for_run(&finished.id).unwrap();
+    let merge = shop.main();
+    shop.merged_as(&finished, Some(merge.clone()));
+    let read = |run: RunView| {
+        let shown = run.pull_request.unwrap();
+        (run.revision, shown.state, shown.merge_commit)
+    };
+    let said = |state: &str, commit: Option<String>| (finished.revision, state.to_string(), commit);
+    assert_eq!(read(finished.clone()), said("open", None));
+    let alice = Actor::person("alice", Surface::Cli);
+    let synced = shop.engine.sync_run(&finished.id, alice.clone()).await;
+    assert_eq!(read(synced.unwrap()), said("merged", Some(merge.clone())));
+    assert_eq!(shop.engine.events_for_run(&finished.id).unwrap(), log);
+    shop.forge
+        .fail_next_get_pr_with_transport(number(&finished), "timed out");
+    shop.engine.sync_run(&finished.id, alice).await.unwrap_err();
+    let shown = shop.engine.get_run(&finished.id).unwrap();
+    assert_eq!(read(shown), said("merged", Some(merge)));
 }

@@ -3162,19 +3162,26 @@
             ]
           },
           "RunFollows": {
-            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "description": "The earlier run a run follows, and whose change that leaves in its start, as its event says.\nNot a call, whose workflow is part of the run that calls it.",
             "properties": {
-              "continues": {
-                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
-                "type": "boolean"
+              "includes": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
               },
               "run": {
-                "$ref": "#/$defs/RunId"
+                "$ref": "#/$defs/RunId",
+                "description": "The run the person followed."
               }
             },
             "required": [
-              "run",
-              "continues"
+              "run"
             ],
             "type": "object"
           },
@@ -3451,7 +3458,7 @@
                 "type": "null"
               }
             ],
-            "description": "The earlier run the request follows, and whether the run would start from its change."
+            "description": "The earlier run the request follows, and whose change the run would start from."
           },
           "inputs": {
             "items": {
@@ -4482,13 +4489,21 @@
             "type": "string"
           },
           "PullRequestView": {
-            "description": "Pull request summary attached to a run.",
+            "description": "The pull request a run opened, as its log leaves it, and once the run ended as the forge last\nsaid, which can change with the revision the run had.",
             "properties": {
               "base_branch": {
+                "description": "The branch it asks to merge into.",
                 "type": "string"
               },
               "head_branch": {
                 "type": "string"
+              },
+              "merge_commit": {
+                "description": "The commit it left on `base_branch`, once the forge said so.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "number": {
                 "format": "uint64",
@@ -4496,6 +4511,7 @@
                 "type": "integer"
               },
               "state": {
+                "description": "`open`, `approved`, `changes_requested`, `merged` or `closed`.",
                 "type": "string"
               },
               "url": {
@@ -4635,19 +4651,26 @@
             "type": "object"
           },
           "RunFollows": {
-            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "description": "The earlier run a run follows, and whose change that leaves in its start, as its event says.\nNot a call, whose workflow is part of the run that calls it.",
             "properties": {
-              "continues": {
-                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
-                "type": "boolean"
+              "includes": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
               },
               "run": {
-                "$ref": "#/$defs/RunId"
+                "$ref": "#/$defs/RunId",
+                "description": "The run the person followed."
               }
             },
             "required": [
-              "run",
-              "continues"
+              "run"
             ],
             "type": "object"
           },
@@ -6178,13 +6201,21 @@
             "type": "string"
           },
           "PullRequestView": {
-            "description": "Pull request summary attached to a run.",
+            "description": "The pull request a run opened, as its log leaves it, and once the run ended as the forge last\nsaid, which can change with the revision the run had.",
             "properties": {
               "base_branch": {
+                "description": "The branch it asks to merge into.",
                 "type": "string"
               },
               "head_branch": {
                 "type": "string"
+              },
+              "merge_commit": {
+                "description": "The commit it left on `base_branch`, once the forge said so.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "number": {
                 "format": "uint64",
@@ -6192,6 +6223,7 @@
                 "type": "integer"
               },
               "state": {
+                "description": "`open`, `approved`, `changes_requested`, `merged` or `closed`.",
                 "type": "string"
               },
               "url": {
@@ -6331,19 +6363,26 @@
             "type": "object"
           },
           "RunFollows": {
-            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "description": "The earlier run a run follows, and whose change that leaves in its start, as its event says.\nNot a call, whose workflow is part of the run that calls it.",
             "properties": {
-              "continues": {
-                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
-                "type": "boolean"
+              "includes": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
               },
               "run": {
-                "$ref": "#/$defs/RunId"
+                "$ref": "#/$defs/RunId",
+                "description": "The run the person followed."
               }
             },
             "required": [
-              "run",
-              "continues"
+              "run"
             ],
             "type": "object"
           },
@@ -7888,13 +7927,21 @@
             "type": "string"
           },
           "PullRequestView": {
-            "description": "Pull request summary attached to a run.",
+            "description": "The pull request a run opened, as its log leaves it, and once the run ended as the forge last\nsaid, which can change with the revision the run had.",
             "properties": {
               "base_branch": {
+                "description": "The branch it asks to merge into.",
                 "type": "string"
               },
               "head_branch": {
                 "type": "string"
+              },
+              "merge_commit": {
+                "description": "The commit it left on `base_branch`, once the forge said so.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "number": {
                 "format": "uint64",
@@ -7902,6 +7949,7 @@
                 "type": "integer"
               },
               "state": {
+                "description": "`open`, `approved`, `changes_requested`, `merged` or `closed`.",
                 "type": "string"
               },
               "url": {
@@ -8041,19 +8089,26 @@
             "type": "object"
           },
           "RunFollows": {
-            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "description": "The earlier run a run follows, and whose change that leaves in its start, as its event says.\nNot a call, whose workflow is part of the run that calls it.",
             "properties": {
-              "continues": {
-                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
-                "type": "boolean"
+              "includes": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
               },
               "run": {
-                "$ref": "#/$defs/RunId"
+                "$ref": "#/$defs/RunId",
+                "description": "The run the person followed."
               }
             },
             "required": [
-              "run",
-              "continues"
+              "run"
             ],
             "type": "object"
           },
@@ -9635,13 +9690,21 @@
             "type": "string"
           },
           "PullRequestView": {
-            "description": "Pull request summary attached to a run.",
+            "description": "The pull request a run opened, as its log leaves it, and once the run ended as the forge last\nsaid, which can change with the revision the run had.",
             "properties": {
               "base_branch": {
+                "description": "The branch it asks to merge into.",
                 "type": "string"
               },
               "head_branch": {
                 "type": "string"
+              },
+              "merge_commit": {
+                "description": "The commit it left on `base_branch`, once the forge said so.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "number": {
                 "format": "uint64",
@@ -9649,6 +9712,7 @@
                 "type": "integer"
               },
               "state": {
+                "description": "`open`, `approved`, `changes_requested`, `merged` or `closed`.",
                 "type": "string"
               },
               "url": {
@@ -9788,19 +9852,26 @@
             "type": "object"
           },
           "RunFollows": {
-            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "description": "The earlier run a run follows, and whose change that leaves in its start, as its event says.\nNot a call, whose workflow is part of the run that calls it.",
             "properties": {
-              "continues": {
-                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
-                "type": "boolean"
+              "includes": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
               },
               "run": {
-                "$ref": "#/$defs/RunId"
+                "$ref": "#/$defs/RunId",
+                "description": "The run the person followed."
               }
             },
             "required": [
-              "run",
-              "continues"
+              "run"
             ],
             "type": "object"
           },
@@ -11385,13 +11456,21 @@
             "type": "string"
           },
           "PullRequestView": {
-            "description": "Pull request summary attached to a run.",
+            "description": "The pull request a run opened, as its log leaves it, and once the run ended as the forge last\nsaid, which can change with the revision the run had.",
             "properties": {
               "base_branch": {
+                "description": "The branch it asks to merge into.",
                 "type": "string"
               },
               "head_branch": {
                 "type": "string"
+              },
+              "merge_commit": {
+                "description": "The commit it left on `base_branch`, once the forge said so.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "number": {
                 "format": "uint64",
@@ -11399,6 +11478,7 @@
                 "type": "integer"
               },
               "state": {
+                "description": "`open`, `approved`, `changes_requested`, `merged` or `closed`.",
                 "type": "string"
               },
               "url": {
@@ -11538,19 +11618,26 @@
             "type": "object"
           },
           "RunFollows": {
-            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "description": "The earlier run a run follows, and whose change that leaves in its start, as its event says.\nNot a call, whose workflow is part of the run that calls it.",
             "properties": {
-              "continues": {
-                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
-                "type": "boolean"
+              "includes": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
               },
               "run": {
-                "$ref": "#/$defs/RunId"
+                "$ref": "#/$defs/RunId",
+                "description": "The run the person followed."
               }
             },
             "required": [
-              "run",
-              "continues"
+              "run"
             ],
             "type": "object"
           },
@@ -13111,13 +13198,21 @@
             "type": "string"
           },
           "PullRequestView": {
-            "description": "Pull request summary attached to a run.",
+            "description": "The pull request a run opened, as its log leaves it, and once the run ended as the forge last\nsaid, which can change with the revision the run had.",
             "properties": {
               "base_branch": {
+                "description": "The branch it asks to merge into.",
                 "type": "string"
               },
               "head_branch": {
                 "type": "string"
+              },
+              "merge_commit": {
+                "description": "The commit it left on `base_branch`, once the forge said so.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "number": {
                 "format": "uint64",
@@ -13125,6 +13220,7 @@
                 "type": "integer"
               },
               "state": {
+                "description": "`open`, `approved`, `changes_requested`, `merged` or `closed`.",
                 "type": "string"
               },
               "url": {
@@ -13264,19 +13360,26 @@
             "type": "object"
           },
           "RunFollows": {
-            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "description": "The earlier run a run follows, and whose change that leaves in its start, as its event says.\nNot a call, whose workflow is part of the run that calls it.",
             "properties": {
-              "continues": {
-                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
-                "type": "boolean"
+              "includes": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
               },
               "run": {
-                "$ref": "#/$defs/RunId"
+                "$ref": "#/$defs/RunId",
+                "description": "The run the person followed."
               }
             },
             "required": [
-              "run",
-              "continues"
+              "run"
             ],
             "type": "object"
           },
@@ -15080,13 +15183,21 @@
             "type": "string"
           },
           "PullRequestView": {
-            "description": "Pull request summary attached to a run.",
+            "description": "The pull request a run opened, as its log leaves it, and once the run ended as the forge last\nsaid, which can change with the revision the run had.",
             "properties": {
               "base_branch": {
+                "description": "The branch it asks to merge into.",
                 "type": "string"
               },
               "head_branch": {
                 "type": "string"
+              },
+              "merge_commit": {
+                "description": "The commit it left on `base_branch`, once the forge said so.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "number": {
                 "format": "uint64",
@@ -15094,6 +15205,7 @@
                 "type": "integer"
               },
               "state": {
+                "description": "`open`, `approved`, `changes_requested`, `merged` or `closed`.",
                 "type": "string"
               },
               "url": {
@@ -15233,19 +15345,26 @@
             "type": "object"
           },
           "RunFollows": {
-            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "description": "The earlier run a run follows, and whose change that leaves in its start, as its event says.\nNot a call, whose workflow is part of the run that calls it.",
             "properties": {
-              "continues": {
-                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
-                "type": "boolean"
+              "includes": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
               },
               "run": {
-                "$ref": "#/$defs/RunId"
+                "$ref": "#/$defs/RunId",
+                "description": "The run the person followed."
               }
             },
             "required": [
-              "run",
-              "continues"
+              "run"
             ],
             "type": "object"
           },
@@ -16793,13 +16912,21 @@
             "type": "string"
           },
           "PullRequestView": {
-            "description": "Pull request summary attached to a run.",
+            "description": "The pull request a run opened, as its log leaves it, and once the run ended as the forge last\nsaid, which can change with the revision the run had.",
             "properties": {
               "base_branch": {
+                "description": "The branch it asks to merge into.",
                 "type": "string"
               },
               "head_branch": {
                 "type": "string"
+              },
+              "merge_commit": {
+                "description": "The commit it left on `base_branch`, once the forge said so.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "number": {
                 "format": "uint64",
@@ -16807,6 +16934,7 @@
                 "type": "integer"
               },
               "state": {
+                "description": "`open`, `approved`, `changes_requested`, `merged` or `closed`.",
                 "type": "string"
               },
               "url": {
@@ -16946,19 +17074,26 @@
             "type": "object"
           },
           "RunFollows": {
-            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "description": "The earlier run a run follows, and whose change that leaves in its start, as its event says.\nNot a call, whose workflow is part of the run that calls it.",
             "properties": {
-              "continues": {
-                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
-                "type": "boolean"
+              "includes": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
               },
               "run": {
-                "$ref": "#/$defs/RunId"
+                "$ref": "#/$defs/RunId",
+                "description": "The run the person followed."
               }
             },
             "required": [
-              "run",
-              "continues"
+              "run"
             ],
             "type": "object"
           },
@@ -18495,8 +18630,15 @@
               {
                 "description": "The run follows an earlier one of its project and workflow: a correction of one that\nstopped, or the next request after one that finished.",
                 "properties": {
-                  "continues": {
-                    "type": "boolean"
+                  "includes": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/RunId"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "kind": {
                     "const": "run_follows",
@@ -18508,8 +18650,7 @@
                 },
                 "required": [
                   "kind",
-                  "run",
-                  "continues"
+                  "run"
                 ],
                 "type": "object"
               },
@@ -25873,9 +26014,16 @@
               {
                 "description": "The words start another run that follows this one.",
                 "properties": {
-                  "continues": {
-                    "description": "It starts from the commit this run delivered.",
-                    "type": "boolean"
+                  "includes": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/RunId"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The run whose change it starts from and delivers as well. Absent when it starts from\nwhat the project's base has."
                   },
                   "kind": {
                     "const": "next_run",
@@ -25883,8 +26031,7 @@
                   }
                 },
                 "required": [
-                  "kind",
-                  "continues"
+                  "kind"
                 ],
                 "type": "object"
               }
@@ -26258,13 +26405,21 @@
             ]
           },
           "PullRequestView": {
-            "description": "Pull request summary attached to a run.",
+            "description": "The pull request a run opened, as its log leaves it, and once the run ended as the forge last\nsaid, which can change with the revision the run had.",
             "properties": {
               "base_branch": {
+                "description": "The branch it asks to merge into.",
                 "type": "string"
               },
               "head_branch": {
                 "type": "string"
+              },
+              "merge_commit": {
+                "description": "The commit it left on `base_branch`, once the forge said so.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "number": {
                 "format": "uint64",
@@ -26272,6 +26427,7 @@
                 "type": "integer"
               },
               "state": {
+                "description": "`open`, `approved`, `changes_requested`, `merged` or `closed`.",
                 "type": "string"
               },
               "url": {
@@ -26288,19 +26444,26 @@
             "type": "object"
           },
           "RunFollows": {
-            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "description": "The earlier run a run follows, and whose change that leaves in its start, as its event says.\nNot a call, whose workflow is part of the run that calls it.",
             "properties": {
-              "continues": {
-                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
-                "type": "boolean"
+              "includes": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
               },
               "run": {
-                "$ref": "#/$defs/RunId"
+                "$ref": "#/$defs/RunId",
+                "description": "The run the person followed."
               }
             },
             "required": [
-              "run",
-              "continues"
+              "run"
             ],
             "type": "object"
           },
@@ -32890,13 +33053,21 @@
             "type": "string"
           },
           "PullRequestView": {
-            "description": "Pull request summary attached to a run.",
+            "description": "The pull request a run opened, as its log leaves it, and once the run ended as the forge last\nsaid, which can change with the revision the run had.",
             "properties": {
               "base_branch": {
+                "description": "The branch it asks to merge into.",
                 "type": "string"
               },
               "head_branch": {
                 "type": "string"
+              },
+              "merge_commit": {
+                "description": "The commit it left on `base_branch`, once the forge said so.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "number": {
                 "format": "uint64",
@@ -32904,6 +33075,7 @@
                 "type": "integer"
               },
               "state": {
+                "description": "`open`, `approved`, `changes_requested`, `merged` or `closed`.",
                 "type": "string"
               },
               "url": {
@@ -33043,19 +33215,26 @@
             "type": "object"
           },
           "RunFollows": {
-            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "description": "The earlier run a run follows, and whose change that leaves in its start, as its event says.\nNot a call, whose workflow is part of the run that calls it.",
             "properties": {
-              "continues": {
-                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
-                "type": "boolean"
+              "includes": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
               },
               "run": {
-                "$ref": "#/$defs/RunId"
+                "$ref": "#/$defs/RunId",
+                "description": "The run the person followed."
               }
             },
             "required": [
-              "run",
-              "continues"
+              "run"
             ],
             "type": "object"
           },
@@ -53119,8 +53298,15 @@
               {
                 "description": "The run follows an earlier one of its project and workflow: a correction of one that\nstopped, or the next request after one that finished.",
                 "properties": {
-                  "continues": {
-                    "type": "boolean"
+                  "includes": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/RunId"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "kind": {
                     "const": "run_follows",
@@ -53132,8 +53318,7 @@
                 },
                 "required": [
                   "kind",
-                  "run",
-                  "continues"
+                  "run"
                 ],
                 "type": "object"
               },
@@ -60519,13 +60704,21 @@
             "type": "string"
           },
           "PullRequestView": {
-            "description": "Pull request summary attached to a run.",
+            "description": "The pull request a run opened, as its log leaves it, and once the run ended as the forge last\nsaid, which can change with the revision the run had.",
             "properties": {
               "base_branch": {
+                "description": "The branch it asks to merge into.",
                 "type": "string"
               },
               "head_branch": {
                 "type": "string"
+              },
+              "merge_commit": {
+                "description": "The commit it left on `base_branch`, once the forge said so.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "number": {
                 "format": "uint64",
@@ -60533,6 +60726,7 @@
                 "type": "integer"
               },
               "state": {
+                "description": "`open`, `approved`, `changes_requested`, `merged` or `closed`.",
                 "type": "string"
               },
               "url": {
@@ -60694,19 +60888,26 @@
             "type": "object"
           },
           "RunFollows": {
-            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "description": "The earlier run a run follows, and whose change that leaves in its start, as its event says.\nNot a call, whose workflow is part of the run that calls it.",
             "properties": {
-              "continues": {
-                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
-                "type": "boolean"
+              "includes": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
               },
               "run": {
-                "$ref": "#/$defs/RunId"
+                "$ref": "#/$defs/RunId",
+                "description": "The run the person followed."
               }
             },
             "required": [
-              "run",
-              "continues"
+              "run"
             ],
             "type": "object"
           },

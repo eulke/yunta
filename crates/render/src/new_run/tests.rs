@@ -85,14 +85,12 @@ impl Screen {
         });
     }
 
-    /// Answers the last question of a run that follows [`finished_run`]: whether it would start
-    /// from the change of that run.
-    fn says_it_continues(&mut self, continues: bool) {
+    /// Answers the last question of a run that follows another one: whose change it would start
+    /// from.
+    fn says_it_includes(&mut self, includes: Option<RunId>) {
+        let run = self.model.followed().expect("it follows a run").run.clone();
         self.answer(Verdict::default(), |report| {
-            report.follows = Some(RunFollows {
-                run: finished_run().id,
-                continues,
-            });
+            report.follows = Some(RunFollows { run, includes });
         });
     }
 
@@ -1584,27 +1582,37 @@ fn finished_run() -> RunView {
     }
 }
 
-/// The screen that follows [`finished_run`], where the daemon starts a run that names no branch
-/// from the change of that run while it `continues` it.
-fn follow_up(continues: bool) -> Screen {
+/// The run whose change [`finished_run`] or [`stopped_run`] started from.
+fn first_run() -> RunId {
+    RunId::parse("01JX4VQ8R1NTZQ7B9M3H5K2C9X").expect("a run id")
+}
+
+/// The screen that follows `earlier`, before a report says where it starts.
+fn following(earlier: &RunView) -> Screen {
     let script = script();
     let target = Target {
         project: Some(script.project.name.clone()),
         workspace: None,
     };
-    let model = NewRun::following(target, &finished_run(), "one-follow-up".into());
-    let mut screen = Screen::of(script, model);
-    screen.says_it_continues(continues);
+    let model = NewRun::following(target, earlier, "one-follow-up".into());
+    Screen::of(script, model)
+}
+
+/// The screen that follows [`finished_run`], where the daemon starts a run that names no branch
+/// from the change of `includes`.
+fn follow_up(includes: Option<RunId>) -> Screen {
+    let mut screen = following(&finished_run());
+    screen.says_it_includes(includes);
     screen
 }
 
 /// A finished run is followed by the next request, so its own is not written again, and its
-/// commit needs no fix: the start goes out at once. It names no commit, because the daemon starts
-/// a run that names one without the earlier change.
+/// commit needs no fix: the start goes out at once. It names no commit, so the daemon looks where
+/// the change is when it has the start.
 /// Reached by: `crates/engine/src/follow.rs`
 #[test]
 fn a_run_that_follows_a_finished_one_starts_where_the_daemon_says() {
-    let mut screen = follow_up(true);
+    let mut screen = follow_up(Some(finished_run().id));
     let title = screen.model.title();
     assert_eq!(
         (title.to_string().as_str(), title.from_changed, title.note),
@@ -1631,7 +1639,7 @@ fn a_run_that_follows_a_finished_one_starts_where_the_daemon_says() {
 /// the picker does not offer the other one.
 #[test]
 fn a_run_that_follows_a_merged_change_starts_from_the_project_branch() {
-    let screen = follow_up(false);
+    let screen = follow_up(None);
     let title = screen.model.title();
     assert_eq!(
         (title.to_string().as_str(), title.note),
@@ -1648,28 +1656,76 @@ fn a_run_that_follows_a_merged_change_starts_from_the_project_branch() {
     assert!(picker.branches[0].picked);
 }
 
+/// A run that stopped or changed nothing leaves the change it started from. Neither of its own
+/// names leads there, so the screen names the run that made it.
+/// Reached by: `crates/engine/src/follow.rs`
+#[test]
+fn a_run_that_made_no_change_leaves_the_one_it_started_from() {
+    let after = |run: RunView| RunView {
+        follows: Some(RunFollows {
+            run: first_run(),
+            includes: Some(first_run()),
+        }),
+        ..run
+    };
+    let changed_nothing = RunView {
+        outcome: Some(RunOutcome::NoChanges),
+        ..finished_run()
+    };
+    for (earlier, title, note) in [
+        (
+            changed_nothing,
+            "Follow-up run in payments-api from run 5K2C9X",
+            "Starts from the change of that run and delivers it as well.",
+        ),
+        (
+            stopped_run(),
+            "Run a correction in payments-api from run 5K2C9X",
+            "Starts from the change of that run, like the stopped one, and delivers it as well.",
+        ),
+    ] {
+        let mut screen = following(&after(earlier));
+        assert_eq!(screen.model.title().from, None, "no report says where yet");
+        screen.says_it_includes(Some(first_run()));
+        let read = screen.model.title();
+        assert_eq!((read.to_string().as_str(), read.note), (title, Some(note)));
+        let picker = screen.model.start_from_picker().unwrap();
+        let first = &picker.branches[0];
+        assert_eq!((first.note, first.picked), (Some("Finished run"), true));
+    }
+}
+
 /// A change that is no longer in the repository starts nothing, and the way out is a branch, so
 /// the title still names the place and the picker opens from it.
 #[test]
 fn a_follow_up_whose_change_is_gone_can_start_from_a_branch() {
-    let script = script();
-    let model = NewRun::following(Target::default(), &finished_run(), "one-follow-up".into());
-    let mut screen = Screen::of(script, model);
-    assert_eq!(screen.model.title().from, None, "no report says where yet");
-    screen.report_no_commit();
-    assert!(screen.model.notice().is_some());
-    let from = screen.model.title().from;
-    assert_eq!(from.as_deref(), Some("yunta/round-refunds"));
-    screen.act(Action::StartFrom("main".into()));
-    assert_eq!(screen.asked().base.as_deref(), Some("main"));
-    assert_eq!(screen.model.notice(), None);
+    let stopped = RunView {
+        follows: Some(RunFollows {
+            run: first_run(),
+            includes: Some(first_run()),
+        }),
+        ..stopped_run()
+    };
+    for (earlier, place) in [
+        (finished_run(), "yunta/round-refunds"),
+        (stopped, "run 5K2C9X"),
+    ] {
+        let mut screen = following(&earlier);
+        assert_eq!(screen.model.title().from, None, "no report says where yet");
+        screen.report_no_commit();
+        assert!(screen.model.notice().is_some());
+        assert_eq!(screen.model.title().from.as_deref(), Some(place));
+        screen.act(Action::StartFrom("main".into()));
+        assert_eq!(screen.asked().base.as_deref(), Some("main"));
+        assert_eq!(screen.model.notice(), None);
+    }
 }
 
 /// The project's branch is a place of its own beside the change of the finished run: picking it
 /// names it, and picking the change again takes that back.
 #[test]
 fn a_follow_up_can_leave_the_change_of_the_finished_run_and_take_it_back() {
-    let mut screen = follow_up(true);
+    let mut screen = follow_up(Some(finished_run().id));
     let offered = |screen: &Screen| {
         let picker = screen
             .model
@@ -1691,7 +1747,7 @@ fn a_follow_up_can_leave_the_change_of_the_finished_run_and_take_it_back() {
     };
     assert_eq!(offered(&screen), rows(true));
     screen.act(Action::StartFrom("main".into()));
-    screen.says_it_continues(false);
+    screen.says_it_includes(None);
     assert_eq!(offered(&screen), rows(false));
     let title = "Follow-up run in payments-api from main";
     assert_eq!(screen.model.title().to_string(), title);

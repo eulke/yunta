@@ -157,12 +157,10 @@ pub(super) fn terminal_summary(
         line(Tone::Muted, format!("Project  {project}"));
     }
     if let Some(follows) = run.follows.as_ref() {
-        let from = if follows.continues {
-            format!(" {sep} starts from its change")
-        } else {
-            String::new()
-        };
-        line(Tone::Muted, format!("Follows  {}{from}", follows.run));
+        let change = yunta_render::views::whose_change(follows)
+            .map(|change| format!(" {sep} includes {change}"))
+            .unwrap_or_default();
+        line(Tone::Muted, format!("Follows  {}{change}", follows.run));
     }
     if let Some(req) = &run.request {
         line(Tone::Default, req.clone());

@@ -18,7 +18,8 @@
 //! - `execution`: Per-step provider choices and recent quota warnings for a launch preview.
 //! - `exec_loop`: Real run execution loop (confinement, proxy, workspace leasing, 4-phase delivery judgment, live provider sessions, fallback handover, and parallel task integration).
 //! - `projection`: Pure event-log folding into [`yunta_protocol::views::RunView`], [`yunta_protocol::views::DecisionView`], stats, and receipt verification.
-//! - `follow`: Where a run that follows an earlier one starts: the project's base, or the commit that run delivered.
+//! - `follow`: Where a run that follows an earlier one starts: the project's base, or the change that run leaves.
+//! - `pull_request`: What became of a pull request after its run ended, by the forge's last word.
 //! - `recent`: What the views of a run read again and again, kept in memory up to a size.
 //! - `target`: Repository identity and write scope shared by preflight, launch and ingestion.
 //! - `refusal`: How an issue that stops a launch refuses a request, with the issue's own code, message and fix.
@@ -44,6 +45,7 @@ pub mod notes;
 pub mod packs;
 pub mod projection;
 pub mod provider_probe;
+mod pull_request;
 pub mod rag;
 mod recent;
 pub mod refusal;

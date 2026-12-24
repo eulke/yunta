@@ -233,7 +233,7 @@ describe("a run that follows a finished one", () => {
     const { daemon } = await open(`/new?follows=${finished.id}`, { answers }, null);
     const [asked] = daemon.sentTo("run.preflight");
     expect(asked?.params).toMatchObject({ follows: finished.id });
-    const follows = { run: finished.id, continues: true };
+    const follows = { run: finished.id, includes: finished.id };
     asked?.resolve({ ...reportOf(asked.params, "readiness", {}), follows });
     await settle();
     expect(title()).toBe(`Follow-up run in ${PROJECT} from yunta/round-refunds`);

@@ -325,8 +325,10 @@ pub enum AddresseeKind {
     },
     /// The words start another run that follows this one.
     NextRun {
-        /// It starts from the commit this run delivered.
-        continues: bool,
+        /// The run whose change it starts from and delivers as well. Absent when it starts from
+        /// what the project's base has.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        includes: Option<RunId>,
     },
 }
 
