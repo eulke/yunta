@@ -122,6 +122,26 @@ pub enum PersonalSwitch {
     HomeEnv(&'static str),
 }
 
+/// How a CLI holds a conversation it keeps no copy of, and answers with tools that read and
+/// nothing else.
+/// Not [`PersonalSwitch`]: that is what the CLI loads, this is what it leaves behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnkeptConversation {
+    /// Flags of the launch: no session file, and only the tools that read.
+    Flags(&'static [&'static str]),
+    /// The conversation is opened as an ephemeral thread in a read-only sandbox that never asks
+    /// for more, which Codex's app-server takes in `thread/start`.
+    EphemeralThread,
+}
+
+/// The model and effort a CLI answers a short question with at little cost. `None` in a field is
+/// the CLI's own choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LightChoice {
+    pub model: Option<&'static str>,
+    pub effort: Option<&'static str>,
+}
+
 /// The file a CLI keeps its login in, which a home built for the run links instead of copying.
 /// Paths are relative to the person's home; the CLI resolves a symlinked target and writes beside
 /// what it resolves to.
@@ -291,6 +311,12 @@ pub struct CliProfile {
     pub credential_env: &'static [&'static str],
     /// How the CLI is told not to load the person's own configuration under `loads: run`.
     pub switch: PersonalSwitch,
+    /// How the CLI holds a conversation it keeps no copy of; `None` when it always keeps one
+    /// where another agent of this machine can read it, and then it never answers a person's
+    /// private question about a run.
+    pub unkept: Option<UnkeptConversation>,
+    /// What the CLI answers a short question with; `None` when no choice is known to be light.
+    pub light: Option<LightChoice>,
     /// The login file a home built for the run links; `Some` exactly when `switch` is
     /// [`PersonalSwitch::HomeEnv`].
     pub login_file: Option<LoginFile>,

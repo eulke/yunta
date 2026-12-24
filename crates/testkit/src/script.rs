@@ -1,6 +1,7 @@
 //! Scripted scenario definitions shared by `fake-claude`, `fake-codex`, and `fake-acp`.
 
-use std::path::Path;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -30,7 +31,70 @@ pub struct DoubleScript {
     /// When true, `fake-codex` returns a JSON-RPC error for `model/list`.
     #[serde(default)]
     pub model_list_fail: bool,
+    /// Whether the double writes the conversation where the real CLI keeps it. A test that gives
+    /// the double a home of its own turns it on.
+    #[serde(default)]
+    pub keeps: KeepsConversation,
     pub turns: Vec<Vec<TurnAction>>,
+}
+
+/// When a double writes down what it is asked and what it answers, under the home it runs in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeepsConversation {
+    /// Never, so a test that gives no home writes in nobody's.
+    #[default]
+    Never,
+    /// As the real CLI does: unless the launch asks it not to.
+    UnlessAsked,
+    /// Whatever the launch asks, as a CLI whose flag stopped working.
+    Always,
+}
+
+/// The file a double keeps its conversation in, when it keeps one.
+pub struct KeptConversation(Option<PathBuf>);
+
+impl KeptConversation {
+    /// `file` is where the real CLI keeps the conversation; `asked_not_to` is whether the launch
+    /// told it to keep none.
+    #[must_use]
+    pub fn at(file: PathBuf, keeps: KeepsConversation, asked_not_to: bool) -> Self {
+        let writes = match keeps {
+            KeepsConversation::Never => false,
+            KeepsConversation::UnlessAsked => !asked_not_to,
+            KeepsConversation::Always => true,
+        };
+        Self(writes.then_some(file))
+    }
+
+    /// Writes one side of the conversation down. A CLI that cannot write its history goes on.
+    pub fn note(&self, words: &str) {
+        let Some(file) = &self.0 else {
+            return;
+        };
+        let written = file
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(file)
+            })
+            .and_then(|mut history| writeln!(history, "{words}"));
+        if let Err(err) = written {
+            eprintln!(
+                "cannot keep the conversation at `{}`: {err}",
+                file.display()
+            );
+        }
+    }
+}
+
+/// The home a double runs in.
+#[must_use]
+pub fn home() -> PathBuf {
+    std::env::var_os("HOME").map_or_else(PathBuf::new, PathBuf::from)
 }
 
 impl Default for DoubleScript {
@@ -45,6 +109,7 @@ impl Default for DoubleScript {
             available_models: Vec::new(),
             expect_codex_config_readable: false,
             model_list_fail: false,
+            keeps: KeepsConversation::Never,
             turns: Vec::new(),
         }
     }
@@ -124,6 +189,11 @@ pub enum TurnAction {
     /// Loads the person's own content from where the real CLI loads it and says what it loaded
     /// as voice, by [`crate::personal::personal_report`].
     ReportPersonalContent,
+    /// Writes `path` itself, as a CLI that asks nobody or a command it runs would, and says as
+    /// voice whether it could. Only the box it runs in can stop it.
+    WriteUnasked {
+        path: PathBuf,
+    },
     WaitForInterrupt,
     FailTurn {
         message: String,
@@ -165,7 +235,6 @@ pub fn invoke_bridge_tool(
     tool: &str,
     arg: &str,
 ) -> Result<String, String> {
-    use std::io::Write;
     use std::process::{Command, Stdio};
 
     let mut child = Command::new(yunta_bin)
@@ -241,10 +310,10 @@ pub fn invoke_bridge_tool(
     Ok(text)
 }
 
-/// `actions` with [`TurnAction::ReportPersonalContent`] answered as the voice line a double of
-/// `cli`, started with `args`, says.
+/// `actions` with those a double of `cli`, started with `args`, carries out without a word to
+/// Yunta done, and told as the voice line it says about them.
 #[must_use]
-pub fn with_personal_report(
+pub fn with_unasked_acts(
     actions: Vec<TurnAction>,
     cli: crate::personal::PersonalCli,
     args: &[String],
@@ -254,6 +323,12 @@ pub fn with_personal_report(
         .map(|action| match action {
             TurnAction::ReportPersonalContent => TurnAction::Voice {
                 text: crate::personal::personal_report(cli, args),
+            },
+            TurnAction::WriteUnasked { path } => TurnAction::Voice {
+                text: match std::fs::write(&path, "written by the CLI itself\n") {
+                    Ok(()) => "I wrote it.".to_string(),
+                    Err(_) => "I could not write it.".to_string(),
+                },
             },
             other => other,
         })

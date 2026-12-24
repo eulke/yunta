@@ -200,7 +200,16 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                 .map_err(|e| ProviderError::Protocol(e.to_string()))?,
         )
         .await?;
-        flags.push("--strict-mcp-config".to_string());
+        // A launch that loads nothing of the person's says it on its own; under `loads: person`
+        // the run's tools are still the only servers of the session.
+        if !spec
+            .launch
+            .trailing_args
+            .iter()
+            .any(|arg| arg == "--strict-mcp-config")
+        {
+            flags.push("--strict-mcp-config".to_string());
+        }
         flags.push("--mcp-config".to_string());
         flags.push(mcp_cfg_path.to_string_lossy().into_owned());
     }

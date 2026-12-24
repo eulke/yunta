@@ -1,8 +1,9 @@
 //! Claude Code configuration and confinement profile.
 
 use crate::{
-    BaseUrlSetting, CliProfile, Discovery, ManagedFiles, ManagedFormat, ManagedKey,
+    BaseUrlSetting, CliProfile, Discovery, LightChoice, ManagedFiles, ManagedFormat, ManagedKey,
     ManagedSettings, ModelApi, PersonalSwitch, ProviderKind, ReplaceableState, SkillDelivery,
+    UnkeptConversation,
 };
 
 const ID: &str = "claude";
@@ -33,7 +34,15 @@ pub(super) const PROFILE: CliProfile = CliProfile {
     api_base_url: None,
     command_base_url_env: Some("ANTHROPIC_BASE_URL"),
     credential_env: &["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
-    switch: PersonalSwitch::Flags(&["--setting-sources", ""]),
+    // Without the second flag, Claude Code still starts the MCP servers of the person's account
+    // and of the project's `.mcp.json`.
+    switch: PersonalSwitch::Flags(&["--setting-sources", "", "--strict-mcp-config"]),
+    unkept: Some(UnkeptConversation::Flags(&[
+        "--tools",
+        "Read,Glob,Grep",
+        "--no-session-persistence",
+    ])),
+    light: Some(LightChoice { model: Some("haiku"), effort: None }),
     login_file: None,
     login_paths: &[
         ".claude/.credentials.json",

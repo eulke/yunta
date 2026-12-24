@@ -69,6 +69,23 @@ pub enum StateAccess {
     ReadWrite,
     /// Model discovery and the probe: the CLI reads its state and login and writes neither.
     ReadOnly,
+    /// A person's private question about a run. The CLI may refresh its login; its state is
+    /// hidden, so it reads no other conversation and leaves no copy of this one, whatever its
+    /// flags do. The launch also asks the CLI to keep none and to start with tools that read,
+    /// and loads nothing of the person's whatever `loads:` says. A CLI that cannot do it is
+    /// refused.
+    LoginOnly,
+}
+
+impl StateAccess {
+    /// Whether the CLI may rewrite the login it finds.
+    #[must_use]
+    pub const fn refreshes_login(self) -> bool {
+        match self {
+            Self::ReadWrite | Self::LoginOnly => true,
+            Self::ReadOnly => false,
+        }
+    }
 }
 
 /// What a caller hands [`check_provider`] and [`resolve_provider`]: the provider it launches,

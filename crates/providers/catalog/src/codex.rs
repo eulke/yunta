@@ -1,8 +1,9 @@
 //! Codex CLI configuration and confinement profile.
 
 use crate::{
-    BaseUrlSetting, CliProfile, Discovery, LoginFile, ManagedFiles, ManagedFormat, ManagedKey,
-    ManagedSettings, ModelApi, PersonalSwitch, ProviderKind, SkillDelivery,
+    BaseUrlSetting, CliProfile, Discovery, LightChoice, LoginFile, ManagedFiles, ManagedFormat,
+    ManagedKey, ManagedSettings, ModelApi, PersonalSwitch, ProviderKind, SkillDelivery,
+    UnkeptConversation,
 };
 
 const ID: &str = "codex";
@@ -48,6 +49,8 @@ pub(super) const PROFILE: CliProfile = CliProfile {
     command_base_url_env: Some("OPENAI_BASE_URL"),
     credential_env: &["OPENAI_API_KEY"],
     switch: PersonalSwitch::HomeEnv("CODEX_HOME"),
+    unkept: Some(UnkeptConversation::EphemeralThread),
+    light: Some(LightChoice { model: None, effort: Some("low") }),
     login_file: Some(LoginFile {
         target: ".codex/auth.json",
         temporary: ".auth-*",

@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use serde_json::{json, Value};
-use yunta_testkit::script::{find_script_arg, invoke_bridge_tool, load_script, TurnAction};
+use yunta_testkit::script::{
+    find_script_arg, home, invoke_bridge_tool, load_script, KeptConversation, TurnAction,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -33,6 +35,18 @@ fn main() -> ExitCode {
     let mut cum_input = 0u64;
     let mut cum_output = 0u64;
     let mut cum_cached = 0u64;
+    let codex_home =
+        std::env::var_os("CODEX_HOME").map_or_else(|| home().join(".codex"), PathBuf::from);
+    let keep = |thread: &str, ephemeral: bool| {
+        KeptConversation::at(
+            codex_home.join(format!("sessions/{thread}.jsonl")),
+            script.keeps,
+            ephemeral,
+        )
+    };
+    let mut kept = keep(&thread_id, false);
+    // A thread that never asks refuses what its sandbox forbids on its own.
+    let mut asks = true;
 
     while let Some(Ok(line)) = lines.next() {
         let trimmed = line.trim();
@@ -140,6 +154,9 @@ fn main() -> ExitCode {
                     );
                     return ExitCode::from(5);
                 }
+                let ephemeral = params.get("ephemeral").and_then(Value::as_bool) == Some(true);
+                kept = keep(&thread_id, ephemeral);
+                asks = params.get("approvalPolicy").and_then(Value::as_str) != Some("never");
                 if let Some(req_id) = id {
                     let mut result = json!({ "thread": { "id": thread_id } });
                     if let Some(model) = &script.resolved_model {
@@ -220,6 +237,7 @@ fn main() -> ExitCode {
                         return ExitCode::from(6);
                     }
                 }
+                kept.note(trimmed);
                 let server_turn_id = format!("turn-{}", turn_idx + 1);
                 if let Some(req_id) = id {
                     emit(
@@ -232,7 +250,7 @@ fn main() -> ExitCode {
                     );
                 }
 
-                let actions = yunta_testkit::script::with_personal_report(
+                let actions = yunta_testkit::script::with_unasked_acts(
                     script.turns.get(turn_idx).cloned().unwrap_or_default(),
                     yunta_testkit::personal::PersonalCli::Codex,
                     &args,
@@ -245,6 +263,7 @@ fn main() -> ExitCode {
                 for action in actions {
                     match action {
                         TurnAction::Voice { text } => {
+                            kept.note(&text);
                             emit(
                                 &mut stdout,
                                 &json!({
@@ -256,6 +275,7 @@ fn main() -> ExitCode {
                         }
                         TurnAction::StreamedVoice { chunks } => {
                             for chunk in chunks {
+                                kept.note(&chunk);
                                 emit(
                                     &mut stdout,
                                     &json!({
@@ -333,6 +353,22 @@ fn main() -> ExitCode {
                                     }
                                 }),
                             );
+                            if !asks {
+                                emit(
+                                    &mut stdout,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "item/completed",
+                                        "params": { "item": {
+                                            "id": call_id,
+                                            "type": "fileChange",
+                                            "status": "failed",
+                                            "changes": [{ "path": path }]
+                                        } }
+                                    }),
+                                );
+                                continue;
+                            }
                             let aid = server_req_id;
                             server_req_id += 1;
                             emit(
@@ -390,6 +426,21 @@ fn main() -> ExitCode {
                                     "params":{"item":{"id":call_id,"type":"commandExecution","command":command}}
                                 }),
                             );
+                            if !asks {
+                                emit(
+                                    &mut stdout,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "item/completed",
+                                        "params": { "item": {
+                                            "id": call_id,
+                                            "type": "commandExecution",
+                                            "status": "failed"
+                                        } }
+                                    }),
+                                );
+                                continue;
+                            }
                             let aid = server_req_id;
                             server_req_id += 1;
                             let mut req_map = serde_json::Map::new();
@@ -596,8 +647,8 @@ fn main() -> ExitCode {
                                 }),
                             );
                         }
-                        // Answered as voice before the turn runs, by `with_personal_report`.
-                        TurnAction::ReportPersonalContent => {}
+                        // Answered as voice before the turn runs, by `with_unasked_acts`.
+                        TurnAction::ReportPersonalContent | TurnAction::WriteUnasked { .. } => {}
                         TurnAction::PrintEnv => {
                             let mut pairs: Vec<String> =
                                 std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();

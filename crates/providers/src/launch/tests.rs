@@ -1228,7 +1228,7 @@ fn claude_runs_in_its_home_with_its_switch_under_run_and_without_it_under_person
         .unwrap();
     assert!(run
         .trailing_args
-        .ends_with(&["--setting-sources".to_string(), String::new()]));
+        .ends_with(&["--setting-sources", "", "--strict-mcp-config"].map(String::from)));
     assert_eq!(run.program, machine.root.join("bin/claude"));
     assert!(run
         .confinement
@@ -1264,7 +1264,102 @@ fn claude_runs_in_its_home_with_its_switch_under_run_and_without_it_under_person
     assert!(!person
         .trailing_args
         .contains(&"--setting-sources".to_string()));
+    assert!(!person
+        .trailing_args
+        .contains(&"--strict-mcp-config".to_string()));
     assert!(person.files.is_empty());
+}
+
+/// A person's private question reaches a CLI that is asked to keep nothing, and whose place for
+/// conversations is hidden in case it keeps one anyway. The login is all it may write, and
+/// `loads: person` loads nothing here. Without the hidden places the question could also read
+/// what the agents of other runs said.
+#[test]
+fn a_private_question_writes_the_login_and_leaves_no_conversation() {
+    let machine = Machine::new();
+    let mut personal = provider(Some(KnownCli::Claude));
+    personal.loads = Some(LoadsPolicy::Person);
+    for config in [Config::default(), config(vec![("claude", personal)])] {
+        let resolved = resolve(&machine, &config, "claude", |r| {
+            r.state_access = StateAccess::LoginOnly;
+        });
+        let launch = machine.derive(&resolved, &[], None).unwrap();
+        assert!(launch.trailing_args.ends_with(
+            &[
+                "--setting-sources",
+                "",
+                "--strict-mcp-config",
+                "--tools",
+                "Read,Glob,Grep",
+                "--no-session-persistence",
+            ]
+            .map(String::from)
+        ));
+        let confinement = &launch.confinement;
+        for kept in [
+            ".claude/projects",
+            ".claude/debug",
+            ".claude/todos",
+            ".claude/session-env",
+        ] {
+            let kept = machine.home(kept);
+            assert!(confinement.unreadable.contains(&kept), "{kept:?}");
+            assert!(!confinement.writable.contains(&kept), "{kept:?}");
+            assert!(!confinement.readable.contains(&kept), "{kept:?}");
+        }
+        assert!(confinement
+            .writable
+            .contains(&machine.home(".claude/.credentials.json")));
+        assert!(confinement
+            .replaceable
+            .iter()
+            .any(|file| file.target == machine.home(".claude.json")));
+    }
+
+    machine.codex_login();
+    let resolved = resolve(&machine, &Config::default(), "codex", |r| {
+        r.state_access = StateAccess::LoginOnly;
+    });
+    let launch = machine.derive(&resolved, &[], None).unwrap();
+    assert_eq!(
+        launch.confinement.env.get("CODEX_HOME").map(PathBuf::from),
+        Some(machine.root.join("conversation/home"))
+    );
+    assert!(launch
+        .confinement
+        .unreadable
+        .contains(&machine.home(".codex")));
+    assert!(launch
+        .confinement
+        .replaceable
+        .iter()
+        .any(|file| file.target == machine.home(".codex/auth.json")));
+}
+
+/// A CLI that saves every conversation answers no private question, and the refusal names the
+/// setting that picks another one.
+#[test]
+fn a_cli_that_keeps_every_conversation_gets_no_private_question() {
+    let machine = Machine::new();
+    let mut corp = provider(None);
+    corp.acp = vec!["corp-agent".to_string()];
+    let config = config(vec![("corp", corp)]);
+    for name in ["antigravity", "corp"] {
+        let provider = id(name);
+        let mut request = machine.request(&config, &provider);
+        request.state_access = StateAccess::LoginOnly;
+        let refused = resolve_provider(&request, None).unwrap_err();
+        assert_eq!(
+            refused,
+            [ProviderIssue::KeepsConversations {
+                provider: name.to_string()
+            }]
+        );
+        assert_eq!(
+            refused[0].fix(true),
+            "set `side_chat.runner` to a runner of Claude Code or Codex"
+        );
+    }
 }
 
 /// Antigravity's switch is its own flag, placed after the person's arguments, and its personal

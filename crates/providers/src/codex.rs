@@ -21,7 +21,7 @@ use yunta_sandbox::env::SecretRedactor;
 use yunta_sandbox::process::{ActivityTracker, ConfinedChild, ProcessGroupKiller};
 
 use crate::declaration::{CapabilitySet, DegradedCapability, ProviderKind, SkillDelivery};
-use crate::launch::{write_launch_files, PrivateFiles};
+use crate::launch::{write_launch_files, PrivateFiles, StateAccess};
 use crate::port::{
     classify_exit_failure, classify_provider_error, BoxFuture, PermissionDecision, PolicyBroker,
     ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
@@ -723,7 +723,13 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
         } else {
             let mut map = serde_json::Map::new();
             map.insert("cwd".to_string(), json!(spec.tree.to_string_lossy()));
-            map.insert("approvalPolicy".to_string(), json!("on-request"));
+            if spec.provider.state_access == StateAccess::LoginOnly {
+                map.insert("ephemeral".to_string(), json!(true));
+                map.insert("sandbox".to_string(), json!("read-only"));
+                map.insert("approvalPolicy".to_string(), json!("never"));
+            } else {
+                map.insert("approvalPolicy".to_string(), json!("on-request"));
+            }
             if let Some(model) = &spec.model {
                 map.insert("model".to_string(), json!(model));
             }
@@ -2125,6 +2131,147 @@ for line in sys.stdin:
             .err()
             .expect("nested mismatch must fail");
         assert!(err_nested.to_string().contains("modelProvider"));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod private_thread_tests {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use yunta_domain::config::{
+        Config, ConfigScope, KnownCli, LoadsPolicy, ProviderConfig, SecretSource,
+    };
+    use yunta_domain::id::{ProviderId, SecretName};
+    use yunta_sandbox::confinement::{Confinement, Network, ResourceLimits};
+
+    use super::*;
+    use crate::launch::testing::TestMachine;
+    use crate::port::DefaultPolicyBroker;
+
+    /// Answers the handshake and writes down what `thread/start` asked for.
+    const RECORDS_THREAD_START: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    result = {}
+    if msg.get("method") == "thread/start":
+        with open(os.environ["RECORD"], "w") as record:
+            json.dump(msg["params"], record)
+        result = {"thread": {"id": "thr-1"}}
+    if "id" in msg:
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"#;
+
+    /// The thread of a private question is ephemeral, reads and never asks for more. A thread of
+    /// a run is kept, to be resumed, and asks.
+    #[tokio::test]
+    async fn only_a_private_question_starts_an_ephemeral_thread() {
+        let machine = TestMachine::new();
+        let tree = machine.root.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        let program = machine.root.join("fake-codex.py");
+        std::fs::write(&program, RECORDS_THREAD_START).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let secret = SecretName::parse("CODEX_KEY").unwrap();
+        let mut config = Config::default();
+        config
+            .host
+            .secrets
+            .insert(secret.clone(), SecretSource::Env("CODEX_KEY".to_string()));
+        config.host.providers.insert(
+            ProviderId::parse("codex").unwrap(),
+            ProviderConfig {
+                cli: Some(KnownCli::Codex),
+                acp: Vec::new(),
+                command: vec![program.to_string_lossy().into_owned()],
+                hosts: Vec::new(),
+                env: BTreeMap::new(),
+                secrets: BTreeMap::from([("OPENAI_API_KEY".to_string(), secret)]),
+                gateway: None,
+                loads: None,
+                source_scope: Some(ConfigScope::Organization),
+            },
+        );
+
+        let mut started = Vec::new();
+        for (name, state_access) in [
+            ("question", StateAccess::LoginOnly),
+            ("step", StateAccess::ReadWrite),
+        ] {
+            let session_dir = machine.root.join(name);
+            let record = machine.root.join(format!("{name}.json"));
+            let (provider, launch) = machine.launch_with(
+                state_access,
+                &config,
+                "codex",
+                LoadsPolicy::Run,
+                Confinement {
+                    tree: tree.clone(),
+                    writable: vec![session_dir.clone()],
+                    protected: Vec::new(),
+                    unreadable: Vec::new(),
+                    readable: Vec::new(),
+                    network: Network::None,
+                    sockets: Vec::new(),
+                    env_endpoints: Vec::new(),
+                    env: BTreeMap::from([
+                        ("PATH".to_string(), std::env::var("PATH").unwrap()),
+                        ("OPENAI_API_KEY".to_string(), "key".to_string()),
+                        ("RECORD".to_string(), record.to_string_lossy().into_owned()),
+                    ]),
+                    limits: ResourceLimits::default(),
+                    loopback_ipc: false,
+                    denied_loopback_ports: Vec::new(),
+                    pinned_loopback: Vec::new(),
+                    readonly_file_overlays: Vec::new(),
+                    replaceable: Vec::new(),
+                    external: true,
+                    helper_binary: None,
+                    session_dir: Some(session_dir.clone()),
+                    cache_templates: None,
+                    marker_dir: None,
+                },
+                &machine.root.join(format!("{name}-conversation")),
+            );
+            let session = CodexAppServerDriver
+                .open(SessionSpec {
+                    process_mark: yunta_sandbox::process::ProcessMark::new(&machine.root, name),
+                    step_id: None,
+                    provider,
+                    launch,
+                    model: None,
+                    effort: None,
+                    system_prompt: None,
+                    tree: tree.clone(),
+                    session_dir,
+                    mcp_socket: None,
+                    yunta_binary: None,
+                    skills: Vec::new(),
+                    resume_handle: None,
+                    policy: Arc::new(
+                        DefaultPolicyBroker::new(tree.clone(), &[], Vec::new(), false).unwrap(),
+                    ),
+                    redactor: SecretRedactor::new(Vec::new()),
+                })
+                .await
+                .unwrap();
+            session.control.close().await.unwrap();
+            let params: Value =
+                serde_json::from_str(&std::fs::read_to_string(record).unwrap()).unwrap();
+            started.push(json!([
+                params["ephemeral"],
+                params["sandbox"],
+                params["approvalPolicy"]
+            ]));
+        }
+        assert_eq!(
+            started,
+            [
+                json!([true, "read-only", "never"]),
+                json!([null, null, "on-request"])
+            ]
+        );
     }
 }
 

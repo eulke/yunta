@@ -55,12 +55,32 @@ impl TestMachine {
         confinement: Confinement,
         conversation_dir: &Path,
     ) -> (ResolvedProvider, ProviderLaunch) {
+        self.launch_with(
+            StateAccess::ReadWrite,
+            config,
+            provider,
+            loads,
+            confinement,
+            conversation_dir,
+        )
+    }
+
+    /// Like [`Self::launch`], for a launch that writes what `state_access` says.
+    pub(crate) fn launch_with(
+        &self,
+        state_access: StateAccess,
+        config: &Config,
+        provider: &str,
+        loads: LoadsPolicy,
+        confinement: Confinement,
+        conversation_dir: &Path,
+    ) -> (ResolvedProvider, ProviderLaunch) {
         let provider = ProviderId::parse(provider).unwrap();
         let request = ProviderRequest {
             provider: &provider,
             config,
             loads,
-            state_access: StateAccess::ReadWrite,
+            state_access,
             host_paths: &self.host_paths,
             data_dir: &self.data_dir,
             backend: SandboxBackend::on_host(confinement.external).unwrap(),

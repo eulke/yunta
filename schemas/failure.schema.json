@@ -836,6 +836,23 @@
           "type": "object"
         },
         {
+          "description": "The launch is a person's private question about a run, and the provider's CLI keeps every\nconversation where another agent of this machine can read it.",
+          "properties": {
+            "kind": {
+              "const": "keeps_conversations",
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "provider"
+          ],
+          "type": "object"
+        },
+        {
           "description": "A secret the provider fills a variable from is not declared under `secrets:`.",
           "properties": {
             "kind": {

@@ -798,6 +798,9 @@ pub enum ProviderIssue {
     },
     /// The provider's binary is not on this machine's `PATH`.
     BinaryNotFound { provider: String, binary: String },
+    /// The launch is a person's private question about a run, and the provider's CLI keeps every
+    /// conversation where another agent of this machine can read it.
+    KeepsConversations { provider: String },
     /// A secret the provider fills a variable from is not declared under `secrets:`.
     SecretUndeclared {
         provider: String,
@@ -971,6 +974,7 @@ impl ProviderIssue {
             Self::ProjectBypassesGateway { .. } => "config_project_provider_bypasses_gateway",
             Self::ProviderNotAllowed { .. } => "policy_provider_denied",
             Self::BinaryNotFound { .. } => "provider_binary_not_found",
+            Self::KeepsConversations { .. } => "provider_keeps_conversations",
             Self::SecretUndeclared { .. } => "provider_secret_undeclared",
             Self::CodexLoginInKeyring { .. } => "codex_login_in_keyring",
             Self::LoginFileNotShareable { .. } => "login_file_not_shareable",
@@ -1011,7 +1015,8 @@ impl ProviderIssue {
             Self::UnknownProvider { .. }
             | Self::AmbiguousCliGateway { .. }
             | Self::ProviderNotAllowed { .. }
-            | Self::BinaryNotFound { .. } => LaunchPart::Cli,
+            | Self::BinaryNotFound { .. }
+            | Self::KeepsConversations { .. } => LaunchPart::Cli,
             Self::ExternalSandboxForbidden { .. } => LaunchPart::Sandbox,
             Self::PersonLoadsFromRemote { .. }
             | Self::ReadDenyHides { .. }
@@ -1064,6 +1069,9 @@ impl ProviderIssue {
                     format!("`{binary}`, the binary of provider `{provider}`, is not on `PATH`")
                 }
             }
+            Self::KeepsConversations { provider } => format!(
+                "provider `{provider}` keeps a copy of every conversation where another agent can read it, so it cannot answer a private question"
+            ),
             Self::SecretUndeclared {
                 provider,
                 variable,
@@ -1242,6 +1250,10 @@ impl ProviderIssue {
             Self::BinaryNotFound { provider, .. } => format!(
                 "install the CLI, or set `providers.{provider}.command` to where it is installed"
             ),
+            Self::KeepsConversations { .. } => format!(
+                "set `side_chat.runner` to a runner of {}",
+                clis_that_keep_no_conversation()
+            ),
             Self::SecretUndeclared { secret, .. } => {
                 format!("declare `secrets.{secret}` in the machine, organization or person layer")
             }
@@ -1391,6 +1403,7 @@ impl ProviderIssue {
             | Self::ExternalSandboxForbidden { .. }
             | Self::ReadDenyHides { .. }
             | Self::ReadAllowUnsafe { .. }
+            | Self::KeepsConversations { .. }
             | Self::UpstreamProxyInvalid { .. } => true,
             // The built-in gateway takes the place of a gateway a layer declares, so under it
             // a layer opens the URL only by naming its host.
@@ -1429,6 +1442,7 @@ impl ProviderIssue {
             | Self::AmbiguousCliGateway { .. }
             | Self::ProjectBypassesGateway { .. }
             | Self::BinaryNotFound { .. }
+            | Self::KeepsConversations { .. }
             | Self::SecretUndeclared { .. }
             | Self::CodexLoginInKeyring { .. }
             | Self::LoginFileNotShareable { .. }
@@ -1452,6 +1466,17 @@ impl ProviderIssue {
             | Self::MachineBaseUrlUnusable { .. } => false,
         }
     }
+}
+
+/// The CLIs that hold a conversation without keeping it, as a person reads them.
+fn clis_that_keep_no_conversation() -> String {
+    let names: Vec<&str> = KnownCli::ALL
+        .iter()
+        .map(|cli| cli.profile())
+        .filter(|profile| profile.unkept.is_some())
+        .map(|profile| profile.name)
+        .collect();
+    names.join(" or ")
 }
 
 /// The variable Codex reads an API key from, as the catalog names it.

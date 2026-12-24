@@ -2613,6 +2613,9 @@ export type ProviderIssue = {
   kind: "binary_not_found";
   provider: string;
 } | {
+  kind: "keeps_conversations";
+  provider: string;
+} | {
   kind: "secret_undeclared";
   provider: string;
   secret: string;
