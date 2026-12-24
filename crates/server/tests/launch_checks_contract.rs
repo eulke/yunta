@@ -383,16 +383,18 @@ async fn preview_replaces_an_unavailable_default_for_exactly_one_run() {
 }
 
 /// A gateway that does not answer stops the runners behind it, so the choices say it as they say a
-/// missing CLI: the runner's own provider, by the name of its CLI or of its profile, or one it
-/// falls back to. It stops them whatever settings a step loads. One behind no such gateway stays
-/// free, and picking it starts the run.
+/// missing CLI: the runner's own provider, by the name of its CLI, of its profile or of one a
+/// person made of that CLI, or one it falls back to. It stops them whatever settings a step loads.
+/// One behind no such gateway stays free, and picking it starts the run.
 /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/execution.rs`
 #[tokio::test]
 async fn a_gateway_that_does_not_answer_blocks_the_runners_behind_it() {
     let fx = launchable_fixture();
-    let more = "  corp: { provider: claude-corp }\n  backed: { provider: codex, fallback: [corp] }\n  spare: { provider: codex }\n";
+    let more = "  corp: { provider: claude-corp }\n  mine: { provider: claude-mine }\n  backed: { provider: codex, fallback: [corp] }\n  spare: { provider: codex }\n";
     write(&fx, PROJECT_CONFIG_PATH, &format!("{PROJECT_CONFIG}{more}"));
     write(&fx, ORG_CONFIG_PATH, &unanswered_gateway("claude-corp"));
+    let mine = "version: 1\nproviders:\n  claude-mine: { cli: claude }\n";
+    write(&fx, "person/config.yaml", mine);
     let post = "  post:\n    kind: agent\n    runner: spare\n    loads: person\n    after: [work]\n    prompt: Post the summary\n    outputs:\n      summary: text\n";
     let both = format!("{LAUNCH_WORKFLOW}{post}");
     write(&fx, "repo/.yunta/workflows/post.yaml", &both);
@@ -433,7 +435,8 @@ async fn a_gateway_that_does_not_answer_blocks_the_runners_behind_it() {
         [
             ("backed", in_each(Some(fallback))),
             ("builder", in_each(Some(own.clone()))),
-            ("corp", in_each(Some(own))),
+            ("corp", in_each(Some(own.clone()))),
+            ("mine", in_each(Some(own))),
             ("spare", in_each(None))
         ]
     );

@@ -20601,7 +20601,7 @@ fn validate_start_gateways(
 
 /// Whether the provider names `a` and `b` are one provider under `cfg`: equal, or a bare CLI
 /// and the one gateway-bound profile it resolves to.
-pub(crate) fn same_provider(cfg: &Config, a: &str, b: &str) -> bool {
+fn same_provider(cfg: &Config, a: &str, b: &str) -> bool {
     let canonical = |name: &str| {
         yunta_domain::id::ProviderId::parse(name)
             .ok()
