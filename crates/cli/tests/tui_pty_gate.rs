@@ -520,32 +520,31 @@ nodes:
                     txt.contains("gated") && txt.contains("deploy")
                 });
 
-                // Open StartForm (`s`) and verify live workflow DAG topology renders for BOTH workflows at 120x35.
+                // `s` opens New run on the first workflow and its route, and `/` finds another.
                 pty.send(b"s");
-                pty.wait_for("StartForm opened with both workflows", |scr| {
+                pty.wait_for("New run opens on deploy and its route", |scr| {
                     let txt = scr.contents();
-                    txt.contains("Start a run") && txt.contains("deploy") && txt.contains("gated")
+                    txt.contains("New run in")
+                        && txt.contains("deploy")
+                        && txt.contains("stage")
+                        && txt.contains("ship-gate")
                 });
-                if cols >= 100 {
-                    // First workflow alphabetically is `deploy` (nodes `stage` -> `ship-gate`),
-                    // second is `gated` (nodes `plan` -> `plan-gate`).
-                    pty.wait_for("StartForm DAG topology for deploy workflow", |scr| {
-                        let txt = scr.contents();
-                        txt.contains("Topology: deploy")
-                            && txt.contains("stage")
-                            && txt.contains("ship-gate")
-                    });
-                    pty.send(b"j");
-                    pty.wait_for("StartForm DAG topology switched to gated workflow", |scr| {
-                        let txt = scr.contents();
-                        txt.contains("Topology: gated")
-                            && txt.contains("plan")
-                            && txt.contains("plan-gate")
-                    });
-                }
+                pty.send(b"/gated");
+                pty.wait_for("the workflow list finds gated", |scr| {
+                    let txt = scr.contents();
+                    txt.contains("Choose a workflow") && txt.contains("gated")
+                });
+                pty.send(b"\r");
+                pty.wait_for("New run shows the route of gated", |scr| {
+                    let txt = scr.contents();
+                    txt.contains("plan-gate")
+                        && !txt.contains("ship-gate")
+                        && !txt.contains("Choose a workflow")
+                });
                 pty.send(b"\x1b");
-                pty.wait_for("returned from StartForm", |scr| {
-                    scr.contents().contains("Runs")
+                pty.wait_for("returned from New run", |scr| {
+                    let txt = scr.contents();
+                    txt.contains("Runs") && !txt.contains("New run in")
                 });
 
                 // `?` opens contextual keymap overlay, `Esc` dismisses.
@@ -911,18 +910,16 @@ fi
                 scr.alternate_screen() && scr.contents().contains("gated")
             });
 
-            // Open StartForm (`s`), select `gated` (`j` after `deploy`), then press `e` to launch $EDITOR.
+            // Open New run (`s`), find `gated` in its workflows (`/`), and open its YAML (Ctrl+O).
             pty.send(b"s");
-            pty.wait_for("StartForm opened", |scr| {
-                scr.contents().contains("Start a run")
-                    && scr.contents().contains("deploy")
-                    && scr.contents().contains("gated")
+            pty.wait_for("New run opened", |scr| {
+                scr.contents().contains("New run in") && scr.contents().contains("deploy")
             });
-            pty.send(b"j");
-            pty.wait_for("gated workflow selected in StartForm", |scr| {
-                scr.contents().contains("▸ gated")
+            pty.send(b"/gated");
+            pty.wait_for("the workflow list is on gated", |scr| {
+                scr.contents().contains("Ctrl+O edit YAML") && scr.contents().contains("▸   gated")
             });
-            pty.send(b"e");
+            pty.send(b"\x0f");
             pty.wait_for("first interactive $EDITOR received cooked TTY", |scr| {
                 !scr.alternate_screen() && scr.contents().contains("EDITOR_READY_1")
             });
@@ -944,9 +941,16 @@ fi
                 scr.alternate_screen() && scr.contents().contains("Saved gated.yaml")
             });
 
-            // Exit cleanly.
+            // The list is as it was left. Esc closes it, and another one leaves New run.
             pty.send(b"\x1b");
-            pty.wait_for("returned to Runs", |scr| scr.contents().contains("Runs"));
+            pty.wait_for("the workflow list closed", |scr| {
+                !scr.contents().contains("Choose a workflow")
+            });
+            pty.send(b"\x1b");
+            pty.wait_for("returned from New run", |scr| {
+                let txt = scr.contents();
+                txt.contains("Runs") && !txt.contains("New run in")
+            });
             pty.send(b"q");
             pty.wait_exit_ok();
         })
@@ -1719,19 +1723,14 @@ fi
                 },
             );
 
-            // Open StartForm (`s`), verify installed person-pack workflow + its DAG node appear,
-            // and launch it (`Enter`) against the cold auto-started daemon once the form offers
-            // the start: while its readiness check is in flight, `Enter` starts nothing.
+            // Open New run (`s`) on the installed person-pack workflow and start it at once
+            // (Ctrl+S) against the cold auto-started daemon: a start waits for no check.
             pty.send(b"s");
-            pty.wait_for("installed pack workflow ready in StartForm", |scr| {
+            pty.wait_for("installed pack workflow offered in New run", |scr| {
                 let txt = scr.contents();
-                txt.contains("Start a run")
-                    && txt.contains("demo/pack-check")
-                    && txt.contains("verify")
-                    && txt.contains("Status: ready for inputs")
-                    && txt.contains("Enter start")
+                txt.contains("New run in") && txt.contains("demo/pack-check")
             });
-            pty.send(b"\r");
+            pty.send(b"\x13");
             pty.wait_for(
                 "installed pack workflow launched on cold-started daemon",
                 |scr| {
@@ -1855,38 +1854,46 @@ nodes:
                 scr.alternate_screen() && txt.contains("Runs") && txt.contains("Connected")
             });
 
-            // Open StartForm (`s`) -> uninitialized preflight surfaces `I init project`.
+            // New run (`s`) on a repository with no config says so and offers to set it up. A
+            // start (Ctrl+S) goes to that way out.
             pty.send(b"s");
-            pty.wait_for("StartForm surfaces uninitialized init remediation", |scr| {
+            pty.wait_for("New run offers to set the project up", |scr| {
                 let txt = scr.contents();
-                txt.contains("Start a run") && txt.contains("I init project")
+                txt.contains("New run in") && txt.contains("[ Initialize project config ]")
+            });
+            pty.send(b"\x13");
+            pty.wait_for("the refused start goes to the way out", |scr| {
+                scr.contents().contains("Enter take it")
             });
 
-            // Trigger 2-step guided init (`I` then `Enter`) -> creates starter config & clears blocker.
-            pty.send(b"I");
-            pty.wait_for("guided init confirmation modal armed", |scr| {
-                let txt = scr.contents();
-                txt.contains("Enter") && txt.contains("config.yaml")
-            });
+            // Setting up is two steps: Enter shows the file it writes, and Enter writes it.
             pty.send(b"\r");
-            pty.wait_for("guided init succeeded and preflight cleared", |scr| {
+            pty.wait_for("the starter config is there to read", |scr| {
                 let txt = scr.contents();
-                txt.contains("Start a run")
-                    && txt.contains("Status: ready for inputs")
-                    && txt.contains("Enter start")
-                    && !txt.contains("I init project")
+                txt.contains("Enter confirm") && txt.contains("provider: claude")
             });
-
+            // A key between the two, or the second Enter reads as the first one held down.
+            pty.send(b"\x1b[B");
             pty.send(b"\r");
-            pty.wait_for("auto-model run opened in RunMap", |scr| {
+            pty.wait_for("the project is set up and nothing stops the start", |scr| {
                 let txt = scr.contents();
-                txt.contains("RunMap") && txt.contains("onboard")
-            });
-            pty.wait_for("the auto-model run finishes on its open run map", |scr| {
-                let txt = scr.contents();
-                txt.contains("RunMap") && run_map_header_says(&txt, "onboard", "finished")
+                txt.contains("Initialized project config")
+                    && !txt.contains("[ Initialize project config ]")
             });
 
+            pty.send(b"\x13");
+            pty.wait_for("the run opens on its conversation, ready to write", |scr| {
+                let txt = scr.contents();
+                txt.contains("STEER") && txt.contains("[2] Voice") && txt.contains("onboard")
+            });
+            pty.wait_for("the auto-model run finishes where the person is", |scr| {
+                run_map_header_says(&scr.contents(), "onboard", "finished")
+            });
+
+            pty.send(b"\x1b");
+            pty.wait_for("Esc closes the message box", |scr| {
+                scr.contents().contains("RunMap")
+            });
             pty.send(b"\x1b");
             pty.wait_for("returned to Runs", |scr| scr.contents().contains("Runs"));
             pty.send(b"q");

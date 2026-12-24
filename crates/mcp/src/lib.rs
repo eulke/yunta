@@ -2108,11 +2108,12 @@ mod tests {
             ),
         ] {
             let report = PreflightReport {
+                outline: Default::default(),
                 execution: Default::default(),
                 mode: PreflightMode::Launch,
                 target: None,
                 workflow: "fix".into(),
-                base_sha: String::new(),
+                base_sha: None,
                 warnings: Vec::new(),
                 issues: vec![PreflightIssue {
                     kind,
@@ -2154,7 +2155,7 @@ mod tests {
             base_sha: "abc1234".into(),
             head_commit: "def5678".into(),
             branch: Some("feature/demo".into()),
-            route: yunta_protocol::views::RouteView { nodes: Vec::new() },
+            route: yunta_protocol::views::RouteView::default(),
             tasks: Vec::new(),
             decisions: Vec::new(),
             findings: Vec::new(),

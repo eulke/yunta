@@ -1,5 +1,6 @@
 //! Right Agent Dock: virtualized variable-height `list` voice stream, collapsible
-//! tool-call rows, `worker_lost` recovery banner, and persistent Steer Composer.
+//! tool-call rows, `worker_lost` recovery banner, and the box to write to the agent while the page
+//! of the run, which has it too, is not on screen.
 //!
 //! Renders agent prose at `13px/20px` and left-aligned operator steer turns with
 //! a `2px` accent bar (never chat bubbles), scaling smoothly to 10,000+ entries.
@@ -12,11 +13,12 @@ use gpui::{
 };
 use yunta_domain::event::RunStatus;
 use yunta_protocol::methods::Method;
+use yunta_protocol::views::RunView;
 
 use crate::connection::DaemonConnection;
 use crate::theme::{mono_font_family, DesktopTheme};
-use crate::views::text_input::{TextInput, TextInputEvent};
-use crate::workspace::{DesktopStore, FocusedPane, VoiceEntry, VoiceEntryKind};
+use crate::views::talk::MessageBoxView;
+use crate::workspace::{DesktopStore, FocusedPane, Recipient, VoiceEntry, VoiceEntryKind};
 use yunta_render::voice::Group;
 
 /// Agent dock header height in logical pixels (`32px`).
@@ -93,14 +95,13 @@ fn dock_rows(stream: &[VoiceEntry]) -> Vec<DockRow> {
     rows
 }
 
-/// GPUI view driving the right-hand Agent Voice Stream and persistent Steer Composer.
+/// GPUI view driving the right-hand Agent Voice Stream.
 pub struct AgentDockView {
     store: Entity<DesktopStore>,
     connection: Entity<DaemonConnection>,
-    composer: Entity<TextInput>,
+    message_box: Entity<MessageBoxView>,
     list_state: ListState,
     focus: FocusHandle,
-    synced_session_id: String,
     synced_run_id: Option<String>,
     synced_rows: Rc<Vec<DockRow>>,
 }
@@ -118,125 +119,37 @@ impl AgentDockView {
         connection: Entity<DaemonConnection>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial_theme = store.read(cx).theme;
-        let initial_session = store.read(cx).active_session_id.clone();
-        let initial_draft = store
-            .read(cx)
-            .active_session()
-            .map(|s| s.steer_draft.clone())
-            .unwrap_or_default();
-
-        let composer = cx.new(|cx| {
-            let mut input = TextInput::new(
-                "Steer active session (Enter to send, Shift+Enter for newline)...",
-                true,
-                initial_theme,
-                cx,
-            );
-            input.set_text(initial_draft, cx);
-            input
-        });
-
-        let store_for_input = store.clone();
-        let conn_for_input = connection.clone();
-        cx.subscribe(&composer, move |_, _, event, cx| match event {
-            TextInputEvent::Changed(text) => {
-                store_for_input.update(cx, |s, cx| {
-                    s.set_steer_draft(text.clone());
-                    if text.is_empty() {
-                        cx.notify();
-                    }
-                });
-            }
-            TextInputEvent::Submitted(text) => {
-                let (run_id, can_steer) = {
-                    let s = store_for_input.read(cx);
-                    let run = s.active_run();
-                    let writable = run.is_some_and(|r| {
-                        s.can_control_run(&r.id)
-                            && s.live_agent(r).is_some()
-                            && !matches!(r.status, RunStatus::Finished | RunStatus::Closed)
-                    });
-                    (run.map(|r| r.id.clone()), writable)
-                };
-                if can_steer {
-                    if let Some(rid) = run_id {
-                        let trimmed = text.trim().to_string();
-                        if !trimmed.is_empty() {
-                            conn_for_input.update(cx, |c, cx| c.steer_session(rid, trimmed, cx));
-                        }
-                    }
-                }
-            }
-            TextInputEvent::Cancelled | TextInputEvent::Left(_) => {}
-        })
-        .detach();
-
-        cx.observe(&store, |this, store, cx| {
-            let (theme, session_id, draft, disabled, placeholder) = {
-                let s = store.read(cx);
-                let run = s.active_run();
-                let is_readonly =
-                    run.map_or_else(|| s.is_read_only(), |r| !s.can_control_run(&r.id));
-                let finished = run
-                    .is_some_and(|r| matches!(r.status, RunStatus::Finished | RunStatus::Closed));
-                let no_target = run.and_then(|r| s.live_agent(r)).is_none();
-                let placeholder = if is_readonly {
-                    "Read-only access: steering is disabled".to_string()
-                } else if run.is_none() {
-                    "Select an active session to steer...".to_string()
-                } else if finished {
-                    "Session finished".to_string()
-                } else if no_target {
-                    "Select a live agent in the run map".to_string()
-                } else {
-                    "Steer active session (Enter to send, Shift+Enter for newline)...".to_string()
-                };
-                let draft = s
-                    .active_session()
-                    .map(|sess| sess.steer_draft.clone())
-                    .unwrap_or_default();
-                let disabled = is_readonly || ((no_target || finished) && draft.is_empty());
-                (
-                    s.theme,
-                    s.active_session_id.clone(),
-                    draft,
-                    disabled,
-                    placeholder,
-                )
-            };
-            let switched = this.synced_session_id != session_id;
-            if switched {
-                this.synced_session_id = session_id;
-            }
-            this.composer.update(cx, |input, cx| {
-                input.set_theme(theme);
-                input.set_disabled(disabled, Some(placeholder));
-                if switched {
-                    input.reset_text(draft, cx);
-                } else if input.text() != draft {
-                    input.set_text(draft, cx);
-                }
-            });
-            cx.notify();
-        })
-        .detach();
-
+        let message_box = cx.new(|cx| MessageBoxView::new(store.clone(), connection.clone(), cx));
+        cx.observe(&store, |_, _, cx| cx.notify()).detach();
         Self {
             store,
             connection,
-            composer,
+            message_box,
             list_state: ListState::new(0, ListAlignment::Bottom, px(VOICE_LIST_OVERDRAW_PX)),
             focus: cx.focus_handle(),
-            synced_session_id: initial_session,
             synced_run_id: None,
             synced_rows: Rc::default(),
         }
     }
 
-    /// Focuses the steer composer input (`Cmd+L`).
-    pub fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let handle = self.composer.read(cx).focus_handle(cx);
+    pub(crate) fn message_box(&self) -> &Entity<MessageBoxView> {
+        &self.message_box
+    }
+
+    /// Whether the dock has the box to write to `run`, which its page has while it is on screen.
+    fn has_box(store: &DesktopStore, run: &RunView) -> bool {
+        store.takes_messages(run) && !store.main_window_shows_run(&run.id)
+    }
+
+    /// Puts the person in the box (`Cmd+L`), or in the dock when it has none.
+    pub fn focus_message(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let writes = (store.active_run()).is_some_and(|run| Self::has_box(store, run));
+        let handle = if writes {
+            self.message_box.read(cx).focus_handle(cx)
+        } else {
+            self.focus.clone()
+        };
         window.focus(&handle, cx);
         self.store.update(cx, |s, cx| {
             s.focused_pane = FocusedPane::Agent;
@@ -428,7 +341,12 @@ impl Render for AgentDockView {
                     .px(theme.space(surco_tokens::Space::Md))
                     .text_size(theme.scaled(12.0))
                     .text_color(theme.ink_muted())
-                    .child("Listening for live agent voice and tool calls...")
+                    .child(match self.store.read(cx).recipient(run) {
+                        Recipient::Nobody => "No agent is live on this run.",
+                        Recipient::Live(_) | Recipient::Coming(_) | Recipient::Unchosen => {
+                            "Listening for live agent voice and tool calls..."
+                        }
+                    })
                     .into_any_element()
             } else {
                 let store_for_list = self.store.clone();
@@ -508,86 +426,17 @@ impl Render for AgentDockView {
                 .into_any_element()
         };
 
-        let conn_send = self.connection.clone();
-        let composer_for_send = self.composer.clone();
-        let store_for_send = self.store.clone();
-
-        let footer = div()
-            .flex()
-            .flex_col()
-            .gap(theme.space(surco_tokens::Space::Sm))
-            .p(theme.space(surco_tokens::Space::Md))
-            .bg(theme.surface_subtle())
-            .border_t_1()
-            .border_color(theme.border_subtle())
-            .child(self.composer.clone())
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .h(theme.scaled(24.0))
-                    .child(
-                        div()
-                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                            .text_color(theme.ink_muted())
-                            .child(if is_readonly {
-                                "Read-only observer mode"
-                            } else if !can_control
-                                && self
-                                    .store
-                                    .read(cx)
-                                    .active_session()
-                                    .is_some_and(|s| !s.steer_draft.is_empty())
-                            {
-                                "Agent unavailable · copy or clear draft"
-                            } else if !can_control {
-                                "Steering inactive"
-                            } else {
-                                "Draft preserved across switches"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("agent-steer-send-btn")
-                            .when(can_control, |el| el.cursor_pointer())
-                            .px(theme.space(surco_tokens::Space::Md))
-                            .py(theme.space(surco_tokens::Space::Xs))
-                            .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                            .bg(if can_control {
-                                theme.control_primary_bg()
-                            } else {
-                                theme.surface_base()
-                            })
-                            .when(can_control, |el| {
-                                el.hover(|s| s.bg(theme.control_primary_highlight()))
-                            })
-                            .text_size(theme.scaled(12.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(if can_control {
-                                theme.control_primary_ink()
-                            } else {
-                                theme.ink_disabled()
-                            })
-                            .child("Send")
-                            .on_click(move |_, _, cx| {
-                                if !can_control {
-                                    return;
-                                }
-                                let run_id =
-                                    store_for_send.read(cx).active_run().map(|r| r.id.clone());
-                                let draft = composer_for_send.read(cx).text().trim().to_string();
-                                if let Some(rid) = run_id {
-                                    if !draft.is_empty() {
-                                        conn_send.update(cx, |c, cx| {
-                                            c.steer_session(rid, draft, cx);
-                                        });
-                                    }
-                                }
-                            }),
-                    ),
-            );
+        let written_here = active_run
+            .as_ref()
+            .filter(|run| Self::has_box(self.store.read(cx), run))
+            .map(|run| run.id.clone());
+        let message_box = written_here.map(|run| {
+            self.message_box.update(cx, |view, _| view.bind(run));
+            div()
+                .flex_shrink_0()
+                .p(theme.space(surco_tokens::Space::Md))
+                .child(self.message_box.clone())
+        });
 
         div()
             .id("agent-dock-root")
@@ -595,6 +444,9 @@ impl Render for AgentDockView {
             .flex()
             .flex_col()
             .size_full()
+            .when(message_box.is_none(), |dock| {
+                dock.pb(theme.space(surco_tokens::Space::Sm))
+            })
             .bg(theme.surface_subtle())
             .border_l_1()
             .border_color(theme.border_subtle())
@@ -610,7 +462,7 @@ impl Render for AgentDockView {
             .child(header)
             .children(worker_recovery_banner)
             .child(stream_body)
-            .child(footer)
+            .children(message_box)
     }
 }
 

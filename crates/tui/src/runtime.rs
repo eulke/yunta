@@ -475,7 +475,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
         self.runtime.spawn(async move {
             let news = execute_effect(tx.as_ref(), effect).await;
             emit_connected_role_if_changed(tx.as_ref(), &last_role, &mail);
-            if let News::RunStarted(ref run) | News::RunLoaded(ref run) = news {
+            if let News::RunStarted { ref run, .. } | News::RunLoaded(ref run) = news {
                 // best-effort: route newly started/loaded run through serialized topic actor.
                 let _ = watch_tx.send(WatchRequest {
                     run_id: run.id.as_str().to_string(),
@@ -1013,9 +1013,7 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
                 submission_id: *submission_id,
             };
         }
-        Effect::GetWorkflowGraph {
-            run_id: Some(rid), ..
-        } => {
+        Effect::GetWorkflowGraph { run_id: rid, .. } => {
             let params = effect.to_rpc_params();
             let mut last_graph: Option<(yunta_protocol::views::WorkflowGraphView, Option<u64>)> =
                 None;
@@ -1042,7 +1040,7 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
                 let rev_after = fetch_run_revision(transport, rid).await;
                 if rev_before.is_some() && rev_before == rev_after {
                     return News::WorkflowGraphLoaded {
-                        run_id: Some(rid.clone()),
+                        run_id: rid.clone(),
                         graph,
                         revision: rev_before,
                     };
@@ -1053,7 +1051,7 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
             }
             if let Some((graph, revision)) = last_graph {
                 return News::WorkflowGraphLoaded {
-                    run_id: Some(rid.clone()),
+                    run_id: rid.clone(),
                     graph,
                     revision,
                 };
@@ -1077,11 +1075,20 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
                 generation: *generation,
                 result: Err(err),
             },
-            (Effect::RunPreflight { request_id, .. }, _) => News::PreflightFailed {
-                request_id: *request_id,
+            (
+                Effect::RunPreflight {
+                    screen, question, ..
+                },
+                _,
+            ) => News::PreflightFailed {
+                screen: screen.clone(),
+                question: *question,
                 error: err,
             },
-            (Effect::StartRun { .. }, _) => News::StartRunFailed(err),
+            (Effect::StartRun { screen, .. }, _) => News::StartRunFailed {
+                screen: screen.clone(),
+                error: err,
+            },
             (
                 Effect::ResolveDecision {
                     run_id,
@@ -1094,11 +1101,13 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
                 decision_id: decision_id.clone(),
                 error: err,
             },
-            (Effect::PreviewProjectInit, _) => News::ProjectInitFailed {
+            (Effect::PreviewProjectInit { project }, _) => News::ProjectInitFailed {
+                project: project.clone(),
                 dry_run: true,
                 error: err,
             },
-            (Effect::InitProject { .. }, _) => News::ProjectInitFailed {
+            (Effect::InitProject { project }, _) => News::ProjectInitFailed {
+                project: project.clone(),
                 dry_run: false,
                 error: err,
             },
@@ -1106,7 +1115,7 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
                 News::MigrationFailed(err)
             }
             (Effect::GetProviderModels, _) => News::ProviderModelsFailed(err),
-            (Effect::ProbeProvider { provider }, _) => News::ProviderProbeFailed {
+            (Effect::ProbeProvider { provider, .. }, _) => News::ProviderProbeFailed {
                 provider: provider.clone(),
                 error: err,
             },
@@ -1862,7 +1871,7 @@ mod tests {
             &stable_tx,
             Effect::GetWorkflowGraph {
                 workflow: "gated".into(),
-                run_id: Some(rid.clone()),
+                run_id: rid.clone(),
             },
         )
         .await;
@@ -1885,7 +1894,7 @@ mod tests {
             &drifting_tx,
             Effect::GetWorkflowGraph {
                 workflow: "gated".into(),
-                run_id: Some(rid),
+                run_id: rid,
             },
         )
         .await;

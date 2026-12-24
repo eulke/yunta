@@ -81,11 +81,6 @@ impl Panel {
         self.search.update(cx, |i, cx| i.clear(cx));
         self.error = None;
     }
-
-    pub(super) fn open_runners(&mut self, cx: &mut Context<FactoryWorkspaceView>) {
-        self.switch_scope(cx);
-        self.section = "Runners".into();
-    }
 }
 
 fn value_at<'a>(values: &'a Value, path: &[String]) -> Option<&'a Value> {
@@ -886,16 +881,14 @@ impl FactoryWorkspaceView {
         if ed.is_dirty() {
             head = head.child(hint("Unsaved changes", t));
         }
-        if store.start_preflight.is_some() && scope == ConfigScope::Project {
+        if store.new_run().is_some() && scope == ConfigScope::Project {
             head = head.child(
                 small_btn(
                     "settings-return-run",
                     "Back to New run",
                     !ed.saving,
                     t,
-                    cx.listener(|this, _, _, cx| {
-                        this.jump_to_factory_section(FactorySection::StartRun, cx)
-                    }),
+                    cx.listener(|this, _, _, cx| this.open_section(FactorySection::NewRun, cx)),
                 )
                 .debug_selector(|| "settings-return-run".into()),
             );

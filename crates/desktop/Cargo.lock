@@ -8787,6 +8787,7 @@ dependencies = [
  "nix 0.28.0",
  "notify-rust",
  "nucleo-matcher",
+ "objc2-app-kit 0.3.2",
  "portable-pty",
  "serde",
  "serde_json",

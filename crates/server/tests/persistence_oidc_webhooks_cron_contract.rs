@@ -52,7 +52,7 @@ use yunta_protocol::methods::{
     TokenPurpose, TokenView, WebhookEntry, WebhookSetParams,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
-use yunta_protocol::views::{DaemonStatusView, Page, PreflightReport, RunView};
+use yunta_protocol::views::{DaemonStatusView, Page, PreflightReport, ProjectView, RunView};
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
@@ -428,7 +428,7 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
     assert_ne!(second_tok.meta.id, tokens.items[0].id);
 
     // Projects, webhooks, schedules, audit, and policy all survive restart.
-    let proj_get: AckResult = rpc_ok(
+    let proj_get: ProjectView = rpc_ok(
         &restarted,
         &alice_admin,
         "project.get",
@@ -439,7 +439,7 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
         }),
     )
     .await;
-    assert_eq!(proj_get.detail.as_deref(), Some(project.to_str().unwrap()));
+    assert_eq!(proj_get.path.as_deref(), Some(project.to_str().unwrap()));
 
     let webhooks: Page<WebhookEntry> =
         rpc_ok(&restarted, &alice_admin, "webhook.list", json!({})).await;

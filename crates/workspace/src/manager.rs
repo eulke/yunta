@@ -135,7 +135,7 @@ impl WorktreeManager {
         &self.worktrees_root
     }
 
-    /// Lists all local branches in `repo_root`.
+    /// Lists all local branches in `repo_root`, the one with the newest commit first.
     pub fn local_branches(&self) -> Result<Vec<String>, WorkspaceError> {
         self.git.list_local_branches(&self.repo_root)
     }
@@ -2207,6 +2207,29 @@ mod tests {
         let report2 = wm.gc(&keep, false).unwrap();
         assert!(!live_path.exists());
         assert_eq!(report2.removed_trees, vec![live_path]);
+    }
+
+    #[test]
+    fn a_base_git_does_not_know_is_told_from_a_repository_git_cannot_read() {
+        let (dir, repo) = init_temp_repo();
+        let wm = WorktreeManager::new(
+            repo.clone(),
+            dir.path().join("wts"),
+            &yunta_testkit::host::path_var(),
+        )
+        .unwrap();
+        let gone = wm.resolve_base(Some("gone")).unwrap_err();
+        assert!(
+            matches!(&gone, WorkspaceError::UnknownRevision(name) if name == "gone"),
+            "{gone:?}"
+        );
+
+        std::fs::remove_dir_all(repo.join(".git")).unwrap();
+        let unread = wm.resolve_base(Some("gone")).unwrap_err();
+        assert!(
+            matches!(unread, WorkspaceError::GitFailed { .. }),
+            "{unread:?}"
+        );
     }
 
     #[test]

@@ -188,7 +188,7 @@ pub fn read_machine_settings(cli: KnownCli, host_paths: &HostPaths) -> Option<Ma
             }
         });
     Some(MachineSettings {
-        applied_by: managed.applied_by,
+        applied_by: cli.profile().name,
         files: read.into_iter().map(|(path, _)| path).collect(),
         settings,
         base_url,

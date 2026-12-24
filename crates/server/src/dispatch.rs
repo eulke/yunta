@@ -2251,22 +2251,38 @@ impl Dispatcher {
             }
             "project.get" => {
                 let p: ProjectParams = parse_params(params)?;
-                let name = p.name.unwrap_or_else(|| {
-                    auth.project
-                        .clone()
-                        .unwrap_or_else(|| "default".to_string())
-                });
-                require_project_access(auth, &name, "read project")?;
-                let found = self
+                let (name, target_engine) = self.resolve_project_override_engine(
+                    auth,
+                    local_ctx,
+                    p.name.as_deref(),
+                    false,
+                    "read project",
+                )?;
+                let registered = self
                     .engine
                     .store_arc()
                     .get_project(&name)
-                    .map_err(store_err)?
-                    .ok_or_else(|| ProtocolError::not_found("project", &name))?;
-                to_val(AckResult {
-                    ok: true,
-                    detail: (!catalog.restricted(auth)).then_some(found),
-                })
+                    .map_err(store_err)?;
+                // A remote reader learns the path of a project somebody registered, never of the
+                // directory the daemon happens to run in.
+                let path = registered
+                    .or_else(|| {
+                        (!auth.remote).then(|| target_engine.project_root().display().to_string())
+                    })
+                    .filter(|_| !catalog.restricted(auth));
+                // Git walks the whole checkout for uncommitted files, so it stays off the
+                // threads that answer other requests.
+                let project =
+                    tokio::task::spawn_blocking(move || target_engine.project_view(name, path))
+                        .await
+                        .map_err(|e| {
+                            ProtocolError::new(
+                                ErrorCode::Internal,
+                                Some("project_read"),
+                                format!("reading the project failed: {e}"),
+                            )
+                        })?;
+                to_val(project)
             }
             "workflow.list" => {
                 let p: WorkflowListParams = parse_params(params)?;

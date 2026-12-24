@@ -304,6 +304,7 @@ pub fn all_stories() -> Vec<Story> {
         head_commit: "def5678".into(),
         branch: Some("feature/packs-global-flag".into()),
         route: RouteView {
+            stops: Vec::new(),
             nodes: vec![
                 NodeRouteView {
                     review_roles: Default::default(),

@@ -337,5 +337,20 @@ describe("ProvidersPage", () => {
     }
     expect(screen.getByText(`\u2715 ${routeIssue.message}`, { normalizer: (s) => s })).toBeTruthy();
     expect(await screen.findByText("Probe failed: ask an admin to probe")).toBeTruthy();
+
+    const press = (name: string) =>
+      fireEvent.click(screen.getAllByRole("button", { name })[0] as HTMLElement);
+    press("Test with one turn");
+    expect(
+      screen.getByText("Send one test turn to claude? It uses tokens and may incur a charge."),
+    ).toBeTruthy();
+    press("Cancel");
+    expect(screen.queryByRole("button", { name: "Send one test turn" })).toBeNull();
+    expect(probeCalls).toHaveLength(2);
+    press("Test with one turn");
+    press("Send one test turn");
+    await waitFor(() => expect(probeCalls).toHaveLength(3));
+    expect(probeCalls[2]).toEqual({ provider: "claude", turn: true });
+    expect(screen.queryByRole("button", { name: "Send one test turn" })).toBeNull();
   });
 });

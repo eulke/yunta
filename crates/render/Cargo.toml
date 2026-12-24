@@ -22,5 +22,8 @@ yunta-protocol.workspace = true
 surco-cli.workspace = true
 surco-markdown.workspace = true
 
+[target.'cfg(unix)'.dev-dependencies]
+yunta-testkit.workspace = true
+
 [lints]
 workspace = true

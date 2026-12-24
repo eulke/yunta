@@ -20,17 +20,22 @@ use gpui::{
 use surco_tokens::{RadiusStep, Space, TypeRole};
 
 use crate::actions::{
-    ArmAdjust, ArmApprove, CloseTab, CycleTheme, DismissOverlay, NewSession, OpenPalette,
-    OpenSettings, QuitApp, RefreshDaemon, ToggleDiffMode, ToggleProofFold, ToggleTearOff, ZoomIn,
-    ZoomOut, ZoomReset, PRIMARY_MOD_LABEL,
+    ArmAdjust, ArmApprove, CloseTab, CycleTheme, DismissOverlay, FocusComposer, NewSession,
+    OpenPalette, OpenSettings, QuitApp, RefreshDaemon, ToggleDiffMode, ToggleProofFold,
+    ToggleTearOff, ZoomIn, ZoomOut, ZoomReset, PRIMARY_MOD_LABEL,
 };
 use crate::connection::DaemonConnection;
+use crate::new_run::is_new_run;
 use crate::theme::{mono_font_family, ui_font_family, DesktopTheme, ZOOM_STEP};
+use crate::views::arrival::{is_arriving, way_gone, KeptParts};
 use crate::views::canvas::WorkflowCanvasView;
 use crate::views::confirmation::ConfirmationSheet;
 use crate::views::diff_and_plan::{FileInspectorView, PlanReviewView};
 use crate::views::factory_views::FactoryWorkspaceView;
+use crate::views::new_run::NewRunView;
 use crate::views::palette::PaletteOverlay;
+use crate::views::talk::{last_said, MessageBoxView};
+use crate::views::writing_box::COLUMN_WIDTH;
 use crate::workspace::{
     DesktopStore, EditorTab, FactorySection, OperationalState, TabKind, TearOffToggleOutcome,
     WindowOrigin,
@@ -50,6 +55,8 @@ pub struct TabViewHosts<'a> {
     pub file_inspector: &'a Entity<FileInspectorView>,
     pub workflow_canvas: &'a Entity<WorkflowCanvasView>,
     pub factory_view: &'a Entity<FactoryWorkspaceView>,
+    pub new_run: &'a Entity<NewRunView>,
+    pub message_box: &'a Entity<MessageBoxView>,
 }
 
 /// Native GPUI window hosting one torn-off workstation tab without docks.
@@ -65,6 +72,8 @@ pub struct TearOffWindow {
     file_inspector: Entity<FileInspectorView>,
     workflow_canvas: Entity<WorkflowCanvasView>,
     factory_view: Entity<FactoryWorkspaceView>,
+    new_run: Entity<NewRunView>,
+    message_box: Entity<MessageBoxView>,
     focus: FocusHandle,
     _bounds_persist_task: Option<gpui::Task<()>>,
 }
@@ -118,8 +127,20 @@ impl TearOffWindow {
             FactoryWorkspaceView::new(store.clone(), connection.clone(), cx)
                 .with_confirmation(confirmation.clone(), origin)
         });
+        let new_run = cx.new(|cx| NewRunView::new(store.clone(), connection.clone(), window, cx));
+        let message_box = cx.new(|cx| MessageBoxView::new(store.clone(), connection.clone(), cx));
 
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        cx.on_focus_lost(window, |this, window, cx| {
+            let pane = [(this.tab.clone(), this.message_box.clone())];
+            follow_lost_focus(&this.store, &pane, None, &this.focus, window, cx);
+        })
+        .detach();
+
+        cx.observe_in(&store, window, |this, _, window, cx| {
+            this.follow_tab(window, cx);
+            cx.notify();
+        })
+        .detach();
 
         cx.observe_window_activation(window, move |this, window, cx| {
             if window.is_window_active() {
@@ -177,8 +198,23 @@ impl TearOffWindow {
             file_inspector,
             workflow_canvas,
             factory_view,
+            new_run,
+            message_box,
             focus: cx.focus_handle(),
             _bounds_persist_task: None,
+        }
+    }
+
+    /// Shows the tab the store holds for this window: a run takes the place of the New run screen
+    /// it started from.
+    fn follow_tab(&mut self, window: &mut Window, cx: &App) {
+        let Some(torn) = self.store.read(cx).torn_off_tabs.get(&self.tear_off_id) else {
+            return;
+        };
+        if torn.tab != self.tab {
+            self.tab = torn.tab.clone();
+            self.session_id.clone_from(&torn.session_id);
+            window.set_window_title(&window_title(&self.tab));
         }
     }
 
@@ -314,6 +350,8 @@ impl Render for TearOffWindow {
             file_inspector: &self.file_inspector,
             workflow_canvas: &self.workflow_canvas,
             factory_view: &self.factory_view,
+            new_run: &self.new_run,
+            message_box: &self.message_box,
         };
         let body = render_tab_body(&self.tab, &self.store, &self.connection, hosts, cx);
         let maintenance_banner = maintenance_reason.map(|reason| {
@@ -399,18 +437,15 @@ impl Render for TearOffWindow {
                 });
             }))
             .on_action(cx.listener(|this, _: &NewSession, _, cx| {
-                let target_section = if this.store.read(cx).maintenance_reason.is_some() {
-                    FactorySection::Migrations
-                } else {
-                    FactorySection::StartRun
-                };
-                this.store.update(cx, |s, cx| {
-                    s.open_factory_tab(target_section);
-                    cx.notify();
-                });
-                this.connection.update(cx, |c, cx| {
-                    c.hydrate_factory_section(target_section, cx);
-                });
+                let shows_it = is_new_run(&this.tab);
+                this.connection
+                    .update(cx, |c, cx| c.open_new_run(shows_it, cx));
+            }))
+            .on_action(cx.listener(|this, _: &FocusComposer, window, cx| {
+                if this.store.read(cx).run_written_in(&this.tab).is_some() {
+                    let text = this.message_box.read(cx).focus_handle(cx);
+                    window.focus(&text, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.store.update(cx, |s, cx| {
@@ -537,7 +572,7 @@ pub fn open_tear_off_window(
         }
         _ => Bounds::centered(None, size(px(geom.width), px(geom.height)), cx),
     };
-    let title = format!("{} - Yunta", tab.title);
+    let title = window_title(&tab);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
@@ -560,6 +595,10 @@ pub fn open_tear_off_window(
     })
 }
 
+fn window_title(tab: &EditorTab) -> String {
+    format!("{} - Yunta", tab.title)
+}
+
 /// Executes the canonical tear-off toggle from `source`, opening or closing the native OS
 /// window and disarming tear-off confirmations automatically.
 pub fn execute_canonical_tear_off(
@@ -574,6 +613,7 @@ pub fn execute_canonical_tear_off(
         cx.notify();
         out
     });
+    connection.update(cx, |connection, cx| connection.watch_shown_runs(cx));
     match outcome {
         TearOffToggleOutcome::Open {
             tear_off_id,
@@ -630,6 +670,39 @@ pub fn execute_canonical_tear_off(
     }
 }
 
+/// Sends the keys somewhere when what had the focus leaves the window, which hears none
+/// otherwise. Someone who waited on the New run screen goes on in the box of the run that took
+/// its place, and someone who wrote in the box of the `dock` goes on in the one of the page that
+/// covers for it. Anyone else goes to what is around what left.
+pub(crate) fn follow_lost_focus(
+    store: &Entity<DesktopStore>,
+    panes: &[(EditorTab, Entity<MessageBoxView>)],
+    dock: Option<&Entity<MessageBoxView>>,
+    root: &FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let lost = window.focused(cx);
+    let wrote = lost.is_some() && lost == dock.map(|dock| dock.read(cx).focus_handle(cx));
+    let written_in = panes.iter().find_map(|(tab, message_box)| {
+        let store = store.read(cx);
+        let run = store.run_written_in(tab)?;
+        let came = store
+            .became_run_at(&run.id)
+            .is_some_and(|at| is_arriving(at, cx));
+        (wrote || came).then(|| message_box.read(cx).focus_handle(cx))
+    });
+    let next = written_in
+        .or_else(|| window.focus_lost_restore_target(cx))
+        .unwrap_or_else(|| root.clone());
+    window.defer(cx, move |window, cx| {
+        // What left may have sent the focus somewhere itself.
+        if window.focused(cx) == lost {
+            window.focus(&next, cx);
+        }
+    });
+}
+
 /// Renders the shared pane body for any [`EditorTab`] inside either the main workstation
 /// pane group or a torn-off native OS window.
 pub fn render_tab_body(
@@ -643,6 +716,11 @@ pub fn render_tab_body(
         let s = store.read(cx);
         (s.theme, s.operational_state.clone())
     };
+
+    // The screen says itself why a run cannot start, beside what the person wrote.
+    if is_new_run(tab) {
+        return hosts.new_run.clone().into_any_element();
+    }
 
     let is_control_plane = matches!(tab.kind, TabKind::FactoryView { .. });
     match op_state {
@@ -661,21 +739,14 @@ pub fn render_tab_body(
                 TabKind::FactoryView { .. } | TabKind::Workflow { .. }
             ) =>
         {
-            let st_open = store.clone();
             let conn = connection.clone();
             return render_state_panel(
                 &theme,
                 "No active runs",
                 "Start a workflow run or drag a local git repository folder onto the left dock.",
-                Some("Start Run"),
+                Some("New run"),
                 Some(std::rc::Rc::new(move |cx: &mut App| {
-                    st_open.update(cx, |s, cx| {
-                        s.open_factory_tab(FactorySection::StartRun);
-                        cx.notify();
-                    });
-                    conn.update(cx, |c, cx| {
-                        c.hydrate_factory_section(FactorySection::StartRun, cx)
-                    });
+                    conn.update(cx, |c, cx| c.open_new_run(false, cx));
                 })),
             );
         }
@@ -723,7 +794,12 @@ pub fn render_tab_body(
             });
             hosts.plan_review.clone().into_any_element()
         }
-        TabKind::Session { run_id } => render_session_pane(run_id, store, connection, &theme, cx),
+        TabKind::Session { run_id } => {
+            hosts
+                .message_box
+                .update(cx, |view, _| view.bind(run_id.clone()));
+            render_session_pane(run_id, store, connection, &hosts, &theme, cx)
+        }
         TabKind::File { path, line } => {
             hosts.file_inspector.update(cx, |view, _| {
                 view.bind(hosts.session_id.to_string(), path.clone(), *line);
@@ -817,10 +893,12 @@ fn render_session_pane(
     run_id: &yunta_domain::id::RunId,
     store: &Entity<DesktopStore>,
     connection: &Entity<DaemonConnection>,
+    hosts: &TabViewHosts<'_>,
     theme: &DesktopTheme,
     cx: &App,
 ) -> gpui::AnyElement {
     use crate::views::components::{badge, heading, plural, run_identity, Icon};
+    use crate::views::route_rail::route_rail;
     use crate::workspace::{format_run_progress, format_run_status, short_decision_id};
     use yunta_domain::event::RunStatus;
 
@@ -836,6 +914,8 @@ fn render_session_pane(
     };
     let (key, title) = run_identity(run);
     let (_, fg, bg) = crate::views::components::run_status(run.status, theme);
+    let KeptParts { writing_box, rail } = hosts.new_run.read(cx).kept_parts();
+    let gone = way_gone(s.became_run_at(&run.id), theme, cx);
     let block = || {
         div()
             .flex()
@@ -847,17 +927,11 @@ fn render_session_pane(
             .gap(theme.scaled(9.))
             .p(theme.scaled(16.))
     };
-    let mut col = div()
-        .w_full()
-        .max_w(theme.scaled(1030.))
-        .flex_shrink_0()
+    let page = || div().flex().flex_col().gap(theme.scaled(15.));
+    let title = div()
         .flex()
         .flex_col()
-        .p(theme.scaled(24.))
-        .gap(theme.scaled(15.))
-        .text_size(theme.scaled(13.))
-        .line_height(theme.scaled(19.))
-        .text_color(theme.ink_primary())
+        .gap(theme.scaled(6.))
         .child(
             div()
                 .flex()
@@ -874,11 +948,28 @@ fn render_session_pane(
                 )
                 .child(key)
                 .child(Icon::Next.draw(theme, 14., theme.ink_muted()))
-                .child(div().min_w_0().truncate().child(run.workflow.clone()))
-                .child(div().flex_1())
-                .child(badge(format_run_status(run.status), fg, bg, theme)),
+                .child(div().min_w_0().truncate().child(run.workflow.clone())),
         )
-        .child(heading(title, 24., theme));
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(theme.scaled(12.))
+                .child(
+                    heading(title.clone(), 22., theme)
+                        .id("run-title")
+                        .role(gpui::Role::Heading)
+                        .aria_level(1)
+                        .aria_label(title)
+                        .flex_1()
+                        .min_w_0(),
+                )
+                .child(badge(format_run_status(run.status), fg, bg, theme).mt(theme.scaled(3.))),
+        );
+    let stops = (!run.route.stops.is_empty())
+        .then(|| rail.bring(route_rail("run", &run.route.rail(), theme), gone));
+    // What the New run screen did not have comes up while its box and its rail get here.
+    let mut col = page().opacity(gone.unwrap_or(1.));
     if let Some(list) = s.open_decisions.get(&run.id) {
         for decision in list.iter().filter(|d| d.open) {
             let target = crate::inbox::InboxTarget::Decision(run.id.clone(), decision.id.clone());
@@ -897,10 +988,13 @@ fn render_session_pane(
             } else {
                 "View"
             };
+            let action = format!("{action} d/{}", short_decision_id(&decision.id));
             col = col.child(
                 div()
                     .id(SharedString::from(format!("run-review-{}", decision.id)))
                     .role(gpui::Role::Button)
+                    .aria_label(question.clone())
+                    .aria_description(action.clone())
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -911,11 +1005,7 @@ fn render_session_pane(
                     .hover(|st| st.bg(theme.control_highlight()))
                     .child(Icon::Waiting.draw(theme, 17., theme.tone_warning_fg()))
                     .child(div().flex_1().min_w_0().child(question))
-                    .child(heading(
-                        format!("{action} d/{}", short_decision_id(&decision.id)),
-                        13.,
-                        theme,
-                    ))
+                    .child(heading(action, 13., theme))
                     .child(Icon::Arrow.draw(theme, 15., theme.ink_body()))
                     .on_click(move |_, _, cx| {
                         store.update(cx, |s, cx| {
@@ -948,16 +1038,19 @@ fn render_session_pane(
                 .child(div().text_color(theme.ink_muted()).child(
                     "Resume keeps this run’s base. Commit the fix before checking a new base.",
                 ))
-                .child(crate::views::factory_views::small_btn(
+                .child(div().flex().child(crate::views::factory_views::small_btn(
                     "session-prepare-correction",
                     "Prepare correction",
-                    !s.start_in_flight() && !s.init_submitting,
+                    !s.init_submitting,
                     theme,
                     move |_, _, cx| {
-                        conn.update(cx, |c, cx| c.prepare_correction(Some(id.clone()), cx));
+                        conn.update(cx, |c, cx| c.correct_run(Some(id.clone()), cx));
                     },
-                ));
+                )));
         }
+    }
+    if let Some(said) = last_said(s, run, theme) {
+        col = col.child(said);
     }
     if !run.failures.is_empty() {
         col = col.child(
@@ -1165,14 +1258,52 @@ fn render_session_pane(
                 |col| col.child(format!("Head · {}", run.head_commit)),
             ),
     );
+    let message_box = s.takes_messages(run).then(|| {
+        let arriving = writing_box.bring(hosts.message_box.clone(), gone);
+        div()
+            .flex_none()
+            .w_full()
+            .flex()
+            .justify_center()
+            .px(theme.scaled(24.))
+            .pt(theme.scaled(10.))
+            .pb(theme.scaled(18.))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(theme.scaled(COLUMN_WIDTH))
+                    .child(arriving),
+            )
+    });
     div()
-        .id("session-overview-scroll")
         .flex_1()
         .min_h_0()
         .flex()
         .flex_col()
-        .items_center()
-        .overflow_y_scroll()
-        .child(col)
+        .child(
+            div()
+                .id("session-overview-scroll")
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .px(theme.scaled(24.))
+                .overflow_y_scroll()
+                .child(
+                    page()
+                        .w_full()
+                        .max_w(theme.scaled(COLUMN_WIDTH))
+                        .flex_shrink_0()
+                        .py(theme.scaled(24.))
+                        .text_size(theme.scaled(13.))
+                        .line_height(theme.scaled(19.))
+                        .text_color(theme.ink_primary())
+                        .child(title)
+                        .children(stops)
+                        .child(col),
+                ),
+        )
+        .children(message_box)
         .into_any_element()
 }

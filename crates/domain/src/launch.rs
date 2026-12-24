@@ -219,9 +219,7 @@ impl SessionLaunch {
         let profile = cli.map(KnownCli::profile);
         match self.credential {
             CredentialSource::CliLogin if self.names_managed_helper(cli) => {
-                let applied_by = profile
-                    .and_then(|p| p.managed.as_ref())
-                    .map_or("the CLI", |managed| managed.applied_by);
+                let applied_by = profile.map_or("the CLI", |profile| profile.name);
                 format!("the organization's helper, run by {applied_by} inside the sandbox")
             }
             CredentialSource::CliLogin | CredentialSource::LoginFile => {

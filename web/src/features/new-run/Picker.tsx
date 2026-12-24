@@ -1,0 +1,222 @@
+import { Check, ChevronDown } from "lucide-react";
+import { Dialog, Popover } from "radix-ui";
+import { type KeyboardEvent, type ReactNode, useCallback, useEffect, useRef } from "react";
+import { useNarrowScreen } from "../../lib/useNarrowScreen";
+import type { PillKind } from "./newRun";
+import { Words } from "./Words";
+
+export type PickerName = PillKind | "project" | "start_from";
+
+/** The picker that is open, and the id of the control it puts the person in over its first one. */
+export interface OpenPicker {
+  readonly name: PickerName;
+  readonly startAt?: string | undefined;
+}
+
+/** What a picker puts the person in: the search, else what is picked, else its first control. */
+const FIRST_CONTROLS = [
+  "[role=combobox]",
+  "[role=radio][aria-checked=true]",
+  "button, select:not(:disabled), input, textarea",
+];
+
+/**
+ * What a pill or a part of the title opens: beside it, or from the bottom edge of a narrow screen.
+ * Closing gives the focus back to `trigger`, unless what was picked took it elsewhere.
+ */
+export function Picker({
+  label,
+  trigger,
+  open,
+  onOpenChange,
+  startAt,
+  children,
+}: {
+  label: string;
+  trigger: ReactNode;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  /** The id of the control to put the person in, over the first one. */
+  startAt?: string | undefined;
+  children: ReactNode;
+}) {
+  const sheet = useNarrowScreen();
+  const content = useRef<HTMLDivElement>(null);
+  const shared = {
+    ref: content,
+    "aria-label": label,
+    onOpenAutoFocus: (event: Event) => {
+      event.preventDefault();
+      const at = startAt ? document.getElementById(startAt) : null;
+      const first = FIRST_CONTROLS.map((query) => content.current?.querySelector(query));
+      const control = at ?? first.find((found) => found) ?? content.current;
+      if (control instanceof HTMLElement) control.focus({ preventScroll: at === null });
+    },
+    onCloseAutoFocus: (event: Event) => {
+      if (document.activeElement && document.activeElement !== document.body) {
+        event.preventDefault();
+      }
+    },
+  };
+  if (sheet) {
+    return (
+      <Dialog.Root open={open} onOpenChange={onOpenChange}>
+        <Dialog.Trigger asChild>{trigger}</Dialog.Trigger>
+        <Dialog.Portal>
+          <Dialog.Content {...shared} aria-describedby={undefined} className="picker picker-sheet">
+            <Dialog.Title className="sr-only">{label}</Dialog.Title>
+            {children}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+    );
+  }
+  return (
+    <Popover.Root open={open} onOpenChange={onOpenChange}>
+      <Popover.Trigger asChild>{trigger}</Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Content
+          {...shared}
+          align="start"
+          alignOffset={-1}
+          sideOffset={5}
+          collisionPadding={12}
+          className="picker"
+        >
+          {children}
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
+  );
+}
+
+/** The part of a picker that scrolls. It fades at the bottom while more is under the edge. */
+export function PickerList({
+  children,
+  ...rest
+}: {
+  children: ReactNode;
+  id?: string;
+  role?: "listbox";
+  "aria-label"?: string;
+}) {
+  const list = useRef<HTMLDivElement>(null);
+  const mark = useCallback(() => {
+    const box = list.current;
+    if (box) {
+      box.dataset.more = String(box.scrollHeight - box.clientHeight - box.scrollTop > 6);
+    }
+  }, []);
+  useEffect(mark);
+  return (
+    <div ref={list} {...rest} className="picker-list" onScroll={mark}>
+      {children}
+    </div>
+  );
+}
+
+/** Rows of which one is picked. The arrows walk them and pick nothing. */
+export function RadioRows({ label, children }: { label: string; children: ReactNode }) {
+  const walk = (event: KeyboardEvent<HTMLDivElement>) => {
+    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+    if (!step) return;
+    event.preventDefault();
+    const rows = [...event.currentTarget.querySelectorAll<HTMLElement>("[role=radio]")];
+    const at = rows.indexOf(event.target as HTMLElement);
+    rows[(at + step + rows.length) % rows.length]?.focus();
+  };
+  return (
+    <div role="radiogroup" aria-label={label} onKeyDown={walk}>
+      {children}
+    </div>
+  );
+}
+
+export function RadioRow({
+  label,
+  detail = "",
+  note,
+  why,
+  off = false,
+  picked,
+  onPick,
+}: {
+  label: string;
+  detail?: string;
+  /** A word or two at its right. */
+  note?: string | null | undefined;
+  /** What the note warns of, in full. */
+  why?: string | null | undefined;
+  /** It cannot be picked. It stays within reach, so a person can read why. */
+  off?: boolean;
+  picked: boolean;
+  onPick: () => void;
+}) {
+  return (
+    // biome-ignore lint/a11y/useSemanticElements: a native radio picks as the arrows walk
+    <button
+      type="button"
+      role="radio"
+      aria-checked={picked}
+      aria-disabled={off}
+      data-warns={why != null}
+      className="picker-row"
+      onClick={off ? undefined : onPick}
+    >
+      <b>{label}</b> <small>{note}</small> {picked ? <Check aria-hidden /> : null}
+      {detail ? <em>{detail}</em> : null}{" "}
+      {why == null ? null : (
+        <em>
+          <Words of={why} />
+        </em>
+      )}
+    </button>
+  );
+}
+
+/** A native list of values, for a row whose own words say what it picks. */
+export function SelectOf({
+  id,
+  label,
+  value,
+  changed = false,
+  disabled = false,
+  invalid,
+  describedBy,
+  choices,
+  onPick,
+}: {
+  id?: string;
+  label: string;
+  value: string;
+  changed?: boolean;
+  disabled?: boolean;
+  /** The id of the words that say what is wrong with the value. */
+  invalid?: string | undefined;
+  /** The id of the words that say more of the value. */
+  describedBy?: string | undefined;
+  choices: readonly { value: string; label: string; disabled?: boolean }[];
+  onPick: (value: string) => void;
+}) {
+  return (
+    <span className="select-of" data-changed={changed}>
+      <select
+        id={id}
+        aria-label={label}
+        value={value}
+        disabled={disabled}
+        aria-invalid={invalid !== undefined}
+        aria-errormessage={invalid}
+        aria-describedby={invalid ?? describedBy}
+        onChange={(event) => onPick(event.target.value)}
+      >
+        {choices.map((choice) => (
+          <option key={choice.value} value={choice.value} disabled={choice.disabled}>
+            {choice.label}
+          </option>
+        ))}
+      </select>
+      <ChevronDown aria-hidden />
+    </span>
+  );
+}

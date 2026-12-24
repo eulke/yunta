@@ -617,7 +617,7 @@ pub enum PaletteAction {
     OpenDaemon,
     OpenMigrations,
     OpenSettings,
-    OpenStartForm,
+    OpenNewRun,
     OpenRun(yunta_domain::id::RunId),
     OpenWaitingDecision(yunta_domain::id::RunId),
     ToggleAllRuns,

@@ -455,12 +455,8 @@ impl WorkflowStore {
                 if let Ok(source) = std::fs::read_to_string(&path) {
                     if let Ok(wf) = parse_workflow(&source) {
                         seen.insert(stem.to_string());
-                        out.push(WorkflowSummaryView {
-                            name: stem.to_string(),
-                            place: place.clone(),
-                            description: wf.description.clone().unwrap_or_default(),
-                            node_count: wf.nodes.len(),
-                        });
+                        let place = place.clone();
+                        out.push(WorkflowSummaryView::of(stem.to_string(), place, &wf));
                     }
                 }
             }
@@ -495,12 +491,7 @@ impl WorkflowStore {
                 if let Ok(source) = std::fs::read_to_string(&path) {
                     if let Ok(wf) = parse_workflow(&source) {
                         seen.insert(qualified.clone());
-                        out.push(WorkflowSummaryView {
-                            name: qualified,
-                            place: place.clone(),
-                            description: wf.description.clone().unwrap_or_default(),
-                            node_count: wf.nodes.len(),
-                        });
+                        out.push(WorkflowSummaryView::of(qualified, place.clone(), &wf));
                     }
                 }
             }

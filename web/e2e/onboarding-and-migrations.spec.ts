@@ -106,16 +106,13 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
       await itemReview.getByRole("button", { name: "Cancel" }).click();
       await page.getByRole("link", { name: "Runs", exact: true }).click();
       await page.getByRole("button", { name: "New run" }).click();
-      const review = page.getByRole("dialog", { name: "Start a run" });
-      await expect(review.getByText("frontend", { exact: true })).toBeVisible();
-      await expect(review.getByText("shop", { exact: true })).toBeVisible();
-      await expect(review.getByText(/Writable paths/)).toBeVisible();
-      const preview = review.getByRole("region", { name: "Workflow steps" });
-      await expect(preview.getByText("review", { exact: true })).toBeVisible();
-      await expect(preview.getByText("gate", { exact: true })).toBeVisible();
-      await review.getByRole("button", { name: "Check readiness" }).click();
-      await expect(review.getByText(/Writable paths/)).toBeVisible();
-      await review.getByRole("button", { name: "Start run" }).click();
+      await expect(
+        page.getByRole("heading", { name: "New run in frontend from main", exact: true }),
+      ).toBeVisible();
+      await expect(page.getByRole("list", { name: "Steps" }).getByText("review")).toBeVisible();
+      await page.getByRole("button", { name: "Details", exact: true }).click();
+      await expect(page.getByText("Repository", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Start run", exact: true }).click();
       await expect(page).toHaveURL(/\/runs\/[0-9A-Z]+/, { timeout: 15_000 });
       await expect(
         page.getByRole("main").getByText("frontend", { exact: true }).filter({ visible: true }),
@@ -133,7 +130,7 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
     }
   });
 
-  test("initializes an uninitialized repository inline from Start Run with zero hardcoded models and starts a run", async ({
+  test("initializes an uninitialized repository inline from New run with zero hardcoded models and starts a run", async ({
     page,
   }) => {
     test.skip(
@@ -213,27 +210,23 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
       await page.getByRole("button", { name: /My repository/ }).click();
       await page.getByRole("button", { name: "Choose a workflow" }).click();
 
-      const dialog = page.getByRole("dialog", { name: "Start a run" });
-      await expect(dialog).toBeVisible();
-      await expect(dialog.getByText("Project setup required")).toBeVisible({ timeout: 10_000 });
-      await expect(
-        dialog
-          .locator("dd")
-          .filter({ hasText: /\bclaude\b/ })
-          .first(),
-      ).toBeVisible({
+      const notice = page.getByRole("alert").filter({ hasText: "Detected providers" });
+      await expect(notice.locator("dd").filter({ hasText: /\bclaude\b/ })).toBeVisible({
         timeout: 10_000,
       });
+      // A press with something to settle first starts nothing and leads to it.
+      const start = page.getByRole("button", { name: "Start run", exact: true });
+      const initialize = page.getByRole("button", { name: "Initialize project config" });
+      await start.click();
+      await expect(initialize).toBeFocused();
+      await expect(page).toHaveURL(/\/new$/);
 
-      const submitBtn = dialog.getByRole("button", { name: "Start run" });
-      await expect(submitBtn).toBeDisabled();
-
-      const overflowDialog = await page.evaluate(
+      const overflowScreen = await page.evaluate(
         () => document.documentElement.scrollWidth - window.innerWidth,
       );
-      expect(overflowDialog).toBeLessThanOrEqual(1);
+      expect(overflowScreen).toBeLessThanOrEqual(1);
 
-      await dialog.getByRole("button", { name: "Initialize project config" }).click();
+      await initialize.click();
 
       // Verify `.yunta/config.yaml` was written on disk with zero hardcoded model IDs.
       const cfgPath = path.join(repoDir, ".yunta/config.yaml");
@@ -242,11 +235,12 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
       expect(writtenConfig).not.toMatch(/^\s*model:/m);
       expect(writtenConfig).not.toMatch(/claude-|gpt-|gemini-/i);
 
-      await expect(dialog.getByText("Status: ready for inputs")).toBeVisible({ timeout: 10_000 });
-      await expect(dialog.getByText(/no providers available/i)).toHaveCount(0);
-      await expect(submitBtn).toBeEnabled({ timeout: 10_000 });
+      await expect(page.getByText("Initialized .yunta/config.yaml.")).toBeVisible({
+        timeout: 10_000,
+      });
+      await expect(initialize).toHaveCount(0);
 
-      await submitBtn.click();
+      await start.click();
       await expect(page).toHaveURL(/\/runs\/[0-9A-Z]+/, { timeout: 15_000 });
       await expect(page.getByText("onboarding-flow").first()).toBeVisible({ timeout: 10_000 });
       await expect(

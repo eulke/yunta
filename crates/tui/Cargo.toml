@@ -9,6 +9,7 @@ description = "Native Ratatui terminal cockpit over surco-tty, surco-tokens, and
 
 [dependencies]
 futures-util.workspace = true
+getrandom.workspace = true
 nucleo-matcher.workspace = true
 ratatui.workspace = true
 serde.workspace = true

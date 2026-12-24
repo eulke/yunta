@@ -1839,6 +1839,7 @@ impl DaemonConnection {
                     }]
                 };
                 s.work_inbox.review_preflight = Some(PreflightReport {
+                    outline: Default::default(),
                     execution: Default::default(),
                     mode: PreflightMode::Readiness,
                     target: item.project.as_ref().map(|proj| {
@@ -1860,7 +1861,7 @@ impl DaemonConnection {
                         }
                     }),
                     workflow: item.workflow.clone(),
-                    base_sha: "4a91c8e".to_string(),
+                    base_sha: Some("4a91c8e".to_string()),
                     warnings: Vec::new(),
                     issues,
                     project_initialized: true,

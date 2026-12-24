@@ -81,6 +81,7 @@ fn sample_run_view(status: RunStatus) -> RunView {
         head_commit: "abc123".into(),
         branch: None,
         route: RouteView {
+            stops: Vec::new(),
             nodes: vec![
                 NodeRouteView {
                     review_roles: Default::default(),
@@ -657,7 +658,6 @@ async fn doctor_fails_closed_when_zero_providers_or_sandbox_unavailable_and_box_
         "mode": "launch",
         "ok": false,
         "workflow": "yunta/fix",
-        "base_sha": "",
         "warnings": [],
         "issues": [{
             "kind": { "code": "project_not_initialized" },
@@ -692,6 +692,10 @@ async fn doctor_fails_closed_when_zero_providers_or_sandbox_unavailable_and_box_
     assert!(
         combined.contains("run `yunta init`"),
         "blocked preflight output must render issue fix hint, got: {combined}"
+    );
+    assert!(
+        !combined.contains("base"),
+        "a report with no commit prints no base, got: {combined}"
     );
 }
 
@@ -1217,10 +1221,12 @@ async fn a_preflight_that_reaches_no_daemon_ends_yunta_run_there() {
 #[test]
 fn draw_doc_emits_ansi_on_tty_and_plain_when_piped() {
     let doc = yunta_render::views::render_workflow_list(&[WorkflowSummaryView {
+        inputs: Vec::new(),
         name: "yunta/fix".into(),
         place: WorkflowPlace::Project,
         description: "Fix with proof".into(),
         node_count: 4,
+        has_agents: true,
     }]);
     let auto_flags = GlobalFlags {
         json: false,
@@ -2369,11 +2375,12 @@ async fn a_blocked_preflight_and_a_refused_start_exit_with_whose_fix_it_is() {
             })
             .collect();
         PreflightReport {
+            outline: Default::default(),
             execution: Default::default(),
             target: None,
             mode: PreflightMode::Launch,
             workflow: "yunta/fix".into(),
-            base_sha: "abc1234".into(),
+            base_sha: Some("abc1234".into()),
             warnings: Vec::new(),
             issues,
             project_initialized: true,
@@ -2383,6 +2390,7 @@ async fn a_blocked_preflight_and_a_refused_start_exit_with_whose_fix_it_is() {
     let provider = PreflightIssueKind::Provider {
         provider: "claude".into(),
         issue: "provider_binary_not_found".into(),
+        binary: None,
     };
     let cases: Vec<(Vec<PreflightIssueKind>, u8)> = vec![
         (Vec::new(), 0),
@@ -4076,9 +4084,12 @@ async fn config_get_reads_personal_overrides_and_refuses_a_project_mismatch() {
 async fn run_preview_shows_one_run_bindings_and_no_balance_promise() {
     let report = json!({
         "ok":true,"mode":"launch","workflow":"ticket","base_sha":"abcd","warnings":[],"issues":[],"inputs":[],"project_initialized":true,
-        "execution":{"steps":[{"path":"fix/work","runners":["cheap"]},{"path":"review","runners":["dual"],"locked":"Fixed review"}],
-        "choices":[{"name":"cheap","provider":"codex","model":"fast","effort":"medium","fallback":["spare"],"warning":"quota failure"},
-            {"name":"dual","provider":"claude","fallback":[],"blocked":"policy"}],"truncated":false}
+        "execution":{"steps":[{"path":"fix/work","runners":["cheap"],"loads":"run"},
+            {"path":"review","runners":["dual"],"locked":"Fixed review","loads":"person"}],
+        "choices":[{"name":"cheap","provider":"codex","provider_name":"Codex","model":"fast","effort":"medium","fallback":["spare"],"warning":"quota failure",
+             "blocked":{"person":{"code":"person_loads_from_remote","message":"not there","fix":"Load the run's settings."}}},
+            {"name":"dual","provider":"claude","provider_name":"Claude Code","fallback":[],
+             "blocked":{"person":{"code":"policy_provider_denied","message":"policy","fix":"Pick another provider."}}}],"truncated":false}
     });
     let tx = RecordingTransport::new(report);
     let args = argv(&[
@@ -4092,6 +4103,11 @@ async fn run_preview_shows_one_run_bindings_and_no_balance_promise() {
     ]);
     let output = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
     assert_eq!(output.exit_code, 0, "{output:?}");
+    let said = output
+        .stdout
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     for text in [
         "fix/work",
         "codex",
@@ -4099,20 +4115,16 @@ async fn run_preview_shows_one_run_bindings_and_no_balance_promise() {
         "spare",
         "quota failure",
         "Fixed review",
+        "blocked: policy",
         "credits are unknown",
         "--runner",
     ] {
-        assert!(
-            output
-                .stdout
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .contains(text),
-            "{text} missing from {}",
-            output.stdout
-        );
+        assert!(said.contains(text), "{text} missing from {said}");
     }
+    assert!(
+        !said.contains("not there"),
+        "a runner is blocked only in a step that starts on it: {said}"
+    );
     let calls = tx.recorded();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, Method::RunPreflight);

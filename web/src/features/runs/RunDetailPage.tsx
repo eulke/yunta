@@ -1,7 +1,8 @@
 import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 import { AlertTriangle, ArrowLeft, ArrowRight } from "lucide-react";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
+import { RouteRail } from "../../components/RouteRail";
 import { RunAction, RunTabs, rowAction } from "../../components/RunAction";
 import { RunTarget } from "../../components/RunTarget";
 import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
@@ -28,13 +29,9 @@ import { RunActivity } from "./RunActivity";
 import { RunConversation } from "./RunConversation";
 import { CopyValue, RunReceipt } from "./RunReceipt";
 import { RunTimeline } from "./RunTimeline";
-import { focusStep, runDecision, statusOf } from "./runView";
+import { focusStep, nextAgent, runDecision, runRail, statusOf } from "./runView";
 
 export type RunDetailTab = "map" | "logs" | "receipt" | "events";
-
-const StartRunDialog = lazy(async () => ({
-  default: (await import("../work/StartRunDialog")).StartRunDialog,
-}));
 
 const tabs = [
   ["map", "Steps"],
@@ -92,10 +89,10 @@ export function RunDetailPage({
   const [initial, setInitial] = useState<RunDetailTab>();
   const [eventStep, setEventStep] = useState<string>();
   const hasDecision = run?.decisions.some((d) => d.open);
-  const landing =
-    run?.status === "running" && !hasDecision && run.sessions.some((s) => s.active && !s.parked)
-      ? "logs"
-      : "map";
+  const hasAgent =
+    run?.status === "running" &&
+    (run.sessions.some((s) => s.active && !s.parked) || nextAgent(run) !== undefined);
+  const landing = hasAgent && !hasDecision ? "logs" : "map";
   const tab = requested ?? initial ?? landing;
   useEffect(() => {
     if (run && !initial) setInitial(landing);
@@ -117,7 +114,6 @@ export function RunDetailPage({
   const access = useWorkspaceAccess(workspaceReady, { run });
   const canRun = access.canStart && hasMinimumRole(initQuery.data?.role, "runner");
 
-  const [correcting, setCorrecting] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [closeOpen, setCloseOpen] = useState(false);
   const setTab = (next: RunDetailTab, step?: string) => {
@@ -183,7 +179,7 @@ export function RunDetailPage({
   const remaining = Math.max(0, run.usage.cap - run.usage.weighted_tokens - live - reserved);
   const stopReasonText = formatStopReason(run.stop_reason);
   return (
-    <main className="mx-auto w-full min-w-0 max-w-5xl px-4 py-4 md:px-9 md:py-7 text-ink-primary [overflow-wrap:anywhere]">
+    <main className="mx-auto flex w-full min-w-0 max-w-5xl flex-1 flex-col px-4 py-4 md:px-9 md:py-7 text-ink-primary [overflow-wrap:anywhere]">
       <div className="flex items-center gap-x-2 flex-wrap text-label text-ink-muted">
         <Link
           className={rowAction}
@@ -254,6 +250,9 @@ export function RunDetailPage({
           />
         ) : null}
       </div>
+      <div className="mt-4">
+        <RouteRail stops={runRail(run)} />
+      </div>
       {openDecision || run.status === "stopped" ? (
         <section className="mt-4 rounded-lg bg-surface-subtle px-4 py-3 space-y-2">
           <h2 className="font-semibold text-body">
@@ -308,7 +307,7 @@ export function RunDetailPage({
                 <div className="flex flex-wrap gap-2">
                   <Button
                     variant={failure ? "primary" : "secondary"}
-                    onClick={() => setCorrecting(true)}
+                    onClick={() => void navigate({ to: "/new", search: { corrects: run.id } })}
                   >
                     Prepare correction
                   </Button>
@@ -452,9 +451,9 @@ export function RunDetailPage({
         role="tabpanel"
         id="run-panel"
         aria-labelledby={`run-tab-${tab}`}
-        className="pt-4 min-w-0"
+        className="flex min-w-0 flex-1 flex-col pt-4"
       >
-        <div hidden={tab !== "logs"}>
+        <div hidden={tab !== "logs"} className="flex flex-1 flex-col">
           <RunConversation
             run={run}
             connected={connected}
@@ -682,11 +681,6 @@ export function RunDetailPage({
         {!connected ? <p role="status">Reconnect before resuming.</p> : null}
         {mutations.resumeRun.isError ? <ErrorBanner error={mutations.resumeRun.error} /> : null}
       </ConfirmModal>
-      {correcting ? (
-        <Suspense fallback={<p role="status">Loading setup…</p>}>
-          <StartRunDialog open correction={run} onOpenChange={setCorrecting} />
-        </Suspense>
-      ) : null}
       <ConfirmModal
         open={stopping}
         onOpenChange={setStopping}

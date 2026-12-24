@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use yunta_domain::config::LoadsPolicy;
 use yunta_domain::document::{
     FindingSeverity, PackManifest, Part, Passage, QuestionsDocument, Receipt, TasksDocument,
     TokenTotals,
@@ -18,6 +19,9 @@ use crate::error::{ErrorCode, ProtocolError};
 use crate::methods::PreflightMode;
 
 pub use yunta_domain::event::{RunTarget as RunTargetView, Surface as RunViewSurface};
+pub use yunta_domain::outline::{
+    EarlyAnswer, EarlyDecision, RouteStop, RouteStopKind, RouteStopMark, RunOutline,
+};
 
 /// Paged list response carrying an opaque continuation cursor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -144,6 +148,37 @@ pub struct WorkerRecoveryView {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RouteView {
     pub nodes: Vec<NodeRouteView>,
+    /// The route as a person follows it, from [`yunta_domain::outline`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stops: Vec<RouteStop>,
+}
+
+impl RouteView {
+    /// The stops as a run on its way shows them. Where the run is stands out, so a gate it has
+    /// yet to reach reads like every other stop ahead.
+    #[must_use]
+    pub fn rail(&self) -> Vec<RouteStop> {
+        let mut stops = self.stops.clone();
+        for stop in &mut stops {
+            if matches!(stop.mark, RouteStopMark::Asks | RouteStopMark::Answered) {
+                stop.mark = RouteStopMark::Ahead;
+            }
+        }
+        stops
+    }
+
+    /// The stop whose agent is at work, or the first whose agent is to come. The workflow a call
+    /// runs may have its own.
+    #[must_use]
+    pub fn next_agent(&self) -> Option<&RouteStop> {
+        let at = |mark| {
+            let mut stops = self.stops.iter();
+            stops.find(move |stop| {
+                stop.mark == mark && matches!(stop.kind, RouteStopKind::Agent | RouteStopKind::Call)
+            })
+        };
+        at(RouteStopMark::Running).or_else(|| at(RouteStopMark::Ahead))
+    }
 }
 
 /// Status of one node in the run's route.
@@ -790,6 +825,32 @@ pub struct WorkflowSummaryView {
     pub place: WorkflowPlace,
     pub description: String,
     pub node_count: usize,
+    /// The inputs the workflow declares, as [`WorkflowInputView::declared`] gives them, so a
+    /// screen knows what a workflow asks for before a person picks it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<WorkflowInputView>,
+    /// Whether an agent may read what a person writes to its runs. A workflow it calls counts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_agents: bool,
+}
+
+impl WorkflowSummaryView {
+    /// The summary of `workflow`, which `place` holds under `name`.
+    #[must_use]
+    pub fn of(
+        name: String,
+        place: WorkflowPlace,
+        workflow: &yunta_domain::workflow::Workflow,
+    ) -> Self {
+        Self {
+            name,
+            place,
+            description: workflow.description.clone().unwrap_or_default(),
+            node_count: workflow.nodes.len(),
+            inputs: WorkflowInputView::declared(workflow),
+            has_agents: workflow.has_agents(),
+        }
+    }
 }
 
 /// Detailed workflow inspection including exact source text and revision hash.
@@ -1192,6 +1253,9 @@ pub enum PreflightIssueKind {
     Provider {
         provider: String,
         issue: String,
+        /// The program a launch did not find, for a reader on this machine.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binary: Option<String>,
     },
     /// The request names no workflow a run can start: none is found under that name, or the
     /// name is not a workflow name, such as `Ship` where a file system that ignores case finds
@@ -1338,6 +1402,30 @@ impl From<yunta_domain::workflow::InputType> for WorkflowInputKind {
     }
 }
 
+/// One project and what a run can start from in it, from `project.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectView {
+    pub name: String,
+    /// Where the project lives on the daemon's machine, for a reader who may see it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Whether the project has a `.yunta/config.yaml`, which `project.init` writes.
+    pub has_config: bool,
+    /// The git ref a run starts from when its request names none: the project's base, or the
+    /// branch checked out when the project sets none and has no `main`, `HEAD` on a detached
+    /// commit.
+    pub base: String,
+    /// The branch checked out in the project; `None` on a detached commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_out: Option<String>,
+    /// The local branches, the one with the newest commit first. Those that only say which run
+    /// made them are left out; a request may still name one.
+    pub branches: Vec<String>,
+    /// How many files of the checkout hold changes no commit has, which a run leaves out unless
+    /// its request asks for them.
+    pub uncommitted_files: u32,
+}
+
 /// Declared workflow input metadata returned by `run.preflight`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkflowInputView {
@@ -1381,7 +1469,7 @@ impl WorkflowInputView {
         self.required && self.default.is_none()
     }
 
-    /// The text a start form holds for this input once a person leaves it as `text`: the
+    /// The text a screen holds for this input once a person leaves it as `text`: the
     /// trimmed text, or `None` when that is empty or the declared default, which the engine
     /// applies itself.
     #[must_use]
@@ -1408,9 +1496,15 @@ impl ExecutionPlan {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecutionStep {
     pub path: String,
+    /// The runners the step's sessions start on, the request's pick included.
     pub runners: Vec<String>,
+    /// The workflow's own runners for the step, when the request picks another.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaces: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locked: Option<String>,
+    /// Whose settings the step's sessions load. A runner can launch under one and not the other.
+    pub loads: LoadsPolicy,
 }
 
 /// One configured binding. An omitted model leaves selection to the provider.
@@ -1418,15 +1512,39 @@ pub struct ExecutionStep {
 pub struct ExecutionRunner {
     pub name: String,
     pub provider: String,
+    /// What people call the provider: `Claude Code` for `claude`.
+    pub provider_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The runners that take over when this one's provider refuses the account, in order.
     pub fallback: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blocked: Option<String>,
+    /// Why no session of this runner starts, by what the step `loads`: the organization's policy
+    /// refuses the runner, or this machine cannot launch its provider or one it falls back to.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub blocked: BTreeMap<LoadsPolicy, LaunchIssueView>,
+    /// What its provider refused of late. A session may start all the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+}
+
+impl ExecutionRunner {
+    /// Why no session of `step` starts on this runner, or `None` when one can.
+    #[must_use]
+    pub fn cannot_launch_in(&self, step: &ExecutionStep) -> Option<&LaunchIssueView> {
+        self.blocked.get(&step.loads)
+    }
+
+    /// Why none of `steps` can start on this runner, or `None` when one can.
+    #[must_use]
+    pub fn cannot_launch_in_any<'a>(
+        &self,
+        steps: impl IntoIterator<Item = &'a ExecutionStep>,
+    ) -> Option<&LaunchIssueView> {
+        let stops = steps.into_iter().map(|step| self.cannot_launch_in(step));
+        stops.reduce(|first, next| next.and(first)).flatten()
+    }
 }
 
 /// Whether a run request can start, as `run.preflight` answers it and as `run.start` is
@@ -1434,11 +1552,15 @@ pub struct ExecutionRunner {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(into = "PreflightReportJson", from = "PreflightReportJson")]
 pub struct PreflightReport {
+    /// What the run would do; empty when the workflow cannot start as it is written.
+    pub outline: RunOutline,
     pub execution: ExecutionPlan,
     pub mode: PreflightMode,
     pub target: Option<RunTargetView>,
     pub workflow: String,
-    pub base_sha: String,
+    /// The commit the run would start from. `None` when the request's base names no commit, which
+    /// an issue says.
+    pub base_sha: Option<String>,
     pub warnings: Vec<String>,
     pub issues: Vec<PreflightIssue>,
     pub project_initialized: bool,
@@ -1450,6 +1572,8 @@ pub struct PreflightReport {
 /// issues decide. Its schema is the report's, under the report's name and description.
 #[derive(Serialize, Deserialize, JsonSchema)]
 struct PreflightReportJson {
+    #[serde(default, skip_serializing_if = "RunOutline::is_empty")]
+    outline: RunOutline,
     #[serde(default, skip_serializing_if = "ExecutionPlan::is_empty")]
     execution: ExecutionPlan,
     /// The question this report answers: whether the request can launch, or whether a person
@@ -1459,7 +1583,9 @@ struct PreflightReportJson {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target: Option<RunTargetView>,
     workflow: String,
-    base_sha: String,
+    /// The commit the run would start from, absent when the request's base names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_sha: Option<String>,
     warnings: Vec<String>,
     issues: Vec<PreflightIssue>,
     #[serde(default)]
@@ -1472,6 +1598,7 @@ impl From<PreflightReport> for PreflightReportJson {
     fn from(report: PreflightReport) -> Self {
         Self {
             ok: report.ok(),
+            outline: report.outline,
             execution: report.execution,
             mode: report.mode,
             target: report.target,
@@ -1488,6 +1615,7 @@ impl From<PreflightReport> for PreflightReportJson {
 impl From<PreflightReportJson> for PreflightReport {
     fn from(json: PreflightReportJson) -> Self {
         Self {
+            outline: json.outline,
             execution: json.execution,
             mode: json.mode,
             target: json.target,
@@ -1514,7 +1642,11 @@ impl PreflightReport {
     /// What a person reads as the report's status.
     #[must_use]
     pub const fn status(&self) -> &'static str {
-        self.mode.status(self.ok())
+        match (self.ok(), self.mode) {
+            (false, _) => "blocked",
+            (true, PreflightMode::Launch) => "ready to launch",
+            (true, PreflightMode::Readiness) => "ready for inputs",
+        }
     }
 
     /// The issue a refused start is explained and audited by: the first `PolicyDenied`, a
@@ -1659,11 +1791,12 @@ mod tests {
             })
             .collect();
         PreflightReport {
-            execution: Default::default(),
+            outline: RunOutline::default(),
+            execution: ExecutionPlan::default(),
             mode,
             target: None,
             workflow: "fix".into(),
-            base_sha: "abc".into(),
+            base_sha: Some("abc".into()),
             warnings: vec!["pinned starter model".into()],
             issues,
             project_initialized: true,
@@ -1679,11 +1812,11 @@ mod tests {
         }
     }
 
-    /// A start form holds a text only when it says something the workflow does not already
+    /// A screen holds a text only when it says something the workflow does not already
     /// say: blank space around it is dropped, and an empty text or the declared default holds
     /// nothing, so the three screens send the same request for the same steps.
     #[test]
-    fn a_form_holds_a_text_only_when_it_differs_from_the_default() {
+    fn a_screen_holds_a_text_only_when_it_differs_from_the_default() {
         let input = |default: Option<&str>| WorkflowInputView {
             name: "branch".to_string(),
             kind: WorkflowInputKind::Text,
@@ -1708,8 +1841,8 @@ mod tests {
 
     #[test]
     fn a_report_says_its_mode_and_never_reads_without_one() {
-        for mode in PreflightMode::ALL {
-            let sent = report(*mode, &[PreflightIssueKind::BaseRefInvalid]);
+        for mode in [PreflightMode::Launch, PreflightMode::Readiness] {
+            let sent = report(mode, &[PreflightIssueKind::BaseRefInvalid]);
             let wire = serde_json::to_value(&sent).unwrap();
             assert!(wire["mode"].is_string(), "{wire}");
             let read: PreflightReport = serde_json::from_value(wire.clone()).unwrap();
@@ -1790,9 +1923,9 @@ mod tests {
             report(PreflightMode::Readiness, &[]).status(),
             "ready for inputs"
         );
-        for mode in PreflightMode::ALL {
+        for mode in [PreflightMode::Launch, PreflightMode::Readiness] {
             assert_eq!(
-                report(*mode, &[PreflightIssueKind::BaseRefInvalid]).status(),
+                report(mode, &[PreflightIssueKind::BaseRefInvalid]).status(),
                 "blocked"
             );
         }
@@ -1822,6 +1955,7 @@ mod tests {
             &[PreflightIssueKind::Provider {
                 provider: "codex".into(),
                 issue: "provider_binary_not_found".into(),
+                binary: None,
             }],
         );
         let refused = machine.refusal().unwrap();
@@ -1846,6 +1980,7 @@ mod tests {
                 PreflightIssueKind::Provider {
                     provider: "codex".into(),
                     issue: "provider_binary_not_found".into(),
+                    binary: None,
                 },
                 PreflightIssueKind::PolicyDenied {
                     rule: "policy_provider_denied".into(),
@@ -1927,6 +2062,7 @@ mod tests {
             PreflightIssueKind::Provider {
                 provider: "codex".into(),
                 issue: "provider_binary_not_found".into(),
+                binary: None,
             },
             PreflightIssueKind::WorkflowInvalid {
                 rule: "invalid_input".into(),

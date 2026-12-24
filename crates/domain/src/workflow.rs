@@ -31,6 +31,16 @@ pub struct Workflow {
     pub nodes: IndexMap<NodeId, Node>,
 }
 
+impl Workflow {
+    /// Whether an agent may read what a person writes to a run of it: a step that runs one, or a
+    /// call, whose workflow says its own.
+    #[must_use]
+    pub fn has_agents(&self) -> bool {
+        let mut nodes = self.nodes.values();
+        nodes.any(|node| node.runs_session() || matches!(node.kind, NodeKind::Call(_)))
+    }
+}
+
 /// Workflow-level defaults inherited by nodes that do not override them.
 #[derive(Debug, Clone, Default)]
 pub struct WorkflowDefaults {

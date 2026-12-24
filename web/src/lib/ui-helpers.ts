@@ -33,3 +33,11 @@ export function runStatusTone(status: RunStatus): SemanticTone {
       return "neutral";
   }
 }
+
+/** Whether a person asked for less motion, here or in their system. */
+export function isMotionReduced(): boolean {
+  return (
+    document.documentElement.dataset.reducedMotion === "true" ||
+    (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false)
+  );
+}

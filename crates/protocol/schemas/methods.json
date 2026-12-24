@@ -1,5 +1,5 @@
 {
-  "protocol_version": 2,
+  "protocol_version": 3,
   "error_codes": [
     "invalid",
     "not_found",
@@ -465,7 +465,7 @@
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `project.add`, `project.remove`, and `project.get`.",
+        "description": "Parameters for `project.add`, `project.remove`, and `project.get`, which without a name\nanswers for the project of the caller.",
         "properties": {
           "force": {
             "default": false,
@@ -528,7 +528,7 @@
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `project.add`, `project.remove`, and `project.get`.",
+        "description": "Parameters for `project.add`, `project.remove`, and `project.get`, which without a name\nanswers for the project of the caller.",
         "properties": {
           "force": {
             "default": false,
@@ -591,7 +591,7 @@
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `project.add`, `project.remove`, and `project.get`.",
+        "description": "Parameters for `project.add`, `project.remove`, and `project.get`, which without a name\nanswers for the project of the caller.",
         "properties": {
           "force": {
             "default": false,
@@ -617,22 +617,55 @@
       },
       "result_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Simple acknowledgment object returned by mutation methods.",
+        "description": "One project and what a run can start from in it, from `project.get`.",
         "properties": {
-          "detail": {
+          "base": {
+            "description": "The git ref a run starts from when its request names none: the project's base, or the\nbranch checked out when the project sets none and has no `main`, `HEAD` on a detached\ncommit.",
+            "type": "string"
+          },
+          "branches": {
+            "description": "The local branches, the one with the newest commit first. Those that only say which run\nmade them are left out; a request may still name one.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "checked_out": {
+            "description": "The branch checked out in the project; `None` on a detached commit.",
             "type": [
               "string",
               "null"
             ]
           },
-          "ok": {
+          "has_config": {
+            "description": "Whether the project has a `.yunta/config.yaml`, which `project.init` writes.",
             "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "description": "Where the project lives on the daemon's machine, for a reader who may see it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "uncommitted_files": {
+            "description": "How many files of the checkout hold changes no commit has, which a run leaves out unless\nits request asks for them.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
-          "ok"
+          "name",
+          "has_config",
+          "base",
+          "branches",
+          "uncommitted_files"
         ],
-        "title": "AckResult",
+        "title": "ProjectView",
         "type": "object"
       }
     },
@@ -1193,6 +1226,129 @@
       },
       "result_schema": {
         "$defs": {
+          "DocumentKind": {
+            "description": "Closed set of typed document kinds understood by the engine.",
+            "enum": [
+              "tasks",
+              "spec",
+              "findings",
+              "questions",
+              "recommendation",
+              "text"
+            ],
+            "type": "string"
+          },
+          "WorkflowInputKind": {
+            "description": "Machine-readable input type exposed in [`WorkflowInputView`] for interactive launch forms.",
+            "oneOf": [
+              {
+                "properties": {
+                  "type": {
+                    "const": "text",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "bool",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "int",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "enum",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "document": {
+                    "$ref": "#/$defs/DocumentKind"
+                  },
+                  "type": {
+                    "const": "document",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "document"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "WorkflowInputView": {
+            "description": "Declared workflow input metadata returned by `run.preflight`.",
+            "properties": {
+              "default": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "is_request": {
+                "description": "True when the top-level `request` field populates this input\n(`name == \"request\"` or workflow declaration `request: true`).",
+                "type": "boolean"
+              },
+              "kind": {
+                "$ref": "#/$defs/WorkflowInputKind"
+              },
+              "name": {
+                "type": "string"
+              },
+              "required": {
+                "type": "boolean"
+              },
+              "values": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "name",
+              "kind",
+              "required"
+            ],
+            "type": "object"
+          },
           "WorkflowPlace": {
             "description": "Where a workflow file is read from or saved to.",
             "oneOf": [
@@ -1243,6 +1399,17 @@
             "properties": {
               "description": {
                 "type": "string"
+              },
+              "has_agents": {
+                "description": "Whether an agent may read what a person writes to its runs. A workflow it calls counts.",
+                "type": "boolean"
+              },
+              "inputs": {
+                "description": "The inputs the workflow declares, as [`WorkflowInputView::declared`] gives them, so a\nscreen knows what a workflow asks for before a person picks it.",
+                "items": {
+                  "$ref": "#/$defs/WorkflowInputView"
+                },
+                "type": "array"
               },
               "name": {
                 "type": "string"
@@ -2286,6 +2453,50 @@
             ],
             "type": "string"
           },
+          "EarlyAnswer": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "label"
+            ],
+            "type": "object"
+          },
+          "EarlyDecision": {
+            "description": "A gate a person can answer before the run starts, so the run does not stop at it.\nNot a gate that always asks: an answer given early to one of those is dropped.",
+            "properties": {
+              "answers": {
+                "description": "The answers that move the run forward. One that sends work back is given at the gate only.",
+                "items": {
+                  "$ref": "#/$defs/EarlyAnswer"
+                },
+                "type": "array"
+              },
+              "gate": {
+                "type": "string"
+              },
+              "question": {
+                "type": "string"
+              },
+              "recommended": {
+                "description": "Whether an agent of the run answers it when nobody does.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "gate",
+              "question",
+              "answers",
+              "recommended"
+            ],
+            "type": "object"
+          },
           "ExecutionPlan": {
             "description": "Roles reachable with this request. Paths distinguish calls to the same workflow.",
             "properties": {
@@ -2316,10 +2527,17 @@
             "description": "One configured binding. An omitted model leaves selection to the provider.",
             "properties": {
               "blocked": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "additionalProperties": false,
+                "description": "Why no session of this runner starts, by what the step `loads`: the organization's policy\nrefuses the runner, or this machine cannot launch its provider or one it falls back to.",
+                "properties": {
+                  "person": {
+                    "$ref": "#/$defs/LaunchIssueView"
+                  },
+                  "run": {
+                    "$ref": "#/$defs/LaunchIssueView"
+                  }
+                },
+                "type": "object"
               },
               "effort": {
                 "type": [
@@ -2328,6 +2546,7 @@
                 ]
               },
               "fallback": {
+                "description": "The runners that take over when this one's provider refuses the account, in order.",
                 "items": {
                   "type": "string"
                 },
@@ -2345,7 +2564,12 @@
               "provider": {
                 "type": "string"
               },
+              "provider_name": {
+                "description": "What people call the provider: `Claude Code` for `claude`.",
+                "type": "string"
+              },
               "warning": {
+                "description": "What its provider refused of late. A session may start all the same.",
                 "type": [
                   "string",
                   "null"
@@ -2355,12 +2579,17 @@
             "required": [
               "name",
               "provider",
+              "provider_name",
               "fallback"
             ],
             "type": "object"
           },
           "ExecutionStep": {
             "properties": {
+              "loads": {
+                "$ref": "#/$defs/LoadsPolicy",
+                "description": "Whose settings the step's sessions load. A runner can launch under one and not the other."
+              },
               "locked": {
                 "type": [
                   "string",
@@ -2370,7 +2599,15 @@
               "path": {
                 "type": "string"
               },
+              "replaces": {
+                "description": "The workflow's own runners for the step, when the request picks another.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "runners": {
+                "description": "The runners the step's sessions start on, the request's pick included.",
                 "items": {
                   "type": "string"
                 },
@@ -2379,9 +2616,38 @@
             },
             "required": [
               "path",
-              "runners"
+              "runners",
+              "loads"
             ],
             "type": "object"
+          },
+          "LaunchIssueView": {
+            "description": "One issue that stopped a launch, as a reader sees it. Not the recorded issue: a remote\nreader receives only the code, message and fix written for a remote reader.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "fix": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "fix"
+            ],
+            "type": "object"
+          },
+          "LoadsPolicy": {
+            "description": "Session configuration loading policy (`run` keeps personal CLI config out).",
+            "enum": [
+              "run",
+              "person"
+            ],
+            "type": "string"
           },
           "PreflightIssue": {
             "description": "One structured preflight blocker surfaced by `run.preflight`.",
@@ -2505,6 +2771,13 @@
               {
                 "description": "A provider a session of this run may start cannot launch on this machine: `issue` is the\nlaunch issue's code, and the [`PreflightIssue`]'s message and fix are the issue's own.\nAlso a provider whose gateway the configuration gets wrong for a runner that only a node\nthe request's inputs rule out names: `issue` is then the rule the start's gateway check\nrefuses with. Not a launch issue the organization's policy states, which is a\n`PolicyDenied`.",
                 "properties": {
+                  "binary": {
+                    "description": "The program a launch did not find, for a reader on this machine.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "code": {
                     "const": "provider",
                     "type": "string"
@@ -2777,6 +3050,114 @@
               }
             ]
           },
+          "RouteStop": {
+            "description": "One stop of a route: a step, or the steps that wait on the same undecided one.",
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/RouteStopKind"
+              },
+              "label": {
+                "description": "The words at the stop: `fix`, `depth: Thorough`, `steps depend on depth`.",
+                "type": "string"
+              },
+              "mark": {
+                "$ref": "#/$defs/RouteStopMark"
+              },
+              "runners": {
+                "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "label",
+              "mark"
+            ],
+            "type": "object"
+          },
+          "RouteStopKind": {
+            "description": "What a stop is, for the sign a screen draws beside its label.",
+            "oneOf": [
+              {
+                "enum": [
+                  "agent",
+                  "command",
+                  "gate",
+                  "pull_request",
+                  "call"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "undecided",
+                "description": "Steps that run or not depending on what an earlier step decides.",
+                "type": "string"
+              }
+            ]
+          },
+          "RouteStopMark": {
+            "description": "Where a run is with a stop.",
+            "oneOf": [
+              {
+                "enum": [
+                  "running",
+                  "done",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "ahead",
+                "description": "Runs, or may run, with nobody asked.",
+                "type": "string"
+              },
+              {
+                "const": "asks",
+                "description": "A gate that stops the run for a person.",
+                "type": "string"
+              },
+              {
+                "const": "answered",
+                "description": "A gate whose answer is known before the run reaches it.",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Waits for a person now.",
+                "type": "string"
+              }
+            ]
+          },
+          "RunOutline": {
+            "description": "What a run of a request does, said before it starts.\nNot `RouteView`, which holds each node of a run that exists.",
+            "properties": {
+              "decisions": {
+                "description": "The gates a person can answer now, in the order the workflow declares them.",
+                "items": {
+                  "$ref": "#/$defs/EarlyDecision"
+                },
+                "type": "array"
+              },
+              "stops": {
+                "items": {
+                  "$ref": "#/$defs/RouteStop"
+                },
+                "type": "array"
+              },
+              "summary": {
+                "description": "What the run does and where it asks a person, in one sentence.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "summary",
+              "stops"
+            ],
+            "type": "object"
+          },
           "RunTarget": {
             "description": "The destination selected before launch, with observed paths supplied by replay.\nNot a delivery guarantee: `changed_paths` and `rejected_paths` record tree-audit\nobservations, while delivery is determined by `RunView.outcome` and `Receipt.delivered_commit`.",
             "properties": {
@@ -2880,6 +3261,10 @@
               "changed_paths"
             ],
             "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
           },
           "WorkflowInputKind": {
             "description": "Machine-readable input type exposed in [`WorkflowInputView`] for interactive launch forms.",
@@ -2997,7 +3382,11 @@
         "description": "Whether a run request can start, as `run.preflight` answers it and as `run.start` is\nrefused by it: every blocker is one issue, and the report is `ok` when it has none.",
         "properties": {
           "base_sha": {
-            "type": "string"
+            "description": "The commit the run would start from, absent when the request's base names none.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "execution": {
             "$ref": "#/$defs/ExecutionPlan"
@@ -3020,6 +3409,9 @@
           },
           "ok": {
             "type": "boolean"
+          },
+          "outline": {
+            "$ref": "#/$defs/RunOutline"
           },
           "project_initialized": {
             "default": false,
@@ -3049,7 +3441,6 @@
           "mode",
           "ok",
           "workflow",
-          "base_sha",
           "warnings",
           "issues"
         ],
@@ -4054,12 +4445,100 @@
             ],
             "type": "string"
           },
+          "RouteStop": {
+            "description": "One stop of a route: a step, or the steps that wait on the same undecided one.",
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/RouteStopKind"
+              },
+              "label": {
+                "description": "The words at the stop: `fix`, `depth: Thorough`, `steps depend on depth`.",
+                "type": "string"
+              },
+              "mark": {
+                "$ref": "#/$defs/RouteStopMark"
+              },
+              "runners": {
+                "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "label",
+              "mark"
+            ],
+            "type": "object"
+          },
+          "RouteStopKind": {
+            "description": "What a stop is, for the sign a screen draws beside its label.",
+            "oneOf": [
+              {
+                "enum": [
+                  "agent",
+                  "command",
+                  "gate",
+                  "pull_request",
+                  "call"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "undecided",
+                "description": "Steps that run or not depending on what an earlier step decides.",
+                "type": "string"
+              }
+            ]
+          },
+          "RouteStopMark": {
+            "description": "Where a run is with a stop.",
+            "oneOf": [
+              {
+                "enum": [
+                  "running",
+                  "done",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "ahead",
+                "description": "Runs, or may run, with nobody asked.",
+                "type": "string"
+              },
+              {
+                "const": "asks",
+                "description": "A gate that stops the run for a person.",
+                "type": "string"
+              },
+              {
+                "const": "answered",
+                "description": "A gate whose answer is known before the run reaches it.",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Waits for a person now.",
+                "type": "string"
+              }
+            ]
+          },
           "RouteView": {
             "description": "Derived walk graph of a run so interfaces render maps without evaluating expressions.",
             "properties": {
               "nodes": {
                 "items": {
                   "$ref": "#/$defs/NodeRouteView"
+                },
+                "type": "array"
+              },
+              "stops": {
+                "description": "The route as a person follows it, from [`yunta_domain::outline`].",
+                "items": {
+                  "$ref": "#/$defs/RouteStop"
                 },
                 "type": "array"
               }
@@ -4195,6 +4674,10 @@
               "changed_paths"
             ],
             "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
           },
           "SandboxBackend": {
             "description": "The sandbox that confines a launched process.",
@@ -5617,12 +6100,100 @@
             ],
             "type": "string"
           },
+          "RouteStop": {
+            "description": "One stop of a route: a step, or the steps that wait on the same undecided one.",
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/RouteStopKind"
+              },
+              "label": {
+                "description": "The words at the stop: `fix`, `depth: Thorough`, `steps depend on depth`.",
+                "type": "string"
+              },
+              "mark": {
+                "$ref": "#/$defs/RouteStopMark"
+              },
+              "runners": {
+                "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "label",
+              "mark"
+            ],
+            "type": "object"
+          },
+          "RouteStopKind": {
+            "description": "What a stop is, for the sign a screen draws beside its label.",
+            "oneOf": [
+              {
+                "enum": [
+                  "agent",
+                  "command",
+                  "gate",
+                  "pull_request",
+                  "call"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "undecided",
+                "description": "Steps that run or not depending on what an earlier step decides.",
+                "type": "string"
+              }
+            ]
+          },
+          "RouteStopMark": {
+            "description": "Where a run is with a stop.",
+            "oneOf": [
+              {
+                "enum": [
+                  "running",
+                  "done",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "ahead",
+                "description": "Runs, or may run, with nobody asked.",
+                "type": "string"
+              },
+              {
+                "const": "asks",
+                "description": "A gate that stops the run for a person.",
+                "type": "string"
+              },
+              {
+                "const": "answered",
+                "description": "A gate whose answer is known before the run reaches it.",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Waits for a person now.",
+                "type": "string"
+              }
+            ]
+          },
           "RouteView": {
             "description": "Derived walk graph of a run so interfaces render maps without evaluating expressions.",
             "properties": {
               "nodes": {
                 "items": {
                   "$ref": "#/$defs/NodeRouteView"
+                },
+                "type": "array"
+              },
+              "stops": {
+                "description": "The route as a person follows it, from [`yunta_domain::outline`].",
+                "items": {
+                  "$ref": "#/$defs/RouteStop"
                 },
                 "type": "array"
               }
@@ -5758,6 +6329,10 @@
               "changed_paths"
             ],
             "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
           },
           "SandboxBackend": {
             "description": "The sandbox that confines a launched process.",
@@ -7194,12 +7769,100 @@
             ],
             "type": "string"
           },
+          "RouteStop": {
+            "description": "One stop of a route: a step, or the steps that wait on the same undecided one.",
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/RouteStopKind"
+              },
+              "label": {
+                "description": "The words at the stop: `fix`, `depth: Thorough`, `steps depend on depth`.",
+                "type": "string"
+              },
+              "mark": {
+                "$ref": "#/$defs/RouteStopMark"
+              },
+              "runners": {
+                "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "label",
+              "mark"
+            ],
+            "type": "object"
+          },
+          "RouteStopKind": {
+            "description": "What a stop is, for the sign a screen draws beside its label.",
+            "oneOf": [
+              {
+                "enum": [
+                  "agent",
+                  "command",
+                  "gate",
+                  "pull_request",
+                  "call"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "undecided",
+                "description": "Steps that run or not depending on what an earlier step decides.",
+                "type": "string"
+              }
+            ]
+          },
+          "RouteStopMark": {
+            "description": "Where a run is with a stop.",
+            "oneOf": [
+              {
+                "enum": [
+                  "running",
+                  "done",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "ahead",
+                "description": "Runs, or may run, with nobody asked.",
+                "type": "string"
+              },
+              {
+                "const": "asks",
+                "description": "A gate that stops the run for a person.",
+                "type": "string"
+              },
+              {
+                "const": "answered",
+                "description": "A gate whose answer is known before the run reaches it.",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Waits for a person now.",
+                "type": "string"
+              }
+            ]
+          },
           "RouteView": {
             "description": "Derived walk graph of a run so interfaces render maps without evaluating expressions.",
             "properties": {
               "nodes": {
                 "items": {
                   "$ref": "#/$defs/NodeRouteView"
+                },
+                "type": "array"
+              },
+              "stops": {
+                "description": "The route as a person follows it, from [`yunta_domain::outline`].",
+                "items": {
+                  "$ref": "#/$defs/RouteStop"
                 },
                 "type": "array"
               }
@@ -7522,6 +8185,10 @@
               "delivery"
             ],
             "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
           },
           "SandboxBackend": {
             "description": "The sandbox that confines a launched process.",
@@ -8808,12 +9475,100 @@
             ],
             "type": "string"
           },
+          "RouteStop": {
+            "description": "One stop of a route: a step, or the steps that wait on the same undecided one.",
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/RouteStopKind"
+              },
+              "label": {
+                "description": "The words at the stop: `fix`, `depth: Thorough`, `steps depend on depth`.",
+                "type": "string"
+              },
+              "mark": {
+                "$ref": "#/$defs/RouteStopMark"
+              },
+              "runners": {
+                "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "label",
+              "mark"
+            ],
+            "type": "object"
+          },
+          "RouteStopKind": {
+            "description": "What a stop is, for the sign a screen draws beside its label.",
+            "oneOf": [
+              {
+                "enum": [
+                  "agent",
+                  "command",
+                  "gate",
+                  "pull_request",
+                  "call"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "undecided",
+                "description": "Steps that run or not depending on what an earlier step decides.",
+                "type": "string"
+              }
+            ]
+          },
+          "RouteStopMark": {
+            "description": "Where a run is with a stop.",
+            "oneOf": [
+              {
+                "enum": [
+                  "running",
+                  "done",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "ahead",
+                "description": "Runs, or may run, with nobody asked.",
+                "type": "string"
+              },
+              {
+                "const": "asks",
+                "description": "A gate that stops the run for a person.",
+                "type": "string"
+              },
+              {
+                "const": "answered",
+                "description": "A gate whose answer is known before the run reaches it.",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Waits for a person now.",
+                "type": "string"
+              }
+            ]
+          },
           "RouteView": {
             "description": "Derived walk graph of a run so interfaces render maps without evaluating expressions.",
             "properties": {
               "nodes": {
                 "items": {
                   "$ref": "#/$defs/NodeRouteView"
+                },
+                "type": "array"
+              },
+              "stops": {
+                "description": "The route as a person follows it, from [`yunta_domain::outline`].",
+                "items": {
+                  "$ref": "#/$defs/RouteStop"
                 },
                 "type": "array"
               }
@@ -8949,6 +9704,10 @@
               "changed_paths"
             ],
             "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
           },
           "SandboxBackend": {
             "description": "The sandbox that confines a launched process.",
@@ -10425,12 +11184,100 @@
             ],
             "type": "string"
           },
+          "RouteStop": {
+            "description": "One stop of a route: a step, or the steps that wait on the same undecided one.",
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/RouteStopKind"
+              },
+              "label": {
+                "description": "The words at the stop: `fix`, `depth: Thorough`, `steps depend on depth`.",
+                "type": "string"
+              },
+              "mark": {
+                "$ref": "#/$defs/RouteStopMark"
+              },
+              "runners": {
+                "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "label",
+              "mark"
+            ],
+            "type": "object"
+          },
+          "RouteStopKind": {
+            "description": "What a stop is, for the sign a screen draws beside its label.",
+            "oneOf": [
+              {
+                "enum": [
+                  "agent",
+                  "command",
+                  "gate",
+                  "pull_request",
+                  "call"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "undecided",
+                "description": "Steps that run or not depending on what an earlier step decides.",
+                "type": "string"
+              }
+            ]
+          },
+          "RouteStopMark": {
+            "description": "Where a run is with a stop.",
+            "oneOf": [
+              {
+                "enum": [
+                  "running",
+                  "done",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "ahead",
+                "description": "Runs, or may run, with nobody asked.",
+                "type": "string"
+              },
+              {
+                "const": "asks",
+                "description": "A gate that stops the run for a person.",
+                "type": "string"
+              },
+              {
+                "const": "answered",
+                "description": "A gate whose answer is known before the run reaches it.",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Waits for a person now.",
+                "type": "string"
+              }
+            ]
+          },
           "RouteView": {
             "description": "Derived walk graph of a run so interfaces render maps without evaluating expressions.",
             "properties": {
               "nodes": {
                 "items": {
                   "$ref": "#/$defs/NodeRouteView"
+                },
+                "type": "array"
+              },
+              "stops": {
+                "description": "The route as a person follows it, from [`yunta_domain::outline`].",
+                "items": {
+                  "$ref": "#/$defs/RouteStop"
                 },
                 "type": "array"
               }
@@ -10566,6 +11413,10 @@
               "changed_paths"
             ],
             "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
           },
           "SandboxBackend": {
             "description": "The sandbox that confines a launched process.",
@@ -12018,12 +12869,100 @@
             ],
             "type": "string"
           },
+          "RouteStop": {
+            "description": "One stop of a route: a step, or the steps that wait on the same undecided one.",
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/RouteStopKind"
+              },
+              "label": {
+                "description": "The words at the stop: `fix`, `depth: Thorough`, `steps depend on depth`.",
+                "type": "string"
+              },
+              "mark": {
+                "$ref": "#/$defs/RouteStopMark"
+              },
+              "runners": {
+                "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "label",
+              "mark"
+            ],
+            "type": "object"
+          },
+          "RouteStopKind": {
+            "description": "What a stop is, for the sign a screen draws beside its label.",
+            "oneOf": [
+              {
+                "enum": [
+                  "agent",
+                  "command",
+                  "gate",
+                  "pull_request",
+                  "call"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "undecided",
+                "description": "Steps that run or not depending on what an earlier step decides.",
+                "type": "string"
+              }
+            ]
+          },
+          "RouteStopMark": {
+            "description": "Where a run is with a stop.",
+            "oneOf": [
+              {
+                "enum": [
+                  "running",
+                  "done",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "ahead",
+                "description": "Runs, or may run, with nobody asked.",
+                "type": "string"
+              },
+              {
+                "const": "asks",
+                "description": "A gate that stops the run for a person.",
+                "type": "string"
+              },
+              {
+                "const": "answered",
+                "description": "A gate whose answer is known before the run reaches it.",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Waits for a person now.",
+                "type": "string"
+              }
+            ]
+          },
           "RouteView": {
             "description": "Derived walk graph of a run so interfaces render maps without evaluating expressions.",
             "properties": {
               "nodes": {
                 "items": {
                   "$ref": "#/$defs/NodeRouteView"
+                },
+                "type": "array"
+              },
+              "stops": {
+                "description": "The route as a person follows it, from [`yunta_domain::outline`].",
+                "items": {
+                  "$ref": "#/$defs/RouteStop"
                 },
                 "type": "array"
               }
@@ -12159,6 +13098,10 @@
               "changed_paths"
             ],
             "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
           },
           "SandboxBackend": {
             "description": "The sandbox that confines a launched process.",
@@ -13854,12 +14797,100 @@
             ],
             "type": "string"
           },
+          "RouteStop": {
+            "description": "One stop of a route: a step, or the steps that wait on the same undecided one.",
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/RouteStopKind"
+              },
+              "label": {
+                "description": "The words at the stop: `fix`, `depth: Thorough`, `steps depend on depth`.",
+                "type": "string"
+              },
+              "mark": {
+                "$ref": "#/$defs/RouteStopMark"
+              },
+              "runners": {
+                "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "label",
+              "mark"
+            ],
+            "type": "object"
+          },
+          "RouteStopKind": {
+            "description": "What a stop is, for the sign a screen draws beside its label.",
+            "oneOf": [
+              {
+                "enum": [
+                  "agent",
+                  "command",
+                  "gate",
+                  "pull_request",
+                  "call"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "undecided",
+                "description": "Steps that run or not depending on what an earlier step decides.",
+                "type": "string"
+              }
+            ]
+          },
+          "RouteStopMark": {
+            "description": "Where a run is with a stop.",
+            "oneOf": [
+              {
+                "enum": [
+                  "running",
+                  "done",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "ahead",
+                "description": "Runs, or may run, with nobody asked.",
+                "type": "string"
+              },
+              {
+                "const": "asks",
+                "description": "A gate that stops the run for a person.",
+                "type": "string"
+              },
+              {
+                "const": "answered",
+                "description": "A gate whose answer is known before the run reaches it.",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Waits for a person now.",
+                "type": "string"
+              }
+            ]
+          },
           "RouteView": {
             "description": "Derived walk graph of a run so interfaces render maps without evaluating expressions.",
             "properties": {
               "nodes": {
                 "items": {
                   "$ref": "#/$defs/NodeRouteView"
+                },
+                "type": "array"
+              },
+              "stops": {
+                "description": "The route as a person follows it, from [`yunta_domain::outline`].",
+                "items": {
+                  "$ref": "#/$defs/RouteStop"
                 },
                 "type": "array"
               }
@@ -14182,6 +15213,10 @@
               "delivery"
             ],
             "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
           },
           "SandboxBackend": {
             "description": "The sandbox that confines a launched process.",
@@ -15434,12 +16469,100 @@
             ],
             "type": "string"
           },
+          "RouteStop": {
+            "description": "One stop of a route: a step, or the steps that wait on the same undecided one.",
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/RouteStopKind"
+              },
+              "label": {
+                "description": "The words at the stop: `fix`, `depth: Thorough`, `steps depend on depth`.",
+                "type": "string"
+              },
+              "mark": {
+                "$ref": "#/$defs/RouteStopMark"
+              },
+              "runners": {
+                "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "label",
+              "mark"
+            ],
+            "type": "object"
+          },
+          "RouteStopKind": {
+            "description": "What a stop is, for the sign a screen draws beside its label.",
+            "oneOf": [
+              {
+                "enum": [
+                  "agent",
+                  "command",
+                  "gate",
+                  "pull_request",
+                  "call"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "undecided",
+                "description": "Steps that run or not depending on what an earlier step decides.",
+                "type": "string"
+              }
+            ]
+          },
+          "RouteStopMark": {
+            "description": "Where a run is with a stop.",
+            "oneOf": [
+              {
+                "enum": [
+                  "running",
+                  "done",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "ahead",
+                "description": "Runs, or may run, with nobody asked.",
+                "type": "string"
+              },
+              {
+                "const": "asks",
+                "description": "A gate that stops the run for a person.",
+                "type": "string"
+              },
+              {
+                "const": "answered",
+                "description": "A gate whose answer is known before the run reaches it.",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Waits for a person now.",
+                "type": "string"
+              }
+            ]
+          },
           "RouteView": {
             "description": "Derived walk graph of a run so interfaces render maps without evaluating expressions.",
             "properties": {
               "nodes": {
                 "items": {
                   "$ref": "#/$defs/NodeRouteView"
+                },
+                "type": "array"
+              },
+              "stops": {
+                "description": "The route as a person follows it, from [`yunta_domain::outline`].",
+                "items": {
+                  "$ref": "#/$defs/RouteStop"
                 },
                 "type": "array"
               }
@@ -15575,6 +16698,10 @@
               "changed_paths"
             ],
             "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
           },
           "SandboxBackend": {
             "description": "The sandbox that confines a launched process.",
@@ -28662,12 +29789,100 @@
             ],
             "type": "string"
           },
+          "RouteStop": {
+            "description": "One stop of a route: a step, or the steps that wait on the same undecided one.",
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/RouteStopKind"
+              },
+              "label": {
+                "description": "The words at the stop: `fix`, `depth: Thorough`, `steps depend on depth`.",
+                "type": "string"
+              },
+              "mark": {
+                "$ref": "#/$defs/RouteStopMark"
+              },
+              "runners": {
+                "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "label",
+              "mark"
+            ],
+            "type": "object"
+          },
+          "RouteStopKind": {
+            "description": "What a stop is, for the sign a screen draws beside its label.",
+            "oneOf": [
+              {
+                "enum": [
+                  "agent",
+                  "command",
+                  "gate",
+                  "pull_request",
+                  "call"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "undecided",
+                "description": "Steps that run or not depending on what an earlier step decides.",
+                "type": "string"
+              }
+            ]
+          },
+          "RouteStopMark": {
+            "description": "Where a run is with a stop.",
+            "oneOf": [
+              {
+                "enum": [
+                  "running",
+                  "done",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "ahead",
+                "description": "Runs, or may run, with nobody asked.",
+                "type": "string"
+              },
+              {
+                "const": "asks",
+                "description": "A gate that stops the run for a person.",
+                "type": "string"
+              },
+              {
+                "const": "answered",
+                "description": "A gate whose answer is known before the run reaches it.",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Waits for a person now.",
+                "type": "string"
+              }
+            ]
+          },
           "RouteView": {
             "description": "Derived walk graph of a run so interfaces render maps without evaluating expressions.",
             "properties": {
               "nodes": {
                 "items": {
                   "$ref": "#/$defs/NodeRouteView"
+                },
+                "type": "array"
+              },
+              "stops": {
+                "description": "The route as a person follows it, from [`yunta_domain::outline`].",
+                "items": {
+                  "$ref": "#/$defs/RouteStop"
                 },
                 "type": "array"
               }
@@ -54584,12 +55799,100 @@
             ],
             "type": "string"
           },
+          "RouteStop": {
+            "description": "One stop of a route: a step, or the steps that wait on the same undecided one.",
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/RouteStopKind"
+              },
+              "label": {
+                "description": "The words at the stop: `fix`, `depth: Thorough`, `steps depend on depth`.",
+                "type": "string"
+              },
+              "mark": {
+                "$ref": "#/$defs/RouteStopMark"
+              },
+              "runners": {
+                "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "label",
+              "mark"
+            ],
+            "type": "object"
+          },
+          "RouteStopKind": {
+            "description": "What a stop is, for the sign a screen draws beside its label.",
+            "oneOf": [
+              {
+                "enum": [
+                  "agent",
+                  "command",
+                  "gate",
+                  "pull_request",
+                  "call"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "undecided",
+                "description": "Steps that run or not depending on what an earlier step decides.",
+                "type": "string"
+              }
+            ]
+          },
+          "RouteStopMark": {
+            "description": "Where a run is with a stop.",
+            "oneOf": [
+              {
+                "enum": [
+                  "running",
+                  "done",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "ahead",
+                "description": "Runs, or may run, with nobody asked.",
+                "type": "string"
+              },
+              {
+                "const": "asks",
+                "description": "A gate that stops the run for a person.",
+                "type": "string"
+              },
+              {
+                "const": "answered",
+                "description": "A gate whose answer is known before the run reaches it.",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Waits for a person now.",
+                "type": "string"
+              }
+            ]
+          },
           "RouteView": {
             "description": "Derived walk graph of a run so interfaces render maps without evaluating expressions.",
             "properties": {
               "nodes": {
                 "items": {
                   "$ref": "#/$defs/NodeRouteView"
+                },
+                "type": "array"
+              },
+              "stops": {
+                "description": "The route as a person follows it, from [`yunta_domain::outline`].",
+                "items": {
+                  "$ref": "#/$defs/RouteStop"
                 },
                 "type": "array"
               }
@@ -54934,6 +56237,10 @@
               "delivery"
             ],
             "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
           },
           "SandboxBackend": {
             "description": "The sandbox that confines a launched process.",

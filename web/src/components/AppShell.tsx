@@ -24,6 +24,7 @@ import {
 } from "../protocol/queries";
 import { ConfirmModal } from "./ConfirmModal";
 import { MoreMenu, SectionLinks } from "./Navigation";
+import { type ProjectChoices, ProjectChoicesContext } from "./projectChoices";
 import { SessionRequiredScreen } from "./SessionRequiredScreen";
 import { ReadOnlyBanner } from "./StateNotice";
 import { ModalDialog } from "./ui";
@@ -31,11 +32,6 @@ import { ModalDialog } from "./ui";
 const LazyCommandPalette = lazy(async () => {
   const mod = await import("./CommandPalette");
   return { default: mod.CommandPalette };
-});
-
-const LazyStartRunDialog = lazy(async () => {
-  const mod = await import("../features/work/StartRunDialog");
-  return { default: mod.StartRunDialog };
 });
 
 const LazyWorkspacePicker = lazy(async () => {
@@ -46,7 +42,10 @@ const LazyWorkspacePicker = lazy(async () => {
 export function AppShell({ children }: { children: ReactNode }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  // The page on screen. The address changes before it, while the next page loads.
+  const pathname = useRouterState({
+    select: (s) => s.matches.at(-1)?.pathname ?? s.location.pathname,
+  });
   const { connectionState, authError, clearAuthError } = useRealtime();
   const initQuery = useInitialize();
   const daemonStatusQuery = useDaemonStatus(initQuery.isSuccess && !authError);
@@ -89,9 +88,24 @@ export function AppShell({ children }: { children: ReactNode }) {
     if (warning) setPendingProjectSwitch({ next, workspace, message: warning });
     else setActiveProject(next, workspace);
   };
+  const projectChoices: ProjectChoices = {
+    offered: [
+      ...(activeWorkspace ? [] : [null]),
+      ...(activeProject && !projectOptions.includes(activeProject) ? [activeProject] : []),
+      ...projectOptions,
+    ].map((name) => ({
+      name,
+      path: registeredProjects.find(({ id }) => id === (name ?? "default"))?.root ?? null,
+    })),
+    selected: activeProject,
+    select: (project) => selectProject(project, activeWorkspace),
+  };
+  const projectLabel = (project: string | null) => {
+    if (project === null) return "Default project";
+    return unavailable && !projectOptions.includes(project) ? "Unavailable" : project;
+  };
   const { cycleTheme, theme, notificationsEnabled } = useTheme();
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [startRunOpen, setStartRunOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
   const prevMaintenanceReasonRef = useRef<string | null>(maintenanceReason);
@@ -195,6 +209,9 @@ export function AppShell({ children }: { children: ReactNode }) {
   const isDecisionRoute = pathname.includes("/decisions/");
   const isStudioCanvasRoute = pathname.startsWith("/editor/");
   const isFocusRoute = isDecisionRoute || isStudioCanvasRoute;
+  const isNewRunRoute = pathname === "/new";
+  // These pages keep a box at the foot of the window, so they grow to fill it.
+  const fillsWindow = isNewRunRoute || /^\/runs\/[^/]+$/.test(pathname);
 
   const wsTone =
     connectionState === "connected"
@@ -262,13 +279,9 @@ export function AppShell({ children }: { children: ReactNode }) {
               disabled={unavailable}
               className="min-w-0 max-w-20 sm:max-w-36 rounded-sm border border-border-default bg-surface-subtle px-2 py-1 text-caption text-ink-primary truncate cursor-pointer"
             >
-              {!activeWorkspace ? <option value="">Default project</option> : null}
-              {activeProject && !projectOptions.includes(activeProject) ? (
-                <option value={activeProject}>{unavailable ? "Unavailable" : activeProject}</option>
-              ) : null}
-              {projectOptions.map((project) => (
-                <option key={project} value={project}>
-                  {project}
+              {projectChoices.offered.map(({ name }) => (
+                <option key={name} value={name ?? ""}>
+                  {projectLabel(name)}
                 </option>
               ))}
             </select>
@@ -285,16 +298,20 @@ export function AppShell({ children }: { children: ReactNode }) {
           </button>
 
           {mayLaunch && pathname !== "/work" && pathname !== "/editor" && !isFocusRoute ? (
-            <button
-              type="button"
+            <Link
+              to="/new"
               aria-label="New run"
               title="New run"
-              onClick={() => setStartRunOpen(true)}
-              className="inline-flex h-9 min-w-9 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-sm bg-ctrl-primary-bg px-2 sm:px-3 text-label font-semibold text-ctrl-primary-ink hover:bg-ctrl-primary-highlight"
+              aria-current={isNewRunRoute ? "page" : undefined}
+              className={`inline-flex h-9 min-w-9 shrink-0 items-center justify-center gap-2 rounded-sm px-2 sm:px-3 text-label font-semibold ${
+                isNewRunRoute
+                  ? "bg-tone-accent-bg text-tone-accent-fg"
+                  : "bg-ctrl-primary-bg text-ctrl-primary-ink hover:bg-ctrl-primary-highlight"
+              }`}
             >
               <Plus className="size-4" />
               <span className="hidden sm:inline">New run</span>
-            </button>
+            </Link>
           ) : null}
           {!isFocusRoute && (
             <Link
@@ -394,15 +411,17 @@ export function AppShell({ children }: { children: ReactNode }) {
       ) : null}
 
       <div
-        className={`flex-1 min-w-0 ${isFocusRoute ? "" : "pb-[calc(4.5rem+env(safe-area-inset-bottom))] lg:pb-8"}`}
+        className={`flex-1 min-w-0 ${isFocusRoute ? "" : "pb-[calc(4.5rem+env(safe-area-inset-bottom))] lg:pb-8"} ${fillsWindow ? "flex flex-col" : ""} ${isNewRunRoute ? "max-[560px]:pb-0" : ""}`}
       >
-        <SetupReturnTarget.Provider value={setSetupTarget}>{children}</SetupReturnTarget.Provider>
+        <SetupReturnTarget.Provider value={setSetupTarget}>
+          <ProjectChoicesContext value={projectChoices}>{children}</ProjectChoicesContext>
+        </SetupReturnTarget.Provider>
       </div>
 
       {!isFocusRoute ? (
         <nav
           aria-label="Mobile navigation"
-          className="fixed bottom-0 inset-x-0 z-30 grid grid-cols-[1fr_0.95fr_1.35fr_1.15fr_0.9fr] lg:hidden items-center border-t border-border-subtle bg-surface-base px-1 pt-1.5 pb-[max(6px,env(safe-area-inset-bottom))]"
+          className={`fixed bottom-0 inset-x-0 z-30 grid grid-cols-[1fr_0.95fr_1.35fr_1.15fr_0.9fr] lg:hidden items-center border-t border-border-subtle bg-surface-base px-1 pt-1.5 pb-[max(6px,env(safe-area-inset-bottom))] ${isNewRunRoute ? "max-[560px]:hidden" : ""}`}
         >
           <SectionLinks mobile count={waitingDecisionCount} />
           <MoreMenu mobile onShortcuts={() => setShortcutsOpen(true)} />
@@ -421,14 +440,8 @@ export function AppShell({ children }: { children: ReactNode }) {
             open={paletteOpen}
             onOpenChange={setPaletteOpen}
             available={workspaceReady && !unavailable}
-            {...(mayLaunch ? { onOpenStartRun: () => setStartRunOpen(true) } : {})}
+            mayStartRun={mayLaunch}
           />
-        </Suspense>
-      ) : null}
-
-      {startRunOpen ? (
-        <Suspense fallback={null}>
-          <LazyStartRunDialog open={startRunOpen} onOpenChange={setStartRunOpen} />
         </Suspense>
       ) : null}
 

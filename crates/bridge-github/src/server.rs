@@ -1553,7 +1553,7 @@ mod tests {
             base_sha: "abc1234".into(),
             head_commit: "def5678".into(),
             branch: None,
-            route: yunta_protocol::views::RouteView { nodes: Vec::new() },
+            route: yunta_protocol::views::RouteView::default(),
             tasks: Vec::new(),
             decisions: Vec::new(),
             findings: Vec::new(),

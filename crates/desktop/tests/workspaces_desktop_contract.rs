@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use gpui::{AppContext as _, Focusable as _, TestAppContext, VisualTestContext};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
-use yunta_desktop::workspace::{StartField, WorkspaceCreationNotice};
+use yunta_desktop::new_run::StartAccess;
+use yunta_desktop::workspace::WorkspaceCreationNotice;
 use yunta_desktop::workspaces_model::{
     effective_project_access, format_operation_inputs_for_display, runnable_projects,
     AdminEditorMode, AutomationRule, InitiativeEditorDraft, Operation, OperationContract,
@@ -43,67 +44,6 @@ use yunta_protocol::views::{
     DaemonStatusView, DecisionMenuEntry, DecisionSummaryView, DecisionView, MigrationPlanView,
     Page, PreflightReport, RouteView, RunTargetView, RunView, UsageView,
 };
-
-/// Switching projects or workspaces must never send another destination's request or inputs.
-/// Reached by: `crates/desktop/src/workspace.rs`, `crates/desktop/src/connection.rs`
-#[test]
-fn start_drafts_follow_the_workspace_and_project_even_for_the_same_workflow() {
-    let daemon = DaemonOption {
-        id: "local:/tmp/yunta-drafts.sock".into(),
-        label: "local".into(),
-        is_remote: false,
-        is_preview: false,
-    };
-    let mut store = DesktopStore::new(
-        daemon.clone(),
-        vec![daemon],
-        PersistedWorkspaceGeometry::default(),
-        None,
-    );
-    for id in ["payments", "support"] {
-        store.workspace_picker.items.push(Workspace {
-            id: id.into(),
-            projects: vec!["api".into(), "docs".into()],
-            project_access: Some(BTreeMap::from([
-                ("api".into(), Access::Run),
-                ("docs".into(), Access::Run),
-            ])),
-            ..Default::default()
-        });
-    }
-    for (workspace, project, ticket) in [
-        ("payments", "api", "PAY-1"),
-        ("payments", "docs", "PAY-2"),
-        ("support", "api", "SUP-1"),
-    ] {
-        assert!(store.select_workspace(Some(workspace.into()), Some(project.into())));
-        assert!(store.start_draft().request.is_empty());
-        assert!(store.start_draft().inputs.is_empty());
-        assert!(store.start_draft().runners.is_empty());
-        store
-            .start_draft_mut()
-            .runners
-            .entry("ship".into())
-            .or_default()
-            .insert(
-                "review".into(),
-                yunta_domain::id::RunnerName::parse("backup").unwrap(),
-            );
-        store.start_draft_mut().workflow = "ship".into();
-        store.type_start_text("ship", &StartField::Request, format!("Ship {ticket}"));
-        store.type_start_text("ship", &StartField::Input("ticket".into()), ticket.into());
-    }
-    assert!(store.select_workspace(Some("payments".into()), Some("api".into())));
-    assert!(store.start_preflight.is_none());
-    assert_eq!(store.effective_start_workflow(), "ship");
-    let run = store.start_run_request_for("ship");
-    assert_eq!(run.workspace.as_deref(), Some("payments"));
-    assert_eq!(run.project.as_deref(), Some("api"));
-    assert_eq!(run.request.as_deref(), Some("Ship PAY-1"));
-    assert_eq!(run.inputs["ticket"], "PAY-1");
-    assert_eq!(run.runners["review"].as_str(), "backup");
-    assert!(store.start_run_request_for("another").runners.is_empty());
-}
 
 /// Changing project preserves a dirty layer and prevents an old read from
 /// overwriting the editor, even if the user returns to the same project.
@@ -1010,10 +950,10 @@ fn server_projections_enforce_delegated_admin_org_owner_and_empty_project_access
             .workspace_admin
             .can_manage_workspace(&other, s.connected_role, false));
 
-        // Selecting `delegated` / `api` in Start Run picker MUST NOT allow starting a run!
+        // Selecting `delegated` / `api` never lets this person start a run.
         assert!(s.select_workspace(Some("delegated".into()), Some("api".into())));
-        assert!(!s.workspace_picker.allows_run());
-        assert!(!s.can_start_run());
+        assert!(matches!(s.start_access(), StartAccess::Refused(_)));
+        assert!(!s.can_open_new_run());
 
         // Attempting to tamper with `name` in JSON mode is blocked locally before RPC.
         let ep = s.workspace_admin.allocate_draft_epoch();
@@ -1063,7 +1003,9 @@ fn server_projections_enforce_delegated_admin_org_owner_and_empty_project_access
         assert!(!s
             .workspace_admin
             .can_edit_organization_projects(role, false));
-        assert!(!s.workspace_admin.can_create_unbound_workspace(role, false));
+        assert!(!s
+            .workspace_admin
+            .can_create_workspace_in_org(None, role, false));
         assert!(s
             .workspace_admin
             .can_create_workspace_in_org(Some("acme"), role, false));
@@ -1106,7 +1048,7 @@ fn server_projections_enforce_delegated_admin_org_owner_and_empty_project_access
             "org owner with empty project_access must not infer run authority"
         );
         assert!(s.select_workspace(Some("acme-ws".into()), Some("api".into())));
-        assert!(!s.workspace_picker.allows_run());
+        assert!(matches!(s.start_access(), StartAccess::Refused(_)));
 
         // Attempting to alter `acme` projects is blocked locally before RPC.
         let ep = s.workspace_admin.allocate_draft_epoch();
@@ -1578,6 +1520,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
                         Ok(serde_json::to_value(item).unwrap())
                     }
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        outline: Default::default(),
                         execution: Default::default(),
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: Some(RunTargetView {
@@ -1603,7 +1546,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
                             .as_str()
                             .unwrap_or("vault-rotate")
                             .to_string(),
-                        base_sha: "abc1234".into(),
+                        base_sha: Some("abc1234".into()),
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,
@@ -2992,6 +2935,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                         }
                     }
                     Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        outline: Default::default(),
                         execution: Default::default(),
                         mode: yunta_protocol::methods::PreflightMode::Readiness,
                         target: Some(RunTargetView {
@@ -3011,7 +2955,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                             rejected_paths: Vec::new(),
                         }),
                         workflow: "vault-rotate".into(),
-                        base_sha: "abc1234".into(),
+                        base_sha: Some("abc1234".into()),
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,

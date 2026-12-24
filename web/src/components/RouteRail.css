@@ -1,0 +1,80 @@
+.route-rail {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 13px;
+  line-height: 22px;
+  color: var(--s-ink-muted);
+  view-transition-name: yunta-rail;
+}
+.route-rail li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.route-rail li:not(:last-child)::after {
+  content: "";
+  width: 14px;
+  height: 1px;
+  margin-left: 2px;
+  background: var(--s-border-default);
+}
+.route-rail svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+.route-rail [data-mark="asks"] {
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.route-rail :is([data-mark="answered"], [data-mark="running"]) {
+  font-weight: 600;
+  color: var(--s-tone-accent-fg);
+}
+.route-rail [data-mark="waiting"] {
+  font-weight: 600;
+  color: var(--s-tone-warning-fg);
+}
+.route-rail [data-mark="done"] {
+  color: var(--s-tone-success-fg);
+}
+.route-rail [data-mark="failed"] {
+  font-weight: 600;
+  color: var(--s-tone-danger-fg);
+}
+.route-rail [data-kind="undecided"] > span:first-child {
+  padding: 0 8px;
+  border: 1px dashed var(--s-border-default);
+  border-radius: var(--s-radius-sm);
+  line-height: 20px;
+}
+
+@media (width < 560px) {
+  .route-rail {
+    flex-wrap: nowrap;
+    margin-right: -16px;
+    padding-right: 24px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    mask-image: linear-gradient(90deg, #000 calc(100% - 28px), transparent);
+  }
+}
+
+::view-transition-group(yunta-rail) {
+  animation-duration: 320ms;
+  animation-timing-function: var(--s-ease-standard);
+}
+::view-transition-old(yunta-rail),
+::view-transition-new(yunta-rail) {
+  height: 100%;
+  object-fit: none;
+  object-position: 0 0;
+  overflow: clip;
+}

@@ -275,7 +275,7 @@ impl Desk<'_> {
         }
         let manage = !s.workspace_picker.items.is_empty() || s.workspace_picker.can_manage;
         let connect = local && !s.is_read_only();
-        if connect || manage || s.can_open_start_form() {
+        if connect || manage || s.can_open_new_run() {
             let project = self.store.clone();
             let links = div()
                 .flex()
@@ -292,17 +292,17 @@ impl Desk<'_> {
                             }),
                     )
                 })
-                .when(s.can_open_start_form(), |row| {
+                .when(s.can_open_new_run(), |row| {
                     row.child(
                         self.link(
                             "inbox-new-run",
-                            if s.start_correction.is_some() {
+                            if s.corrected_run().is_some() {
                                 "Continue correction"
                             } else {
                                 "New run"
                             },
                         )
-                        .on_click(self.open_section(FactorySection::StartRun)),
+                        .on_click(self.open_section(FactorySection::NewRun)),
                     )
                 })
                 .when(manage, |row| {
@@ -828,10 +828,10 @@ pub(crate) fn render(
                 .child("Desktop alerts unavailable. You can still review every item here."),
         );
     }
-    if s.start_correction.is_some() {
+    if s.corrected_run().is_some() {
         page = page.child(
             desk.link("resume-correction", "Continue correction")
-                .on_click(desk.open_section(FactorySection::StartRun)),
+                .on_click(desk.open_section(FactorySection::NewRun)),
         );
     }
     let mut main = column(t, if compact { 10. } else { 15. }).when(!compact, |col| col.flex_1());

@@ -255,7 +255,7 @@ fn single_local_daemon_routes_multi_repo_cli_commands_and_guards_home_and_root()
         .unwrap()
         .display()
         .to_string();
-    assert_eq!(extra_json["detail"].as_str(), Some(expected_extra.as_str()));
+    assert_eq!(extra_json["path"].as_str(), Some(expected_extra.as_str()));
 
     // 7. `yunta init` from `$HOME` (no `.git`) and `/` MUST fail closed with `unsafe_project_root`
     //    and write ZERO project config files!

@@ -26,10 +26,10 @@ pub enum ProjectAction {
         /// Project identifier.
         name: String,
     },
-    /// Show details of a registered project.
+    /// Show a project and what its runs can start from.
     #[command(visible_alias = "get")]
     Show {
-        /// Project identifier (defaults to `default`).
+        /// Project identifier (defaults to the project of the current directory).
         name: Option<String>,
     },
 }

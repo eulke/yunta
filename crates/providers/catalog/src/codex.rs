@@ -9,6 +9,7 @@ const ID: &str = "codex";
 
 pub(super) const PROFILE: CliProfile = CliProfile {
     id: ID,
+    name: "Codex",
     binary: ID,
     args: &[],
     kind: ProviderKind::Codex,
@@ -65,7 +66,6 @@ pub(super) const PROFILE: CliProfile = CliProfile {
     // (`model_providers.<id>.auth.command`) runs as a program, not a shell script, so no helper is
     // named.
     managed: Some(ManagedSettings {
-        applied_by: "Codex",
         macos: Some(ManagedFiles { file: "/etc/codex/managed_config.toml", drop_in_dir: None }),
         linux: Some(ManagedFiles { file: "/etc/codex/managed_config.toml", drop_in_dir: None }),
         format: ManagedFormat::Toml,

@@ -12,7 +12,7 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::views::{
     ConfigSourceView, DaemonStatusView, DecisionSummaryView, MigrationPlanView,
-    ModelDiscoverySource, NodeRouteView, ProjectInitView, ProviderModelCatalogView,
+    ModelDiscoverySource, NodeRouteView, ProjectInitView, ProjectView, ProviderModelCatalogView,
     ProviderStatusView, RunView, WorkflowCheckView,
 };
 
@@ -46,6 +46,46 @@ pub fn render_project_list(items: &[String]) -> Document {
         vec![col_left("Project"), col_left("Path")],
         rows,
     ))
+}
+
+/// Newest branches `yunta project show` names: enough to recognize what is in progress on one
+/// line; the rest are counted.
+const PROJECT_BRANCHES_SHOWN: usize = 5;
+
+/// Renders `project.get` (`yunta project show`): the project and what a run can start from.
+#[must_use]
+pub fn render_project(project: &ProjectView) -> Document {
+    let mut rows = Vec::new();
+    if let Some(path) = &project.path {
+        rows.push(kv_code("path", path));
+    }
+    if !project.has_config {
+        let how = RichText::plain("none yet, run ").push_code("yunta init");
+        rows.push(KeyValueRow::new("config", how));
+    }
+    rows.push(kv_code("runs start from", &project.base));
+    rows.push(match &project.checked_out {
+        Some(branch) => kv_code("checked out", branch),
+        None => kv("checked out", "no branch"),
+    });
+    if !project.branches.is_empty() {
+        let shown: Vec<&str> = project
+            .branches
+            .iter()
+            .map(String::as_str)
+            .take(PROJECT_BRANCHES_SHOWN)
+            .collect();
+        let more = match project.branches.len() - shown.len() {
+            0 => String::new(),
+            hidden => format!(" and {hidden} more"),
+        };
+        rows.push(kv("branches", format!("{}{more}", shown.join(", "))));
+    }
+    rows.push(kv(
+        "uncommitted files",
+        project.uncommitted_files.to_string(),
+    ));
+    titled_doc(&project.name).with(kv_block(rows))
 }
 
 /// Renders `workflow.save` result (`yunta new`).

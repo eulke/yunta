@@ -6,6 +6,7 @@ const ID: &str = "antigravity";
 
 pub(super) const PROFILE: CliProfile = CliProfile {
     id: ID,
+    name: "Antigravity",
     binary: "agy",
     args: &["acp"],
     kind: ProviderKind::Acp,

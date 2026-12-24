@@ -8,9 +8,11 @@ inputs:
   guard-baseline-sha:
     type: text
     required: true
+    description: Commit the guard compares against
   branch-name:
     type: text
     required: true
+    description: Branch to repair
 nodes:
   diagnose:
     kind: agent

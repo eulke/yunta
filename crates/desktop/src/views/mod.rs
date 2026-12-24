@@ -1,5 +1,5 @@
-//! Focused native GPUI workstation views: IME text input, virtualized agent
-//! voice stream and steer composer, Raycast-style `Cmd+K` continuity switcher,
+//! Focused native GPUI workstation views: IME text input, the New run screen,
+//! virtualized agent voice stream and the box to write to it, Raycast-style `Cmd+K` switcher,
 //! Layer 2 confirmation sheet, 7-place `tree-sitter` Plan Review & Split/Unified
 //! Diff desk, 120fps Workflow DAG Canvas, and on-demand control-plane views.
 
@@ -11,15 +11,22 @@ use surco_tokens::{RadiusStep, Space, TypeRole};
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::workspaces_model::format_operation_inputs_for_display;
 
+pub(crate) mod arrival;
 pub mod canvas;
 pub(crate) mod components;
 pub mod confirmation;
 pub mod diff_and_plan;
 pub mod factory_views;
 pub mod inbox;
+pub mod new_run;
 pub mod palette;
+pub(crate) mod picker;
+pub(crate) mod project_setup;
+pub(crate) mod route_rail;
 pub mod session_view;
+pub mod talk;
 pub mod text_input;
+pub(crate) mod writing_box;
 
 pub(crate) fn render_operation_inputs_card(
     id_prefix: &str,

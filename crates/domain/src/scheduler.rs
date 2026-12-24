@@ -7,12 +7,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::check::CheckedWorkflow;
-use crate::document::DocumentKind;
+use crate::document::{DocumentKind, FindingSeverity};
 use crate::event::{
     Actor, CapKind, DeadlineKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event,
     EventBody, Failure, RunOutcome, RunStatus,
 };
-use crate::expr::{eval_expr, eval_fits, ExprError, ExprValue, FitsOutcome, MapValueEnv};
+use crate::expr::{
+    eval_expr, eval_fits, ExprError, ExprValue, FitsOutcome, MapValueEnv, RefPath, ValueEnv,
+};
 use crate::fold::RunState;
 use crate::grant::GrantProposal;
 use crate::id::{
@@ -670,10 +672,7 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
                                 let auto_by_fit = !state.has_changes()
                                     && !plan.ignore_given_gates
                                     && g.approvers.is_empty()
-                                    && g.ask != Some(crate::config::AskPolicy::Always)
-                                    && plan.workflow.defaults.ask
-                                        != Some(crate::config::AskPolicy::Always)
-                                    && state.config.default_ask != crate::config::AskPolicy::Always;
+                                    && !asks_always(g, state, plan);
                                 let mut reopen_menu = Vec::with_capacity(g.options.len());
                                 for (idx, opt_item) in g.options.iter().enumerate() {
                                     let is_earlier = idx < pos;
@@ -1214,6 +1213,69 @@ fn resolve_walk_with_paths(
     plan: &CheckedWorkflow,
     paths: &BTreeSet<String>,
 ) -> Walk {
+    resolve_conditions(
+        plan,
+        known_values(state, plan, paths),
+        |_, node, env| when_matches(node, env),
+        |nid, node| is_recommender_skipped(nid, node, state, plan),
+    )
+}
+
+/// The walk of the run with each gate it has not answered yet taken as answered by the start,
+/// where that answer settles the gate. A condition the run's own work turned false leaves no step
+/// out: one that ran stays, and one that did not is unresolved until the run ends. Not
+/// [`resolve_walk`], which schedules: there an answer counts once the run reaches its gate, and a
+/// condition is what it is now.
+pub(crate) fn foreseen_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
+    let mut env = known_values(state, plan, &state.changed_paths);
+    for (id, node) in &plan.workflow.nodes {
+        let NodeKind::Gate(gate) = &node.kind else {
+            continue;
+        };
+        if let Some(answer) = standing_given_answer(id, gate, state, plan) {
+            env.values
+                .entry(format!("gates.{id}"))
+                .or_insert_with(|| ExprValue::Text(answer.id.to_string()));
+        }
+    }
+    let has_run = |id: &NodeId| {
+        let visit = state.nodes.get(&NodePath::from_node(id));
+        visit.is_some_and(|visit| visit.last_finished_visit.is_some())
+    };
+    resolve_conditions(
+        plan,
+        env,
+        |id, node, env| match when_matches(node, env) {
+            Some(false) => match when_matches(node, &BeforeTheWork(env)) {
+                None if has_run(id) => Some(true),
+                None if state.status.is_final() => Some(false),
+                foreseen => foreseen,
+            },
+            now => now,
+        },
+        |nid, node| is_recommender_skipped(nid, node, state, plan),
+    )
+}
+
+/// The values of a run whose own work says nothing yet: neither the paths it changed nor the
+/// findings it has open.
+struct BeforeTheWork<'a>(&'a MapValueEnv);
+
+impl ValueEnv for BeforeTheWork<'_> {
+    fn get_ref(&self, path: &RefPath) -> Option<ExprValue> {
+        let the_paths_it_changed = path.root == "run" && path.segments == ["changed"];
+        (!the_paths_it_changed)
+            .then(|| self.0.get_ref(path))
+            .flatten()
+    }
+
+    fn open_findings(&self, _: FindingSeverity) -> Option<i64> {
+        None
+    }
+}
+
+/// Every value a condition of the run can read: its inputs, its answers, what its nodes gave.
+fn known_values(state: &RunState, plan: &CheckedWorkflow, paths: &BTreeSet<String>) -> MapValueEnv {
     let mut env = input_env(&state.inputs, plan);
     env.values.insert(
         "run.changed".to_string(),
@@ -1331,16 +1393,15 @@ fn resolve_walk_with_paths(
         }
     }
     env.findings = state.open_findings.values().copied().collect();
-
-    resolve_conditions(plan, env, |nid, node| {
-        is_recommender_skipped(nid, node, state, plan)
-    })
+    env
 }
 
 /// Evaluate one concrete set of facts, keeping pending and excluded branches distinct.
+/// `condition` says whether the `when` of a node holds, [`when_matches`] for the facts as they are.
 pub(crate) fn resolve_conditions(
     plan: &CheckedWorkflow,
     mut env: MapValueEnv,
+    condition: impl Fn(&NodeId, &crate::workflow::Node, &MapValueEnv) -> Option<bool>,
     skip_advice: impl Fn(&NodeId, &crate::workflow::Node) -> bool,
 ) -> Walk {
     // Mark outputs of nodes definitively excluded by `when == false` (or a required read of a
@@ -1359,7 +1420,7 @@ pub(crate) fn resolve_conditions(
             excluded.insert(nid.clone());
             continue;
         }
-        let condition = when_matches(node, &env);
+        let condition = condition(nid, node, &env);
         let mut required = plan
             .forward_deps
             .get(nid)
@@ -1612,7 +1673,7 @@ fn output_value(kind: Option<OutputType>, val: &serde_json::Value) -> Option<Exp
 }
 
 /// Only a false condition or an absent branch operand settles a skip.
-fn when_matches(node: &crate::workflow::Node, env: &MapValueEnv) -> Option<bool> {
+pub(crate) fn when_matches(node: &crate::workflow::Node, env: &dyn ValueEnv) -> Option<bool> {
     let Some((_, expr, _)) = &node.common.when else {
         return Some(true);
     };
@@ -1723,13 +1784,13 @@ pub(crate) fn can_skip_advice(
 
 /// Nodes blocked by unfinished work have no entry. Skipped nodes carry the
 /// latest active predecessor finish so a later visit also invalidates the join.
-enum Visit {
+pub(crate) enum Visit {
     Ready,
     Current(u64),
     Skipped(u64),
 }
 
-fn walk_progress(
+pub(crate) fn walk_progress(
     state: &RunState,
     plan: &CheckedWorkflow,
     active_walk: &BTreeSet<NodeId>,
@@ -1800,6 +1861,96 @@ fn guard_failure(path: NodePath, visit: u32, detail: String) -> Step {
         failure: Failure::Guards { red: vec![detail] },
         menu: vec![stop],
     }
+}
+
+/// Whether the gate stops for a person whatever was answered or recommended before.
+pub(crate) fn asks_always(
+    gate: &crate::workflow::GateNode,
+    state: &RunState,
+    plan: &CheckedWorkflow,
+) -> bool {
+    use crate::config::AskPolicy;
+    gate.ask == Some(AskPolicy::Always)
+        || plan.workflow.defaults.ask == Some(AskPolicy::Always)
+        || state.config.default_ask == AskPolicy::Always
+}
+
+/// The answer the start gave to the gate, when the plan takes answers from a start.
+fn given_answer<'a>(
+    gate: &NodeId,
+    state: &'a RunState,
+    plan: &CheckedWorkflow,
+) -> Option<&'a OptionId> {
+    if plan.ignore_given_gates {
+        return None;
+    }
+    state.given_gates.get(&GateId::parse(gate.as_str()).ok()?)
+}
+
+/// Why a person answers the gate although `option` came from the start or from an agent, in the
+/// words the log records; `None` when `option` settles it. `menu` is what the gate offers.
+fn why_a_person_answers(
+    nid: &NodeId,
+    gate: &crate::workflow::GateNode,
+    option: &OptionId,
+    menu: &[DecisionOption],
+    state: &RunState,
+    plan: &CheckedWorkflow,
+) -> Option<String> {
+    if !gate.approvers.is_empty() {
+        return Some(format!(
+            "auto option `{option}` discarded because gate `{nid}` requires authorized approver confirmation"
+        ));
+    }
+    if asks_always(gate, state, plan) {
+        return Some(format!(
+            "auto option `{option}` discarded because `ask: always` requires person confirmation"
+        ));
+    }
+    if gate.shows.iter().any(|r| r.kind == ReadKind::Findings) && !state.open_findings.is_empty() {
+        return Some(format!(
+            "auto option `{option}` discarded because open findings require person confirmation"
+        ));
+    }
+    let Some(entry) = menu.iter().find(|m| m.id == *option) else {
+        return Some(format!("auto option `{option}` is not in gate menu"));
+    };
+    if !entry.offered {
+        return Some(format!(
+            "auto option `{option}` withheld: {}",
+            entry.withheld_reason.as_deref().unwrap_or("not offered")
+        ));
+    }
+    entry
+        .to
+        .is_some()
+        .then(|| format!("auto option `{option}` routes backward and requires person confirmation"))
+}
+
+/// The option the start gave to the gate, when it settles the gate with what the run knows so
+/// far. A gate the run has not reached withholds nothing yet, so every option counts as offered.
+pub(crate) fn standing_given_answer<'a>(
+    nid: &NodeId,
+    gate: &'a crate::workflow::GateNode,
+    state: &RunState,
+    plan: &CheckedWorkflow,
+) -> Option<&'a crate::workflow::GateOption> {
+    let given = given_answer(nid, state, plan)?;
+    let menu: Vec<DecisionOption> = gate
+        .options
+        .iter()
+        .map(|option| DecisionOption {
+            id: option.id.clone(),
+            label: option.label.clone(),
+            offered: true,
+            withheld_reason: None,
+            to: option.to.as_ref().map(|(_, to)| NodePath::from_node(to)),
+        })
+        .collect();
+    if why_a_person_answers(nid, gate, given, &menu, state, plan).is_some() {
+        return None;
+    }
+    gate.options.iter().find(|option| option.id == *given)
 }
 
 fn step_for_node(
@@ -1880,61 +2031,24 @@ fn step_for_node(
                 return guard_failure(path, visit, detail);
             }
 
-            let ask_always = g.ask == Some(crate::config::AskPolicy::Always)
-                || plan.workflow.defaults.ask == Some(crate::config::AskPolicy::Always)
-                || state.config.default_ask == crate::config::AskPolicy::Always;
-            let has_approvers = !g.approvers.is_empty();
-            let settles_findings = g.shows.iter().any(|r| r.kind == ReadKind::Findings)
-                && !state.open_findings.is_empty();
-
-            let candidate = if plan.ignore_given_gates {
-                None
-            } else {
-                GateId::parse(nid.as_str())
-                    .ok()
-                    .and_then(|gid| state.given_gates.get(&gid))
-                    .map(|given| (given.clone(), DecisionResolutionHow::Start))
-            }
-            .or_else(|| {
-                g.recommended_by.as_ref().and_then(|(_, rec_nid)| {
-                    if !is_up_to_date(rec_nid, state, plan, active_walk) {
-                        return None;
-                    }
-                    extract_recommended_option(state, rec_nid, nid.as_str())
-                        .map(|opt| (opt, DecisionResolutionHow::Recommendation))
-                })
-            });
+            let candidate = given_answer(nid, state, plan)
+                .map(|given| (given.clone(), DecisionResolutionHow::Start))
+                .or_else(|| {
+                    g.recommended_by.as_ref().and_then(|(_, rec_nid)| {
+                        if !is_up_to_date(rec_nid, state, plan, active_walk) {
+                            return None;
+                        }
+                        extract_recommended_option(state, rec_nid, nid.as_str())
+                            .map(|opt| (opt, DecisionResolutionHow::Recommendation))
+                    })
+                });
 
             let mut auto_answer = None;
             let mut discarded_auto = None;
-            if let Some((cand_opt, how)) = candidate {
-                if has_approvers {
-                    discarded_auto = Some(format!(
-                        "auto option `{cand_opt}` discarded because gate `{nid}` requires authorized approver confirmation"
-                    ));
-                } else if ask_always {
-                    discarded_auto = Some(format!(
-                        "auto option `{cand_opt}` discarded because `ask: always` requires person confirmation"
-                    ));
-                } else if settles_findings {
-                    discarded_auto = Some(format!(
-                        "auto option `{cand_opt}` discarded because open findings require person confirmation"
-                    ));
-                } else if let Some(entry) = menu.iter().find(|m| m.id == cand_opt) {
-                    if !entry.offered {
-                        discarded_auto = Some(format!(
-                            "auto option `{cand_opt}` withheld: {}",
-                            entry.withheld_reason.as_deref().unwrap_or("not offered")
-                        ));
-                    } else if entry.to.is_some() {
-                        discarded_auto = Some(format!(
-                            "auto option `{cand_opt}` routes backward and requires person confirmation"
-                        ));
-                    } else {
-                        auto_answer = Some((cand_opt, how));
-                    }
-                } else {
-                    discarded_auto = Some(format!("auto option `{cand_opt}` is not in gate menu"));
+            if let Some((option, how)) = candidate {
+                match why_a_person_answers(nid, g, &option, &menu, state, plan) {
+                    None => auto_answer = Some((option, how)),
+                    reason => discarded_auto = reason,
                 }
             }
 

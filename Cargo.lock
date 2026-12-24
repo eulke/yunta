@@ -7338,6 +7338,7 @@ dependencies = [
  "syn 2.0.119",
  "yunta-domain",
  "yunta-protocol",
+ "yunta-testkit",
 ]
 
 [[package]]
@@ -7494,6 +7495,7 @@ name = "yunta-tui"
 version = "0.2.0"
 dependencies = [
  "futures-util",
+ "getrandom 0.4.4",
  "nix 0.32.0",
  "nucleo-matcher",
  "ratatui",

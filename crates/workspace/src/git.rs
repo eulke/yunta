@@ -21,6 +21,10 @@ const ASKPASS_TOKEN_FILE_MODE: u32 = 0o600;
 #[cfg(unix)]
 const ASKPASS_SCRIPT_MODE: u32 = 0o700;
 
+/// The status `git rev-parse --verify --quiet` exits with for a name that leads to nothing. Every
+/// other failure exits with 128.
+const GIT_UNKNOWN_REVISION_EXIT_CODE: i32 = 1;
+
 use thiserror::Error;
 
 /// Error returned by hermetic git operations or workspace management.
@@ -49,6 +53,8 @@ pub enum WorkspaceError {
     LeaseConflict { tree: PathBuf, holder: String },
     #[error("repository has no commits yet ({0}); create an initial commit (for example `git commit --allow-empty -m \"init\"`) before starting a run")]
     UnbornRepository(String),
+    #[error("`{0}` names no commit of this repository")]
+    UnknownRevision(String),
     #[error("invalid git reference or remote URL: {0}")]
     InvalidInput(String),
     #[error("io error: {0}")]
@@ -313,11 +319,21 @@ impl HermeticGit {
         Ok(GitOutput { stdout, stderr })
     }
 
-    /// Resolves `rev` (for example `"HEAD"`) to a full 40-character commit SHA.
+    /// Resolves `rev` (for example `"HEAD"`) to a full 40-character commit SHA. A name that leads to
+    /// nothing is [`WorkspaceError::UnknownRevision`], and a repository git cannot read stays
+    /// [`WorkspaceError::GitFailed`].
     pub fn rev_parse(&self, repo: &Path, rev: &str) -> Result<String, WorkspaceError> {
         validate_git_rev_arg(rev)?;
-        let out = self.run(repo, &["rev-parse", "--verify", rev])?;
-        Ok(out.stdout.trim().to_string())
+        let out = self.run_with_status(
+            repo,
+            &["rev-parse", "--verify", "--quiet", rev],
+            &RemoteGitAuth::default(),
+            Some(GIT_UNKNOWN_REVISION_EXIT_CODE),
+        )?;
+        match out.stdout.trim() {
+            "" => Err(WorkspaceError::UnknownRevision(rev.to_string())),
+            sha => Ok(sha.to_string()),
+        }
     }
 
     /// Returns the current branch name, or `None` when HEAD is detached.
@@ -858,22 +874,25 @@ impl HermeticGit {
         Ok(())
     }
 
-    /// Lists all local branch names (`refs/heads/*`) sorted lexicographically.
+    /// Lists all local branch names (`refs/heads/*`), the one with the newest commit first and
+    /// those of one commit date by name.
     pub fn list_local_branches(&self, repo: &Path) -> Result<Vec<String>, WorkspaceError> {
         let out = self.run(
             repo,
-            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+            &[
+                "for-each-ref",
+                "--sort=-committerdate",
+                "--format=%(refname:short)",
+                "refs/heads",
+            ],
         )?;
-        let mut branches: Vec<String> = out
+        Ok(out
             .stdout
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
             .map(String::from)
-            .collect();
-        branches.sort();
-        branches.dedup();
-        Ok(branches)
+            .collect())
     }
 
     /// Creates or resets a local branch pointing at `start_point` inside `repo`.

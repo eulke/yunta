@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
+use yunta_domain::config::LoadsPolicy;
 use yunta_domain::event::{
     Actor, DecisionKind, DecisionResolutionHow, Event, EventBody, RunStatus, Surface,
 };
@@ -38,8 +39,8 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::views::{
-    PreflightIssue, PreflightIssueKind, PreflightReport, ProviderStatusView, RunView,
-    WorkflowCheckView,
+    ExecutionRunner, LaunchIssueView, PreflightIssue, PreflightIssueKind, PreflightReport,
+    ProviderStatusView, RunView, WorkflowCheckView,
 };
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
@@ -381,6 +382,197 @@ async fn preview_replaces_an_unavailable_default_for_exactly_one_run() {
     assert!(!next.ok());
 }
 
+/// A gateway that does not answer stops the runners behind it, so the choices say it as they say a
+/// missing CLI: the runner's own provider, by the name of its CLI, of its profile or of one a
+/// person made of that CLI, or one it falls back to. Each says it in the name its own runner gives
+/// the provider, as its start would. It stops them whatever settings a step loads.
+/// One behind no such gateway stays free, and picking it starts the run.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/execution.rs`
+#[tokio::test]
+async fn a_gateway_that_does_not_answer_blocks_the_runners_behind_it() {
+    let fx = launchable_fixture();
+    let more = "  corp: { provider: claude-corp }\n  mine: { provider: claude-mine }\n  backed: { provider: codex, fallback: [corp] }\n  spare: { provider: codex }\n";
+    write(&fx, PROJECT_CONFIG_PATH, &format!("{PROJECT_CONFIG}{more}"));
+    write(&fx, ORG_CONFIG_PATH, &unanswered_gateway("claude-corp"));
+    let mine = "version: 1\nproviders:\n  claude-mine: { cli: claude }\n";
+    write(&fx, "person/config.yaml", mine);
+    let post = "  post:\n    kind: agent\n    runner: spare\n    loads: person\n    after: [work]\n    prompt: Post the summary\n    outputs:\n      summary: text\n";
+    let both = format!("{LAUNCH_WORKFLOW}{post}");
+    write(&fx, "repo/.yunta/workflows/post.yaml", &both);
+    let report = preflight(&fx, &named("post"), PreflightMode::Launch).await;
+    let [issue] = report.issues.as_slice() else {
+        panic!("the gateway alone stops the start: {report:#?}");
+    };
+    let provider = "claude".to_string();
+    assert_eq!(
+        issue.kind,
+        PreflightIssueKind::GatewayUnavailable { provider }
+    );
+    let plan = &report.execution;
+    assert_eq!(
+        plan.steps.iter().map(|step| step.loads).collect::<Vec<_>>(),
+        [LoadsPolicy::Run, LoadsPolicy::Person]
+    );
+    let stops = |choice: &ExecutionRunner| -> Vec<Option<LaunchIssueView>> {
+        let steps = plan.steps.iter();
+        steps
+            .map(|step| choice.cannot_launch_in(step).cloned())
+            .collect()
+    };
+    let stops: Vec<_> = (plan.choices.iter())
+        .map(|choice| (choice.name.as_str(), stops(choice)))
+        .collect();
+    let own = |provider: &str| LaunchIssueView {
+        code: "gateway_unavailable".into(),
+        message: issue.message.replace("claude", provider),
+        fix: issue.fix.replace("claude", provider),
+    };
+    let corp = own("claude-corp");
+    let fallback = LaunchIssueView {
+        code: "fallback_cannot_launch".into(),
+        message: format!("its fallback cannot launch: {}", corp.message),
+        fix: corp.fix.clone(),
+    };
+    let in_each = |stop: Option<LaunchIssueView>| vec![stop; 2];
+    assert_eq!(
+        stops,
+        [
+            ("backed", in_each(Some(fallback))),
+            ("builder", in_each(Some(own("claude")))),
+            ("corp", in_each(Some(corp))),
+            ("mine", in_each(Some(own("claude-mine")))),
+            ("spare", in_each(None))
+        ]
+    );
+    let picked = RunRequest {
+        runners: BTreeMap::from([("work".into(), RunnerName::parse("spare").unwrap())]),
+        ..named("post")
+    };
+    assert!(preflight(&fx, &picked, PreflightMode::Launch).await.ok());
+}
+
+/// One local gateway can serve several providers. When nothing answers there, it stops the runners
+/// of every one of them, and each says it as its own start would be refused: in the name of its
+/// provider, with the URL that provider gives the gateway. One whose gateway answers starts.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/execution.rs`, `crates/engine/src/launch_check.rs`
+#[tokio::test]
+async fn a_silent_gateway_blocks_every_provider_that_dials_it() {
+    let fx = launchable_fixture();
+    let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent = silent_port();
+    bind_runners(
+        &fx,
+        &[
+            ("builder", "claude", "localhost", silent),
+            ("codex", "codex", "127.0.0.1", silent),
+            ("lab", "claude", "127.0.0.1", silent),
+            (
+                "live",
+                "codex",
+                "127.0.0.1",
+                live.local_addr().unwrap().port(),
+            ),
+        ],
+    );
+    let report = preflight(&fx, &named("launch"), PreflightMode::Launch).await;
+    for runner in ["builder", "codex", "lab"] {
+        let refused = refused_on(&fx, runner).await;
+        assert!(refused.is_some(), "{runner} starts");
+        assert_eq!(blocked_at(&report, runner), refused);
+    }
+    assert_eq!(blocked_at(&report, "live"), None);
+    assert_eq!(refused_on(&fx, "live").await, None);
+}
+
+/// `localhost` is two addresses. One step can find that nothing answers at the first and another
+/// step at the second, and then a choice that dials both cannot launch. While only one is known to
+/// be silent the other may answer, so the choice stays free.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/launch_check.rs`
+#[tokio::test]
+async fn a_choice_that_dials_two_addresses_is_blocked_once_both_are_silent() {
+    let fx = launchable_fixture();
+    let silent = silent_port();
+    bind_runners(
+        &fx,
+        &[
+            ("builder", "claude", "127.0.0.1", silent),
+            ("second", "claude", "[::1]", silent),
+            ("both", "codex", "localhost", silent),
+        ],
+    );
+    let post = "  post:\n    kind: agent\n    runner: second\n    after: [work]\n    prompt: Post the summary\n    outputs:\n      summary: text\n";
+    write(
+        &fx,
+        "repo/.yunta/workflows/post.yaml",
+        &format!("{LAUNCH_WORKFLOW}{post}"),
+    );
+    let one = preflight(&fx, &named("launch"), PreflightMode::Launch).await;
+    assert_eq!(blocked_at(&one, "both"), None);
+    let two = preflight(&fx, &named("post"), PreflightMode::Launch).await;
+    let refused = refused_on(&fx, "both").await;
+    assert!(refused.is_some(), "both starts");
+    assert_eq!(blocked_at(&two, "both"), refused);
+}
+
+/// A gateway URL a host file prints is read only for the providers a run uses, and what stops one
+/// of them stops the other names of its profile.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/launch_check.rs`
+#[tokio::test]
+async fn a_silent_gateway_a_host_file_prints_blocks_every_name_of_its_provider() {
+    let fx = launchable_fixture();
+    let printed = fx.tmp.path().join("gateway-url");
+    std::fs::write(&printed, format!("http://127.0.0.1:{}", silent_port())).unwrap();
+    let corp = format!(
+        "version: 1\nproviders:\n  claude-corp:\n    cli: claude\n    gateway:\n      file: \"{}\"\n      access: private\n",
+        printed.display()
+    );
+    write(&fx, ORG_CONFIG_PATH, &corp);
+    let named_so = format!("{PROJECT_CONFIG}  corp: {{ provider: claude-corp }}\n");
+    write(&fx, PROJECT_CONFIG_PATH, &named_so);
+    let report = preflight(&fx, &named("launch"), PreflightMode::Launch).await;
+    let refused = refused_on(&fx, "corp").await;
+    assert!(refused.is_some(), "corp starts");
+    assert_eq!(blocked_at(&report, "corp"), refused);
+}
+
+/// Declares each `(runner, cli, host, port)`: a runner of its own provider, of that CLI, behind a
+/// gateway at that address.
+fn bind_runners(fx: &Fixture, bound: &[(&str, &str, &str, u16)]) {
+    let mut providers = String::from("version: 1\nproviders:\n");
+    let mut runners = String::from("version: 1\nrunners:\n");
+    for (runner, cli, host, port) in bound {
+        providers.push_str(&format!(
+            "  {cli}-{runner}:\n    cli: {cli}\n    gateway:\n      url: \"http://{host}:{port}\"\n      access: private\n"
+        ));
+        runners.push_str(&format!("  {runner}: {{ provider: {cli}-{runner} }}\n"));
+    }
+    write(fx, ORG_CONFIG_PATH, &providers);
+    write(fx, PROJECT_CONFIG_PATH, &runners);
+}
+
+/// What the choice `runner` says against the first step of `report`: a message and its fix.
+fn blocked_at(report: &PreflightReport, runner: &str) -> Option<(String, String)> {
+    let mut choices = report.execution.choices.iter();
+    let choice = choices.find(|choice| choice.name.as_str() == runner);
+    let stop = choice
+        .unwrap()
+        .cannot_launch_in(&report.execution.steps[0])?;
+    Some((stop.message.clone(), stop.fix.clone()))
+}
+
+/// What a start of `launch` with `runner` in its step is refused with, when it is.
+async fn refused_on(fx: &Fixture, runner: &str) -> Option<(String, String)> {
+    let request = RunRequest {
+        runners: BTreeMap::from([("work".into(), RunnerName::parse(runner).unwrap())]),
+        ..named("launch")
+    };
+    let report = preflight(fx, &request, PreflightMode::Launch).await;
+    let mut issues = report.issues.into_iter();
+    let issue = issues.next()?;
+    assert_eq!(issues.next(), None, "the gateway alone stops {runner}");
+    Some((issue.message, issue.fix))
+}
+
 /// Starts `launch` anyway, passes its gate, and returns the issues its launch is refused with,
 /// as the failure decision shows them.
 async fn launch_refusal(engine: &Engine) -> Vec<Said> {
@@ -656,10 +848,11 @@ fn kinds(report: &PreflightReport) -> Vec<&PreflightIssueKind> {
 
 /// `run.start` is refused by the launch report `run.preflight` gives for the same request, and
 /// starts no run: a required input left out, a value of the wrong type, an answer to a gate the
-/// workflow does not have, a provider the machine cannot launch, and a provider and a start the
-/// policy denies. The refusal is `Invalid` when the request is what to change and `Refused`
-/// otherwise. A request the report passes starts, and a start retried under its idempotency key
-/// gets its run back while that run fills `limits.parallel_runs`.
+/// workflow does not have, a branch that is gone, a provider the machine cannot launch, and a
+/// provider and a start the policy denies. The refusal is `Invalid` when the request is what to
+/// change and `Refused` otherwise. A request the report passes starts from the commit the report
+/// names, and a start retried under its idempotency key gets its run back while that run fills
+/// `limits.parallel_runs`.
 ///
 /// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/launch_check.rs`, `crates/protocol/src/views.rs`
 #[tokio::test]
@@ -711,6 +904,19 @@ async fn run_start_is_refused_by_the_launch_report_and_starts_no_run() {
         }]
     );
 
+    let gone = RunRequest {
+        base: Some("gone".into()),
+        ..ship(&[])
+    };
+    let (_, report) = refused_start(&fx, &gone).await;
+    assert_eq!(kinds(&report), vec![&PreflightIssueKind::BaseRefInvalid]);
+    assert_eq!(report.base_sha, None, "a branch that is gone has no commit");
+    let said = &report.issues[0].message;
+    assert!(
+        said.contains("`gone`") && !said.contains("rev-parse"),
+        "a person reads which branch is gone, not what git printed: {said}"
+    );
+
     let not_installed = fixture();
     let (err, report) = refused_start(&not_installed, &ship(&[])).await;
     assert_eq!(err.code, ErrorCode::Refused, "{err:?}");
@@ -718,7 +924,15 @@ async fn run_start_is_refused_by_the_launch_report_and_starts_no_run() {
         kinds(&report),
         vec![&PreflightIssueKind::Provider {
             provider: "claude".into(),
-            issue: "provider_binary_not_found".into()
+            issue: "provider_binary_not_found".into(),
+            binary: Some(
+                not_installed
+                    .tmp
+                    .path()
+                    .join("opt/claude")
+                    .display()
+                    .to_string()
+            ),
         }]
     );
 
@@ -786,6 +1000,7 @@ async fn run_start_is_refused_by_the_launch_report_and_starts_no_run() {
     assert!(passed.ok(), "{passed:#?}");
     let run: RunView =
         serde_json::from_value(call_rpc(&fx.disp, "run.start", json!(first)).await).unwrap();
+    assert_eq!(passed.base_sha.as_deref(), Some(run.base_sha.as_str()));
 
     // The run passes its gate in the log alone, so it counts as running without a session.
     let gate = fx
@@ -1315,6 +1530,7 @@ async fn a_gateway_url_a_host_file_prints_is_checked_against_the_managed_base_ur
     let undeclared = PreflightIssueKind::Provider {
         provider: "claude".into(),
         issue: "machine_base_url_undeclared".into(),
+        binary: None,
     };
     let managed_at_another_origin = |fx: &Fixture| {
         let managed = fx
@@ -1413,6 +1629,7 @@ async fn config_check_reports_a_managed_url_past_the_builtin_gateway_while_a_lay
     let undeclared = PreflightIssueKind::Provider {
         provider: "claude".into(),
         issue: "machine_base_url_undeclared".into(),
+        binary: None,
     };
     async fn config_check(fx: &Fixture) -> WorkflowCheckView {
         serde_json::from_value(call_rpc(&fx.disp, "config.check", json!({})).await).unwrap()
@@ -1704,16 +1921,18 @@ async fn refused_start_audited_under(fx: &Fixture) -> Option<String> {
     start.rule.clone()
 }
 
+/// A loopback port nothing listens on.
+fn silent_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
 /// A `claude` profile in the organization layer whose declared loopback gateway nothing
 /// answers at.
-fn unanswered_gateway() -> String {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+fn unanswered_gateway(provider: &str) -> String {
+    let port = silent_port();
     format!(
-        "version: 1\nproviders:\n  claude:\n    cli: claude\n    gateway:\n      url: \"http://127.0.0.1:{port}\"\n      access: private\n"
+        "version: 1\nproviders:\n  {provider}:\n    cli: claude\n    gateway:\n      url: \"http://127.0.0.1:{port}\"\n      access: private\n"
     )
 }
 
@@ -1772,7 +1991,7 @@ async fn a_configuration_that_loads_is_checked_whatever_else_it_says() {
 
     let dialed = launchable_fixture();
     write(&dialed, PROJECT_CONFIG_PATH, &strict_budget);
-    write(&dialed, ORG_CONFIG_PATH, &unanswered_gateway());
+    write(&dialed, ORG_CONFIG_PATH, &unanswered_gateway("claude"));
     let (_, report) = refused_start(&dialed, &ship(&[])).await;
     assert!(
         kinds(&report)
@@ -1788,7 +2007,7 @@ async fn a_configuration_that_loads_is_checked_whatever_else_it_says() {
     );
 
     let unread = launchable_fixture();
-    write(&unread, ORG_CONFIG_PATH, &unanswered_gateway());
+    write(&unread, ORG_CONFIG_PATH, &unanswered_gateway("claude"));
     write(&unread, "person/config.yaml", "version: 1\nlimits: [\n");
     save_policy(&unread, remote_only).await;
     let (_, report) = refused_start(&unread, &ship(&[])).await;
@@ -2216,6 +2435,7 @@ async fn a_gateway_fault_of_a_runner_only_a_ruled_out_node_names_is_the_provider
     let the_providers = PreflightIssueKind::Provider {
         provider: "claude".into(),
         issue: "unknown_gateway_secret".into(),
+        binary: None,
     };
 
     let ruled_out = named("needs");
@@ -2288,6 +2508,7 @@ async fn a_gateway_fault_a_node_reaches_is_never_the_requests_override() {
     let the_providers = PreflightIssueKind::Provider {
         provider: "claude".into(),
         issue: "unknown_gateway_secret".into(),
+        binary: None,
     };
 
     for unused_default in ["spare", "another"] {

@@ -7,6 +7,7 @@
 //! - `connection`: Shared multi-window daemon client (`Unix` + authenticated `WSS` push) with epoch fencing.
 //! - `geometry`: Atomic persistence for window bounds, dock widths, zoom, theme, and session tabs.
 //! - `inbox` selects actionable decisions and stops, tracks return focus and binds receipt checks to a delivery.
+//! - `new_run`: the New run screens the app holds, one per daemon, workspace and project, and one per correction.
 //! - `preview`: Deterministic offline seeded preview dataset used only with `--preview`.
 //! - `syntax`: Tree-sitter multi-language syntax highlighter and unified/split diff engine mapped to `surco-tokens`.
 //! - `terminal`: Embedded `cfg(unix)` worktree PTY terminal (`portable-pty` + `vt100`) and remote/Windows fallback.
@@ -21,6 +22,7 @@ pub mod actions;
 pub mod connection;
 pub mod geometry;
 pub mod inbox;
+pub mod new_run;
 pub mod preview;
 pub mod syntax;
 pub mod terminal;
@@ -140,6 +142,17 @@ pub fn resolve_launch_project_root(
     (None, true)
 }
 
+/// Stills what moves for its looks alone when the person asked their system for less motion.
+#[cfg(target_os = "macos")]
+fn follow_reduced_motion(cx: &mut GpuiApp) {
+    let system = objc2_app_kit::NSWorkspace::sharedWorkspace();
+    cx.set_reduce_motion(system.accessibilityDisplayShouldReduceMotion());
+}
+
+/// The framework reads no such setting of this system.
+#[cfg(not(target_os = "macos"))]
+fn follow_reduced_motion(_: &mut GpuiApp) {}
+
 /// Launches the native GPUI Yunta desktop workstation.
 pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
     let geometry_path = config
@@ -249,8 +262,14 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
 
         let store_for_win = store.clone();
         let conn_for_win = connection.clone();
+        follow_reduced_motion(cx);
         let open_task = cx.open_window(options, move |window, cx| {
             let main_view = cx.new(|cx| MainWindow::new(store_for_win, conn_for_win, window, cx));
+            main_view.update(cx, |_, cx| {
+                // Whoever changes the setting comes back to the app from the system's own.
+                cx.observe_window_activation(window, |_, _, cx| follow_reduced_motion(cx))
+                    .detach();
+            });
             let focus = main_view.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
             main_view

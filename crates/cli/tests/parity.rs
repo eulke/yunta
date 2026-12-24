@@ -712,16 +712,22 @@ nodes:
         );
 
         // `yunta project add/show/remove` round-trips real arguments.
-        let add =
-            run_cli_with_transport(&argv(&["project", "add", "alpha", "/tmp/alpha"]), &tx).await;
+        let alpha = tmp.path().join("alpha");
+        std::fs::create_dir_all(&alpha).unwrap();
+        let path = alpha.display().to_string();
+        let add = run_cli_with_transport(&argv(&["project", "add", "alpha", &path]), &tx).await;
         assert_eq!(add.exit_code, 0, "project add failed: {}", add.stderr);
         let show = run_cli_with_transport(&argv(&["project", "show", "alpha"]), &tx).await;
         assert_eq!(show.exit_code, 0, "project show failed: {}", show.stderr);
-        assert!(
-            show.stdout.contains("/tmp/alpha"),
-            "show output: {}",
-            show.stdout
-        );
+        for said in [
+            "alpha",
+            "path",
+            "yunta init",
+            "runs start from",
+            "uncommitted files",
+        ] {
+            assert!(show.stdout.contains(said), "show output: {}", show.stdout);
+        }
         let rm = run_cli_with_transport(&argv(&["project", "remove", "alpha"]), &tx).await;
         assert_eq!(rm.exit_code, 0, "project remove failed: {}", rm.stderr);
 

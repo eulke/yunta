@@ -33,7 +33,7 @@ yunta init
 yunta list
 ```
 
-Initialization creates `.yunta/config.yaml` and installs the starter pack (`yunta/fix` and `yunta/review`). If you want to test a local decision without a provider first, follow the [5-minute quickstart](../tutorial.md).
+Initialization creates `.yunta/config.yaml` and installs the starter pack (`yunta/fix` and `yunta/review`). **New run** offers the same in the browser, Desktop and the terminal to an administrator of a repository with nothing set up, and shows the file before it writes it. If you want to test a local decision without a provider first, follow the [5-minute quickstart](../tutorial.md).
 
 ## Connect a provider and a real test
 
@@ -63,9 +63,9 @@ Enter the whole command, including any line breaks. To remove a command, delete 
 
 ### Choose a provider for one run
 
-Open **New run** and select a workflow. Under **Providers & models**, check the selected providers, models, and fallbacks. If a provider is unavailable, choose another configured runner for the editable steps or change individual steps. Steps that require several reviewers keep all their seats. If you need another runner, open **Configure runners**, save it, and return to your draft.
+Open **New run**, pick a workflow and choose the model button under the text. Pick one model for all steps, or one for each step. Steps that require several reviewers keep all their seats. If a provider is unavailable, the screen says so and offers a model that can launch. To add another one, save a runner in Settings and return to your draft.
 
-Check readiness again before you start. Your choices apply to this run only. Reset the choices to use the workflow defaults.
+Your choices apply to this run only. **Workflow default** undoes them.
 
 A setup check can find an installed CLI even when it cannot complete a turn. It cannot confirm provider access or remaining credits. A quota warning means a turn in this project exhausted that provider's quota within the past hour. It clears after a successful turn on that provider, after an hour, or when the daemon restarts. A test turn can cost money. Send one only if you want to test access to the provider. The provider can choose a different model for that test.
 

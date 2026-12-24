@@ -27,9 +27,11 @@ use yunta_domain::document::{
 };
 use yunta_domain::event::{Actor, EventBody, RunStatus, StopReason, Surface};
 use yunta_domain::id::{
-    DecisionId, Digest, NodePath, OptionId, OutputName, RunnerName, SessionId, TaskId, Timestamp,
+    DecisionId, Digest, GateId, NodePath, OptionId, OutputName, RunnerName, SessionId, TaskId,
+    Timestamp,
 };
 use yunta_domain::knowledge::{KnowledgeMode, KnowledgeSourceKind, KnowledgeSourceSpec};
+use yunta_domain::outline::{RouteStopMark, RunOutline};
 use yunta_domain::workflow::OutputType;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_engine::tools::session_handler::{
@@ -8410,20 +8412,17 @@ nodes:
     }
 }
 
-/// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/engine.rs`
-#[tokio::test]
-async fn readiness_preflight_passes_on_all_native_pack_workflows_and_returns_input_metadata() {
+/// A project in `tmp` that has every bundled pack installed and `run_settings` after the pack
+/// fixture's configuration, its sessions answered by the protocol double.
+fn engine_with_bundled_packs(tmp: &TempDir, run_settings: &str) -> Engine {
     use yunta_engine::packs::PackManager;
-    use yunta_protocol::methods::PreflightMode;
-    use yunta_protocol::views::WorkflowInputKind;
 
-    let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(repo.join(".yunta")).unwrap();
     std::fs::write(
         repo.join(".yunta/config.yaml"),
         format!(
-            "{}\nworkspace:\n  test_paths: [\"tests/**\"]\n",
+            "{}\nworkspace:\n  test_paths: [\"tests/**\"]\n{run_settings}",
             include_str!("../../domain/tests/fixtures/pack-config.yaml")
         ),
     )
@@ -8450,6 +8449,17 @@ async fn readiness_preflight_passes_on_all_native_pack_workflows_and_returns_inp
             .install_bundled_pack(slug, false, true, None)
             .unwrap_or_else(|e| panic!("failed to install bundled pack `{slug}`: {e:?}"));
     }
+    engine
+}
+
+/// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn readiness_preflight_passes_on_all_native_pack_workflows_and_returns_input_metadata() {
+    use yunta_protocol::methods::PreflightMode;
+    use yunta_protocol::views::WorkflowInputKind;
+
+    let tmp = TempDir::new().unwrap();
+    let engine = engine_with_bundled_packs(&tmp, "");
 
     let all_native = [
         "yunta/fix",
@@ -8544,6 +8554,126 @@ async fn readiness_preflight_passes_on_all_native_pack_workflows_and_returns_inp
         assert!(req_inp.required);
         assert!(!req_inp.is_request);
     }
+}
+
+/// The preflight says what the run will do with the answers the request gives, and a request that
+/// asks at every gate still reads the decisions it could settle without that. Of a workflow that
+/// cannot start it says nothing.
+///
+/// Reached by: `crates/domain/src/outline.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn the_preflight_says_what_the_run_will_do_with_the_answers_the_request_gives() {
+    let tmp = TempDir::new().unwrap();
+    let engine = engine_with_bundled_packs(&tmp, "project:\n  base: main\n");
+    let outline = |request: &RunRequest| engine.preflight(request).unwrap().outline;
+    let fix = RunRequest {
+        workflow: "yunta/fix".into(),
+        request: Some("Fix the parser".into()),
+        ..RunRequest::default()
+    };
+    let route = |outline: &RunOutline| {
+        outline
+            .stops
+            .iter()
+            .map(|stop| (stop.label.clone(), stop.mark))
+            .collect::<Vec<_>>()
+    };
+    let ahead = |label: &str| (label.to_owned(), RouteStopMark::Ahead);
+
+    let asked = outline(&fix);
+    assert_eq!(
+        asked.summary,
+        "Edits in its own worktree, runs tests and asks you before opening a PR to main."
+    );
+    assert_eq!(
+        route(&asked),
+        vec![
+            ahead("fix"),
+            ahead("tests"),
+            ("ship".into(), RouteStopMark::Asks),
+            ahead("pr"),
+        ]
+    );
+    let offered: Vec<_> = asked
+        .decisions
+        .iter()
+        .map(|decision| {
+            let answers: Vec<_> = decision.answers.iter().map(|a| a.id.as_str()).collect();
+            (
+                decision.gate.as_str(),
+                decision.question.as_str(),
+                answers,
+                decision.recommended,
+            )
+        })
+        .collect();
+    assert_eq!(
+        offered,
+        vec![(
+            "ship",
+            "Ship the verified fix as a pull request?",
+            vec!["ship", "local"],
+            false
+        )]
+    );
+
+    let answered = outline(&RunRequest {
+        gates: BTreeMap::from([(
+            GateId::parse("ship").unwrap(),
+            OptionId::parse("local").unwrap(),
+        )]),
+        ..fix.clone()
+    });
+    assert_eq!(
+        answered.summary,
+        "Edits in its own worktree, runs tests and keeps the result on a local branch."
+    );
+    assert_eq!(
+        route(&answered),
+        vec![
+            ahead("fix"),
+            ahead("tests"),
+            ("ship: Keep on local branch".into(), RouteStopMark::Answered),
+        ]
+    );
+    assert_eq!(answered.decisions, asked.decisions);
+
+    let on = |outline: &RunOutline| {
+        let first = outline.stops.first().unwrap();
+        (first.label.clone(), first.runners.clone())
+    };
+    let runner = |name: &str| RunnerName::parse(name).unwrap();
+    assert_eq!(on(&asked), ("fix".into(), vec![runner("builder")]));
+    let picked = outline(&RunRequest {
+        runners: BTreeMap::from([("fix".into(), runner("reviewer"))]),
+        ..fix.clone()
+    });
+    assert_eq!(on(&picked), ("fix".into(), vec![runner("reviewer")]));
+
+    let every_gate = outline(&RunRequest {
+        ask_always: true,
+        ..fix
+    });
+    assert_eq!(
+        every_gate.summary,
+        "Edits in its own worktree, runs tests and asks you at every gate."
+    );
+    assert_eq!(every_gate.decisions, asked.decisions);
+
+    std::fs::create_dir_all(tmp.path().join("repo/.yunta/workflows")).unwrap();
+    std::fs::write(
+        tmp.path().join("repo/.yunta/workflows/unfinished.yaml"),
+        "version: 1\nnodes:\n  tests: { kind: command, run: test, after: [fix] }\n",
+    )
+    .unwrap();
+    let report = engine
+        .preflight(&RunRequest {
+            workflow: "unfinished".into(),
+            ..RunRequest::default()
+        })
+        .unwrap();
+    assert!(!report.ok(), "{report:#?}");
+    assert_eq!(report.outline, RunOutline::default());
 }
 
 /// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/engine.rs`

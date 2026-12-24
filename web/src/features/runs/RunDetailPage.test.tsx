@@ -11,10 +11,15 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider } from "../../lib/theme";
 import { YuntaRpcError, yuntaClient } from "../../protocol/client";
-import type { DaemonStatusView, InitializeResult, RunView } from "../../protocol/generated";
+import type {
+  DaemonStatusView,
+  InitializeResult,
+  RouteStop,
+  RunView,
+} from "../../protocol/generated";
 import { PROTOCOL_VERSION } from "../../protocol/generated";
 import { RealtimeProvider } from "../../protocol/queries";
-import { RunDetailPage } from "./RunDetailPage";
+import { RunDetailPage, type RunDetailTab } from "./RunDetailPage";
 
 class IdleMockWebSocket {
   static readonly CONNECTING = 0;
@@ -130,50 +135,98 @@ const LOOPBACK_RUN: RunView = {
   },
 };
 
+/** Opens the page of `run`, on `tab` when the address names one. */
+function renderRun(run: RunView, tab?: RunDetailTab, answers: Record<string, () => unknown> = {}) {
+  (globalThis as unknown as { WebSocket: typeof IdleMockWebSocket }).WebSocket = IdleMockWebSocket;
+  vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
+  vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+    if (method === "daemon.status") return READY_STATUS as never;
+    if (method === "run.get") return run as never;
+    if (method === "workflow.graph" && !answers[method]) {
+      return { workflow: run.workflow, nodes: [], edges: [] } as never;
+    }
+    return (answers[method]?.() ?? {}) as never;
+  });
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const rootRoute = createRootRoute({
+    component: () => <RunDetailPage runId={run.id} tab={tab} />,
+  });
+  const decisionRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/runs/$runId/decisions/$decisionId",
+    component: () => null,
+  });
+  const router = createRouter({
+    routeTree: rootRoute.addChildren([decisionRoute]),
+    history: createMemoryHistory({ initialEntries: [`/runs/${run.id}`] }),
+  });
+  render(
+    <ThemeProvider>
+      <QueryClientProvider client={qc}>
+        <RealtimeProvider wsFactory={() => new IdleMockWebSocket() as unknown as WebSocket}>
+          <RouterProvider router={router} />
+        </RealtimeProvider>
+      </QueryClientProvider>
+    </ThemeProvider>,
+  );
+  return router;
+}
+
+/** A run that just started and has no session, on a route with these stops. */
+function justStarted(stops: RouteStop[]): RunView {
+  return {
+    ...LOOPBACK_RUN,
+    status: "running",
+    decisions: [],
+    sessions: [],
+    route: { nodes: [], stops },
+  };
+}
+
+async function openTab(): Promise<string | null> {
+  return (await screen.findByRole("tab", { selected: true })).textContent;
+}
+
+describe("where a run opens", () => {
+  it("waits for the agent of a run that has one", async () => {
+    renderRun(
+      justStarted([
+        { kind: "command", label: "check", mark: "running" },
+        { kind: "agent", label: "sort", mark: "ahead" },
+      ]),
+    );
+    expect(await openTab()).toBe("Live");
+    expect(screen.getByRole("textbox", { name: "Message to agent" })).toBeTruthy();
+  });
+
+  it("shows the steps of a run that has none", async () => {
+    renderRun(
+      justStarted([
+        { kind: "command", label: "check", mark: "running" },
+        { kind: "gate", label: "review", mark: "asks" },
+      ]),
+    );
+    expect(await openTab()).toBe("Steps");
+  });
+
+  it("shows the steps of one that waits for a decision", async () => {
+    renderRun(LOOPBACK_RUN);
+    expect(await openTab()).toBe("Steps");
+  });
+});
+
 describe("RunDetailPage", () => {
   it("opens the active Round 2 decision when clicking a loop-back DAG node and surfaces action errors", async () => {
-    (globalThis as unknown as { WebSocket: typeof IdleMockWebSocket }).WebSocket =
-      IdleMockWebSocket;
-    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
-    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
-      if (method === "daemon.status") return READY_STATUS as never;
-      if (method === "run.get") return LOOPBACK_RUN as never;
-      if (method === "workflow.graph") {
-        return {
-          workflow: "fragua",
-          nodes: [{ id: "review", kind: "gate", status: "waiting", visits: 2 }],
-          edges: [],
-        } as never;
-      }
-      if (method === "run.stop") {
+    const router = renderRun(LOOPBACK_RUN, "map", {
+      "workflow.graph": () => ({
+        workflow: "fragua",
+        nodes: [{ id: "review", kind: "gate", status: "waiting", visits: 2 }],
+        edges: [],
+      }),
+      "run.stop": () => {
         throw new YuntaRpcError({ code: "conflict", fix: "Cannot stop run while finalizing." });
-      }
-      return {} as never;
+      },
     });
-
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const rootRoute = createRootRoute({
-      component: () => <RunDetailPage runId={LOOPBACK_RUN.id} tab="map" />,
-    });
-    const decisionRoute = createRoute({
-      getParentRoute: () => rootRoute,
-      path: "/runs/$runId/decisions/$decisionId",
-      component: () => null,
-    });
-    const router = createRouter({
-      routeTree: rootRoute.addChildren([decisionRoute]),
-      history: createMemoryHistory({ initialEntries: [`/runs/${LOOPBACK_RUN.id}`] }),
-    });
-
-    render(
-      <ThemeProvider>
-        <QueryClientProvider client={qc}>
-          <RealtimeProvider wsFactory={() => new IdleMockWebSocket() as unknown as WebSocket}>
-            <RouterProvider router={router} />
-          </RealtimeProvider>
-        </QueryClientProvider>
-      </ThemeProvider>,
-    );
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /^stop$/i })).toBeTruthy();

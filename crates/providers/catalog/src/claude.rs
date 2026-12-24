@@ -9,6 +9,7 @@ const ID: &str = "claude";
 
 pub(super) const PROFILE: CliProfile = CliProfile {
     id: ID,
+    name: "Claude Code",
     binary: ID,
     args: &[],
     kind: ProviderKind::Claude,
@@ -47,7 +48,6 @@ pub(super) const PROFILE: CliProfile = CliProfile {
     // `*.json` of `managed-settings.d/` in alphabetical order; `env` merges per variable and the
     // `apiKeyHelper` shell script returns the API key.
     managed: Some(ManagedSettings {
-        applied_by: "Claude Code",
         macos: Some(ManagedFiles {
             file: "/Library/Application Support/ClaudeCode/managed-settings.json",
             drop_in_dir: Some("/Library/Application Support/ClaudeCode/managed-settings.d"),

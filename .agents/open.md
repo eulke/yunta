@@ -53,12 +53,12 @@ The runner of a node that names none is the first runner by name. A fallback tha
 ### Screens offer different answers
 Paths: `crates/tui/src/state.rs`, `crates/bridge-slack/src/lib.rs`, `web/src/features/work/WorkPage.tsx`
 
-A grant outside a decision takes any cap in the CLI and the web app, only the token budget in the terminal UI, and nothing in the desktop app. Gate answers are offered in the terminal UI only, and the ask toggle in the web app only. A bridge's answer to a decision does not say what `rebind` or `grant` applied. Every screen offers the same answers and reports what the engine applied.
+A grant outside a decision takes any cap in the CLI and the web app, only the token budget in the terminal UI, and nothing in the desktop app. A bridge's answer to a decision does not say what `rebind` or `grant` applied. Every screen offers the same answers and reports what the engine applied.
 
-### The start-form script skips two paths
-Paths: `crates/tui/src/views/start_form.rs`, `crates/desktop/tests/desktop_contract.rs`
+### The New run script skips Windows
+Paths: `crates/tui/src/views/new_run.rs`, `crates/desktop/tests/desktop_contract.rs`, `crates/testkit/Cargo.toml`
 
-The terminal UI runs the script on Unix only, and the desktop driver reads `start_form_lines` and calls `switch_daemon` instead of pressing what a person presses. Both drive the form the way a person does on every target.
+The terminal UI and the desktop app run the New run script on Unix only, because `yunta-testkit`, which reads it, depends on crates that build there alone. Both run it on every target they ship for.
 
 ### A crashed daemon leaves its processes and a panicked drive tells no one
 Paths: `crates/sandbox/src/process.rs`, `crates/server/src/dispatch.rs`

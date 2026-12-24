@@ -4,6 +4,8 @@
 //! projects, and sample worktree files) so the workstation renders every dock,
 //! tab, switcher preview, and confirmation flow without a live daemon.
 
+pub(crate) mod new_run;
+
 use std::collections::BTreeMap;
 
 use yunta_domain::document::{
@@ -21,6 +23,7 @@ use yunta_domain::merge_queue::{MergeQueueItem, MergeQueueItemState, MergeQueueM
 use yunta_domain::metrics::{
     EconomicsMetrics, FlowMetrics, HarnessHealthMetrics, MetricsSummaryView, QualityReworkMetrics,
 };
+use yunta_domain::outline::{RouteStop, RouteStopKind, RouteStopMark};
 use yunta_domain::routing::{
     AutomationConditions, AutomationRule, AutomationSource, WorkspaceWorkflowEntry,
 };
@@ -94,7 +97,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         id: run_pay.clone(),
         revision: 4,
         workflow: "fragua".to_string(),
-        project: None,
+        project: Some(new_run::PROJECT.to_string()),
         status: RunStatus::Waiting,
         stop_reason: None,
         outcome: None,
@@ -103,6 +106,12 @@ pub fn build_preview_dataset() -> PreviewDataset {
         head_commit: "8c41d0f".to_string(),
         branch: Some("feature/pay-142-idempotent-retry".to_string()),
         route: RouteView {
+            stops: vec![
+                stop(RouteStopKind::Agent, "plan", RouteStopMark::Done),
+                stop(RouteStopKind::Gate, "plan-gate", RouteStopMark::Waiting),
+                stop(RouteStopKind::Agent, "implement", RouteStopMark::Ahead),
+                stop(RouteStopKind::Command, "verify", RouteStopMark::Ahead),
+            ],
             nodes: vec![
                 NodeRouteView {
                     review_roles: Default::default(),
@@ -224,7 +233,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         id: run_api.clone(),
         revision: 2,
         workflow: "fragua".to_string(),
-        project: None,
+        project: Some(new_run::PROJECT.to_string()),
         status: RunStatus::Running,
         stop_reason: None,
         outcome: None,
@@ -233,6 +242,10 @@ pub fn build_preview_dataset() -> PreviewDataset {
         head_commit: "b341e77".to_string(),
         branch: Some("feature/api-311-rate-limit".to_string()),
         route: RouteView {
+            stops: vec![
+                stop(RouteStopKind::Agent, "plan", RouteStopMark::Done),
+                stop(RouteStopKind::Agent, "implement", RouteStopMark::Running),
+            ],
             nodes: vec![
                 NodeRouteView {
                     review_roles: Default::default(),
@@ -405,7 +418,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         DocumentDelivererView {
             node: node_plan.clone(),
             visit: 2,
-            session_id: Some(sess_plan),
+            session_id: Some(sess_plan.clone()),
             runner: Some("claude".to_string()),
             model: Some("opus".to_string()),
         },
@@ -575,9 +588,16 @@ pub fn build_preview_dataset() -> PreviewDataset {
     decisions.insert(dec_plan, decision_view);
 
     let mut voice = BTreeMap::new();
+    let said_by = |agent: &SessionId, entries: Vec<VoiceEntry>| -> Vec<VoiceEntry> {
+        let named = entries.into_iter().map(|entry| VoiceEntry {
+            source: Some(agent.clone()),
+            ..entry
+        });
+        named.collect()
+    };
     voice.insert(
         run_pay.clone(),
-        vec![
+        said_by(&sess_plan, vec![
             VoiceEntry::agent(
                 1,
                 "Read src/retry.rs and the payment timeout suite to verify overflow behavior.",
@@ -589,27 +609,30 @@ pub fn build_preview_dataset() -> PreviewDataset {
                 5,
                 "Plan round 2 is ready for review. Waiting on plan-gate confirmation before implementing tasks.",
             ),
-        ],
+        ]),
     );
     voice.insert(
         run_api.clone(),
-        vec![
-            VoiceEntry::agent(
-                1,
-                "Inspecting middleware/rate_limit.rs and Prometheus registry bindings.",
-            ),
-            VoiceEntry::tool(
-                2,
-                "Grep",
-                "tenant_quota src/",
-                "done 45ms",
-                "src/middleware/rate_limit.rs:88: pub fn record_quota_hit(...)",
-            ),
-            VoiceEntry::agent(
-                3,
-                "Implementing per-tenant bucket histogram and running integration checks.",
-            ),
-        ],
+        said_by(
+            &sess_impl,
+            vec![
+                VoiceEntry::agent(
+                    1,
+                    "Inspecting middleware/rate_limit.rs and Prometheus registry bindings.",
+                ),
+                VoiceEntry::tool(
+                    2,
+                    "Grep",
+                    "tenant_quota src/",
+                    "done 45ms",
+                    "src/middleware/rate_limit.rs:88: pub fn record_quota_hit(...)",
+                ),
+                VoiceEntry::agent(
+                    3,
+                    "Implementing per-tenant bucket histogram and running integration checks.",
+                ),
+            ],
+        ),
     );
 
     let mut files = BTreeMap::new();
@@ -1351,13 +1374,7 @@ nodes:
         workspace_workflows,
         work_items,
         runs: vec![waiting_run, running_run],
-        workflows: vec![WorkflowSummaryView {
-            name: "fragua".to_string(),
-            place: WorkflowPlace::Project,
-            description: "Plan, gate review, task implementation, and independent verification."
-                .to_string(),
-            node_count: 4,
-        }],
+        workflows: new_run::workflows(),
         workflow_sources: vec![WorkflowSourceView {
             name: "fragua".to_string(),
             place: WorkflowPlace::Project,
@@ -1386,46 +1403,11 @@ nodes:
     }
 }
 
-/// The bundled workflow uses the saved sample runners. Preview never contacts a provider.
-pub(crate) fn execution(source: &str, workflow: &str) -> yunta_protocol::views::ExecutionPlan {
-    use yunta_domain::config::{parse_config, ConfigScope};
-    use yunta_protocol::views::{ExecutionPlan, ExecutionRunner, ExecutionStep};
-    if workflow != "fragua" {
-        return ExecutionPlan::default();
-    }
-    let Ok(layer) = parse_config(source, ConfigScope::Project) else {
-        return ExecutionPlan::default();
-    };
-    let choices = layer
-        .config
-        .run
-        .runners
-        .into_iter()
-        .map(|(name, r)| ExecutionRunner {
-            name: name.to_string(),
-            provider: r.provider.to_string(),
-            model: r.model,
-            effort: r.effort,
-            fallback: r
-                .fallback
-                .into_iter()
-                .map(|name| name.to_string())
-                .collect(),
-            warning: None,
-            blocked: None,
-        })
-        .collect();
-    let steps = ["plan", "implement"]
-        .into_iter()
-        .map(|path| ExecutionStep {
-            path: path.into(),
-            runners: vec!["builder".into()],
-            locked: None,
-        })
-        .collect();
-    ExecutionPlan {
-        steps,
-        choices,
-        truncated: false,
+fn stop(kind: RouteStopKind, label: &str, mark: RouteStopMark) -> RouteStop {
+    RouteStop {
+        kind,
+        label: label.to_string(),
+        mark,
+        runners: Vec::new(),
     }
 }

@@ -148,8 +148,6 @@ pub struct LoginFile {
 /// Not the person's configuration: no `loads:` switch turns these off.
 #[derive(Debug)]
 pub struct ManagedSettings {
-    /// The CLI as its own documentation names it, which says who applies these settings.
-    pub applied_by: &'static str,
     /// Where the files are on macOS; `None` when the CLI's documentation names none.
     pub macos: Option<ManagedFiles>,
     /// Where the files are on Linux; `None` when the CLI's documentation names none.
@@ -243,6 +241,8 @@ impl ManagedKey {
 #[derive(Debug)]
 pub struct CliProfile {
     pub id: &'static str,
+    /// The CLI as its own documentation names it, for a person to read.
+    pub name: &'static str,
     pub binary: &'static str,
     pub args: &'static [&'static str],
     pub kind: ProviderKind,

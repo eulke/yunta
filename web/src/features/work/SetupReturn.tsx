@@ -1,23 +1,16 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { createContext, lazy, type RefCallback, Suspense, useEffect, useState } from "react";
+import { useNavigate } from "@tanstack/react-router";
+import { createContext, type RefCallback, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "../../components/ui";
-import type { RunRequest, RunView } from "../../protocol/generated";
-import { queryKeys, runDestination } from "../../protocol/queries";
-import { requestFor, type StartDraft } from "./startRunForm";
 
-const StartRunDialog = lazy(async () => ({
-  default: (await import("./StartRunDialog")).StartRunDialog,
-}));
+/** A start a person left to settle, somewhere else, what stops it. Its draft waits as it was. */
+export interface PausedSetup {
+  readonly workflow: string | null;
+  /** The id of the stopped run it corrects. */
+  readonly corrects: string | null;
+}
 
-export type SetupDraft = {
-  workflow: string;
-  draft: StartDraft;
-  runners?: RunRequest["runners"];
-  askAlways: boolean;
-  correction: RunView | undefined;
-  optional: Record<string, boolean>;
-};
 export function setupKey(
   actor: string | undefined,
   project: string | null | undefined,
@@ -51,8 +44,9 @@ export function SetupReturn({
   target?: HTMLDivElement | null;
 }) {
   const client = useQueryClient();
+  const navigate = useNavigate();
   const key = setupKey(actor, project, workspace);
-  const { data } = useQuery<SetupDraft | null>({
+  const { data } = useQuery<PausedSetup | null>({
     queryKey: key,
     enabled: false,
     queryFn: async () => null,
@@ -63,25 +57,13 @@ export function SetupReturn({
     enabled: false,
     queryFn: async () => false,
   });
-  const [open, setOpen] = useState(false);
   if (!data) return null;
-  const resume = () => {
-    const destination = data.correction
-      ? runDestination(data.correction)
-      : { activeProject: project, activeWorkspace: workspace };
-    void client.invalidateQueries({
-      queryKey: queryKeys.preflight(
-        requestFor(
-          data.draft,
-          data.workflow,
-          destination.activeProject,
-          destination.activeWorkspace,
-          data.runners,
-        ),
-      ),
-      refetchType: "none",
-    });
-    setOpen(true);
+  const { workflow, corrects } = data;
+  const discard = async () => {
+    client.setQueryData(key, null);
+    // Loaded already by the screen the setup was paused on, and no part of the first page.
+    const { draftsOf } = await import("../new-run/drafts");
+    draftsOf(client, actor).discard({ project, workspace }, corrects);
   };
   const banner = (
     <aside
@@ -93,7 +75,7 @@ export function SetupReturn({
       }
     >
       <span className={target ? "max-w-full truncate font-medium" : "[overflow-wrap:anywhere]"}>
-        Setup paused · {data.workflow || "Choose a workflow"}
+        Setup paused · {workflow || "Choose a workflow"}
       </span>
       {editing ? (
         <span className="text-tone-warning-fg" role="status">
@@ -102,22 +84,17 @@ export function SetupReturn({
             : "Save or discard your settings changes before continuing."}
         </span>
       ) : null}
-      <Button size="sm" variant="secondary" disabled={editing} onClick={resume}>
+      <Button
+        size="sm"
+        variant="secondary"
+        disabled={editing}
+        onClick={() => void navigate({ to: "/new", search: corrects ? { corrects } : {} })}
+      >
         Recheck and continue
       </Button>
-      <Button size="sm" variant="ghost" onClick={() => client.setQueryData(key, null)}>
+      <Button size="sm" variant="ghost" onClick={() => void discard()}>
         Discard setup
       </Button>
-      {open ? (
-        <Suspense fallback={<span role="status">Rechecking…</span>}>
-          <StartRunDialog
-            open
-            onOpenChange={setOpen}
-            resume={data}
-            {...(data.correction ? { correction: data.correction } : {})}
-          />
-        </Suspense>
-      ) : null}
     </aside>
   );
   return target ? createPortal(banner, target) : banner;

@@ -4,7 +4,8 @@
 //! Reads only `yunta-protocol` views and emits protocol-only [`Effect`] values.
 //! Never references internal engine run-state types or folds raw events.
 
-mod execution;
+pub(crate) mod message_box;
+pub(crate) mod new_run;
 pub(crate) mod settings;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -12,17 +13,16 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseKind};
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{Event, RunStatus};
-use yunta_domain::id::{DecisionId, GateId, OptionId, RunId, RunnerName};
+use yunta_domain::id::{DecisionId, RunId, RunnerName};
 use yunta_domain::initiative::InitiativeView;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    MergeQueueStatusView, Method, ProviderProbeResult, Role, RunPruneResult, RunRequest,
+    MergeQueueStatusView, Method, ProviderProbeResult, Role, RunPruneResult,
 };
 use yunta_protocol::views::{
     DaemonStatusView, MigrationDomain, MigrationSeverity, PackSummary, PendingMigrationView,
-    PreflightIssue, PreflightIssueKind, PreflightReport, ProjectInitView, ProviderModelCatalogView,
-    ProviderStatusView, RemediationAction, RunView, VoiceMessage, WorkflowGraphView,
-    WorkflowInputKind, WorkflowInputView, WorkflowSourceView, WorkflowSummaryView,
+    ProjectInitView, ProviderModelCatalogView, ProviderStatusView, RunView, VoiceMessage,
+    WorkflowGraphView, WorkflowSummaryView,
 };
 use yunta_render::plan::{applied_lines, format_plan_review_message, PlanReviewMessage};
 use yunta_render::views::ordered_runs;
@@ -48,18 +48,6 @@ pub const MAX_VOICE_LINES: usize = 200;
 /// The weighted tokens `g` / `Space g` add to a run's budget: a fixed step that lets a stopped run
 /// go on without a decision, and that a person raises again with another press.
 const QUICK_TOKEN_GRANT: u64 = 500_000;
-
-/// The values a choice input offers, side by side: `true` and `false` for a `bool`, the declared
-/// values for an `enum`, none for an input that takes text.
-fn choice_values(input: &WorkflowInputView) -> Vec<String> {
-    match input.kind {
-        WorkflowInputKind::Bool => vec!["true".to_string(), "false".to_string()],
-        WorkflowInputKind::Enum => input.values.clone(),
-        WorkflowInputKind::Text | WorkflowInputKind::Int | WorkflowInputKind::Document { .. } => {
-            Vec::new()
-        }
-    }
-}
 
 /// The quick grant `g` / `Space g` sends for `run`, in the notation the engine reads.
 fn quick_grant(run_id: RunId) -> Effect {
@@ -115,7 +103,7 @@ pub enum InitialView {
 pub enum ScreenId {
     Inbox,
     Runs,
-    StartForm,
+    NewRun,
     RunMap,
     LiveSession,
     PlanReview,
@@ -213,291 +201,11 @@ pub struct LifecycleConfirm {
     pub effect: Effect,
 }
 
-/// Focused field inside [`StartFormState`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StartField {
-    Workflow,
-    Request,
-    Gate(usize),
-    Input(String),
-}
-
-/// One move a person makes on a choice input (a `bool`, or an `enum` with values), whose
-/// values sit side by side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChoiceMove {
-    /// The value left of the chosen one; with none chosen, the first.
-    Left,
-    /// The value right of the chosen one; with none chosen, the last.
-    Right,
-    /// The next value, from the last back to the first; with none chosen, the first.
-    Next,
-}
-
-/// State of the interactive Start Run form.
-///
-/// The form holds the request text, one text across workflows, and per workflow the text of
-/// each input the person set to something other than its default, as
-/// [`WorkflowInputView::held`] decides when the person leaves the field. A field that holds
-/// nothing shows its default, which the engine applies as the workflow wrote it. The engine is
-/// the only judge of a value: the form sends what it holds ([`StartFormState::request_for`]) and
-/// paints the report that comes back, at the field each input issue names.
-///
-/// While a `run.start` is in flight ([`StartFormState::starting`]) the form holds still: it
-/// takes no key but the one that leaves it, keeps its workflow when the list is read again, and
-/// sends no check, so the refusal that lands answers for what the form holds. The start asks for
-/// the answer as soon as the run exists, so the hold ends once the run is written or refused, and
-/// the run opens while it runs.
-#[derive(Debug, Clone, Default)]
-pub struct StartFormState {
-    /// The workflow the form is on, by name, so a list read again in another order keeps it;
-    /// `None` until a person or a list picks one, and the form is then on the first listed.
-    pub selected_workflow: Option<String>,
-    pub workflow_detail: Option<WorkflowSourceView>,
-    pub focus: Option<StartField>,
-    /// The text of the focused field while the person types into it, kept apart from what the
-    /// form holds until the person leaves the field.
-    pub editing: Option<TextEditBuffer>,
-    pub request: String,
-    pub selected_gates: BTreeMap<String, Option<String>>,
-    /// Overrides for this form and workflow only, keyed by exact step path.
-    pub runners: BTreeMap<String, RunnerName>,
-    pub(crate) runner_picker: Option<execution::RunnerPicker>,
-    /// Esc from a setup screen resumes the same checked launch instead of opening a new one.
-    pub(crate) return_from_setup: bool,
-    /// The text of each input the person set, by workflow and then by input: only texts
-    /// [`WorkflowInputView::held`] gave.
-    pub inputs: BTreeMap<String, BTreeMap<String, String>>,
-    pub scroll: usize,
-    pub follow_focus: bool,
-    /// The form's last report: a preflight's, or the one a refused start carried.
-    pub preflight: Option<PreflightReport>,
-    pub preflight_seq: u64,
-    pub preflight_loading: bool,
-    pub preflight_error: Option<ProtocolError>,
-    /// What the last `run.preflight` carried, which [`Self::preflight`] answers.
-    pub asked: Option<RunRequest>,
-    /// The workflow of the `run.start` in flight, which holds the form still until its answer
-    /// lands.
-    pub starting: Option<String>,
-    pub start_error: Option<ProtocolError>,
-    pub show_init_yaml: bool,
-}
-
-impl StartFormState {
-    /// Returns the currently focused field (defaulting to `Workflow`).
-    #[must_use]
-    pub fn active_field(&self) -> StartField {
-        self.focus.clone().unwrap_or(StartField::Workflow)
-    }
-
-    #[must_use]
-    pub const fn typing(&self) -> bool {
-        self.editing.is_some()
-    }
-
-    /// The inputs `workflow` declares, as its last report or `workflow.get` gave them.
-    #[must_use]
-    pub fn declared_inputs(&self, workflow: &str) -> &[WorkflowInputView] {
-        let reported = self
-            .preflight
-            .as_ref()
-            .filter(|report| report.workflow == workflow && !report.inputs.is_empty())
-            .map(|report| report.inputs.as_slice());
-        let fetched = self
-            .workflow_detail
-            .as_ref()
-            .filter(|detail| detail.name == workflow)
-            .map(|detail| detail.inputs.as_slice());
-        reported.or(fetched).unwrap_or(&[])
-    }
-
-    /// Returns `true` when a request-bound input still needs a value from the person.
-    #[must_use]
-    pub fn is_request_required(&self, workflow: &str) -> bool {
-        self.declared_inputs(workflow)
-            .iter()
-            .any(|inp| inp.is_request && inp.needs_value())
-    }
-
-    /// Returns the first non-empty description declared on a request-bound input.
-    #[must_use]
-    pub fn request_description(&self, workflow: &str) -> Option<&str> {
-        self.declared_inputs(workflow)
-            .iter()
-            .filter(|inp| inp.is_request)
-            .filter_map(|inp| inp.description.as_deref().map(str::trim))
-            .find(|desc| !desc.is_empty())
-    }
-
-    /// The inputs of `workflow` the form shows as fields: every declared input the request text
-    /// does not fill.
-    #[must_use]
-    pub fn custom_inputs(&self, workflow: &str) -> Vec<&WorkflowInputView> {
-        self.declared_inputs(workflow)
-            .iter()
-            .filter(|inp| !inp.is_request)
-            .collect()
-    }
-
-    /// Returns gate names in deterministic sorted order.
-    #[must_use]
-    pub fn gate_names(&self) -> Vec<String> {
-        self.workflow_detail
-            .as_ref()
-            .map(|wf| wf.gates.keys().cloned().collect())
-            .unwrap_or_default()
-    }
-
-    /// The text the person set for `input` of `workflow`.
-    #[must_use]
-    pub fn held(&self, workflow: &str, input: &str) -> Option<&str> {
-        self.inputs
-            .get(workflow)
-            .and_then(|held| held.get(input))
-            .map(String::as_str)
-    }
-
-    /// The text `input` shows: the person's, else the workflow's default.
-    #[must_use]
-    pub fn shown<'a>(&'a self, workflow: &str, input: &'a WorkflowInputView) -> Option<&'a str> {
-        self.held(workflow, &input.name)
-            .or(input.default.as_deref())
-    }
-
-    /// Leaves `input` of `workflow` as `text`: holds what [`WorkflowInputView::held`] makes of
-    /// it, and nothing when that is no text.
-    fn hold(&mut self, workflow: &str, input: &WorkflowInputView, text: &str) {
-        match input.held(text) {
-            Some(held) => {
-                self.inputs
-                    .entry(workflow.to_string())
-                    .or_default()
-                    .insert(input.name.clone(), held.to_string());
-            }
-            None => {
-                if let Some(inputs) = self.inputs.get_mut(workflow) {
-                    inputs.remove(&input.name);
-                    if inputs.is_empty() {
-                        self.inputs.remove(workflow);
-                    }
-                }
-            }
-        }
-    }
-
-    /// What the form sends for `workflow`, the same in `run.preflight` and `run.start`: the
-    /// request text unless it is empty, each input the form holds, and the gate answers. An
-    /// untouched default is never in it.
-    #[must_use]
-    pub fn request_for(&self, workflow: &str) -> RunRequest {
-        RunRequest {
-            workflow: workflow.to_string(),
-            request: Some(self.request.clone()).filter(|request| !request.is_empty()),
-            inputs: self.inputs.get(workflow).cloned().unwrap_or_default(),
-            runners: if self
-                .selected_workflow
-                .as_deref()
-                .is_none_or(|name| name == workflow)
-            {
-                self.runners.clone()
-            } else {
-                BTreeMap::new()
-            },
-            gates: self
-                .selected_gates
-                .iter()
-                .filter_map(|(gate, option)| {
-                    Some((
-                        GateId::parse(gate).ok()?,
-                        OptionId::parse(option.as_deref()?).ok()?,
-                    ))
-                })
-                .collect(),
-            ..RunRequest::default()
-        }
-    }
-
-    /// The report while no `run.preflight` is in flight: the one the form paints.
-    #[must_use]
-    pub fn settled_report(&self) -> Option<&PreflightReport> {
-        self.preflight.as_ref().filter(|_| !self.preflight_loading)
-    }
-
-    /// The field `issue` names, when it is an input issue for a field of the form: the request
-    /// text for a request-bound input.
-    #[must_use]
-    pub fn issue_field(&self, workflow: &str, issue: &PreflightIssue) -> Option<StartField> {
-        let (PreflightIssueKind::InputMissing { input }
-        | PreflightIssueKind::InputInvalid { input, .. }) = &issue.kind
-        else {
-            return None;
-        };
-        let declared = self
-            .declared_inputs(workflow)
-            .iter()
-            .find(|inp| &inp.name == input);
-        match declared {
-            Some(inp) if inp.is_request => Some(StartField::Request),
-            Some(_) => Some(StartField::Input(input.clone())),
-            None => (input == "request").then_some(StartField::Request),
-        }
-    }
-
-    /// The first issue of the painted report that names `field`.
-    #[must_use]
-    pub fn field_issue(&self, workflow: &str, field: &StartField) -> Option<&PreflightIssue> {
-        self.settled_report()?
-            .issues
-            .iter()
-            .find(|issue| self.issue_field(workflow, issue).as_ref() == Some(field))
-    }
-
-    /// The first field an issue of the painted report names.
-    #[must_use]
-    pub fn first_issue_field(&self, workflow: &str) -> Option<StartField> {
-        self.settled_report()?
-            .issues
-            .iter()
-            .find_map(|issue| self.issue_field(workflow, issue))
-    }
-
-    /// Cycles the gate at `gate_idx` through `None ("ask") -> opt[0] -> ... -> None`.
-    pub fn cycle_gate(&mut self, gate_idx: usize, forward: bool) {
-        let Some(wf) = &self.workflow_detail else {
-            return;
-        };
-        let names: Vec<String> = wf.gates.keys().cloned().collect();
-        let Some(gate_name) = names.get(gate_idx) else {
-            return;
-        };
-        let Some(options) = wf.gates.get(gate_name) else {
-            return;
-        };
-        if options.is_empty() {
-            return;
-        }
-        let current = self.selected_gates.get(gate_name).cloned().flatten();
-        let next = match current {
-            None => {
-                if forward {
-                    options.first().cloned()
-                } else {
-                    options.last().cloned()
-                }
-            }
-            Some(ref cur) => {
-                let pos = options.iter().position(|o| o == cur);
-                match pos {
-                    Some(i) if forward => options.get(i + 1).cloned(),
-                    Some(0) => None,
-                    Some(i) => options.get(i - 1).cloned(),
-                    None => options.first().cloned(),
-                }
-            }
-        };
-        self.selected_gates.insert(gate_name.clone(), next);
-    }
+/// Where the preview of what initializing a project writes stands.
+#[derive(Debug, Clone)]
+pub enum InitPreview {
+    Loading,
+    Ready(Box<ProjectInitView>),
 }
 
 /// Scoped CAS configuration buffer inside `ScreenId::Settings`.
@@ -564,15 +272,6 @@ impl UpdateOutcome {
     }
 }
 
-#[derive(Debug, Clone)]
-struct Correction {
-    source: RunId,
-    workflow: String,
-    project: Option<String>,
-    workspace: Option<String>,
-    previous_form: StartFormState,
-}
-
 pub(crate) fn run_search_fields<'a>(
     run: &'a RunView,
     decision: Option<&'a yunta_protocol::views::DecisionSummaryView>,
@@ -621,13 +320,16 @@ pub struct TuiApp {
     pub pending_g_prefix: bool,
     pub space_chord: bool,
 
+    /// The workflows of the project the terminal was opened in.
     pub workflows: Vec<WorkflowSummaryView>,
-    pub workflow_graphs: BTreeMap<String, WorkflowGraphView>,
     pub run_graphs: BTreeMap<RunId, WorkflowGraphView>,
     pub run_graph_revisions: BTreeMap<RunId, u64>,
     pub in_flight_run_graphs: BTreeSet<RunId>,
-    pub start_form: StartFormState,
-    correction: Option<Correction>,
+    pub new_runs: new_run::NewRuns,
+    /// Whether the screen on display settles what stopped a New run, so leaving it goes back there.
+    settles_new_run: bool,
+    /// The run whose first decision opens as soon as it waits, while the person is on its map.
+    awaited_decision: Option<RunId>,
 
     pub active_run: Option<RunView>,
     pub active_receipt: Option<(RunId, Receipt)>,
@@ -646,10 +348,9 @@ pub struct TuiApp {
     pub voice_tailing: bool,
     pub voice_tools_open: bool,
     pub voice_unread_below: usize,
-    pub steer_input: TextEditBuffer,
-    steer_visit: Option<(RunId, yunta_domain::id::SessionId, u32)>,
-    steer_drafts: BTreeMap<(RunId, yunta_domain::id::SessionId, u32), TextEditBuffer>,
-    pub steering: bool,
+    pub(crate) message_box: message_box::MessageBox,
+    /// The width and the rows the conversation had when it was last painted.
+    pub(crate) voice_pane: Option<(usize, usize)>,
 
     pub plan_review: Option<PlanReviewState>,
     draft_reviews: BTreeMap<DecisionId, PlanReviewState>,
@@ -662,9 +363,11 @@ pub struct TuiApp {
     decision_rev_retry_target: Option<DecisionId>,
     pub daemon_status: Option<DaemonStatusView>,
     pub connected_role: Option<Role>,
-    pub init_preview: Option<ProjectInitView>,
-    pub init_preview_loading: bool,
+    /// What initializing each project writes, by the project a request names.
+    pub init_previews: BTreeMap<Option<String>, InitPreview>,
     pub init_applying: bool,
+    /// The first line of the preview on display in the confirmation.
+    pub starter_config_scroll: usize,
     pub providers: Vec<ProviderStatusView>,
     pub provider_models: Vec<ProviderModelCatalogView>,
     pub provider_models_loaded: bool,
@@ -769,12 +472,12 @@ impl TuiApp {
             pending_g_prefix: false,
             space_chord: false,
             workflows: Vec::new(),
-            workflow_graphs: BTreeMap::new(),
             run_graphs: BTreeMap::new(),
             run_graph_revisions: BTreeMap::new(),
             in_flight_run_graphs: BTreeSet::new(),
-            start_form: StartFormState::default(),
-            correction: None,
+            new_runs: new_run::NewRuns::default(),
+            settles_new_run: false,
+            awaited_decision: None,
             active_run: None,
             active_receipt: None,
             active_events: None,
@@ -791,10 +494,8 @@ impl TuiApp {
             voice_tailing: true,
             voice_tools_open: false,
             voice_unread_below: 0,
-            steer_input: TextEditBuffer::new(),
-            steer_visit: None,
-            steer_drafts: BTreeMap::new(),
-            steering: false,
+            message_box: message_box::MessageBox::default(),
+            voice_pane: None,
             plan_review: None,
             draft_reviews: BTreeMap::new(),
             next_note_submission_id: 0,
@@ -802,9 +503,9 @@ impl TuiApp {
             decision_rev_retry_target: None,
             daemon_status: None,
             connected_role: None,
-            init_preview: None,
-            init_preview_loading: false,
+            init_previews: BTreeMap::new(),
             init_applying: false,
+            starter_config_scroll: 0,
             providers: Vec::new(),
             provider_models: Vec::new(),
             provider_models_loaded: false,
@@ -869,7 +570,8 @@ impl TuiApp {
             Effect::GetDaemonStatus,
             Effect::LoadMigrationPlan,
             Effect::ListRuns { all: true },
-            Effect::ListWorkflows,
+            Effect::GetProject { project: None },
+            Effect::ListWorkflows { project: None },
             Effect::GetProviderStatus,
             Effect::GetProviderModels,
             Effect::GetMergeQueueStatus,
@@ -935,66 +637,6 @@ impl TuiApp {
             "organization" | "org" => Some(SettingsScope::Organization),
             _ => None,
         }
-    }
-
-    /// Returns deduplicated typed remediations active on `StartForm`, derived strictly
-    /// from structured `PreflightIssue` entries and raced `run.start` error rules.
-    #[must_use]
-    pub fn start_form_remediations(&self) -> Vec<RemediationAction> {
-        let mut actions: Vec<RemediationAction> = Vec::new();
-        let mut push_unique = |action: RemediationAction| {
-            if !actions.contains(&action) {
-                actions.push(action);
-            }
-        };
-        if !self.start_form.preflight_loading && !self.is_in_maintenance() {
-            if let Some(report) = &self.start_form.preflight {
-                if !report.ok() {
-                    for issue in &report.issues {
-                        if let Some(rem) = &issue.remediation {
-                            match rem {
-                                RemediationAction::InspectWorkflow { workflow }
-                                    if workflow.is_empty() => {}
-                                RemediationAction::EditConfig { scope }
-                                    if Self::editable_settings_scope(scope).is_none() => {}
-                                _ => push_unique(rem.clone()),
-                            }
-                        } else {
-                            match &issue.kind {
-                                PreflightIssueKind::ProjectNotInitialized => {
-                                    push_unique(RemediationAction::InitProject);
-                                }
-                                PreflightIssueKind::Provider { .. }
-                                | PreflightIssueKind::GatewayUnavailable { .. } => {
-                                    push_unique(RemediationAction::CheckProviders);
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for err in [
-            self.start_form.preflight_error.as_ref(),
-            self.start_form.start_error.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            match err.rule.as_deref() {
-                Some("project_not_initialized") => push_unique(RemediationAction::InitProject),
-                Some("config_invalid") => push_unique(RemediationAction::EditConfig {
-                    scope: "project".to_string(),
-                }),
-                Some("migration_required") => push_unique(RemediationAction::RunMigrate),
-                _ => {}
-            }
-        }
-        if self.is_in_maintenance() {
-            push_unique(RemediationAction::RunMigrate);
-        }
-        actions
     }
 
     /// Returns advisory `ConfigYaml` migration items matching the given Settings scope.
@@ -1187,14 +829,11 @@ impl TuiApp {
             self.sync_selected_run_after_filter();
             return UpdateOutcome::handled(Vec::new());
         }
-        if self.screen == ScreenId::StartForm {
-            if let Some(text) = &mut self.start_form.editing {
-                text.insert_paste(raw);
-                return UpdateOutcome::handled(Vec::new());
-            }
+        if self.screen == ScreenId::NewRun {
+            return self.paste_in_new_run(raw);
         }
-        if self.steering {
-            self.steer_input.insert_paste(raw);
+        if self.message_box.open {
+            self.paste_message(raw);
             return UpdateOutcome::handled(Vec::new());
         }
         if self.knowledge.searching {
@@ -1237,15 +876,29 @@ impl TuiApp {
 
     /// Handles one decoded terminal key event with explicit `is_repeat` flag.
     pub fn handle_key(&mut self, key: KeyEvent, is_repeat: bool) -> UpdateOutcome {
-        let from_start = self.screen == ScreenId::StartForm;
+        let from = self.screen;
         let outcome = self.handle_key_on_screen(key, is_repeat);
-        if matches!(self.screen, ScreenId::Settings | ScreenId::Providers) {
-            self.start_form.return_from_setup |= from_start;
-        } else if self.screen != ScreenId::EditorDiagnostics {
-            self.start_form.return_from_setup = false;
+        self.awaited_decision = None;
+        self.leave_screen(from);
+        outcome
+    }
+
+    /// Lets go of what belongs to the screen `from`, when a step or an answer left it.
+    fn leave_screen(&mut self, from: ScreenId) {
+        if from == ScreenId::NewRun && self.screen != from {
+            self.new_run_left_behind();
+        }
+        match self.screen {
+            ScreenId::Settings | ScreenId::Providers | ScreenId::Migrations | ScreenId::Packs => {
+                self.settles_new_run |= from == ScreenId::NewRun;
+            }
+            ScreenId::EditorDiagnostics => {}
+            _ => self.settles_new_run = false,
+        }
+        if self.screen != ScreenId::RunMap {
+            self.awaited_decision = None;
         }
         self.forget_run_message_left_behind();
-        outcome
     }
 
     fn handle_key_on_screen(&mut self, key: KeyEvent, is_repeat: bool) -> UpdateOutcome {
@@ -1263,6 +916,9 @@ impl TuiApp {
             // Exit innermost modal/editor first, retaining drafts; exit base TUI with 130.
             if self.cancel_inner_overlay() {
                 return UpdateOutcome::handled(Vec::new());
+            }
+            if self.screen == ScreenId::NewRun {
+                return self.step_out_of_new_run();
             }
             return UpdateOutcome {
                 effects: Vec::new(),
@@ -1394,12 +1050,23 @@ impl TuiApp {
                         let fresh = self.fetch_effect_for_settings_scope(target_scope);
                         return UpdateOutcome::handled(vec![fresh]);
                     }
+                    if let Effect::ProbeProvider { provider, turn } = pending.effect {
+                        return self.probe(provider, turn);
+                    }
                     UpdateOutcome::handled(vec![pending.effect])
                 }
                 KeyCode::Esc | KeyCode::Char('n') => {
                     self.last_error = None;
                     self.lifecycle_confirm = None;
                     self.notice = Some("Action cancelled.".to_string());
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.starter_config_scroll = self.starter_config_scroll.saturating_sub(1);
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.starter_config_scroll = self.starter_config_scroll.saturating_add(1);
                     UpdateOutcome::handled(Vec::new())
                 }
                 _ => UpdateOutcome::handled(Vec::new()),
@@ -1485,7 +1152,7 @@ impl TuiApp {
 
         let mut outcome = match self.screen {
             ScreenId::PlanReview => self.handle_plan_review_key(key, is_repeat),
-            ScreenId::StartForm => self.handle_start_form_key(key),
+            ScreenId::NewRun => self.handle_new_run_key(key),
             ScreenId::RunMap => self.handle_run_map_key(key),
             ScreenId::LiveSession => self.handle_live_session_key(key),
             ScreenId::Health => self.handle_health_key(key),
@@ -1517,10 +1184,10 @@ impl TuiApp {
     #[must_use]
     pub fn is_typing_mode(&self) -> bool {
         self.filter_active
-            || self.steering
+            || self.message_box.open
             || self.editing_settings
             || self.knowledge.searching
-            || (self.screen == ScreenId::StartForm && self.start_form.typing())
+            || self.new_run_takes_keys()
             || (self.screen == ScreenId::Migrations && self.migrations.confirm.is_some())
             || (self.screen == ScreenId::EditorDiagnostics
                 && self
@@ -1566,21 +1233,14 @@ impl TuiApp {
             self.knowledge.searching = false;
             return true;
         }
-        if self.steering {
-            self.steering = false;
+        if self.message_box.open {
+            self.message_box.open = false;
             return true;
         }
         if self.editing_settings {
             self.editing_field = None;
             self.settings_edit_line.clear();
             self.editing_settings = false;
-            return true;
-        }
-        if self.screen == ScreenId::StartForm && self.start_form.runner_picker.take().is_some() {
-            return true;
-        }
-        if self.screen == ScreenId::StartForm && self.start_form.typing() {
-            self.keep_start_edit();
             return true;
         }
         if self.screen == ScreenId::PlanReview {
@@ -1708,7 +1368,7 @@ impl TuiApp {
                 }
                 self.open_run_map(&run)
             }
-            KeyCode::Char('s') => self.open_start_form(),
+            KeyCode::Char('s') => self.open_new_run(),
             KeyCode::Char('r') => {
                 if self.is_in_maintenance() {
                     return UpdateOutcome::handled(vec![
@@ -1886,7 +1546,7 @@ impl TuiApp {
                 self.jump_work_edge(false);
                 UpdateOutcome::handled(self.preview_fetch_effects_for_selected())
             }
-            KeyCode::Char('s') => self.open_start_form(),
+            KeyCode::Char('s') => self.open_new_run(),
             KeyCode::Enter => match self.work_tab {
                 WorkTab::Runs => self.open_selected_run_map(),
                 WorkTab::Queue => {
@@ -2047,250 +1707,9 @@ impl TuiApp {
         }
     }
 
-    fn handle_start_form_key(&mut self, key: KeyEvent) -> UpdateOutcome {
-        if self.start_form.starting.is_some()
-            && !matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
-        {
-            self.notice = Some(
-                "Starting the run; the form holds still until the run exists or the daemon refuses it."
-                    .to_string(),
-            );
-            return UpdateOutcome::handled(Vec::new());
-        }
-        if let Some(text) = &mut self.start_form.editing {
-            match key.code {
-                KeyCode::Enter | KeyCode::Esc => {
-                    return UpdateOutcome::handled(self.commit_start_edit());
-                }
-                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => text.clear(),
-                KeyCode::Backspace => text.backspace(),
-                KeyCode::Left => text.move_left(),
-                KeyCode::Right => text.move_right(),
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    text.insert_char(c);
-                }
-                _ => {}
-            }
-            return UpdateOutcome::handled(Vec::new());
-        }
-
-        if self.start_form.runner_picker.is_none()
-            && key.code == KeyCode::Char('X')
-            && !self.start_form.runners.is_empty()
-        {
-            self.start_form.runners.clear();
-            return UpdateOutcome::handled(self.ask_if_changed());
-        }
-        if self.start_form.runner_picker.is_some() || key.code == KeyCode::Char('p') {
-            return self.handle_runner_key(key);
-        }
-        let fields = self.start_form_fields();
-        let cur_idx = fields
-            .iter()
-            .position(|f| *f == self.start_form.active_field())
-            .unwrap_or(0);
-        let half_page = usize::from((self.viewport.1 / 2).max(4));
-
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
-                self.pending_workflow_edit = None;
-                self.pending_config_edit = None;
-                self.screen = if self.restore_start_form() {
-                    ScreenId::RunMap
-                } else {
-                    self.detail_origin
-                };
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::Tab => {
-                if !fields.is_empty() {
-                    let next = (cur_idx + 1) % fields.len();
-                    self.start_form.focus = fields.get(next).cloned();
-                    self.start_form.follow_focus = true;
-                }
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::BackTab => {
-                if !fields.is_empty() {
-                    let prev = if cur_idx == 0 {
-                        fields.len() - 1
-                    } else {
-                        cur_idx - 1
-                    };
-                    self.start_form.focus = fields.get(prev).cloned();
-                    self.start_form.follow_focus = true;
-                }
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.start_form.follow_focus = false;
-                self.start_form.scroll = self.start_form.scroll.saturating_add(half_page);
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.start_form.follow_focus = false;
-                self.start_form.scroll = self.start_form.scroll.saturating_sub(half_page);
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::PageDown => {
-                self.start_form.follow_focus = false;
-                self.start_form.scroll = self.start_form.scroll.saturating_add(half_page);
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::PageUp => {
-                self.start_form.follow_focus = false;
-                self.start_form.scroll = self.start_form.scroll.saturating_sub(half_page);
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::Char('J') => {
-                self.start_form.follow_focus = false;
-                self.start_form.scroll = self.start_form.scroll.saturating_add(1);
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::Char('K') => {
-                self.start_form.follow_focus = false;
-                self.start_form.scroll = self.start_form.scroll.saturating_sub(1);
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::Char('i') => {
-                self.begin_start_edit();
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::Char('I') => {
-                let has_init = self
-                    .start_form_remediations()
-                    .iter()
-                    .any(|r| matches!(r, RemediationAction::InitProject));
-                if !has_init {
-                    return UpdateOutcome::ignored();
-                }
-                self.arm_project_init_confirm()
-            }
-            KeyCode::Char('v') => {
-                let has_init = self
-                    .start_form_remediations()
-                    .iter()
-                    .any(|r| matches!(r, RemediationAction::InitProject));
-                if has_init && self.is_admin() && self.init_preview.is_some() {
-                    self.start_form.show_init_yaml = !self.start_form.show_init_yaml;
-                    self.start_form.follow_focus = false;
-                    return UpdateOutcome::handled(Vec::new());
-                }
-                UpdateOutcome::ignored()
-            }
-            KeyCode::Char('C') => {
-                let rem = self.start_form_remediations();
-                let target_scope = rem
-                    .iter()
-                    .find_map(|action| match action {
-                        RemediationAction::EditConfig { scope } => {
-                            Self::editable_settings_scope(scope)
-                        }
-                        RemediationAction::InitProject if !self.is_admin() => {
-                            Some(SettingsScope::Project)
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or(SettingsScope::Project);
-                self.open_settings_scope(target_scope)
-            }
-            KeyCode::Char('M') => self.jump_cockpit_screen('M'),
-            KeyCode::Char('P') => self.jump_cockpit_screen('7'),
-            KeyCode::Char('r') => {
-                let mut effects = vec![Effect::GetDaemonStatus];
-                if !self.is_in_maintenance() {
-                    if self.workflows.is_empty() {
-                        effects.push(Effect::ListWorkflows);
-                    }
-                    effects.extend(self.trigger_start_preflight());
-                } else {
-                    effects.push(Effect::LoadMigrationPlan);
-                }
-                UpdateOutcome::handled(effects)
-            }
-            KeyCode::Char('g') => {
-                let gate_idx = match self.start_form.active_field() {
-                    StartField::Gate(i) => i,
-                    _ => 0,
-                };
-                UpdateOutcome::handled(self.choose_start_gate(gate_idx, true))
-            }
-            KeyCode::Char('e') => self.request_edit_active_workflow(),
-            KeyCode::Char('j') | KeyCode::Down => match self.start_form.active_field() {
-                StartField::Workflow => self.step_start_workflow(1),
-                StartField::Gate(i) => UpdateOutcome::handled(self.choose_start_gate(i, true)),
-                _ => {
-                    if !fields.is_empty() {
-                        let next = (cur_idx + 1) % fields.len();
-                        self.start_form.focus = fields.get(next).cloned();
-                        self.start_form.follow_focus = true;
-                    }
-                    UpdateOutcome::handled(Vec::new())
-                }
-            },
-            KeyCode::Right | KeyCode::Char(' ') => match self.start_form.active_field() {
-                StartField::Workflow => self.step_start_workflow(1),
-                StartField::Gate(i) => UpdateOutcome::handled(self.choose_start_gate(i, true)),
-                StartField::Input(name) if self.is_choice_input(&name) => {
-                    let step = if key.code == KeyCode::Right {
-                        ChoiceMove::Right
-                    } else {
-                        ChoiceMove::Next
-                    };
-                    UpdateOutcome::handled(self.choose_start_input(&name, step))
-                }
-                _ => {
-                    if !fields.is_empty() {
-                        let next = (cur_idx + 1) % fields.len();
-                        self.start_form.focus = fields.get(next).cloned();
-                        self.start_form.follow_focus = true;
-                    }
-                    UpdateOutcome::handled(Vec::new())
-                }
-            },
-            KeyCode::Char('k') | KeyCode::Up => match self.start_form.active_field() {
-                StartField::Workflow => self.step_start_workflow(-1),
-                StartField::Gate(i) => UpdateOutcome::handled(self.choose_start_gate(i, false)),
-                _ => {
-                    if !fields.is_empty() {
-                        let prev = if cur_idx == 0 {
-                            fields.len() - 1
-                        } else {
-                            cur_idx - 1
-                        };
-                        self.start_form.focus = fields.get(prev).cloned();
-                        self.start_form.follow_focus = true;
-                    }
-                    UpdateOutcome::handled(Vec::new())
-                }
-            },
-            KeyCode::Left => match self.start_form.active_field() {
-                StartField::Workflow => self.step_start_workflow(-1),
-                StartField::Gate(i) => UpdateOutcome::handled(self.choose_start_gate(i, false)),
-                StartField::Input(name) if self.is_choice_input(&name) => {
-                    UpdateOutcome::handled(self.choose_start_input(&name, ChoiceMove::Left))
-                }
-                _ => {
-                    if !fields.is_empty() {
-                        let prev = if cur_idx == 0 {
-                            fields.len() - 1
-                        } else {
-                            cur_idx - 1
-                        };
-                        self.start_form.focus = fields.get(prev).cloned();
-                        self.start_form.follow_focus = true;
-                    }
-                    UpdateOutcome::handled(Vec::new())
-                }
-            },
-            KeyCode::Enter => self.press_start(),
-            _ => UpdateOutcome::ignored(),
-        }
-    }
-
     fn handle_run_map_key(&mut self, key: KeyEvent) -> UpdateOutcome {
-        if self.steering {
-            return self.handle_steer_input_key(key);
+        if self.message_box.open {
+            return self.handle_message_key(key);
         }
         if self.run_detail_tab == RunDetailTab::Voice
             && (matches!(
@@ -2538,7 +1957,7 @@ impl TuiApp {
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('u') => self.confirm_run_control(run, false),
-            KeyCode::Char('C') => self.start_correction(&run),
+            KeyCode::Char('C') => self.correct_run(&run),
             KeyCode::Char('g') => {
                 if !matches!(run.status, RunStatus::Finished | RunStatus::Closed) {
                     UpdateOutcome::handled(vec![quick_grant(run.id)])
@@ -2599,7 +2018,7 @@ impl TuiApp {
 
     fn set_active_run(&mut self, run: Option<RunView>) {
         if self.active_run.as_ref().map(|r| &r.id) != run.as_ref().map(|r| &r.id) {
-            self.steering = false;
+            self.message_box.open = false;
             self.voice.clear();
             self.voice_tools_open = false;
             self.voice_scroll = 0;
@@ -2610,6 +2029,7 @@ impl TuiApp {
             self.events_scroll = 0;
         }
         self.active_run = run;
+        self.follow_the_agent();
     }
 
     /// Join text before wrapping so a provider fragment never forces a line break.
@@ -2718,10 +2138,10 @@ impl TuiApp {
     }
 
     fn voice_tail_start(&self) -> usize {
-        // Both voice panes reserve a two-line header, a status bar and a border.
-        let width = usize::from(self.viewport.0.saturating_sub(2)).max(1);
-        let height = usize::from(self.viewport.1.saturating_sub(5)).max(1);
-        self.voice_lines(width).len().saturating_sub(height)
+        let Some((width, rows)) = self.voice_pane else {
+            return 0;
+        };
+        self.voice_lines(width).len().saturating_sub(rows)
     }
 
     pub(crate) fn session_control(&self, method: Method) -> bool {
@@ -2729,8 +2149,8 @@ impl TuiApp {
     }
 
     fn handle_live_session_key(&mut self, key: KeyEvent) -> UpdateOutcome {
-        if self.steering {
-            return self.handle_steer_input_key(key);
+        if self.message_box.open {
+            return self.handle_message_key(key);
         }
         match key.code {
             KeyCode::Char('t') if key.modifiers.is_empty() => {
@@ -2867,106 +2287,6 @@ impl TuiApp {
             .filter(|a| a.active && !a.parked && a.node == node.path);
         let agent = here.next()?;
         here.next().is_none().then_some(agent)
-    }
-
-    fn session_action(&mut self, interrupt: bool) -> UpdateOutcome {
-        let Some((run_id, session_id, visit)) = self
-            .active_run
-            .as_ref()
-            .zip(self.live_target())
-            .map(|(r, a)| (r.id.clone(), a.id.clone(), a.visit))
-        else {
-            self.notice = Some("Select one active agent in the run map first.".into());
-            return UpdateOutcome::handled(vec![]);
-        };
-        if interrupt {
-            return UpdateOutcome::handled(vec![Effect::InterruptSession { run_id, session_id }]);
-        }
-        let key = (run_id, session_id, visit);
-        if self.steer_visit.as_ref() != Some(&key) {
-            if let Some(old) = self.steer_visit.take() {
-                if !self.steer_input.as_str().is_empty() {
-                    self.steer_drafts.insert(
-                        old,
-                        std::mem::replace(&mut self.steer_input, TextEditBuffer::new()),
-                    );
-                }
-            }
-            self.steer_input = self.steer_drafts.remove(&key).unwrap_or_default();
-            self.steer_visit = Some(key);
-        }
-        self.steering = true;
-        self.run_detail_tab = RunDetailTab::Voice;
-        UpdateOutcome::handled(vec![])
-    }
-
-    pub(crate) fn draft_agent(&self) -> Option<&yunta_protocol::views::SessionView> {
-        let (id, target, visit) = self.steer_visit.as_ref()?;
-        let run = self.active_run.as_ref()?;
-        run.sessions.iter().find(|a| {
-            &run.id == id
-                && run.status == RunStatus::Running
-                && a.active
-                && !a.parked
-                && &a.id == target
-                && a.visit == *visit
-        })
-    }
-
-    fn handle_steer_input_key(&mut self, key: KeyEvent) -> UpdateOutcome {
-        match key.code {
-            KeyCode::Esc => {
-                self.steering = false;
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::Enter => {
-                if !self.session_control(Method::SessionSteer) {
-                    self.notice = Some("Check your access and connection before sending.".into());
-                    return UpdateOutcome::handled(Vec::new());
-                }
-                let Some(session_id) = self.draft_agent().map(|a| a.id.clone()) else {
-                    self.notice = Some(
-                        "This visit ended. Draft kept. Press Esc to return to the map.".into(),
-                    );
-                    return UpdateOutcome::handled(vec![]);
-                };
-                self.steering = false;
-                let text = self.steer_input.as_str().trim().to_string();
-                self.steer_input.clear();
-                if text.is_empty() {
-                    return UpdateOutcome::handled(Vec::new());
-                }
-                if let Some(run) = &self.active_run {
-                    return UpdateOutcome::handled(vec![Effect::SteerSession {
-                        session_id,
-                        run_id: run.id.clone(),
-                        text,
-                    }]);
-                }
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.steer_input.clear();
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::Left => {
-                self.steer_input.move_left();
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::Right => {
-                self.steer_input.move_right();
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::Backspace => {
-                self.steer_input.backspace();
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.steer_input.insert_char(c);
-                UpdateOutcome::handled(Vec::new())
-            }
-            _ => UpdateOutcome::handled(Vec::new()),
-        }
     }
 
     fn handle_plan_review_key(&mut self, key: KeyEvent, is_repeat: bool) -> UpdateOutcome {
@@ -3427,7 +2747,7 @@ impl TuiApp {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.pending_workflow_edit = None;
                 self.pending_config_edit = None;
-                if self.start_form.return_from_setup {
+                if self.settles_new_run {
                     if self.project_config.saving || self.person_config.saving {
                         self.notice = Some(
                             "Wait for the save to finish before rechecking this launch.".into(),
@@ -3438,7 +2758,7 @@ impl TuiApp {
                         self.notice =
                             Some("Draft preserved. The check uses saved settings.".into());
                     }
-                    return self.prepare_start_form();
+                    return self.return_to_new_run();
                 }
                 self.screen = ScreenId::Runs;
                 UpdateOutcome::handled(Vec::new())
@@ -3460,14 +2780,9 @@ impl TuiApp {
                 let mut effects = Vec::new();
                 if !self.config_state(scope).loaded {
                     effects.push(self.fetch_effect_for_settings_scope(scope));
-                } else if scope == SettingsScope::Project
-                    && self.project_config.revision.is_none()
-                    && self.is_admin()
-                    && self.init_preview.is_none()
-                    && !self.init_preview_loading
+                } else if scope == SettingsScope::Project && self.project_config.revision.is_none()
                 {
-                    self.init_preview_loading = true;
-                    effects.push(Effect::PreviewProjectInit);
+                    effects.extend(self.preview_project_init(None));
                 }
                 if scope != SettingsScope::Organization
                     && self.migrations.plan.is_none()
@@ -3603,7 +2918,7 @@ impl TuiApp {
                         Some("Project config already exists; use e or i to edit it.".to_string());
                     return UpdateOutcome::handled(Vec::new());
                 }
-                self.arm_project_init_confirm()
+                self.arm_project_init_confirm(None)
             }
             KeyCode::Char('M') => {
                 let first_id = self
@@ -3662,8 +2977,9 @@ impl TuiApp {
 
     /// Applies one daemon [`News`] response or live push event, returning any follow-up effects.
     pub fn apply_news(&mut self, news: News) -> Vec<Effect> {
+        let from = self.screen;
         let effects = self.take_news(news);
-        self.forget_run_message_left_behind();
+        self.leave_screen(from);
         effects
     }
 
@@ -3698,100 +3014,61 @@ impl TuiApp {
                 }
                 if !was_admin
                     && self.is_admin()
-                    && self.init_preview.is_none()
-                    && !self.init_preview_loading
+                    && self.screen == ScreenId::Settings
+                    && self.settings_scope == SettingsScope::Project
+                    && self.project_config.loaded
+                    && self.project_config.revision.is_none()
                 {
-                    let needs_start_preview = self.screen == ScreenId::StartForm
-                        && self
-                            .start_form_remediations()
-                            .iter()
-                            .any(|r| matches!(r, RemediationAction::InitProject));
-                    let needs_settings_preview = self.screen == ScreenId::Settings
-                        && self.settings_scope == SettingsScope::Project
-                        && self.project_config.loaded
-                        && self.project_config.revision.is_none();
-                    if needs_start_preview || needs_settings_preview {
-                        self.init_preview_loading = true;
-                        effects.push(Effect::PreviewProjectInit);
-                    }
+                    effects.extend(self.preview_project_init(None));
                 }
+                effects.extend(self.settle_new_run());
             }
-            News::PreflightLoaded { request_id, report } => {
-                if request_id != self.start_form.preflight_seq {
-                    return effects;
-                }
-                self.start_form.preflight_loading = false;
-                self.start_form.preflight_error = None;
-                effects.extend(self.take_start_report(report));
+            News::PreflightLoaded {
+                screen,
+                question,
+                report,
+            } => effects.extend(self.take_check(&screen, question, Ok(report))),
+            News::PreflightFailed {
+                screen,
+                question,
+                error,
+            } => effects.extend(self.take_check(&screen, question, Err(error))),
+            News::StartRunFailed { screen, error } => {
+                effects.extend(self.take_refused_start(&screen, error));
             }
-            News::PreflightFailed { request_id, error } => {
-                if request_id != self.start_form.preflight_seq {
-                    return effects;
-                }
-                self.start_form.preflight_loading = false;
-                self.start_form.preflight = None;
-                let is_maint = error.code == ErrorCode::Unavailable
-                    && error.rule.as_deref() == Some("migration_required");
-                self.start_form.preflight_error = Some(error);
-                if is_maint && !self.is_in_maintenance() {
-                    effects.push(Effect::GetDaemonStatus);
-                    effects.push(Effect::LoadMigrationPlan);
-                }
+            News::ProjectInitPreviewed { project, view } => {
+                self.init_previews
+                    .insert(project, InitPreview::Ready(Box::new(view)));
             }
-            News::StartRunFailed(err) => {
-                self.start_form.starting = None;
-                if let Some(report) = PreflightReport::of_refusal(&err) {
-                    self.start_form.start_error = None;
-                    effects.extend(self.take_start_report(report));
-                    self.start_form.scroll = 0;
-                    self.start_form.follow_focus = false;
-                    self.focus_first_issue_field();
-                    return effects;
-                }
-                let rule = err.rule.clone();
-                self.start_form.start_error = Some(err.clone());
-                self.start_form.scroll = 0;
-                self.start_form.follow_focus = false;
-                self.last_error = Some(err);
-                if rule.as_deref() == Some("project_not_initialized")
-                    && self.is_admin()
-                    && self.init_preview.is_none()
-                    && !self.init_preview_loading
-                {
-                    self.init_preview_loading = true;
-                    effects.push(Effect::PreviewProjectInit);
-                } else if rule.as_deref() == Some("migration_required") && !self.is_in_maintenance()
-                {
-                    effects.push(Effect::GetDaemonStatus);
-                    effects.push(Effect::LoadMigrationPlan);
-                }
-            }
-            News::ProjectInitPreviewed(view) => {
-                self.init_preview_loading = false;
-                self.init_preview = Some(view);
-            }
-            News::ProjectInitialized(view) => {
+            News::ProjectInitialized { project, view } => {
                 self.init_applying = false;
-                self.init_preview = Some(view.clone());
-                self.project_config.dirty = false;
-                self.start_form.preflight = None;
-                self.start_form.start_error = None;
-                self.start_form.preflight_error = None;
                 self.last_error = None;
                 self.notice = Some(format!(
                     "Initialized project config ({}; test: {}).",
                     view.primary_provider, view.test_command
                 ));
-                effects.push(self.fetch_effect_for_settings_scope(SettingsScope::Project));
-                effects.push(Effect::ListWorkflows);
-                effects.push(Effect::LoadMigrationPlan);
-                if self.screen == ScreenId::StartForm {
-                    effects.extend(self.trigger_start_preflight());
+                if project.is_none() {
+                    self.project_config.dirty = false;
+                    effects.push(self.fetch_effect_for_settings_scope(SettingsScope::Project));
                 }
+                effects.push(Effect::GetProject {
+                    project: project.clone(),
+                });
+                effects.push(Effect::ListWorkflows {
+                    project: project.clone(),
+                });
+                effects.push(Effect::LoadMigrationPlan);
+                self.init_previews
+                    .insert(project, InitPreview::Ready(Box::new(view)));
+                effects.extend(self.ask_new_run_again());
             }
-            News::ProjectInitFailed { dry_run, error } => {
+            News::ProjectInitFailed {
+                project,
+                dry_run,
+                error,
+            } => {
                 if dry_run {
-                    self.init_preview_loading = false;
+                    self.init_previews.remove(&project);
                     self.notice = Some(format!("Project init preview failed: {}", error.fix));
                 } else {
                     self.init_applying = false;
@@ -3857,11 +3134,9 @@ impl TuiApp {
                         effects.push(self.fetch_effect_for_settings_scope(SettingsScope::Person));
                     }
                     if !cleared {
-                        effects.push(Effect::ListWorkflows);
+                        effects.push(Effect::ListWorkflows { project: None });
                     }
-                    if self.screen == ScreenId::StartForm {
-                        effects.extend(self.trigger_start_preflight());
-                    }
+                    effects.extend(self.ask_new_run_again());
                 }
             }
             News::MigrationFailed(err) => {
@@ -3955,40 +3230,20 @@ impl TuiApp {
                     })
                 });
                 self.runs = merged;
+                self.list_opened_runs();
                 effects.extend(self.refresh_changed_review());
                 self.sync_selected_run_after_filter();
                 effects.extend(self.preview_fetch_effects_for_selected());
             }
-            News::WorkflowsLoaded(wfs) => {
-                let was = self.start_workflow().map(str::to_string);
-                self.start_form.selected_workflow.clone_from(&was);
-                self.workflows = wfs;
-                let listed = |workflows: &[WorkflowSummaryView], name: &str| {
-                    workflows.iter().any(|wf| wf.name == name)
-                };
-                let now = if self.start_form.starting.is_some() || self.correction.is_some() {
-                    was.clone()
-                } else {
-                    was.clone()
-                        .filter(|name| listed(&self.workflows, name))
-                        .or_else(|| self.workflows.first().map(|wf| wf.name.clone()))
-                };
-                if now != was {
-                    self.move_start_form_to(now);
-                }
-                if let Some(name) = self
-                    .start_workflow()
-                    .filter(|name| listed(&self.workflows, name))
-                    .map(str::to_string)
-                {
-                    effects.push(Effect::GetWorkflow { name: name.clone() });
-                    effects.push(Effect::GetWorkflowGraph {
-                        workflow: name,
-                        run_id: None,
-                    });
-                }
-                if self.screen == ScreenId::StartForm {
-                    effects.extend(self.ask_if_changed());
+            News::ProjectsLoaded(projects) => self.take_projects(projects),
+            News::ProjectLoaded { project, view } => {
+                effects.extend(self.take_project(project.as_deref(), &view));
+            }
+            News::ProjectRunsLoaded { project, runs } => self.take_project_runs(&project, &runs),
+            News::WorkflowsLoaded { project, workflows } => {
+                effects.extend(self.take_workflows(project.as_deref(), &workflows));
+                if project.is_none() {
+                    self.workflows = workflows;
                 }
             }
             News::WorkflowLoaded(wf) => {
@@ -4025,42 +3280,35 @@ impl TuiApp {
                         save_unchanged: false,
                     });
                 }
-                if self.start_workflow().is_none_or(|name| name == wf.name) {
-                    self.start_form.workflow_detail = Some(wf);
-                }
             }
             News::WorkflowGraphLoaded {
                 run_id,
                 graph,
                 revision,
             } => {
-                if let Some(rid) = run_id {
-                    self.in_flight_run_graphs.remove(&rid);
-                    let live_rev = self.run_revision_for(&rid);
-                    let wf_name = graph.workflow.clone();
-                    if let Some(snap_rev) = revision {
-                        // Enforce monotonic graph revisions regardless of whether `live_rev` is
-                        // cached yet, and keep at most one follow-up refresh in flight when behind.
-                        if self
-                            .run_graph_revisions
-                            .get(&rid)
-                            .is_none_or(|&prev| snap_rev >= prev)
-                        {
-                            self.run_graph_revisions.insert(rid.clone(), snap_rev);
-                            self.run_graphs.insert(rid.clone(), graph);
-                        }
-                        if live_rev.is_some_and(|live| snap_rev < live) {
-                            if let Some(eff) = self.request_run_graph_if_idle(&wf_name, &rid) {
-                                effects.push(eff);
-                            }
-                        }
-                    } else if !self.run_graph_revisions.contains_key(&rid) {
-                        // Unverified graph response (`revision: None`): NEVER stamp `live_rev` into
-                        // `run_graph_revisions` and never overwrite a verified cached graph.
-                        self.run_graphs.insert(rid, graph);
+                self.in_flight_run_graphs.remove(&run_id);
+                let live_rev = self.run_revision_for(&run_id);
+                let wf_name = graph.workflow.clone();
+                if let Some(snap_rev) = revision {
+                    // Enforce monotonic graph revisions regardless of whether `live_rev` is
+                    // cached yet, and keep at most one follow-up refresh in flight when behind.
+                    if self
+                        .run_graph_revisions
+                        .get(&run_id)
+                        .is_none_or(|&prev| snap_rev >= prev)
+                    {
+                        self.run_graph_revisions.insert(run_id.clone(), snap_rev);
+                        self.run_graphs.insert(run_id.clone(), graph);
                     }
-                } else {
-                    self.workflow_graphs.insert(graph.workflow.clone(), graph);
+                    if live_rev.is_some_and(|live| snap_rev < live) {
+                        if let Some(eff) = self.request_run_graph_if_idle(&wf_name, &run_id) {
+                            effects.push(eff);
+                        }
+                    }
+                } else if !self.run_graph_revisions.contains_key(&run_id) {
+                    // Unverified graph response (`revision: None`): NEVER stamp `live_rev` into
+                    // `run_graph_revisions` and never overwrite a verified cached graph.
+                    self.run_graphs.insert(run_id, graph);
                 }
             }
             News::PracticeCompleted {
@@ -4088,24 +3336,8 @@ impl TuiApp {
                     Err(err) => self.last_error = Some(err),
                 }
             }
-            News::RunStarted(run) => {
-                if let Some(workflow) = self.start_form.starting.take() {
-                    self.start_form.runners.clear();
-                    self.start_form.runner_picker = None;
-                    self.start_form.request.clear();
-                    self.start_form.inputs.remove(&workflow);
-                }
-                self.restore_start_form();
-                self.upsert_run(run.clone());
-                self.selected_run_id = Some(run.id.clone());
-                self.set_active_run(Some(run.clone()));
-                if !self.is_editor_recovery_locked() {
-                    self.screen = ScreenId::RunMap;
-                }
-                self.selected_node = Self::focus_incident(&run);
-                if let Some(eff) = self.request_run_graph_if_idle(&run.workflow, &run.id) {
-                    effects.push(eff);
-                }
+            News::RunStarted { screen, run } => {
+                effects.extend(self.take_started_run(&screen, &run));
             }
             News::RunLoaded(run) => {
                 let run_id = run.id.clone();
@@ -4149,6 +3381,7 @@ impl TuiApp {
                 if !decision_requested {
                     effects.extend(self.refresh_changed_review());
                 }
+                effects.extend(self.open_awaited_decision(&run));
             }
             News::RunUpdated(run) => {
                 let run_id = run.id.clone();
@@ -4182,6 +3415,7 @@ impl TuiApp {
                         }
                     }
                     effects.extend(self.refresh_changed_review());
+                    effects.extend(self.open_awaited_decision(&run));
                 }
             }
             News::RunDeleted(run_id) => {
@@ -4594,6 +3828,9 @@ impl TuiApp {
                     }
                 }
                 effects.extend(self.refresh_changed_review());
+                if let Some(run) = self.active_run.clone().filter(|run| run.id == run_id) {
+                    effects.extend(self.open_awaited_decision(&run));
+                }
             }
             News::VoiceReceived(msg) => {
                 if self.active_run.as_ref().is_some_and(|r| r.id == msg.run_id)
@@ -4645,12 +3882,14 @@ impl TuiApp {
                         self.last_error = None;
                     }
                     let busy_input = self.is_typing_mode()
-                        || self.start_form.typing()
                         || self.lifecycle_confirm.is_some()
                         || self.palette.open
                         || self.show_help
                         || self.screen == ScreenId::EditorDiagnostics;
-                    if busy_input {
+                    if self.screen == ScreenId::NewRun {
+                        // The screen says it itself, beside what the person wrote.
+                        effects.extend(self.settle_new_run());
+                    } else if busy_input {
                         self.notice = Some(
                             "Daemon entered Maintenance Mode; finish editing and press M to open Migrations."
                                 .to_string(),
@@ -4694,6 +3933,7 @@ impl TuiApp {
                     if self.screen == ScreenId::Settings {
                         effects.push(self.fetch_effect_for_settings_scope(self.settings_scope));
                     }
+                    effects.extend(self.ask_new_run_again());
                 }
             }
             News::ProvidersLoaded(providers) => {
@@ -4804,14 +4044,8 @@ impl TuiApp {
                         ));
                     }
                 }
-                if target_scope == SettingsScope::Project
-                    && revision.is_none()
-                    && self.is_admin()
-                    && self.init_preview.is_none()
-                    && !self.init_preview_loading
-                {
-                    self.init_preview_loading = true;
-                    effects.push(Effect::PreviewProjectInit);
+                if target_scope == SettingsScope::Project && revision.is_none() {
+                    effects.extend(self.preview_project_init(None));
                 }
                 if self.pending_config_edit == Some(target_scope) {
                     self.pending_config_edit = None;
@@ -5039,13 +4273,8 @@ impl TuiApp {
                     saved.name,
                     saved.revision.get(..8).unwrap_or(&saved.revision)
                 ));
-                effects.push(Effect::GetWorkflow {
-                    name: saved.name.clone(),
-                });
-                effects.push(Effect::GetWorkflowGraph {
-                    workflow: saved.name,
-                    run_id: None,
-                });
+                effects.push(Effect::ListWorkflows { project: None });
+                effects.extend(self.ask_new_run_again());
             }
             News::WorkflowSaveConflict { name, message } => {
                 if self.saving_workflow.as_deref() == Some(name.as_str()) {
@@ -5056,58 +4285,27 @@ impl TuiApp {
                     Some("revision_conflict"),
                     message.clone(),
                 ));
-                let can_replace = self.editor_recovery.as_ref().is_none_or(
-                    |r| matches!(&r.target, EditorTarget::Workflow { name: n, .. } if n == &name),
-                );
-                if !can_replace {
-                    self.notice = Some(format!(
-                        "Save conflict (409) on {name}.yaml; active recovery buffer preserved."
-                    ));
-                } else {
-                    let (place, source, expected_revision) = self
-                        .editor_recovery
-                        .as_ref()
-                        .filter(|r| {
-                            matches!(&r.target, EditorTarget::Workflow { name: n, .. } if n == &name)
-                        })
-                        .map(|r| {
-                            let p = match &r.target {
-                                EditorTarget::Workflow { place, .. } => place.clone(),
-                                EditorTarget::Config { .. } => {
-                                    yunta_protocol::views::WorkflowPlace::Project
-                                }
-                            };
-                            (p, r.source.clone(), r.expected_revision.clone())
-                        })
-                        .unwrap_or_else(|| {
-                            let wf = self.start_form.workflow_detail.as_ref();
-                            (
-                                wf.map_or(yunta_protocol::views::WorkflowPlace::Project, |w| {
-                                    w.place.clone()
-                                }),
-                                wf.map(|w| w.source.clone()).unwrap_or_default(),
-                                wf.map(|w| w.revision.clone()),
-                            )
-                        });
-                    self.editor_recovery = Some(EditorRecoveryState {
-                        target: EditorTarget::Workflow {
-                            name: name.clone(),
-                            place,
-                        },
-                        label: format!("{name}.yaml"),
-                        source,
-                        expected_revision,
-                        diagnostics: Vec::new(),
-                        editor_error: None,
-                        conflict_notice: Some(format!(
-                            "Save conflict (409) on {name}.yaml: {message}"
-                        )),
-                        ready_to_save: false,
-                        confirm_discard: false,
-                        scroll: 0,
-                    });
-                    self.palette.open = false;
-                    self.screen = ScreenId::EditorDiagnostics;
+                // The buffer being saved stays as the recovery of its own workflow until the save
+                // settles, so a conflict finds the edits there.
+                let own = |recovery: &&mut EditorRecoveryState| matches!(&recovery.target, EditorTarget::Workflow { name: n, .. } if *n == name);
+                match self.editor_recovery.as_mut() {
+                    Some(recovery) if own(&recovery) => {
+                        recovery.diagnostics.clear();
+                        recovery.editor_error = None;
+                        recovery.conflict_notice =
+                            Some(format!("Save conflict (409) on {name}.yaml: {message}"));
+                        recovery.ready_to_save = false;
+                        recovery.confirm_discard = false;
+                        recovery.scroll = 0;
+                        self.palette.open = false;
+                        self.screen = ScreenId::EditorDiagnostics;
+                    }
+                    Some(_) => {
+                        self.notice = Some(format!(
+                            "Save conflict (409) on {name}.yaml; active recovery buffer preserved."
+                        ));
+                    }
+                    None => {}
                 }
             }
             News::MetricsSummaryLoaded(summary) => {
@@ -5259,10 +4457,8 @@ impl TuiApp {
                 self.pending_config_edit = None;
                 self.in_flight_run_graphs.clear();
                 if err.rule.as_deref() == Some("decode_response") {
-                    self.start_form.preflight_loading = false;
                     self.migrations.loading = false;
                     self.migrations.applying = false;
-                    self.init_preview_loading = false;
                     self.init_applying = false;
                 }
                 if err.code == ErrorCode::Unavailable
@@ -5449,7 +4645,7 @@ impl TuiApp {
         if self.in_flight_run_graphs.insert(run_id.clone()) {
             Some(Effect::GetWorkflowGraph {
                 workflow: workflow.to_string(),
-                run_id: Some(run_id.clone()),
+                run_id: run_id.clone(),
             })
         } else {
             None
@@ -5562,9 +4758,7 @@ impl TuiApp {
                     Vec::new()
                 }
             }
-            ScreenId::StartForm => std::iter::once(Effect::ListWorkflows)
-                .chain(self.trigger_start_preflight())
-                .collect(),
+            ScreenId::NewRun => self.refresh_new_run(),
             _ => Vec::new(),
         }
     }
@@ -5590,7 +4784,8 @@ impl TuiApp {
     fn workspace_refresh_effects(&self) -> Vec<Effect> {
         vec![
             Effect::ListRuns { all: true },
-            Effect::ListWorkflows,
+            Effect::GetProject { project: None },
+            Effect::ListWorkflows { project: None },
             Effect::GetProviderStatus,
             Effect::GetProviderModels,
             Effect::GetMergeQueueStatus,
@@ -5598,340 +4793,24 @@ impl TuiApp {
         ]
     }
 
-    /// The workflow the start form is on: the one selected, else the first listed.
-    pub(crate) fn start_workflow(&self) -> Option<&str> {
-        self.start_form
-            .selected_workflow
-            .as_deref()
-            .or_else(|| self.workflows.first().map(|wf| wf.name.as_str()))
+    /// Whether something over the screen takes the keys, so the text cursor is not the screen's.
+    pub(crate) const fn is_covered(&self) -> bool {
+        self.palette.open || self.show_help || self.lifecycle_confirm.is_some()
     }
 
-    /// Puts the start form on `workflow`. The text being typed stays with the workflow the form
-    /// leaves, and what belongs to that workflow alone (its source, gate answers and report)
-    /// goes.
-    fn move_start_form_to(&mut self, workflow: Option<String>) {
-        self.keep_start_edit();
-        self.start_form.runners.clear();
-        self.start_form.runner_picker = None;
-        self.start_form.selected_workflow = workflow;
-        self.start_form.workflow_detail = None;
-        self.start_form.selected_gates.clear();
-        self.start_form.focus = Some(StartField::Workflow);
-        self.start_form.follow_focus = true;
-        self.start_form.preflight = None;
-        self.start_form.preflight_error = None;
-        self.start_form.start_error = None;
-    }
-
-    fn form_request(&self) -> RunRequest {
-        let mut run = self
-            .start_form
-            .request_for(self.start_workflow().unwrap_or_default());
-        if let Some(correction) = &self.correction {
-            run.project.clone_from(&correction.project);
-            run.workspace.clone_from(&correction.workspace);
-        }
-        run
-    }
-
-    /// Asks `run.preflight` in readiness mode with what the form holds, unless a `run.start` is
-    /// in flight: the form then holds still, and its answer is the next report.
-    fn trigger_start_preflight(&mut self) -> Option<Effect> {
-        if self.start_form.starting.is_some() {
+    /// The file the action waiting for confirmation writes, while there is one to read.
+    pub(crate) fn starter_config(&self) -> Option<&str> {
+        let Effect::InitProject { project } = &self.lifecycle_confirm.as_ref()?.effect else {
             return None;
-        }
-        let run = self.form_request();
-        self.start_form.preflight_seq = self.start_form.preflight_seq.wrapping_add(1);
-        self.start_form.runner_picker = None;
-        self.start_form.preflight_loading = true;
-        self.start_form.preflight_error = None;
-        self.start_form.asked = Some(run.clone());
-        Some(Effect::RunPreflight {
-            request_id: self.start_form.preflight_seq,
-            run,
-        })
-    }
-
-    /// Asks again when what the form holds differs from what the last `run.preflight` carried:
-    /// a person committed a field, or a list read again moved the form to another workflow, so
-    /// a keystroke alone never asks. Maintenance Mode asks nothing, as opening the form there
-    /// does not.
-    fn ask_if_changed(&mut self) -> Vec<Effect> {
-        if self.is_in_maintenance() || self.start_form.asked.as_ref() == Some(&self.form_request())
-        {
-            return Vec::new();
-        }
-        self.trigger_start_preflight().into_iter().collect()
-    }
-
-    /// Whether Enter starts a run: nothing is in flight, and the last report, which answers what
-    /// the form holds now, has no issue.
-    #[must_use]
-    pub fn start_offered(&self) -> bool {
-        let form = &self.start_form;
-        !self.is_in_maintenance()
-            && !form.typing()
-            && form.runner_picker.is_none()
-            && !form.preflight_loading
-            && form.starting.is_none()
-            && form.preflight_error.is_none()
-            && self.start_workflow().is_some()
-            && form.preflight.as_ref().is_some_and(PreflightReport::ok)
-            && form.asked.as_ref() == Some(&self.form_request())
-    }
-
-    /// Takes `report` as the form's report, a preflight's or a refused start's: each issue then
-    /// paints where it belongs. The cursor stays where the person is; only a refused start
-    /// moves it, to the first field the refusal names.
-    fn take_start_report(&mut self, report: PreflightReport) -> Vec<Effect> {
-        let mut effects = Vec::new();
-        let needs_init = report.issues.iter().any(|i| {
-            matches!(i.kind, PreflightIssueKind::ProjectNotInitialized)
-                || matches!(i.remediation, Some(RemediationAction::InitProject))
-        });
-        self.start_form.preflight = Some(report);
-        if let Some(StartField::Input(focused)) = self.start_form.focus.clone() {
-            let workflow = self.start_workflow().unwrap_or_default();
-            if !self
-                .start_form
-                .custom_inputs(workflow)
-                .iter()
-                .any(|inp| inp.name == focused)
-            {
-                self.keep_start_edit();
-                self.start_form.focus = Some(StartField::Workflow);
-            }
-        }
-        if needs_init
-            && self.is_admin()
-            && self.init_preview.is_none()
-            && !self.init_preview_loading
-        {
-            self.init_preview_loading = true;
-            effects.push(Effect::PreviewProjectInit);
-        }
-        effects
-    }
-
-    fn focus_first_issue_field(&mut self) {
-        let workflow = self.start_workflow().unwrap_or_default();
-        if let Some(field) = self.start_form.first_issue_field(workflow) {
-            self.start_form.focus = Some(field);
-            self.start_form.follow_focus = true;
-        }
-    }
-
-    /// Enter on the start form: starts the run when [`Self::start_offered`], and otherwise says
-    /// in one line why it does not.
-    fn press_start(&mut self) -> UpdateOutcome {
-        let withheld = |app: &mut Self, why: String| {
-            app.notice = Some(why);
-            UpdateOutcome::handled(Vec::new())
         };
-        if self.is_in_maintenance() {
-            return withheld(
-                self,
-                "Daemon is in Maintenance Mode. Press M to open Migrations.".to_string(),
-            );
-        }
-        if self.start_form.preflight_loading {
-            return withheld(
-                self,
-                "Checking workflow readiness; wait for preflight to finish.".to_string(),
-            );
-        }
-        if let Some(err) = &self.start_form.preflight_error {
-            let hint = if err.rule.as_deref() == Some("migration_required") {
-                "Migration required. Press M to open Migrations.".to_string()
-            } else {
-                format!("Preflight failed: {}. Press r to retry.", err.fix)
-            };
-            return withheld(self, hint);
-        }
-        if self.start_workflow().is_none() {
-            return withheld(self, "No workflow available to start.".to_string());
-        }
-        let run = self.form_request();
-        let answered = self.start_form.asked.as_ref() == Some(&run);
-        let Some(report) = self.start_form.preflight.as_ref().filter(|_| answered) else {
-            self.notice = Some("Running preflight readiness check...".to_string());
-            return UpdateOutcome::handled(self.trigger_start_preflight().into_iter().collect());
-        };
-        if let Some(leading) = report.leading_issue() {
-            let hint = self.start_form_blocked_hint(leading);
-            self.start_form.scroll = 0;
-            self.start_form.follow_focus = false;
-            self.focus_first_issue_field();
-            return withheld(self, hint);
-        }
-        if let Some(correction) = &self.correction {
-            if !self.can(Method::RunStart)
-                || !self.connection.connected
-                || self.connection.resyncing
-                || correction.workflow != run.workflow
-                || report.workflow != run.workflow
-                || !self.runs.iter().any(|previous| {
-                    previous.id == correction.source && previous.status == RunStatus::Stopped
-                })
-            {
-                return withheld(
-                    self,
-                    "Correction unavailable. Refresh the stopped run and check access.".into(),
-                );
-            }
-        }
-        self.start_form.start_error = None;
-        self.start_form.starting = Some(run.workflow.clone());
-        UpdateOutcome::handled(vec![Effect::StartRun {
-            run,
-            corrects: self.correction_source().cloned(),
-        }])
-    }
-
-    fn start_input(&self, workflow: &str, name: &str) -> Option<&WorkflowInputView> {
-        self.start_form
-            .custom_inputs(workflow)
-            .into_iter()
-            .find(|inp| inp.name == name)
-    }
-
-    /// Whether the start form's input `name` is a choice: a `bool`, or an `enum` with values.
-    fn is_choice_input(&self, name: &str) -> bool {
-        self.start_input(self.start_workflow().unwrap_or_default(), name)
-            .is_some_and(|inp| !choice_values(inp).is_empty())
-    }
-
-    /// Starts typing into the focused text field, from the text it shows; a choice input takes
-    /// no text.
-    fn begin_start_edit(&mut self) {
-        let workflow = self.start_workflow().unwrap_or_default().to_string();
-        let text = match self.start_form.active_field() {
-            StartField::Input(name) => {
-                if self.is_choice_input(&name) {
-                    return;
-                }
-                self.shown_start_input(&workflow, &name).to_string()
-            }
-            _ => {
-                self.start_form.focus = Some(StartField::Request);
-                self.start_form.request.clone()
-            }
-        };
-        self.start_form.editing = Some(TextEditBuffer::from_text(text));
-        self.start_form.follow_focus = true;
-    }
-
-    fn shown_start_input(&self, workflow: &str, name: &str) -> &str {
-        self.start_input(workflow, name)
-            .and_then(|inp| self.start_form.shown(workflow, inp))
-            .unwrap_or_default()
-    }
-
-    /// Ends typing and keeps the text: the request text trimmed, and an input's text as
-    /// [`WorkflowInputView::held`] decides.
-    fn keep_start_edit(&mut self) {
-        let Some(edit) = self.start_form.editing.take() else {
-            return;
-        };
-        let workflow = self.start_workflow().unwrap_or_default().to_string();
-        match self.start_form.active_field() {
-            StartField::Request => self.start_form.request = edit.as_str().trim().to_string(),
-            StartField::Input(name) => {
-                if let Some(input) = self.start_input(&workflow, &name).cloned() {
-                    self.start_form.hold(&workflow, &input, edit.as_str());
-                }
-            }
-            StartField::Workflow | StartField::Gate(_) => {}
+        match self.init_previews.get(project)? {
+            InitPreview::Ready(preview) => Some(&preview.config_yaml),
+            InitPreview::Loading => None,
         }
     }
 
-    /// The person leaves the field they typed into: keeps its text and asks when what the form
-    /// holds changed.
-    fn commit_start_edit(&mut self) -> Vec<Effect> {
-        self.keep_start_edit();
-        self.ask_if_changed()
-    }
-
-    /// The person picks a value of the choice input `name`; picking one asks when what the form
-    /// holds changed.
-    fn choose_start_input(&mut self, name: &str, step: ChoiceMove) -> Vec<Effect> {
-        let workflow = self.start_workflow().unwrap_or_default().to_string();
-        let Some(inp) = self.start_input(&workflow, name).cloned() else {
-            return Vec::new();
-        };
-        let values = choice_values(&inp);
-        let Some(last) = values.len().checked_sub(1) else {
-            return Vec::new();
-        };
-        let at = self
-            .start_form
-            .shown(&workflow, &inp)
-            .and_then(|shown| values.iter().position(|v| v == shown));
-        let next = match (step, at) {
-            (ChoiceMove::Left, Some(i)) => i.saturating_sub(1),
-            (ChoiceMove::Right, Some(i)) => (i + 1).min(last),
-            (ChoiceMove::Next, Some(i)) => (i + 1) % values.len(),
-            (ChoiceMove::Left | ChoiceMove::Next, None) => 0,
-            (ChoiceMove::Right, None) => last,
-        };
-        self.start_form.follow_focus = true;
-        if at == Some(next) {
-            return Vec::new();
-        }
-        let Some(value) = values.get(next) else {
-            return Vec::new();
-        };
-        self.start_form.hold(&workflow, &inp, value);
-        self.ask_if_changed()
-    }
-
-    /// The person picks an answer of the gate at `gate_idx`; picking one asks when what the form
-    /// holds changed.
-    fn choose_start_gate(&mut self, gate_idx: usize, forward: bool) -> Vec<Effect> {
-        self.start_form.cycle_gate(gate_idx, forward);
-        self.start_form.follow_focus = true;
-        self.ask_if_changed()
-    }
-
-    /// The one line Enter says for a report that `leading` blocks.
-    fn start_form_blocked_hint(&self, leading: &PreflightIssue) -> String {
-        if matches!(leading.kind, PreflightIssueKind::PolicyDenied { .. }) {
-            return format!("{}: {}", leading.message, leading.fix);
-        }
-        let rems = self.start_form_remediations();
-        if rems
-            .iter()
-            .any(|r| matches!(r, RemediationAction::InitProject))
-        {
-            return if self.is_admin() {
-                "Project not initialized. Press I to initialize project config.".to_string()
-            } else {
-                "Project not initialized. Ask a project Admin to initialize .yunta/config.yaml (C view settings)."
-                    .to_string()
-            };
-        }
-        if rems
-            .iter()
-            .any(|r| matches!(r, RemediationAction::RunMigrate))
-        {
-            return "Storage migration required. Press M to open Migrations.".to_string();
-        }
-        if rems
-            .iter()
-            .any(|r| matches!(r, RemediationAction::EditConfig { .. }))
-        {
-            return "Configuration is invalid. Press C to open Settings.".to_string();
-        }
-        if rems
-            .iter()
-            .any(|r| matches!(r, RemediationAction::CheckProviders))
-        {
-            return "No agent providers available. Press P to inspect Providers.".to_string();
-        }
-        format!("{}: {}", leading.message, leading.fix)
-    }
-
-    fn arm_project_init_confirm(&mut self) -> UpdateOutcome {
+    /// Asks to confirm the starter config of `project`, with what it writes on display.
+    fn arm_project_init_confirm(&mut self, project: Option<String>) -> UpdateOutcome {
         if !self.is_admin() {
             self.notice = Some("Ask a project Admin to initialize .yunta/config.yaml.".to_string());
             return UpdateOutcome::handled(Vec::new());
@@ -5940,7 +4819,10 @@ impl TuiApp {
             self.notice = Some("Project initialization is already in progress.".to_string());
             return UpdateOutcome::handled(Vec::new());
         }
-        let consequence = if let Some(preview) = &self.init_preview {
+        let effects = self.preview_project_init(project.clone());
+        let consequence = if let Some(InitPreview::Ready(preview)) =
+            self.init_previews.get(&project)
+        {
             let providers = if preview.detected_providers.is_empty() {
                 preview.primary_provider.clone()
             } else {
@@ -5957,9 +4839,10 @@ impl TuiApp {
         self.lifecycle_confirm = Some(LifecycleConfirm {
             title: "Initialize project config".to_string(),
             consequence,
-            effect: Effect::InitProject { force: false },
+            effect: Effect::InitProject { project },
         });
-        UpdateOutcome::handled(Vec::new())
+        self.starter_config_scroll = 0;
+        UpdateOutcome::handled(effects.into_iter().collect())
     }
 
     fn open_settings_scope(&mut self, scope: SettingsScope) -> UpdateOutcome {
@@ -5973,12 +4856,8 @@ impl TuiApp {
         if scope == SettingsScope::Project
             && self.project_config.loaded
             && self.project_config.revision.is_none()
-            && self.is_admin()
-            && self.init_preview.is_none()
-            && !self.init_preview_loading
         {
-            self.init_preview_loading = true;
-            effects.push(Effect::PreviewProjectInit);
+            effects.extend(self.preview_project_init(None));
         }
         UpdateOutcome::handled(effects)
     }
@@ -6015,153 +4894,6 @@ impl TuiApp {
             effect,
         });
         UpdateOutcome::handled(Vec::new())
-    }
-
-    pub(crate) fn correction_source(&self) -> Option<&RunId> {
-        self.correction.as_ref().map(|start| &start.source)
-    }
-
-    fn restore_start_form(&mut self) -> bool {
-        let Some(correction) = self.correction.take() else {
-            return false;
-        };
-        let sequence = self.start_form.preflight_seq;
-        self.start_form = correction.previous_form;
-        self.start_form.preflight_seq = sequence.wrapping_add(1);
-        true
-    }
-
-    fn start_correction(&mut self, run: &RunView) -> UpdateOutcome {
-        if run.status != RunStatus::Stopped
-            || self.start_form.starting.is_some()
-            || !self.can(Method::RunStart)
-            || !self.connection.connected
-            || self.connection.resyncing
-        {
-            self.notice =
-                Some("Select a stopped run and check your access before correcting it.".into());
-            return UpdateOutcome::handled(Vec::new());
-        }
-        if !self.workflows.iter().any(|wf| wf.name == run.workflow) {
-            self.notice = Some("Open this run's project to start the same workflow.".into());
-            return UpdateOutcome::handled(vec![Effect::ListWorkflows]);
-        }
-        self.restore_start_form();
-        let previous_form = std::mem::take(&mut self.start_form);
-        self.start_form.preflight_seq = previous_form.preflight_seq;
-        self.start_form.selected_workflow = Some(run.workflow.clone());
-        self.start_form.request = run.request.clone().unwrap_or_default();
-        self.correction = Some(Correction {
-            source: run.id.clone(),
-            workflow: run.workflow.clone(),
-            project: run.project.clone(),
-            workspace: run.target.as_ref().and_then(|t| t.workspace.clone()),
-            previous_form,
-        });
-        self.prepare_start_form()
-    }
-
-    /// Opens the start form, which asks again; a form left while its `run.start` is in flight
-    /// opens as it was left, still held.
-    fn open_start_form(&mut self) -> UpdateOutcome {
-        self.detail_origin = if self.screen == ScreenId::Inbox {
-            ScreenId::Inbox
-        } else {
-            ScreenId::Runs
-        };
-        self.restore_start_form();
-        if self.start_form.starting.is_none() {
-            self.start_form.runners.clear();
-            self.start_form.runner_picker = None;
-        }
-        self.prepare_start_form()
-    }
-
-    fn prepare_start_form(&mut self) -> UpdateOutcome {
-        self.screen = ScreenId::StartForm;
-        if self.start_form.starting.is_some() {
-            return UpdateOutcome::handled(Vec::new());
-        }
-        self.start_form.focus = Some(StartField::Workflow);
-        self.start_form.editing = None;
-        self.start_form.scroll = 0;
-        self.start_form.follow_focus = false;
-        self.start_form.preflight = None;
-        self.start_form.start_error = None;
-        self.start_form.preflight_error = None;
-        self.start_form.show_init_yaml = false;
-        let mut effects = Vec::new();
-        if self.is_in_maintenance() {
-            effects.push(Effect::GetDaemonStatus);
-            effects.push(Effect::LoadMigrationPlan);
-            return UpdateOutcome::handled(effects);
-        }
-        if let Some(name) = self.start_workflow().map(str::to_string) {
-            if self
-                .start_form
-                .workflow_detail
-                .as_ref()
-                .is_none_or(|d| d.name != name)
-            {
-                effects.push(Effect::GetWorkflow { name: name.clone() });
-            }
-            if !self.workflow_graphs.contains_key(&name) {
-                effects.push(Effect::GetWorkflowGraph {
-                    workflow: name,
-                    run_id: None,
-                });
-            }
-        } else {
-            effects.push(Effect::ListWorkflows);
-        }
-        effects.extend(self.trigger_start_preflight());
-        UpdateOutcome::handled(effects)
-    }
-
-    fn step_start_workflow(&mut self, delta: isize) -> UpdateOutcome {
-        if self.correction.is_some() {
-            self.notice = Some("A correction uses the same workflow. Esc cancels.".into());
-            return UpdateOutcome::handled(Vec::new());
-        }
-        if self.workflows.is_empty() {
-            return UpdateOutcome::handled(Vec::new());
-        }
-        let count = self.workflows.len();
-        let at = self
-            .workflows
-            .iter()
-            .position(|wf| Some(wf.name.as_str()) == self.start_workflow());
-        let next = match (at, delta >= 0) {
-            (Some(at), true) => (at + 1) % count,
-            (Some(at), false) => at.checked_sub(1).unwrap_or(count - 1),
-            (None, _) => 0,
-        };
-        let name = self.workflows.get(next).map(|wf| wf.name.clone());
-        if name.as_deref() != self.start_workflow() {
-            self.move_start_form_to(name.clone());
-        }
-        let mut effects = Vec::new();
-        if let Some(name) = name {
-            effects.push(Effect::GetWorkflow { name: name.clone() });
-            effects.push(Effect::GetWorkflowGraph {
-                workflow: name,
-                run_id: None,
-            });
-        }
-        effects.extend(self.trigger_start_preflight());
-        UpdateOutcome::handled(effects)
-    }
-
-    fn start_form_fields(&self) -> Vec<StartField> {
-        let mut fields = vec![StartField::Workflow, StartField::Request];
-        for i in 0..self.start_form.gate_names().len() {
-            fields.push(StartField::Gate(i));
-        }
-        let workflow = self.start_workflow().unwrap_or_default();
-        for inp in self.start_form.custom_inputs(workflow) {
-            fields.push(StartField::Input(inp.name.clone()));
-        }
-        fields
     }
 
     fn fetch_effects_for_run_detail_tab(&mut self, run: &RunView) -> Vec<Effect> {
@@ -6470,9 +5202,9 @@ impl TuiApp {
             },
             PaletteItem {
                 category: "action",
-                label: "Start workflow run".to_string(),
+                label: "New run".to_string(),
                 hint: "s".to_string(),
-                action: PaletteAction::OpenStartForm,
+                action: PaletteAction::OpenNewRun,
             },
             PaletteItem {
                 category: "action",
@@ -6633,23 +5365,10 @@ impl TuiApp {
             ));
             return UpdateOutcome::handled(Vec::new());
         }
-        if let Some(name) = self.start_workflow().map(str::to_string) {
-            return self.request_edit_workflow_by_name(&name);
-        }
-        if let Some(detail) = &self.start_form.workflow_detail {
-            self.previous_screen_before_editor = self.screen;
-            self.pending_editor = Some(EditorRequest {
-                target: EditorTarget::Workflow {
-                    name: detail.name.clone(),
-                    place: detail.place.clone(),
-                },
-                label: format!("{}.yaml", detail.name),
-                initial_source: detail.source.clone(),
-                expected_revision: Some(detail.revision.clone()),
-                jump_line: None,
-                save_unchanged: false,
-            });
-            return UpdateOutcome::handled(Vec::new());
+        let shown = self.new_runs.current().run.workflow().map(str::to_string);
+        let first = || self.workflows.first().map(|workflow| workflow.name.clone());
+        if let Some(name) = shown.or_else(first) {
+            return self.edit_workflow_of_new_run(&name);
         }
         self.notice = Some("No workflow available to edit.".to_string());
         UpdateOutcome::handled(Vec::new())
@@ -6660,26 +5379,6 @@ impl TuiApp {
             self.notice = Some(format!(
                 "Finish or discard active {owner} before opening the editor."
             ));
-            return UpdateOutcome::handled(Vec::new());
-        }
-        if let Some(detail) = self
-            .start_form
-            .workflow_detail
-            .as_ref()
-            .filter(|w| w.name == name)
-        {
-            self.previous_screen_before_editor = self.screen;
-            self.pending_editor = Some(EditorRequest {
-                target: EditorTarget::Workflow {
-                    name: detail.name.clone(),
-                    place: detail.place.clone(),
-                },
-                label: format!("{}.yaml", detail.name),
-                initial_source: detail.source.clone(),
-                expected_revision: Some(detail.revision.clone()),
-                jump_line: None,
-                save_unchanged: false,
-            });
             return UpdateOutcome::handled(Vec::new());
         }
         self.pending_workflow_edit = Some(name.to_string());
@@ -6817,7 +5516,7 @@ impl TuiApp {
                 self.screen = ScreenId::Inbox;
                 UpdateOutcome::handled(Vec::new())
             }
-            PaletteAction::OpenStartForm => self.open_start_form(),
+            PaletteAction::OpenNewRun => self.open_new_run(),
             PaletteAction::OpenRun(run_id) => {
                 self.pending_open_run = Some(run_id.clone());
                 self.screen = ScreenId::RunMap;
@@ -7062,6 +5761,7 @@ impl TuiApp {
 
     fn handle_packs_key(&mut self, key: KeyEvent) -> UpdateOutcome {
         match key.code {
+            KeyCode::Esc | KeyCode::Char('q') if self.settles_new_run => self.return_to_new_run(),
             KeyCode::Esc | KeyCode::Char('q') => self.jump_cockpit_screen('1'),
             KeyCode::Char(c @ ('1'..='8' | 'S' | 'M')) => self.jump_cockpit_screen(c),
             KeyCode::Char('t') => {
@@ -7089,13 +5789,29 @@ impl TuiApp {
         }
     }
 
+    /// The provider on the cursor, unless its last probe is still running.
+    fn provider_to_probe(&self) -> Option<String> {
+        let ids = self.provider_ids();
+        let provider = ids.get(self.selected_provider)?;
+        let running = matches!(
+            self.provider_probes.get(provider),
+            Some(ProviderProbe::Running)
+        );
+        (!running && !self.is_in_maintenance()).then(|| provider.clone())
+    }
+
+    fn probe(&mut self, provider: String, turn: bool) -> UpdateOutcome {
+        self.provider_probes
+            .insert(provider.clone(), ProviderProbe::Running);
+        self.providers_detail_scroll = 0;
+        UpdateOutcome::handled(vec![Effect::ProbeProvider { provider, turn }])
+    }
+
     fn handle_providers_key(&mut self, key: KeyEvent) -> UpdateOutcome {
         let total = self.provider_ids().len();
         let half_page = usize::from((self.viewport.1 / 2).max(4));
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') if self.start_form.return_from_setup => {
-                self.prepare_start_form()
-            }
+            KeyCode::Esc | KeyCode::Char('q') if self.settles_new_run => self.return_to_new_run(),
             KeyCode::Esc | KeyCode::Char('q') => self.jump_cockpit_screen('1'),
             KeyCode::Char(c @ ('1'..='8' | 'S' | 'M')) => self.jump_cockpit_screen(c),
             KeyCode::Char('t') => {
@@ -7132,23 +5848,24 @@ impl TuiApp {
                     self.providers_detail_scroll.saturating_sub(half_page);
                 UpdateOutcome::handled(Vec::new())
             }
-            KeyCode::Char('p') => {
-                let Some(provider) = self.provider_ids().get(self.selected_provider).cloned()
-                else {
-                    return UpdateOutcome::handled(Vec::new());
-                };
-                if self.is_in_maintenance()
-                    || matches!(
-                        self.provider_probes.get(&provider),
-                        Some(ProviderProbe::Running)
-                    )
-                {
-                    return UpdateOutcome::handled(Vec::new());
-                }
-                self.provider_probes
-                    .insert(provider.clone(), ProviderProbe::Running);
-                self.providers_detail_scroll = 0;
-                UpdateOutcome::handled(vec![Effect::ProbeProvider { provider }])
+            KeyCode::Char('p') => match self.provider_to_probe() {
+                Some(provider) => self.probe(provider, false),
+                None => UpdateOutcome::handled(Vec::new()),
+            },
+            KeyCode::Char('T') => {
+                self.lifecycle_confirm = self.provider_to_probe().map(|provider| {
+                    LifecycleConfirm {
+                        title: format!("Test {provider}"),
+                        consequence: format!(
+                            "Sends one test turn to {provider}. It uses tokens and may incur a charge. Enter confirms, Esc cancels."
+                        ),
+                        effect: Effect::ProbeProvider {
+                            provider,
+                            turn: true,
+                        },
+                    }
+                });
+                UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('r') => {
                 if self.is_in_maintenance() {
@@ -7271,6 +5988,7 @@ impl TuiApp {
             .map_or(0, |plan| plan.items.len());
         let half_page = usize::from((self.viewport.1 / 2).max(4));
         match key.code {
+            KeyCode::Esc | KeyCode::Char('q') if self.settles_new_run => self.return_to_new_run(),
             KeyCode::Esc | KeyCode::Char('q') => self.jump_cockpit_screen('1'),
             KeyCode::Char(c @ ('1'..='8' | 'S' | 'M')) => self.jump_cockpit_screen(c),
             KeyCode::Char('t') => {
@@ -7642,7 +6360,7 @@ pub fn seeded_app() -> TuiApp {
     use yunta_domain::id::NodePath;
     use yunta_protocol::views::{
         DecisionSummaryView, GraphEdgeView, GraphNodeView, NodeRouteView, RouteView, UsageView,
-        WorkflowPlace,
+        WorkflowInputKind, WorkflowInputView, WorkflowPlace,
     };
 
     let dec = yunta_render::stories::sample_plan_review_decision();
@@ -7666,6 +6384,7 @@ pub fn seeded_app() -> TuiApp {
         head_commit: "def5678".into(),
         branch: Some("yunta/retry-backoff".into()),
         route: RouteView {
+            stops: Vec::new(),
             nodes: vec![
                 NodeRouteView {
                     review_roles: Default::default(),
@@ -7748,6 +6467,7 @@ pub fn seeded_app() -> TuiApp {
         head_commit: "4445556".into(),
         branch: Some("yunta/auth-rotation".into()),
         route: RouteView {
+            stops: Vec::new(),
             nodes: vec![NodeRouteView {
                 review_roles: Default::default(),
                 path: NodePath::parse("reproduce").unwrap_or_else(|_| NodePath::example()),
@@ -7787,7 +6507,7 @@ pub fn seeded_app() -> TuiApp {
         base_sha: "7778889".into(),
         head_commit: "7778889".into(),
         branch: Some("yunta/ledger-tests".into()),
-        route: RouteView { nodes: Vec::new() },
+        route: RouteView::default(),
         tasks: Vec::new(),
         decisions: Vec::new(),
         findings: Vec::new(),
@@ -7847,12 +6567,6 @@ pub fn seeded_app() -> TuiApp {
         ],
     };
 
-    let mut gates = BTreeMap::new();
-    gates.insert(
-        "depth".to_string(),
-        vec!["approve".to_string(), "adjust".to_string()],
-    );
-
     let mut app = TuiApp::with_initial_view(InitialView::Runs);
     app.bootstrapped = true;
     app.connected_role = Some(Role::Admin);
@@ -7861,16 +6575,6 @@ pub fn seeded_app() -> TuiApp {
     app.selected_run_id = Some(run_waiting_id.clone());
     app.active_run = Some(run_waiting);
     app.workflows = vec![WorkflowSummaryView {
-        name: "fragua".into(),
-        description: "Plan, implement, and verify changes".into(),
-        place: WorkflowPlace::Project,
-        node_count: 3,
-    }];
-    app.start_form.workflow_detail = Some(WorkflowSourceView {
-        name: "fragua".into(),
-        place: WorkflowPlace::Project,
-        revision: "rev-1".into(),
-        source: "version: 1\n".into(),
         inputs: vec![WorkflowInputView {
             name: "request".into(),
             kind: WorkflowInputKind::Text,
@@ -7880,9 +6584,15 @@ pub fn seeded_app() -> TuiApp {
             values: Vec::new(),
             is_request: true,
         }],
-        gates,
-    });
-    app.workflow_graphs.insert("fragua".into(), graph.clone());
+        name: "fragua".into(),
+        description: "Plan, implement, and verify changes".into(),
+        place: WorkflowPlace::Project,
+        node_count: 3,
+        has_agents: true,
+    }];
+    let workflows = app.workflows.clone();
+    // Nobody is on New run, so the list asks nothing.
+    app.take_workflows(None, &workflows);
     app.run_graph_revisions.insert(run_waiting_id.clone(), 4);
     app.run_graphs.insert(run_waiting_id, graph);
     app.plan_review = Some(PlanReviewState::new(
@@ -8053,16 +6763,18 @@ mod voice_tests {
         app.set_active_run(Some(run.clone()));
         app.selected_node = 1;
         app.session_action(false);
-        app.steer_input.insert_paste("Keep this");
-        assert_eq!(app.draft_agent().unwrap().id, run.sessions[1].id);
+        app.paste_message("Keep this");
+        let node = |app: &TuiApp| app.recipient().map(|to| to.step);
+        assert_eq!(node(&app), Some(run.sessions[1].node.to_string()));
         run.sessions[1].active = false;
         app.set_active_run(Some(run.clone()));
-        assert!(app.draft_agent().is_none());
-        app.handle_steer_input_key(KeyEvent::plain(KeyCode::Enter));
-        assert_eq!(app.steer_input.as_str(), "Keep this");
+        assert_eq!(app.recipient(), None);
+        let sent = app.handle_message_key(KeyEvent::plain(KeyCode::Enter));
+        assert!(sent.effects.is_empty());
+        assert_eq!(app.message_box.text.as_str(), "Keep this");
         app.session_action(false);
-        assert!(app.steer_input.as_str().is_empty());
-        assert_eq!(app.draft_agent().unwrap().id, run.sessions[0].id);
+        assert!(app.message_box.text.is_empty());
+        assert_eq!(node(&app), Some(run.sessions[0].node.to_string()));
     }
 
     #[test]
@@ -8188,6 +6900,9 @@ mod voice_tests {
             ]
         );
         app.voice.back_mut().unwrap().text = "text ".repeat(400);
+        app.screen = ScreenId::LiveSession;
+        let theme = crate::theme::TuiTheme::plain_unicode();
+        let _ = crate::views::render_app_to_text(&mut app, 80, 24, &theme);
         let tail = app.voice_tail_start();
         assert!(tail > 1);
         app.handle_live_session_key(KeyEvent::plain(KeyCode::Up));
@@ -8538,7 +7253,10 @@ mod voice_tests {
             ScreenId::EditorDiagnostics,
             "delayed DecisionLoaded must not hijack EditorDiagnostics and strand recovery"
         );
-        let _ = app.apply_news(News::RunStarted(delayed_run.clone()));
+        let _ = app.apply_news(News::RunStarted {
+            screen: crate::intent::NewRunId::Project(None),
+            run: delayed_run.clone(),
+        });
         assert_eq!(
             app.screen,
             ScreenId::EditorDiagnostics,

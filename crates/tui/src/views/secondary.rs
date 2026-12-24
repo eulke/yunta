@@ -1017,7 +1017,7 @@ pub(crate) fn render_providers(
         status_area,
         "NORMAL",
         "Providers",
-        "j/k provider | J/K scroll | p probe | r refresh | 1-8/M views | : palette | ? keys",
+        "j/k provider | J/K scroll | p probe | T test turn | r refresh | 1-8/M views | : palette | ? keys",
         theme,
     );
 }
@@ -1112,10 +1112,9 @@ fn provider_probe_lines(
             "p probes how this provider would launch on the daemon's machine; no turn is sent.",
             theme.muted(),
         ),
-        Some(ProviderProbe::Running) => push(
-            "Probing: the CLI starts inside the sandbox; no turn is sent.",
-            theme.muted(),
-        ),
+        Some(ProviderProbe::Running) => {
+            push("Probing: the CLI starts inside the sandbox.", theme.muted())
+        }
         Some(ProviderProbe::Failed(fix)) => {
             push(&format!("Probe failed: {fix}"), theme.tone(Tone::Danger))
         }

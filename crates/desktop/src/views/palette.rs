@@ -223,7 +223,7 @@ impl PaletteOverlay {
                     cx.notify();
                 });
                 self.connection.update(cx, |c, cx| {
-                    c.watch_run(run_id.clone(), cx);
+                    c.watch_shown_runs(cx);
                     c.load_decision(run_id, decision_id, cx);
                 });
             }

@@ -1,0 +1,2477 @@
+//! What a New run screen holds, sends and says: the state machine the terminal and the desktop
+//! paint, with no I/O, no clock, no painting and no key names.
+//!
+//! One [`NewRun`] is one project's screen. What a person does goes in through [`NewRun::act`],
+//! what the daemon answers through one method per answer, and a [`Reaction`] comes out: the call
+//! to send and where the focus goes. Everything a screen paints is read from the other methods,
+//! already in words.
+//!
+//! The daemon is the only judge of a request. The model asks `run.preflight` about what it holds
+//! so a person sees early what the run does and what stops it, and never waits for that answer:
+//! [`Action::Start`] sends `run.start` at once, and a refusal repaints the screen. A start kept
+//! back until a check agrees loses the tap that also leaves the text field.
+//!
+//! A correction is the exception. The daemon starts one from any commit, the one that failed
+//! included, so its start asks first and goes out on the answer. The press is kept meanwhile.
+//!
+//! A pick is held only where it differs from what the workflow or the project says, so no request
+//! carries a default and applying the default stays the daemon's. What is painted is derived from
+//! what is held and from the last report. An issue of that report is painted while the part of
+//! the request it judged stands as it was, so taking a way out clears its words before the next
+//! report arrives.
+//!
+//! The web holds the same rules in its own code. `yunta_testkit::new_run` is the script every
+//! screen runs, this model included: a rule all of them share is a case there.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+
+use yunta_domain::id::{GateId, OptionId, ProjectId, RunId, RunnerName};
+use yunta_protocol::error::ProtocolError;
+use yunta_protocol::methods::{PreflightMode, RunPreflightParams, RunRequest, RunStartParams};
+use yunta_protocol::views::{
+    EarlyAnswer, EarlyDecision, ExecutionPlan, ExecutionRunner, ExecutionStep, LaunchIssueView,
+    PreflightIssue, PreflightIssueKind, PreflightReport, ProjectView, RemediationAction,
+    RunOutline, RunView, WorkflowInputKind, WorkflowInputView, WorkflowPlace, WorkflowSummaryView,
+};
+
+/// The label that opens what the summary leaves out, and the one that closes it.
+pub const DETAILS: &str = "Details";
+pub const HIDE_DETAILS: &str = "Hide details";
+/// The heading over [`NewRun::recent_runs`].
+pub const RECENT_RUNS: &str = "Start from a recent run";
+/// What the workflow picker says when the search leaves no row.
+pub const NO_WORKFLOW_MATCHES: &str = "No workflow matches.";
+/// The last line of the model picker.
+pub const MODELS_SCOPE: &str = "Applies to this run only.";
+/// What [`ModelPicker::Steps`] shows for all steps while their models differ.
+pub const CHOSEN_BY_STEP: &str = "Chosen by step";
+/// The heading over the gates a person can answer before the start.
+pub const DECIDE_EARLY: &str = "Decide now, if you already know";
+pub const INCLUDE_UNCOMMITTED: &str = "Include uncommitted changes";
+
+const ASK_ME: &str = "Ask me";
+
+/// What the screen says of a run with more steps than a report lists.
+const STEPS_LEFT_OUT: &str =
+    "This run has more steps than the model picker lists. The rest keep their own models.";
+
+/// What the daemon calls the directory it was started in.
+const DAEMON_PROJECT: &str = "default";
+
+/// An answer names itself on the pill only under this many characters: a longer one makes the
+/// pill wrap on a phone.
+const NAMED_ANSWER_CHARS: usize = 24;
+
+/// Three runs read at a glance under the box and keep the screen on one page.
+const RECENT_RUNS_SHOWN: usize = 3;
+
+/// The project and the workspace every request of a screen names, when it names one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Target {
+    pub project: Option<String>,
+    pub workspace: Option<String>,
+}
+
+/// What a New run screen writes into: the text, or one declared input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Field {
+    /// The one text of the run, whatever the workflow uses it for: every input bound to the
+    /// request reads it.
+    Text,
+    Input(String),
+}
+
+/// What a person does on the screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Comes to the screen, the first time or again.
+    Open,
+    /// Goes elsewhere. The screen keeps what it holds.
+    Leave,
+    /// Makes a field's text `text` and stays in the field.
+    Type {
+        field: Field,
+        text: String,
+    },
+    /// Leaves the field typed into.
+    LeaveField,
+    /// Takes the offer to write a text the workflow does not ask for.
+    OpenText,
+    /// Picks `value` for an input offered as a choice or a checkbox.
+    Choose {
+        input: String,
+        value: String,
+    },
+    PickWorkflow(String),
+    PickRecent(RecentRun),
+    /// Picks `runner` for `step`, or for every step a request may pick for when it names none.
+    /// `None` is the workflow's own runner.
+    PickModel {
+        step: Option<String>,
+        runner: Option<String>,
+    },
+    /// Answers `gate` before the run reaches it, or takes the answer back.
+    Decide {
+        gate: String,
+        answer: Option<String>,
+    },
+    AskAtEveryGate(bool),
+    StartFrom(String),
+    IncludeUncommitted(bool),
+    Start,
+    Take(Remedy),
+}
+
+impl Action {
+    /// Whether it starts the run, which a screen withholds from who may not start one.
+    #[must_use]
+    pub const fn starts(&self) -> bool {
+        matches!(
+            self,
+            Self::Start | Self::Take(Remedy::TryAgain | Remedy::RepeatCommit)
+        )
+    }
+}
+
+/// What a step asks of the screen that made it.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[must_use = "the screen sends the call and moves the focus"]
+pub struct Reaction {
+    pub send: Option<Call>,
+    pub focus: Option<Focus>,
+}
+
+/// A call for the daemon.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Call {
+    /// Its answer goes back with its question, to [`NewRun::checked`] or
+    /// [`NewRun::check_failed`].
+    Preflight {
+        question: Question,
+        params: Box<RunPreflightParams>,
+    },
+    /// Its answer goes to [`NewRun::started`] or [`NewRun::start_failed`].
+    Start(Box<RunStartParams>),
+}
+
+/// Which `run.preflight` of a [`NewRun`] an answer is for. Not the request that call carries: a
+/// person can ask the same one twice, and only the last answer counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Question(u64);
+
+/// Where the focus goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Focus {
+    /// A field of the box, or one of [`NewRun::options`], whose picker the screen opens.
+    Field(Field),
+    /// One of [`Notice::ways_out`].
+    WayOut(WayOut),
+}
+
+/// What a person can do about what stops the start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WayOut {
+    /// Settled on this screen, by [`Action::Take`].
+    Here(Remedy),
+    /// Settled in another place, where the screen takes the person.
+    Elsewhere(RemediationAction),
+}
+
+/// A way out this model takes itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Remedy {
+    /// Sends the start the daemon answered with an error once more.
+    TryAgain,
+    /// Gives `runner` to every step whose own cannot launch. `model` is what people call it.
+    UseModel { runner: String, model: String },
+    /// Asks the same question once more, for what changed outside the screen.
+    CheckAgain,
+    /// Starts a correction from the commit the stopped run started from.
+    RepeatCommit,
+    /// Drops every model, answer and asking rule picked for the workflow.
+    ClearModelsAndDecisions,
+}
+
+impl fmt::Display for WayOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Here(Remedy::TryAgain) => f.write_str("Try again"),
+            Self::Here(Remedy::UseModel { model, .. }) => write!(f, "Use {model}"),
+            Self::Here(Remedy::CheckAgain) => f.write_str("Check again"),
+            Self::Here(Remedy::RepeatCommit) => f.write_str("Repeat on the same commit"),
+            Self::Here(Remedy::ClearModelsAndDecisions) => {
+                f.write_str("Clear models and decisions")
+            }
+            Self::Elsewhere(action) => match action {
+                RemediationAction::InitProject => f.write_str("Initialize project config"),
+                RemediationAction::EditConfig { scope } => {
+                    write!(f, "Open {} Settings", capital(scope))
+                }
+                RemediationAction::CheckProviders => f.write_str("Open Providers"),
+                RemediationAction::RunMigrate => f.write_str("Open Migration panel"),
+                RemediationAction::InspectWorkflow { .. } => f.write_str("Open Workflow Studio"),
+            },
+        }
+    }
+}
+
+/// A run's request and workflow, to start another like it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentRun {
+    pub request: String,
+    pub workflow: String,
+}
+
+/// The state of one New run screen. A screen keeps one per project and workspace, and a separate
+/// one for each correction, so neither writes into the other.
+#[derive(Debug, Clone)]
+pub struct NewRun {
+    target: Target,
+    subject: Subject,
+    project: Option<ProjectView>,
+    workflows: Option<Vec<WorkflowSummaryView>>,
+    recent: Vec<RecentRun>,
+
+    /// Trimmed, and one across workflows.
+    text: String,
+    /// The branch or the commit the run starts from. `None` is the project's own branch.
+    starts_from: Option<String>,
+    uncommitted: bool,
+    /// By workflow, so picking another and coming back finds it as it was.
+    setups: BTreeMap<String, Setup>,
+    /// The text of the field the person is in, as they typed it.
+    typing: Option<(Field, String)>,
+    /// Whether the person took the offer to write a text nothing asks for.
+    text_open: bool,
+
+    open: bool,
+    questions: u64,
+    asked: Option<Asked>,
+    answer: Option<Answer>,
+    start: Start,
+}
+
+/// What the screen starts.
+#[derive(Debug, Clone)]
+enum Subject {
+    /// A run of the workflow picked, or of the first offered.
+    Draft {
+        picked: Option<String>,
+    },
+    Correction(Correction),
+}
+
+/// A run that corrects a stopped one. Its workflow is the stopped run's.
+#[derive(Debug, Clone)]
+struct Correction {
+    run: RunId,
+    workflow: String,
+    base_sha: String,
+    /// The repository the stopped run worked in, when its record says so.
+    repository: Option<ProjectId>,
+    idempotency_key: String,
+}
+
+/// What a person set for one workflow, never a default.
+#[derive(Debug, Clone, Default)]
+struct Setup {
+    /// Only what [`WorkflowInputView::held`] returns.
+    inputs: BTreeMap<String, String>,
+    /// By the step's path.
+    runners: BTreeMap<String, RunnerName>,
+    answers: BTreeMap<GateId, OptionId>,
+    /// Asking at every gate hides the answers and sends none, and keeps them for when it is off.
+    asks_at_every_gate: bool,
+}
+
+/// The last question sent.
+#[derive(Debug, Clone)]
+struct Asked {
+    question: Question,
+    run: RunRequest,
+    /// Sent by [`Remedy::CheckAgain`].
+    again: bool,
+}
+
+/// What the daemon last said, and the request it said it of.
+#[derive(Debug, Clone)]
+struct Answer {
+    run: RunRequest,
+    report: PreflightReport,
+    /// The issues the report before it also had, when the person asked to check again.
+    confirmed: Vec<PreflightIssue>,
+}
+
+/// Where the last start stands.
+#[derive(Debug, Clone)]
+enum Start {
+    /// None is in flight, and nothing the screen paints is about the last one.
+    Ready,
+    /// A correction asked which commit it starts from, and goes out on the answer.
+    Asking(RunRequest),
+    /// The request as the screen holds it. The one sent can name a commit where this has a branch.
+    InFlight(RunRequest),
+    /// It was not sent: this field needs a value.
+    Unfilled(Field),
+    /// The daemon answered it with an error that carries no report.
+    Failed {
+        run: RunRequest,
+        error: ProtocolError,
+    },
+}
+
+impl NewRun {
+    /// The screen of `target` with nothing picked.
+    #[must_use]
+    pub fn new(target: Target) -> Self {
+        Self::of(target, Subject::Draft { picked: None }, String::new())
+    }
+
+    /// The screen that corrects `stopped`, starting from its request. Every start it sends
+    /// carries `idempotency_key`, so a retry cannot start two corrections.
+    #[must_use]
+    pub fn correcting(target: Target, stopped: &RunView, idempotency_key: String) -> Self {
+        let correction = Correction {
+            run: stopped.id.clone(),
+            workflow: stopped.workflow.clone(),
+            base_sha: stopped.base_sha.clone(),
+            repository: (stopped.target.as_ref()).map(|target| target.repository_id.clone()),
+            idempotency_key,
+        };
+        let text = stopped.request.as_deref().unwrap_or_default().trim();
+        Self::of(target, Subject::Correction(correction), text.to_string())
+    }
+
+    fn of(target: Target, subject: Subject, text: String) -> Self {
+        Self {
+            target,
+            subject,
+            project: None,
+            workflows: None,
+            recent: Vec::new(),
+            text,
+            starts_from: None,
+            uncommitted: false,
+            setups: BTreeMap::new(),
+            typing: None,
+            text_open: false,
+            open: false,
+            questions: 0,
+            asked: None,
+            answer: None,
+            start: Start::Ready,
+        }
+    }
+
+    // What a person does.
+
+    /// Takes one step of a person. While a start is in flight a step changes nothing held, so
+    /// the answer that lands is about what the screen shows.
+    pub fn act(&mut self, action: Action) -> Reaction {
+        match action {
+            Action::Open => self.open = true,
+            Action::Leave => self.open = false,
+            _ => {}
+        }
+        if self.is_starting() {
+            return Reaction::default();
+        }
+        if !matches!(action, Action::Type { .. }) {
+            self.hold_typed();
+        }
+        let focus = match action {
+            Action::Type { field, text } => {
+                self.type_text(field, text);
+                return Reaction::default();
+            }
+            Action::Start => return self.send_start(),
+            Action::Take(remedy) => return self.take(remedy),
+            Action::Open => self.first_to_write(),
+            // Nobody waits for the last answer, and coming back asks again: what stopped the
+            // start may be repaired in the place the person went to.
+            Action::Leave => {
+                self.asked = None;
+                None
+            }
+            Action::LeaveField => None,
+            Action::OpenText => {
+                self.text_open = true;
+                self.first_to_write()
+            }
+            Action::Choose { input, value } => {
+                self.hold(&Field::Input(input), &value);
+                None
+            }
+            Action::PickWorkflow(name) => self.pick_workflow(name),
+            Action::PickRecent(run) => {
+                self.text = run.request;
+                self.pick_workflow(run.workflow)
+            }
+            Action::PickModel { step, runner } => {
+                self.pick_model(step.as_deref(), runner.as_deref());
+                None
+            }
+            Action::Decide { gate, answer } => {
+                self.decide(&gate, answer.as_deref());
+                None
+            }
+            Action::AskAtEveryGate(on) => {
+                if let Some(setup) = self.setup_mut() {
+                    setup.asks_at_every_gate = on;
+                }
+                None
+            }
+            Action::StartFrom(branch) => {
+                let own = self.project.as_ref().is_some_and(|p| p.base == branch);
+                self.starts_from = (!own).then_some(branch);
+                None
+            }
+            Action::IncludeUncommitted(on) => {
+                self.uncommitted = on;
+                None
+            }
+        };
+        Reaction {
+            send: self.ask(),
+            focus,
+        }
+    }
+
+    fn type_text(&mut self, field: Field, text: String) {
+        if self.typing.as_ref().is_some_and(|(at, _)| *at != field) {
+            self.hold_typed();
+        }
+        self.typing = Some((field, text));
+    }
+
+    fn hold_typed(&mut self) {
+        if let Some((field, text)) = self.typing.take() {
+            self.hold(&field, &text);
+        }
+    }
+
+    fn hold(&mut self, field: &Field, text: &str) {
+        let name = match field {
+            Field::Text => {
+                self.text = text.trim().to_string();
+                return;
+            }
+            Field::Input(name) => name,
+        };
+        let Some(held) = self
+            .input(name)
+            .map(|input| input.held(text).map(str::to_string))
+        else {
+            return;
+        };
+        let Some(setup) = self.setup_mut() else {
+            return;
+        };
+        match held {
+            Some(text) => setup.inputs.insert(name.clone(), text),
+            None => setup.inputs.remove(name),
+        };
+    }
+
+    fn pick_workflow(&mut self, name: String) -> Option<Focus> {
+        let offered = self.offers(&name);
+        match &mut self.subject {
+            Subject::Draft { picked } if offered => *picked = Some(name),
+            Subject::Draft { .. } | Subject::Correction(_) => return None,
+        }
+        self.start = Start::Ready;
+        self.text_open = false;
+        self.first_to_write()
+    }
+
+    fn pick_model(&mut self, step: Option<&str>, runner: Option<&str>) {
+        let paths: Vec<String> = self
+            .plan()
+            .into_iter()
+            .flat_map(|plan| &plan.steps)
+            .filter(|at| step.is_none_or(|path| path == at.path))
+            .map(|at| at.path.clone())
+            .collect();
+        self.give_runner(&paths, runner);
+    }
+
+    /// Gives `runner` to each step at `paths` a request may pick for, or its own back when it is
+    /// `None`. A step the runner cannot launch in keeps what it has.
+    fn give_runner(&mut self, paths: &[String], runner: Option<&str>) {
+        let choice = runner.and_then(|name| self.choice(name));
+        if choice.is_none() && runner.is_some() {
+            return;
+        }
+        let given = choice.and_then(|choice| RunnerName::parse(&choice.name).ok());
+        let launches = |step: &&ExecutionStep| {
+            choice.is_none_or(|choice| choice.cannot_launch_in(step).is_none())
+        };
+        let picks: Vec<(String, Option<RunnerName>)> = self
+            .open_steps()
+            .into_iter()
+            .filter(|step| paths.contains(&step.path))
+            .filter(launches)
+            .map(|step| {
+                let own = |runner: &RunnerName| own_runners(step) == [runner.as_str()];
+                (
+                    step.path.clone(),
+                    given.clone().filter(|runner| !own(runner)),
+                )
+            })
+            .collect();
+        let Some(setup) = self.setup_mut() else {
+            return;
+        };
+        for (path, pick) in picks {
+            match pick {
+                Some(runner) => setup.runners.insert(path, runner),
+                None => setup.runners.remove(&path),
+            };
+        }
+    }
+
+    fn decide(&mut self, gate: &str, answer: Option<&str>) {
+        let offered = self.decisions().iter().any(|decision| {
+            decision.gate == gate
+                && answer.is_none_or(|id| decision.answers.iter().any(|a| a.id == id))
+        });
+        let (true, Ok(gate)) = (offered, GateId::parse(gate)) else {
+            return;
+        };
+        let answer = answer.and_then(|id| OptionId::parse(id).ok());
+        let Some(setup) = self.setup_mut().filter(|setup| !setup.asks_at_every_gate) else {
+            return;
+        };
+        match answer {
+            Some(answer) => setup.answers.insert(gate, answer),
+            None => setup.answers.remove(&gate),
+        };
+    }
+
+    fn take(&mut self, remedy: Remedy) -> Reaction {
+        match remedy {
+            Remedy::TryAgain => return self.send_start(),
+            Remedy::CheckAgain => {
+                // What changed outside may be what failed the last start too.
+                if matches!(self.start, Start::Failed { .. }) {
+                    self.start = Start::Ready;
+                }
+                return Reaction {
+                    send: self.request().map(|run| self.question(run, true)),
+                    focus: None,
+                };
+            }
+            Remedy::UseModel { runner, .. } => {
+                let blocked: Vec<String> = self
+                    .blocked_steps()
+                    .iter()
+                    .map(|step| step.path.clone())
+                    .collect();
+                self.give_runner(&blocked, Some(&runner));
+            }
+            Remedy::RepeatCommit => {
+                if let Subject::Correction(correction) = &self.subject {
+                    self.starts_from = Some(correction.base_sha.clone());
+                }
+                return self.send_start();
+            }
+            Remedy::ClearModelsAndDecisions => {
+                if let Some(setup) = self.setup_mut() {
+                    *setup = Setup {
+                        inputs: std::mem::take(&mut setup.inputs),
+                        ..Setup::default()
+                    };
+                }
+            }
+        }
+        Reaction {
+            send: self.ask(),
+            focus: self.first_to_write(),
+        }
+    }
+
+    /// Sends the start, or says why there is nothing to send yet. A correction asks first: only
+    /// an answer says whether its commit holds the fix, and an earlier one may be old.
+    fn send_start(&mut self) -> Reaction {
+        let Some(run) = self.request() else {
+            return Reaction {
+                send: None,
+                focus: self.first_way_out(),
+            };
+        };
+        if self.first_unfilled().is_none() && self.stopped_commit().is_some() {
+            self.start = Start::Asking(run.clone());
+            return Reaction {
+                send: Some(self.question(run, false)),
+                focus: None,
+            };
+        }
+        self.start_or_stop(run)
+    }
+
+    /// Sends the start of `run`, unless what the screen knows stops it. A start that stops here
+    /// leaves the field the person was in, so it asks about a text it took from it.
+    fn start_or_stop(&mut self, run: RunRequest) -> Reaction {
+        self.start = Start::Ready;
+        let stop = match self.first_unfilled() {
+            Some(field) => {
+                self.start = Start::Unfilled(field.clone());
+                Some(Focus::Field(field))
+            }
+            None if self.corrects_elsewhere() => {
+                Some(Focus::WayOut(WayOut::Here(Remedy::CheckAgain)))
+            }
+            None => self
+                .starts_from_the_stopped_commit()
+                .then_some(Focus::WayOut(WayOut::Here(Remedy::RepeatCommit))),
+        };
+        if stop.is_some() || self.starts_from_no_commit() {
+            return Reaction {
+                send: self.ask(),
+                focus: stop,
+            };
+        }
+        let (corrects, idempotency_key) = match &self.subject {
+            Subject::Draft { .. } => (None, None),
+            Subject::Correction(correction) => (
+                Some(correction.run.clone()),
+                Some(correction.idempotency_key.clone()),
+            ),
+        };
+        // The branch can move before the daemon has the start, so a correction names the commit it
+        // checked.
+        let base = match (self.stopped_commit(), self.last_answer()) {
+            (Some(_), Some(answer)) => answer.report.base_sha.clone(),
+            _ => run.base.clone(),
+        };
+        self.start = Start::InFlight(run.clone());
+        Reaction {
+            send: Some(Call::Start(Box::new(RunStartParams {
+                corrects,
+                run: RunRequest {
+                    base,
+                    idempotency_key,
+                    ..run
+                },
+                return_after_commit: true,
+            }))),
+            focus: None,
+        }
+    }
+
+    // What the daemon answers.
+
+    /// The project the screen starts runs in, from `project.get`.
+    pub fn project_read(&mut self, project: ProjectView) {
+        self.project = Some(project);
+    }
+
+    /// The workflows on offer, from `workflow.list`. A list that still offers the workflow on
+    /// screen keeps it there, whatever its order.
+    pub fn workflows_listed(&mut self, workflows: Vec<WorkflowSummaryView>) -> Reaction {
+        let on_screen = self.workflow().map(str::to_string);
+        let stays = on_screen
+            .as_ref()
+            .is_some_and(|name| workflows.iter().any(|workflow| workflow.name == *name));
+        if !stays && !self.is_starting() {
+            self.hold_typed();
+        }
+        self.workflows = Some(workflows);
+        if let (true, Subject::Draft { picked }) = (stays, &mut self.subject) {
+            picked.clone_from(&on_screen);
+        }
+        if self.is_starting() {
+            return Reaction::default();
+        }
+        let moved = self.open && self.workflow() != on_screen.as_deref();
+        Reaction {
+            send: self.ask(),
+            focus: moved.then(|| self.first_to_write()).flatten(),
+        }
+    }
+
+    /// The project's runs, from `run.list`, in any order.
+    pub fn runs_listed(&mut self, runs: &[RunView]) {
+        let mut newest: Vec<&RunView> = runs.iter().collect();
+        newest.sort_by(|a, b| b.id.cmp(&a.id));
+        self.recent.clear();
+        for run in newest {
+            let recent = RecentRun {
+                request: run.request.as_deref().unwrap_or_default().trim().into(),
+                workflow: run.workflow.clone(),
+            };
+            if !recent.request.is_empty() && !self.recent.contains(&recent) {
+                self.recent.push(recent);
+            }
+        }
+    }
+
+    /// The report that answers `question`. One that answers an older question changes nothing.
+    pub fn checked(&mut self, question: Question, report: PreflightReport) -> Reaction {
+        let Some(asked) = self.asked.as_ref().filter(|a| a.question == question) else {
+            return Reaction::default();
+        };
+        let before = self.answer.take().filter(|_| asked.again);
+        let confirmed = before
+            .into_iter()
+            .flat_map(|answer| answer.report.issues)
+            .filter(|issue| report.issues.contains(issue))
+            .collect();
+        self.answer = Some(Answer {
+            run: asked.run.clone(),
+            report,
+            confirmed,
+        });
+        match &self.start {
+            Start::Asking(run) => self.start_or_stop(run.clone()),
+            _ => Reaction::default(),
+        }
+    }
+
+    /// `question` was not sent, so the next step asks again.
+    pub fn check_withheld(&mut self, question: Question) {
+        self.asked.take_if(|asked| asked.question == question);
+    }
+
+    /// `question` got an error and no report. The screen says it only of a start that waited for
+    /// the answer. Any other start needs no report and says its own errors, and the next step asks
+    /// again.
+    pub fn check_failed(&mut self, question: Question, error: ProtocolError) -> Reaction {
+        let last = self.asked.take_if(|asked| asked.question == question);
+        let (Some(_), Start::Asking(run)) = (last, &self.start) else {
+            return Reaction::default();
+        };
+        self.start = Start::Failed {
+            run: run.clone(),
+            error,
+        };
+        Reaction {
+            send: None,
+            focus: self.first_way_out(),
+        }
+    }
+
+    /// The run exists: the screen gives way to it and forgets what the run took. The other
+    /// workflows keep their setup.
+    pub fn started(&mut self) {
+        let Start::InFlight(run) = &self.start else {
+            return;
+        };
+        self.setups.remove(&run.workflow);
+        self.start = Start::Ready;
+        self.text.clear();
+        self.text_open = false;
+        self.starts_from = None;
+        self.uncommitted = false;
+        self.asked = None;
+        self.open = false;
+        if let Some(answer) = &mut self.answer {
+            answer.report.issues.clear();
+        }
+    }
+
+    /// The daemon did not start the run. A refusal carries the report that judged it, which
+    /// becomes the last answer; any other error is painted in its own words.
+    pub fn start_failed(&mut self, error: ProtocolError) -> Reaction {
+        let Start::InFlight(run) = std::mem::replace(&mut self.start, Start::Ready) else {
+            return Reaction::default();
+        };
+        let Some(report) = PreflightReport::of_refusal(&error) else {
+            self.start = Start::Failed { run, error };
+            return Reaction {
+                send: None,
+                focus: self.first_way_out(),
+            };
+        };
+        // A check still in flight judged less than this refusal: its answer is not waited for.
+        // A screen nobody is on takes it as unasked, so coming back asks again.
+        let question = self.next_question();
+        self.asked = self.open.then(|| Asked {
+            question,
+            run: run.clone(),
+            again: false,
+        });
+        self.answer = Some(Answer {
+            run,
+            report,
+            confirmed: Vec::new(),
+        });
+        let named = self.issues().into_iter().find_map(|i| self.field_named(i));
+        Reaction {
+            send: None,
+            focus: named.map(Focus::Field).or_else(|| self.first_way_out()),
+        }
+    }
+
+    // What it holds and asks.
+
+    /// Whether the person is on the screen.
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Whether a start is on its way, which holds the screen still.
+    #[must_use]
+    pub const fn is_starting(&self) -> bool {
+        matches!(self.start, Start::Asking(_) | Start::InFlight(_))
+    }
+
+    /// The name of the workflow the screen starts, or `None` while none is offered.
+    #[must_use]
+    pub fn workflow(&self) -> Option<&str> {
+        match &self.subject {
+            Subject::Correction(correction) => Some(&correction.workflow),
+            Subject::Draft { picked } => {
+                let offered = self.workflows.as_ref()?;
+                let picked = picked.as_deref().filter(|name| self.offers(name));
+                picked.or_else(|| offered.first().map(|workflow| workflow.name.as_str()))
+            }
+        }
+    }
+
+    /// Whether nobody said yet which workflows there are, so there is none to start. A correction
+    /// knows its own.
+    #[must_use]
+    pub const fn awaits_workflows(&self) -> bool {
+        matches!(self.subject, Subject::Draft { .. }) && self.workflows.is_none()
+    }
+
+    /// The last report about the workflow on screen, for what its details list.
+    #[must_use]
+    pub fn report(&self) -> Option<&PreflightReport> {
+        self.last_answer().map(|answer| &answer.report)
+    }
+
+    fn last_answer(&self) -> Option<&Answer> {
+        let workflow = self.workflow()?;
+        self.answer
+            .as_ref()
+            .filter(|answer| answer.run.workflow == workflow)
+    }
+
+    /// Everything held, as a request. The text still being typed is not in it.
+    fn request(&self) -> Option<RunRequest> {
+        let setup = self.setup().cloned().unwrap_or_default();
+        Some(RunRequest {
+            workspace: self.target.workspace.clone(),
+            project: self.target.project.clone(),
+            workflow: self.workflow()?.to_string(),
+            request: (!self.text.is_empty()).then(|| self.text.clone()),
+            inputs: setup.inputs,
+            gates: if setup.asks_at_every_gate {
+                BTreeMap::new()
+            } else {
+                setup.answers
+            },
+            ask_always: setup.asks_at_every_gate,
+            base: self.starts_from.clone(),
+            with_changes: self.uncommitted,
+            runners: setup.runners,
+            work_item: None,
+            idempotency_key: None,
+        })
+    }
+
+    /// The question about what is held, unless nobody is on the screen or it is the last asked.
+    fn ask(&mut self) -> Option<Call> {
+        let run = self.request().filter(|_| self.open)?;
+        let asked = self.asked.as_ref().is_some_and(|asked| asked.run == run);
+        (!asked).then(|| self.question(run, false))
+    }
+
+    fn question(&mut self, run: RunRequest, again: bool) -> Call {
+        let question = self.next_question();
+        self.asked = Some(Asked {
+            question,
+            run: run.clone(),
+            again,
+        });
+        Call::Preflight {
+            question,
+            params: Box::new(RunPreflightParams {
+                run,
+                mode: PreflightMode::Readiness,
+            }),
+        }
+    }
+
+    fn next_question(&mut self) -> Question {
+        self.questions += 1;
+        Question(self.questions)
+    }
+
+    fn setup(&self) -> Option<&Setup> {
+        self.setups.get(self.workflow()?)
+    }
+
+    fn setup_mut(&mut self) -> Option<&mut Setup> {
+        let workflow = self.workflow()?.to_string();
+        Some(self.setups.entry(workflow).or_default())
+    }
+
+    fn offers(&self, workflow: &str) -> bool {
+        self.workflows
+            .iter()
+            .flatten()
+            .any(|offered| offered.name == workflow)
+    }
+
+    /// The inputs the workflow declares, or `None` while nothing says them. A report reads the
+    /// workflow as it is, so its inputs win over a list that may be older.
+    fn inputs(&self) -> Option<&[WorkflowInputView]> {
+        let reported = self
+            .report()
+            .map(|report| report.inputs.as_slice())
+            .filter(|inputs| !inputs.is_empty());
+        reported.or_else(|| self.listed().map(|workflow| workflow.inputs.as_slice()))
+    }
+
+    /// The workflow as the list gives it.
+    fn listed(&self) -> Option<&WorkflowSummaryView> {
+        let workflow = self.workflow()?;
+        let mut offered = self.workflows.iter().flatten();
+        offered.find(|summary| summary.name == workflow)
+    }
+
+    fn input(&self, name: &str) -> Option<&WorkflowInputView> {
+        self.inputs()?.iter().find(|input| input.name == name)
+    }
+
+    /// The inputs that are not the text, in declaration order: the ones the box asks for when
+    /// `needed`, else the options.
+    fn own_inputs(&self, needed: bool) -> impl Iterator<Item = &WorkflowInputView> {
+        self.inputs()
+            .unwrap_or_default()
+            .iter()
+            .filter(move |input| !input.is_request && input.needs_value() == needed)
+    }
+
+    fn takes_request(&self) -> bool {
+        self.inputs()
+            .is_none_or(|inputs| inputs.iter().any(|input| input.is_request))
+    }
+
+    /// What `field` holds, the text still being typed included.
+    fn held(&self, field: &Field) -> Option<&str> {
+        let typed = self.typed(field);
+        match field {
+            Field::Text => Some(typed.unwrap_or(&self.text).trim()).filter(|text| !text.is_empty()),
+            Field::Input(name) => match typed {
+                Some(text) => self.input(name)?.held(text),
+                None => self.setup()?.inputs.get(name).map(String::as_str),
+            },
+        }
+    }
+
+    fn typed(&self, field: &Field) -> Option<&str> {
+        self.typing
+            .as_ref()
+            .filter(|(at, _)| at == field)
+            .map(|(_, text)| text.as_str())
+    }
+
+    /// The first field, in declaration order, that needs a value and holds none.
+    fn first_unfilled(&self) -> Option<Field> {
+        self.inputs()?
+            .iter()
+            .filter(|input| input.needs_value())
+            .map(field_of)
+            .find(|field| self.held(field).is_none())
+    }
+
+    /// Where a person starts writing, when the workflow asks for something or they wrote a text.
+    fn first_to_write(&self) -> Option<Focus> {
+        let field = match self.text_box() {
+            BoxText::Shown(_) => Field::Text,
+            BoxText::Offered(_) => field_of(self.own_inputs(true).next()?),
+        };
+        Some(Focus::Field(field))
+    }
+
+    fn first_way_out(&self) -> Option<Focus> {
+        let way_out = self.notice()?.ways_out.into_iter().next()?;
+        Some(Focus::WayOut(way_out))
+    }
+
+    /// The issues of the last report that still speak of what is held: when the part of the
+    /// request an issue is about changed since, nothing judged the change yet.
+    fn issues(&self) -> Vec<&PreflightIssue> {
+        let (Some(answer), Some(run)) = (self.last_answer(), self.request()) else {
+            return Vec::new();
+        };
+        let judged = &answer.run;
+        let stands = |issue: &&PreflightIssue| match &issue.kind {
+            PreflightIssueKind::InputMissing { input }
+            | PreflightIssueKind::InputInvalid { input, .. } => match self.field_named(issue) {
+                Some(Field::Text) => judged.request.as_deref() == self.held(&Field::Text),
+                Some(field) => judged.inputs.get(input).map(String::as_str) == self.held(&field),
+                None => true,
+            },
+            PreflightIssueKind::Provider { .. }
+            | PreflightIssueKind::PolicyDenied { .. }
+            | PreflightIssueKind::GatewayUnavailable { .. } => judged.runners == run.runners,
+            PreflightIssueKind::OverrideInvalid { .. } => {
+                judged.runners == run.runners && judged.gates == run.gates
+            }
+            PreflightIssueKind::BaseRefInvalid => judged.base == run.base,
+            PreflightIssueKind::ProjectNotInitialized
+            | PreflightIssueKind::ConfigInvalid { .. }
+            | PreflightIssueKind::MissingRunners { .. }
+            | PreflightIssueKind::MissingCommands { .. }
+            | PreflightIssueKind::WorkflowNotFound { .. }
+            | PreflightIssueKind::WorkflowInvalid { .. }
+            | PreflightIssueKind::ParallelRunsCap { .. } => true,
+        };
+        answer.report.issues.iter().filter(stands).collect()
+    }
+
+    /// The field an input issue names; `None` for any other issue, and for an input the screen
+    /// has no field for.
+    fn field_named(&self, issue: &PreflightIssue) -> Option<Field> {
+        let (PreflightIssueKind::InputMissing { input }
+        | PreflightIssueKind::InputInvalid { input, .. }) = &issue.kind
+        else {
+            return None;
+        };
+        self.input(input).map(field_of)
+    }
+
+    /// Whether the person chose to start from the commit the stopped run started from.
+    fn repeats_the_commit(&self) -> bool {
+        match &self.subject {
+            Subject::Correction(run) => self.starts_from.as_ref() == Some(&run.base_sha),
+            Subject::Draft { .. } => false,
+        }
+    }
+
+    /// The commit a correction may not start from: the stopped run's own, unless the person chose
+    /// to repeat it or brings what no commit has.
+    fn stopped_commit(&self) -> Option<&str> {
+        match &self.subject {
+            Subject::Correction(run) if !self.repeats_the_commit() && !self.uncommitted => {
+                Some(&run.base_sha)
+            }
+            _ => None,
+        }
+    }
+
+    fn starts_from_the_stopped_commit(&self) -> bool {
+        let (Some(stopped), Some(answer)) = (self.stopped_commit(), self.last_answer()) else {
+            return false;
+        };
+        answer.run.base == self.starts_from && answer.report.base_sha.as_deref() == Some(stopped)
+    }
+
+    /// Whether a correction has no commit to compare with the stopped run's: its branch is gone.
+    /// The branch can come back at that very commit, so the start does not leave it to the daemon.
+    fn starts_from_no_commit(&self) -> bool {
+        let answer = self.stopped_commit().and(self.last_answer());
+        answer.is_some_and(|answer| answer.report.base_sha.is_none())
+    }
+
+    /// Whether the project holds another repository than the one the stopped run worked in: its
+    /// name can be registered for a different one meanwhile. The daemon refuses that correction.
+    fn corrects_elsewhere(&self) -> bool {
+        let Subject::Correction(correction) = &self.subject else {
+            return false;
+        };
+        let target = self.report().and_then(|report| report.target.as_ref());
+        match (&correction.repository, target) {
+            (Some(stopped), Some(target)) => target.repository_id != *stopped,
+            _ => false,
+        }
+    }
+
+    // The steps and their models.
+
+    fn plan(&self) -> Option<&ExecutionPlan> {
+        self.report().map(|report| &report.execution)
+    }
+
+    fn picked_runner(&self, step: &ExecutionStep) -> Option<&str> {
+        let picked = self.setup()?.runners.get(&step.path)?;
+        step.locked.is_none().then_some(picked.as_str())
+    }
+
+    /// The runners `step` starts on with what is picked.
+    fn runners_of<'a>(&'a self, step: &'a ExecutionStep) -> Vec<&'a str> {
+        match self.picked_runner(step) {
+            Some(picked) => vec![picked],
+            None => own_runners(step).iter().map(String::as_str).collect(),
+        }
+    }
+
+    /// The steps whose runner a request may pick.
+    fn open_steps(&self) -> Vec<&ExecutionStep> {
+        self.plan()
+            .into_iter()
+            .flat_map(|plan| &plan.steps)
+            .filter(|step| step.locked.is_none())
+            .collect()
+    }
+
+    fn choice(&self, runner: &str) -> Option<&ExecutionRunner> {
+        self.plan()?.choices.iter().find(|c| c.name == runner)
+    }
+
+    fn model_called(&self, runner: &str) -> String {
+        self.choice(runner).map_or(runner.to_string(), model_label)
+    }
+
+    /// The models `step` starts on with what is picked.
+    fn choices_of<'a>(&'a self, step: &'a ExecutionStep) -> Vec<&'a ExecutionRunner> {
+        let runners = self.runners_of(step).into_iter();
+        runners.filter_map(|runner| self.choice(runner)).collect()
+    }
+
+    /// The steps that start on a model that cannot launch in them, or on a runner the
+    /// configuration does not declare.
+    fn blocked_steps(&self) -> Vec<&ExecutionStep> {
+        let launches = |step: &ExecutionStep, runner: &str| {
+            let model = self.choice(runner);
+            model.is_some_and(|model| model.cannot_launch_in(step).is_none())
+        };
+        self.plan()
+            .into_iter()
+            .flat_map(|plan| &plan.steps)
+            .filter(|step| {
+                let mut runners = self.runners_of(step).into_iter();
+                !runners.all(|runner| launches(step, runner))
+            })
+            .collect()
+    }
+
+    /// A model that can take the place of the ones that cannot launch in every step they stop:
+    /// one another step of the run uses, else the first. `None` when no pick is sure to start the
+    /// run: a step that keeps its own reviewers is stopped too, or the report leaves out steps
+    /// that may be.
+    fn way_around(&self) -> Option<Remedy> {
+        let plan = self.plan().filter(|plan| !plan.truncated)?;
+        let blocked = self.blocked_steps();
+        if blocked.is_empty() || blocked.iter().any(|step| step.locked.is_some()) {
+            return None;
+        }
+        let used = |choice: &&ExecutionRunner| {
+            let mut runners = plan.steps.iter().flat_map(|step| self.runners_of(step));
+            runners.any(|runner| runner == choice.name)
+        };
+        let launches = |choice: &&ExecutionRunner| {
+            let mut stops = blocked.iter().map(|step| choice.cannot_launch_in(step));
+            stops.all(|stop| stop.is_none())
+        };
+        let mut launch = plan.choices.iter().filter(launches);
+        let choice = launch.clone().find(used).or_else(|| launch.next())?;
+        Some(Remedy::UseModel {
+            runner: choice.name.clone(),
+            model: model_label(choice),
+        })
+    }
+
+    fn decisions(&self) -> &[EarlyDecision] {
+        self.outline()
+            .map_or(&[], |outline| outline.decisions.as_slice())
+    }
+
+    /// Whether the run calls a workflow with agents, or may: a plan too long to list leaves out
+    /// steps that could. No report lists the gates of that one, and an agent of its own may settle
+    /// them unless the run asks at every gate. The stops of the route do not say it: they fold a
+    /// call with the other steps that wait on the same one.
+    fn calls_agents(&self) -> bool {
+        let called = |step: &ExecutionStep| step.path.contains('/');
+        self.plan()
+            .is_some_and(|plan| plan.truncated || plan.steps.iter().any(called))
+    }
+
+    // What it says.
+
+    #[must_use]
+    pub fn title(&self) -> Title {
+        let (lead, note) = match &self.subject {
+            Subject::Draft { .. } => ("New run", None),
+            Subject::Correction(_) => (
+                "Run a correction",
+                Some("Commit the correction before starting. The stopped run stays as it is."),
+            ),
+        };
+        let project = self.project.as_ref();
+        Title {
+            lead,
+            project: project
+                .map(|project| project_label(&project.name, project.path.as_deref()).to_string())
+                .or_else(|| self.target.project.clone()),
+            from: project.map(|project| {
+                let from = match &self.starts_from {
+                    Some(_) if self.repeats_the_commit() => "the same commit",
+                    Some(from) => from,
+                    None => &project.base,
+                };
+                let with = if self.uncommitted {
+                    " + uncommitted"
+                } else {
+                    ""
+                };
+                format!("{from}{with}")
+            }),
+            from_changed: self.starts_from.is_some() || self.uncommitted,
+            note,
+        }
+    }
+
+    /// The text, in the role the workflow gives it.
+    #[must_use]
+    pub fn text_box(&self) -> BoxText {
+        // Most workflows have agents, so one nothing speaks of yet reads as one of those.
+        let has_agents = match (self.plan(), self.listed()) {
+            (Some(plan), _) => !plan.steps.is_empty(),
+            (None, Some(workflow)) => workflow.has_agents,
+            (None, None) => true,
+        };
+        let (label, placeholder, offer) = if self.takes_request() {
+            let described = self.inputs().unwrap_or_default().iter().find_map(|input| {
+                let text = input.description.as_deref().unwrap_or_default().trim();
+                (input.is_request && !text.is_empty()).then_some(text)
+            });
+            let placeholder = described.unwrap_or("Describe the change or issue for this run…");
+            ("Request", placeholder, None)
+        } else if has_agents {
+            (
+                "Note for the agents",
+                "Anything they should know",
+                Some("Add a note for the agents"),
+            )
+        } else {
+            (
+                "Run name",
+                "How it appears in your runs",
+                Some("Name this run"),
+            )
+        };
+        let typed = self.typed(&Field::Text);
+        let written = self.text_open || typed.is_some() || !self.text.is_empty();
+        match offer {
+            Some(offer) if !written => BoxText::Offered(offer),
+            _ => BoxText::Shown(TextBox {
+                label,
+                placeholder: placeholder.to_string(),
+                text: typed.unwrap_or(&self.text).to_string(),
+                words: self.words_at(&Field::Text),
+            }),
+        }
+    }
+
+    /// The fields of the box, in declaration order: every input a person must give.
+    #[must_use]
+    pub fn fields(&self) -> Vec<FieldView> {
+        self.own_inputs(true)
+            .map(|input| {
+                let control = match input.kind {
+                    WorkflowInputKind::Bool => choice(
+                        input,
+                        [Choice::of("true", "Yes"), Choice::of("false", "No")],
+                    ),
+                    _ => control(input),
+                };
+                self.field_view(input, control)
+            })
+            .collect()
+    }
+
+    /// Every input the workflow can do without, in declaration order.
+    #[must_use]
+    pub fn options(&self) -> Vec<FieldView> {
+        self.own_inputs(false)
+            .map(|input| match input.kind {
+                WorkflowInputKind::Bool => {
+                    let field = self.field_view(input, Control::Checkbox);
+                    FieldView {
+                        label: field.description.unwrap_or(field.label),
+                        description: None,
+                        ..field
+                    }
+                }
+                _ => self.field_view(input, control(input)),
+            })
+            .collect()
+    }
+
+    fn field_view(&self, input: &WorkflowInputView, control: Control) -> FieldView {
+        let field = field_of(input);
+        let shown = self
+            .typed(&field)
+            .or_else(|| self.held(&field))
+            .or(input.default.as_deref());
+        FieldView {
+            input: input.name.clone(),
+            label: input.name.clone(),
+            description: input.description.clone(),
+            control,
+            text: shown.unwrap_or_default().to_string(),
+            words: self.words_at(&field),
+        }
+    }
+
+    /// The words at a field: what it needs, once a start missed it, else what the engine says of
+    /// the value it holds.
+    fn words_at(&self, field: &Field) -> Option<String> {
+        let missed = matches!(&self.start, Start::Unfilled(at) if at == field);
+        if missed && self.held(field).is_none() {
+            return Some(self.words_for_missing(field));
+        }
+        let mut issues = self.issues().into_iter();
+        let issue = issues.find(|issue| self.field_named(issue).as_ref() == Some(field))?;
+        Some(match issue.kind {
+            PreflightIssueKind::InputMissing { .. } => self.words_for_missing(field),
+            _ => issue.message.clone(),
+        })
+    }
+
+    fn words_for_missing(&self, field: &Field) -> String {
+        let Field::Input(name) = field else {
+            return "Write a request to start.".to_string();
+        };
+        let verb = match self.input(name).map(|input| input.kind) {
+            Some(WorkflowInputKind::Bool | WorkflowInputKind::Enum) => "Choose",
+            _ => "Fill in",
+        };
+        format!("{verb} {name} to start.")
+    }
+
+    /// What the box says of a workflow that asks for nothing.
+    #[must_use]
+    pub fn needs_nothing(&self) -> Option<String> {
+        let asks = |input: &WorkflowInputView| input.is_request || input.needs_value();
+        let workflow = self.workflow()?;
+        (!self.inputs()?.iter().any(asks)).then(|| format!("{workflow} needs nothing from you."))
+    }
+
+    /// The pills under the box, only the ones the workflow has a use for.
+    #[must_use]
+    pub fn pills(&self) -> Vec<Pill> {
+        let workflow = self.workflow().map(|name| Pill {
+            kind: PillKind::Workflow,
+            label: name.to_string(),
+            state: PillState::Default,
+            opens: matches!(self.subject, Subject::Draft { .. }),
+        });
+        [
+            workflow,
+            self.model_pill(),
+            self.decisions_pill(),
+            self.options_pill(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    fn model_pill(&self) -> Option<Pill> {
+        let steps = self.open_steps();
+        if steps.is_empty() {
+            return None;
+        }
+        let mut models: Vec<String> = steps
+            .iter()
+            .flat_map(|step| self.runners_of(step))
+            .map(|runner| self.model_called(runner))
+            .collect();
+        models.sort_unstable();
+        models.dedup();
+        let changed = steps
+            .iter()
+            .filter(|step| self.picked_runner(step).is_some())
+            .count();
+        let label = match (models.as_slice(), changed) {
+            ([one], _) => one.clone(),
+            (_, 0) => "Default models".to_string(),
+            _ => counted(changed, "model changed", "models changed"),
+        };
+        let stopped = !self.blocked_steps().is_empty();
+        Some(Pill::of(PillKind::Model, label, changed > 0, stopped))
+    }
+
+    fn decisions_pill(&self) -> Option<Pill> {
+        let every_gate = self.setup().is_some_and(|setup| setup.asks_at_every_gate);
+        let decisions = self.decisions();
+        if decisions.is_empty() && !every_gate && !self.calls_agents() {
+            return None;
+        }
+        let given: Vec<(&EarlyDecision, &OptionId)> = self
+            .setup()
+            .into_iter()
+            .flat_map(|setup| &setup.answers)
+            .filter_map(|(gate, answer)| {
+                let decision = decisions.iter().find(|d| d.gate == gate.as_str())?;
+                Some((decision, answer))
+            })
+            .collect();
+        let named = |decision: &EarlyDecision, answer: &OptionId| {
+            let answer = decision.answers.iter().find(|a| a.id == answer.as_str())?;
+            let named = format!("{}: {}", capital(&decision.gate), answer.label);
+            (named.chars().count() < NAMED_ANSWER_CHARS).then_some(named)
+        };
+        let label = match given.as_slice() {
+            _ if every_gate => "Asks at every gate".to_string(),
+            [] => "Asks when needed".to_string(),
+            [(decision, answer)] => {
+                named(decision, answer).unwrap_or_else(|| "1 decided".to_string())
+            }
+            several => format!("{} decided", several.len()),
+        };
+        let changed = every_gate || !given.is_empty();
+        Some(Pill::of(PillKind::Decisions, label, changed, false))
+    }
+
+    fn options_pill(&self) -> Option<Pill> {
+        let options: Vec<&WorkflowInputView> = self.own_inputs(false).collect();
+        if options.is_empty() {
+            return None;
+        }
+        let held = |input: &WorkflowInputView| self.setup()?.inputs.get(&input.name);
+        let set: Vec<(&WorkflowInputView, &String)> = options
+            .iter()
+            .filter_map(|input| Some((*input, held(input)?)))
+            .collect();
+        let all_off = set
+            .iter()
+            .all(|(input, text)| input.kind == WorkflowInputKind::Bool && *text == "false");
+        let label = match set.len() {
+            0 => "Options".to_string(),
+            off if all_off => counted(off, "option off", "options off"),
+            changed => counted(changed, "option changed", "options changed"),
+        };
+        let mut named = self
+            .issues()
+            .into_iter()
+            .filter_map(|i| self.field_named(i));
+        let wrong = named.any(|field| options.iter().any(|input| field_of(input) == field));
+        Some(Pill::of(PillKind::Options, label, !set.is_empty(), wrong))
+    }
+
+    /// What stops the start, for the box to paint: every issue no field paints, and a correction
+    /// that starts in another repository, or from the commit the stopped run started from.
+    #[must_use]
+    pub fn notice(&self) -> Option<Notice> {
+        let mut notice = Notice {
+            says: Vec::new(),
+            ways_out: Vec::new(),
+        };
+        if self.workflows.as_ref().is_some_and(Vec::is_empty) && self.workflow().is_none() {
+            // A check names a workflow, so here only the project can say nobody set it up.
+            if self.project.as_ref().is_some_and(|read| !read.has_config) {
+                notice.say(
+                    "Repository is not initialized",
+                    "(missing `.yunta/config.yaml` and no starter workflows installed).",
+                );
+                notice.offer(WayOut::Elsewhere(RemediationAction::InitProject));
+            } else {
+                notice.say("No workflows are available in this repository yet.", "");
+                notice.offer(WayOut::Elsewhere(RemediationAction::InspectWorkflow {
+                    workflow: String::new(),
+                }));
+            }
+        }
+        match &self.start {
+            Start::Failed { run, error } if self.request().as_ref() == Some(run) => {
+                notice.say(sentence(&error.fix), "");
+                notice.offer(WayOut::Here(Remedy::TryAgain));
+            }
+            _ => {}
+        }
+        let mut issues = self.issues();
+        issues.retain(|issue| self.field_named(issue).is_none());
+        let has = |kind: fn(&PreflightIssueKind) -> bool| issues.iter().any(|i| kind(&i.kind));
+        let stopped_provider = has(|kind| {
+            matches!(
+                kind,
+                PreflightIssueKind::Provider { .. } | PreflightIssueKind::GatewayUnavailable { .. }
+            )
+        });
+        let way_around = self.way_around();
+        for issue in &issues {
+            match &issue.kind {
+                PreflightIssueKind::Provider {
+                    provider, binary, ..
+                } => notice.say(
+                    format!("{} is not available here.", self.provider_called(provider)),
+                    match binary {
+                        Some(binary) => self.words_for_binary(issue, binary, way_around.is_some()),
+                        None => format!("{} {}", sentence(&issue.message), sentence(&issue.fix))
+                            .trim_end()
+                            .to_string(),
+                    },
+                ),
+                _ => notice.say(sentence(&issue.message), sentence(&issue.fix)),
+            }
+        }
+        if let Some(remedy) = way_around {
+            notice.offer(WayOut::Here(remedy));
+        }
+        if stopped_provider {
+            notice.offer(WayOut::Here(Remedy::CheckAgain));
+        }
+        if self.corrects_elsewhere() {
+            notice.say(
+                "This project is not the repository of the stopped run.",
+                "Register that repository again, then check again.",
+            );
+            notice.offer(WayOut::Here(Remedy::CheckAgain));
+        } else if self.starts_from_the_stopped_commit() {
+            notice.say(
+                "The commit has not changed.",
+                "Commit your fix first or explicitly repeat this commit.",
+            );
+            notice.offer(WayOut::Here(Remedy::RepeatCommit));
+            notice.offer(WayOut::Here(Remedy::CheckAgain));
+        }
+        for action in issues.iter().filter_map(|issue| elsewhere(issue)) {
+            notice.offer(WayOut::Elsewhere(action.clone()));
+        }
+        if has(|kind| matches!(kind, PreflightIssueKind::OverrideInvalid { .. })) {
+            notice.offer(WayOut::Here(Remedy::ClearModelsAndDecisions));
+        }
+        (!notice.says.is_empty()).then_some(notice)
+    }
+
+    /// The name people know `provider` by, when a runner of it is on offer.
+    fn provider_called<'a>(&'a self, provider: &'a str) -> &'a str {
+        let mut choices = self.plan().into_iter().flat_map(|plan| &plan.choices);
+        choices
+            .find(|choice| choice.provider == provider)
+            .map_or(provider, |choice| choice.provider_name.as_str())
+    }
+
+    fn words_for_binary(&self, issue: &PreflightIssue, binary: &str, another: bool) -> String {
+        let confirmed = self
+            .last_answer()
+            .is_some_and(|answer| answer.confirmed.contains(issue));
+        let again = if confirmed { ", checked just now" } else { "" };
+        let other = if another { " or use another model" } else { "" };
+        format!("`{binary}` is not on PATH{again}. Install it{other}.")
+    }
+
+    /// What the run does, under the box: its sentence and the stops of its route.
+    #[must_use]
+    pub fn outline(&self) -> Option<&RunOutline> {
+        let outline = &self.report()?.outline;
+        (!outline.is_empty()).then_some(outline)
+    }
+
+    /// What a person should know before the start and does not stop it, under what the run does:
+    /// that the provider of a model in use ran out of quota lately, that no pick reaches some of
+    /// the steps, and what the report warns of.
+    #[must_use]
+    pub fn warnings(&self) -> Vec<&str> {
+        let (Some(plan), Some(report)) = (self.plan(), self.report()) else {
+            return Vec::new();
+        };
+        let ran_out = plan.steps.iter().flat_map(|step| {
+            let launches = |model: &&ExecutionRunner| model.cannot_launch_in(step).is_none();
+            let models = self.choices_of(step).into_iter().filter(launches);
+            models.filter_map(|model| model.warning.as_deref())
+        });
+        let mut warnings: Vec<&str> = Vec::new();
+        for warning in ran_out
+            .chain(plan.truncated.then_some(STEPS_LEFT_OUT))
+            .chain(report.warnings.iter().map(String::as_str))
+        {
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
+        warnings
+    }
+
+    /// The runs to start again from, newest first, while the person has written nothing.
+    #[must_use]
+    pub fn recent_runs(&self) -> Vec<&RecentRun> {
+        let mut written = std::iter::once(Field::Text).chain(self.own_inputs(true).map(field_of));
+        let correction = matches!(self.subject, Subject::Correction(_));
+        if correction || self.is_starting() || written.any(|field| self.held(&field).is_some()) {
+            return Vec::new();
+        }
+        self.recent
+            .iter()
+            .filter(|run| self.offers(&run.workflow))
+            .take(RECENT_RUNS_SHOWN)
+            .collect()
+    }
+
+    /// What the start control reads.
+    #[must_use]
+    pub const fn start_label(&self) -> &'static str {
+        if self.is_starting() {
+            "Starting…"
+        } else {
+            "Start run"
+        }
+    }
+
+    // The pickers.
+
+    /// The workflows whose name or description holds `search`, whatever its case, by where they
+    /// come from. The closest is the first row, the one Enter takes, and a group with no match is
+    /// left out.
+    #[must_use]
+    pub fn workflow_picker(&self, search: &str) -> Vec<WorkflowGroup> {
+        let search = search.trim().to_lowercase();
+        let from = |workflow: &WorkflowSummaryView| match workflow.place {
+            _ if workflow.name.contains('/') => (0, "Installed"),
+            WorkflowPlace::Project | WorkflowPlace::OtherProject { .. } => (1, "This project"),
+            WorkflowPlace::Person => (2, "Yours"),
+        };
+        let mut found: Vec<_> = (self.workflows.iter().flatten())
+            .filter_map(|workflow| Some((distance(workflow, &search)?, from(workflow), workflow)))
+            .collect();
+        found.sort_by_key(|(distance, from, _)| (*distance, *from));
+        let mut groups: Vec<WorkflowGroup> = Vec::new();
+        for (_, (_, heading), workflow) in found {
+            let row = WorkflowRow {
+                name: workflow.name.clone(),
+                shape: workflow_shape(workflow),
+                description: workflow.description.clone(),
+                picked: self.workflow() == Some(&workflow.name),
+            };
+            match groups.iter_mut().find(|group| group.heading == heading) {
+                Some(group) => group.rows.push(row),
+                None => groups.push(WorkflowGroup {
+                    heading,
+                    rows: vec![row],
+                }),
+            }
+        }
+        groups
+    }
+
+    /// The models to pick from, or `None` when there is no [`PillKind::Model`] to open it from.
+    #[must_use]
+    pub fn model_picker(&self) -> Option<ModelPicker> {
+        let plan = self.plan()?;
+        let open = self.open_steps();
+        if open.is_empty() {
+            return None;
+        }
+        if let [step] = plan.steps.as_slice() {
+            return Some(ModelPicker::Step {
+                step: step.path.clone(),
+                rows: self.model_rows(plan, step),
+            });
+        }
+        let changed = open.iter().any(|step| self.picked_runner(step).is_some());
+        let mut used: Vec<&str> = open.iter().flat_map(|s| self.runners_of(s)).collect();
+        used.sort_unstable();
+        used.dedup();
+        let same = match used.as_slice() {
+            [one] if changed => Some(*one),
+            _ => None,
+        };
+        let mut rows = vec![ModelRow {
+            runner: None,
+            label: "Workflow default".to_string(),
+            detail: String::new(),
+            note: None,
+            picked: !changed,
+        }];
+        rows.extend(plan.choices.iter().map(|choice| {
+            let row = self.model_row(choice, choice.cannot_launch_in_any(open.iter().copied()));
+            ModelRow {
+                note: leaves_some(choice, &open).or(row.note),
+                picked: same == Some(choice.name.as_str()),
+                ..row
+            }
+        }));
+        Some(ModelPicker::Steps {
+            all: rows,
+            by_step: changed && same.is_none(),
+            steps: plan
+                .steps
+                .iter()
+                .map(|step| StepModels {
+                    step: step.path.clone(),
+                    models: self.step_models(plan, step),
+                })
+                .collect(),
+        })
+    }
+
+    fn step_models(&self, plan: &ExecutionPlan, step: &ExecutionStep) -> Models {
+        let in_force = self.runners_of(step);
+        let Some(reason) = &step.locked else {
+            let words = in_force.first().map(|runner| {
+                let label = self.model_called(runner);
+                let reads = |each: &&ExecutionRunner| model_label(each) == label;
+                let same = plan.choices.iter().filter(reads).count() > 1;
+                let own = self.choice(runner).filter(|_| same).map(runner_label);
+                let words = own.into_iter().chain(self.words_under(runner, step));
+                words.collect::<Vec<_>>().join(". ")
+            });
+            return Models::Open {
+                rows: self.model_rows(plan, step),
+                changed: self.picked_runner(step).is_some(),
+                words: words.unwrap_or_default(),
+            };
+        };
+        let called: Vec<String> = in_force.iter().map(|r| self.model_called(r)).collect();
+        let told_apart = |(runner, model): (&&str, &String)| {
+            let alike = called.iter().filter(|each| *each == model).count() > 1;
+            if alike {
+                format!("{model} · {runner}")
+            } else {
+                model.clone()
+            }
+        };
+        let models: Vec<String> = in_force.iter().zip(&called).map(told_apart).collect();
+        let (label, why) = match models.as_slice() {
+            [first @ .., last] if !first.is_empty() => (
+                format!("{} reviewers", models.len()),
+                format!("{} and {last}, by design of this step.", first.join(", ")),
+            ),
+            _ => (models.concat(), reason.clone()),
+        };
+        let said = in_force.iter().zip(&models).filter_map(|(runner, model)| {
+            let words = self.words_under(runner, step)?;
+            Some(match models.len() {
+                1 => words,
+                _ => format!("{model}: {words}"),
+            })
+        });
+        let said = said.collect::<Vec<_>>().join(". ");
+        Models::Locked {
+            label,
+            words: format!("{why} {said}").trim_end().to_string(),
+        }
+    }
+
+    /// What a person should know of the model of `runner` in `step`: its mark, and what takes over
+    /// from it.
+    fn words_under(&self, runner: &str, step: &ExecutionStep) -> Option<String> {
+        let (note, after) = match self.choice(runner) {
+            Some(model) => self.said_of(model, model.cannot_launch_in(step)),
+            None => (Some(not_declared(runner)), None),
+        };
+        let note = note.map(|note| note.words().to_string());
+        let words: Vec<String> = note.into_iter().chain(after).collect();
+        (!words.is_empty()).then(|| words.join(". "))
+    }
+
+    /// The choices of `step`, after the runner it starts on when the configuration does not declare
+    /// it: a list with no row in force would read as if another were.
+    fn model_rows(&self, plan: &ExecutionPlan, step: &ExecutionStep) -> Vec<ModelRow> {
+        let in_force = self.runners_of(step);
+        let undeclared = in_force
+            .iter()
+            .filter(|runner| self.choice(runner).is_none());
+        let undeclared = undeclared.map(|runner| ModelRow {
+            runner: Some((*runner).to_string()),
+            label: (*runner).to_string(),
+            detail: String::new(),
+            note: Some(not_declared(runner)),
+            picked: true,
+        });
+        let declared = plan.choices.iter().map(|choice| {
+            let row = self.model_row(choice, choice.cannot_launch_in(step));
+            let own = own_runners(step).contains(&choice.name);
+            ModelRow {
+                note: row.note.or(own.then_some(ModelNote::Default)),
+                picked: in_force.contains(&choice.name.as_str()),
+                ..row
+            }
+        });
+        undeclared.chain(declared).collect()
+    }
+
+    /// What is wrong with `choice`, which `stop` keeps from launching, and what takes over from
+    /// it, in order, when its provider refuses the account. Nothing does from one that cannot
+    /// launch.
+    fn said_of(
+        &self,
+        choice: &ExecutionRunner,
+        stop: Option<&LaunchIssueView>,
+    ) -> (Option<ModelNote>, Option<String>) {
+        if let Some(issue) = stop {
+            let words = match issue.code.as_str() {
+                "provider_binary_not_found" => "Not installed",
+                "fallback_cannot_launch" => "Fallback not available",
+                _ => "Not available",
+            };
+            let why = sentence(&issue.message);
+            return (Some(ModelNote::CannotLaunch { words, why }), None);
+        }
+        let ran_out = choice.warning.clone();
+        let ran_out = ran_out.map(|why| ModelNote::RanOut { why });
+        let after = choice.fallback.iter();
+        let after: Vec<String> = after.map(|runner| self.model_called(runner)).collect();
+        let after = (!after.is_empty()).then(|| format!("Falls back to {}", after.join(", then ")));
+        (ran_out, after)
+    }
+
+    /// The row of `choice`, which `stop` keeps from launching.
+    fn model_row(&self, choice: &ExecutionRunner, stop: Option<&LaunchIssueView>) -> ModelRow {
+        let (note, after) = self.said_of(choice, stop);
+        let detail = std::iter::once(runner_label(choice)).chain(after);
+        ModelRow {
+            runner: Some(choice.name.clone()),
+            label: model_label(choice),
+            detail: detail.collect::<Vec<_>>().join(". "),
+            note,
+            picked: false,
+        }
+    }
+
+    #[must_use]
+    pub fn decision_picker(&self) -> DecisionPicker {
+        let every_gate = self.setup().is_some_and(|setup| setup.asks_at_every_gate);
+        let decisions = self.decisions();
+        let settled = decisions.iter().any(|decision| decision.recommended);
+        let when_needed = if settled || decisions.is_empty() {
+            "The agent settles what it can. You decide the rest."
+        } else {
+            "Asks what you have not decided below."
+        };
+        DecisionPicker {
+            when_to_ask: [
+                WhenToAsk {
+                    at_every_gate: false,
+                    label: "Ask when needed",
+                    detail: when_needed,
+                    picked: !every_gate,
+                },
+                WhenToAsk {
+                    at_every_gate: true,
+                    label: "Ask at every gate",
+                    detail: "Nothing gets past a gate without you.",
+                    picked: every_gate,
+                },
+            ],
+            early: decisions
+                .iter()
+                .map(|decision| self.early_row(decision, every_gate))
+                .collect(),
+        }
+    }
+
+    fn early_row(&self, decision: &EarlyDecision, every_gate: bool) -> EarlyRow {
+        let given = self.setup().filter(|_| !every_gate).and_then(|setup| {
+            let mut answers = setup.answers.iter();
+            answers.find(|(gate, _)| gate.as_str() == decision.gate)
+        });
+        EarlyRow {
+            gate: decision.gate.clone(),
+            question: decision.question.clone(),
+            unanswered: if decision.recommended && !every_gate {
+                "Agent decides"
+            } else {
+                ASK_ME
+            },
+            answers: decision.answers.clone(),
+            answer: given.map(|(_, answer)| answer.to_string()),
+            off: every_gate,
+        }
+    }
+
+    /// The branches a run can start from, or `None` until the project is read.
+    #[must_use]
+    pub fn start_from_picker(&self) -> Option<StartFromPicker> {
+        let project = self.project.as_ref()?;
+        let from = self.starts_from.as_ref().unwrap_or(&project.base);
+        let own = |branch: &&String| **branch == project.base;
+        let checked_out = |branch: &&String| Some(*branch) == project.checked_out.as_ref();
+        let rest = project.branches.iter();
+        let branches = std::iter::once((&project.base, Some("Project default")))
+            .chain(
+                (project.checked_out.iter())
+                    .filter(|branch| !own(branch))
+                    .map(|branch| (branch, Some("Checked out"))),
+            )
+            .chain(
+                rest.filter(|branch| !own(branch) && !checked_out(branch))
+                    .map(|branch| (branch, None)),
+            )
+            .map(|(branch, note)| BranchRow {
+                branch: branch.clone(),
+                note,
+                picked: branch == from,
+            })
+            .collect();
+        let files = project.uncommitted_files as usize;
+        Some(StartFromPicker {
+            branches,
+            uncommitted: (files > 0 || self.uncommitted).then(|| Uncommitted {
+                included: self.uncommitted,
+                detail: format!(
+                    "{} in your checkout. Left out unless you say so.",
+                    counted(files, "file", "files")
+                ),
+            }),
+        })
+    }
+}
+
+/// The screen's title: `New run in payments-api from main`. A part nothing says yet is left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Title {
+    pub lead: &'static str,
+    pub project: Option<String>,
+    /// The branch or the commit the run starts from, and the uncommitted changes when they are
+    /// included.
+    pub from: Option<String>,
+    /// Whether [`Self::from`] differs from what the project starts from.
+    pub from_changed: bool,
+    /// The line under the title.
+    pub note: Option<&'static str>,
+}
+
+impl fmt::Display for Title {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.lead)?;
+        if let Some(project) = &self.project {
+            write!(f, " in {project}")?;
+        }
+        match &self.from {
+            Some(from) => write!(f, " from {from}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The text of the box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoxText {
+    Shown(TextBox),
+    /// The workflow asks for no text and the person wrote none: the words that offer it, taken
+    /// with [`Action::OpenText`].
+    Offered(&'static str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextBox {
+    pub label: &'static str,
+    pub placeholder: String,
+    pub text: String,
+    /// What is wrong with it.
+    pub words: Option<String>,
+}
+
+/// One declared input as a screen paints it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldView {
+    /// The input's name, as [`Field::Input`] and [`Action::Choose`] take it.
+    pub input: String,
+    pub label: String,
+    /// The placeholder of a field of the box, the line beside an option.
+    pub description: Option<String>,
+    pub control: Control,
+    /// The person's text or value, else the default, else nothing.
+    pub text: String,
+    /// What is wrong with it.
+    pub words: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Control {
+    /// Text of one line.
+    ShortText,
+    /// Text of many lines, for a document.
+    LongText,
+    Choice(Vec<Choice>),
+    /// `true` when it is on, `false` when it is off.
+    Checkbox,
+}
+
+/// One value of [`Control::Choice`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    pub value: String,
+    pub label: String,
+}
+
+impl Choice {
+    fn of(value: &str, label: &str) -> Self {
+        Self {
+            value: value.to_string(),
+            label: label.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pill {
+    pub kind: PillKind,
+    pub label: String,
+    pub state: PillState,
+    /// Whether it opens a picker. The workflow of a correction does not change.
+    pub opens: bool,
+}
+
+impl Pill {
+    fn of(kind: PillKind, label: String, changed: bool, problem: bool) -> Self {
+        let state = match (problem, changed) {
+            (true, _) => PillState::Problem,
+            (false, true) => PillState::Changed,
+            (false, false) => PillState::Default,
+        };
+        Self {
+            kind,
+            label,
+            state,
+            opens: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PillKind {
+    Workflow,
+    Model,
+    Decisions,
+    Options,
+}
+
+impl PillKind {
+    /// What a reader who does not see the pill's icon is told it is.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Workflow => "Workflow",
+            Self::Model => "Model",
+            Self::Decisions => "Decisions",
+            Self::Options => "Options",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PillState {
+    Default,
+    /// The person picked something else than the default.
+    Changed,
+    /// What stops the start is behind this pill.
+    Problem,
+}
+
+/// What stops the start and what a person can do about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub says: Vec<Said>,
+    /// Each once, the first the one to try first.
+    pub ways_out: Vec<WayOut>,
+}
+
+/// One thing a [`Notice`] says. Backticks mark code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Said {
+    /// The sentence to read first.
+    pub lead: String,
+    /// The rest, empty when the lead says it all.
+    pub text: String,
+}
+
+impl Notice {
+    fn say(&mut self, lead: impl Into<String>, text: impl Into<String>) {
+        self.says.push(Said {
+            lead: lead.into(),
+            text: text.into(),
+        });
+    }
+
+    fn offer(&mut self, way_out: WayOut) {
+        if !self.ways_out.contains(&way_out) {
+            self.ways_out.push(way_out);
+        }
+    }
+
+    /// All it says, in one line for a place that has no room for its ways out.
+    #[must_use]
+    pub fn words(&self) -> String {
+        let said = self.says.iter().flat_map(|said| [&said.lead, &said.text]);
+        let said: Vec<&str> = said.map(String::as_str).filter(|s| !s.is_empty()).collect();
+        said.join(" ")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowGroup {
+    pub heading: &'static str,
+    pub rows: Vec<WorkflowRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowRow {
+    pub name: String,
+    /// How long it is and what it asks for: `4 steps · 2 fields`.
+    pub shape: String,
+    pub description: String,
+    pub picked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelPicker {
+    /// The workflow has one step, whose models are the whole picker.
+    Step { step: String, rows: Vec<ModelRow> },
+    Steps {
+        /// Picks for every step a request may pick for.
+        all: Vec<ModelRow>,
+        /// The steps differ, so no row of `all` is picked and it reads [`CHOSEN_BY_STEP`].
+        by_step: bool,
+        steps: Vec<StepModels>,
+    },
+}
+
+impl ModelPicker {
+    #[must_use]
+    pub const fn heading(&self) -> &'static str {
+        match self {
+            Self::Step { .. } => "Model",
+            Self::Steps { .. } => "Models",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepModels {
+    pub step: String,
+    pub models: Models,
+}
+
+/// The models of a step, with the `words` that stand under them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Models {
+    Open {
+        rows: Vec<ModelRow>,
+        changed: bool,
+        /// The mark of the one in force, and what takes over from it.
+        words: String,
+    },
+    /// The step keeps its own.
+    Locked { label: String, words: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelRow {
+    /// What [`Action::PickModel`] takes: `None` gives each step its own back.
+    pub runner: Option<String>,
+    pub label: String,
+    /// The runner, what people call its provider, and the models that take over from it.
+    pub detail: String,
+    pub note: Option<ModelNote>,
+    pub picked: bool,
+}
+
+impl ModelRow {
+    /// Whether it can be picked.
+    #[must_use]
+    pub const fn launches(&self) -> bool {
+        !matches!(self.note, Some(ModelNote::CannotLaunch { .. }))
+    }
+
+    /// What it reads in a list of `rows` that has no room for details: its model, its runner
+    /// while another row has the same model, and its mark. The one in force reads its model alone,
+    /// because the closed list shows it and its mark stands under the step.
+    #[must_use]
+    pub fn name_among(&self, rows: &[Self]) -> String {
+        if self.picked {
+            return self.label.clone();
+        }
+        let same = rows.iter().filter(|row| row.label == self.label).count() > 1;
+        let runner = self.runner.as_deref().filter(|_| same);
+        let note = self.note.as_ref().filter(|note| note.why().is_some());
+        let parts = std::iter::once(self.label.as_str()).chain(runner);
+        let parts = parts.chain(note.map(ModelNote::words));
+        parts.collect::<Vec<_>>().join(" · ")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelNote {
+    /// The step's own.
+    Default,
+    CannotLaunch {
+        words: &'static str,
+        why: String,
+    },
+    /// Some of the steps cannot have it. A pick for all of them leaves those as they are.
+    SomeSteps {
+        why: String,
+    },
+    /// Its provider ran out of quota lately. It can be picked all the same.
+    RanOut {
+        why: String,
+    },
+}
+
+impl ModelNote {
+    /// The word or two at the end of the row.
+    #[must_use]
+    pub const fn words(&self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::CannotLaunch { words, .. } => words,
+            Self::SomeSteps { .. } => "Not in every step",
+            Self::RanOut { .. } => "Quota warning",
+        }
+    }
+
+    /// The same in full, for under the row.
+    #[must_use]
+    pub fn why(&self) -> Option<&str> {
+        match self {
+            Self::Default => None,
+            Self::CannotLaunch { why, .. } | Self::SomeSteps { why } | Self::RanOut { why } => {
+                Some(why)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionPicker {
+    pub when_to_ask: [WhenToAsk; 2],
+    /// Under [`DECIDE_EARLY`].
+    pub early: Vec<EarlyRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhenToAsk {
+    /// What [`Action::AskAtEveryGate`] takes.
+    pub at_every_gate: bool,
+    pub label: &'static str,
+    pub detail: &'static str,
+    pub picked: bool,
+}
+
+/// A gate a person can answer before the start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EarlyRow {
+    pub gate: String,
+    pub question: String,
+    /// What the row reads, and offers first, while the person has not answered.
+    pub unanswered: &'static str,
+    pub answers: Vec<EarlyAnswer>,
+    /// The id of the answer given.
+    pub answer: Option<String>,
+    /// Every gate asks, so no answer is taken.
+    pub off: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartFromPicker {
+    pub branches: Vec<BranchRow>,
+    /// [`INCLUDE_UNCOMMITTED`], while there is something to include.
+    pub uncommitted: Option<Uncommitted>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchRow {
+    pub branch: String,
+    pub note: Option<&'static str>,
+    pub picked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Uncommitted {
+    pub included: bool,
+    pub detail: String,
+}
+
+/// A project `project.list` gives: its name and, for a reader who may see it, where it lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedProject {
+    pub name: String,
+    pub path: Option<String>,
+}
+
+impl ListedProject {
+    /// Reads `name=path`, as the daemon writes it, with nothing after the sign for a path kept
+    /// from the reader.
+    #[must_use]
+    pub fn parse(entry: &str) -> Self {
+        let (name, path) = entry.split_once('=').unwrap_or((entry, ""));
+        Self {
+            name: name.to_string(),
+            path: (!path.is_empty()).then(|| path.to_string()),
+        }
+    }
+
+    #[must_use]
+    pub fn label(&self) -> &str {
+        project_label(&self.name, self.path.as_deref())
+    }
+}
+
+/// What a person calls the project `name`, which lives at `path`. The daemon's own name for the
+/// directory it was started in says nothing, so that one goes by its directory.
+fn project_label<'a>(name: &'a str, path: Option<&'a str>) -> &'a str {
+    if name != DAEMON_PROJECT {
+        return name;
+    }
+    path.and_then(|path| Path::new(path).file_name()?.to_str())
+        .unwrap_or("default project")
+}
+
+/// The projects to pick from, each directory once. The daemon lists the one it was started in as
+/// its own, and again by name once somebody registers it: the one `in_use` stays, else the one
+/// with a name.
+#[must_use]
+pub fn projects_to_pick(mut listed: Vec<ListedProject>, in_use: &str) -> Vec<ListedProject> {
+    let own = |project: &ListedProject| project.name == DAEMON_PROJECT;
+    let Some(path) = listed.iter().find(|p| own(p)).and_then(|p| p.path.clone()) else {
+        return listed;
+    };
+    let named = |project: &ListedProject| !own(project) && project.path.as_ref() == Some(&path);
+    if in_use == DAEMON_PROJECT {
+        listed.retain(|project| !named(project));
+    } else if listed.iter().any(named) {
+        listed.retain(|project| !own(project));
+    }
+    listed
+}
+
+/// The runners the workflow gives `step`, whatever the request the report answers picked.
+fn own_runners(step: &ExecutionStep) -> &[String] {
+    if step.replaces.is_empty() {
+        &step.runners
+    } else {
+        &step.replaces
+    }
+}
+
+fn field_of(input: &WorkflowInputView) -> Field {
+    if input.is_request {
+        Field::Text
+    } else {
+        Field::Input(input.name.clone())
+    }
+}
+
+fn control(input: &WorkflowInputView) -> Control {
+    match input.kind {
+        WorkflowInputKind::Text | WorkflowInputKind::Int => Control::ShortText,
+        WorkflowInputKind::Document { .. } => Control::LongText,
+        WorkflowInputKind::Bool => Control::Checkbox,
+        WorkflowInputKind::Enum => choice(input, input.values.iter().map(|v| Choice::of(v, v))),
+    }
+}
+
+/// A choice among `values`, the first to choose none where the workflow gives no default.
+fn choice(input: &WorkflowInputView, values: impl IntoIterator<Item = Choice>) -> Control {
+    let none = input.default.is_none().then(|| Choice::of("", "Select…"));
+    Control::Choice(none.into_iter().chain(values).collect())
+}
+
+/// What people call the model a runner starts.
+fn model_label(runner: &ExecutionRunner) -> String {
+    let model = (runner.model.clone()).unwrap_or(format!("{} default", runner.provider_name));
+    match &runner.effort {
+        Some(effort) => format!("{model} · {effort}"),
+        None => model,
+    }
+}
+
+/// The mark of a `runner` the configuration does not declare.
+fn not_declared(runner: &str) -> ModelNote {
+    ModelNote::CannotLaunch {
+        words: "Not declared",
+        why: format!("The configuration declares no runner `{runner}`."),
+    }
+}
+
+/// What tells a runner from another with the same model.
+fn runner_label(runner: &ExecutionRunner) -> String {
+    format!("{} · {}", runner.name, runner.provider_name)
+}
+
+/// Which of `steps` a pick of `model` for all of them leaves as they are, when it is not all.
+fn leaves_some(model: &ExecutionRunner, steps: &[&ExecutionStep]) -> Option<ModelNote> {
+    let stop = |step: &&ExecutionStep| Some((step.path.clone(), model.cannot_launch_in(step)?));
+    let left: Vec<(String, &LaunchIssueView)> = steps.iter().filter_map(stop).collect();
+    let (first, issue) = left.first().filter(|_| left.len() < steps.len())?;
+    let keep = match left.len() {
+        1 => format!("`{first}` keeps its model."),
+        several => format!("{several} steps keep their models."),
+    };
+    Some(ModelNote::SomeSteps {
+        why: format!("{} {keep}", sentence(&issue.message)),
+    })
+}
+
+/// How far `workflow` is from `search`, in lower case: its name, then its name without where it
+/// comes from, what opens either, what the name holds and what the description holds. `None` when
+/// nothing of it does.
+fn distance(workflow: &WorkflowSummaryView, search: &str) -> Option<usize> {
+    let name = workflow.name.to_lowercase();
+    let own = name.rsplit('/').next().unwrap_or_default();
+    let holds = [
+        name == search,
+        own == search,
+        name.starts_with(search) || own.starts_with(search),
+        name.contains(search),
+        workflow.description.to_lowercase().contains(search),
+    ];
+    holds.into_iter().position(|holds| holds)
+}
+
+fn workflow_shape(workflow: &WorkflowSummaryView) -> String {
+    let steps = counted(workflow.node_count, "step", "steps");
+    let asks = |input: &&WorkflowInputView| !input.is_request && input.needs_value();
+    let fields = workflow.inputs.iter().filter(asks).count();
+    if fields > 0 {
+        format!("{steps} · {}", counted(fields, "field", "fields"))
+    } else if workflow.inputs.iter().any(|input| input.is_request) {
+        steps
+    } else {
+        format!("{steps} · no request")
+    }
+}
+
+/// The place that settles `issue`, for one this screen has no remedy of its own for.
+fn elsewhere(issue: &PreflightIssue) -> Option<&RemediationAction> {
+    let own = matches!(
+        issue.kind,
+        PreflightIssueKind::Provider { .. } | PreflightIssueKind::OverrideInvalid { .. }
+    );
+    issue.remediation.as_ref().filter(|action| match action {
+        _ if own => false,
+        // The other layers belong to the machine and the organization: no screen edits them.
+        RemediationAction::EditConfig { scope } => matches!(scope.as_str(), "project" | "person"),
+        _ => true,
+    })
+}
+
+fn counted(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// `text` with a capital first. One that opens with a name of the code keeps its case, which is
+/// part of the name.
+fn capital(text: &str) -> String {
+    let first = text.split_whitespace().next().unwrap_or_default();
+    if first
+        .trim_end_matches([':', '.'])
+        .contains(['_', '.', '/', ':'])
+    {
+        return text.to_string();
+    }
+    let mut chars = text.chars();
+    let first = chars.next();
+    first
+        .into_iter()
+        .flat_map(char::to_uppercase)
+        .chain(chars)
+        .collect()
+}
+
+/// The engine's words as a sentence: a capital to open it and a period to close it.
+fn sentence(words: &str) -> String {
+    let mut sentence = capital(words.trim());
+    if !sentence.is_empty() && !sentence.ends_with(['.', '!', '?']) {
+        sentence.push('.');
+    }
+    sentence
+}
+
+// The script's crate builds on Unix alone.
+#[cfg(unix)]
+#[cfg(test)]
+mod tests;

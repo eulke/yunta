@@ -19,6 +19,7 @@
 
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use yunta_domain::config::{Config, KnownCli, LoadsPolicy, ProviderLookupError, RunConfig};
@@ -52,6 +53,27 @@ pub struct LaunchCheck<'a> {
     denied_loopback_ports: Vec<u16>,
     builtin_gateway: Option<BuiltinGateway>,
     remote: bool,
+}
+
+/// A declared gateway on this machine. Not the built-in gateway, which the daemon serves itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopbackGateway {
+    pub origin: String,
+    /// Every address it is dialed at.
+    pub targets: Vec<SocketAddr>,
+}
+
+impl LoopbackGateway {
+    fn of(gateway: Option<&ResolvedProviderGateway>) -> Option<Self> {
+        let Some(gateway @ ResolvedProviderGateway::Declared { url, .. }) = gateway else {
+            return None;
+        };
+        let targets = gateway.endpoint().loopback_targets;
+        (!targets.is_empty()).then(|| Self {
+            origin: url.origin.clone(),
+            targets,
+        })
+    }
 }
 
 impl<'a> LaunchCheck<'a> {
@@ -205,8 +227,8 @@ impl<'a> LaunchCheck<'a> {
         resolve_provider_network(&request, None).ok()
     }
 
-    /// The origin of the declared loopback gateway a session of `provider` under `loads` would
-    /// dial, when nothing answers there within `PREFLIGHT_LOOPBACK_PROBE_TIMEOUT_MS`. The host
+    /// The declared loopback gateway a session of `provider` under `loads` would dial, when
+    /// nothing answers there within `PREFLIGHT_LOOPBACK_PROBE_TIMEOUT_MS`. The host
     /// source that prints the gateway URL is read as a launch reads it, and only when every check
     /// of the launch passes, then the URL goes through [`resolve_provider`] as a launch's does;
     /// a launch with issues is not dialed, since those issues are reported already.
@@ -218,7 +240,7 @@ impl<'a> LaunchCheck<'a> {
         &self,
         provider: &ProviderId,
         loads: LoadsPolicy,
-    ) -> Result<Option<String>, Vec<ProviderIssue>> {
+    ) -> Result<Option<LoopbackGateway>, Vec<ProviderIssue>> {
         let Some(request) = self.request(provider, loads) else {
             return Ok(None);
         };
@@ -230,22 +252,28 @@ impl<'a> LaunchCheck<'a> {
         };
         let gateway_url = read_gateway_source(source.as_ref(), request.host_paths).await;
         let resolved = resolve_provider(&request, gateway_url)?;
-        let Some(gateway @ ResolvedProviderGateway::Declared { url, .. }) = &resolved.gateway
-        else {
+        let Some(gateway) = LoopbackGateway::of(resolved.gateway.as_ref()) else {
             return Ok(None);
         };
-        let endpoint = gateway.endpoint();
-        if endpoint.loopback_targets.is_empty() {
-            return Ok(None);
-        }
         let timeout = Duration::from_millis(PREFLIGHT_LOOPBACK_PROBE_TIMEOUT_MS);
-        for target in &endpoint.loopback_targets {
+        for target in &gateway.targets {
             let dial = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(*target));
             if matches!(dial.await, Ok(Ok(_))) {
                 return Ok(None);
             }
         }
-        Ok(Some(url.origin.clone()))
+        Ok(Some(gateway))
+    }
+
+    /// The declared loopback gateway a session of `provider` under `loads` would dial, undialed.
+    /// `None` also for one whose URL a host source prints, which is not read for this answer.
+    #[must_use]
+    pub fn loopback_gateway(
+        &self,
+        provider: &ProviderId,
+        loads: LoadsPolicy,
+    ) -> Option<LoopbackGateway> {
+        LoopbackGateway::of(self.resolved_network(provider, loads)?.gateway.as_ref())
     }
 }
 
@@ -389,7 +417,7 @@ pub(crate) fn seed_runner(config: &Config, runner: Option<&RunnerName>) -> Optio
 /// counts even when the host resolves it as no provider, so the launch value reports it unknown:
 /// nothing else says a fallback names nothing, and a start is refused for it.
 #[must_use]
-fn runner_providers(config: &Config, runner: Option<&RunnerName>) -> Vec<ProviderId> {
+pub(crate) fn runner_providers(config: &Config, runner: Option<&RunnerName>) -> Vec<ProviderId> {
     let seed = seed_runner(config, runner);
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
