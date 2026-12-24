@@ -152,7 +152,8 @@ export function NewRunScreen({
       const here = at === document.body || main.current?.contains(at as Node);
       if (here || (at instanceof Element && at.closest(".picker"))) {
         event.preventDefault();
-        startNow.current();
+        // A key held down is one press.
+        if (!event.repeat) startNow.current();
       }
     };
     window.addEventListener("keydown", press);

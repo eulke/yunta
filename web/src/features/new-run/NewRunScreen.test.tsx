@@ -518,8 +518,10 @@ describe("under a hand and a keyboard", () => {
     expect(starts(daemon)).toEqual([expect.objectContaining({ request: "Round refunds" })]);
   });
 
-  /** Presses the start of a text while the workflows arrive, and keeps it pressed. */
-  async function pressAsTheyArrive() {
+  /** Presses the start of a text with `press` while the workflows arrive, and does not let go. */
+  async function pressAsTheyArrive(
+    press: (button: HTMLElement) => unknown = fireEvent.pointerDown,
+  ) {
     let arrive = (_: unknown) => {};
     const listed = new Promise((resolve) => {
       arrive = resolve;
@@ -527,21 +529,53 @@ describe("under a hand and a keyboard", () => {
     const app = await open("/new", { answers: { "workflow.list": () => listed } });
     await write("Round refunds");
     const button = screen.getByRole("button", { name: "Start run" });
-    fireEvent.pointerDown(button);
+    press(button);
     arrive({ items: scriptSummaries() });
     await settle();
     return { ...app, button };
   }
 
-  // The click that ends the press is still one on a start that was off, and would send the first
-  // workflow of a list nobody saw.
-  it("starts nothing when the workflows arrive during the press", async () => {
-    const { daemon, button } = await pressAsTheyArrive();
+  // The press began on a start that was off, and its click would send the first workflow of a list
+  // nobody saw. A menu can open over a press that still ends in a click, and a key held down is one
+  // press however many times it repeats.
+  it.each<[string, (button: HTMLElement) => unknown, (button: HTMLElement) => unknown]>([
+    ["a pointer", fireEvent.pointerDown, fireEvent.click],
+    [
+      "a pointer a menu opened over",
+      (button) => {
+        fireEvent.pointerDown(button);
+        fireEvent.contextMenu(button);
+      },
+      fireEvent.click,
+    ],
+    ["the space bar", (button) => fireEvent.keyDown(button, { key: " " }), fireEvent.click],
+    [
+      "the enter key",
+      (button) => fireEvent.keyDown(button, { key: "Enter" }) && fireEvent.click(button),
+      (button) =>
+        fireEvent.keyDown(button, { key: "Enter", repeat: true }) && fireEvent.click(button),
+    ],
+    [
+      "the start keys",
+      () => fireEvent.keyDown(request(), { key: "Enter", metaKey: true }),
+      () => fireEvent.keyDown(request(), { key: "Enter", metaKey: true, repeat: true }),
+    ],
+  ])("starts nothing when the workflows arrive during a press of %s", async (_, hold, end) => {
+    const { daemon, button } = await pressAsTheyArrive(hold);
     fireEvent.pointerUp(button);
-    fireEvent.click(button);
+    end(button);
     await settle();
     expect(starts(daemon)).toEqual([]);
     expect(button.getAttribute("aria-disabled")).toBe("false");
+    await press("Start run");
+    expect(starts(daemon)).toEqual([expect.objectContaining({ request: "Round refunds" })]);
+  });
+
+  // A person who holds Tab walks through every control, this one included.
+  it("lets a held Tab leave the start", async () => {
+    await open("/new");
+    const button = screen.getByRole("button", { name: "Start run" });
+    expect(fireEvent.keyDown(button, { key: "Tab", repeat: true })).toBe(true);
   });
 
   // The system can take a press, and the page never hears its end. What waits for that end would
@@ -558,8 +592,7 @@ describe("under a hand and a keyboard", () => {
     await settle();
     await act(() => router.navigate({ to: "/new" }));
     await settle();
-    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
-    await settle();
+    await press("Start run");
     expect(starts(daemon)).toEqual([expect.objectContaining({ request: "Round refunds" })]);
   });
 

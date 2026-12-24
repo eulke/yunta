@@ -8,7 +8,7 @@ import {
   TriangleAlert,
   Workflow,
 } from "lucide-react";
-import type { ComponentProps, KeyboardEvent, ReactNode } from "react";
+import { type ComponentProps, type KeyboardEvent, type ReactNode, useRef } from "react";
 import { GrowingText, WritingBox } from "../../components/WritingBox";
 import { DecisionPicker } from "./DecisionPicker";
 import type { Draft } from "./draft";
@@ -255,6 +255,9 @@ function PillButton({ pill, ...rest }: { pill: Pill } & ComponentProps<"button">
 /**
  * The start control: a button in the Tab order in every state. Pressing it takes no focus, so the
  * text keeps the keyboard open under a thumb and nothing moves between the press and the click.
+ *
+ * A press counts for what the control was when it began. The workflows can arrive before it ends,
+ * and its click would start one the person never saw.
  */
 function StartButton({
   draft,
@@ -267,6 +270,10 @@ function StartButton({
 }) {
   const label = draft.model.startLabel();
   const starting = draft.model.isStarting();
+  const beganEarly = useRef(false);
+  const begin = () => {
+    beganEarly.current = draft.model.awaitsWorkflows();
+  };
   const [verb, ...rest] = label.split(" ");
   return (
     <button
@@ -274,8 +281,17 @@ function StartButton({
       className="start"
       aria-label={label}
       aria-disabled={withheld || starting || draft.model.awaitsWorkflows()}
+      onPointerDown={begin}
+      onKeyDown={(event) => {
+        if (!event.repeat) begin();
+        // A held Enter clicks again each time it repeats.
+        else if (event.key === "Enter") event.preventDefault();
+      }}
       onMouseDown={(event) => event.preventDefault()}
-      onClick={onStart}
+      onClick={() => {
+        if (!beganEarly.current) onStart();
+        beganEarly.current = false;
+      }}
     >
       {starting ? <LoaderCircle aria-hidden className="animate-spin" /> : null}
       <span aria-hidden>

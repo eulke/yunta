@@ -85,8 +85,7 @@ export class Draft {
   /**
    * Keeps the daemon's answers back until `letAnswersLand`, while the start control is pressed.
    * An answer that paints a notice moves that control, and a press that ends on another element
-   * is no click: the start would be lost. One that turns the control on would make a start of a
-   * click on a control that was off.
+   * is no click: the start would be lost.
    */
   keepAnswersBack(): void {
     this.keptBack ??= [];
