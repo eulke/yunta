@@ -1367,27 +1367,35 @@ export class NewRun {
 
   /**
    * The workflows whose name or description holds `search`, whatever its case, by where they come
-   * from. A group with no match is left out.
+   * from. The closest is the first row, the one Enter takes, and a group with no match is left
+   * out.
    */
   workflowPicker(search: string): ReadonlyArray<WorkflowGroup> {
     const wanted = search.trim().toLowerCase();
     const onScreen = this.workflow();
-    const found = (this.workflows ?? []).filter((workflow) =>
-      `${workflow.name} ${workflow.description}`.toLowerCase().includes(wanted),
-    );
-    return (["Installed", "This project", "Yours"] as const)
-      .map((heading) => ({
-        heading,
-        rows: found
-          .filter((workflow) => comesFrom(workflow) === heading)
-          .map((workflow) => ({
-            name: workflow.name,
-            shape: workflowShape(workflow),
-            description: workflow.description,
-            picked: workflow.name === onScreen,
-          })),
+    const found = (this.workflows ?? [])
+      .map((workflow) => ({
+        workflow,
+        distance: distanceTo(workflow, wanted),
+        heading: comesFrom(workflow),
       }))
-      .filter((group) => group.rows.length > 0);
+      .filter(({ distance }) => distance >= 0)
+      .toSorted(
+        (one, other) =>
+          one.distance - other.distance ||
+          WORKFLOW_HEADINGS.indexOf(one.heading) - WORKFLOW_HEADINGS.indexOf(other.heading),
+      );
+    return [...new Set(found.map(({ heading }) => heading))].map((heading) => ({
+      heading,
+      rows: found
+        .filter((each) => each.heading === heading)
+        .map(({ workflow }) => ({
+          name: workflow.name,
+          shape: workflowShape(workflow),
+          description: workflow.description,
+          picked: workflow.name === onScreen,
+        })),
+    }));
   }
 
   /** The models to pick from, or `null` when there is no model pill to open it from. */
@@ -1922,12 +1930,31 @@ function cannotLaunchInAny(
   return stops.every((stop) => stop !== null) ? (stops[0] ?? null) : null;
 }
 
+/** Where workflows come from, in the order they list. */
+const WORKFLOW_HEADINGS = ["Installed", "This project", "Yours"] as const;
+
 /** The heading a workflow lists under: a name with a slash is one a pack installed. */
-function comesFrom(workflow: WorkflowSummaryView): "Installed" | "This project" | "Yours" {
+function comesFrom(workflow: WorkflowSummaryView): (typeof WORKFLOW_HEADINGS)[number] {
   if (workflow.name.includes("/")) {
     return "Installed";
   }
   return workflow.place.kind === "person" ? "Yours" : "This project";
+}
+
+/**
+ * How far a workflow is from `search`, in lower case: its name, with or without where it comes
+ * from, then what opens the name, what the name holds and what the description holds. -1 when
+ * nothing of it does.
+ */
+function distanceTo({ name, description }: WorkflowSummaryView, search: string): number {
+  const full = name.toLowerCase();
+  const names = [full, full.slice(full.lastIndexOf("/") + 1)];
+  return [
+    names.includes(search),
+    names.some((each) => each.startsWith(search)),
+    full.includes(search),
+    description.toLowerCase().includes(search),
+  ].indexOf(true);
 }
 
 function workflowShape(workflow: WorkflowSummaryView): string {

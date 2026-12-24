@@ -550,6 +550,35 @@ describe("a correction", () => {
   });
 });
 
+describe("a search of workflows", () => {
+  // Enter takes the first row, so a person who types the name of a workflow gets that one.
+  it("puts the closest first, whatever the names and the descriptions before it hold", () => {
+    const [listed] = scriptSummaries();
+    if (!listed) throw new Error("the script has workflows");
+    const model = NewRun.of(TARGET);
+    model.workflowsListed(
+      [
+        ["acme/release-notes", "Write the notes"],
+        ["acme/ship", "Tag a release"],
+        ["announce", "Publish the notes of a release"],
+        ["prerelease", "Cut a candidate"],
+        ["release", "Publish a version"],
+      ].map(([name = "", description = ""]) => ({ ...listed, name, description })),
+    );
+    const found = (search: string) =>
+      model.workflowPicker(search).flatMap((group) => group.rows.map((row) => row.name));
+    expect(found("release")).toEqual([
+      "release",
+      "prerelease",
+      "announce",
+      "acme/release-notes",
+      "acme/ship",
+    ]);
+    expect(found("Ship")).toEqual(["acme/ship"]);
+    expect(found("rel")[0]).toBe("acme/release-notes");
+  });
+});
+
 describe("a choice", () => {
   // Choosing none is choosing the default, so only a choice with no default offers it.
   it.each([

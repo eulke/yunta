@@ -1573,40 +1573,37 @@ impl NewRun {
     // The pickers.
 
     /// The workflows whose name or description holds `search`, whatever its case, by where they
-    /// come from. A group with no match is left out.
+    /// come from. The closest is the first row, the one Enter takes, and a group with no match is
+    /// left out.
     #[must_use]
     pub fn workflow_picker(&self, search: &str) -> Vec<WorkflowGroup> {
         let search = search.trim().to_lowercase();
-        let found = |workflow: &&WorkflowSummaryView| {
-            format!("{} {}", workflow.name, workflow.description)
-                .to_lowercase()
-                .contains(&search)
-        };
         let from = |workflow: &WorkflowSummaryView| match workflow.place {
-            _ if workflow.name.contains('/') => "Installed",
-            WorkflowPlace::Person => "Yours",
-            WorkflowPlace::Project | WorkflowPlace::OtherProject { .. } => "This project",
+            _ if workflow.name.contains('/') => (0, "Installed"),
+            WorkflowPlace::Project | WorkflowPlace::OtherProject { .. } => (1, "This project"),
+            WorkflowPlace::Person => (2, "Yours"),
         };
-        ["Installed", "This project", "Yours"]
-            .into_iter()
-            .map(|heading| WorkflowGroup {
-                heading,
-                rows: self
-                    .workflows
-                    .iter()
-                    .flatten()
-                    .filter(|workflow| from(workflow) == heading)
-                    .filter(found)
-                    .map(|workflow| WorkflowRow {
-                        name: workflow.name.clone(),
-                        shape: workflow_shape(workflow),
-                        description: workflow.description.clone(),
-                        picked: self.workflow() == Some(&workflow.name),
-                    })
-                    .collect(),
-            })
-            .filter(|group| !group.rows.is_empty())
-            .collect()
+        let mut found: Vec<_> = (self.workflows.iter().flatten())
+            .filter_map(|workflow| Some((distance(workflow, &search)?, from(workflow), workflow)))
+            .collect();
+        found.sort_by_key(|(distance, from, _)| (*distance, *from));
+        let mut groups: Vec<WorkflowGroup> = Vec::new();
+        for (_, (_, heading), workflow) in found {
+            let row = WorkflowRow {
+                name: workflow.name.clone(),
+                shape: workflow_shape(workflow),
+                description: workflow.description.clone(),
+                picked: self.workflow() == Some(&workflow.name),
+            };
+            match groups.iter_mut().find(|group| group.heading == heading) {
+                Some(group) => group.rows.push(row),
+                None => groups.push(WorkflowGroup {
+                    heading,
+                    rows: vec![row],
+                }),
+            }
+        }
+        groups
     }
 
     /// The models to pick from, or `None` when there is no [`PillKind::Model`] to open it from.
@@ -2276,6 +2273,21 @@ fn model_label(runner: &ExecutionRunner) -> String {
         Some(effort) => format!("{model} · {effort}"),
         None => model,
     }
+}
+
+/// How far `workflow` is from `search`, in lower case: its name, with or without where it comes
+/// from, then what opens the name, what the name holds and what the description holds. `None` when
+/// nothing of it does.
+fn distance(workflow: &WorkflowSummaryView, search: &str) -> Option<usize> {
+    let name = workflow.name.to_lowercase();
+    let names = [name.as_str(), name.rsplit('/').next().unwrap_or_default()];
+    let holds = [
+        names.contains(&search),
+        names.iter().any(|name| name.starts_with(search)),
+        name.contains(search),
+        workflow.description.to_lowercase().contains(search),
+    ];
+    holds.into_iter().position(|holds| holds)
 }
 
 fn workflow_shape(workflow: &WorkflowSummaryView) -> String {

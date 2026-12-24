@@ -842,6 +842,41 @@ fn the_workflow_picker_groups_what_a_search_finds() {
     assert_eq!(read("nothing like it"), []);
 }
 
+/// Enter takes the first row, so a person who types the name of a workflow gets that one,
+/// whatever the names and the descriptions before it hold.
+#[test]
+fn a_search_puts_the_closest_workflow_first() {
+    let mut screen = Screen::on("tidy");
+    let listed = screen.script.summaries().remove(0);
+    let listed = [
+        ("acme/release-notes", "Write the notes"),
+        ("acme/ship", "Tag a release"),
+        ("announce", "Publish the notes of a release"),
+        ("prerelease", "Cut a candidate"),
+        ("release", "Publish a version"),
+    ]
+    .map(|(name, description)| WorkflowSummaryView {
+        name: name.into(),
+        description: description.into(),
+        ..listed.clone()
+    });
+    let _ = screen.model.workflows_listed(listed.into());
+    let found = |search: &str| -> Vec<String> {
+        let groups = screen.model.workflow_picker(search).into_iter();
+        groups.flat_map(|at| at.rows).map(|row| row.name).collect()
+    };
+    let by_closeness = [
+        "release",
+        "prerelease",
+        "announce",
+        "acme/release-notes",
+        "acme/ship",
+    ];
+    assert_eq!(found("release"), by_closeness);
+    assert_eq!(found("Ship"), ["acme/ship"]);
+    assert_eq!(found("rel")[0], "acme/release-notes", "both names open so");
+}
+
 #[test]
 fn a_workflow_not_offered_is_not_picked() {
     let mut screen = Screen::on("tidy");
