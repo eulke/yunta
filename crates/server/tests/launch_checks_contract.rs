@@ -38,8 +38,8 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::views::{
-    PreflightIssue, PreflightIssueKind, PreflightReport, ProviderStatusView, RunView,
-    WorkflowCheckView,
+    LaunchIssueView, PreflightIssue, PreflightIssueKind, PreflightReport, ProviderStatusView,
+    RunView, WorkflowCheckView,
 };
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
@@ -379,6 +379,58 @@ async fn preview_replaces_an_unavailable_default_for_exactly_one_run() {
     let next = preflight(&fx, &default, PreflightMode::Launch).await;
     assert_eq!(next.execution.steps, blocked.execution.steps);
     assert!(!next.ok());
+}
+
+/// A gateway that does not answer stops the runners behind it, so the choices say it as they say a
+/// missing CLI: the runner's own provider, or one it falls back to. One behind no such gateway
+/// stays free, and picking it starts the run.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/execution.rs`
+#[tokio::test]
+async fn a_gateway_that_does_not_answer_blocks_the_runners_behind_it() {
+    let fx = launchable_fixture();
+    let more = "  backed: { provider: codex, fallback: [builder] }\n  spare: { provider: codex }\n";
+    write(&fx, PROJECT_CONFIG_PATH, &format!("{PROJECT_CONFIG}{more}"));
+    write(&fx, ORG_CONFIG_PATH, &unanswered_gateway());
+    let report = preflight(&fx, &named("launch"), PreflightMode::Launch).await;
+    let [issue] = report.issues.as_slice() else {
+        panic!("the gateway alone stops the start: {report:#?}");
+    };
+    let provider = "claude".to_string();
+    assert_eq!(
+        issue.kind,
+        PreflightIssueKind::GatewayUnavailable { provider }
+    );
+    let plan = &report.execution;
+    let choices = plan.choices.iter();
+    let stops: Vec<_> = choices
+        .map(|choice| {
+            (
+                choice.name.as_str(),
+                choice.cannot_launch_in(&plan.steps[0]),
+            )
+        })
+        .collect();
+    let stop = |code: &str, message: String| LaunchIssueView {
+        code: code.into(),
+        message,
+        fix: issue.fix.clone(),
+    };
+    let own = stop("gateway_unavailable", issue.message.clone());
+    let fallback = format!("its fallback cannot launch: {}", issue.message);
+    let fallback = stop("fallback_cannot_launch", fallback);
+    assert_eq!(
+        stops,
+        [
+            ("backed", Some(&fallback)),
+            ("builder", Some(&own)),
+            ("spare", None)
+        ]
+    );
+    let picked = RunRequest {
+        runners: BTreeMap::from([("work".into(), RunnerName::parse("spare").unwrap())]),
+        ..named("launch")
+    };
+    assert!(preflight(&fx, &picked, PreflightMode::Launch).await.ok());
 }
 
 /// Starts `launch` anyway, passes its gate, and returns the issues its launch is refused with,

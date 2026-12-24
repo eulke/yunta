@@ -58,8 +58,8 @@ use yunta_protocol::methods::{
     SessionMessageParams, WorkspacePreviewParams,
 };
 use yunta_protocol::views::{
-    DecisionView, GrantProposalView, ModelDiscoverySource, PreflightIssue, PreflightIssueKind,
-    PreflightReport, ProjectInitView, ProjectView, ProviderGatewayStatusView,
+    DecisionView, GrantProposalView, LaunchIssueView, ModelDiscoverySource, PreflightIssue,
+    PreflightIssueKind, PreflightReport, ProjectInitView, ProjectView, ProviderGatewayStatusView,
     ProviderModelCatalogView, ProviderStatusView, RemediationAction, RunOutline, RunView,
     RunnerChangeView, StatsView, VerifyReport, VoiceMessage, WorkflowInputView,
 };
@@ -6501,8 +6501,8 @@ impl Engine {
     /// [`Self::preflight_for_caller_with_mode`] for a start in the spend project `project_key`,
     /// then the gateway step: each declared loopback gateway a session of the run would dial is
     /// dialed, and a gateway URL a host source prints is read and checked, as a launch reads and
-    /// checks it. Skipped while the configuration itself does not load, which the report says
-    /// already.
+    /// checks it. What it finds is an issue of the start and blocks the choices of that provider.
+    /// Skipped while the configuration itself does not load, which the report says already.
     pub async fn preflight_dialing_gateways(
         &self,
         req: &RunRequest,
@@ -6520,7 +6520,8 @@ impl Engine {
             });
         };
         let check = crate::launch_check::LaunchCheck::new(self, &launches.config, is_remote);
-        for (provider, loads) in &launches.launches {
+        for launch in &launches.launches {
+            let (provider, loads) = launch;
             let found = match check.unreachable_gateway(provider, *loads).await {
                 Ok(None) => Vec::new(),
                 Ok(Some(origin)) => vec![gateway_unavailable_issue(provider, &origin, is_remote)],
@@ -6531,6 +6532,15 @@ impl Engine {
                     })
                     .collect(),
             };
+            if let Some(issue) = found.first() {
+                let stop = LaunchIssueView {
+                    code: issue.kind.rule().to_owned(),
+                    message: issue.message.clone(),
+                    fix: issue.fix.clone(),
+                };
+                let plan = &mut report.execution;
+                crate::execution::block_choices(plan, &launches.config, launch, &stop);
+            }
             for issue in found {
                 if !report.issues.contains(&issue) {
                     report.issues.push(issue);

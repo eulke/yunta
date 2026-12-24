@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use yunta_domain::config::{Config, LoadsPolicy};
+use yunta_domain::config::{Config, LoadsPolicy, RunnerConfig};
 use yunta_domain::id::{NodeId, NodePath, ProviderId, RunnerName, Timestamp};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::workflow::Workflow;
@@ -183,11 +183,7 @@ pub(crate) fn plan(
                     Some(LaunchIssueView::for_reader(&stop, remote))
                 })
                 .clone()?;
-            Some(if *id == runner.provider {
-                stop
-            } else {
-                stop_of_fallback(stop)
-            })
+            Some(stop_through(runner, id, stop))
         };
         let blocked = loads_in_use
             .iter()
@@ -226,9 +222,37 @@ pub(crate) fn plan(
     plan
 }
 
-/// A start is refused for a provider its runner only falls back to, whose name alone does not say
-/// why it is in the way.
-fn stop_of_fallback(stop: LaunchIssueView) -> LaunchIssueView {
+/// Blocks the choices that `stop`, which only a dial of `provider` finds, keeps from launching
+/// under `loads`: the runners of that provider and the ones that fall back to it. A choice
+/// [`plan`] blocked keeps the reason it has.
+pub(crate) fn block_choices(
+    plan: &mut ExecutionPlan,
+    cfg: &Config,
+    (provider, loads): &(ProviderId, LoadsPolicy),
+    stop: &LaunchIssueView,
+) {
+    for (name, runner) in &cfg.run.runners {
+        let mut choices = plan.choices.iter_mut();
+        let Some(choice) = choices.find(|choice| choice.name == name.as_str()) else {
+            continue;
+        };
+        if runner_providers(cfg, Some(name)).contains(provider) {
+            let stop = || stop_through(runner, provider, stop.clone());
+            choice.blocked.entry(*loads).or_insert_with(stop);
+        }
+    }
+}
+
+/// The `stop` of `provider` as it stops `runner`. A start is refused for a provider its runner
+/// only falls back to, whose name alone does not say why it is in the way.
+fn stop_through(
+    runner: &RunnerConfig,
+    provider: &ProviderId,
+    stop: LaunchIssueView,
+) -> LaunchIssueView {
+    if *provider == runner.provider {
+        return stop;
+    }
     LaunchIssueView {
         code: "fallback_cannot_launch".into(),
         message: format!("its fallback cannot launch: {}", stop.message),
