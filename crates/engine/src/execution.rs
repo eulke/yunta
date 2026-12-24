@@ -222,34 +222,26 @@ pub(crate) fn plan(
     plan
 }
 
-/// Blocks the choices that `stop`, which only a dial of the gateway of `provider` finds, keeps from
-/// launching: the runners of that provider and the ones that fall back to it. Every name of one
-/// profile is one provider: its own, its CLI's, and one a lower layer gives that CLI, which gets a
-/// copy of the profile. A provider has one gateway whatever settings a step loads, so they are
-/// blocked in every step. A choice [`plan`] blocked keeps the reason it has.
+/// Blocks the choices whose provider, or one they fall back to, `stop` names a reason against
+/// under the settings a step loads: what only a dial of a gateway finds. A choice [`plan`] blocked
+/// keeps the reason it has.
 pub(crate) fn block_choices(
     plan: &mut ExecutionPlan,
     cfg: &Config,
-    provider: &ProviderId,
-    stop: &LaunchIssueView,
+    stop: impl Fn(&ProviderId, LoadsPolicy) -> Option<LaunchIssueView>,
 ) {
     let loads_in_use: BTreeSet<LoadsPolicy> = plan.steps.iter().map(|step| step.loads).collect();
-    let profile = |id: &ProviderId| {
-        let found = cfg.host.resolve_provider_config(id).ok().flatten();
-        found.map(|(_, profile)| profile)
-    };
-    let dialed = profile(provider);
-    let same = |id: &&ProviderId| *id == provider || (dialed.is_some() && profile(id) == dialed);
     for (name, runner) in &cfg.run.runners {
-        let providers = runner_providers(cfg, Some(name));
         let mut choices = plan.choices.iter_mut();
-        let choice = choices.find(|choice| choice.name == name.as_str());
-        let (Some(id), Some(choice)) = (providers.iter().find(same), choice) else {
+        let Some(choice) = choices.find(|choice| choice.name == name.as_str()) else {
             continue;
         };
+        let providers = runner_providers(cfg, Some(name));
         for loads in &loads_in_use {
-            let stop = || stop_through(runner, id, stop.clone());
-            choice.blocked.entry(*loads).or_insert_with(stop);
+            let through = |id| Some(stop_through(runner, id, stop(id, *loads)?));
+            if let Some(stop) = providers.iter().find_map(through) {
+                choice.blocked.entry(*loads).or_insert(stop);
+            }
         }
     }
 }

@@ -12,7 +12,7 @@ use serde_json::Value;
 use yunta_domain::check::{check_recorded_workflow, check_workflow, CheckProfile, CheckedWorkflow};
 use yunta_domain::config::{
     parse_config, resolve_layers, Config, ConfigLayer, ConfigScope, HostConfig, KnownCli,
-    RunConfig, RunnerConfig,
+    LoadsPolicy, RunConfig, RunnerConfig,
 };
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{
@@ -22,8 +22,8 @@ use yunta_domain::event::{
 use yunta_domain::fold::{fold, ActiveCallFrame, RunState};
 use yunta_domain::grant::GrantProposal;
 use yunta_domain::id::{
-    DecisionId, Digest, GateId, LeaseId, NodeId, NodePath, OptionId, OutputName, RunId, RunRef,
-    RunRefMatch, RunnerName, Seq, SessionId, Timestamp, WorkflowName,
+    DecisionId, Digest, GateId, LeaseId, NodeId, NodePath, OptionId, OutputName, ProviderId, RunId,
+    RunRef, RunRefMatch, RunnerName, Seq, SessionId, Timestamp, WorkflowName,
 };
 use yunta_domain::ingestion::{
     effective_adoption_level, AdoptionLevel, ContentTrust, UntrustedMode,
@@ -6501,8 +6501,8 @@ impl Engine {
     /// [`Self::preflight_for_caller_with_mode`] for a start in the spend project `project_key`,
     /// then the gateway step: each declared loopback gateway a session of the run would dial is
     /// dialed, and a gateway URL a host source prints is read and checked, as a launch reads and
-    /// checks it. What it finds is an issue of the start and blocks the choices of that provider.
-    /// Skipped while the configuration itself does not load, which the report says already.
+    /// checks it. What it finds is an issue of the start, and blocks the choices it would stop
+    /// too. Skipped while the configuration itself does not load, which the report says already.
     pub async fn preflight_dialing_gateways(
         &self,
         req: &RunRequest,
@@ -6521,26 +6521,36 @@ impl Engine {
         };
         let check = crate::launch_check::LaunchCheck::new(self, &launches.config, is_remote);
         for (provider, loads) in &launches.launches {
-            let found = match check.unreachable_gateway(provider, *loads).await {
-                Ok(None) => Vec::new(),
-                Ok(Some(origin)) => vec![gateway_unavailable_issue(provider, &origin, is_remote)],
-                Err(provider_issues) => provider_issues
-                    .into_iter()
-                    .map(|issue| {
-                        launch_preflight_issue(provider, &LaunchIssue::from(issue), is_remote)
-                    })
-                    .collect(),
+            let found = check.unreachable_gateway(provider, *loads).await;
+            let issues_of = |id: &ProviderId| -> Vec<PreflightIssue> {
+                match &found {
+                    Ok(None) => Vec::new(),
+                    Ok(Some(gateway)) => {
+                        vec![gateway_unavailable_issue(id, &gateway.origin, is_remote)]
+                    }
+                    Err(issues) => (issues.iter().cloned().map(LaunchIssue::from))
+                        .map(|issue| launch_preflight_issue(id, &issue, is_remote))
+                        .collect(),
+                }
             };
-            if let Some(issue) = found.first() {
-                let stop = LaunchIssueView {
-                    code: issue.kind.rule().to_owned(),
-                    message: issue.message.clone(),
-                    fix: issue.fix.clone(),
-                };
-                let plan = &mut report.execution;
-                crate::execution::block_choices(plan, &launches.config, provider, &stop);
-            }
-            for issue in found {
+            let stops_too = |id: &ProviderId, loads: LoadsPolicy| {
+                let gateway = found.as_ref().ok().and_then(Option::as_ref);
+                same_profile(&launches.config, id, provider)
+                    || gateway.is_some_and(|gateway| check.dials(id, loads, gateway))
+            };
+            crate::execution::block_choices(
+                &mut report.execution,
+                &launches.config,
+                |id, loads| {
+                    let issue = issues_of(id).into_iter().next()?;
+                    stops_too(id, loads).then(|| LaunchIssueView {
+                        code: issue.kind.rule().to_owned(),
+                        message: issue.message,
+                        fix: issue.fix,
+                    })
+                },
+            );
+            for issue in issues_of(provider) {
                 if !report.issues.contains(&issue) {
                     report.issues.push(issue);
                 }
@@ -20615,6 +20625,17 @@ fn same_provider(cfg: &Config, a: &str, b: &str) -> bool {
             .unwrap_or_else(|| name.to_string())
     };
     a == b || canonical(a) == canonical(b)
+}
+
+/// Whether `a` and `b` name one provider profile under `cfg`: the same name, a bare CLI and the
+/// profile it resolves to, or the name a lower layer gave that CLI, which gets a copy of the
+/// profile.
+fn same_profile(cfg: &Config, a: &ProviderId, b: &ProviderId) -> bool {
+    let profile = |id: &ProviderId| {
+        let found = cfg.host.resolve_provider_config(id).ok().flatten();
+        found.map(|(_, profile)| profile)
+    };
+    a == b || profile(a).is_some_and(|own| profile(b) == Some(own))
 }
 
 fn collect_reachable_workflows_for_gateways(

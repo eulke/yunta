@@ -19,6 +19,7 @@
 
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use yunta_domain::config::{Config, KnownCli, LoadsPolicy, ProviderLookupError, RunConfig};
@@ -52,6 +53,14 @@ pub struct LaunchCheck<'a> {
     denied_loopback_ports: Vec<u16>,
     builtin_gateway: Option<BuiltinGateway>,
     remote: bool,
+}
+
+/// A declared loopback gateway nothing answers at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreachableGateway {
+    pub origin: String,
+    /// Every address it was dialed at.
+    targets: Vec<SocketAddr>,
 }
 
 impl<'a> LaunchCheck<'a> {
@@ -205,8 +214,8 @@ impl<'a> LaunchCheck<'a> {
         resolve_provider_network(&request, None).ok()
     }
 
-    /// The origin of the declared loopback gateway a session of `provider` under `loads` would
-    /// dial, when nothing answers there within `PREFLIGHT_LOOPBACK_PROBE_TIMEOUT_MS`. The host
+    /// The declared loopback gateway a session of `provider` under `loads` would dial, when
+    /// nothing answers there within `PREFLIGHT_LOOPBACK_PROBE_TIMEOUT_MS`. The host
     /// source that prints the gateway URL is read as a launch reads it, and only when every check
     /// of the launch passes, then the URL goes through [`resolve_provider`] as a launch's does;
     /// a launch with issues is not dialed, since those issues are reported already.
@@ -218,7 +227,7 @@ impl<'a> LaunchCheck<'a> {
         &self,
         provider: &ProviderId,
         loads: LoadsPolicy,
-    ) -> Result<Option<String>, Vec<ProviderIssue>> {
+    ) -> Result<Option<UnreachableGateway>, Vec<ProviderIssue>> {
         let Some(request) = self.request(provider, loads) else {
             return Ok(None);
         };
@@ -234,18 +243,39 @@ impl<'a> LaunchCheck<'a> {
         else {
             return Ok(None);
         };
-        let endpoint = gateway.endpoint();
-        if endpoint.loopback_targets.is_empty() {
+        let targets = gateway.endpoint().loopback_targets;
+        if targets.is_empty() {
             return Ok(None);
         }
         let timeout = Duration::from_millis(PREFLIGHT_LOOPBACK_PROBE_TIMEOUT_MS);
-        for target in &endpoint.loopback_targets {
+        for target in &targets {
             let dial = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(*target));
             if matches!(dial.await, Ok(Ok(_))) {
                 return Ok(None);
             }
         }
-        Ok(Some(url.origin.clone()))
+        Ok(Some(UnreachableGateway {
+            origin: url.origin.clone(),
+            targets,
+        }))
+    }
+
+    /// Whether a session of `provider` under `loads` would dial no address but the ones nothing
+    /// answered at for `gateway`: one local gateway can serve several providers. A URL a host
+    /// source prints is not read for this answer.
+    #[must_use]
+    pub fn dials(
+        &self,
+        provider: &ProviderId,
+        loads: LoadsPolicy,
+        gateway: &UnreachableGateway,
+    ) -> bool {
+        let network = self.resolved_network(provider, loads);
+        let Some(own) = network.and_then(|network| network.gateway) else {
+            return false;
+        };
+        let targets = own.endpoint().loopback_targets;
+        !targets.is_empty() && targets.iter().all(|at| gateway.targets.contains(at))
     }
 }
 

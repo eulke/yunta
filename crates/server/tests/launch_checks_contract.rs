@@ -384,7 +384,8 @@ async fn preview_replaces_an_unavailable_default_for_exactly_one_run() {
 
 /// A gateway that does not answer stops the runners behind it, so the choices say it as they say a
 /// missing CLI: the runner's own provider, by the name of its CLI, of its profile or of one a
-/// person made of that CLI, or one it falls back to. It stops them whatever settings a step loads.
+/// person made of that CLI, or one it falls back to. Each says it in the name its own runner gives
+/// the provider, as its start would. It stops them whatever settings a step loads.
 /// One behind no such gateway stays free, and picking it starts the run.
 /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/execution.rs`
 #[tokio::test]
@@ -421,22 +422,25 @@ async fn a_gateway_that_does_not_answer_blocks_the_runners_behind_it() {
     let stops: Vec<_> = (plan.choices.iter())
         .map(|choice| (choice.name.as_str(), stops(choice)))
         .collect();
-    let stop = |code: &str, message: String| LaunchIssueView {
-        code: code.into(),
-        message,
-        fix: issue.fix.clone(),
+    let own = |provider: &str| LaunchIssueView {
+        code: "gateway_unavailable".into(),
+        message: issue.message.replace("claude", provider),
+        fix: issue.fix.replace("claude", provider),
     };
-    let own = stop("gateway_unavailable", issue.message.clone());
-    let fallback = format!("its fallback cannot launch: {}", issue.message);
-    let fallback = stop("fallback_cannot_launch", fallback);
+    let corp = own("claude-corp");
+    let fallback = LaunchIssueView {
+        code: "fallback_cannot_launch".into(),
+        message: format!("its fallback cannot launch: {}", corp.message),
+        fix: corp.fix.clone(),
+    };
     let in_each = |stop: Option<LaunchIssueView>| vec![stop; 2];
     assert_eq!(
         stops,
         [
             ("backed", in_each(Some(fallback))),
-            ("builder", in_each(Some(own.clone()))),
-            ("corp", in_each(Some(own.clone()))),
-            ("mine", in_each(Some(own))),
+            ("builder", in_each(Some(own("claude")))),
+            ("corp", in_each(Some(corp))),
+            ("mine", in_each(Some(own("claude-mine")))),
             ("spare", in_each(None))
         ]
     );
@@ -445,6 +449,68 @@ async fn a_gateway_that_does_not_answer_blocks_the_runners_behind_it() {
         ..named("post")
     };
     assert!(preflight(&fx, &picked, PreflightMode::Launch).await.ok());
+}
+
+/// One local gateway can serve several providers. When nothing answers there, it stops the runners
+/// of every one of them, each in the name of its own provider, and picking one of them would be
+/// refused the same. A provider whose gateway answers starts the run.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/execution.rs`, `crates/engine/src/launch_check.rs`
+#[tokio::test]
+async fn a_silent_gateway_blocks_every_provider_that_dials_it() {
+    let fx = launchable_fixture();
+    let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let live_port = live.local_addr().unwrap().port();
+    let profile = |name: &str, cli: &str, port: u16| {
+        format!("  {name}:\n    cli: {cli}\n    gateway:\n      url: \"http://127.0.0.1:{port}\"\n      access: private\n")
+    };
+    let silent = silent_port();
+    let profiles = [
+        profile("claude-corp", "claude", silent),
+        profile("claude-lab", "claude", silent) + "    env: { LAB: \"1\" }\n",
+        profile("codex-corp", "codex", silent),
+        profile("codex-lab", "codex", live_port),
+    ];
+    let organization = format!("version: 1\nproviders:\n{}", profiles.concat());
+    write(&fx, ORG_CONFIG_PATH, &organization);
+    let project = "version: 1\nrunners:\n  builder: { provider: claude-corp }\n  codex: { provider: codex-corp }\n  lab: { provider: claude-lab }\n  live: { provider: codex-lab }\n";
+    write(&fx, PROJECT_CONFIG_PATH, project);
+    let picking = |runner: &str| RunRequest {
+        runners: BTreeMap::from([("work".into(), RunnerName::parse(runner).unwrap())]),
+        ..named("launch")
+    };
+    let gateways = |report: &PreflightReport| -> Vec<PreflightIssueKind> {
+        report
+            .issues
+            .iter()
+            .map(|issue| issue.kind.clone())
+            .collect()
+    };
+    let silent = |provider: &str| PreflightIssueKind::GatewayUnavailable {
+        provider: provider.to_string(),
+    };
+    let report = preflight(&fx, &named("launch"), PreflightMode::Launch).await;
+    assert_eq!(gateways(&report), [silent("claude-corp")], "{report:#?}");
+    let step = &report.execution.steps[0];
+    let stopped: Vec<_> = (report.execution.choices.iter())
+        .map(|choice| {
+            let stop = choice.cannot_launch_in(step);
+            let says = stop.map(|stop| (stop.message.clone(), stop.fix.clone()));
+            (choice.name.as_str(), says)
+        })
+        .collect();
+    let mut refused = Vec::new();
+    for runner in ["builder", "codex", "lab"] {
+        let report = preflight(&fx, &picking(runner), PreflightMode::Launch).await;
+        let [issue] = report.issues.as_slice() else {
+            panic!("the gateway alone stops {runner}: {report:#?}");
+        };
+        refused.push((runner, Some((issue.message.clone(), issue.fix.clone()))));
+    }
+    refused.push(("live", None));
+    assert_eq!(stopped, refused);
+    assert!(preflight(&fx, &picking("live"), PreflightMode::Launch)
+        .await
+        .ok());
 }
 
 /// Starts `launch` anyway, passes its gate, and returns the issues its launch is refused with,
@@ -1790,14 +1856,16 @@ async fn refused_start_audited_under(fx: &Fixture) -> Option<String> {
     start.rule.clone()
 }
 
+/// A loopback port nothing listens on.
+fn silent_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
 /// A `claude` profile in the organization layer whose declared loopback gateway nothing
 /// answers at.
 fn unanswered_gateway(provider: &str) -> String {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = silent_port();
     format!(
         "version: 1\nproviders:\n  {provider}:\n    cli: claude\n    gateway:\n      url: \"http://127.0.0.1:{port}\"\n      access: private\n"
     )
