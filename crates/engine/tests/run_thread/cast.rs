@@ -296,6 +296,7 @@ impl ProviderRuntime for Actor {
         let (events_in, events) = mpsc::channel(64);
         let (turns_in, turns) = mpsc::channel(4);
         let interrupted = Arc::new(Notify::new());
+        let model = spec.model.clone().unwrap_or_default();
         tokio::spawn(acts(
             self.0.clone(),
             spec,
@@ -303,7 +304,12 @@ impl ProviderRuntime for Actor {
             turns,
             Arc::clone(&interrupted),
         ));
+        let mut held = self.0.held.subscribe();
         Box::pin(async move {
+            // A CLI that is slow to start, for a test that holds its model.
+            held.wait_for(|held| !held.names.contains(model.as_str()))
+                .await
+                .unwrap();
             Ok(Session {
                 control: Arc::new(Strings {
                     turns: turns_in,

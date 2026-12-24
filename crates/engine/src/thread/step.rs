@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 
 use yunta_domain::document::{DocumentKind, Part, RecommendationDocument, TasksDocument};
-use yunta_domain::event::Failure;
+use yunta_domain::event::{Failure, RunStatus};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{Digest, FindingId, NodePath, RunnerName, SessionId, TaskId, Timestamp};
 use yunta_domain::outline::step_name;
@@ -125,21 +125,23 @@ impl Work {
             Some((_, End::Cut)) => StepState::Stopped,
             Some(_) if self.tries_again && !run.status.is_final() => StepState::Waiting,
             Some(_) => StepState::Failed,
-            None if self
-                .sessions
-                .iter()
-                .any(|id| run.parked_sessions.contains_key(id))
-                && !run.status.is_final() =>
-            {
-                StepState::Waiting
-            }
-            None if run.status.is_final()
-                || run.status == yunta_domain::event::RunStatus::Stopped =>
-            {
-                StepState::Stopped
-            }
+            None if run.status.is_final() => StepState::Stopped,
+            None if self.waits_for_its_answer(run) => StepState::Waiting,
+            None if run.status == RunStatus::Stopped => StepState::Stopped,
+            None if self.has_its_answer(run) => StepState::Waiting,
             None => StepState::Working,
         }
+    }
+
+    fn waits_for_its_answer(&self, run: &RunState) -> bool {
+        let mut sessions = self.sessions.iter();
+        sessions.any(|session| run.parked_sessions.contains_key(session))
+    }
+
+    /// Somebody answered it, and the step has not started again with the answer: that comes when
+    /// its other agents stop.
+    fn has_its_answer(&self, run: &RunState) -> bool {
+        self.end.is_none() && self.asked.is_some() && !self.waits_for_its_answer(run)
     }
 
     pub(super) fn entry(
@@ -162,7 +164,11 @@ impl Work {
             label: self.label(),
             by: self.by(),
             state,
-            summary: self.summary(state, &found, from, reads),
+            summary: if state == StepState::Waiting && self.has_its_answer(run) {
+                "It has its answer and goes on with the rest of its step".to_owned()
+            } else {
+                self.summary(state, &found, from, reads)
+            },
             task: match &self.share {
                 Share::Task(task) => Some(task.clone()),
                 _ => None,

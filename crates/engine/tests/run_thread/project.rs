@@ -242,15 +242,20 @@ impl Project {
         self.is_there("reader").await;
         self.is_there("limit").await;
         self.cast.let_go("reader");
+        self.somebody_asks(&run).await;
+        self.cast.let_go("limit");
+        self.settles().await;
+        run
+    }
+
+    /// Waits until a decision is open, whatever else goes on in the run.
+    pub async fn somebody_asks(&self, run: &RunId) {
         within(async {
-            while self.view(&run).decisions.is_empty() {
+            while self.view(run).decisions.is_empty() {
                 tokio::task::yield_now().await;
             }
         })
         .await;
-        self.cast.let_go("limit");
-        self.settles().await;
-        run
     }
 
     /// The first decision that is open.
@@ -278,6 +283,12 @@ impl Project {
     ) {
         self.settles().await;
         self.hands.pass(60);
+        self.signs(run, option, and);
+        self.goes_on(run);
+    }
+
+    /// Answers the first open decision, whatever else goes on in the run.
+    pub fn signs(&self, run: &RunId, option: &str, and: impl FnOnce(&mut DecisionResolveParams)) {
         let mut answer = DecisionResolveParams {
             run_id: run.clone(),
             decision_id: self.open(run).decision,
@@ -293,7 +304,6 @@ impl Project {
         self.engine
             .commit_decision(&request, ana(), &[], None, false)
             .unwrap();
-        self.goes_on(run);
     }
 
     /// Ana writes to the agent at work, and waits for the engine to take it.

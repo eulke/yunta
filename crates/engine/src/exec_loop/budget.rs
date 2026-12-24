@@ -181,7 +181,6 @@ impl Budgets {
         let start = loop {
             let state = engine.fold_run_state(run)?;
             if !matches!(state.status, RunStatus::Running | RunStatus::Waiting)
-                || (request.role.is_some() && state.status != RunStatus::Running)
                 || state.active_sessions.get(id) != Some(&request.node)
                 || !state
                     .nodes

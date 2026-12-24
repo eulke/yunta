@@ -778,6 +778,74 @@ async fn two_agents_ask_at_once_and_each_question_takes_words() {
     );
 }
 
+/// Reached by: `crates/engine/src/exec_loop/budget.rs`
+#[tokio::test]
+async fn an_agent_that_is_slow_to_start_begins_while_another_waits_for_an_answer() {
+    let mut at = project();
+    at.cast.hold("sonnet");
+    let run = at.starts("table", Some(SMALL_REQUEST)).await;
+    at.somebody_asks(&run).await;
+    at.cast.let_go("sonnet");
+    at.settles().await;
+    assert_eq!(
+        lines(&at.thread(&run))[1..],
+        [
+            "check · reviewer (reviewer · opus) waiting: ",
+            "Who reads this table? | check · reviewer waits for the answer. | open",
+            "check · reviewer-alt (reviewer-alt · sonnet) waiting: ",
+            "How many attempts does the queue make? | check · reviewer-alt waits for the answer. | open",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_agent_with_its_answer_waits_for_the_rest_of_its_step() {
+    let mut at = project();
+    at.cast.hold("limit");
+    let run = at.starts("table", Some(SMALL_REQUEST)).await;
+    at.is_there("limit").await;
+    at.somebody_asks(&run).await;
+    at.signs(&run, "answer", |answer| {
+        answer.answers = [("reader".to_owned(), json!("Customers"))].into();
+    });
+    let steps = |thread: &yunta_protocol::thread::RunThread| -> Vec<String> {
+        let mut lines = lines(thread);
+        lines.retain(|line| line.starts_with("check"));
+        lines
+    };
+    let has_its_answer = "check · reviewer (reviewer · opus) waiting: It has its answer and goes on with the rest of its step";
+    assert_eq!(
+        steps(&at.thread(&run)),
+        [
+            has_its_answer,
+            "check · reviewer-alt (reviewer-alt · sonnet) working: "
+        ]
+    );
+    at.cast.let_go("limit");
+    at.settles().await;
+    assert_eq!(
+        steps(&at.thread(&run)),
+        [
+            has_its_answer,
+            "check · reviewer-alt (reviewer-alt · sonnet) waiting: "
+        ]
+    );
+    at.answers_with(&run, "answer", |answer| {
+        answer.answers = [("limit".to_owned(), json!("Seven"))].into();
+    })
+    .await;
+    at.settles().await;
+    assert_eq!(
+        steps(&at.thread(&run)),
+        [
+            "check · reviewer (reviewer · opus) done: Asked 1 question",
+            "check · reviewer-alt (reviewer-alt · sonnet) done: Asked 1 question",
+            "check · reviewer (reviewer · opus) done: No findings",
+            "check · reviewer-alt (reviewer-alt · sonnet) done: No findings",
+        ]
+    );
+}
+
 #[tokio::test]
 async fn words_to_an_agent_have_a_row_and_so_has_stopping_it() {
     let mut at = project();
