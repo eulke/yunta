@@ -1,0 +1,344 @@
+// The script of a run's window, `crates/testkit/data/run_window_script.json`, read for the suites
+// that run it: one run at the moments it goes through, and the cases every screen runs.
+// `yunta_testkit::run_window` reads the same file for the Rust suites and says what each step means
+// and what a driver answers by itself.
+//
+// Not a fake daemon: nothing here judges a value. Each moment is one the engine leaves a run at, in
+// the engine's own words.
+
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type {
+  Addressee,
+  CapKind,
+  DecisionView,
+  ErrorCode,
+  NoteDestination,
+  Outlook,
+  Part,
+  PartNote,
+  Passage,
+  Role,
+  RunThread,
+  RunView,
+  SideChat,
+  ThreadEntry,
+  VoiceMessage,
+} from "../../protocol/generated";
+import type { Focus, Link } from "./runWindow";
+
+/** A place of the evidence. */
+export interface ScriptPlace {
+  part: Part;
+  passage?: Passage;
+  document?: string;
+  removed?: boolean;
+  words: string;
+}
+
+/** Everything a `decision.resolve` carries. A field a step leaves out is one it does not hold. */
+export interface SentAnswer {
+  decision: string;
+  option: string;
+  text?: string;
+  notes?: PartNote[];
+  answers?: Record<string, unknown>;
+  revision: number;
+}
+
+export interface ShownHeader {
+  title?: string;
+  standing?: string;
+  calm?: string;
+  menu?: string[];
+  lines?: string[];
+}
+
+export interface ShownButton {
+  label: string;
+  to?: string;
+  main?: boolean;
+  recommended?: boolean;
+  off?: string;
+}
+
+export interface ShownNote {
+  place: string;
+  words: string;
+  says?: string;
+  removable?: boolean;
+}
+
+export interface ShownBox {
+  to?: string;
+  recipients?: string[];
+  done?: string[];
+  heading?: string;
+  details?: string[];
+  unchecked_inputs?: Record<string, string>;
+  which?: string;
+  amount?: string;
+  notes?: ShownNote[];
+  quote?: string;
+  text?: string;
+  placeholder?: string;
+  note?: string;
+  buttons?: ShownButton[];
+  off?: string;
+}
+
+export interface ShownGoing {
+  place: string;
+  words: string;
+  goes: string;
+  warning?: string;
+}
+
+export interface ShownLimit {
+  cap: CapKind;
+  amount: string;
+  placeholder: string;
+  nodes: string[];
+}
+
+export interface ShownConfirmation {
+  title?: string;
+  lines?: string[];
+  unchecked_inputs?: Record<string, string>;
+  answers?: string[];
+  notes?: ShownGoing[];
+  unopened?: string[];
+  accepted?: boolean;
+  limit?: ShownLimit;
+  signs?: string;
+  confirm?: string;
+  blocked?: string;
+  reads_again?: boolean;
+  refused?: string;
+}
+
+export interface ShownQuestion {
+  text: string;
+  answer: string;
+  says: string;
+}
+
+export interface ShownMessage {
+  text: string;
+  says: string;
+  sends_again?: boolean;
+}
+
+export interface ShownCall {
+  about: string;
+  status: string;
+  took?: string;
+}
+
+export type ShownSaid =
+  | { kind: "prose"; text: string }
+  | { kind: "tools"; summary: string; folded: boolean; calls: ShownCall[] }
+  | { kind: "output"; text: string };
+
+export type ShownChatRow =
+  | { kind: "moment"; words: string }
+  | {
+      kind: "exchange";
+      question: string;
+      about?: string;
+      reading?: string;
+      answer?: string;
+      draft?: string;
+      used?: string;
+      problem?: string;
+      offers: string[];
+    };
+
+export interface ShownChatBox {
+  about?: string;
+  text?: string;
+  suggestions?: string[];
+  off?: string;
+  cost?: string;
+}
+
+export type ShownOpens = "runner_picker" | "runs" | { run: string } | { new_run: string };
+
+export type Step =
+  // What the person does.
+  | { step: "open" }
+  | { step: "leave" }
+  | { step: "go_to"; decision: string }
+  | { step: "write_to"; to: string }
+  | { step: "write"; text: string }
+  | ({ step: "quote" } & ScriptPlace)
+  | { step: "drop_quote" }
+  | { step: "keep_note" }
+  | { step: "open_note"; place: string }
+  | { step: "remove_note"; place: string }
+  | { step: "answer_question"; decision: string; question: string; answer?: string | null }
+  | { step: "set_amount"; amount: string }
+  | { step: "press"; button: string }
+  | { step: "pick"; item: string }
+  | { step: "pick_runner"; runner: string }
+  | { step: "resume_from_checkpoint" }
+  | { step: "set_limit"; cap: CapKind; node?: string | null }
+  | { step: "accept"; on: boolean }
+  | { step: "confirm" }
+  | { step: "back" }
+  | { step: "read_again" }
+  | { step: "send_again"; text: string }
+  | { step: "take_back"; text: string }
+  | { step: "open_place"; part: Part }
+  | { step: "open_row"; session: string }
+  | { step: "close_row"; session: string }
+  | { step: "read_further_back"; session: string }
+  | { step: "open_chat" }
+  | { step: "close_chat" }
+  | { step: "write_in_chat"; text: string }
+  | ({ step: "ask_about" } & ScriptPlace)
+  | { step: "ask" }
+  | { step: "suggest"; question: string }
+  | { step: "stop_chat" }
+  | { step: "ask_again"; question: string }
+  | { step: "use_draft"; question: string }
+  | { step: "wait"; ms: number }
+  // What the daemon answers.
+  | { step: "run_moves"; to: string }
+  | { step: "late_answer"; of: string }
+  | { step: "hold_reads" }
+  | { step: "answer_reads" }
+  | { step: "fail_reads"; fix: string }
+  | { step: "link"; state: Link["kind"]; reason?: string }
+  | { step: "words_would_go"; by_option: Record<string, NoteDestination[]> }
+  | { step: "accept_message" }
+  | { step: "note_kept"; decision: string }
+  | { step: "refuse"; code: ErrorCode; fix: string }
+  | { step: "answered"; to: string; granted?: string }
+  | { step: "acted"; to: string }
+  | { step: "granted"; to: string; granted: string }
+  | { step: "interrupted" }
+  | { step: "deleted" }
+  | { step: "started"; run: string }
+  | { step: "keeps"; session: string; voice: string }
+  | { step: "hears"; frames: VoiceMessage[] }
+  | { step: "lags" }
+  | { step: "chat_is"; chat: string }
+  | { step: "chat_refuses"; code: ErrorCode; fix: string }
+  // What the screen sent and shows.
+  | { step: "reads_sent"; methods: string[] }
+  | { step: "words_read"; text?: string; notes?: PartNote[] }
+  | { step: "message_sent"; session: string; text: string }
+  | { step: "note_sent"; part: Part; passage?: Passage; text: string }
+  | ({ step: "answer_sent" } & SentAnswer)
+  | { step: "interrupt_sent"; session: string; text?: string | null }
+  | { step: "act_sent"; method: string; runner?: string; force?: boolean }
+  | { step: "grant_sent"; cap: CapKind; amount: string; node?: string | null }
+  | { step: "start_sent"; request: string; again?: boolean }
+  | { step: "question_sent"; question: string; about?: string }
+  | { step: "stop_chat_sent" }
+  | { step: "nothing_sent" }
+  | { step: "chat_waits"; waits: boolean }
+  | { step: "marked_opened"; places: string[] }
+  | ({ step: "header_shows" } & ShownHeader)
+  | ({ step: "box_shows" } & ShownBox)
+  | { step: "no_box"; words: string }
+  | ({ step: "confirmation_shows" } & ShownConfirmation)
+  | { step: "waiting_shows"; questions: string[] }
+  | { step: "questions_show"; decision: string; answered: string; rows: ShownQuestion[] }
+  | { step: "outgoing_shows"; messages: ShownMessage[] }
+  | { step: "thread_starts_at"; entry: string }
+  | { step: "entry_says"; entry: string; lines: string[] }
+  | { step: "session_says"; session: string; said: ShownSaid[]; further_back?: boolean }
+  | { step: "live_line_says"; session: string; does: string; beat: string }
+  | { step: "chat_shows"; rows: ShownChatRow[] }
+  | ({ step: "chat_box_shows" } & ShownChatBox)
+  | { step: "focus_on"; at: Focus }
+  | { step: "screen_opens"; opens: ShownOpens };
+
+export interface ScriptCase {
+  name: string;
+  /** The rule it proves, in a sentence. */
+  rule: string;
+  /** Where the run is when the window opens. */
+  at: string;
+  /** An approver called `ana` when a case does not say. */
+  reader?: { role: Role; name?: string | null };
+  steps: Step[];
+}
+
+export interface VoicePage {
+  items: VoiceMessage[];
+  next_cursor?: string | null;
+}
+
+interface Script {
+  /** The clock when a case starts. */
+  now: number;
+  /** What `run.get` answers, but for what a moment says otherwise. */
+  run: RunView;
+  entries: Record<string, ThreadEntry>;
+  addressees: Record<string, Addressee>;
+  /** What `decision.get` answers. */
+  decisions: Record<string, DecisionView>;
+  moments: Record<
+    string,
+    {
+      run: Partial<RunView>;
+      outlook: Outlook;
+      says: string;
+      entries: string[];
+      addressees: string[];
+      decisions?: string[];
+    }
+  >;
+  /** What `run.voice` answers. A page is read further back at the page its cursor names. */
+  voices: Record<string, VoicePage>;
+  /** What the side chat is. The one called `empty` is what a case starts with. */
+  chats: Record<string, SideChat>;
+  cases: ScriptCase[];
+}
+
+export const SCRIPT = JSON.parse(
+  readFileSync(
+    join(
+      dirname(fileURLToPath(import.meta.url)),
+      "../../../../crates/testkit/data/run_window_script.json",
+    ),
+    "utf8",
+  ),
+) as Script;
+
+/** The run at one moment, as the daemon answers it. */
+export interface Moment {
+  run: RunView;
+  thread: RunThread;
+  decisions: DecisionView[];
+}
+
+/** What the script calls `name`, a copy of its own: no case changes what another one reads. */
+export function named<T>(all: Record<string, T>, name: string): T {
+  const held = all[name];
+  if (held === undefined) {
+    throw new Error(`the script has no \`${name}\``);
+  }
+  return structuredClone(held);
+}
+
+export function momentCalled(name: string): Moment {
+  const moment = named(SCRIPT.moments, name);
+  const run = { ...structuredClone(SCRIPT.run), ...moment.run };
+  return {
+    run,
+    thread: {
+      run: run.id,
+      revision: run.revision,
+      outlook: moment.outlook,
+      moment: moment.says,
+      entries: moment.entries.map((entry) => named(SCRIPT.entries, entry)),
+      addressees: moment.addressees.map((to) => named(SCRIPT.addressees, to)),
+    },
+    decisions: (moment.decisions ?? []).map((decision) => named(SCRIPT.decisions, decision)),
+  };
+}
