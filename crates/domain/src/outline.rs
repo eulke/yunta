@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::check::CheckedWorkflow;
 use crate::document::DocumentKind;
-use crate::expr::{collect_refs, ValueEnv};
 use crate::event::{DecisionKind, RunOutcome, RunStatus};
+use crate::expr::{collect_refs, ValueEnv};
 use crate::fold::{OpenDecision, RunState};
 use crate::id::{DecisionId, GateId, NodeId, NodePath, RunnerName, Timestamp};
 use crate::scheduler::{
@@ -839,7 +839,10 @@ pub struct Progress<'a> {
 
 /// The next stop of a run for a person.
 enum NextAsk {
-    At { gate: String, shows: Option<Shown> },
+    At {
+        gate: String,
+        shows: Option<Shown>,
+    },
     /// A gate that comes or not, depending on what the run does before it.
     Maybe,
 }
@@ -908,10 +911,12 @@ impl<'a> Progress<'a> {
         let gate = (open.kind == DecisionKind::Gate)
             .then(|| self.plan_of(&open.node))
             .flatten()
-            .and_then(|plan| match &plan.workflow.nodes.get(&open.node.leaf())?.kind {
-                NodeKind::Gate(gate) => Some((plan, gate)),
-                _ => None,
-            });
+            .and_then(
+                |plan| match &plan.workflow.nodes.get(&open.node.leaf())?.kind {
+                    NodeKind::Gate(gate) => Some((plan, gate)),
+                    _ => None,
+                },
+            );
         match gate {
             Some((_, gate)) if shows_changes(gate) => format!("The change is ready for {whom}"),
             Some((plan, gate)) => match Route::of(self.state, plan).plan_shown(gate) {
@@ -976,7 +981,10 @@ impl<'a> Progress<'a> {
             }
             Some((plan, _)) => {
                 let outputs = plan.declared_outputs_for(&path.leaf());
-                (outputs.values().any(|kind| writes_a_plan(Some(kind))), false)
+                (
+                    outputs.values().any(|kind| writes_a_plan(Some(kind))),
+                    false,
+                )
             }
             None => (false, false),
         }
@@ -1587,10 +1595,7 @@ nodes:
 
         fn says_to(&self, reader: &Reader<'_>) -> (String, String) {
             let progress = self.progress();
-            (
-                progress.moment(reader),
-                progress.outlook(reader, None).text,
-            )
+            (progress.moment(reader), progress.outlook(reader, None).text)
         }
 
         fn is_answered(&mut self, option: &str) {
@@ -2149,7 +2154,10 @@ nodes:
         );
         // A gate nothing is delivered after.
         let write = "  write: {kind: agent, permissions: edit, scope: tree, prompt: Write it.}\n";
-        let mut run = Run::start(&of(&format!("{write}{}", gate("accept", ", after: [write]"))), "");
+        let mut run = Run::start(
+            &of(&format!("{write}{}", gate("accept", ", after: [write]"))),
+            "",
+        );
         run.does("write");
         run.commits();
         run.asks_at("accept");
@@ -2161,18 +2169,31 @@ nodes:
         let mut run = Run::start(&source("fix"), "");
         run.starts("fix");
         run.fails("fix");
-        run.opens(DecisionKind::Failure, DecisionId::example(), "fix", Vec::new());
+        run.opens(
+            DecisionKind::Failure,
+            DecisionId::example(),
+            "fix",
+            Vec::new(),
+        );
         says(&run, "fix failed", "The run waits for your answer");
         run.commits();
         says(&run, "fix failed", "The change is safe on the run's branch");
         // The run's own checks fail where the change is delivered, and go by their own name.
         run.red_checks = Some("tests");
-        says(&run, "tests failed", "The change is safe on the run's branch");
+        says(
+            &run,
+            "tests failed",
+            "The change is safe on the run's branch",
+        );
     }
 
     #[test]
     fn any_other_decision_waits_for_the_answer() {
-        for kind in [DecisionKind::Questions, DecisionKind::Scope, DecisionKind::Cap] {
+        for kind in [
+            DecisionKind::Questions,
+            DecisionKind::Scope,
+            DecisionKind::Cap,
+        ] {
             let mut run = Run::start(&source("fix"), "");
             run.starts("fix");
             run.commits();
@@ -2235,8 +2256,18 @@ nodes:
         let mut run = Run::start(&source("fix"), "");
         run.starts("fix");
         let second = DecisionId::parse("01J00000000000000000000009").unwrap();
-        run.opens(DecisionKind::Scope, DecisionId::example(), "first", Vec::new());
-        run.opens(DecisionKind::Questions, second.clone(), "second", Vec::new());
+        run.opens(
+            DecisionKind::Scope,
+            DecisionId::example(),
+            "first",
+            Vec::new(),
+        );
+        run.opens(
+            DecisionKind::Questions,
+            second.clone(),
+            "second",
+            Vec::new(),
+        );
         assert_eq!(run.says().0, "first asks you");
         let reader = Reader {
             answers: &BTreeSet::from([second]),
@@ -2252,11 +2283,22 @@ nodes:
             gate("agree", ", after: [look]")
         ));
         let ship = gate("ship", ", after: [audit]");
-        let mut run = Run::start(&of(&format!("  audit: {{kind: call, workflow: audit}}\n{ship}")), "");
+        let mut run = Run::start(
+            &of(&format!("  audit: {{kind: call, workflow: audit}}\n{ship}")),
+            "",
+        );
         run.enters("audit", &called);
-        says(&run, "At audit / look", "Nothing for you until audit / agree");
+        says(
+            &run,
+            "At audit / look",
+            "Nothing for you until audit / agree",
+        );
         run.starts("audit/look");
-        says(&run, "At audit / look", "Nothing for you until audit / agree");
+        says(
+            &run,
+            "At audit / look",
+            "Nothing for you until audit / agree",
+        );
         run.finishes("audit/look");
         run.starts("audit/agree");
         run.opens_a_decision_at("audit/agree", Vec::new());
