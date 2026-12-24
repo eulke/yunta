@@ -3,6 +3,7 @@
 //!
 //! Its map:
 //!
+//! - `answers`: What an answer to an agent's questions is kept as, and how it reads.
 //! - `notes`: Passage validation, line extraction, four-row note routing, round diffs, and answer checks.
 //! - `backup`: Compressed, checksummed backup creation and atomic offline restore.
 //! - `workflows`: Project/person workflow discovery, SHA-256 revisions, CAS saving, checking, and graph building.
@@ -21,6 +22,7 @@
 //! - `follow`: Where a run that follows an earlier one starts: the project's base, or the change that run leaves.
 //! - `pull_request`: What became of a pull request after its run ended, by the forge's last word.
 //! - `recent`: What the views of a run read again and again, kept in memory up to a size.
+//! - `thread`: A run told from top to bottom, for `run.thread`: its rows, its words, and what is kept of them.
 //! - `target`: Repository identity and write scope shared by preflight, launch and ingestion.
 //! - `refusal`: How an issue that stops a launch refuses a request, with the issue's own code, message and fix.
 //! - `launch_check`: What stops a provider launch, said before one starts by the launch value a session builds: the preflight, `config.check` and `provider.status` report its issues.
@@ -29,6 +31,7 @@
 //! - `voice`: What agents say and do, joined into rows as a turn runs and read back in pages for `run.voice`.
 //! - `engine`: [`engine::Engine`] orchestrating runs, decisions, notes, forge sync, and recovery.
 
+mod answers;
 pub mod backup;
 mod changes;
 pub mod cluster;
@@ -50,6 +53,7 @@ pub mod rag;
 mod recent;
 pub mod refusal;
 mod target;
+pub mod thread;
 pub mod tools;
 pub mod trust;
 mod voice;

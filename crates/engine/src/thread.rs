@@ -1,0 +1,1952 @@
+//! A run told from top to bottom, for `run.thread`: every row, line and count of it, worded once
+//! so no screen composes a sentence of its own.
+//!
+//! [`Told::from`] reads the log once and says everything that is the same for whoever reads.
+//! [`Told::to`] is the light part of each read: it says `you` where the reader is the one who
+//! acted, and adds where the run is, whether it needs them and who takes their words. Everything
+//! that is not in the log of the run comes through [`Sources`], so the same events always tell
+//! the same thread and a test tells one with no daemon behind it.
+//!
+//! A row belongs to what it is about and never to its position: a visit of a step, a round of a
+//! plan, a decision, an event. That gives it an id that holds while the run moves. Where it goes
+//! is its [`Place`], the sequence of the event that puts it there, so a row that moves changes
+//! its place and keeps its id.
+//!
+//! The sentences are in `words`; what each kind of row knows of itself is in `step`, `plan` and
+//! `decision`; `service` is the engine's side: what it reads for a thread and what it keeps.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::de::DeserializeOwned;
+use yunta_domain::check::CheckedWorkflow;
+use yunta_domain::document::{
+    DocumentKind, Part, QuestionsDocument, RecommendationDocument, SpecDocument,
+};
+use yunta_domain::event::{
+    included_change, Actor, CallInputDocument, CriterionJudgment, CriterionVerdict, DecisionKind,
+    DecisionResolutionHow, Event, EventBody, Failure, RunOutcome, RunStatus, StopReason,
+};
+use yunta_domain::fold::{fold, RunState};
+use yunta_domain::grant::{at_cap, granted};
+use yunta_domain::id::{DecisionId, Digest, NodePath, RunId, SessionId, TaskId, Timestamp};
+use yunta_domain::outline::{
+    gate_question, step_name, stops, PlansWritten, Progress, PullRequestNews, Reader,
+    RouteStopKind, RouteStopMark,
+};
+use yunta_domain::scheduler::{
+    next, next_for_call, prefix_step, project_call_state, value_env_from_state, Step,
+};
+use yunta_domain::workflow::{GateNode, Node, NodeCriterion, NodeKind, ReadKind, TaskPlanSource};
+use yunta_protocol::thread::{
+    Addressee, AddresseeKind, ChangedFile, CheckFailure, ChecksState, FactTone, RunThread,
+    StepDoes, ThreadEntry, ThreadEntryBody, ThreadNote,
+};
+use yunta_protocol::views::{DeliveryView, FindingView, PullRequestView};
+
+use crate::notes::DecisionNotes;
+use crate::projection::{
+    contest_asks, delivery_of, promised, scope_asks, Findings, ReadBlob, CONTEST_WAIVES,
+};
+use crate::tools::validate::validate_spec_against_plan;
+
+mod decision;
+mod plan;
+mod service;
+mod step;
+mod words;
+
+use decision::{About, Answer, Asked};
+use plan::{Building, Stage, TaskWork, Written};
+pub(crate) use service::KeptThreads;
+pub use service::ThreadReader;
+use step::{End, Share, Work};
+use words::{capitalized, Reads};
+
+/// Where a row goes: the event that puts it there, then its order among the rows of that event.
+type Place = (u64, u32);
+
+/// What a thread is told from.
+pub(crate) struct Sources<'a> {
+    pub(crate) events: &'a [Event],
+    /// What the person asked for. Absent for a workflow that takes no request.
+    pub(crate) request: Option<&'a str>,
+    pub(crate) plan: &'a CheckedWorkflow,
+    /// The workflow of a call the state is in.
+    pub(crate) called: &'a dyn Fn(&RunState, &NodePath) -> Option<CheckedWorkflow>,
+    pub(crate) read: ReadBlob<'a>,
+    /// The last thing the agent of a session said.
+    pub(crate) last_words: &'a dyn Fn(&SessionId) -> Option<String>,
+    /// The files the run changed. Absent when nobody can say it.
+    pub(crate) changes: &'a dyn Fn(&RunState) -> Option<Vec<ChangedFile>>,
+    /// The branch a change of the project ends in.
+    pub(crate) project_base: &'a dyn Fn() -> String,
+    /// Takes out what nobody may read.
+    pub(crate) redact: &'a dyn Fn(&str) -> String,
+    /// Whether the readers are on another machine.
+    pub(crate) remote: bool,
+}
+
+impl Sources<'_> {
+    fn text(&self, digest: &Digest) -> Option<String> {
+        String::from_utf8((self.read)(digest)?).ok()
+    }
+
+    fn document<T: DeserializeOwned>(&self, digest: &Digest) -> Option<T> {
+        serde_json::from_slice(&(self.read)(digest)?).ok()
+    }
+
+    fn clean(&self, text: &str) -> String {
+        (self.redact)(text)
+    }
+
+    fn clean_some(&self, text: Option<String>) -> Option<String> {
+        text.map(|text| self.clean(&text))
+    }
+
+    /// The end of what a command printed. It is cleaned whole and cut after: nobody would know
+    /// the half of a secret for one.
+    fn output(&self, digest: &Digest) -> Option<String> {
+        let printed = String::from_utf8_lossy(&(self.read)(digest)?).into_owned();
+        Some(words::tail(&self.clean(&printed)))
+    }
+}
+
+/// A row, as everybody reads it and as each person it names does.
+struct Row {
+    place: Place,
+    entry: ThreadEntry,
+    to: BTreeMap<String, ThreadEntryBody>,
+}
+
+impl Row {
+    fn new<'a>(
+        (place, id, at): (Place, String, Timestamp),
+        people: impl IntoIterator<Item = &'a str>,
+        say: impl Fn(Reads<'_>) -> ThreadEntryBody,
+    ) -> Self {
+        let people: BTreeSet<&str> = people.into_iter().collect();
+        Self {
+            place,
+            entry: ThreadEntry {
+                id,
+                at,
+                body: say(Reads(None)),
+            },
+            to: people
+                .into_iter()
+                .map(|person| (person.to_owned(), say(Reads(Some(person)))))
+                .collect(),
+        }
+    }
+}
+
+/// The thread of a run before anybody reads it.
+pub(crate) struct Told {
+    state: RunState,
+    plan: CheckedWorkflow,
+    calls: BTreeMap<NodePath, CheckedWorkflow>,
+    plans: BTreeMap<NodePath, PlansWritten>,
+    /// What the run's own checks go by, when the open failure is theirs.
+    red_checks: Option<String>,
+    /// Who wrote the notes the work under way answers.
+    noted_by: BTreeSet<String>,
+    started: Option<Timestamp>,
+    opened_pull_request: bool,
+    /// The branch a change of the project ends in, for a run another one can follow.
+    project_base: Option<String>,
+    rows: Vec<Row>,
+    /// How many decisions each person answered.
+    answered: BTreeMap<String, u32>,
+    /// What the box says for each open decision.
+    asks: BTreeMap<DecisionId, (String, &'static str)>,
+    /// Whom each session at work is.
+    at_work: BTreeMap<SessionId, (String, String)>,
+}
+
+/// Who reads the thread, by what they may do in the run.
+pub(crate) struct ReaderNow<'a> {
+    /// The names their acts carry in the log.
+    pub(crate) names: &'a BTreeSet<String>,
+    /// The open decisions they can answer.
+    pub(crate) answers: &'a BTreeSet<DecisionId>,
+    /// The sessions that take their words now.
+    pub(crate) messages: &'a BTreeSet<SessionId>,
+    /// Whether they may write to an agent of the run once it is there.
+    pub(crate) writes: bool,
+    /// Whether they may start a run.
+    pub(crate) starts: bool,
+}
+
+/// What is known of a run besides its log, which can change while the log does not.
+#[derive(Default)]
+pub(crate) struct Around {
+    pub(crate) pull_request: Option<PullRequestView>,
+    /// The runs that follow it.
+    pub(crate) followed_by: Vec<RunId>,
+    /// The run it follows is no longer there.
+    pub(crate) followed_is_gone: bool,
+    pub(crate) next: NextStart,
+}
+
+/// Where a run that follows this one starts.
+#[derive(Default)]
+pub(crate) enum NextStart {
+    /// The project's base, with nothing of this run in it.
+    #[default]
+    Fresh,
+    /// The project's base, which this branch names and which has the change this run leaves.
+    Merged(String),
+    /// The change of this run.
+    ThisChange(RunId),
+    /// The change this run started from, and leaves as it found it.
+    PassedOn(RunId),
+}
+
+impl Told {
+    pub(crate) fn from(from: &Sources<'_>) -> Self {
+        let mut teller = Teller::new(from);
+        for event in from.events {
+            // The log of a run that ended is closed.
+            if teller.state.status.is_final() {
+                break;
+            }
+            teller.hear(event);
+        }
+        teller.told()
+    }
+
+    pub(crate) fn state(&self) -> &RunState {
+        &self.state
+    }
+
+    pub(crate) fn started(&self) -> Option<Timestamp> {
+        self.started
+    }
+
+    pub(crate) fn opened_pull_request(&self) -> bool {
+        self.opened_pull_request
+    }
+
+    pub(crate) fn project_base(&self) -> Option<&str> {
+        self.project_base.as_deref()
+    }
+
+    /// The thread as one person reads it.
+    pub(crate) fn to(&self, run: &RunId, reader: &ReaderNow<'_>, around: Around) -> RunThread {
+        let progress = Progress {
+            state: &self.state,
+            plan: &self.plan,
+            calls: &self.calls,
+            plans: &self.plans,
+            red_checks: self.red_checks.as_deref(),
+        };
+        let whom = Reader {
+            answers: reader.answers,
+            wrote_the_note: !self.noted_by.is_disjoint(reader.names),
+        };
+        let news = around.pull_request.as_ref().map(|known| PullRequestNews {
+            number: known.number,
+            state: &known.state,
+            stale: false,
+        });
+        RunThread {
+            run: run.clone(),
+            revision: self.state.last_seq,
+            outlook: progress.outlook(&whom, news),
+            moment: progress.moment(&whom),
+            entries: self.entries(reader, &around),
+            addressees: self.addressees(reader, &around),
+        }
+    }
+
+    fn entries(&self, reader: &ReaderNow<'_>, around: &Around) -> Vec<ThreadEntry> {
+        let answered = |name: &String| self.answered.get(name).copied().unwrap_or_default();
+        let mine = |row: &Row| {
+            let mut names = reader.names.iter();
+            names.find_map(|name| row.to.get(name)).cloned()
+        };
+        self.rows
+            .iter()
+            .map(|row| {
+                let mut body = mine(row).unwrap_or_else(|| row.entry.body.clone());
+                match &mut body {
+                    ThreadEntryBody::Request { follows, .. } if around.followed_is_gone => {
+                        *follows = None;
+                    }
+                    ThreadEntryBody::Outcome {
+                        decisions_by_reader,
+                        pull_request,
+                        followed_by,
+                        ..
+                    } => {
+                        *decisions_by_reader = reader.names.iter().map(answered).sum();
+                        pull_request.clone_from(&around.pull_request);
+                        followed_by.clone_from(&around.followed_by);
+                    }
+                    _ => {}
+                }
+                ThreadEntry {
+                    body,
+                    ..row.entry.clone()
+                }
+            })
+            .collect()
+    }
+
+    /// Who takes the reader's words now: the open decisions they can answer, then the agents at
+    /// work, then the one that comes next. A run that stopped or ended takes them as another run.
+    fn addressees(&self, reader: &ReaderNow<'_>, around: &Around) -> Vec<Addressee> {
+        match self.state.status {
+            RunStatus::Closed => Vec::new(),
+            RunStatus::Stopped | RunStatus::Finished => reader
+                .starts
+                .then(|| next_run(&self.state, around))
+                .into_iter()
+                .collect(),
+            RunStatus::Running | RunStatus::Waiting => {
+                let mut open: Vec<_> = self.state.open_decisions.values().collect();
+                open.sort_by_key(|open| open.opened_at_seq);
+                let decisions = open
+                    .into_iter()
+                    .filter(|open| reader.answers.contains(&open.decision))
+                    .filter_map(|open| {
+                        let (label, prompt) = self.asks.get(&open.decision)?;
+                        Some(Addressee {
+                            to: AddresseeKind::Decision {
+                                decision: open.decision.clone(),
+                            },
+                            label: label.clone(),
+                            prompt: (*prompt).to_owned(),
+                            note: None,
+                        })
+                    });
+                let sessions = self
+                    .at_work
+                    .iter()
+                    .filter(|(session, _)| reader.messages.contains(*session))
+                    .map(|(session, (label, runner))| Addressee {
+                        to: AddresseeKind::Session {
+                            session: session.clone(),
+                        },
+                        label: format!("To {label}"),
+                        prompt: format!("Message {runner}…"),
+                        note: None,
+                    });
+                let mut takes: Vec<Addressee> = decisions.chain(sessions).collect();
+                if takes.is_empty() && reader.writes && self.state.open_decisions.is_empty() {
+                    takes.extend(self.next_agent());
+                }
+                takes
+            }
+        }
+    }
+
+    /// The agent that is about to start: of a step that already did, or of the next one. Not one
+    /// a person's answer comes before.
+    fn next_agent(&self) -> Option<Addressee> {
+        let stops = stops(&self.state, &self.plan);
+        let next = stops
+            .iter()
+            .filter(|stop| {
+                matches!(
+                    stop.mark,
+                    RouteStopMark::Running | RouteStopMark::Ahead | RouteStopMark::Asks
+                )
+            })
+            .find(|stop| stop.kind == RouteStopKind::Agent || stop.mark == RouteStopMark::Asks)
+            .filter(|stop| stop.mark != RouteStopMark::Asks)?;
+        let node = next.node.clone()?;
+        let step = step_name(&node);
+        let runner = next.only_runner();
+        Some(Addressee {
+            label: match runner {
+                Some(runner) if runner.as_str() != step => format!("To {step} · {runner}"),
+                _ => format!("To {step}"),
+            },
+            prompt: format!("Message {}…", runner.map_or(step.as_str(), |r| r.as_str())),
+            note: Some(format!(
+                "{} has not started yet",
+                runner.map_or(step.as_str(), |r| r.as_str())
+            )),
+            to: AddresseeKind::NextAgent { node },
+        })
+    }
+}
+
+/// The box for another run over this one, and what that one starts from.
+fn next_run(state: &RunState, around: &Around) -> Addressee {
+    let (includes, note) = match &around.next {
+        NextStart::Fresh => (None, "From a fresh base".to_owned()),
+        NextStart::Merged(base) => (None, format!("From {base}, which already has this change")),
+        NextStart::ThisChange(run) => (Some(run), "From this run's branch".to_owned()),
+        NextStart::PassedOn(run) => (Some(run), format!("From the change of {}", run.short_id())),
+    };
+    let (label, prompt) = if state.status == RunStatus::Stopped {
+        ("Start over", "What should change?")
+    } else {
+        ("Start a follow-up", "What should change next?")
+    };
+    Addressee {
+        to: AddresseeKind::NextRun {
+            includes: includes.cloned(),
+        },
+        label: label.to_owned(),
+        prompt: prompt.to_owned(),
+        note: Some(note),
+    }
+}
+
+/// The run's own checks over one commit.
+struct Judged {
+    place: Place,
+    at: Timestamp,
+    point: String,
+    attempt: u32,
+    commit: String,
+    results: Vec<CriterionJudgment>,
+}
+
+/// What an agent asks a person to allow.
+struct Asking {
+    question: String,
+    detail: String,
+    /// The same for the row of the agent once somebody answered.
+    asked: String,
+}
+
+/// Reads the log event by event and keeps what each row needs to say.
+struct Teller<'a> {
+    from: &'a Sources<'a>,
+    notes: DecisionNotes,
+    /// `Includes the change of a run`, for one that starts from it.
+    includes: Option<String>,
+    state: RunState,
+    calls: BTreeMap<NodePath, CheckedWorkflow>,
+    /// The documents each call was given.
+    given: BTreeMap<NodePath, BTreeMap<String, CallInputDocument>>,
+    started: Option<(Timestamp, Actor)>,
+    works: Vec<Work>,
+    /// The rows of the visit each step is in.
+    current: BTreeMap<NodePath, Vec<usize>>,
+    of_session: BTreeMap<SessionId, usize>,
+    plans: Vec<Written>,
+    /// The plan each step is building, and which of its buildings that is.
+    building: BTreeMap<NodePath, (usize, usize)>,
+    asked: Vec<Asked>,
+    judged: Vec<Judged>,
+    findings: Findings,
+    /// Why the last visit of each step failed, and which try it was.
+    failed: BTreeMap<NodePath, (Failure, u32)>,
+    /// The document of the last questions each session asked.
+    questions: BTreeMap<SessionId, Digest>,
+    /// What each decision is about, said by the event before the one that opens it.
+    asking: BTreeMap<DecisionId, Asking>,
+    /// The decision the event before answered: what follows in the same act is what came of it.
+    just_answered: Option<usize>,
+    fault: Option<String>,
+    lost_worker: bool,
+    opened_pull_request: bool,
+    noted_by: BTreeSet<String>,
+    answered: BTreeMap<String, u32>,
+    rows: Vec<Row>,
+}
+
+impl<'a> Teller<'a> {
+    fn new(from: &'a Sources<'a>) -> Self {
+        Self {
+            from,
+            notes: DecisionNotes::read(from.events),
+            includes: included_change(from.events),
+            state: RunState::default(),
+            calls: BTreeMap::new(),
+            given: BTreeMap::new(),
+            started: None,
+            works: Vec::new(),
+            current: BTreeMap::new(),
+            of_session: BTreeMap::new(),
+            plans: Vec::new(),
+            building: BTreeMap::new(),
+            asked: Vec::new(),
+            judged: Vec::new(),
+            findings: Findings::default(),
+            failed: BTreeMap::new(),
+            questions: BTreeMap::new(),
+            asking: BTreeMap::new(),
+            just_answered: None,
+            fault: None,
+            lost_worker: false,
+            opened_pull_request: false,
+            noted_by: BTreeSet::new(),
+            answered: BTreeMap::new(),
+            rows: Vec::new(),
+        }
+    }
+
+    fn workflow_of(&self, node: &NodePath) -> Option<&CheckedWorkflow> {
+        match node.parent() {
+            None => Some(self.from.plan),
+            Some(call) => self.calls.get(&call),
+        }
+    }
+
+    fn node(&self, path: &NodePath) -> Option<&Node> {
+        self.workflow_of(path)?.workflow.nodes.get(&path.leaf())
+    }
+
+    fn hear(&mut self, event: &Event) {
+        self.state = fold(std::mem::take(&mut self.state), event);
+        self.findings.hear(&event.body, self.from.read);
+        let seq = event.seq.get();
+        let at = event.at;
+        if !matches!(
+            event.body,
+            EventBody::GrantRecorded { .. } | EventBody::RunnerRebound { .. }
+        ) {
+            self.just_answered = None;
+        }
+        match &event.body {
+            EventBody::RunCreated { .. } => self.started = Some((at, event.actor.clone())),
+            EventBody::CallEntered {
+                node,
+                input_documents,
+                ..
+            } => {
+                let inside = |path: &NodePath| path.strip_prefix(node).is_some();
+                self.calls.retain(|path, _| !inside(path));
+                self.given.retain(|path, _| !inside(path));
+                self.failed.retain(|path, _| !inside(path));
+                self.given.insert(node.clone(), input_documents.clone());
+                if let Some(called) = (self.from.called)(&self.state, node) {
+                    self.calls.insert(node.clone(), called);
+                }
+            }
+            EventBody::NodeStarted { node, visit, .. } => self.step_starts(node, *visit, seq, at),
+            EventBody::SessionOpened {
+                session,
+                task,
+                node,
+                visit,
+                provider,
+                model,
+                requested_model,
+                review_role,
+                runner_name,
+                ..
+            } => {
+                let by = (
+                    runner_name
+                        .as_ref()
+                        .map_or_else(|| provider.to_string(), ToString::to_string),
+                    requested_model.as_ref().unwrap_or(model).clone(),
+                );
+                let share = match (task, review_role) {
+                    (Some(task), _) => Share::Task(task.clone()),
+                    (None, Some(role)) => Share::Reviewer(role.clone()),
+                    (None, None) => Share::Whole,
+                };
+                self.session_opens(session, share, node, *visit, by, seq, at);
+            }
+            EventBody::DocumentAccepted {
+                node,
+                visit,
+                doc_kind,
+                digest,
+                session,
+                ..
+            } => self.document_arrives(node, *visit, *doc_kind, digest, session.as_ref(), at),
+            EventBody::TaskStarted { node, task, .. } => self.task_starts(node, task, seq, at),
+            EventBody::CriteriaJudged {
+                node,
+                task: Some(task),
+                results,
+                ..
+            } => {
+                if let Some(work) = self.task_work(node, task) {
+                    work.hear(results);
+                }
+            }
+            // The agent that plans for itself is judged on every task at once.
+            EventBody::CriteriaJudged {
+                node,
+                task: None,
+                results,
+                ..
+            } => {
+                let promised = self.promised();
+                let Some(building) = self.building_of(node) else {
+                    return;
+                };
+                for result in results {
+                    let of = promised.get(&result.name).map(|(task, _)| task);
+                    if let Some(work) = of.and_then(|task| building.tasks.get_mut(task)) {
+                        work.hear([result]);
+                    }
+                }
+            }
+            EventBody::SessionClosed { session, .. } => {
+                let row = self.of_session.get(session).copied();
+                if let Some(work) = row.and_then(|row| self.works.get_mut(row)) {
+                    work.closed = Some(at);
+                }
+            }
+            EventBody::TaskClosed {
+                node,
+                task,
+                passed,
+                commit,
+                spec_digest,
+                ..
+            } => {
+                if let (Some((plan, _)), Some(digest)) =
+                    (self.building.get(node).copied(), spec_digest)
+                {
+                    let proofs = self.from.document(digest);
+                    if let (Some(plan), Some(proofs)) = (self.plans.get_mut(plan), proofs) {
+                        plan.proofs = Some(proofs);
+                    }
+                }
+                self.task_closes(node, task, *passed, commit.clone(), at);
+            }
+            EventBody::NoteAnswered {
+                note,
+                session,
+                followed,
+                ..
+            } => {
+                let row = self.of_session.get(session).copied();
+                if let Some(work) = row.and_then(|row| self.works.get_mut(row)) {
+                    work.answered.push(note.author.clone());
+                    if *followed {
+                        work.followed.push((note.author.clone(), note.part.clone()));
+                    }
+                }
+            }
+            EventBody::FindingPosted { id, node, .. } => {
+                let by_session = SessionId::parse(&event.actor.id)
+                    .ok()
+                    .and_then(|session| self.of_session.get(&session).copied());
+                let row = by_session.or_else(|| self.current.get(node)?.last().copied());
+                if let Some(work) = row.and_then(|row| self.works.get_mut(row)) {
+                    work.findings.retain(|known| known != id);
+                    work.findings.push(id.clone());
+                }
+            }
+            EventBody::ReviewCompleted { session, .. } => {
+                let row = self.of_session.get(session).copied();
+                if let Some(work) = row.and_then(|row| self.works.get_mut(row)) {
+                    work.end = Some((at, End::Done));
+                }
+            }
+            EventBody::NodeFinished { node, .. } => {
+                self.failed.remove(node);
+                for row in self.current.get(node).into_iter().flatten() {
+                    if let Some(work) = self.works.get_mut(*row).filter(|work| work.end.is_none()) {
+                        work.end = Some((at, End::Done));
+                    }
+                }
+                if let Some(building) = self.building_of(node) {
+                    building.built = true;
+                }
+            }
+            EventBody::NodeFailed {
+                node,
+                failure,
+                retry_at,
+                ..
+            } => {
+                self.step_fails(node, failure, at);
+                for row in self.current.get(node).into_iter().flatten() {
+                    if let Some(work) = self.works.get_mut(*row) {
+                        work.tries_again = retry_at.is_some();
+                    }
+                }
+            }
+            EventBody::PullRequestOpened { number, .. } => {
+                self.opened_pull_request = true;
+                let opens =
+                    |work: &&mut Work| work.does == StepDoes::PullRequest && work.end.is_none();
+                if let Some(work) = self.works.iter_mut().rev().find(opens) {
+                    work.pull_request = Some(*number);
+                }
+            }
+            EventBody::DeliveryJudged {
+                commit,
+                delivery_point,
+                results,
+                ..
+            } if !results.is_empty() => {
+                let judged = self.judged.iter();
+                let before = judged.filter(|judged| judged.point == *delivery_point);
+                self.judged.push(Judged {
+                    place: (seq, 0),
+                    at,
+                    attempt: u32::try_from(before.count()).unwrap_or(u32::MAX) + 1,
+                    point: delivery_point.clone(),
+                    commit: commit.clone(),
+                    results: results.clone(),
+                });
+                self.failed
+                    .retain(|node, _| node.as_str() != delivery_point);
+            }
+            EventBody::ScopeRequested {
+                decision: Some(decision),
+                session,
+                paths,
+                reason,
+            } => {
+                let who = self.who_asks(session);
+                self.asking.insert(
+                    decision.clone(),
+                    Asking {
+                        question: scope_asks(&who, paths),
+                        detail: words::sentence(reason),
+                        asked: format!("Asked to edit {}", words::count(paths.len(), "more file")),
+                    },
+                );
+            }
+            EventBody::CriterionContested {
+                decision: Some(decision),
+                node,
+                task,
+                criterion,
+                reason,
+                ..
+            } => {
+                let who = task
+                    .as_ref()
+                    .map_or_else(|| step_name(node), ToString::to_string);
+                self.asking.insert(
+                    decision.clone(),
+                    Asking {
+                        question: contest_asks(criterion, &who),
+                        detail: format!("{} {CONTEST_WAIVES}", words::sentence(reason)),
+                        asked: "Contested a check".to_owned(),
+                    },
+                );
+            }
+            EventBody::DecisionOpened { .. } => self.decision_opens(event),
+            EventBody::DecisionResolved {
+                decision,
+                option,
+                text,
+                how,
+                ..
+            } => self.decision_answered(decision, option, text.as_ref(), *how, &event.actor),
+            EventBody::MessageAccepted {
+                session,
+                text,
+                interrupt,
+            } => self.message(session, text, *interrupt, &event.actor, seq, at),
+            _ => self.fact(event),
+        }
+    }
+
+    fn who_asks(&self, session: &SessionId) -> String {
+        self.of_session
+            .get(session)
+            .and_then(|row| self.works.get(*row))
+            .map_or_else(|| "the agent".to_owned(), Work::label)
+    }
+
+    fn work(&self, node: &NodePath, visit: u32, does: StepDoes, share: Share) -> Work {
+        Work {
+            place: (0, 0),
+            at: Timestamp::from_millis(0),
+            node: node.clone(),
+            visit,
+            attempt: self.failed.get(node).map_or(1, |(_, tried)| tried + 1),
+            does,
+            share,
+            by: None,
+            sessions: Vec::new(),
+            documents: Vec::new(),
+            findings: Vec::new(),
+            answered: Vec::new(),
+            followed: Vec::new(),
+            pull_request: None,
+            end: None,
+            asked: None,
+            closed: None,
+            tries_again: false,
+        }
+    }
+
+    fn add(&mut self, work: Work) -> usize {
+        let row = self.works.len();
+        self.current.entry(work.node.clone()).or_default().push(row);
+        self.works.push(work);
+        row
+    }
+
+    fn step_starts(&mut self, node: &NodePath, visit: u32, seq: u64, at: Timestamp) {
+        for row in self.current.remove(node).into_iter().flatten() {
+            if let Some(work) = self.works.get_mut(row) {
+                work.gives_way(at);
+            }
+        }
+        let shares: Vec<(StepDoes, Share)> = match self.node(node).map(|node| &node.kind) {
+            Some(NodeKind::Agent(agent)) if agent.runners.len() > 1 => agent
+                .review_roles()
+                .into_iter()
+                .map(|role| (StepDoes::Agent, Share::Reviewer(role)))
+                .collect(),
+            Some(NodeKind::Agent(_)) => vec![(StepDoes::Agent, Share::Whole)],
+            Some(NodeKind::Command(_)) => vec![(StepDoes::Command, Share::Whole)],
+            Some(NodeKind::PullRequest(_)) => vec![(StepDoes::PullRequest, Share::Whole)],
+            Some(NodeKind::Tasks(tasks)) => {
+                let plan = self.plan_to_build(node, &tasks.plan);
+                if let Some(plan) = plan {
+                    self.builds(plan, node, visit, seq, at);
+                }
+                Vec::new()
+            }
+            Some(NodeKind::Gate(_) | NodeKind::Call(_)) | None => Vec::new(),
+        };
+        for (order, (does, share)) in (0..).zip(shares) {
+            let work = Work {
+                place: (seq, order),
+                at,
+                ..self.work(node, visit, does, share)
+            };
+            self.add(work);
+        }
+    }
+
+    /// The plan a step builds, as its workflow names it. A step that plans for itself builds
+    /// what it wrote in an earlier visit, once it has.
+    fn plan_to_build(&self, node: &NodePath, source: &TaskPlanSource) -> Option<usize> {
+        let TaskPlanSource::Ref(source) = source else {
+            return self.building.get(node).map(|(plan, _)| *plan);
+        };
+        let source = source.trim().trim_end_matches('?');
+        if let Some(input) = source.strip_prefix("inputs.") {
+            let given = self.given.get(&node.parent()?)?.get(input)?;
+            return self.plan_with(&given.digest);
+        }
+        let (step, _) = source.strip_prefix("nodes.")?.split_once('.')?;
+        let writer = yunta_domain::id::NodeId::parse(step).ok()?;
+        self.last_plan_of(&beside(node, &writer))
+    }
+
+    fn plan_with(&self, digest: &Digest) -> Option<usize> {
+        self.plans.iter().rposition(|plan| plan.digest == *digest)
+    }
+
+    /// The last plan a step wrote, or a step of the workflow it calls did.
+    fn last_plan_of(&self, writer: &NodePath) -> Option<usize> {
+        self.plans
+            .iter()
+            .rposition(|plan| plan.node == *writer || plan.node.strip_prefix(writer).is_some())
+    }
+
+    /// A step starts to build a plan, or goes on with the one it could not finish.
+    fn builds(&mut self, plan: usize, node: &NodePath, visit: u32, seq: u64, at: Timestamp) {
+        let Some(written) = self.plans.get_mut(plan) else {
+            return;
+        };
+        let unfinished = written
+            .buildings
+            .iter()
+            .position(|building| building.node == *node && !building.built);
+        let nth = match unfinished {
+            Some(nth) => nth,
+            None => {
+                written.buildings.push(Building {
+                    node: node.clone(),
+                    visit,
+                    place: (seq, 0),
+                    at,
+                    tasks: BTreeMap::new(),
+                    built: false,
+                });
+                written.buildings.len() - 1
+            }
+        };
+        if let Some(building) = written.buildings.get_mut(nth) {
+            building.place = (seq, 0);
+            building.at = at;
+            building.visit = visit;
+            for work in building.tasks.values_mut() {
+                if work.stage != Stage::Done {
+                    work.stage = Stage::Waiting;
+                }
+            }
+        }
+        self.building.insert(node.clone(), (plan, nth));
+    }
+
+    fn building_of(&mut self, node: &NodePath) -> Option<&mut Building> {
+        let (plan, nth) = self.building.get(node)?;
+        self.plans.get_mut(*plan)?.buildings.get_mut(*nth)
+    }
+
+    fn task_work(&mut self, node: &NodePath, task: &TaskId) -> Option<&mut TaskWork> {
+        let building = self.building_of(node)?;
+        Some(building.tasks.entry(task.clone()).or_default())
+    }
+
+    /// The row of a task in the visit its step is in, right after the plan it belongs to.
+    fn task_row(&mut self, node: &NodePath, task: &TaskId, seq: u64, at: Timestamp) -> usize {
+        let share = Share::Task(task.clone());
+        let known = self.row_of(node, &share);
+        known.unwrap_or_else(|| {
+            let building = self.building_of(node).map(|b| (b.place.0, b.visit));
+            let (seq, visit) = building.unwrap_or((seq, 1));
+            // Agents that start at once are in the order of their plan, whoever was first.
+            let of_plan = self.building.get(node).and_then(|(plan, _)| {
+                let plan = &self.plans.get(*plan)?.document;
+                plan.tasks.iter().position(|item| item.id == *task)
+            });
+            let nth = of_plan.unwrap_or_else(|| self.current.get(node).map_or(0, Vec::len));
+            let order = u32::try_from(nth).unwrap_or(u32::MAX).saturating_add(1);
+            let work = Work {
+                place: (seq, order),
+                at,
+                ..self.work(node, visit, StepDoes::Agent, share)
+            };
+            self.add(work)
+        })
+    }
+
+    fn row_of(&self, node: &NodePath, share: &Share) -> Option<usize> {
+        let rows = self.current.get(node)?;
+        rows.iter().copied().find(|row| {
+            self.works
+                .get(*row)
+                .is_some_and(|work| work.share == *share)
+        })
+    }
+
+    fn task_starts(&mut self, node: &NodePath, task: &TaskId, seq: u64, at: Timestamp) {
+        let row = self.task_row(node, task, seq, at);
+        if let Some(work) = self.works.get_mut(row) {
+            work.end = None;
+        }
+        if let Some(work) = self.task_work(node, task) {
+            work.starts();
+        }
+    }
+
+    fn task_closes(
+        &mut self,
+        node: &NodePath,
+        task: &TaskId,
+        passed: bool,
+        commit: Option<String>,
+        at: Timestamp,
+    ) {
+        if let Some(work) = self.task_work(node, task) {
+            work.stage = if passed { Stage::Done } else { Stage::Failed };
+            work.commit = commit;
+        }
+        let row = self.row_of(node, &Share::Task(task.clone()));
+        if let Some(work) = row.and_then(|row| self.works.get_mut(row)) {
+            work.end = Some((at, if passed { End::Done } else { End::NotPassed }));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn session_opens(
+        &mut self,
+        session: &SessionId,
+        share: Share,
+        node: &NodePath,
+        visit: u32,
+        by: (String, String),
+        seq: u64,
+        at: Timestamp,
+    ) {
+        let row = match &share {
+            Share::Task(task) => self.task_row(node, task, seq, at),
+            // A step that plans for itself has no row until the agent that plans is there.
+            Share::Whole | Share::Reviewer(_) => self.row_of(node, &share).unwrap_or_else(|| {
+                let work = Work {
+                    place: (seq, 0),
+                    at,
+                    ..self.work(node, visit, StepDoes::Agent, share.clone())
+                };
+                self.add(work)
+            }),
+        };
+        self.of_session.insert(session.clone(), row);
+        if let Some(work) = self.works.get_mut(row) {
+            if !work.sessions.contains(session) {
+                work.sessions.push(session.clone());
+            }
+            work.by = Some(by.clone());
+        }
+        if let Share::Task(task) = &share {
+            if let Some(work) = self.task_work(node, task) {
+                if !work.sessions.contains(session) {
+                    work.sessions.push(session.clone());
+                }
+                work.by = Some(format!("{} · {}", by.0, by.1));
+            }
+        }
+    }
+
+    fn document_arrives(
+        &mut self,
+        node: &NodePath,
+        visit: u32,
+        kind: DocumentKind,
+        digest: &Digest,
+        session: Option<&SessionId>,
+        at: Timestamp,
+    ) {
+        // A call hands out what a step inside it wrote: the same document, not another one.
+        let hands_out = self
+            .node(node)
+            .is_some_and(|node| matches!(node.kind, NodeKind::Call(_)));
+        if hands_out {
+            return;
+        }
+        let row = session
+            .and_then(|session| self.of_session.get(session).copied())
+            .or_else(|| self.current.get(node)?.last().copied());
+        if let Some(work) = row.and_then(|row| self.works.get_mut(row)) {
+            work.documents.push((kind, digest.clone()));
+        }
+        match (kind, session) {
+            (DocumentKind::Questions, Some(session)) => {
+                self.questions.insert(session.clone(), digest.clone());
+            }
+            (DocumentKind::Spec, _) => {
+                let proofs: Option<SpecDocument> = self.from.document(digest);
+                if let (Some(plan), Some(proofs)) = (self.plans.last_mut(), proofs) {
+                    if validate_spec_against_plan(&proofs, &plan.document).is_ok() {
+                        plan.proofs = Some(proofs);
+                    }
+                }
+            }
+            (DocumentKind::Tasks, _) => self.plan_arrives(node, visit, digest, row, at),
+            _ => {}
+        }
+    }
+
+    fn plan_arrives(
+        &mut self,
+        node: &NodePath,
+        visit: u32,
+        digest: &Digest,
+        row: Option<usize>,
+        at: Timestamp,
+    ) {
+        let Some(document) = self.from.document(digest) else {
+            return;
+        };
+        let of_step = |plan: &Written| plan.node == *node;
+        let before = self.plans.iter().rposition(of_step);
+        // An agent that hands in its plan again in the same visit corrects it: nobody saw the
+        // first one, so the second takes its place and its round.
+        let corrects = before.filter(|before| {
+            self.plans
+                .get(*before)
+                .is_some_and(|plan| plan.visit == visit && plan.buildings.is_empty())
+        });
+        let until = corrects.unwrap_or(self.plans.len());
+        let earlier = self
+            .plans
+            .iter_mut()
+            .take(until)
+            .rfind(|plan| of_step(plan));
+        let round = earlier.as_ref().map_or(1, |earlier| earlier.round + 1);
+        let changed = earlier.map(|earlier| {
+            earlier.replaced_by = Some(round);
+            plan::changed(&document, &earlier.document)
+        });
+        let notes = row
+            .and_then(|row| self.works.get(row))
+            .map_or_else(Vec::new, |work| work.followed.clone());
+        let written = Written {
+            node: node.clone(),
+            visit,
+            round,
+            digest: digest.clone(),
+            document,
+            proofs: None,
+            shown: None,
+            buildings: Vec::new(),
+            replaced_by: None,
+            changed,
+            notes,
+        };
+        match self.plans.get_mut(until) {
+            Some(corrected) => *corrected = written,
+            None => self.plans.push(written),
+        }
+        let builds_it = self
+            .node(node)
+            .is_some_and(|node| matches!(node.kind, NodeKind::Tasks(_)));
+        if builds_it {
+            let seq = self.state.last_seq;
+            self.building.remove(node);
+            self.builds(until, node, visit, seq, at);
+            self.author_builds(node, row);
+        }
+    }
+
+    /// The agent that planned for itself goes on to build every task, in the same session.
+    fn author_builds(&mut self, node: &NodePath, row: Option<usize>) {
+        let author = row.and_then(|row| self.works.get(row));
+        let Some((by, sessions)) = author.map(|work| (work.by(), work.sessions.clone())) else {
+            return;
+        };
+        let Some((plan, _)) = self.building.get(node) else {
+            return;
+        };
+        let tasks = self.plans.get(*plan).map(|plan| &plan.document.tasks);
+        let tasks: Vec<TaskId> = tasks
+            .into_iter()
+            .flatten()
+            .map(|task| task.id.clone())
+            .collect();
+        for task in tasks {
+            if let Some(work) = self.task_work(node, &task) {
+                work.starts();
+                work.by.clone_from(&by);
+                work.sessions.clone_from(&sessions);
+            }
+        }
+    }
+
+    /// Every check of the plans of the run by its name, with its task and what it proves.
+    fn promised(&self) -> BTreeMap<String, (TaskId, String)> {
+        let checks = self
+            .plans
+            .iter()
+            .flat_map(|plan| promised(&plan.document, plan.proofs.as_ref()));
+        checks
+            .filter_map(|check| {
+                let task = TaskId::parse(&check.task_id).ok()?;
+                Some((check.criterion_id, (task, check.proves)))
+            })
+            .collect()
+    }
+
+    /// What a check proves, for one a plan or a step declares, or what the project calls it.
+    fn check_says(&self, name: &str, promised: &BTreeMap<String, (TaskId, String)>) -> String {
+        if let Some((_, proves)) = promised.get(name) {
+            return proves.clone();
+        }
+        let of_step = name.rsplit_once(":c").and_then(|(node, nth)| {
+            let NodeKind::Agent(agent) = &self.node(&NodePath::parse(node).ok()?)?.kind else {
+                return None;
+            };
+            let nth = nth.parse::<usize>().ok()?.checked_sub(1)?;
+            agent.criteria.get(nth)
+        });
+        match of_step {
+            Some(
+                NodeCriterion::Cmd { proves, .. }
+                | NodeCriterion::Run { proves, .. }
+                | NodeCriterion::Expect { proves, .. },
+            ) => proves.clone(),
+            None => words::own_check(name).to_owned(),
+        }
+    }
+
+    /// A step that builds a plan fails for one of its tasks. The others ended their work or were
+    /// in the middle of it, and nothing of it stays: they wait for the next visit.
+    fn step_fails(&mut self, node: &NodePath, failure: &Failure, at: Timestamp) {
+        let promised = self.promised();
+        let red: &[String] = match failure {
+            Failure::Criteria { red } | Failure::Guards { red } => red,
+            Failure::Merge {
+                broken_criteria, ..
+            } => broken_criteria,
+            _ => &[],
+        };
+        let of_tasks: BTreeSet<&TaskId> = red
+            .iter()
+            .filter_map(|name| promised.get(name).map(|(task, _)| task))
+            .collect();
+        let says = |red: &[String]| -> Vec<String> {
+            let says = red.iter().map(|name| self.check_says(name, &promised));
+            says.collect()
+        };
+        let failure = match failure {
+            Failure::Criteria { red } => Failure::Criteria { red: says(red) },
+            Failure::Guards { red } => Failure::Guards { red: says(red) },
+            Failure::Merge {
+                conflicts,
+                broken_criteria,
+            } => Failure::Merge {
+                conflicts: conflicts.clone(),
+                broken_criteria: says(broken_criteria),
+            },
+            _ => failure.clone(),
+        };
+        let mut spared = BTreeSet::new();
+        if let Some(building) = self.building_of(node) {
+            for (task, work) in &mut building.tasks {
+                let fails = match of_tasks.is_empty() {
+                    true => !work.passes(),
+                    false => of_tasks.contains(task),
+                };
+                if work.stage == Stage::Working {
+                    work.stage = if fails { Stage::Failed } else { Stage::Waiting };
+                }
+                if !fails {
+                    spared.insert(task.clone());
+                }
+            }
+        }
+        let tried = self.failed.get(node).map_or(1, |(_, tried)| tried + 1);
+        self.failed.insert(node.clone(), (failure.clone(), tried));
+        for row in self.current.get(node).into_iter().flatten() {
+            let Some(work) = self.works.get_mut(*row) else {
+                continue;
+            };
+            let spared = matches!(&work.share, Share::Task(task) if spared.contains(task));
+            match &work.end {
+                None if spared => work.end = Some((at, End::Cut)),
+                None => work.end = Some((at, End::Failed(failure.clone()))),
+                // The step says why its task did not pass.
+                Some((ended, End::NotPassed)) => {
+                    work.end = Some((*ended, End::Failed(failure.clone())));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    fn decision_opens(&mut self, event: &Event) {
+        let EventBody::DecisionOpened {
+            decision,
+            decision_kind,
+            node,
+            menu,
+            parked_session,
+            ..
+        } = &event.body
+        else {
+            return;
+        };
+        let seq = event.seq.get();
+        let step = step_name(node);
+        let mut recommender = None;
+        let about = match decision_kind {
+            DecisionKind::Gate => {
+                let (about, by) = self.gate(node);
+                recommender = by;
+                if let About::Gate {
+                    plan: Some(plan), ..
+                } = &about
+                {
+                    if let Some(plan) = self.plans.get_mut(*plan) {
+                        plan.shown = Some(((seq, 0), event.at, decision.clone()));
+                    }
+                }
+                about
+            }
+            DecisionKind::Reopen => About::Asks {
+                question: gate_question(self.gate_node(node), node),
+                detail: "The answer it had is asked again.".to_owned(),
+            },
+            DecisionKind::Questions => {
+                let asked: Option<QuestionsDocument> = parked_session
+                    .as_ref()
+                    .and_then(|session| self.questions.get(session))
+                    .and_then(|asked| self.from.document(asked));
+                let many = asked.as_ref().map_or(1, |asked| asked.questions.len());
+                let said = format!("Asked {}", words::count(many, "question"));
+                self.asks_for(parked_session.as_ref(), said);
+                About::Questions(asked)
+            }
+            DecisionKind::Scope | DecisionKind::Contest => {
+                let asking = self.asking.remove(decision).unwrap_or_else(|| Asking {
+                    question: format!("{step} asks for a permission"),
+                    detail: String::new(),
+                    asked: "Asked for a permission".to_owned(),
+                });
+                self.asks_for(parked_session.as_ref(), asking.asked);
+                About::Asks {
+                    question: asking.question,
+                    detail: asking.detail,
+                }
+            }
+            DecisionKind::JudgeChange => {
+                let who = parked_session
+                    .as_ref()
+                    .map_or_else(|| step.clone(), |session| self.who_asks(session));
+                let files = menu.iter().find_map(|option| {
+                    option
+                        .label
+                        .strip_prefix(crate::tools::session_handler::JUDGE_CHANGE_APPROVE_PREFIX)
+                });
+                self.asks_for(
+                    parked_session.as_ref(),
+                    "Asked to change what judges its work".to_owned(),
+                );
+                About::Asks {
+                    question: format!("Let {who} change what judges its work?"),
+                    detail: files.unwrap_or_default().to_owned(),
+                }
+            }
+            DecisionKind::Cap => About::Asks {
+                question: format!("{step} reached a limit. How should the run go on?"),
+                detail: match self.failed.get(node) {
+                    Some((Failure::Cap { cap, used, allowed }, _)) => {
+                        words::sentence(&at_cap(*cap, *used, *allowed))
+                    }
+                    _ => String::new(),
+                },
+            },
+            DecisionKind::Failure => {
+                let of_its_visit = self.failed.get(node);
+                let checks = self
+                    .judged
+                    .last()
+                    .filter(|judged| of_its_visit.is_none() && judged.point == node.as_str());
+                About::Failure {
+                    what: checks.map_or(step, |judged| words::checks_label(&judged.results)),
+                    cause: of_its_visit.map(|(failure, _)| failure.clone()),
+                    attempt: of_its_visit.map_or(1, |(_, tried)| *tried),
+                }
+            }
+        };
+        self.asked.push(Asked {
+            place: (seq, 2),
+            at: event.at,
+            decision: decision.clone(),
+            kind: *decision_kind,
+            node: node.clone(),
+            menu: menu.clone(),
+            about,
+            recommender,
+            answer: None,
+        });
+    }
+
+    /// Keeps what the agent of a session asked, for the row its visit leaves once it is answered.
+    fn asks_for(&mut self, session: Option<&SessionId>, asked: String) {
+        let row = session.and_then(|session| self.of_session.get(session));
+        if let Some(work) = row.and_then(|row| self.works.get_mut(*row)) {
+            work.asked = Some(asked);
+        }
+    }
+
+    fn gate_node(&self, node: &NodePath) -> Option<&GateNode> {
+        match &self.node(node)?.kind {
+            NodeKind::Gate(gate) => Some(gate),
+            _ => None,
+        }
+    }
+
+    /// What a gate shows and asks, and who recommends an answer to it.
+    fn gate(&self, node: &NodePath) -> (About, Option<String>) {
+        let gate = self.gate_node(node);
+        let shows = |kind: &ReadKind| {
+            gate.is_some_and(|gate| gate.shows.iter().any(|read| read.kind == *kind))
+        };
+        let changes = shows(&ReadKind::Changes);
+        let mut besides = Vec::new();
+        if shows(&ReadKind::Findings) {
+            besides.push(words::open_findings(self.state.open_findings.values()));
+        }
+        if changes {
+            besides.extend(self.includes.as_deref().map(words::sentence));
+        }
+        besides.retain(|said| !said.is_empty());
+        let adviser = gate
+            .and_then(|gate| gate.recommended_by.as_ref())
+            .map(|(_, step)| beside(node, step));
+        let advice = adviser.as_ref().and_then(|adviser| {
+            self.works
+                .iter()
+                .rev()
+                .find(|work| work.node == *adviser || work.node.strip_prefix(adviser).is_some())
+        });
+        let recommended = advice.and_then(|work| {
+            let (_, digest) = work
+                .documents
+                .iter()
+                .rfind(|(kind, _)| *kind == DocumentKind::Recommendation)?;
+            let recommended: RecommendationDocument = self.from.document(digest)?;
+            let mut gates = recommended.gates.into_iter();
+            let of_this = gates.find(|(gate, _)| gate.as_str() == node.leaf().as_str());
+            of_this.map(|(_, said)| said)
+        });
+        let by = advice
+            .and_then(|work| work.by.as_ref().map(|(runner, _)| runner.clone()))
+            .or_else(|| adviser.as_ref().map(step_name));
+        (
+            About::Gate {
+                question: gate_question(gate, node),
+                plan: self.plan_shown(node),
+                changes,
+                recommended,
+                besides: besides.join(" "),
+            },
+            by,
+        )
+    }
+
+    /// The plan a gate shows: the last of what it reads that is one, by the conditions of its
+    /// workflow as the run stands.
+    fn plan_shown(&self, node: &NodePath) -> Option<usize> {
+        let workflow = self.workflow_of(node)?;
+        let gate = self.gate_node(node)?;
+        let depends = |read: &yunta_domain::workflow::ReadSpec| {
+            read.when.is_some()
+                || matches!(
+                    read.kind,
+                    ReadKind::NodeOutput { optional: true, .. }
+                        | ReadKind::Input { optional: true, .. }
+                )
+        };
+        let values = gate.shows.iter().any(depends).then(|| {
+            let inside = node.parent().and_then(|call| {
+                let frame = self.state.active_calls.get(&call)?;
+                Some(project_call_state(&self.state, &call, frame))
+            });
+            value_env_from_state(inside.as_ref().unwrap_or(&self.state), workflow)
+        });
+        let chosen = yunta_domain::scheduler::gate_outputs(gate, values.as_ref());
+        gate.shows
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| chosen.as_ref().is_none_or(|chosen| chosen.includes(*index)))
+            .filter_map(|(_, read)| match &read.kind {
+                ReadKind::NodeOutput {
+                    node: writer,
+                    output,
+                    ..
+                } => {
+                    let written = workflow.declared_outputs_for(writer);
+                    let is_plan = written.get(output)
+                        == Some(&yunta_domain::workflow::OutputType::Document(
+                            DocumentKind::Tasks,
+                        ));
+                    is_plan.then(|| self.last_plan_of(&beside(node, writer)))?
+                }
+                ReadKind::Input { name, .. } => {
+                    let given = self.given.get(&node.parent()?)?.get(name.as_str())?;
+                    (given.doc_kind == DocumentKind::Tasks)
+                        .then(|| self.plan_with(&given.digest))?
+                }
+                _ => None,
+            })
+            .last()
+    }
+
+    fn decision_answered(
+        &mut self,
+        decision: &DecisionId,
+        option: &yunta_domain::id::OptionId,
+        text: Option<&Digest>,
+        how: DecisionResolutionHow,
+        actor: &Actor,
+    ) {
+        if how == DecisionResolutionHow::Person {
+            *self.answered.entry(actor.id.clone()).or_default() += 1;
+        }
+        let Some(row) = self
+            .asked
+            .iter()
+            .rposition(|asked| asked.decision == *decision)
+        else {
+            return;
+        };
+        self.just_answered = Some(row);
+        // Whoever wrote last is who the work under way answers.
+        self.noted_by = if self.notes.sent_back(decision, option).is_some() {
+            let notes = self.notes.on(decision).into_iter().flatten();
+            notes.map(|(note, _)| note.author.clone()).collect()
+        } else {
+            BTreeSet::new()
+        };
+        if let Some(asked) = self.asked.get_mut(row) {
+            asked.answer = Some(Answer {
+                actor: actor.clone(),
+                how,
+                option: option.clone(),
+                text: text.cloned(),
+                applied: None,
+            });
+        }
+    }
+
+    /// What a person wrote on the parts of a decision, without what they wrote of the whole.
+    fn notes_on(&self, asked: &Asked) -> Vec<ThreadNote> {
+        let plan = match &asked.about {
+            About::Gate {
+                plan: Some(plan), ..
+            } => self.plans.get(*plan),
+            _ => None,
+        };
+        self.notes
+            .on(&asked.decision)
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| key.part != Part::Decision)
+            .filter_map(|(key, digest)| {
+                Some(ThreadNote {
+                    place: words::place(&key.part, key.passage, plan.map(|plan| &plan.document)),
+                    text: self.from.text(digest)?,
+                })
+            })
+            .collect()
+    }
+
+    fn message(
+        &mut self,
+        session: &SessionId,
+        text: &Digest,
+        interrupts: bool,
+        actor: &Actor,
+        seq: u64,
+        at: Timestamp,
+    ) {
+        let to = self
+            .of_session
+            .get(session)
+            .and_then(|row| self.works.get(*row))
+            .map_or_else(|| "the agent".to_owned(), Work::addressee);
+        let text = self.from.clean(&self.from.text(text).unwrap_or_default());
+        let place = ((seq, 0), format!("message:{seq}"), at);
+        let person = [actor.id.as_str()];
+        self.rows.push(if text.trim().is_empty() {
+            Row::new(place, person, |reads| ThreadEntryBody::Fact {
+                text: format!("{} interrupted {to}", reads.opens(actor)),
+                tone: FactTone::Neutral,
+            })
+        } else {
+            Row::new(place, person, |reads| ThreadEntryBody::Message {
+                session: session.clone(),
+                to: to.clone(),
+                by: reads.name(actor),
+                text: text.clone(),
+                interrupts,
+            })
+        });
+    }
+
+    /// What happened to the run itself.
+    fn fact(&mut self, event: &Event) {
+        let actor = &event.actor;
+        let by_person = matches!(
+            actor.kind,
+            yunta_domain::event::ActorKind::Person | yunta_domain::event::ActorKind::Bridge
+        );
+        // What a person did reads with their name, and what happened by itself does not.
+        let (theirs, text, tone) = match &event.body {
+            EventBody::RunStopped { reason } => match reason {
+                StopReason::Person => (true, "stopped the run".to_owned(), FactTone::Neutral),
+                StopReason::Cap { cap } => (
+                    false,
+                    format!(
+                        "The run stopped at its limit of {}",
+                        cap.as_str().replace('_', " ")
+                    ),
+                    FactTone::Bad,
+                ),
+                StopReason::ProviderLimit { .. } => (
+                    false,
+                    "The provider's limit was reached. The run goes on by itself when it lifts"
+                        .to_owned(),
+                    FactTone::Neutral,
+                ),
+                StopReason::EngineFault { .. } => (
+                    false,
+                    match &self.fault {
+                        Some(detail) => format!("Yunta failed and stopped the run: {detail}"),
+                        None => "Yunta failed and stopped the run".to_owned(),
+                    },
+                    FactTone::Bad,
+                ),
+            },
+            EventBody::RunResumed { runner_override } => {
+                let on = runner_override
+                    .as_ref()
+                    .map_or_else(String::new, |runner| format!(" on {runner}"));
+                if by_person {
+                    (true, format!("resumed the run{on}"), FactTone::Good)
+                } else {
+                    (false, format!("The run went on{on}"), FactTone::Good)
+                }
+            }
+            EventBody::GrantRecorded { cap, amount, node } => {
+                let raised = granted(*cap, *amount, node.as_ref());
+                if self.came_of_an_answer(&raised) {
+                    return;
+                }
+                (true, raised, FactTone::Good)
+            }
+            EventBody::RunnerRebound { runner, config } => {
+                let model = config
+                    .model
+                    .as_ref()
+                    .map_or_else(String::new, |model| format!(" on {model}"));
+                let changed = format!("{runner} goes on{model}");
+                if self.came_of_an_answer(&changed) {
+                    return;
+                }
+                (false, capitalized(&changed), FactTone::Neutral)
+            }
+            EventBody::EngineFault { detail, .. } => {
+                self.fault = Some(detail.clone());
+                return;
+            }
+            EventBody::WorkerLost { .. } => {
+                self.lost_worker = true;
+                let lost = "The worker of this run was lost".to_owned();
+                (false, lost, FactTone::Bad)
+            }
+            EventBody::WorkerLeased { .. } if self.lost_worker => {
+                self.lost_worker = false;
+                let went_on = "Another worker went on with the run".to_owned();
+                (false, went_on, FactTone::Good)
+            }
+            EventBody::BranchRebound { new_branch, .. } => (
+                false,
+                format!("The branch of the run is {new_branch} from here"),
+                FactTone::Neutral,
+            ),
+            EventBody::RunFinished { .. } | EventBody::RunClosed => {
+                self.outcome(event.seq.get(), event.at);
+                return;
+            }
+            _ => return,
+        };
+        let seq = event.seq.get();
+        let text = self.from.clean(&text);
+        self.rows.push(Row::new(
+            ((seq, 0), format!("fact:{seq}"), event.at),
+            theirs.then_some(actor.id.as_str()),
+            |reads| ThreadEntryBody::Fact {
+                text: if theirs {
+                    format!("{} {text}", reads.opens(actor))
+                } else {
+                    text.clone()
+                },
+                tone,
+            },
+        ));
+    }
+
+    /// Whether the event is what the engine did with the answer just before it, which then says
+    /// so: a second row would tell the same act twice.
+    fn came_of_an_answer(&mut self, did: &str) -> bool {
+        let answer = self
+            .just_answered
+            .and_then(|row| self.asked.get_mut(row))
+            .and_then(|asked| asked.answer.as_mut());
+        let Some(answer) = answer else {
+            return false;
+        };
+        answer.applied = Some(match answer.applied.take() {
+            Some(before) => format!("{before}, {did}"),
+            None => did.to_owned(),
+        });
+        true
+    }
+
+    fn outcome(&mut self, seq: u64, at: Timestamp) {
+        let started = self.started.as_ref().map_or(at, |(started, _)| *started);
+        let took = at.as_millis().saturating_sub(started.as_millis());
+        let headline = match (self.state.status, self.state.outcome) {
+            (RunStatus::Closed, _) => "Closed",
+            (_, Some(RunOutcome::NoChanges)) => "Finished without changes",
+            _ => "Delivered",
+        };
+        let delivery: Option<DeliveryView> = self
+            .judged
+            .last()
+            .map(|judged| delivery_of(&judged.commit, &judged.results));
+        let body = ThreadEntryBody::Outcome {
+            headline: headline.to_owned(),
+            delivery,
+            took_ms: u64::try_from(took).unwrap_or_default(),
+            decisions_by_reader: 0,
+            branch: self.state.bound_branch.clone(),
+            pull_request: None,
+            receipt: self.state.receipt.clone(),
+            followed_by: Vec::new(),
+        };
+        self.rows
+            .push(Row::new(((seq, 3), "outcome".to_owned(), at), [], |_| {
+                body.clone()
+            }));
+    }
+
+    /// The judgment the run is in, which leaves no event until it ends.
+    fn judging(&self) -> Option<(String, String)> {
+        let mut workflows = std::iter::once(self.from.plan).chain(self.calls.values());
+        // A judgment with nothing to check says nothing, so it does not show while it goes.
+        let has_checks =
+            !self.plans.is_empty() || workflows.any(|plan| !plan.invariants.is_empty());
+        if self.state.status != RunStatus::Running
+            || !self.state.open_decisions.is_empty()
+            || !has_checks
+        {
+            return None;
+        }
+        let of_calls = self.state.active_calls.iter().flat_map(|(call, frame)| {
+            let steps = self
+                .calls
+                .get(call)
+                .map(|plan| next_for_call(&project_call_state(&self.state, call, frame), plan));
+            let steps = steps.unwrap_or_default().into_iter();
+            steps.map(|step| prefix_step(call, frame.visit, step))
+        });
+        next(&self.state, self.from.plan)
+            .into_iter()
+            .chain(of_calls)
+            .find_map(|step| match step {
+                Step::DeliveryJudge {
+                    commit,
+                    delivery_point,
+                    ..
+                } => Some((commit, delivery_point)),
+                _ => None,
+            })
+    }
+
+    fn checks(&self) -> Vec<Row> {
+        let promised = self.promised();
+        let mut rows: Vec<Row> = self
+            .judged
+            .iter()
+            .map(|judged| {
+                let id = format!("checks:{}:{}", judged.point, judged.attempt);
+                let failures: Vec<CheckFailure> = words::failed(&judged.results)
+                    .map(|failed| {
+                        let (exit_code, cause) = match &failed.verdict {
+                            CriterionVerdict::Red { exit_code } => (Some(*exit_code), None),
+                            CriterionVerdict::NoResult { cause } => (None, Some(cause.clone())),
+                            _ => (None, None),
+                        };
+                        let printed = failed.output.as_ref().and_then(|out| self.from.output(out));
+                        let said = [self.from.clean_some(cause), printed];
+                        let said: Vec<String> = said.into_iter().flatten().collect();
+                        CheckFailure {
+                            name: match promised.get(&failed.name) {
+                                Some((task, proves)) => format!("{task}: {proves}"),
+                                None => self.check_says(&failed.name, &promised),
+                            },
+                            exit_code,
+                            output: said.join("\n"),
+                        }
+                    })
+                    .collect();
+                let counts = delivery_of(&judged.commit, &judged.results);
+                let body = ThreadEntryBody::Checks {
+                    commit: judged.commit.clone(),
+                    label: words::checks_label(&judged.results),
+                    state: if counts.passed {
+                        ChecksState::Passed
+                    } else {
+                        ChecksState::Failed
+                    },
+                    passed: counts.passed_checks,
+                    failed: counts.failed_checks,
+                    attempt: judged.attempt,
+                    failures,
+                };
+                Row::new((judged.place, id, judged.at), [], |_| body.clone())
+            })
+            .collect();
+        rows.extend(self.judging().map(|(commit, point)| {
+            let of_point = self.judged.iter().filter(|judged| judged.point == point);
+            let attempt = u32::try_from(of_point.count()).unwrap_or(u32::MAX) + 1;
+            let body = ThreadEntryBody::Checks {
+                commit,
+                label: self
+                    .judged
+                    .iter()
+                    .rfind(|judged| judged.point == point)
+                    .map_or_else(
+                        || "Checks".to_owned(),
+                        |judged| words::checks_label(&judged.results),
+                    ),
+                state: ChecksState::Working,
+                passed: 0,
+                failed: 0,
+                attempt,
+                failures: Vec::new(),
+            };
+            let at = self
+                .from
+                .events
+                .last()
+                .map_or(Timestamp::from_millis(0), |last| last.at);
+            let id = format!("checks:{point}:{attempt}");
+            let place = (self.state.last_seq, 1);
+            Row::new((place, id, at), [], |_| body.clone())
+        }));
+        rows
+    }
+
+    /// What the run changed: right before the open gate that shows it, else at its end.
+    fn changes(&self) -> Option<Row> {
+        let open = self.asked.iter().rfind(|asked| {
+            matches!(asked.about, About::Gate { changes: true, .. })
+                && self.state.open_decisions.contains_key(&asked.decision)
+        });
+        let ended = self.state.status.is_final();
+        let (place, at, decision) = match open {
+            Some(asked) if !ended => ((asked.place.0, 1), asked.at, Some(asked.decision.clone())),
+            _ if ended => {
+                let last = self.from.events.iter().rfind(|event| {
+                    matches!(
+                        event.body,
+                        EventBody::RunFinished { .. } | EventBody::RunClosed
+                    )
+                })?;
+                ((last.seq.get(), 1), last.at, None)
+            }
+            _ => return None,
+        };
+        let files = (self.from.changes)(&self.state).filter(|files| !files.is_empty())?;
+        let body = ThreadEntryBody::Changes {
+            decision,
+            base: self.state.base_sha.clone(),
+            head: self.state.head_commit.clone(),
+            files,
+        };
+        Some(Row::new((place, "changes".to_owned(), at), [], |_| {
+            body.clone()
+        }))
+    }
+
+    fn request(&self) -> Option<Row> {
+        let (at, actor) = self.started.as_ref()?;
+        let text = self.from.request.map_or_else(
+            || {
+                let workflow = self.state.workflow.as_ref();
+                format!("Run {}", workflow.map_or("", |name| name.as_str()))
+            },
+            |request| self.from.clean(request),
+        );
+        let place = ((0, 0), "request".to_owned(), *at);
+        Some(Row::new(place, [actor.id.as_str()], |reads| {
+            ThreadEntryBody::Request {
+                text: text.clone(),
+                by: reads.name(actor),
+                follows: self.state.follows.clone(),
+            }
+        }))
+    }
+
+    fn told(mut self) -> Told {
+        let findings: &[FindingView] = self.findings.known_so_far();
+        let clean_findings: Vec<FindingView> = findings
+            .iter()
+            .map(|finding| FindingView {
+                summary: self.from.clean(&finding.summary),
+                answer: self.from.clean_some(finding.answer.clone()),
+                ..finding.clone()
+            })
+            .collect();
+        let mut rows = std::mem::take(&mut self.rows);
+        rows.extend(self.request());
+        for work in &self.works {
+            if !work.shows() {
+                continue;
+            }
+            rows.push(Row::new(
+                (work.place, work.id(), work.at),
+                work.people(),
+                |reads| work.entry(&self.state, &clean_findings, self.from, reads),
+            ));
+        }
+        for plan in &self.plans {
+            for (id, place, at, building) in plan.places() {
+                rows.push(Row::new((place, id, at), plan.people(), |reads| {
+                    plan.entry(building, &self.state, self.from, reads)
+                }));
+            }
+        }
+        let progress = Progress {
+            state: &self.state,
+            plan: self.from.plan,
+            calls: &self.calls,
+            plans: &BTreeMap::new(),
+            red_checks: None,
+        };
+        for asked in &self.asked {
+            let plan = match &asked.about {
+                About::Gate {
+                    plan: Some(plan), ..
+                } => self.plans.get(*plan),
+                _ => None,
+            };
+            let notes = self.notes_on(asked);
+            let open = self.state.open_decisions.get(&asked.decision);
+            let takes = open.and_then(|open| progress.answers_itself(open));
+            let people = asked
+                .answer
+                .iter()
+                .map(|answer| answer.actor.id.as_str())
+                .chain(plan.into_iter().flat_map(Written::people));
+            let id = format!("decision:{}", asked.decision);
+            rows.push(Row::new((asked.place, id, asked.at), people, |reads| {
+                asked.entry(&self.state, plan, &notes, takes, self.from, reads)
+            }));
+        }
+        rows.extend(self.checks());
+        rows.extend(self.changes());
+        rows.sort_by_key(|row| row.place);
+
+        let open = |asked: &&Asked| self.state.open_decisions.contains_key(&asked.decision);
+        let red_checks = self
+            .asked
+            .iter()
+            .filter(open)
+            .find_map(|asked| match &asked.about {
+                About::Failure {
+                    what, cause: None, ..
+                } => Some(what.clone()),
+                _ => None,
+            });
+        let asks = self
+            .asked
+            .iter()
+            .filter(open)
+            .map(|asked| {
+                let label = format!("Answer {}", asked.whom());
+                (asked.decision.clone(), (label, asked.prompt()))
+            })
+            .collect();
+        let at_work = self
+            .state
+            .active_sessions
+            .keys()
+            .filter(|session| !self.state.parked_sessions.contains_key(*session))
+            .filter_map(|session| {
+                let work = self.works.get(*self.of_session.get(session)?)?;
+                let runner = work.by.as_ref().map_or("the agent", |(runner, _)| runner);
+                Some((session.clone(), (work.addressee(), runner.to_owned())))
+            })
+            .collect();
+        let plans = self
+            .plans
+            .iter()
+            .map(|plan| (plan.node.clone(), plan.written(&self.state)))
+            .collect();
+        Told {
+            plan: self.from.plan.clone(),
+            calls: self.calls,
+            plans,
+            red_checks,
+            noted_by: self.noted_by,
+            started: self.started.map(|(at, _)| at),
+            project_base: matches!(self.state.status, RunStatus::Finished | RunStatus::Stopped)
+                .then(|| (self.from.project_base)()),
+            opened_pull_request: self.opened_pull_request,
+            rows,
+            answered: self.answered,
+            asks,
+            at_work,
+            state: self.state,
+        }
+    }
+}
+
+/// The step named in the same workflow as `node`.
+fn beside(node: &NodePath, step: &yunta_domain::id::NodeId) -> NodePath {
+    node.parent()
+        .map_or_else(|| NodePath::from_node(step), |call| call.join(step))
+}

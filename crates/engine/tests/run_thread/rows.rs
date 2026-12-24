@@ -1,0 +1,1113 @@
+//! What a person reads in each kind of row, over runs that got there by themselves. A test
+//! compares the whole thread, so a row that says too much fails it as one that says too little.
+
+use serde_json::{json, Value};
+use yunta_domain::id::{GateId, OptionId};
+use yunta_forge::port::PullRequestState;
+use yunta_protocol::methods::{RunResumeParams, RunStartParams, WorkerClaimParams};
+use yunta_protocol::thread::{AddresseeKind, ThreadEntryBody};
+
+use crate::cast::{answers_notes, says, stays_in, submits, writes, Act, Scene};
+use crate::project::{ana, asks, ids, lines, takes, within, Project};
+use crate::stories::{small, webhooks, REQUEST, SMALL, SMALL_REQUEST, WEBHOOKS};
+
+const HEADER: &str = "version: 1
+defaults: { runner: builder, on_failure: { \"*\": ask } }
+inputs: { request: { type: text } }
+nodes:
+";
+
+/// Each workflow here is `HEADER` and these nodes.
+const NODES: &[(&str, &str)] = &[
+    (
+        "say",
+        "  answer: { kind: agent, permissions: read, prompt: Say when the wait stops growing., outputs: { summary: text } }
+",
+    ),
+    (
+        "build",
+        "  plan: { kind: agent, permissions: read, prompt: Plan two tasks., outputs: { tasks: tasks } }
+  work: { kind: tasks, after: [plan], plan: nodes.plan.tasks, concurrency: 2, prompt: Build one of two tasks. }
+",
+    ),
+    (
+        "collide",
+        "  plan: { kind: agent, permissions: read, prompt: Plan two tasks of one file., outputs: { tasks: tasks } }
+  work: { kind: tasks, after: [plan], plan: nodes.plan.tasks, concurrency: 2, prompt: Build one of two tasks of one file. }
+",
+    ),
+    (
+        "advised",
+        "  sort: { kind: agent, permissions: read, prompt: Recommend how deep to go., outputs: { recommendation: recommendation } }
+  depth:
+    kind: gate
+    recommended_by: sort
+    message: How deep does it go?
+    options:
+      - { id: quick, label: Quick, fits: \"!present(nodes.plan.tasks?) || count(nodes.plan.tasks) <= 1\" }
+      - { id: thorough, label: Thorough }
+  plan: { kind: agent, permissions: read, after: [depth], prompt: Plan two tasks., outputs: { tasks: tasks } }
+  look: { kind: command, after: [plan], script: \"echo looked\" }
+",
+    ),
+    (
+        "asked-anyway",
+        "  sort: { kind: agent, permissions: read, prompt: Recommend how deep to go., outputs: { recommendation: recommendation } }
+  depth:
+    kind: gate
+    recommended_by: sort
+    ask: always
+    message: How deep does it go?
+    options: [{ id: quick, label: Quick }, { id: thorough, label: Thorough }]
+",
+    ),
+    (
+        "expires",
+        "  copy:
+    kind: gate
+    ask: always
+    message: Which text goes in the guide?
+    expires: 1h
+    on_expiry: short
+    options: [{ id: short, label: Short }, { id: full, label: Full }]
+",
+    ),
+    (
+        "ship",
+        "  change: { kind: command, permissions: edit, scope: tree, script: \"echo 'Up to 30 seconds.' >> docs/webhooks.md\" }
+  pr: { kind: pull_request, after: [change], title: Name the longest wait }
+  merged:
+    kind: gate
+    after: [pr]
+    external: pull_request
+    message: Did it merge?
+    options: [{ id: merged, label: Merged }, { id: closed, label: Closed }]
+",
+    ),
+    (
+        "send",
+        "  change: { kind: command, permissions: edit, scope: tree, script: \"echo 'Up to 30 seconds.' >> docs/webhooks.md\" }
+  pr: { kind: pull_request, after: [change], title: Name the longest wait }
+",
+    ),
+    (
+        "mend",
+        "  change: { kind: agent, permissions: edit, scope: [\"src/**\"], prompt: Change every place that names a wait. }
+  pr: { kind: pull_request, after: [change], title: Name the longest wait }
+",
+    ),
+    (
+        "edit",
+        "  change: { kind: command, permissions: edit, scope: tree, script: \"echo 'Up to 30 seconds.' >> docs/webhooks.md\" }
+",
+    ),
+    (
+        "outer",
+        "  build: { kind: call, workflow: inner }
+  again:
+    kind: gate
+    after: [build]
+    ask: always
+    message: Is it right?
+    options: [{ id: right, label: It is }, { id: again, label: Do it again, to: build }]
+",
+    ),
+    (
+        "hands-over",
+        "  plan: { kind: agent, permissions: read, prompt: Plan two tasks., outputs: { tasks: tasks } }
+  build: { kind: call, after: [plan], workflow: takes-over, inputs: { plan: \"${nodes.plan.tasks}\" } }
+",
+    ),
+    (
+        "takes-over",
+        "  work: { kind: tasks, plan: inputs.plan, prompt: Build one of two tasks. }
+",
+    ),
+    (
+        "inner",
+        "  plan: { kind: agent, permissions: read, prompt: Plan two tasks., outputs: { tasks: tasks } }
+  read: { kind: command, after: [plan], script: \"echo read\" }
+",
+    ),
+];
+
+/// A project with every workflow of this file and the small ones.
+fn project() -> Project {
+    let nodes = NODES.iter().map(|(name, nodes)| {
+        let takes = |inputs: &str| HEADER.replace("inputs: { request: { type: text } }\n", inputs);
+        let header = match *name {
+            "inner" => takes(""),
+            "takes-over" => takes("inputs: { plan: { type: tasks } }\n"),
+            _ => HEADER.to_owned(),
+        };
+        (*name, header + nodes)
+    });
+    let nodes: Vec<(&str, String)> = nodes.collect();
+    let mut workflows: Vec<(&str, &str)> = nodes
+        .iter()
+        .map(|(name, text)| (*name, text.as_str()))
+        .collect();
+    workflows.extend(SMALL);
+    Project::with(&workflows, plays)
+}
+
+fn two_tasks(files: [&str; 2]) -> Value {
+    let task = |id: &str, title: &str, file: &str, word: &str| {
+        json!({
+            "id": id, "title": title, "scope": [file],
+            "criteria": [{ "cmd": format!("grep -q '{word}' {file}"), "proves": format!("{file} says {word}"), "proof": [] }],
+            "changes": [{ "at": file, "what": format!("Say {word}") }],
+        })
+    };
+    json!({
+        "summary": "The limit is in the code and in the guide.", "description": "", "design": "",
+        "choices": [], "shapes": [], "risks": [], "out_of_scope": [],
+        "tasks": [task("code", "Say it in the code", files[0], "thirty"), task("text", "Say it in the text", files[1], "seconds")],
+    })
+}
+
+fn plays(scene: &Scene<'_>) -> Vec<Act> {
+    let task = |id: &str| scene.is_told(&format!("### Current Task (`{id}`)"));
+    if scene.is_told("Say when the wait stops growing") {
+        return vec![
+            says("I am reading the code."),
+            stays_in("answer", "cat src/retry.rs"),
+            submits("summary", json!("At attempt 5.")),
+            says("It stops growing at attempt 5. Every wait after that is 30 seconds."),
+        ];
+    }
+    if scene.is_told("Recommend how deep to go") {
+        let why = "one file changes, and a test covers it";
+        let quick =
+            json!({ "gates": { "depth": { "option": "quick", "why": why, "evidence": [] } } });
+        return vec![submits("recommendation", quick), says("One file changes.")];
+    }
+    if scene.is_told("Build one of two tasks of one file") {
+        if scene.is_told("Integration failed") {
+            return vec![
+                says("Somebody else changed the same line. I am keeping both."),
+                writes("src/limit.txt", "thirty\nseconds\n"),
+                stays_in("repair", "cat src/limit.txt"),
+                says("Both are there."),
+            ];
+        }
+        let word = if task("code") {
+            "thirty\n"
+        } else {
+            "seconds\n"
+        };
+        return vec![writes("src/limit.txt", word), says("Done.")];
+    }
+    if scene.is_told("Build one of two tasks") {
+        let mut acts = answers_notes(scene, "Done as you asked.");
+        acts.extend(if task("code") {
+            vec![
+                says("I looked at the code and left it as it is."),
+                stays_in("code", "cat src/retry.rs"),
+            ]
+        } else {
+            vec![
+                writes("docs/webhooks.md", "Up to 30 seconds.\n"),
+                stays_in("text", "cat docs/webhooks.md"),
+                says("The guide says it."),
+            ]
+        });
+        return acts;
+    }
+    if scene.is_told("Plan two tasks of one file") {
+        return vec![
+            submits("tasks", two_tasks(["src/limit.txt", "src/limit.txt"])),
+            says("Two tasks."),
+        ];
+    }
+    if scene.is_told("Plan two tasks") {
+        return vec![
+            submits("tasks", two_tasks(["src/retry.rs", "docs/webhooks.md"])),
+            says("Two tasks."),
+        ];
+    }
+    small(scene)
+}
+
+#[tokio::test]
+async fn a_request_with_one_step_reads_as_the_request_its_agent_and_the_end() {
+    let mut at = project();
+    at.cast.hold("answer");
+    let run = at.starts("say", Some(SMALL_REQUEST)).await;
+    at.is_there("answer").await;
+    let working = at.thread(&run);
+    assert_eq!(
+        lines(&working),
+        [
+            "you asked: Say in the guide when the wait stops growing",
+            "answer (builder · opus) working: ",
+        ]
+    );
+    assert_eq!(working.moment, "At answer");
+    assert_eq!(takes(&working), ["To answer · builder: Message builder…"]);
+
+    at.cast.let_go("answer");
+    at.settles().await;
+    let ended = at.thread(&run);
+    assert_eq!(
+        lines(&ended),
+        [
+            "you asked: Say in the guide when the wait stops growing",
+            "answer (builder · opus) done: It stops growing at attempt 5.",
+            "Finished without changes, 0 answers of the reader",
+        ]
+    );
+    assert_eq!(ids(&ended), ["request", "step:answer:1", "outcome"]);
+    assert_eq!(
+        takes(&ended),
+        ["Start a follow-up: What should change next? (From a fresh base)"]
+    );
+}
+
+#[tokio::test]
+async fn a_plan_waits_for_its_gate_moves_to_its_step_and_every_round_keeps_its_place() {
+    let mut at = Project::with(&[("webhooks", WEBHOOKS)], webhooks);
+    let run = at.runs("webhooks", Some(REQUEST)).await;
+    let asked =
+        "you asked: Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow";
+    let gate = "Approve the plan and its proofs before anyone writes code?";
+    let tasks = "; cap proposed, with a proof; overflow proposed, with a proof; docs proposed, with a proof";
+    let first = at.thread(&run);
+    assert_eq!(
+        lines(&first),
+        [
+            asked.to_owned(),
+            "plan (builder · opus) done: 3 tasks, each with a proof".to_owned(),
+            "spec (builder · opus) done: Proofs for 3 tasks".to_owned(),
+            format!("plan 1 proposed: 3 tasks · 2 choices{tasks}"),
+            format!("{gate} | 3 tasks, and 2 choices it made for you. | open"),
+        ]
+    );
+    assert_eq!(first.moment, "The plan is ready for you");
+    assert_eq!(
+        takes(&first),
+        ["Answer approve-plan: What should change in the plan?"]
+    );
+    let first_ids: Vec<String> = ids(&first).into_iter().map(str::to_owned).collect();
+
+    for _ in 0..2 {
+        at.answers_with(&run, "adjust", |answer| {
+            answer.text = Some("Add a proof that the short waits stay.".to_owned());
+        })
+        .await;
+        at.settles().await;
+    }
+    let third = at.thread(&run);
+    let adjusted = "Ask for changes, you chose it \"Add a proof that the short waits stay.\"";
+    let again = [
+        "plan (builder · opus) done: Answered your note".to_owned(),
+        "spec (builder · opus) done: Proofs for 3 tasks".to_owned(),
+    ];
+    let replaced = |round: u32, last: &str| {
+        let tasks = "; overflow proposed, with a proof; docs proposed, with a proof";
+        format!(
+            "plan {round} replaced: replaced by round {}; cap proposed, with a proof{last}{tasks}",
+            round + 1
+        )
+    };
+    let expected = [
+        vec![
+            asked.to_owned(),
+            "plan (builder · opus) done: 3 tasks, each with a proof".to_owned(),
+            "spec (builder · opus) done: Proofs for 3 tasks".to_owned(),
+            replaced(1, ""),
+            format!("{gate} | 3 tasks, and 2 choices it made for you. | {adjusted}"),
+        ],
+        again.to_vec(),
+        vec![
+            replaced(2, ", covers your note"),
+            format!("{gate} | Round 2. One task changed with your note. | {adjusted}"),
+        ],
+        again.to_vec(),
+        vec![
+            format!("plan 3 proposed: round 3 · no task changed{tasks}"),
+            format!("{gate} | Round 3. No task changed. | open"),
+        ],
+    ]
+    .concat();
+    assert_eq!(lines(&third), expected);
+    let third_ids = ids(&third);
+    assert_eq!(
+        third_ids[..first_ids.len()],
+        first_ids,
+        "what was there keeps its id"
+    );
+
+    at.cast.hold("overflow");
+    at.cast.hold("docs");
+    at.answers(&run, "approve").await;
+    at.is_there("overflow").await;
+    at.is_there("docs").await;
+    let building = at.thread(&run);
+    let told = lines(&building);
+    assert_eq!(told[..expected.len() - 2], expected[..expected.len() - 2]);
+    assert_eq!(
+        told[expected.len() - 2..],
+        [
+            &format!("{gate} | Round 3. No task changed. | Approve plan, you signed"),
+            "plan 3 building: 1 of 3 done; cap (builder · opus) done, proof passes; overflow (builder · opus) working, with a proof; docs (builder · opus) working, with a proof",
+            "overflow (builder · opus) working: ",
+            "docs (builder · opus) working: ",
+        ],
+        "the plan goes after its gate, at the step that builds it"
+    );
+    at.cast.let_go("docs");
+    at.cast.let_go("overflow");
+    at.settles().await;
+}
+
+#[tokio::test]
+async fn the_agents_of_a_plan_have_a_row_while_they_work_and_when_they_fail() {
+    let mut at = project();
+    at.cast.hold("code");
+    at.cast.hold("text");
+    let run = at.starts("build", Some(SMALL_REQUEST)).await;
+    at.is_there("code").await;
+    at.is_there("text").await;
+    let both = at.thread(&run);
+    assert_eq!(
+        lines(&both)[1..],
+        [
+            "plan (builder · opus) done: 2 tasks, each with a proof",
+            "plan 1 building: 0 of 2 done; code (builder · opus) working, with a proof; text (builder · opus) working, with a proof",
+            "code (builder · opus) working: ",
+            "text (builder · opus) working: ",
+        ],
+        "a plan no gate shows appears where its building starts"
+    );
+    assert_eq!(both.moment, "Building the plan");
+    assert_eq!(
+        takes(&both),
+        [
+            "To code · builder: Message builder…",
+            "To text · builder: Message builder…",
+        ]
+    );
+    let plan = |thread: &yunta_protocol::thread::RunThread| {
+        let is_plan = |id: &&str| id.starts_with("plan:");
+        ids(thread).into_iter().find(is_plan).unwrap().to_owned()
+    };
+    let id = plan(&both);
+
+    at.cast.let_go("code");
+    at.cast.let_go("text");
+    at.settles().await;
+    let failed = at.thread(&run);
+    assert_eq!(
+        lines(&failed)[2..],
+        [
+            "plan 1 building: 0 of 2 done · 1 failed; code (builder · opus) failed, proof fails; text (builder · opus) waiting, with a proof",
+            "code (builder · opus) failed: 1 check failed: src/retry.rs says thirty",
+            "work failed. How should the run go on? | 1 check failed: src/retry.rs says thirty. Retry runs the same step again on the same commit. | open",
+        ],
+        "one task failed, and the work of the other waits with it"
+    );
+    assert_eq!(plan(&failed), id);
+    assert_eq!(failed.moment, "work failed");
+}
+
+#[tokio::test]
+async fn an_agent_that_repairs_its_work_stays_in_its_row() {
+    let mut at = project();
+    at.cast.hold("repair");
+    let run = at.starts("collide", Some(SMALL_REQUEST)).await;
+    at.is_there("repair").await;
+    let repairing = at.thread(&run);
+    let told = lines(&repairing);
+    assert_eq!(told.len(), 4, "{told:#?}");
+    assert!(told[3].ends_with("(builder · opus) working: "), "{told:#?}");
+    at.cast.let_go("repair");
+    at.settles().await;
+    let delivered = at.thread(&run);
+    assert_eq!(
+        lines(&delivered)[2],
+        "plan 1 built: 2 of 2 done; code (builder · opus) done, proof passes; text (builder · opus) done, proof passes"
+    );
+}
+
+#[tokio::test]
+async fn reviewers_of_the_same_change_have_a_row_each_and_a_finding_is_in_its_own() {
+    let mut at = Project::with(&[("webhooks", WEBHOOKS)], webhooks);
+    at.starts_the_database();
+    let run = at.runs("webhooks", Some(REQUEST)).await;
+    at.answers(&run, "approve").await;
+    at.settles().await;
+    let ship = at.thread(&run);
+    let told = lines(&ship);
+    assert_eq!(
+        told[4..],
+        [
+            "plan 1 built: 3 of 3 done; cap (builder · opus) done, proof passes; overflow (builder · opus) done, proof passes; docs (builder · opus) done, proof passes",
+            "review · reviewer (reviewer · opus) done: No major findings, 1 minor [The guide could say when the wait stops growing]",
+            "review · reviewer-alt (reviewer-alt · sonnet) done: No findings",
+            "tests passed, try 1: 7 passed, 0 failed",
+            "changed docs/webhooks.md, src/attempt.rs, src/retry.rs, tests/attempt_64_stays_bounded.sh, tests/caps_at_thirty_seconds.sh, tests/guide_names_the_cap.sh",
+            "Ship the change as a pull request? | 1 minor finding is still open. | open",
+        ],
+        "{told:#?}"
+    );
+    assert_eq!(ship.moment, "The change is ready for you");
+}
+
+#[tokio::test]
+async fn a_failed_check_opens_a_question_and_says_what_failed() {
+    let mut at = Project::with(&[("webhooks", WEBHOOKS)], webhooks);
+    let run = at.runs("webhooks", Some(REQUEST)).await;
+    at.answers(&run, "approve").await;
+    at.settles().await;
+    let failed = at.thread(&run);
+    let told = lines(&failed);
+    assert_eq!(
+        told[told.len() - 2..],
+        [
+            "tests failed, try 1: 6 passed, 1 failed; tests",
+            "tests failed. How should the run go on? | Retry runs the same step again on the same commit. | open",
+        ]
+    );
+    assert_eq!(failed.moment, "tests failed");
+    let output = failed
+        .entries
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.body {
+            ThreadEntryBody::Checks { failures, .. } => Some(failures[0].output.clone()),
+            _ => None,
+        });
+    assert!(output.unwrap().contains("connection refused (os error 61)"));
+
+    at.starts_the_database();
+    at.answers(&run, "retry").await;
+    at.settles().await;
+    let passed = lines(&at.thread(&run));
+    let from = told.len() - 1;
+    assert_eq!(
+        passed[from..from + 2],
+        [
+            "tests failed. How should the run go on? | Retry runs the same step again on the same commit. | Retry the checks, you chose it",
+            "tests passed, try 2: 7 passed, 0 failed",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn checks_show_while_they_run() {
+    let mut at = project();
+    let pipe = |name: &str| {
+        let pipe = at.root().join(name);
+        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        pipe
+    };
+    let (runs, ends) = (pipe("runs"), pipe("ends"));
+    let nodes = format!(
+        "  change: {{ kind: command, permissions: edit, scope: tree, script: \"echo capped >> docs/webhooks.md\" }}
+  tests: {{ kind: command, invariant: true, script: \"echo > '{}'; cat '{}'\" }}
+",
+        runs.display(),
+        ends.display()
+    );
+    at.has_workflow("checked", &(HEADER.to_owned() + &nodes));
+    let run = at.starts("checked", Some(SMALL_REQUEST)).await;
+    within(tokio::task::spawn_blocking(move || std::fs::read(runs)))
+        .await
+        .unwrap()
+        .unwrap();
+    let working = at.thread(&run);
+    assert_eq!(
+        lines(&working)[1..],
+        [
+            "change done: exit 0",
+            "Checks working, try 1: 0 passed, 0 failed"
+        ]
+    );
+    let id = ids(&working)[2].to_owned();
+    within(tokio::task::spawn_blocking(move || {
+        std::fs::write(ends, "")
+    }))
+    .await
+    .unwrap()
+    .unwrap();
+    at.settles().await;
+    let ended = at.thread(&run);
+    assert_eq!(lines(&ended)[2], "tests passed, try 1: 1 passed, 0 failed");
+    assert_eq!(ids(&ended)[2], id);
+}
+
+#[tokio::test]
+async fn a_step_that_fails_again_and_again_counts_its_tries_until_it_reaches_its_limit() {
+    let mut at = project();
+    at.limits_visits(3);
+    let run = at.runs("report", None).await;
+    at.answers(&run, "retry").await;
+    at.settles().await;
+    at.answers(&run, "retry").await;
+    at.settles().await;
+    at.answers(&run, "retry").await;
+    at.settles().await;
+    let at_its_limit = at.thread(&run);
+    let failed = |visit: u32, state: &str| {
+        [
+            format!("report failed: exit 3 · attempt {visit}"),
+            format!("report failed. How should the run go on? | Exit 3 · attempt {visit}. Retry runs the same step again on the same commit. | {state}"),
+        ]
+    };
+    let expected = [
+        vec!["you asked: Run report".to_owned()],
+        failed(1, "Retry report, you chose it").to_vec(),
+        failed(2, "Retry report, you chose it").to_vec(),
+        failed(3, "Retry report, you chose it").to_vec(),
+        vec!["report reached a limit. How should the run go on? | 3 node visits, at its cap of 3. | open".to_owned()],
+    ]
+    .concat();
+    assert_eq!(lines(&at_its_limit), expected);
+
+    at.answers(&run, "grant").await;
+    at.settles().await;
+    let granted = lines(&at.thread(&run));
+    assert!(
+        granted[expected.len() - 1]
+            .ends_with("| Granted node report 1 more node visits, you chose it"),
+        "{granted:#?}"
+    );
+    assert!(
+        !granted.iter().any(|line| line.contains("granted")),
+        "one act, one row: {granted:#?}"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_asks_and_the_answers_read_as_a_person_gave_them() {
+    let mut at = project();
+    let run = at.runs("brief", Some(SMALL_REQUEST)).await;
+    assert_eq!(
+        lines(&at.thread(&run))[1..],
+        [
+            "brief (builder · opus) waiting: ",
+            "brief asks 3 questions | brief waits for the answer. | open",
+        ]
+    );
+    at.answers_with(&run, "answer", |answer| {
+        answer.answers = [("reader", json!("Customers")), ("table", json!(true))]
+            .map(|(question, answer)| (question.to_owned(), answer))
+            .into();
+    })
+    .await;
+    at.settles().await;
+    assert_eq!(
+        lines(&at.thread(&run))[1..],
+        [
+            "brief (builder · opus) done: Asked 3 questions",
+            "brief asks 3 questions | brief waits for the answer. | 2 answers, you answered \"Who reads this guide? Customers\nShould it list every wait in a table? Yes\"",
+            "brief (builder · opus) done: The brief is written with your answers.",
+            "Finished without changes, 1 answers of the reader",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_agent_asks_for_a_file_out_of_its_reach_and_says_why() {
+    let mut at = project();
+    let run = at.runs("guide", Some(SMALL_REQUEST)).await;
+    let question = "Allow change to edit docs/webhooks.md? | The request changes a sentence of the guide, and it is in docs/webhooks.md.";
+    assert_eq!(lines(&at.thread(&run))[2], format!("{question} | open"));
+    at.answers(&run, "approve").await;
+    at.settles().await;
+    let told = lines(&at.thread(&run));
+    assert_eq!(
+        told[1..5],
+        [
+            "change (builder · opus) done: Asked to edit 1 more file".to_owned(),
+            format!("{question} | Approve, you chose it"),
+            "change (builder · opus) done: The guide names the limit now.".to_owned(),
+            "changed docs/webhooks.md".to_owned(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_answer_nobody_gave_says_where_it_came_from() {
+    let mut at = project();
+    let start = |workflow: &str, option: Option<&str>| RunStartParams {
+        follows: None,
+        return_after_commit: false,
+        run: yunta_protocol::methods::RunRequest {
+            gates: option
+                .map(|option| {
+                    (
+                        GateId::parse("depth").unwrap(),
+                        OptionId::parse(option).unwrap(),
+                    )
+                })
+                .into_iter()
+                .collect(),
+            ..asks(workflow, Some(SMALL_REQUEST))
+        },
+    };
+    let sorted =
+        "sort (builder · opus) done: Recommends quick: one file changes, and a test covers it";
+
+    let (advised, given) = (start("advised", None), start("advised", Some("thorough")));
+    let run = at.starts_with(advised).await;
+    at.settles().await;
+    assert_eq!(
+        lines(&at.thread(&run))[1..],
+        [
+            sorted,
+            "How deep does it go? | Builder recommends Quick: one file changes, and a test covers it. | Quick, builder recommended it",
+            "plan (builder · opus) done: 2 tasks, each with a proof",
+            "How deep does it go? | The answer it had is asked again. | Thorough, its condition holds",
+            "plan (builder · opus) done: 2 tasks, each with a proof",
+            "look done: exit 0",
+            "Finished without changes, 0 answers of the reader",
+        ]
+    );
+    let run = at.starts_with(given).await;
+    at.settles().await;
+    assert_eq!(
+        lines(&at.thread(&run))[1],
+        "How deep does it go? |  | Thorough, given at the start",
+        "nobody recommends an answer that is already there"
+    );
+
+    let run = at.runs("asked-anyway", Some(SMALL_REQUEST)).await;
+    assert_eq!(
+        lines(&at.thread(&run))[2],
+        "How deep does it go? | Builder recommends Quick: one file changes, and a test covers it. | open"
+    );
+
+    let run = at.runs("expires", Some(SMALL_REQUEST)).await;
+    assert_eq!(
+        lines(&at.thread(&run))[1],
+        "Which text goes in the guide? |  | open, then Short"
+    );
+    at.hands.pass(2 * 60 * 60);
+    at.engine.tick_expired_decisions().await.unwrap();
+    assert_eq!(
+        lines(&at.thread(&run))[1],
+        "Which text goes in the guide? |  | Short, nobody answered in time"
+    );
+
+    let run = at.runs("ship", Some(SMALL_REQUEST)).await;
+    let number = at.view(&run).pull_request.unwrap().number;
+    let told = lines(&at.thread(&run));
+    assert_eq!(
+        told[2..],
+        [
+            format!("pr done: Opened pull request #{number}"),
+            "Did it merge? |  | open".to_owned()
+        ]
+    );
+    at.forge
+        .set_state(number, PullRequestState::Merged)
+        .unwrap();
+    at.engine.sync_run(&run, ana()).await.unwrap();
+    let merged = at.thread(&run);
+    let told = lines(&merged);
+    assert_eq!(told[3], "Did it merge? |  | Merged, the forge answered");
+    assert_eq!(
+        told.last().unwrap(),
+        &format!("Delivered, 0 answers of the reader, pull request #{number} merged")
+    );
+    assert_eq!(
+        takes(&merged),
+        ["Start a follow-up: What should change next? (From main, which already has this change)"]
+    );
+}
+
+#[tokio::test]
+async fn two_agents_ask_at_once_and_each_question_takes_words() {
+    let mut at = project();
+    let run = at.two_agents_ask().await;
+    let asked = at.thread(&run);
+    assert_eq!(
+        lines(&asked)[1..],
+        [
+            "check · reviewer (reviewer · opus) waiting: ",
+            "check · reviewer-alt (reviewer-alt · sonnet) waiting: ",
+            "Who reads this table? | check waits for the answer. | open",
+            "How many attempts does the queue make? | check waits for the answer. | open",
+        ]
+    );
+    assert_eq!(
+        takes(&asked),
+        [
+            "Answer check: Add a note to your answer…",
+            "Answer check: Add a note to your answer…"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn words_to_an_agent_have_a_row_and_so_has_stopping_it() {
+    let mut at = project();
+    at.cast.hold("answer");
+    let run = at.starts("say", Some(SMALL_REQUEST)).await;
+    at.is_there("answer").await;
+    at.writes(&run, "Say it in one line.", false).await;
+    at.cast.let_go("answer");
+    at.settles().await;
+    let told = lines(&at.thread(&run));
+    assert_eq!(
+        told[2], "you wrote to answer · builder: Say it in one line.",
+        "{told:#?}"
+    );
+    let ben = lines(&at.read(&run, "ben", false));
+    assert_eq!(ben[2], "ana wrote to answer · builder: Say it in one line.");
+}
+
+#[tokio::test]
+async fn a_run_that_stops_and_goes_on_says_who_did_it() {
+    let mut at = project();
+    at.cast.hold("change");
+    let run = at.starts("retry", Some(SMALL_REQUEST)).await;
+    at.is_there("change").await;
+    at.engine.stop_run(&run, ana()).await.unwrap();
+    at.settles().await;
+    let stopped = at.thread(&run);
+    assert_eq!(
+        lines(&stopped)[1..],
+        [
+            "change (builder · opus) stopped: ",
+            "neutral: You stopped the run"
+        ]
+    );
+    assert_eq!(
+        takes(&stopped),
+        ["Start over: What should change? (From a fresh base)"]
+    );
+    at.cast.let_go("change");
+    let resume = RunResumeParams {
+        run_id: run.clone(),
+        grant_tokens: None,
+        runner_override: None,
+        delegated_actor: None,
+    };
+    at.engine.resume_run(&resume, ana()).await.unwrap();
+    let told = lines(&at.thread(&run));
+    assert_eq!(told[3], "good: You resumed the run", "{told:#?}");
+    assert_eq!(
+        lines(&at.read(&run, "ben", false))[3],
+        "good: ana resumed the run"
+    );
+}
+
+#[tokio::test]
+async fn a_run_whose_worker_is_lost_says_so_and_says_when_another_takes_it() {
+    let mut at = project();
+    let run = at.runs("wording", None).await;
+    let worker = |nth: u8| format!("01JABCDEFGHJKMNPQRSTVWXY0{nth}");
+    for nth in [1, 2] {
+        let known = yunta_protocol::methods::WorkerRegisterParams {
+            worker_id: worker(nth),
+            capabilities: yunta_domain::cluster::WorkerCapabilities {
+                pool: "default".to_owned(),
+                os: "linux".to_owned(),
+                arch: "arm64".to_owned(),
+                max_slots: 1,
+                has_env_runtime: false,
+            },
+        };
+        at.engine.worker_register(&known).unwrap();
+    }
+    let work = yunta_domain::cluster::WorkerWorkSpec {
+        command: "true".to_owned(),
+        repeatable: true,
+        has_network_or_secrets: false,
+        warm_paths: Vec::new(),
+        timeout_secs: None,
+        max_checkpoint_bytes: None,
+    };
+    let priority = yunta_domain::cluster::QueuePriority::High;
+    at.engine
+        .worker_enqueue_run(&run, "payments-api", "default", priority, false, Some(work))
+        .unwrap();
+    let claim = WorkerClaimParams {
+        run_id: Some(run.clone()),
+        worker_id: worker(1),
+        pool: None,
+    };
+    let lease = at.engine.worker_claim(&claim).unwrap();
+    let epoch = lease.lease.lease_epoch;
+    at.engine
+        .worker_mark_lost_and_redispatch(&run, &worker(1), epoch, "heartbeat_timeout", &worker(2))
+        .unwrap();
+    let told = lines(&at.thread(&run));
+    assert_eq!(
+        told[2..],
+        [
+            "bad: The worker of this run was lost",
+            "good: Another worker went on with the run",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_closed_run_leaves_its_question_without_an_answer() {
+    let mut at = project();
+    let run = at.runs("wording", None).await;
+    at.engine.close_run(&run, ana()).await.unwrap();
+    let closed = at.thread(&run);
+    assert_eq!(
+        lines(&closed),
+        [
+            "you asked: Run wording",
+            "Which text goes in the guide? |  | nobody answered",
+            "Closed, 0 answers of the reader",
+        ]
+    );
+    assert!(closed.addressees.is_empty(), "nobody follows a closed run");
+}
+
+#[tokio::test]
+async fn the_steps_of_a_called_workflow_go_by_their_path_in_each_round() {
+    let mut at = project();
+    let run = at.runs("outer", Some(SMALL_REQUEST)).await;
+    let round = [
+        "build / plan (builder · opus) done: 2 tasks, each with a proof",
+        "build / read done: exit 0",
+    ];
+    let first = at.thread(&run);
+    assert_eq!(
+        lines(&first)[1..],
+        [&round[..], &["Is it right? |  | open"]].concat()
+    );
+
+    at.answers(&run, "again").await;
+    at.settles().await;
+    let second = at.thread(&run);
+    assert_eq!(
+        lines(&second)[1..],
+        [
+            &round[..],
+            &["Is it right? |  | Do it again, you chose it"],
+            &round[..],
+            &["Is it right? |  | open"],
+        ]
+        .concat()
+    );
+    assert_eq!(
+        ids(&second)[1..3],
+        ["step:build/plan:1", "step:build/read:1"]
+    );
+    assert_eq!(
+        ids(&second)[4..6],
+        ["step:build/plan:2", "step:build/read:2"]
+    );
+}
+
+#[tokio::test]
+async fn a_step_that_plans_for_itself_shows_its_agent_and_then_the_plan_it_builds() {
+    let mut at = project();
+    at.cast.hold("fix");
+    let run = at.starts("fix", Some(SMALL_REQUEST)).await;
+    at.is_there("fix").await;
+    let building = at.thread(&run);
+    let told = lines(&building);
+    assert_eq!(
+        told[1..3],
+        [
+            "fix (builder · opus) working: ",
+            "plan 1 building: 0 of 1 done; docs (builder · opus) working, with a proof",
+        ],
+        "{told:#?}"
+    );
+    at.cast.let_go("fix");
+    at.settles().await;
+    let told = lines(&at.thread(&run));
+    assert_eq!(
+        told[2], "plan 1 built: 1 of 1 done; docs (builder · opus) done, proof passes",
+        "{told:#?}"
+    );
+}
+
+#[tokio::test]
+async fn a_run_says_what_it_follows_and_which_runs_follow_it() {
+    let mut at = project();
+    let first = at.runs("edit", Some(SMALL_REQUEST)).await;
+    let delivered = at.thread(&first);
+    assert_eq!(
+        takes(&delivered),
+        ["Start a follow-up: What should change next? (From this run's branch)"]
+    );
+    assert!(matches!(
+        delivered.addressees[0].to,
+        AddresseeKind::NextRun { .. }
+    ));
+
+    let second = at
+        .starts_with(RunStartParams {
+            follows: Some(first.clone()),
+            return_after_commit: false,
+            run: asks("edit", Some("Say it in the first line")),
+        })
+        .await;
+    at.settles().await;
+    assert_eq!(
+        lines(&at.thread(&second))[0],
+        "you asked: Say it in the first line, after another run"
+    );
+    let followed = at.thread(&first).entries.pop().unwrap();
+    let ThreadEntryBody::Outcome { followed_by, .. } = followed.body else {
+        panic!("a run that ended ends with its outcome: {followed:?}");
+    };
+    assert_eq!(followed_by, [second]);
+}
+
+#[tokio::test]
+async fn the_pull_request_of_a_run_that_ended_goes_on_in_its_thread() {
+    let mut at = project();
+    let run = at.runs("send", Some(SMALL_REQUEST)).await;
+    let number = at.view(&run).pull_request.unwrap().number;
+    let sent = at.thread(&run);
+    let ends =
+        |state: &str| format!("Delivered, 0 answers of the reader, pull request #{number} {state}");
+    assert_eq!(lines(&sent).last(), Some(&ends("open")));
+    assert_eq!(sent.outlook.text, format!("Pull request #{number} is open"));
+    assert_eq!(
+        takes(&sent),
+        ["Start a follow-up: What should change next? (From this run's branch)"]
+    );
+
+    // Whoever reads the run asks the forge, and hears of it without a revision.
+    for (state, next, became) in [
+        (PullRequestState::Closed, "From this run's branch", "closed"),
+        (
+            PullRequestState::Merged,
+            "From main, which already has this change",
+            "merged",
+        ),
+    ] {
+        at.forge.set_state(number, state).unwrap();
+        at.hands.pass(60);
+        at.thread(&run);
+        within(async {
+            while at.view(&run).pull_request.unwrap().state != became {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let read = at.thread(&run);
+        assert_eq!(read.revision, sent.revision);
+        assert_eq!(ids(&read), ids(&sent));
+        assert_eq!(lines(&read).last(), Some(&ends(became)));
+        assert_eq!(
+            read.outlook.text,
+            format!("Pull request #{number} was {became}")
+        );
+        assert_eq!(
+            takes(&read),
+            [format!(
+                "Start a follow-up: What should change next? ({next})"
+            )]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_follow_up_without_a_change_of_its_own_passes_on_the_one_it_started_from() {
+    let mut at = project();
+    let first = at.runs("mend", Some(SMALL_REQUEST)).await;
+    let number = at.view(&first).pull_request.unwrap().number;
+    at.cast.hold("change");
+    let second = at
+        .starts_with(RunStartParams {
+            follows: Some(first.clone()),
+            return_after_commit: false,
+            run: asks("mend", Some("Say it in the first line")),
+        })
+        .await;
+    at.is_there("change").await;
+    at.engine.stop_run(&second, ana()).await.unwrap();
+    at.settles().await;
+    assert_eq!(
+        takes(&at.thread(&second)),
+        [format!(
+            "Start over: What should change? (From the change of {})",
+            first.short_id()
+        )]
+    );
+
+    at.forge
+        .set_state(number, PullRequestState::Merged)
+        .unwrap();
+    at.engine.sync_run(&first, ana()).await.unwrap();
+    assert_eq!(
+        takes(&at.thread(&second)),
+        ["Start over: What should change? (From main, which already has this change)"]
+    );
+}
+
+#[tokio::test]
+async fn a_plan_handed_to_a_called_workflow_is_the_one_its_caller_wrote() {
+    let mut at = project();
+    at.cast.hold("code");
+    let run = at.starts("hands-over", Some(SMALL_REQUEST)).await;
+    at.is_there("code").await;
+    let building = at.thread(&run);
+    assert_eq!(
+        lines(&building)[1..],
+        [
+            "plan (builder · opus) done: 2 tasks, each with a proof",
+            "plan 1 building: 0 of 2 done; code (builder · opus) working, with a proof; text waiting, with a proof",
+            "code (builder · opus) working: ",
+        ]
+    );
+    at.cast.let_go("code");
+    at.settles().await;
+}
+
+#[tokio::test]
+async fn what_nobody_may_read_is_in_no_row() {
+    const SECRET: &str = "tok-live-4242-abcdef";
+    let mut at = project();
+    at.keeps_a_secret(SECRET);
+    let nodes = format!(
+        "  tests: {{ kind: command, invariant: true, script: \"echo '{SECRET} is not valid'; exit 1\" }}
+  change: {{ kind: command, permissions: edit, scope: tree, script: \"echo capped >> docs/webhooks.md\" }}
+"
+    );
+    at.has_workflow("leaks", &(HEADER.to_owned() + &nodes));
+    let run = at
+        .runs("leaks", Some(&format!("Find out why {SECRET} expired")))
+        .await;
+    at.answers_with(&run, "retry", |answer| {
+        answer.text = Some(format!("{SECRET} is valid again"));
+    })
+    .await;
+    at.settles().await;
+    let read = serde_json::to_string(&at.thread(&run)).unwrap();
+    for around in ["Find out why", "is not valid", "is valid again"] {
+        assert!(read.contains(around), "{around}: {read}");
+    }
+    assert!(!read.contains(SECRET), "{read}");
+}
+
+#[tokio::test]
+async fn somebody_else_reads_names_and_is_offered_nothing_they_cannot_do() {
+    let mut at = project();
+    let run = at.runs("wording", None).await;
+    let ben = at.read(&run, "ben", false);
+    assert_eq!(lines(&ben)[0], "ana asked: Run wording");
+    assert_eq!(ben.moment, "copy asks an approver");
+    assert!(ben.addressees.is_empty());
+    at.answers(&run, "short").await;
+    at.settles().await;
+    assert_eq!(
+        lines(&at.read(&run, "ben", false))[1..],
+        [
+            "Which text goes in the guide? |  | Short, ana signed",
+            "Finished without changes, 0 answers of the reader",
+        ]
+    );
+    assert_eq!(
+        lines(&at.thread(&run))[1..],
+        [
+            "Which text goes in the guide? |  | Short, you signed",
+            "Finished without changes, 1 answers of the reader",
+        ]
+    );
+}

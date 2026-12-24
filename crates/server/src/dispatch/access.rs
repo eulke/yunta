@@ -30,15 +30,14 @@ impl Catalog {
             };
         }
         let rpc = Method::parse(method).ok_or_else(denied)?;
-        let level = match rpc.min_role() {
-            Role::Viewer => Access::Read,
-            Role::Runner
-                if rpc != Method::RunResume
-                    || params.get("grant_tokens").is_none_or(Value::is_null) =>
+        let level = match access_of(rpc) {
+            Access::Run
+                if rpc == Method::RunResume
+                    && !params.get("grant_tokens").is_none_or(Value::is_null) =>
             {
-                Access::Run
+                Access::Approve
             }
-            _ => Access::Approve,
+            level => level,
         };
         let run_id = params.get("run_id").and_then(Value::as_str);
         match method {
@@ -169,7 +168,37 @@ impl Catalog {
     }
 }
 
+/// What a person needs in a project to call `method` there.
+fn access_of(method: Method) -> Access {
+    match method.min_role() {
+        Role::Viewer => Access::Read,
+        Role::Runner => Access::Run,
+        _ => Access::Approve,
+    }
+}
+
 impl Dispatcher {
+    /// Whether whoever calls could call `method` on this run, by the rules that request meets.
+    /// A relay carries what other people do and does nothing of its own.
+    pub(super) fn may(&self, c: &Catalog, auth: &AuthContext, run: &RunId, method: Method) -> bool {
+        auth.role != Role::BridgeRelay
+            && auth.authorize(method).is_ok()
+            && self.run_accessible(c, auth, run, access_of(method))
+    }
+
+    /// Whether whoever calls may answer the decisions of this run, before what each gate says of
+    /// its own approvers.
+    pub(super) fn may_answer(&self, c: &Catalog, auth: &AuthContext, run: &RunId) -> bool {
+        self.may(c, auth, run, Method::DecisionResolve)
+            && self
+                .resolve_run_starter(run)
+                .and_then(|starter| {
+                    self.policy
+                        .check_decision_approver(starter.as_deref(), &auth.actor_id)
+                })
+                .is_ok()
+    }
+
     pub(super) fn run_visible(&self, c: &Catalog, auth: &AuthContext, id: &RunId) -> bool {
         self.run_accessible(c, auth, id, Access::Read)
     }

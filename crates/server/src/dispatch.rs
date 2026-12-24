@@ -45,6 +45,7 @@ use yunta_domain::event::{Actor, ActorKind, EventBody, RunStatus, Surface};
 use yunta_domain::id::{DecisionId, RunId, RunRef};
 use yunta_engine::engine::Admission;
 use yunta_engine::follow::FollowedRun;
+use yunta_engine::thread::ThreadReader;
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -58,7 +59,7 @@ use yunta_protocol::methods::{
     KnowledgeSearchParams, KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams,
     LearningPurgeActorParams, LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams,
     MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams,
-    MetricsSummaryParams, PackParams, PolicySaveParams, PreflightMode, ProjectInitParams,
+    Method, MetricsSummaryParams, PackParams, PolicySaveParams, PreflightMode, ProjectInitParams,
     ProjectParams, RunActionParams, RunChangesParams, RunDeleteParams, RunEventsParams,
     RunGrantParams, RunIdParams, RunListParams, RunPlanParams, RunPreflightParams, RunPruneParams,
     RunRequest, RunResumeParams, RunStartParams, RunStatsParams, RunVoiceParams, ScheduleCatchup,
@@ -3043,12 +3044,38 @@ impl Dispatcher {
             }
             "run.thread" => {
                 let p: RunIdParams = parse_params(params)?;
-                self.engine_for_run_store_backed_authorized(auth, &p.run_id, "read run")?;
-                Err(ProtocolError::new(
-                    ErrorCode::Unavailable,
-                    Some("run_thread_unavailable"),
-                    "This daemon cannot show a run as a thread yet. `yunta status <run>` shows where it is.",
-                ))
+                let eng =
+                    self.engine_for_run_store_backed_authorized(auth, &p.run_id, "read run")?;
+                let may = |method| self.may(&catalog, auth, &p.run_id, method);
+                let messages = may(Method::SessionSteer);
+                let starts = may(Method::RunStart);
+                let answers = self.may_answer(&catalog, auth, &p.run_id);
+                let names = [auth.actor_id.clone(), self.canonical_actor_key(auth)].into();
+                let (reader, groups, remote) =
+                    (auth.actor_id.clone(), auth.groups.clone(), auth.remote);
+                let thread = tokio::task::spawn_blocking(move || {
+                    let run = &p.run_id;
+                    eng.run_thread(
+                        run,
+                        &ThreadReader {
+                            names,
+                            remote,
+                            answers: &|open| {
+                                answers
+                                    && eng
+                                        .verify_open_decision_gate_approvers(
+                                            run, open, &reader, &groups,
+                                        )
+                                        .is_ok()
+                            },
+                            messages,
+                            starts,
+                        },
+                    )
+                })
+                .await
+                .map_err(|e| ProtocolError::internal(e.to_string()))??;
+                to_val(thread)
             }
             "side_chat.get" | "side_chat.ask" | "side_chat.stop" => {
                 let run_id = match method {
@@ -8889,24 +8916,10 @@ self.engine.person_root(),
         auth: &AuthContext,
         run: &mut yunta_protocol::views::RunView,
     ) {
-        use yunta_protocol::methods::Role;
         if !run.decisions.iter().any(|decision| decision.open) {
             return;
         }
-        let eligible = matches!(auth.role, Role::Admin | Role::Approver)
-            && self.run_accessible(
-                catalog,
-                auth,
-                &run.id,
-                yunta_domain::workspaces::Access::Approve,
-            )
-            && self
-                .resolve_run_starter(&run.id)
-                .and_then(|starter| {
-                    self.policy
-                        .check_decision_approver(starter.as_deref(), &auth.actor_id)
-                })
-                .is_ok();
+        let eligible = self.may_answer(catalog, auth, &run.id);
         for decision in run.decisions.iter_mut().filter(|decision| decision.open) {
             decision.can_resolve = Some(
                 eligible

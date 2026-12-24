@@ -723,6 +723,11 @@ async fn workspace_decision_permissions_follow_live_project_grants() {
     })).await;
     let action =
         json!({"run_id":run["id"],"decision_id":run["decisions"][0]["id"],"option":"approve"});
+    let stranger = user("mallory", Role::Approver);
+    for method in ["run.get", "run.thread"] {
+        let refused = rpc(&d, &stranger, method, json!({"run_id":run["id"]})).await;
+        assert_eq!(refused, Err(ErrorCode::Forbidden), "{method}");
+    }
     for allowed in [false, true] {
         if allowed {
             workspace["members"][0]["access"] = json!("approve");
@@ -734,6 +739,10 @@ async fn workspace_decision_permissions_follow_live_project_grants() {
         assert_eq!(get["decisions"][0]["can_resolve"], allowed);
         assert_eq!(runs["items"][0]["decisions"][0]["can_resolve"], allowed);
         assert_eq!(decisions["items"][0]["can_resolve"], allowed);
+        let thread = rpc_ok(&d, &alice, "run.thread", json!({"run_id":run["id"]})).await;
+        let takes = thread["addressees"].as_array().unwrap();
+        let answers = takes.iter().any(|takes| takes["to"]["kind"] == "decision");
+        assert_eq!(answers, allowed, "{takes:?}");
         let result = rpc(&d, &alice, "decision.resolve", action.clone()).await;
         if allowed {
             assert!(result.is_ok());

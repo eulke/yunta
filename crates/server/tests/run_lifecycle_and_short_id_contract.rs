@@ -989,12 +989,19 @@ async fn run_ref_suffix_resolves_uniquely_and_fails_closed_on_ambiguity() {
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::NotFound);
 
+    // The workflow of this run is nowhere to be read, and the thread names every step with it.
+    let read = json!({ "run_id": unique_lower });
+    let err = rpc_raw(&disp, &viewer, "run.thread", read)
+        .await
+        .unwrap_err();
+    assert_eq!(err.rule.as_deref(), Some("run_workflow_gone"));
+    assert!(err.fix.contains("yunta status"), "{}", err.fix);
+
     // What this daemon cannot answer says so in words, and only to who could be answered.
     let runner = AuthContext::remote_principal("asker".into(), Role::Runner, None);
     let ask = json!({ "run_id": unique_lower, "question": "Why did it stop?" });
     let read = json!({ "run_id": unique_lower });
     for (method, reader, params, rule) in [
-        ("run.thread", &viewer, &read, "run_thread_unavailable"),
         ("side_chat.get", &viewer, &read, "side_chat_unavailable"),
         ("side_chat.ask", &runner, &ask, "side_chat_unavailable"),
         ("side_chat.stop", &runner, &read, "side_chat_unavailable"),

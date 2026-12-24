@@ -1750,6 +1750,7 @@ pub struct Engine {
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) recent_diffs: Arc<crate::changes::RecentDiffs>,
     recent_blobs: Arc<Recent<Digest, Vec<u8>>>,
+    pub(crate) threads: Arc<crate::thread::KeptThreads>,
 }
 
 enum SteeringTarget {
@@ -1960,6 +1961,7 @@ impl Engine {
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             recent_diffs: Arc::new(crate::changes::recent_diffs()),
             recent_blobs: Arc::new(Recent::within(RECENT_BLOB_BYTES)),
+            threads: Arc::default(),
         })
     }
 
@@ -2069,6 +2071,7 @@ impl Engine {
             shutting_down: Arc::clone(&self.shutting_down),
             recent_diffs: Arc::clone(&self.recent_diffs),
             recent_blobs: Arc::clone(&self.recent_blobs),
+            threads: Arc::clone(&self.threads),
         })
     }
 
@@ -9429,7 +9432,8 @@ impl Engine {
         self.verify_open_decision_gate_approvers(run_id, open_dec, actor_id, actor_groups)
     }
 
-    fn verify_open_decision_gate_approvers(
+    /// The same, for a caller that already folded the run.
+    pub fn verify_open_decision_gate_approvers(
         &self,
         run_id: &RunId,
         open_dec: &yunta_domain::fold::OpenDecision,
@@ -9537,24 +9541,19 @@ impl Engine {
                         };
                         match candidate_answers {
                             Some(answers) => {
-                                let candidate_digest = format_resolved_decision_payload(
-                                    &answers,
-                                    params.text.as_deref(),
-                                )
-                                .filter(|p| !p.is_empty())
-                                .map(|p| Digest::of_bytes(p.as_bytes()));
+                                let candidate_digest =
+                                    crate::answers::as_kept(&answers, params.text.as_deref())
+                                        .filter(|p| !p.is_empty())
+                                        .map(|p| Digest::of_bytes(p.as_bytes()));
                                 candidate_digest == *existing_text
                             }
                             None => false,
                         }
                     } else {
                         params.answers.is_empty()
-                            && format_resolved_decision_payload(
-                                &BTreeMap::new(),
-                                params.text.as_deref(),
-                            )
-                            .filter(|p| !p.is_empty())
-                            .map(|p| Digest::of_bytes(p.as_bytes()))
+                            && crate::answers::as_kept(&BTreeMap::new(), params.text.as_deref())
+                                .filter(|p| !p.is_empty())
+                                .map(|p| Digest::of_bytes(p.as_bytes()))
                                 == *existing_text
                     };
                     let same_answer = same_answer
@@ -9741,8 +9740,7 @@ impl Engine {
             BTreeMap::new()
         };
 
-        let resolved_payload =
-            format_resolved_decision_payload(&resolved_answers, params.text.as_deref());
+        let resolved_payload = crate::answers::as_kept(&resolved_answers, params.text.as_deref());
         let obj_limit = effective_object_size_limit(&state.config);
         let text_digest = match resolved_payload {
             Some(payload) if !payload.is_empty() => Some(
@@ -10590,6 +10588,7 @@ impl Engine {
             m.remove(run_id);
         }
         self.ended_pull_requests.forget(run_id);
+        self.threads.forget(run_id);
         if let Ok(mut m) = self.worker_control_signals.lock() {
             m.remove(run_id);
         }
@@ -11494,6 +11493,25 @@ impl Engine {
         live.get(session)
             .filter(|handle| handle.run_id == *run_id)
             .cloned()
+    }
+
+    /// The agents of a run that take a person's words now: at work, not waiting for an answer,
+    /// and held by this daemon.
+    pub(crate) fn sessions_taking_messages(
+        &self,
+        run_id: &RunId,
+        state: &RunState,
+    ) -> BTreeSet<SessionId> {
+        if state.status.is_final() {
+            return BTreeSet::new();
+        }
+        state
+            .active_sessions
+            .keys()
+            .filter(|id| !state.parked_sessions.contains_key(*id))
+            .filter(|id| self.live_session(run_id, id).is_some())
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn stop_and_fence_workers(
@@ -21113,30 +21131,6 @@ fn validate_question_value(
             )),
         },
     }
-}
-
-fn format_resolved_decision_payload(
-    answers: &BTreeMap<String, Value>,
-    freeform: Option<&str>,
-) -> Option<String> {
-    let trimmed_freeform = freeform.map(str::trim).filter(|s| !s.is_empty());
-    if answers.is_empty() {
-        return trimmed_freeform.map(str::to_string);
-    }
-    let mut lines = Vec::with_capacity(answers.len() + 2);
-    lines.push("Structured answers:".to_string());
-    for (k, v) in answers {
-        let rendered = match v {
-            Value::String(s) => s.clone(),
-            Value::Bool(b) => b.to_string(),
-            other => other.to_string(),
-        };
-        lines.push(format!("  - {k}: {rendered}"));
-    }
-    if let Some(note) = trimmed_freeform {
-        lines.push(format!("Additional comment: {note}"));
-    }
-    Some(lines.join("\n"))
 }
 
 fn lock_err() -> ProtocolError {

@@ -39,10 +39,14 @@ pub type ReadBlob<'a> = &'a dyn Fn(&Digest) -> Option<Vec<u8>>;
 
 /// The findings of a run, in the order their reviewers posted them.
 #[derive(Default)]
-struct Findings(Vec<FindingView>);
+pub(crate) struct Findings(Vec<FindingView>);
 
 impl Findings {
-    fn hear(&mut self, body: &EventBody, read: ReadBlob<'_>) {
+    pub(crate) fn known_so_far(&self) -> &[FindingView] {
+        &self.0
+    }
+
+    pub(crate) fn hear(&mut self, body: &EventBody, read: ReadBlob<'_>) {
         match body {
             EventBody::FindingPosted {
                 id,
