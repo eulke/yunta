@@ -600,10 +600,10 @@ nodes:
     await note.fill("Keep my pending request");
     await maybeShot(page, testInfo.project.name, "start-withheld");
     await page.getByRole("button", { name: "Start run", exact: true }).click();
-    const settings = page.getByRole("button", { name: "Open Project Settings" });
-    await expect(settings).toBeFocused();
+    // The first way out is another model for this run while the machine has one to give.
+    await expect(stops.getByRole("button").first()).toBeFocused();
     expect(await runsOf(workflow)).toEqual([]);
-    await settings.click();
+    await page.getByRole("button", { name: "Open Project Settings" }).click();
 
     await expect(page.getByText(`Setup paused · ${workflow}`)).toBeVisible();
     const back = page.getByRole("button", { name: "Recheck and continue" });
