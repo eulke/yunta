@@ -16,7 +16,7 @@ Assume the team connects the project, installs the starter pack, and authorizes 
 
 ## Check an unconfirmed request
 
-If the channel gives no confirmation, check **Delivery → Work items → History** before repeating a workspace request. The history links the request to its runs and receipts. You can also use `yunta work show <work-id>`. If a correction starts a separate run, its history identifies the stopped run it corrects.
+If the channel gives no confirmation, check **Delivery → Work items → History** before repeating a workspace request. The history links the request to its runs and receipts. You can also use `yunta work show <work-id>`. If a run follows another one, its history names that run.
 
 In Slack, use `/yunta status <work-id>` in the original channel. The private reply points you to **Inbox** for a stopped run or to the request history if you cannot inspect the run. A timeout can leave the result unknown. Check whether Yunta already lists the request before you send it again.
 

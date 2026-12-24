@@ -686,8 +686,8 @@ fn render_inspector(
             Tone::Default,
         );
     }
-    if let Some(original) = &run.corrects {
-        add("Corrects", original.to_string(), Tone::Muted);
+    if let Some(follows) = &run.follows {
+        add("Follows", follows.run.to_string(), Tone::Muted);
     }
     if let Some(req) = &run.request {
         for chunk in hard_wrap_tokens(req, w).into_iter().take(2) {

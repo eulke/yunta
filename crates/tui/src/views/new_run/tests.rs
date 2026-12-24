@@ -599,7 +599,7 @@ impl<'a> Driver<'a> {
             Step::StartSent(sent) => match self.sent.pop_front() {
                 Some(Request::Start(params)) => {
                     same(
-                        &(params.return_after_commit, &params.corrects),
+                        &(params.return_after_commit, &params.follows),
                         &(true, &None),
                     )?;
                     same(&params.run, &self.script.request(sent))

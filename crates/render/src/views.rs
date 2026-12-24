@@ -14,8 +14,8 @@ use surco_core::{
 use surco_tokens::Tone;
 use yunta_domain::document::{DocumentKind, Receipt};
 use yunta_domain::event::{
-    CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, RunOutcome, RunStatus,
-    StopReason,
+    CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, RunFollows, RunOutcome,
+    RunStatus, StopReason,
 };
 use yunta_domain::id::{Digest, NodePath, RunId};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -273,9 +273,7 @@ pub fn render_run_status(run: &RunView) -> Document {
     if let Some(branch) = &run.branch {
         facts.push(kv_code("branch", branch));
     }
-    if let Some(original) = &run.corrects {
-        facts.push(kv_code("corrects", original.as_str()));
-    }
+    append_followed_run(&mut facts, run.follows.as_ref());
     if let Some(detail) = failure_summary(run, None) {
         facts.push(kv("last failure", detail));
     }
@@ -1025,9 +1023,21 @@ fn format_workflow_input_line(input: &WorkflowInputView) -> String {
     }
 }
 
+/// The earlier run a run or a request follows, and whether it starts from the change of that one.
+fn append_followed_run(facts: &mut Vec<KeyValueRow>, follows: Option<&RunFollows>) {
+    let Some(follows) = follows else {
+        return;
+    };
+    facts.push(kv_code("follows", follows.run.as_str()));
+    if follows.continues {
+        facts.push(kv("starts from", "the change of the run it follows"));
+    }
+}
+
 fn preflight_header(report: &PreflightReport) -> Document {
     let mut rows = vec![kv("status", report.status())];
     rows.extend(report.base_sha.as_ref().map(|sha| kv_code("base", sha)));
+    append_followed_run(&mut rows, report.follows.as_ref());
     if let Some(target) = &report.target {
         append_target_facts(&mut rows, target, None);
     }
@@ -1228,6 +1238,9 @@ pub fn render_receipt_pr_document(
     events: &[Event],
 ) -> Document {
     let mut doc = titled_doc("Yunta Delivery Receipt");
+    if let Some(includes) = yunta_domain::event::included_change(events) {
+        doc = doc.with(note(format!("{includes}.")));
+    }
 
     if !receipt.accepted_without_evidence.is_empty() {
         let rows: Vec<TableRow> = receipt
@@ -2169,7 +2182,7 @@ mod tests {
             pull_request: None,
             receipt: None,
             failures: Vec::new(),
-            corrects: None,
+            follows: None,
             worker_recovery: None,
             work_item_fingerprint: None,
         };

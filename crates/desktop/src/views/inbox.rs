@@ -63,8 +63,8 @@ fn context(run: &RunView) -> String {
     let (key, _) = run_identity(run);
     let destination = run_destination(run).unwrap_or_else(|| run.workflow.clone());
     let mut text = format!("{destination}  /  {key}");
-    if let Some(original) = &run.corrects {
-        text.push_str(&format!("  ·  Corrects r/{}", original.short_id()));
+    if let Some(follows) = &run.follows {
+        text.push_str(&format!("  ·  Follows r/{}", follows.run.short_id()));
     }
     text
 }

@@ -809,6 +809,9 @@ impl PreflightMode {
 /// [`PreflightMode`] (defaulting to [`PreflightMode::Launch`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunPreflightParams {
+    /// The earlier run the start would follow, as [`RunStartParams::follows`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<RunId>,
     #[serde(flatten)]
     pub run: RunRequest,
     #[serde(default, skip_serializing_if = "PreflightMode::is_launch")]
@@ -818,9 +821,12 @@ pub struct RunPreflightParams {
 /// Parameter struct for `run.start`: the [`RunRequest`] to start, and when the call answers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunStartParams {
-    /// Stopped run of this workflow that the new run corrects from a fresh base.
+    /// The run of this project, workspace and workflow the new run follows, stopped or finished.
+    /// A base the request names wins. Without one, a run that finished with a change the
+    /// project's base does not have yet is where the new run starts, and any other leaves it at
+    /// the project's base.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub corrects: Option<RunId>,
+    pub follows: Option<RunId>,
     #[serde(flatten)]
     pub run: RunRequest,
     /// `true` answers as soon as the run exists, while the daemon drives it on, with the run as
@@ -3066,6 +3072,7 @@ mod tests {
 
         // Explicit `"readiness"` round-trips with `"mode": "readiness"`.
         let readiness = RunPreflightParams {
+            follows: None,
             run: RunRequest {
                 workflow: "yunta/fix".into(),
                 project: Some("demo".into()),
@@ -3102,7 +3109,7 @@ mod tests {
                 ..RunRequest::default()
             },
             return_after_commit: true,
-            corrects: None,
+            follows: None,
         };
         let encoded = serde_json::to_value(&detached).unwrap();
         assert_eq!(encoded["return_after_commit"], true);

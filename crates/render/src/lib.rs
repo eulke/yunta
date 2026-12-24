@@ -197,6 +197,37 @@ mod tests {
         }
     }
 
+    /// A person reads where a run starts before they start it and after, in the same words.
+    #[test]
+    fn a_run_and_its_preflight_say_which_run_they_follow_and_where_that_starts_them() {
+        use yunta_protocol::methods::Method;
+
+        use crate::method_views::render_method_result;
+
+        let earlier = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        for (continues, starts_from) in [(true, 1), (false, 0)] {
+            let follows = serde_json::json!({ "run": earlier, "continues": continues });
+            let run = serde_json::json!({
+                "id": "01J00000000000000000000009", "revision": 5, "workflow": "ship",
+                "status": "running", "base_sha": "abc1234", "head_commit": "abc1234",
+                "route": { "nodes": [] }, "tasks": [], "decisions": [], "findings": [],
+                "sessions": [], "trees": [], "delivery": [], "follows": follows,
+                "usage": yunta_protocol::views::UsageView::default(),
+            });
+            let report = serde_json::json!({
+                "mode": "launch", "ok": true, "workflow": "ship", "base_sha": "abc1234",
+                "warnings": [], "issues": [], "project_initialized": true, "follows": follows,
+            });
+            for (method, answer) in [(Method::RunGet, run), (Method::RunPreflight, report)] {
+                let page = render_method_result(method, &answer).unwrap();
+                let shown = plain_terminal(140, GlyphSet::Unicode).draw(&page);
+                assert!(shown.contains(earlier), "{shown}");
+                let told = shown.matches("the change of the run it follows").count();
+                assert_eq!(told, starts_from, "{shown}");
+            }
+        }
+    }
+
     #[test]
     fn approval_shows_pending_proof_commands_even_without_a_plan_or_files() {
         let mut view = sample_plan_review_decision();

@@ -683,7 +683,7 @@ pub fn project_run_view(
         tasks,
         decisions: decision_summaries.into_values().collect(),
         failures,
-        corrects: state.corrects,
+        follows: state.follows,
         findings: findings.0,
         sessions: sessions_map.into_values().collect(),
         usage,
@@ -2980,6 +2980,11 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 PartDiffState::Stands | PartDiffState::Settled => continue,
             };
             question.push_str(&format!(" {part} {label}."));
+        }
+    }
+    if !diff_files.is_empty() {
+        if let Some(includes) = yunta_domain::event::included_change(events) {
+            question.push_str(&format!(" {includes}."));
         }
     }
     Ok((

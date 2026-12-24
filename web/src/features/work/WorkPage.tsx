@@ -1057,7 +1057,7 @@ function RunListRow({
                   decodeUlidTimestampMs(run.id)
                     ? `Started ${formatRelativeAge(decodeUlidTimestampMs(run.id))}`
                     : null,
-                  run.corrects ? `Correction for ${shortRunId(run.corrects)}` : null,
+                  run.follows ? `Follows ${shortRunId(run.follows.run)}` : null,
                   run.tasks.length ? `${run.tasks.length} tasks` : null,
                   run.usage.weighted_tokens
                     ? `${formatTokens(run.usage.weighted_tokens)} tokens`

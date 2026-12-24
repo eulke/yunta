@@ -12,7 +12,9 @@ use yunta_domain::document::{
     FindingSeverity, PackManifest, Part, Passage, QuestionsDocument, Receipt, TasksDocument,
     TokenTotals,
 };
-use yunta_domain::event::{DecisionKind, FailureKind, RunOutcome, RunStatus, StopReason};
+use yunta_domain::event::{
+    DecisionKind, FailureKind, RunFollows, RunOutcome, RunStatus, StopReason,
+};
 use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, RunId, SessionId, Timestamp};
 
 use crate::error::{ErrorCode, ProtocolError};
@@ -69,9 +71,9 @@ pub struct RunView {
     /// Attempts in event order, including steps that recover on retry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failures: Vec<NodeFailureView>,
-    /// A stopped run explicitly selected when starting this correction.
+    /// The earlier run this one was started to follow, while it still exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub corrects: Option<RunId>,
+    pub follows: Option<RunFollows>,
     pub findings: Vec<FindingView>,
     pub sessions: Vec<SessionView>,
     pub usage: UsageView,
@@ -1579,6 +1581,8 @@ pub struct PreflightReport {
     /// The commit the run would start from. `None` when the request's base names no commit, which
     /// an issue says.
     pub base_sha: Option<String>,
+    /// The earlier run the request follows, and whether the run would start from its change.
+    pub follows: Option<RunFollows>,
     pub warnings: Vec<String>,
     pub issues: Vec<PreflightIssue>,
     pub project_initialized: bool,
@@ -1604,6 +1608,9 @@ struct PreflightReportJson {
     /// The commit the run would start from, absent when the request's base names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base_sha: Option<String>,
+    /// The earlier run the request follows, and whether the run would start from its change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    follows: Option<RunFollows>,
     warnings: Vec<String>,
     issues: Vec<PreflightIssue>,
     #[serde(default)]
@@ -1622,6 +1629,7 @@ impl From<PreflightReport> for PreflightReportJson {
             target: report.target,
             workflow: report.workflow,
             base_sha: report.base_sha,
+            follows: report.follows,
             warnings: report.warnings,
             issues: report.issues,
             project_initialized: report.project_initialized,
@@ -1639,6 +1647,7 @@ impl From<PreflightReportJson> for PreflightReport {
             target: json.target,
             workflow: json.workflow,
             base_sha: json.base_sha,
+            follows: json.follows,
             warnings: json.warnings,
             issues: json.issues,
             project_initialized: json.project_initialized,
@@ -1816,6 +1825,7 @@ mod tests {
             target: None,
             workflow: "fix".into(),
             base_sha: Some("abc".into()),
+            follows: None,
             warnings: vec!["pinned starter model".into()],
             issues,
             project_initialized: true,

@@ -156,8 +156,13 @@ pub(super) fn terminal_summary(
     } else if let Some(project) = &run.project {
         line(Tone::Muted, format!("Project  {project}"));
     }
-    if let Some(original) = run.corrects.as_ref() {
-        line(Tone::Muted, format!("Corrects  {original}"));
+    if let Some(follows) = run.follows.as_ref() {
+        let from = if follows.continues {
+            format!(" {sep} starts from its change")
+        } else {
+            String::new()
+        };
+        line(Tone::Muted, format!("Follows  {}{from}", follows.run));
     }
     if let Some(req) = &run.request {
         line(Tone::Default, req.clone());
@@ -260,7 +265,7 @@ pub(super) fn terminal_summary(
         if can(Method::RunStart) {
             line(
                 Tone::Default,
-                format!("For a committed fix, use --corrects {id} on a new run."),
+                format!("For a committed fix, use --follows {id} on a new run."),
             );
         }
     } else if run.receipt.is_some() && can(Method::RunVerify) {
@@ -354,19 +359,14 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
 
     let mut project = args.project;
     let mut workspace = args.workspace;
-    if let Some(original) = args.corrects.as_ref().filter(|_| workspace.is_none()) {
-        let value = match ctx
-            .invoke(Method::RunGet, json!({"run_id": original}))
-            .await
-        {
+    if let Some(earlier) = args.follows.as_ref().filter(|_| workspace.is_none()) {
+        let value = match ctx.invoke(Method::RunGet, json!({"run_id": earlier})).await {
             Ok(value) => value,
             Err(err) => return ctx.render_error(&err),
         };
-        let Some(source) =
-            run_from_result(Method::RunGet, &value).filter(|run| &run.id == original)
-        else {
+        let Some(source) = run_from_result(Method::RunGet, &value) else {
             return ctx.render_error(&ProtocolError::internal(
-                "Cannot identify the stopped run. Inspect it with yunta status before correcting it.",
+                "Cannot read the run to follow. Inspect it with yunta status.",
             ));
         };
         project = project.or(source.project);
@@ -386,6 +386,9 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
         "runners": runners,
         "idempotency_key": args.idempotency_key,
     });
+    if let (Some(params), Some(earlier)) = (req.as_object_mut(), args.follows) {
+        params.insert("follows".into(), json!(earlier));
+    }
 
     if args.preflight {
         let result = match ctx.invoke(Method::RunPreflight, req).await {
@@ -440,9 +443,6 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
     // nodes run: a start held for the whole first leg shows nothing until then, and over HTTP
     // outlives the client's request timeout.
     if let Some(params) = req.as_object_mut() {
-        if let Some(original) = args.corrects {
-            params.insert("corrects".into(), json!(original));
-        }
         params.insert("return_after_commit".into(), Value::Bool(true));
     }
     let start_val = match ctx.invoke(Method::RunStart, req).await {
@@ -1401,7 +1401,7 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
                 }) {
-                    out.stdout.push_str(&format!("After stopping and committing the fix, check the destination and new base with\n  yunta run {} --corrects {id} --preflight\n",run.workflow));
+                    out.stdout.push_str(&format!("After stopping and committing the fix, check the destination and new base with\n  yunta run {} --follows {id} --preflight\n",run.workflow));
                 }
             }
         }

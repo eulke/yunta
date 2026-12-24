@@ -31,7 +31,7 @@ Press `Esc` to return from a review or live session to the screen where you open
 
 If a step fails, open **Failure review** to see the attempts, any recorded exit status and the workflow file. Check the named step against the base commit. A personal workflow lives under the daemon user's home directory. Retry repeats the step on the same commit. Stop keeps the history. In the Inbox or on the map, `x` asks to stop an active run and `u` asks to resume a stopped run. Press `Enter` to confirm or `Esc` to cancel.
 
-To use a committed fix, open the stopped run in the same project and press `C`. The screen keeps the original workflow, project and workspace, and fills in the request. Press `Enter` to start a separate run from the new base, or `Esc` to return without starting one. If the commit has not changed, nothing starts. Commit your fix and press `Ctrl+S`, or take **Repeat on the same commit** to test the same base. From a shell, use `yunta run <workflow> --corrects <stopped-run-id>`. The command looks up the original project and workspace. A workspace correction gets a new work item.
+To use a committed fix, open the stopped run in the same project and press `C`. The screen keeps the original workflow, project and workspace, and fills in the request. Press `Enter` to start a separate run from the new base, or `Esc` to return without starting one. If the commit has not changed, nothing starts. Commit your fix and press `Ctrl+S`, or take **Repeat on the same commit** to test the same base. From a shell, use `yunta run <workflow> --follows <stopped-run-id>`. The command looks up the original project and workspace. A workspace correction gets a new work item.
 
 The same key can do different things on another screen. Press `?` for the active shortcuts.
 

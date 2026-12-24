@@ -111,9 +111,7 @@ function Incident({
       dismissDisabled={busy}
       title={
         run.receipt
-          ? run.corrects
-            ? "Correction complete"
-            : "Run complete"
+          ? "Run complete"
           : run.status === "stopped"
             ? "Run stopped"
             : open
@@ -144,7 +142,7 @@ function Incident({
         {current.isError ? (
           <ErrorBanner error={current.error} onRetry={() => void current.refetch()} />
         ) : null}
-        {run.corrects ? <p>Correction for {shortRunId(run.corrects)}</p> : null}
+        {run.follows ? <p>Follows {shortRunId(run.follows.run)}</p> : null}
         {run.failures?.length ? (
           <ol className="divide-y divide-border-subtle rounded-sm border border-border-subtle px-3">
             {run.failures.map((f) => (
@@ -222,7 +220,7 @@ function Incident({
                 disabled={!live || current.isError}
                 onClick={() => {
                   close();
-                  void navigate({ to: "/new", search: { corrects: id } });
+                  void navigate({ to: "/new", search: { follows: id } });
                 }}
               >
                 Prepare correction

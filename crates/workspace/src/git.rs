@@ -336,10 +336,30 @@ impl HermeticGit {
         }
     }
 
-    /// Whether `sha` is a commit `repo` still holds. A repository git cannot read holds none.
-    pub fn has_commit(&self, repo: &Path, sha: &str) -> bool {
-        // Peeled, because git answers for any full SHA without looking for the object.
-        self.rev_parse(repo, &format!("{sha}^{{commit}}")).is_ok()
+    /// Whether `repo` holds `commit`, which `rev-parse` alone does not say: a full SHA passes it
+    /// whether or not the object exists.
+    pub fn commit_exists(&self, repo: &Path, commit: &str) -> Result<bool, WorkspaceError> {
+        match self.rev_parse(repo, &format!("{commit}^{{commit}}")) {
+            Ok(_) => Ok(true),
+            Err(WorkspaceError::UnknownRevision(_)) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Whether `descendant` holds the history of `commit`. Both commits have to exist.
+    pub fn is_ancestor(
+        &self,
+        repo: &Path,
+        commit: &str,
+        descendant: &str,
+    ) -> Result<bool, WorkspaceError> {
+        validate_git_rev_arg(commit)?;
+        validate_git_rev_arg(descendant)?;
+        match self.run(repo, &["merge-base", "--is-ancestor", commit, descendant]) {
+            Ok(_) => Ok(true),
+            Err(WorkspaceError::GitFailed { code: Some(1), .. }) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     /// Returns the current branch name, or `None` when HEAD is detached.

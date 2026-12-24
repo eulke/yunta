@@ -102,7 +102,12 @@ impl Engine {
     ) -> Result<String, Unread> {
         let git = self.workspace().git();
         let worktree = self.run_worktree_path(run_id);
-        let holds = |tree: &&Path| git.has_commit(tree, base) && git.has_commit(tree, head);
+        // A repository git cannot read holds neither.
+        let holds = |tree: &&Path| {
+            [base, head]
+                .iter()
+                .all(|commit| git.commit_exists(tree, commit).unwrap_or(false))
+        };
         if let Some(tree) = [worktree.as_deref(), Some(self.project_root())]
             .into_iter()
             .flatten()

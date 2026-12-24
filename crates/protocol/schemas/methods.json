@@ -2270,6 +2270,10 @@
             ],
             "type": "string"
           },
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          },
           "RunRequest": {
             "description": "What a start asks for: the workflow, its request, inputs, answers and overrides.\n[`RunPreflightParams`] and [`RunStartParams`] flatten it, so one request is checked and\nstarted alike. Not the params of `run.start`: those add how the start answers.",
             "properties": {
@@ -2368,6 +2372,17 @@
               "string",
               "null"
             ]
+          },
+          "follows": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The earlier run the start would follow, as [`RunStartParams::follows`]."
           },
           "gates": {
             "additionalProperties": {
@@ -3146,6 +3161,27 @@
               }
             ]
           },
+          "RunFollows": {
+            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "properties": {
+              "continues": {
+                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
+                "type": "boolean"
+              },
+              "run": {
+                "$ref": "#/$defs/RunId"
+              }
+            },
+            "required": [
+              "run",
+              "continues"
+            ],
+            "type": "object"
+          },
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          },
           "RunOutline": {
             "description": "What a run of a request does, said before it starts.\nNot `RouteView`, which holds each node of a run that exists.",
             "properties": {
@@ -3406,6 +3442,17 @@
           "execution": {
             "$ref": "#/$defs/ExecutionPlan"
           },
+          "follows": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunFollows"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The earlier run the request follows, and whether the run would start from its change."
+          },
           "inputs": {
             "items": {
               "$ref": "#/$defs/WorkflowInputView"
@@ -3588,7 +3635,7 @@
               "null"
             ]
           },
-          "corrects": {
+          "follows": {
             "anyOf": [
               {
                 "$ref": "#/$defs/RunId"
@@ -3597,7 +3644,7 @@
                 "type": "null"
               }
             ],
-            "description": "Stopped run of this workflow that the new run corrects from a fresh base."
+            "description": "The run of this project, workspace and workflow the new run follows, stopped or finished.\nA base the request names wins. Without one, a run that finished with a change the\nproject's base does not have yet is where the new run starts, and any other leaves it at\nthe project's base."
           },
           "gates": {
             "additionalProperties": {
@@ -4587,6 +4634,23 @@
             ],
             "type": "object"
           },
+          "RunFollows": {
+            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "properties": {
+              "continues": {
+                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
+                "type": "boolean"
+              },
+              "run": {
+                "$ref": "#/$defs/RunId"
+              }
+            },
+            "required": [
+              "run",
+              "continues"
+            ],
+            "type": "object"
+          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
@@ -5136,17 +5200,6 @@
               "null"
             ]
           },
-          "corrects": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/RunId"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "A stopped run explicitly selected when starting this correction."
-          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -5171,6 +5224,17 @@
               "$ref": "#/$defs/FindingView"
             },
             "type": "array"
+          },
+          "follows": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunFollows"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The earlier run this one was started to follow, while it still exists."
           },
           "head_commit": {
             "type": "string"
@@ -6266,6 +6330,23 @@
             ],
             "type": "object"
           },
+          "RunFollows": {
+            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "properties": {
+              "continues": {
+                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
+                "type": "boolean"
+              },
+              "run": {
+                "$ref": "#/$defs/RunId"
+              }
+            },
+            "required": [
+              "run",
+              "continues"
+            ],
+            "type": "object"
+          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
@@ -6815,17 +6896,6 @@
               "null"
             ]
           },
-          "corrects": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/RunId"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "A stopped run explicitly selected when starting this correction."
-          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -6850,6 +6920,17 @@
               "$ref": "#/$defs/FindingView"
             },
             "type": "array"
+          },
+          "follows": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunFollows"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The earlier run this one was started to follow, while it still exists."
           },
           "head_commit": {
             "type": "string"
@@ -7959,6 +8040,23 @@
             ],
             "type": "object"
           },
+          "RunFollows": {
+            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "properties": {
+              "continues": {
+                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
+                "type": "boolean"
+              },
+              "run": {
+                "$ref": "#/$defs/RunId"
+              }
+            },
+            "required": [
+              "run",
+              "continues"
+            ],
+            "type": "object"
+          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
@@ -8098,17 +8196,6 @@
                   "null"
                 ]
               },
-              "corrects": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/RunId"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "A stopped run explicitly selected when starting this correction."
-              },
               "decisions": {
                 "items": {
                   "$ref": "#/$defs/DecisionSummaryView"
@@ -8133,6 +8220,17 @@
                   "$ref": "#/$defs/FindingView"
                 },
                 "type": "array"
+              },
+              "follows": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunFollows"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The earlier run this one was started to follow, while it still exists."
               },
               "head_commit": {
                 "type": "string"
@@ -9689,6 +9787,23 @@
             ],
             "type": "object"
           },
+          "RunFollows": {
+            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "properties": {
+              "continues": {
+                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
+                "type": "boolean"
+              },
+              "run": {
+                "$ref": "#/$defs/RunId"
+              }
+            },
+            "required": [
+              "run",
+              "continues"
+            ],
+            "type": "object"
+          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
@@ -10238,17 +10353,6 @@
               "null"
             ]
           },
-          "corrects": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/RunId"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "A stopped run explicitly selected when starting this correction."
-          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -10273,6 +10377,17 @@
               "$ref": "#/$defs/FindingView"
             },
             "type": "array"
+          },
+          "follows": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunFollows"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The earlier run this one was started to follow, while it still exists."
           },
           "head_commit": {
             "type": "string"
@@ -11422,6 +11537,23 @@
             ],
             "type": "object"
           },
+          "RunFollows": {
+            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "properties": {
+              "continues": {
+                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
+                "type": "boolean"
+              },
+              "run": {
+                "$ref": "#/$defs/RunId"
+              }
+            },
+            "required": [
+              "run",
+              "continues"
+            ],
+            "type": "object"
+          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
@@ -11971,17 +12103,6 @@
               "null"
             ]
           },
-          "corrects": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/RunId"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "A stopped run explicitly selected when starting this correction."
-          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -12006,6 +12127,17 @@
               "$ref": "#/$defs/FindingView"
             },
             "type": "array"
+          },
+          "follows": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunFollows"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The earlier run this one was started to follow, while it still exists."
           },
           "head_commit": {
             "type": "string"
@@ -13131,6 +13263,23 @@
             ],
             "type": "object"
           },
+          "RunFollows": {
+            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "properties": {
+              "continues": {
+                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
+                "type": "boolean"
+              },
+              "run": {
+                "$ref": "#/$defs/RunId"
+              }
+            },
+            "required": [
+              "run",
+              "continues"
+            ],
+            "type": "object"
+          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
@@ -13680,17 +13829,6 @@
               "null"
             ]
           },
-          "corrects": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/RunId"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "A stopped run explicitly selected when starting this correction."
-          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -13715,6 +13853,17 @@
               "$ref": "#/$defs/FindingView"
             },
             "type": "array"
+          },
+          "follows": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunFollows"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The earlier run this one was started to follow, while it still exists."
           },
           "head_commit": {
             "type": "string"
@@ -15083,6 +15232,23 @@
             ],
             "type": "object"
           },
+          "RunFollows": {
+            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "properties": {
+              "continues": {
+                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
+                "type": "boolean"
+              },
+              "run": {
+                "$ref": "#/$defs/RunId"
+              }
+            },
+            "required": [
+              "run",
+              "continues"
+            ],
+            "type": "object"
+          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
@@ -15222,17 +15388,6 @@
                   "null"
                 ]
               },
-              "corrects": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/RunId"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "A stopped run explicitly selected when starting this correction."
-              },
               "decisions": {
                 "items": {
                   "$ref": "#/$defs/DecisionSummaryView"
@@ -15257,6 +15412,17 @@
                   "$ref": "#/$defs/FindingView"
                 },
                 "type": "array"
+              },
+              "follows": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunFollows"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The earlier run this one was started to follow, while it still exists."
               },
               "head_commit": {
                 "type": "string"
@@ -16779,6 +16945,23 @@
             ],
             "type": "object"
           },
+          "RunFollows": {
+            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "properties": {
+              "continues": {
+                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
+                "type": "boolean"
+              },
+              "run": {
+                "$ref": "#/$defs/RunId"
+              }
+            },
+            "required": [
+              "run",
+              "continues"
+            ],
+            "type": "object"
+          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
@@ -17328,17 +17511,6 @@
               "null"
             ]
           },
-          "corrects": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/RunId"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "A stopped run explicitly selected when starting this correction."
-          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -17363,6 +17535,17 @@
               "$ref": "#/$defs/FindingView"
             },
             "type": "array"
+          },
+          "follows": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunFollows"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The earlier run this one was started to follow, while it still exists."
           },
           "head_commit": {
             "type": "string"
@@ -18310,19 +18493,23 @@
                 "type": "object"
               },
               {
-                "description": "The new run checks a correction to a stopped run in this project.",
+                "description": "The run follows an earlier one of its project and workflow: a correction of one that\nstopped, or the next request after one that finished.",
                 "properties": {
+                  "continues": {
+                    "type": "boolean"
+                  },
                   "kind": {
-                    "const": "run_correction_linked",
+                    "const": "run_follows",
                     "type": "string"
                   },
-                  "original": {
+                  "run": {
                     "$ref": "#/$defs/RunId"
                   }
                 },
                 "required": [
                   "kind",
-                  "original"
+                  "run",
+                  "continues"
                 ],
                 "type": "object"
               },
@@ -26101,10 +26288,10 @@
             "type": "object"
           },
           "RunFollows": {
-            "description": "The earlier run a run follows.",
+            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
             "properties": {
               "continues": {
-                "description": "The run starts from the commit the earlier one delivered, so it delivers both changes.",
+                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
                 "type": "boolean"
               },
               "run": {
@@ -32855,6 +33042,23 @@
             ],
             "type": "object"
           },
+          "RunFollows": {
+            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "properties": {
+              "continues": {
+                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
+                "type": "boolean"
+              },
+              "run": {
+                "$ref": "#/$defs/RunId"
+              }
+            },
+            "required": [
+              "run",
+              "continues"
+            ],
+            "type": "object"
+          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
@@ -32994,17 +33198,6 @@
                   "null"
                 ]
               },
-              "corrects": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/RunId"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "A stopped run explicitly selected when starting this correction."
-              },
               "decisions": {
                 "items": {
                   "$ref": "#/$defs/DecisionSummaryView"
@@ -33029,6 +33222,17 @@
                   "$ref": "#/$defs/FindingView"
                 },
                 "type": "array"
+              },
+              "follows": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunFollows"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The earlier run this one was started to follow, while it still exists."
               },
               "head_commit": {
                 "type": "string"
@@ -52913,19 +53117,23 @@
                 "type": "object"
               },
               {
-                "description": "The new run checks a correction to a stopped run in this project.",
+                "description": "The run follows an earlier one of its project and workflow: a correction of one that\nstopped, or the next request after one that finished.",
                 "properties": {
+                  "continues": {
+                    "type": "boolean"
+                  },
                   "kind": {
-                    "const": "run_correction_linked",
+                    "const": "run_follows",
                     "type": "string"
                   },
-                  "original": {
+                  "run": {
                     "$ref": "#/$defs/RunId"
                   }
                 },
                 "required": [
                   "kind",
-                  "original"
+                  "run",
+                  "continues"
                 ],
                 "type": "object"
               },
@@ -60485,6 +60693,23 @@
             ],
             "type": "object"
           },
+          "RunFollows": {
+            "description": "The earlier run a run follows, and where that leaves its start, as its event says. Not a call,\nwhose workflow is part of the run that calls it.",
+            "properties": {
+              "continues": {
+                "description": "Whether the run starts from the commit `run` delivered, so what it delivers holds both\nchanges. `false` starts from the project's base, or from one the request names.",
+                "type": "boolean"
+              },
+              "run": {
+                "$ref": "#/$defs/RunId"
+              }
+            },
+            "required": [
+              "run",
+              "continues"
+            ],
+            "type": "object"
+          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
@@ -60624,17 +60849,6 @@
                   "null"
                 ]
               },
-              "corrects": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/RunId"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "A stopped run explicitly selected when starting this correction."
-              },
               "decisions": {
                 "items": {
                   "$ref": "#/$defs/DecisionSummaryView"
@@ -60659,6 +60873,17 @@
                   "$ref": "#/$defs/FindingView"
                 },
                 "type": "array"
+              },
+              "follows": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunFollows"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The earlier run this one was started to follow, while it still exists."
               },
               "head_commit": {
                 "type": "string"

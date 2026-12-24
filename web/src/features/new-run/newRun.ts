@@ -17,6 +17,10 @@
 // A correction is the exception. The daemon starts one from any commit, the one that failed
 // included, so its start asks first and goes out on the answer. The press is kept meanwhile.
 //
+// A run that follows a finished one starts where the daemon says: from the change that run
+// delivered, or from the project's branch once that has it. The screen names the place only when a
+// report did, and a start names no commit, since naming one leaves the earlier change behind.
+//
 // A pick is held only where it differs from what the workflow or the project says, so no request
 // carries a default and applying the default stays the daemon's. What is painted is derived from
 // what is held and from the last report. An issue of that report is painted while the part of the
@@ -24,6 +28,7 @@
 // arrives.
 
 import type { ProjectChoice } from "../../components/projectChoices";
+import { shortRunId } from "../../lib/format";
 import {
   type EarlyAnswer,
   type EarlyDecision,
@@ -214,18 +219,33 @@ export interface RecentRun {
 /** What the screen starts. */
 type Subject =
   /** A run of the workflow picked, or of the first offered. */
-  { readonly kind: "draft"; picked: string | null } | Correction;
+  { readonly kind: "draft"; picked: string | null } | Followed;
 
-/** A run that corrects a stopped one. Its workflow is the stopped run's. */
-interface Correction {
-  readonly kind: "correction";
+/** The earlier run this one follows. Its workflow is the one the screen starts. */
+interface Followed {
+  readonly kind: "next";
   readonly run: string;
   readonly workflow: string;
-  readonly baseSha: string;
-  /** The repository the stopped run worked in, when its record says so. */
+  readonly left: Left;
+  /** The repository it worked in, when its record says so. */
   readonly repository: string | null;
   readonly idempotencyKey: string;
 }
+
+/** What an earlier run left to start from. */
+type Left =
+  /** It stopped, so the next one corrects it, from another commit than this one. */
+  | { readonly kind: "stopped"; readonly baseSha: string }
+  | {
+      readonly kind: "finished";
+      /** Where people find what it delivered: its branch, or the run when it names none. */
+      readonly change: string;
+      /**
+       * Whether a run that names no branch starts from that change. `null` while no report says,
+       * or when the last one found the change gone.
+       */
+      continues: boolean | null;
+    };
 
 /** What a person set for one workflow, never a default. */
 interface Setup {
@@ -271,7 +291,7 @@ const NOTHING: Reaction = { send: null, focus: null };
 
 /**
  * The state of one New run screen. The web keeps one per project and workspace, and a separate one
- * for each correction, so neither writes into the other.
+ * for each run it follows, so neither writes into the other.
  */
 export class NewRun {
   private project: ProjectView | null = null;
@@ -307,19 +327,27 @@ export class NewRun {
   }
 
   /**
-   * The screen that corrects `stopped`, starting from its request. Every start it sends carries
-   * `idempotencyKey`, so a retry cannot start two corrections.
+   * The screen that follows `earlier`: a correction of a run that stopped, which starts from its
+   * request, or the next request after one that finished. Every start it sends carries
+   * `idempotencyKey`, so a retry cannot start two runs.
    */
-  static correcting(target: Target, stopped: RunView, idempotencyKey: string): NewRun {
-    const correction: Correction = {
-      kind: "correction",
-      run: stopped.id,
-      workflow: stopped.workflow,
-      baseSha: stopped.base_sha,
-      repository: stopped.target?.repository_id ?? null,
+  static following(target: Target, earlier: RunView, idempotencyKey: string): NewRun {
+    const finished = earlier.status === "finished";
+    const followed: Followed = {
+      kind: "next",
+      run: earlier.id,
+      workflow: earlier.workflow,
+      left: finished
+        ? {
+            kind: "finished",
+            change: earlier.branch ?? `run ${shortRunId(earlier.id)}`,
+            continues: null,
+          }
+        : { kind: "stopped", baseSha: earlier.base_sha },
+      repository: earlier.target?.repository_id ?? null,
       idempotencyKey,
     };
-    return new NewRun(target, correction, (stopped.request ?? "").trim());
+    return new NewRun(target, followed, finished ? "" : (earlier.request ?? "").trim());
   }
 
   // What a person does.
@@ -387,7 +415,7 @@ export class NewRun {
         break;
       }
       case "start_from":
-        this.startsFrom = this.project?.base === action.branch ? null : action.branch;
+        this.startsFrom = this.startsUnaskedFrom() === action.branch ? null : action.branch;
         break;
       case "include_uncommitted":
         this.uncommitted = action.on;
@@ -504,9 +532,7 @@ export class NewRun {
         );
         break;
       case "repeat_commit":
-        if (this.subject.kind === "correction") {
-          this.startsFrom = this.subject.baseSha;
-        }
+        this.startsFrom = this.baseOfTheStoppedRun() ?? this.startsFrom;
         return this.sendStart();
       case "clear_models_and_decisions": {
         const setup = this.setupToChange();
@@ -548,7 +574,7 @@ export class NewRun {
       this.start = { kind: "unfilled", field: unfilled };
       return { send: this.ask(), focus: { kind: "field", field: unfilled } };
     }
-    if (this.correctsElsewhere()) {
+    if (this.followsElsewhere()) {
       const wayOut: WayOut = { at: "here", remedy: { kind: "check_again" } };
       return { send: this.ask(), focus: { kind: "way_out", wayOut } };
     }
@@ -560,15 +586,15 @@ export class NewRun {
       return { send: this.ask(), focus: null };
     }
     this.start = { kind: "in_flight", run };
-    const correction =
-      this.subject.kind === "correction"
-        ? { corrects: this.subject.run, idempotency_key: this.subject.idempotencyKey }
-        : {};
+    const earlier = this.followed();
+    const follows = earlier
+      ? { follows: earlier.run, idempotency_key: earlier.idempotencyKey }
+      : {};
     // The branch can move before the daemon has the start, so a correction names the commit it
     // checked.
     const base = this.stoppedCommit() === null ? run.base : this.lastAnswer()?.report.base_sha;
     return {
-      send: { kind: "start", params: { ...run, ...correction, base, return_after_commit: true } },
+      send: { kind: "start", params: { ...run, ...follows, base, return_after_commit: true } },
       focus: null,
     };
   }
@@ -621,6 +647,7 @@ export class NewRun {
     }
     const before = asked.again ? (this.answer?.report.issues ?? []) : [];
     const confirmed = before.filter((issue) => report.issues.some((other) => same(other, issue)));
+    this.learnWhereItStarts(asked.run, report);
     this.answer = { run: asked.run, report, confirmed };
     return this.start.kind === "asking" ? this.startOrStop(this.start.run) : NOTHING;
   }
@@ -681,6 +708,7 @@ export class NewRun {
     // A screen nobody is on takes it as unasked, so coming back asks again.
     const question = this.nextQuestion();
     this.asked = this.open ? { question, run, again: false } : null;
+    this.learnWhereItStarts(run, report);
     this.answer = { run, report, confirmed: [] };
     for (const issue of this.issues()) {
       const field = this.fieldNamed(issue);
@@ -705,7 +733,7 @@ export class NewRun {
 
   /** The name of the workflow the screen starts, or `null` while none is offered. */
   workflow(): string | null {
-    if (this.subject.kind === "correction") {
+    if (this.subject.kind === "next") {
       return this.subject.workflow;
     }
     const { picked } = this.subject;
@@ -716,8 +744,8 @@ export class NewRun {
   }
 
   /**
-   * Whether nobody said yet which workflows there are, so there is none to start. A correction
-   * knows its own.
+   * Whether nobody said yet which workflows there are, so there is none to start. A run that
+   * follows another knows its own.
    */
   awaitsWorkflows(): boolean {
     return this.subject.kind === "draft" && this.workflows === null;
@@ -765,7 +793,9 @@ export class NewRun {
   private question(run: RunRequest, again: boolean): Call {
     const question = this.nextQuestion();
     this.asked = { question, run, again };
-    return { kind: "preflight", question, params: { ...run, mode: "readiness" } };
+    const earlier = this.followed();
+    const follows = earlier ? { follows: earlier.run } : {};
+    return { kind: "preflight", question, params: { ...run, ...follows, mode: "readiness" } };
   }
 
   private nextQuestion(): Question {
@@ -924,9 +954,49 @@ export class NewRun {
     return input && fieldOf(input);
   }
 
+  private followed(): Followed | null {
+    return this.subject.kind === "next" ? this.subject : null;
+  }
+
+  /**
+   * Keeps what `report` says of where a run that follows a finished one starts, when `run`, the
+   * request it judged, left that to the daemon.
+   */
+  private learnWhereItStarts(run: RunRequest, report: PreflightReport): void {
+    const left = this.followed()?.left;
+    if (left?.kind === "finished" && run.base == null) {
+      left.continues = report.follows?.continues ?? null;
+    }
+  }
+
+  /**
+   * Where people find the change of the finished run, unless the project's branch has it. One that
+   * is gone counts, so a person can leave it for a branch.
+   */
+  private changeToStartFrom(): string | null {
+    const left = this.followed()?.left;
+    return left?.kind === "finished" && left.continues !== false ? left.change : null;
+  }
+
+  /** Where a request that names no branch starts, or `null` while no report says it. */
+  private startsUnaskedFrom(): string | null {
+    const change = this.changeToStartFrom();
+    if (change !== null) {
+      return this.lastAnswer() && change;
+    }
+    return this.project?.base ?? null;
+  }
+
+  /** The commit the stopped run this one corrects started from. */
+  private baseOfTheStoppedRun(): string | null {
+    const left = this.followed()?.left;
+    return left?.kind === "stopped" ? left.baseSha : null;
+  }
+
   /** Whether the person chose to start from the commit the stopped run started from. */
   private repeatsTheCommit(): boolean {
-    return this.subject.kind === "correction" && this.startsFrom === this.subject.baseSha;
+    const stopped = this.baseOfTheStoppedRun();
+    return stopped !== null && this.startsFrom === stopped;
   }
 
   /**
@@ -934,9 +1004,7 @@ export class NewRun {
    * repeat it or brings what no commit has.
    */
   private stoppedCommit(): string | null {
-    const { subject } = this;
-    const leaves = subject.kind === "correction" && !this.repeatsTheCommit() && !this.uncommitted;
-    return leaves ? subject.baseSha : null;
+    return this.repeatsTheCommit() || this.uncommitted ? null : this.baseOfTheStoppedRun();
   }
 
   private startsFromTheStoppedCommit(): boolean {
@@ -960,15 +1028,13 @@ export class NewRun {
   }
 
   /**
-   * Whether the project holds another repository than the one the stopped run worked in: its name
-   * can be registered for a different one meanwhile. The daemon refuses that correction.
+   * Whether the project holds another repository than the one the earlier run worked in: its name
+   * can be registered for a different one meanwhile. The daemon refuses that start.
    */
-  private correctsElsewhere(): boolean {
-    if (this.subject.kind !== "correction" || this.subject.repository === null) {
-      return false;
-    }
+  private followsElsewhere(): boolean {
+    const earlier = this.followed()?.repository ?? null;
     const target = this.report()?.target;
-    return target != null && target.repository_id !== this.subject.repository;
+    return earlier !== null && target != null && target.repository_id !== earlier;
   }
 
   // The steps and their models.
@@ -1065,19 +1131,38 @@ export class NewRun {
   // What it says.
 
   title(): Title {
-    const correction = this.subject.kind === "correction";
     const picked = this.repeatsTheCommit() ? "the same commit" : this.startsFrom;
-    const from = this.project && (picked ?? this.project.base);
+    const from = this.project && (picked ?? this.startsUnaskedFrom());
     return {
-      lead: correction ? "Run a correction" : "New run",
+      ...this.leadAndNote(),
       project: this.project
         ? projectLabel(this.project.name, this.project.path)
         : this.target.project,
       from: from && `${from}${this.uncommitted ? " + uncommitted" : ""}`,
       fromChanged: this.startsFrom !== null || this.uncommitted,
-      note: correction
-        ? "Commit the correction before starting. The stopped run stays as it is."
-        : null,
+    };
+  }
+
+  private leadAndNote(): Pick<Title, "lead" | "note"> {
+    const left = this.followed()?.left;
+    if (!left) {
+      return { lead: "New run", note: null };
+    }
+    if (left.kind === "stopped") {
+      return {
+        lead: "Run a correction",
+        note: "Commit the correction before starting. The stopped run stays as it is.",
+      };
+    }
+    const lead = "Follow-up run";
+    if (this.startsFrom !== null || left.continues === null) {
+      return { lead, note: "The finished run stays as it is." };
+    }
+    return {
+      lead,
+      note: left.continues
+        ? "Starts from the change of the finished run and delivers it as well."
+        : "Your project's branch has everything the finished run delivered.",
     };
   }
 
@@ -1330,9 +1415,10 @@ export class NewRun {
     if (stoppedProvider) {
       offerHere({ kind: "check_again" });
     }
-    if (this.correctsElsewhere()) {
+    if (this.followsElsewhere()) {
+      const ended = this.baseOfTheStoppedRun() === null ? "finished" : "stopped";
       say(
-        "This project is not the repository of the stopped run.",
+        `This project is not the repository of the ${ended} run.`,
         "Register that repository again, then check again.",
       );
       offerHere({ kind: "check_again" });
@@ -1390,7 +1476,7 @@ export class NewRun {
   recentRuns(): ReadonlyArray<RecentRun> {
     const written = [TEXT, ...this.ownInputs(true).map(fieldOf)];
     if (
-      this.subject.kind === "correction" ||
+      this.followed() !== null ||
       this.isStarting() ||
       written.some((field) => this.held(field) !== null)
     ) {
@@ -1620,22 +1706,19 @@ export class NewRun {
     if (!project) {
       return null;
     }
-    const checkedOut = project.checked_out ?? project.base;
-    const rows: { branch: string; note: BranchRow["note"] }[] = [
-      { branch: project.base, note: "Project default" },
-    ];
-    if (checkedOut !== project.base) {
-      rows.push({ branch: checkedOut, note: "Checked out" });
-    }
-    for (const branch of project.branches) {
-      if (branch !== project.base && branch !== checkedOut) {
-        rows.push({ branch, note: null });
-      }
-    }
-    const from = this.startsFrom ?? project.base;
+    // The first note of a branch is the one it is listed with.
+    const notes = new Map<string, BranchRow["note"]>();
+    const list = (branch: string | null | undefined, note: BranchRow["note"]) => {
+      if (branch != null && !notes.has(branch)) notes.set(branch, note);
+    };
+    list(this.changeToStartFrom(), "Finished run");
+    list(project.base, "Project default");
+    list(project.checked_out, "Checked out");
+    for (const branch of project.branches) list(branch, null);
+    const from = this.startsFrom ?? this.startsUnaskedFrom();
     const files = counted(project.uncommitted_files, "file", "files");
     return {
-      branches: rows.map((row) => ({ ...row, picked: row.branch === from })),
+      branches: [...notes].map(([branch, note]) => ({ branch, note, picked: branch === from })),
       uncommitted:
         project.uncommitted_files > 0 || this.uncommitted
           ? {
@@ -1850,7 +1933,7 @@ export interface StartFromPicker {
 
 export interface BranchRow {
   readonly branch: string;
-  readonly note: "Project default" | "Checked out" | null;
+  readonly note: "Finished run" | "Project default" | "Checked out" | null;
   readonly picked: boolean;
 }
 

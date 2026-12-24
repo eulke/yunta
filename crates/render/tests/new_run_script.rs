@@ -202,7 +202,7 @@ impl<'a> Screen<'a> {
             Step::StartSent(sent) => match self.sent.pop_front() {
                 Some(Call::Start(params)) => {
                     same(
-                        &(params.return_after_commit, &params.corrects),
+                        &(params.return_after_commit, &params.follows),
                         &(true, &None),
                     )?;
                     self.same_request(&params.run, sent)

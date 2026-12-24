@@ -69,6 +69,30 @@ pub enum RunOutcome {
     NoChanges,
 }
 
+/// The earlier run a run follows, and where that leaves its start, as its event says. Not a call,
+/// whose workflow is part of the run that calls it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunFollows {
+    pub run: RunId,
+    /// Whether the run starts from the commit `run` delivered, so what it delivers holds both
+    /// changes. `false` starts from the project's base, or from one the request names.
+    pub continues: bool,
+}
+
+/// What the gate that shows a run's changes and its pull request say of a run that started from
+/// the change of another, by its log: the gate's diff is against that change and leaves it out,
+/// and what a person approves there delivers both.
+#[must_use]
+pub fn included_change(events: &[Event]) -> Option<String> {
+    events.iter().find_map(|event| match &event.body {
+        EventBody::RunFollows {
+            run,
+            continues: true,
+        } => Some(format!("Includes the change of {}", run.short_id())),
+        _ => None,
+    })
+}
+
 /// Who initiated an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -893,9 +917,11 @@ pub enum EventBody {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         remote_caller: bool,
     },
-    /// The new run checks a correction to a stopped run in this project.
-    RunCorrectionLinked {
-        original: RunId,
+    /// The run follows an earlier one of its project and workflow: a correction of one that
+    /// stopped, or the next request after one that finished.
+    RunFollows {
+        run: RunId,
+        continues: bool,
     },
     RunStopped {
         reason: StopReason,
@@ -1391,7 +1417,7 @@ impl EventBody {
     pub fn kind_name(&self) -> &str {
         match self {
             Self::RunCreated { .. } => "run_created",
-            Self::RunCorrectionLinked { .. } => "run_correction_linked",
+            Self::RunFollows { .. } => "run_follows",
             Self::RunStopped { .. } => "run_stopped",
             Self::RunResumed { .. } => "run_resumed",
             Self::RunFinished { .. } => "run_finished",

@@ -2253,6 +2253,9 @@ fn render_receipt_markdown(
     events: &[Event],
 ) -> String {
     let mut out = String::new();
+    if let Some(includes) = yunta_domain::event::included_change(events) {
+        out.push_str(&format!("{includes}.\n\n"));
+    }
     if !receipt.pending_usage.is_empty() {
         out.push_str("### Unsettled provider usage\n\n");
         for (start, pending) in &receipt.pending_usage {

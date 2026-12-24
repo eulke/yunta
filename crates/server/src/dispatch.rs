@@ -44,6 +44,7 @@ use yunta_domain::cluster::{LeaderRole, WorkerControlSignal};
 use yunta_domain::event::{Actor, ActorKind, EventBody, RunStatus, Surface};
 use yunta_domain::id::{DecisionId, RunId, RunRef};
 use yunta_engine::engine::Admission;
+use yunta_engine::follow::FollowedRun;
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -1903,9 +1904,11 @@ impl Dispatcher {
         params: &mut Value,
         auth: &AuthContext,
     ) -> Result<(), ProtocolError> {
-        if !Self::method_accepts_run_ref(method) {
-            return Ok(());
-        }
+        let field = match method {
+            "run.start" | "run.preflight" => "follows",
+            _ if Self::method_accepts_run_ref(method) => "run_id",
+            _ => return Ok(()),
+        };
         let Some(obj) = params.as_object_mut() else {
             return Ok(());
         };
@@ -1924,7 +1927,7 @@ impl Dispatcher {
                 self.engine.resolve_run_ref(&run_ref)
             }
         };
-        if let Some(val) = obj.get_mut("run_id") {
+        if let Some(val) = obj.get_mut(field) {
             if let Some(raw) = val.as_str() {
                 let resolved = resolve_one(raw)?;
                 *val = Value::String(resolved.as_str().to_string());
@@ -2642,8 +2645,24 @@ impl Dispatcher {
                 )?;
                 catalog.check_launch(auth, &project_id, &mut p.run)?;
                 p.run.project = Some(project_id.clone());
+                self.check_followed_run(p.follows.as_ref(), &project_id)?;
+                let followed = match &p.follows {
+                    Some(earlier) => Some(
+                        target_engine
+                            .followed_run(earlier, &p.run, &project_id)
+                            .await?,
+                    ),
+                    None => None,
+                };
                 let report = self
-                    .preflight_report(&project_id, &target_engine, &p.run, p.mode, auth)
+                    .preflight_report(
+                        &project_id,
+                        &target_engine,
+                        &p.run,
+                        followed.as_ref(),
+                        p.mode,
+                        auth,
+                    )
                     .await?;
                 to_val(report)
             }
@@ -2658,19 +2677,15 @@ impl Dispatcher {
                 )?;
                 catalog.check_launch(auth, &project_id, &mut p.run)?;
                 p.run.project = Some(project_id.clone());
-                if let Some(original) = &p.corrects {
-                    // A mismatched source must reveal neither its project nor its existence.
-                    if !self.run_belongs_to_project(original, &project_id) {
-                        return Err(ProtocolError::not_found("run", original.as_str()));
-                    }
-                }
+                self.check_followed_run(p.follows.as_ref(), &project_id)?;
                 let reserved = self.reserve_workspace_run(&catalog, &actor.id, &mut p)?;
-                let launch_report = async {
+                let launch_report = async |followed: Option<FollowedRun>| {
                     let report = self
                         .preflight_report(
                             &project_id,
                             &target_engine,
                             &p.run,
+                            followed.as_ref(),
                             PreflightMode::Launch,
                             auth,
                         )
@@ -7380,11 +7395,19 @@ impl Dispatcher {
         project_id: &str,
         engine: &yunta_engine::engine::Engine,
         req: &RunRequest,
+        followed: Option<&FollowedRun>,
         mode: PreflightMode,
         auth: &AuthContext,
     ) -> Result<PreflightReport, ProtocolError> {
         let yunta_engine::engine::CheckedPreflight { mut report, config } = engine
-            .preflight_dialing_gateways(req, mode, !auth.remote, auth.remote, Some(project_id))
+            .preflight_dialing_gateways(
+                req,
+                followed,
+                mode,
+                !auth.remote,
+                auth.remote,
+                Some(project_id),
+            )
             .await?;
         let Some(cfg) = config else {
             return Ok(report);
@@ -8839,6 +8862,21 @@ self.engine.person_root(),
 
     fn run_belongs_to_project(&self, run_id: &RunId, scoped: &str) -> bool {
         self.resolve_run_spend_project(run_id).as_deref() == Some(scoped)
+    }
+
+    /// Refuses a start that follows a run of another project as if that run did not exist: the
+    /// answer reveals neither its project nor its existence.
+    fn check_followed_run(
+        &self,
+        follows: Option<&RunId>,
+        project_id: &str,
+    ) -> Result<(), ProtocolError> {
+        match follows {
+            Some(earlier) if !self.run_belongs_to_project(earlier, project_id) => {
+                Err(ProtocolError::not_found("run", earlier.as_str()))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn show_decision_permissions(
@@ -10365,7 +10403,7 @@ mod run_change_tests {
             tasks: Vec::new(),
             decisions: if gate_open { vec![gate] } else { Vec::new() },
             failures: Vec::new(),
-            corrects: None,
+            follows: None,
             findings: Vec::new(),
             sessions: Vec::new(),
             usage: UsageView::default(),

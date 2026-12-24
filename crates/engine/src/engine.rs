@@ -17,7 +17,7 @@ use yunta_domain::config::{
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{
     Actor, CapKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event, EventBody,
-    RunStatus, StopReason,
+    RunFollows, RunStatus, StopReason,
 };
 use yunta_domain::fold::{fold, ActiveCallFrame, RunState};
 use yunta_domain::grant::GrantProposal;
@@ -87,6 +87,7 @@ use crate::exec_loop::{
     default_provider_factory, next_temp_nonce, EngineRuntimeHandle, LiveSessionHandle,
     ProviderFactory, RunEventSink, VoiceSink, DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
 };
+use crate::follow::{self, FollowedRun, NoStartPoint};
 use crate::knowledge::KnowledgeRegistry;
 use crate::launch_check::LoopbackGateway;
 use crate::merge_queue::QueueJudgment;
@@ -1669,7 +1670,7 @@ type ActiveLeaseMap = Arc<Mutex<BTreeMap<(RunId, LeaseId), (TreeLease, bool)>>>;
 enum RunOrigin {
     Requested {
         reserved: Option<RunId>,
-        corrects: Option<RunId>,
+        follows: Option<RunId>,
     },
     MergeRepair(String),
 }
@@ -3901,16 +3902,13 @@ impl Engine {
     /// Resolves the effective base commit SHA, preferring explicit `requested`, then configured
     /// `config.project_base`, and falling back to `HEAD` when the default `"main"` branch name
     /// is absent in the repository.
-    fn resolve_effective_base_sha(
+    pub(crate) fn resolve_effective_base_sha(
         &self,
         requested: Option<&str>,
         cfg: &Config,
     ) -> Result<String, WorkspaceError> {
-        let base = requested
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.default_base(cfg));
-        self.workspace.resolve_base(Some(base))
+        self.workspace
+            .resolve_base(Some(requested.unwrap_or_else(|| self.default_base(cfg))))
     }
 
     /// The git ref a run starts from when its request names none: the project's base, or `HEAD`
@@ -6552,25 +6550,27 @@ impl Engine {
         allow_person: bool,
         is_remote: bool,
     ) -> Result<PreflightReport, ProtocolError> {
-        self.preflight_report(req, mode, allow_person, is_remote, None)
+        self.preflight_report(req, None, mode, allow_person, is_remote, None)
             .map(|(report, _)| report)
     }
 
-    /// [`Self::preflight_for_caller_with_mode`] for a start in the spend project `project_key`,
-    /// then the gateway step: each declared loopback gateway a session of the run would dial is
-    /// dialed, and a gateway URL a host source prints is read and checked, as a launch reads and
-    /// checks it. What it finds is an issue of the start, and blocks the choices it would stop
-    /// too. Skipped while the configuration itself does not load, which the report says already.
+    /// [`Self::preflight_for_caller_with_mode`] for a start in the spend project `project_key`
+    /// that follows `followed`, then the gateway step: each declared loopback gateway a session of
+    /// the run would dial is dialed, and a gateway URL a host source prints is read and checked,
+    /// as a launch reads and checks it. What it finds is an issue of the start, and blocks the
+    /// choices it would stop too. Skipped while the configuration itself does not load, which the
+    /// report says already.
     pub async fn preflight_dialing_gateways(
         &self,
         req: &RunRequest,
+        followed: Option<&FollowedRun>,
         mode: PreflightMode,
         allow_person: bool,
         is_remote: bool,
         project_key: Option<&str>,
     ) -> Result<CheckedPreflight, ProtocolError> {
         let (mut report, launches) =
-            self.preflight_report(req, mode, allow_person, is_remote, project_key)?;
+            self.preflight_report(req, followed, mode, allow_person, is_remote, project_key)?;
         let Some(launches) = launches else {
             return Ok(CheckedPreflight {
                 report,
@@ -6636,6 +6636,7 @@ impl Engine {
     fn preflight_report(
         &self,
         req: &RunRequest,
+        followed: Option<&FollowedRun>,
         mode: PreflightMode,
         allow_person: bool,
         is_remote: bool,
@@ -7379,15 +7380,16 @@ impl Engine {
             }
         }
 
-        let base_sha = match self.resolve_effective_base_sha(req.base.as_deref(), &cfg) {
-            Ok(sha) => Some(sha),
+        let start = match self.start_point(req.base.as_deref(), followed, &cfg) {
+            Ok(start) => Some(start),
             Err(err) => {
-                let (message, fix) = match err {
-                    WorkspaceError::UnknownRevision(_) => (
+                let (message, fix) = match &err {
+                    NoStartPoint::ChangeGone => (err.to_string(), NoStartPoint::CHANGE_GONE_FIX),
+                    NoStartPoint::Base(WorkspaceError::UnknownRevision(_)) => (
                         err.to_string(),
                         "start from a branch, tag or commit that exists (on the command line, `--base <ref>`)",
                     ),
-                    _ => (
+                    NoStartPoint::Base(_) => (
                         format!("cannot resolve base ref: {err}"),
                         "pass an existing git ref via `--base <ref>` or create an initial commit",
                     ),
@@ -7401,6 +7403,8 @@ impl Engine {
                 None
             }
         };
+        let (base_sha, follows) =
+            start.map_or((None, None), |start| (Some(start.base_sha), start.follows));
 
         let active_running = self.count_active_running_runs()?;
         if active_running >= usize::try_from(cfg.run.limits.parallel_runs).unwrap_or(usize::MAX) {
@@ -7427,6 +7431,7 @@ impl Engine {
             target,
             workflow: req.workflow.clone(),
             base_sha,
+            follows,
             warnings,
             issues,
             project_initialized,
@@ -7485,7 +7490,7 @@ impl Engine {
             allow_person,
             RunOrigin::Requested {
                 reserved: Some(reserved_run_id),
-                corrects: None,
+                follows: None,
             },
         )
         .await
@@ -7522,7 +7527,7 @@ impl Engine {
             allow_person,
             RunOrigin::Requested {
                 reserved,
-                corrects: None,
+                follows: None,
             },
         )
         .await
@@ -7531,16 +7536,20 @@ impl Engine {
     /// Admits the run `params` asks for as [`Self::start_run_for_project_scoped`] does, and drives
     /// nothing: a start a caller requests, which `launch_report` refuses when it fails. The
     /// report is asked only once no run holds the request's idempotency key or reserved run id,
-    /// so a retried start gets its run back whatever the report would say now.
-    pub async fn admit_run_for_project_scoped(
+    /// so a retried start gets its run back whatever the report would say now. It is given the
+    /// run the start follows, so both judge what one read of the forge said.
+    pub async fn admit_run_for_project_scoped<Report>(
         &self,
         params: &RunStartParams,
         project_key: Option<&str>,
         actor: Actor,
         allow_person: bool,
         reserved: Option<RunId>,
-        launch_report: impl Future<Output = Result<(), ProtocolError>>,
-    ) -> Result<Admission, ProtocolError> {
+        launch_report: impl FnOnce(Option<FollowedRun>) -> Report,
+    ) -> Result<Admission, ProtocolError>
+    where
+        Report: Future<Output = Result<(), ProtocolError>>,
+    {
         refuse_reserved_names(&params.run)?;
         self.admit_run(
             &params.run,
@@ -7549,7 +7558,7 @@ impl Engine {
             allow_person,
             RunOrigin::Requested {
                 reserved,
-                corrects: params.corrects.clone(),
+                follows: params.follows.clone(),
             },
             launch_report,
         )
@@ -7665,7 +7674,7 @@ impl Engine {
                 actor.clone(),
                 allow_person,
                 origin,
-                std::future::ready(Ok(())),
+                |_| std::future::ready(Ok(())),
             )
             .await?;
         match admission {
@@ -7691,17 +7700,20 @@ impl Engine {
     /// (schedules, work-item ingestion, merge-queue repair), which no report refuses: what these
     /// checks let through, such as a provider that cannot launch, the run's first session says
     /// in a decision.
-    async fn admit_run(
+    async fn admit_run<Report>(
         &self,
         req: &RunRequest,
         project_key: Option<&str>,
         actor: Actor,
         allow_person: bool,
         origin: RunOrigin,
-        launch_report: impl Future<Output = Result<(), ProtocolError>>,
-    ) -> Result<Admission, ProtocolError> {
-        let (merge_repair_item_id, reserved_run_id, corrects) = match origin {
-            RunOrigin::Requested { reserved, corrects } => (None, reserved, corrects),
+        launch_report: impl FnOnce(Option<FollowedRun>) -> Report,
+    ) -> Result<Admission, ProtocolError>
+    where
+        Report: Future<Output = Result<(), ProtocolError>>,
+    {
+        let (merge_repair_item_id, reserved_run_id, follows) = match origin {
+            RunOrigin::Requested { reserved, follows } => (None, reserved, follows),
             RunOrigin::MergeRepair(item) => (Some(item), None, None),
         };
         let spend_project = project_key
@@ -7747,38 +7759,19 @@ impl Engine {
         });
         if let Some(existing) = keyed {
             let existing = self.get_run(&existing)?;
-            if existing.corrects != corrects {
+            if existing.follows.as_ref().map(|follows| &follows.run) != follows.as_ref() {
                 return Err(ProtocolError::invalid(
-                    "correction_source",
+                    follow::RULE,
                     "This request key belongs to a different run. Use a fresh key.",
                 ));
             }
             return Ok(Admission::AlreadyStarted(Box::new(existing)));
         }
-        let correction_target = if let Some(original) = &corrects {
-            let previous = self.get_run(original)?;
-            if previous.project.as_deref() != Some(spend_project) {
-                return Err(ProtocolError::not_found("run", original.as_str()));
-            }
-            if previous.status != RunStatus::Stopped || previous.workflow != req.workflow {
-                return Err(ProtocolError::invalid(
-                    "correction_source",
-                    "Choose a stopped run of this workflow.",
-                ));
-            }
-            if let Some(workspace) = previous.target.as_ref().and_then(|t| t.workspace.as_ref()) {
-                if req.workspace.as_ref() != Some(workspace) {
-                    return Err(ProtocolError::invalid(
-                        "correction_source",
-                        "Select the workspace of the stopped run.",
-                    ));
-                }
-            }
-            previous.target
-        } else {
-            None
+        let followed = match &follows {
+            Some(earlier) => Some(self.followed_run(earlier, req, spend_project).await?),
+            None => None,
         };
-        launch_report.await?;
+        launch_report(followed.clone()).await?;
 
         let StartConfig {
             report: cfg_report,
@@ -7845,12 +7838,8 @@ impl Engine {
             &reachable,
             level,
         );
-        if correction_target.is_some_and(|previous| previous.repository_id != target.repository_id)
-        {
-            return Err(ProtocolError::invalid(
-                "correction_source",
-                "This project now points to a different repository. Start a separate run.",
-            ));
+        if let Some(followed) = &followed {
+            followed.check_repository(&target.repository_id)?;
         }
         let checked = self.workflow_as_started(
             wf,
@@ -7864,11 +7853,23 @@ impl Engine {
         )?;
         let frozen_effective_level = level.map(AdoptionLevel::as_u8);
 
-        let base_raw = match self.resolve_effective_base_sha(req.base.as_deref(), &cfg) {
-            Ok(sha) => sha,
-            Err(err @ WorkspaceError::UnbornRepository(_)) => return Err(ws_err(err)),
-            Err(_) => "0000000000000000000000000000000000000000".to_string(),
-        };
+        let (base_raw, follows) =
+            match self.start_point(req.base.as_deref(), followed.as_ref(), &cfg) {
+                Ok(start) => (start.base_sha, start.follows),
+                Err(NoStartPoint::Base(err @ WorkspaceError::UnbornRepository(_))) => {
+                    return Err(ws_err(err));
+                }
+                Err(err @ NoStartPoint::ChangeGone) => {
+                    return Err(ProtocolError::invalid(
+                        follow::RULE,
+                        format!("{err} {}", NoStartPoint::CHANGE_GONE_FIX),
+                    ));
+                }
+                Err(NoStartPoint::Base(_)) => (
+                    "0000000000000000000000000000000000000000".to_string(),
+                    followed.as_ref().map(|followed| followed.link(false)),
+                ),
+            };
 
         let run_id = reserved_run_id
             .clone()
@@ -7960,8 +7961,8 @@ impl Engine {
                 ))
             } else {
                 let mut batch = vec![(created.actor.clone(), created.body)];
-                if let Some(original) = corrects {
-                    batch.push((created.actor, EventBody::RunCorrectionLinked { original }));
+                if let Some(RunFollows { run, continues }) = follows {
+                    batch.push((created.actor, EventBody::RunFollows { run, continues }));
                 }
                 self.store
                     .append_admitted_batch(&run_id, created.at, batch, cfg.run.limits.parallel_runs)
@@ -12482,14 +12483,14 @@ impl Engine {
             });
         let mut view =
             project_run_view(run_id, &events, wf, req, &|digest| self.recent_blob(digest));
-        if let Some(original) = &view.corrects {
+        if let Some(follows) = &view.follows {
             if self
                 .store_arc()
-                .get_run_status(original.as_str())
+                .get_run_status(follows.run.as_str())
                 .map_err(store_err)?
                 .is_none()
             {
-                view.corrects = None;
+                view.follows = None;
             }
         }
         if let Some(checked) = checked.as_ref() {
@@ -15067,21 +15068,19 @@ impl Engine {
             }
         };
         if !self.forge.uses_synthetic_sync_shas() {
-            if let Err(err) = git.run(
-                &self.project_root,
-                &["merge-base", "--is-ancestor", &target_commit, &commit_sha],
-            ) {
-                if !matches!(err, WorkspaceError::GitFailed { code: Some(1), .. }) {
+            match git.is_ancestor(&self.project_root, &target_commit, &commit_sha) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return QueueJudgment::Failed(format!(
+                        "synced PR commit `{commit_sha}` does not incorporate target branch `{}` commit `{target_commit}`",
+                        item.target_branch
+                    ));
+                }
+                Err(err) => {
                     return QueueJudgment::Unavailable(format!(
                         "cannot check target ancestry: {err}"
                     ));
                 }
-                return QueueJudgment::Failed(
-                        format!(
-                            "synced PR commit `{commit_sha}` does not incorporate target branch `{}` commit `{target_commit}`",
-                            item.target_branch
-                        ),
-                    );
             }
         }
 
@@ -23789,7 +23788,7 @@ nodes:
             actor.clone(),
             true,
             Some(reserved.clone()),
-            async move {
+            |_| async move {
                 first_entered_flag.store(true, Ordering::SeqCst);
                 release_rx.await.unwrap()
             },
@@ -23800,7 +23799,7 @@ nodes:
             actor.clone(),
             true,
             Some(reserved.clone()),
-            async move {
+            |_| async move {
                 second_checked_flag.store(true, Ordering::SeqCst);
                 Err(ProtocolError::refused(
                     "launch_report_conflict",
@@ -23845,10 +23844,12 @@ nodes:
                 actor,
                 true,
                 None,
-                std::future::ready(Err(ProtocolError::refused(
-                    "ordinary_key_checked",
-                    "reserved admission must not populate ordinary idempotency keys",
-                ))),
+                |_| {
+                    std::future::ready(Err(ProtocolError::refused(
+                        "ordinary_key_checked",
+                        "reserved admission must not populate ordinary idempotency keys",
+                    )))
+                },
             )
             .await
             .unwrap_err();

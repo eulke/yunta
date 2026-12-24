@@ -1,8 +1,9 @@
 //! What the script every screen runs leaves out: the words of each pill at its limits, of each
-//! notice and of the pickers, a correction, the recent runs, and answers that arrive out of
-//! step. The project, models and workflows are the script's, changed where a test says so.
+//! notice and of the pickers, a run that follows another, the recent runs, and answers that
+//! arrive out of step. The project, models and workflows are the script's, changed where a test says so.
 
 use yunta_domain::config::LoadsPolicy;
+use yunta_domain::event::RunFollows;
 use yunta_protocol::views::{LaunchIssueView, RouteStopKind, RunTargetView};
 use yunta_testkit::new_run::{NewRunScript, ScriptWorkflow, Verdict};
 
@@ -81,6 +82,17 @@ impl Screen {
     fn report_at(&mut self, base: &str) {
         self.answer(Verdict::default(), |report| {
             report.base_sha = Some(base.into())
+        });
+    }
+
+    /// Answers the last question of a run that follows [`finished_run`]: whether it would start
+    /// from the change of that run.
+    fn says_it_continues(&mut self, continues: bool) {
+        self.answer(Verdict::default(), |report| {
+            report.follows = Some(RunFollows {
+                run: finished_run().id,
+                continues,
+            });
         });
     }
 
@@ -233,7 +245,10 @@ fn pair(lead: &str, text: &str) -> (String, String) {
 fn stopped_run() -> RunView {
     let runs = script().recent_runs;
     let mut asked = runs.into_iter().filter(|run| run.workflow == "tidy");
-    asked.next().expect("the script has a run of tidy")
+    RunView {
+        status: RunStatus::Stopped,
+        ..asked.next().expect("the script has a run of tidy")
+    }
 }
 
 fn correction() -> Screen {
@@ -242,7 +257,7 @@ fn correction() -> Screen {
         project: Some(script.project.name.clone()),
         workspace: None,
     };
-    let model = NewRun::correcting(target, &stopped_run(), "one-correction".into());
+    let model = NewRun::following(target, &stopped_run(), "one-correction".into());
     Screen::of(script, model)
 }
 
@@ -1557,8 +1572,137 @@ fn a_correction_of_the_same_commit_starts_only_when_the_person_repeats_it() {
     screen.act(Action::Take(Remedy::RepeatCommit));
     assert_eq!(screen.model.notice(), None);
     let start = screen.start.expect("repeating it is starting it");
-    assert_eq!(start.corrects, Some(stopped_run().id));
+    assert_eq!(start.follows, Some(stopped_run().id));
     assert_eq!(start.run.idempotency_key.as_deref(), Some("one-correction"));
+}
+
+fn finished_run() -> RunView {
+    RunView {
+        status: RunStatus::Finished,
+        branch: Some("yunta/round-refunds".into()),
+        ..stopped_run()
+    }
+}
+
+/// The screen that follows [`finished_run`], where the daemon starts a run that names no branch
+/// from the change of that run while it `continues` it.
+fn follow_up(continues: bool) -> Screen {
+    let script = script();
+    let target = Target {
+        project: Some(script.project.name.clone()),
+        workspace: None,
+    };
+    let model = NewRun::following(target, &finished_run(), "one-follow-up".into());
+    let mut screen = Screen::of(script, model);
+    screen.says_it_continues(continues);
+    screen
+}
+
+/// A finished run is followed by the next request, so its own is not written again, and its
+/// commit needs no fix: the start goes out at once. It names no commit, because the daemon starts
+/// a run that names one without the earlier change.
+/// Reached by: `crates/engine/src/follow.rs`
+#[test]
+fn a_run_that_follows_a_finished_one_starts_where_the_daemon_says() {
+    let mut screen = follow_up(true);
+    let title = screen.model.title();
+    assert_eq!(
+        (title.to_string().as_str(), title.from_changed, title.note),
+        (
+            "Follow-up run in payments-api from yunta/round-refunds",
+            false,
+            Some("Starts from the change of the finished run and delivers it as well."),
+        )
+    );
+    assert_eq!(screen.model.notice(), None);
+    screen.act(Action::Type {
+        field: Field::Text,
+        text: "Round credits too".into(),
+    });
+    screen.act(Action::Start);
+    let start = screen.start.take().expect("the start is sent");
+    assert_eq!(start.follows, Some(finished_run().id));
+    assert_eq!(start.run.base, None);
+    assert_eq!(start.run.request.as_deref(), Some("Round credits too"));
+    assert_eq!(start.run.idempotency_key.as_deref(), Some("one-follow-up"));
+}
+
+/// Once the project's branch has the change of the finished run, the title names that branch, and
+/// the picker does not offer the other one.
+#[test]
+fn a_run_that_follows_a_merged_change_starts_from_the_project_branch() {
+    let screen = follow_up(false);
+    let title = screen.model.title();
+    assert_eq!(
+        (title.to_string().as_str(), title.note),
+        (
+            "Follow-up run in payments-api from main",
+            Some("Your project's branch has everything the finished run delivered."),
+        )
+    );
+    let picker = screen
+        .model
+        .start_from_picker()
+        .expect("the project is read");
+    assert_eq!(picker.branches[0].branch, "main");
+    assert!(picker.branches[0].picked);
+}
+
+/// A change that is no longer in the repository starts nothing, and the way out is a branch, so
+/// the title still names the place and the picker opens from it.
+#[test]
+fn a_follow_up_whose_change_is_gone_can_start_from_a_branch() {
+    let script = script();
+    let model = NewRun::following(Target::default(), &finished_run(), "one-follow-up".into());
+    let mut screen = Screen::of(script, model);
+    assert_eq!(screen.model.title().from, None, "no report says where yet");
+    screen.report_no_commit();
+    assert!(screen.model.notice().is_some());
+    let from = screen.model.title().from;
+    assert_eq!(from.as_deref(), Some("yunta/round-refunds"));
+    screen.act(Action::StartFrom("main".into()));
+    assert_eq!(screen.asked().base.as_deref(), Some("main"));
+    assert_eq!(screen.model.notice(), None);
+}
+
+/// The project's branch is a place of its own beside the change of the finished run: picking it
+/// names it, and picking the change again takes that back.
+#[test]
+fn a_follow_up_can_leave_the_change_of_the_finished_run_and_take_it_back() {
+    let mut screen = follow_up(true);
+    let offered = |screen: &Screen| {
+        let picker = screen
+            .model
+            .start_from_picker()
+            .expect("the project is read");
+        let rows = picker.branches.into_iter().take(2);
+        rows.map(|row| (row.branch, row.note, row.picked))
+            .collect::<Vec<_>>()
+    };
+    let rows = |change: bool| {
+        vec![
+            (
+                "yunta/round-refunds".to_string(),
+                Some("Finished run"),
+                change,
+            ),
+            ("main".to_string(), Some("Project default"), !change),
+        ]
+    };
+    assert_eq!(offered(&screen), rows(true));
+    screen.act(Action::StartFrom("main".into()));
+    screen.says_it_continues(false);
+    assert_eq!(offered(&screen), rows(false));
+    let title = "Follow-up run in payments-api from main";
+    assert_eq!(screen.model.title().to_string(), title);
+    screen.act(Action::StartFrom("yunta/round-refunds".into()));
+    screen.act(Action::Type {
+        field: Field::Text,
+        text: "Round credits too".into(),
+    });
+    screen.act(Action::Start);
+    let start = screen.start.take().expect("the start is sent");
+    assert_eq!(start.run.base, None);
 }
 
 /// The project's branch can move between the question and the press, so what repeats a commit
@@ -1608,7 +1752,7 @@ fn a_correction_asks_which_commit_it_starts_from_before_it_goes_out() {
         assert_eq!(screen.model.start_label(), "Starting…");
         screen.report_at("fed9876");
         let start = screen.start.take().expect("the start is sent");
-        assert_eq!(start.corrects, Some(stopped_run().id));
+        assert_eq!(start.follows, Some(stopped_run().id));
         assert_eq!(screen.model.notice(), None);
         assert_eq!(start.run.base.as_deref(), Some("fed9876"));
         let _ = screen.model.start_failed(ProtocolError::internal("no"));
@@ -1719,7 +1863,7 @@ fn a_correction_in_another_repository_does_not_start() {
         target: Some(repository("github.com/shop/payments")),
         ..stopped_run()
     };
-    let model = NewRun::correcting(Target::default(), &stopped, "one-correction".into());
+    let model = NewRun::following(Target::default(), &stopped, "one-correction".into());
     let mut screen = Screen::of(script(), model);
     let answer = |screen: &mut Screen, origin: &str| {
         screen.answer(Verdict::default(), |report| {
@@ -1835,7 +1979,7 @@ fn nothing_starts_before_the_workflows_are_listed() {
     assert!(!model.awaits_workflows());
     let start = model.act(Action::Start);
     assert!(matches!(start.send, Some(Call::Start(_))), "{start:?}");
-    let correction = NewRun::correcting(Target::default(), &stopped_run(), "key".into());
+    let correction = NewRun::following(Target::default(), &stopped_run(), "key".into());
     assert!(!correction.awaits_workflows());
 }
 

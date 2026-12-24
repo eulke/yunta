@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use yunta_domain::document::{PlanChoice, TasksDocument};
-use yunta_domain::event::DecisionKind;
+use yunta_domain::event::{DecisionKind, RunFollows};
 use yunta_domain::id::{DecisionId, Digest, NodePath, RunId, SessionId, TaskId, Timestamp};
 
 use crate::views::{BaseCriterionView, DeliveryView, FindingView, PullRequestView};
@@ -162,14 +162,6 @@ pub enum ThreadEntryBody {
         receipt: Option<Digest>,
         followed_by: Vec<RunId>,
     },
-}
-
-/// The earlier run a run follows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct RunFollows {
-    pub run: RunId,
-    /// The run starts from the commit the earlier one delivered, so it delivers both changes.
-    pub continues: bool,
 }
 
 /// What does the work of a step.

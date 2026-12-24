@@ -321,8 +321,8 @@ impl NewRunScreen {
         screen
     }
 
-    /// Whether it corrects a stopped run, so its project and its workflow are that run's.
-    pub(crate) fn corrects(&self) -> bool {
+    /// Whether it follows an earlier run, so its project and its workflow are that run's.
+    pub(crate) fn follows(&self) -> bool {
         let mut pills = self.run.pills().into_iter();
         pills.any(|pill| pill.kind == PillKind::Workflow && !pill.opens)
     }
@@ -975,7 +975,7 @@ impl TuiApp {
                 project: run.project.clone(),
                 workspace: run.target.as_ref().and_then(|t| t.workspace.clone()),
             };
-            let model = NewRun::correcting(target, run, correction_key(&run.id));
+            let model = NewRun::following(target, run, correction_key(&run.id));
             let screen = NewRunScreen::of(model, run.project.clone());
             self.new_runs.others.insert(id.clone(), screen);
         }
@@ -1121,7 +1121,7 @@ impl TuiApp {
         let notice = self.notice_of(screen);
         Beside {
             ways_out: notice.map(|notice| notice.ways_out).unwrap_or_default(),
-            picks_project: !screen.corrects() && self.new_runs.offers_projects(),
+            picks_project: !screen.follows() && self.new_runs.offers_projects(),
         }
     }
 
@@ -1249,7 +1249,7 @@ impl TuiApp {
             KeyCode::Enter if writes => return self.start_new_run(Action::Start),
             KeyCode::Enter => return self.take_place(),
             KeyCode::Char(' ') if !writes => return self.take_place(),
-            KeyCode::Char('/') if free && !screen.corrects() && !control => {
+            KeyCode::Char('/') if free && !screen.follows() && !control => {
                 let effects = self.stand_in_new_run(Place::Pill(PillKind::Workflow));
                 self.open_menu(Menu::Workflows);
                 effects

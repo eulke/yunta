@@ -604,8 +604,9 @@ async fn studio_reads_and_saves_the_selected_project_for_multi_project_members()
 }
 
 /// A correction starts fresh work at the original destination. Retrying a key cannot
-/// swap or drop its source, even after restart.
-/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/work.rs`, `crates/server/src/dispatch/initiative_ops.rs`, `crates/engine/src/engine.rs`.
+/// swap or drop its source, even after restart, and the end of the source's ID names it as well
+/// as the whole.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/work.rs`, `crates/server/src/dispatch/initiative_ops.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/follow.rs`.
 #[tokio::test]
 async fn workspace_correction_preserves_route_and_request_identity() {
     let (tmp, d, _) = fixture().await;
@@ -616,7 +617,7 @@ async fn workspace_correction_preserves_route_and_request_identity() {
     ).await;
     assert_eq!(original["status"], "waiting");
     let correction = json!({
-        "project":"shop", "workspace":"checkout", "workflow":"review", "corrects":original["id"],
+        "project":"shop", "workspace":"checkout", "workflow":"review", "follows":original["id"],
         "request":"Recheck the totals", "idempotency_key":"correct-totals"
     });
     assert_eq!(
@@ -625,9 +626,17 @@ async fn workspace_correction_preserves_route_and_request_identity() {
     );
     let stopped = rpc_ok(&d, &alice, "run.stop", json!({"run_id":original["id"]})).await;
     assert_eq!(stopped["status"], "stopped");
+    let source = original["id"].as_str().unwrap();
+    let mut by_short_id = correction.clone();
+    by_short_id["follows"] = json!(source[source.len() - 6..]);
+    let report = rpc_ok(&d, &alice, "run.preflight", by_short_id.clone()).await;
+    assert_eq!(report["follows"], json!({"run":source, "continues":false}));
     let corrected = rpc_ok(&d, &alice, "run.start", correction.clone()).await;
     assert_ne!(corrected["id"], original["id"]);
-    assert_eq!(corrected["corrects"], original["id"]);
+    assert_eq!(
+        corrected["follows"],
+        json!({"run":original["id"], "continues":false})
+    );
     assert_eq!(corrected["project"], "shop");
     assert_eq!(corrected["target"]["workspace"], "checkout");
     assert_ne!(
@@ -636,19 +645,16 @@ async fn workspace_correction_preserves_route_and_request_identity() {
     );
     drop(d);
     let d = open(&tmp);
-    let replay = rpc_ok(&d, &alice, "run.start", correction.clone()).await;
+    let replay = rpc_ok(&d, &alice, "run.start", by_short_id).await;
     assert_eq!(replay["id"], corrected["id"]);
-    assert_eq!(replay["corrects"], original["id"]);
+    assert_eq!(replay["follows"]["run"], original["id"]);
     let detail = rpc_ok(&d, &alice, "work.list", json!({"target":corrected["id"]})).await;
     let history = detail["items"][0]["history"].as_array().unwrap();
-    assert!(
-        history
-            .iter()
-            .any(|event| event["kind"] == "run_correction_linked"
-                && event["run_id"] == original["id"])
-    );
+    assert!(history
+        .iter()
+        .any(|event| event["kind"] == "run_follows" && event["run_id"] == original["id"]));
     let mut unlinked = correction.clone();
-    unlinked.as_object_mut().unwrap().remove("corrects");
+    unlinked.as_object_mut().unwrap().remove("follows");
     assert_eq!(
         rpc(&d, &alice, "run.start", unlinked).await,
         Err(ErrorCode::Conflict)
@@ -701,7 +707,7 @@ async fn workspace_correction_preserves_route_and_request_identity() {
         .await
         .error
         .unwrap();
-    assert_eq!(refusal.data.rule.as_deref(), Some("correction_source"));
+    assert_eq!(refusal.data.rule.as_deref(), Some("followed_run"));
     let items = rpc_ok(&d, &alice, "work.list", json!({})).await;
     assert_eq!(items["items"].as_array().unwrap().len(), 2);
     let original = rpc_ok(&d, &alice, "run.get", json!({"run_id":original["id"]})).await;

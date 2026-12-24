@@ -1329,7 +1329,7 @@ nodes:
   await dialog.getByRole("button", { name: "Stop run", exact: true }).click();
   await expect(dialog.getByRole("heading", { name: "Run stopped" })).toBeVisible();
   const get = (run_id: string) =>
-    rpcCall<{ status: string; corrects?: string }>("run.get", { run_id });
+    rpcCall<{ status: string; follows?: { run: string } }>("run.get", { run_id });
   expect((await get(failed.id)).status).toBe("stopped");
   commitToRepo(proof, "Receipt\n");
   await dialog.getByRole("button", { name: "Prepare correction" }).click();
@@ -1343,7 +1343,7 @@ nodes:
   await expect
     .poll(async () => (await get(corrected)).status, { timeout: 15_000 })
     .toBe("finished");
-  expect((await get(corrected)).corrects).toBe(failed.id);
+  expect((await get(corrected)).follows?.run).toBe(failed.id);
   expect((await get(failed.id)).status).toBe("stopped");
   await expect(page.getByRole("list", { name: "Steps" }).getByText("check")).toBeVisible();
   await maybeShot(page, info.project.name, "verified-correction");

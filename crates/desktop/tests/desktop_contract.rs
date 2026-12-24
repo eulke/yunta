@@ -3758,6 +3758,7 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
                             target: None,
                             workflow: params["workflow"].as_str().unwrap_or("").to_string(),
                             base_sha: Some("abc1234".to_string()),
+                            follows: None,
                             warnings: Vec::new(),
                             issues: Vec::new(),
                             project_initialized: true,
@@ -4581,6 +4582,7 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
                             .unwrap_or("yunta/fix")
                             .to_string(),
                         base_sha: Some("abc1234".to_string()),
+                        follows: None,
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,
@@ -4958,6 +4960,7 @@ async fn gpui_maintenance_recovery_checks_new_run_again_and_hydrates_background_
                             .unwrap_or("yunta/fix")
                             .to_string(),
                         base_sha: Some("abc1234".to_string()),
+                        follows: None,
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,
@@ -10497,7 +10500,7 @@ mod new_run_script {
                         start.return_after_commit,
                         "a run.start asks for the answer as soon as the run exists"
                     );
-                    same(&start.corrects, &None, "what it corrects");
+                    same(&start.follows, &None, "what it follows");
                     same(&start.run, &self.request(sent), "what is started");
                 }
                 Step::NothingSent {} => self.nothing_sent(),
@@ -11090,7 +11093,7 @@ mod new_run_script {
         assert_eq!(desk.focused().label, "Repeat on the same commit");
         desk.press("enter");
         let first = desk.next_start();
-        assert_eq!(first.corrects.as_ref(), Some(&stopped_id));
+        assert_eq!(first.follows.as_ref(), Some(&stopped_id));
         assert_eq!(
             (
                 first.run.workspace.as_deref(),
@@ -11164,7 +11167,7 @@ mod new_run_script {
         desk.press(&primary("enter"));
         assert_eq!(desk.sent_runs().len(), 1);
         desk.report(0, &Verdict::default());
-        assert_eq!(desk.next_start().corrects, Some(stopped_id));
+        assert_eq!(desk.next_start().follows, Some(stopped_id));
     }
 
     /// A person who left a correction while it asked reads why it did not start where they are.
@@ -12157,6 +12160,7 @@ fn workspace_creation_view_syncs_server_enabled_state_and_renders_all_notice_mod
                         target: None,
                         workflow: "yunta/fix".into(),
                         base_sha: Some("abc123".into()),
+                        follows: None,
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,

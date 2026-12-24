@@ -34,13 +34,13 @@ import "./new-run.css";
 export function NewRunScreen({
   draft,
   access: { target, refusal, mayRead, mayStart, isAdmin },
-  corrects,
+  follows,
   workflow,
 }: {
   draft: Draft;
   access: StartAccess;
-  /** The stopped run this one corrects. */
-  corrects: string | null;
+  /** The earlier run this one follows. */
+  follows: string | null;
   /** The workflow the address asks for. */
   workflow: string | undefined;
 }) {
@@ -101,11 +101,11 @@ export function NewRunScreen({
     [draft, navigate],
   );
 
-  const paused: PausedSetup = { workflow: model.workflow(), corrects };
+  const paused: PausedSetup = { workflow: model.workflow(), follows };
   const { activeProject, activeWorkspace } = useActiveProject();
   const selected = { project: activeProject, workspace: activeWorkspace };
   const goElsewhere = useWayElsewhere(selected, paused);
-  useEndPause(corrects);
+  useEndPause(follows);
 
   // Where a step of the person takes them. It waits for the picker they picked in to close, since
   // an open one holds the focus, and for the step to be on screen, with the control it goes to.
@@ -162,7 +162,7 @@ export function NewRunScreen({
 
   const choices = useContext(ProjectChoicesContext);
   const offered = workflows.data?.items ?? [];
-  const none = workflows.isSuccess && offered.length === 0 && corrects === null;
+  const none = workflows.isSuccess && offered.length === 0 && follows === null;
   const unread = [workflows, project].find((query) => query.isError);
   // Whether the project was ever set up is the project's to say, so its answer comes first.
   const notice = refusal ?? (none && project.isLoading ? null : model.notice());
@@ -172,7 +172,7 @@ export function NewRunScreen({
     <main ref={main} className="new-run">
       <ScreenTitle
         draft={draft}
-        projects={corrects === null ? choices : null}
+        projects={follows === null ? choices : null}
         picker={picker}
         onPicker={setPicker}
       />
@@ -250,14 +250,14 @@ function settleAfterPress(draft: Draft): void {
 }
 
 /** Coming to the screen a setup was paused on ends the pause. */
-function useEndPause(corrects: string | null): void {
+function useEndPause(follows: string | null): void {
   const queries = useQueryClient();
   const { activeProject, activeWorkspace } = useActiveProject();
   const actor = useInitialize().data?.actor_id;
   useEffect(() => {
     const key = setupKey(actor, activeProject, activeWorkspace);
-    if (queries.getQueryData<PausedSetup | null>(key)?.corrects === corrects) {
+    if (queries.getQueryData<PausedSetup | null>(key)?.follows === follows) {
       queries.setQueryData(key, null);
     }
-  }, [queries, actor, activeProject, activeWorkspace, corrects]);
+  }, [queries, actor, activeProject, activeWorkspace, follows]);
 }

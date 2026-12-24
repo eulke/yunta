@@ -4905,7 +4905,7 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
             }
         }
         EventBody::RunStopped { .. }
-        | EventBody::RunCorrectionLinked { .. }
+        | EventBody::RunFollows { .. }
         | EventBody::RunResumed { .. }
         | EventBody::RunClosed
         | EventBody::GrantRecorded { .. }

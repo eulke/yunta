@@ -333,6 +333,7 @@ describe("RealtimeProvider & useRunTopicSubscription", () => {
       run_id: runA.id,
       session_id: "s1",
       seq: 1,
+      at: 1,
       text: "hello",
       kind: "voice",
     });
@@ -403,7 +404,7 @@ it("grows one live voice row across fragments and preserves message boundaries",
   const run_id = "streamed";
   const { result } = renderHook(() => useVoiceMessages(run_id));
   const send = (seq: number, text: string, turn?: number, kind = "voice", session_id = "a") =>
-    act(() => voiceBufferStore.push(run_id, { run_id, session_id, seq, text, kind, turn }));
+    act(() => voiceBufferStore.push(run_id, { run_id, session_id, seq, at: seq, text, kind, turn }));
   send(8, "tool_result (finished)", 1, "tool");
   send(9, "I asked yo", 1);
   const partial = result.current;

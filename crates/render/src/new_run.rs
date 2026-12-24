@@ -14,6 +14,10 @@
 //! A correction is the exception. The daemon starts one from any commit, the one that failed
 //! included, so its start asks first and goes out on the answer. The press is kept meanwhile.
 //!
+//! A run that follows a finished one starts where the daemon says: from the change that run
+//! delivered, or from the project's branch once that has it. The screen names the place only when
+//! a report did, and a start names no commit, since naming one leaves the earlier change behind.
+//!
 //! A pick is held only where it differs from what the workflow or the project says, so no request
 //! carries a default and applying the default stays the daemon's. What is painted is derived from
 //! what is held and from the last report. An issue of that report is painted while the part of
@@ -27,6 +31,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
+use yunta_domain::event::RunStatus;
 use yunta_domain::id::{GateId, OptionId, ProjectId, RunId, RunnerName};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{PreflightMode, RunPreflightParams, RunRequest, RunStartParams};
@@ -225,7 +230,7 @@ pub struct RecentRun {
 }
 
 /// The state of one New run screen. A screen keeps one per project and workspace, and a separate
-/// one for each correction, so neither writes into the other.
+/// one for each run it follows, so neither writes into the other.
 #[derive(Debug, Clone)]
 pub struct NewRun {
     target: Target,
@@ -260,18 +265,32 @@ enum Subject {
     Draft {
         picked: Option<String>,
     },
-    Correction(Correction),
+    Next(Followed),
 }
 
-/// A run that corrects a stopped one. Its workflow is the stopped run's.
+/// The earlier run this one follows. Its workflow is the one the screen starts.
 #[derive(Debug, Clone)]
-struct Correction {
+struct Followed {
     run: RunId,
     workflow: String,
-    base_sha: String,
-    /// The repository the stopped run worked in, when its record says so.
+    left: Left,
+    /// The repository it worked in, when its record says so.
     repository: Option<ProjectId>,
     idempotency_key: String,
+}
+
+/// What an earlier run left to start from.
+#[derive(Debug, Clone)]
+enum Left {
+    /// It stopped, so the next one corrects it, from another commit than this one.
+    Stopped { base_sha: String },
+    Finished {
+        /// Where people find what it delivered: its branch, or the run when it names none.
+        change: String,
+        /// Whether a run that names no branch starts from that change. `None` while no report
+        /// says, or when the last one found the change gone.
+        continues: Option<bool>,
+    },
 }
 
 /// What a person set for one workflow, never a default.
@@ -329,19 +348,35 @@ impl NewRun {
         Self::of(target, Subject::Draft { picked: None }, String::new())
     }
 
-    /// The screen that corrects `stopped`, starting from its request. Every start it sends
-    /// carries `idempotency_key`, so a retry cannot start two corrections.
+    /// The screen that follows `earlier`: a correction of a run that stopped, which starts from
+    /// its request, or the next request after one that finished. Every start it sends carries
+    /// `idempotency_key`, so a retry cannot start two runs.
     #[must_use]
-    pub fn correcting(target: Target, stopped: &RunView, idempotency_key: String) -> Self {
-        let correction = Correction {
-            run: stopped.id.clone(),
-            workflow: stopped.workflow.clone(),
-            base_sha: stopped.base_sha.clone(),
-            repository: (stopped.target.as_ref()).map(|target| target.repository_id.clone()),
+    pub fn following(target: Target, earlier: &RunView, idempotency_key: String) -> Self {
+        let (left, text) = if earlier.status == RunStatus::Finished {
+            let run = || format!("run {}", earlier.id.short_id());
+            let finished = Left::Finished {
+                change: earlier.branch.clone().unwrap_or_else(run),
+                continues: None,
+            };
+            (finished, "")
+        } else {
+            let stopped = Left::Stopped {
+                base_sha: earlier.base_sha.clone(),
+            };
+            (
+                stopped,
+                earlier.request.as_deref().unwrap_or_default().trim(),
+            )
+        };
+        let followed = Followed {
+            run: earlier.id.clone(),
+            workflow: earlier.workflow.clone(),
+            left,
+            repository: (earlier.target.as_ref()).map(|target| target.repository_id.clone()),
             idempotency_key,
         };
-        let text = stopped.request.as_deref().unwrap_or_default().trim();
-        Self::of(target, Subject::Correction(correction), text.to_string())
+        Self::of(target, Subject::Next(followed), text.to_string())
     }
 
     fn of(target: Target, subject: Subject, text: String) -> Self {
@@ -424,7 +459,7 @@ impl NewRun {
                 None
             }
             Action::StartFrom(branch) => {
-                let own = self.project.as_ref().is_some_and(|p| p.base == branch);
+                let own = self.starts_unasked_from() == Some(branch.as_str());
                 self.starts_from = (!own).then_some(branch);
                 None
             }
@@ -479,7 +514,7 @@ impl NewRun {
         let offered = self.offers(&name);
         match &mut self.subject {
             Subject::Draft { picked } if offered => *picked = Some(name),
-            Subject::Draft { .. } | Subject::Correction(_) => return None,
+            Subject::Draft { .. } | Subject::Next(_) => return None,
         }
         self.start = Start::Ready;
         self.text_open = false;
@@ -572,8 +607,8 @@ impl NewRun {
                 self.give_runner(&blocked, Some(&runner));
             }
             Remedy::RepeatCommit => {
-                if let Subject::Correction(correction) = &self.subject {
-                    self.starts_from = Some(correction.base_sha.clone());
+                if let Some(base_sha) = self.base_of_the_stopped_run() {
+                    self.starts_from = Some(base_sha.to_string());
                 }
                 return self.send_start();
             }
@@ -620,7 +655,7 @@ impl NewRun {
                 self.start = Start::Unfilled(field.clone());
                 Some(Focus::Field(field))
             }
-            None if self.corrects_elsewhere() => {
+            None if self.follows_elsewhere() => {
                 Some(Focus::WayOut(WayOut::Here(Remedy::CheckAgain)))
             }
             None => self
@@ -633,13 +668,7 @@ impl NewRun {
                 focus: stop,
             };
         }
-        let (corrects, idempotency_key) = match &self.subject {
-            Subject::Draft { .. } => (None, None),
-            Subject::Correction(correction) => (
-                Some(correction.run.clone()),
-                Some(correction.idempotency_key.clone()),
-            ),
-        };
+        let idempotency_key = self.followed().map(|run| run.idempotency_key.clone());
         // The branch can move before the daemon has the start, so a correction names the commit it
         // checked.
         let base = match (self.stopped_commit(), self.last_answer()) {
@@ -649,7 +678,7 @@ impl NewRun {
         self.start = Start::InFlight(run.clone());
         Reaction {
             send: Some(Call::Start(Box::new(RunStartParams {
-                corrects,
+                follows: self.followed().map(|earlier| earlier.run.clone()),
                 run: RunRequest {
                     base,
                     idempotency_key,
@@ -719,8 +748,10 @@ impl NewRun {
             .flat_map(|answer| answer.report.issues)
             .filter(|issue| report.issues.contains(issue))
             .collect();
+        let run = asked.run.clone();
+        self.learn_where_it_starts(&run, &report);
         self.answer = Some(Answer {
-            run: asked.run.clone(),
+            run,
             report,
             confirmed,
         });
@@ -793,6 +824,7 @@ impl NewRun {
             run: run.clone(),
             again: false,
         });
+        self.learn_where_it_starts(&run, &report);
         self.answer = Some(Answer {
             run,
             report,
@@ -823,7 +855,7 @@ impl NewRun {
     #[must_use]
     pub fn workflow(&self) -> Option<&str> {
         match &self.subject {
-            Subject::Correction(correction) => Some(&correction.workflow),
+            Subject::Next(earlier) => Some(&earlier.workflow),
             Subject::Draft { picked } => {
                 let offered = self.workflows.as_ref()?;
                 let picked = picked.as_deref().filter(|name| self.offers(name));
@@ -832,8 +864,8 @@ impl NewRun {
         }
     }
 
-    /// Whether nobody said yet which workflows there are, so there is none to start. A correction
-    /// knows its own.
+    /// Whether nobody said yet which workflows there are, so there is none to start. A run that
+    /// follows another knows its own.
     #[must_use]
     pub const fn awaits_workflows(&self) -> bool {
         matches!(self.subject, Subject::Draft { .. }) && self.workflows.is_none()
@@ -892,6 +924,7 @@ impl NewRun {
         Call::Preflight {
             question,
             params: Box::new(RunPreflightParams {
+                follows: self.followed().map(|earlier| earlier.run.clone()),
                 run,
                 mode: PreflightMode::Readiness,
             }),
@@ -1039,23 +1072,60 @@ impl NewRun {
         self.input(input).map(field_of)
     }
 
+    const fn followed(&self) -> Option<&Followed> {
+        match &self.subject {
+            Subject::Next(earlier) => Some(earlier),
+            Subject::Draft { .. } => None,
+        }
+    }
+
+    /// Keeps what `report` says of where a run that follows a finished one starts, when `run`,
+    /// the request it judged, left that to the daemon.
+    fn learn_where_it_starts(&mut self, run: &RunRequest, report: &PreflightReport) {
+        if let (None, Subject::Next(earlier)) = (&run.base, &mut self.subject) {
+            if let Left::Finished { continues, .. } = &mut earlier.left {
+                *continues = report.follows.as_ref().map(|follows| follows.continues);
+            }
+        }
+    }
+
+    /// Where people find the change of the finished run, unless the project's branch has it. One
+    /// that is gone counts, so a person can leave it for a branch.
+    fn change_to_start_from(&self) -> Option<&str> {
+        match &self.followed()?.left {
+            Left::Finished { change, continues } if *continues != Some(false) => Some(change),
+            _ => None,
+        }
+    }
+
+    /// Where a request that names no branch starts, or `None` while no report says it.
+    fn starts_unasked_from(&self) -> Option<&str> {
+        let base = || self.project.as_ref().map(|project| project.base.as_str());
+        match self.change_to_start_from() {
+            Some(change) => self.last_answer().map(|_| change),
+            None => base(),
+        }
+    }
+
+    /// The commit the stopped run this one corrects started from.
+    fn base_of_the_stopped_run(&self) -> Option<&str> {
+        match &self.followed()?.left {
+            Left::Stopped { base_sha } => Some(base_sha),
+            Left::Finished { .. } => None,
+        }
+    }
+
     /// Whether the person chose to start from the commit the stopped run started from.
     fn repeats_the_commit(&self) -> bool {
-        match &self.subject {
-            Subject::Correction(run) => self.starts_from.as_ref() == Some(&run.base_sha),
-            Subject::Draft { .. } => false,
-        }
+        let stopped = self.base_of_the_stopped_run();
+        stopped.is_some() && self.starts_from.as_deref() == stopped
     }
 
     /// The commit a correction may not start from: the stopped run's own, unless the person chose
     /// to repeat it or brings what no commit has.
     fn stopped_commit(&self) -> Option<&str> {
-        match &self.subject {
-            Subject::Correction(run) if !self.repeats_the_commit() && !self.uncommitted => {
-                Some(&run.base_sha)
-            }
-            _ => None,
-        }
+        self.base_of_the_stopped_run()
+            .filter(|_| !self.repeats_the_commit() && !self.uncommitted)
     }
 
     fn starts_from_the_stopped_commit(&self) -> bool {
@@ -1072,15 +1142,13 @@ impl NewRun {
         answer.is_some_and(|answer| answer.report.base_sha.is_none())
     }
 
-    /// Whether the project holds another repository than the one the stopped run worked in: its
-    /// name can be registered for a different one meanwhile. The daemon refuses that correction.
-    fn corrects_elsewhere(&self) -> bool {
-        let Subject::Correction(correction) = &self.subject else {
-            return false;
-        };
+    /// Whether the project holds another repository than the one the earlier run worked in: its
+    /// name can be registered for a different one meanwhile. The daemon refuses that start.
+    fn follows_elsewhere(&self) -> bool {
+        let earlier = self.followed().and_then(|run| run.repository.as_ref());
         let target = self.report().and_then(|report| report.target.as_ref());
-        match (&correction.repository, target) {
-            (Some(stopped), Some(target)) => target.repository_id != *stopped,
+        match (earlier, target) {
+            (Some(earlier), Some(target)) => target.repository_id != *earlier,
             _ => false,
         }
     }
@@ -1189,11 +1257,23 @@ impl NewRun {
 
     #[must_use]
     pub fn title(&self) -> Title {
-        let (lead, note) = match &self.subject {
-            Subject::Draft { .. } => ("New run", None),
-            Subject::Correction(_) => (
+        let (lead, note) = match self.followed().map(|earlier| &earlier.left) {
+            None => ("New run", None),
+            Some(Left::Stopped { .. }) => (
                 "Run a correction",
                 Some("Commit the correction before starting. The stopped run stays as it is."),
+            ),
+            Some(Left::Finished { continues, .. }) => (
+                "Follow-up run",
+                Some(match continues.filter(|_| self.starts_from.is_none()) {
+                    Some(true) => {
+                        "Starts from the change of the finished run and delivers it as well."
+                    }
+                    Some(false) => {
+                        "Your project's branch has everything the finished run delivered."
+                    }
+                    None => "The finished run stays as it is.",
+                }),
             ),
         };
         let project = self.project.as_ref();
@@ -1202,18 +1282,18 @@ impl NewRun {
             project: project
                 .map(|project| project_label(&project.name, project.path.as_deref()).to_string())
                 .or_else(|| self.target.project.clone()),
-            from: project.map(|project| {
-                let from = match &self.starts_from {
+            from: project.and_then(|_| {
+                let from = match self.starts_from.as_deref() {
                     Some(_) if self.repeats_the_commit() => "the same commit",
                     Some(from) => from,
-                    None => &project.base,
+                    None => self.starts_unasked_from()?,
                 };
                 let with = if self.uncommitted {
                     " + uncommitted"
                 } else {
                     ""
                 };
-                format!("{from}{with}")
+                Some(format!("{from}{with}"))
             }),
             from_changed: self.starts_from.is_some() || self.uncommitted,
             note,
@@ -1512,9 +1592,13 @@ impl NewRun {
         if stopped_provider {
             notice.offer(WayOut::Here(Remedy::CheckAgain));
         }
-        if self.corrects_elsewhere() {
+        if self.follows_elsewhere() {
+            let ended = match self.base_of_the_stopped_run() {
+                Some(_) => "stopped",
+                None => "finished",
+            };
             notice.say(
-                "This project is not the repository of the stopped run.",
+                format!("This project is not the repository of the {ended} run."),
                 "Register that repository again, then check again.",
             );
             notice.offer(WayOut::Here(Remedy::CheckAgain));
@@ -1588,8 +1672,8 @@ impl NewRun {
     #[must_use]
     pub fn recent_runs(&self) -> Vec<&RecentRun> {
         let mut written = std::iter::once(Field::Text).chain(self.own_inputs(true).map(field_of));
-        let correction = matches!(self.subject, Subject::Correction(_));
-        if correction || self.is_starting() || written.any(|field| self.held(&field).is_some()) {
+        let follows = self.followed().is_some();
+        if follows || self.is_starting() || written.any(|field| self.held(&field).is_some()) {
             return Vec::new();
         }
         self.recent
@@ -1875,26 +1959,30 @@ impl NewRun {
     #[must_use]
     pub fn start_from_picker(&self) -> Option<StartFromPicker> {
         let project = self.project.as_ref()?;
-        let from = self.starts_from.as_ref().unwrap_or(&project.base);
-        let own = |branch: &&String| **branch == project.base;
-        let checked_out = |branch: &&String| Some(*branch) == project.checked_out.as_ref();
-        let rest = project.branches.iter();
-        let branches = std::iter::once((&project.base, Some("Project default")))
-            .chain(
-                (project.checked_out.iter())
-                    .filter(|branch| !own(branch))
-                    .map(|branch| (branch, Some("Checked out"))),
-            )
-            .chain(
-                rest.filter(|branch| !own(branch) && !checked_out(branch))
-                    .map(|branch| (branch, None)),
-            )
-            .map(|(branch, note)| BranchRow {
-                branch: branch.clone(),
-                note,
-                picked: branch == from,
-            })
-            .collect();
+        let from = (self.starts_from.as_deref()).or_else(|| self.starts_unasked_from());
+        let checked_out = project.checked_out.as_deref();
+        let named = [
+            (self.change_to_start_from(), "Finished run"),
+            (Some(project.base.as_str()), "Project default"),
+            (checked_out, "Checked out"),
+        ];
+        let rest = project
+            .branches
+            .iter()
+            .map(|branch| (branch.as_str(), None));
+        let mut branches: Vec<BranchRow> = Vec::new();
+        for (branch, note) in (named.into_iter())
+            .filter_map(|(branch, note)| Some((branch?, Some(note))))
+            .chain(rest)
+        {
+            if branches.iter().all(|row| row.branch != branch) {
+                branches.push(BranchRow {
+                    branch: branch.to_string(),
+                    note,
+                    picked: from == Some(branch),
+                });
+            }
+        }
         let files = project.uncommitted_files as usize;
         Some(StartFromPicker {
             branches,

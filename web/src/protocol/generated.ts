@@ -824,8 +824,9 @@ export type EventBody = {
   workflow_pack?: string | null | undefined;
   workflow_pack_digest?: Digest | null | undefined;
 } | {
-  kind: "run_correction_linked";
-  original: RunId;
+  continues: boolean;
+  kind: "run_follows";
+  run: RunId;
 } | {
   kind: "run_stopped";
   reason: StopReason;
@@ -2448,6 +2449,7 @@ export type PreflightMode = "launch" | "readiness";
 export type PreflightReport = {
   base_sha?: string | null | undefined;
   execution?: ExecutionPlan | undefined;
+  follows?: RunFollows | null | undefined;
   inputs?: Array<WorkflowInputView> | undefined;
   issues: Array<PreflightIssue>;
   mode: PreflightMode;
@@ -3036,6 +3038,7 @@ export type RunPlanParams = {
 export type RunPreflightParams = {
   ask_always?: boolean | undefined;
   base?: string | null | undefined;
+  follows?: RunId | null | undefined;
   gates?: Record<string, OptionId> | undefined;
   idempotency_key?: string | null | undefined;
   inputs?: Record<string, string> | undefined;
@@ -3093,7 +3096,7 @@ export type RunResumeParams = {
 export type RunStartParams = {
   ask_always?: boolean | undefined;
   base?: string | null | undefined;
-  corrects?: RunId | null | undefined;
+  follows?: RunId | null | undefined;
   gates?: Record<string, OptionId> | undefined;
   idempotency_key?: string | null | undefined;
   inputs?: Record<string, string> | undefined;
@@ -3143,11 +3146,11 @@ export type RunThread = {
 export type RunView = {
   base_sha: string;
   branch?: string | null | undefined;
-  corrects?: RunId | null | undefined;
   decisions: Array<DecisionSummaryView>;
   delivery: Array<DeliveryView>;
   failures?: Array<NodeFailureView> | undefined;
   findings: Array<FindingView>;
+  follows?: RunFollows | null | undefined;
   head_commit: string;
   id: RunId;
   outcome?: RunOutcome | null | undefined;

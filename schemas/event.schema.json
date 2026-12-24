@@ -723,19 +723,23 @@
           "type": "object"
         },
         {
-          "description": "The new run checks a correction to a stopped run in this project.",
+          "description": "The run follows an earlier one of its project and workflow: a correction of one that\nstopped, or the next request after one that finished.",
           "properties": {
+            "continues": {
+              "type": "boolean"
+            },
             "kind": {
-              "const": "run_correction_linked",
+              "const": "run_follows",
               "type": "string"
             },
-            "original": {
+            "run": {
               "$ref": "#/$defs/RunId"
             }
           },
           "required": [
             "kind",
-            "original"
+            "run",
+            "continues"
           ],
           "type": "object"
         },

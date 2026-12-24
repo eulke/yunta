@@ -34,7 +34,7 @@ use crate::workspace::{
 };
 use crate::workspaces_model::{effective_project_access, max_effective_project_access};
 
-/// Where a New run screen starts its run, and which stopped run it corrects.
+/// Where a New run screen starts its run, and which earlier run it follows.
 ///
 /// A project can appear in several workspaces of one daemon, and a daemon can serve a project
 /// that is in none.
@@ -43,7 +43,7 @@ pub struct NewRunPlace {
     pub daemon: String,
     pub workspace: Option<String>,
     pub project: Option<String>,
-    pub corrects: Option<RunId>,
+    pub follows: Option<RunId>,
 }
 
 impl NewRunPlace {
@@ -149,7 +149,7 @@ impl DesktopStore {
                 daemon: self.active_daemon.id.clone(),
                 workspace: self.workspace_picker.selected.clone(),
                 project: self.workspace_picker.project.clone(),
-                corrects: None,
+                follows: None,
             })
     }
 
@@ -163,7 +163,7 @@ impl DesktopStore {
     /// The stopped run the New run screen corrects.
     #[must_use]
     pub fn corrected_run(&self) -> Option<&RunId> {
-        self.new_runs.correcting.as_ref()?.corrects.as_ref()
+        self.new_runs.correcting.as_ref()?.follows.as_ref()
     }
 
     /// Where the screen last sent the focus, and how many times it did.
@@ -373,7 +373,7 @@ impl DesktopStore {
         }
         let mut screen = match self.new_runs.screens.remove(&place) {
             Some(screen) => screen,
-            None if place.corrects.is_none() => NewRunScreen::new(NewRun::new(place.target())),
+            None if place.follows.is_none() => NewRunScreen::new(NewRun::new(place.target())),
             None => return None,
         };
         let granted = self.start_access() == StartAccess::Granted;
@@ -513,7 +513,7 @@ impl DesktopStore {
         };
         let waited = screen.run.is_open();
         screen.run.started();
-        if place.corrects.is_some() {
+        if place.follows.is_some() {
             self.new_runs.screens.remove(place);
             self.new_runs.correcting.take_if(|at| at == place);
             self.new_run_place_changed();
@@ -567,7 +567,7 @@ impl DesktopStore {
             project: target
                 .map(|target| target.project_id.clone())
                 .or_else(|| stopped.project.clone()),
-            corrects: Some(source.clone()),
+            follows: Some(source.clone()),
         };
         if !self.new_runs.screens.contains_key(&place) {
             // The seed differs at each call, and a stopped run can be corrected more than once.
@@ -575,7 +575,7 @@ impl DesktopStore {
                 "correct-{source}-{:016x}",
                 RandomState::new().hash_one(source)
             );
-            let run = NewRun::correcting(place.target(), stopped, key);
+            let run = NewRun::following(place.target(), stopped, key);
             self.new_runs
                 .screens
                 .insert(place.clone(), NewRunScreen::new(run));

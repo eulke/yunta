@@ -221,8 +221,8 @@ const newRunRoute = createRoute({
   path: "/new",
   validateSearch: (search: Record<string, unknown>): NewRunSearch => {
     const workflow = coerceStringParam(search.workflow);
-    const corrects = coerceStringParam(search.corrects);
-    return { ...(workflow ? { workflow } : {}), ...(corrects ? { corrects } : {}) };
+    const follows = coerceStringParam(search.follows);
+    return { ...(workflow ? { workflow } : {}), ...(follows ? { follows } : {}) };
   },
   component: function NewRunRouteView() {
     return (

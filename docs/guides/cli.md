@@ -60,7 +60,18 @@ With `config options`, `--tsv` prints one candidate per line. `--json` includes 
 
 Use `yunta practice --failure` for an example that checks for a missing file. Inspect the failed attempt and exit status with `yunta status <run-id> --no-tui`, then read the options with `yunta decide <run-id> --no-tui`. Retry uses the same commit. Stop keeps the history. Use `yunta events <run-id>` for the timeline.
 
-The failure menu shows the correction preflight to operators who can start a run. For a committed fix, start from the stopped run's project. Use `yunta run <workflow> --corrects <stopped-run-id> --preflight` and check the new base and workspace. Remove `--preflight` to launch a separate run.
+The failure menu shows the correction preflight to operators who can start a run. For a committed fix, start from the stopped run's project. Use `yunta run <workflow> --follows <stopped-run-id> --preflight` and check the new base and workspace. Remove `--preflight` to launch a separate run.
+
+## Follow a finished run
+
+`yunta run <workflow> --follows <run-id> "<request>"` starts the next request after a run that finished, with the same project, workspace and workflow. Any unique end of the run ID will do.
+
+- If the earlier run left a change that is not in the project's base branch, the new run starts from that change, whether its pull request is open or closed or the change stays on the run's branch. What it delivers holds both changes. The gate that shows its changes and its pull request say `Includes the change of <run>`. That gate's diff shows only what the new run adds.
+- If the earlier run changed nothing, its commit is in the base branch, or its pull request is merged, the new run starts from the project's base branch. Yunta reads the pull request from the forge before it decides, and uses the last state it recorded when the forge does not answer.
+- With `--base REF`, the new run starts there and does not carry the earlier change.
+- If the commit of the earlier run is no longer in the repository, nothing starts. Name a branch with `--base`.
+
+Add `--preflight` to see where the run would start. The earlier run stays as it is, and `yunta status <run-id>` of the new one names it.
 
 ## Use a script
 

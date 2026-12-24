@@ -72,7 +72,9 @@ For local practice, run `yunta practice --failure` from a terminal and approve t
 
 The practice check exits with status 7 twice. A successful tool call means the assistant can read the result. The run still needs a decision. Retry uses the same commit. If the check needs a new commit, stop this attempt and [start a corrected run](../tutorial.md).
 
-For a workspace correction, ask the assistant to read the stopped run with `run_get`. Use the same workflow, project, and workspace for `run_preflight` and `run_start`. Pass the stopped run ID as `corrects` only to `run_start`. Omit `work_item` so Yunta assigns a new one.
+For a workspace correction, ask the assistant to read the stopped run with `run_get`. Use the same workflow, project, and workspace for `run_preflight` and `run_start`. Pass the stopped run ID as `follows` to both. Omit `work_item` so Yunta assigns a new one.
+
+A finished run takes the next request the same way: pass its ID as `follows` with the text of the request. The report's `follows.continues` says whether the run starts from the change of that run, by the rules in [Follow a finished run](cli.md#follow-a-finished-run).
 
 The first `decision_resolve` call omits `confirmation_token`. Its `-32002` response is a preview. The error data includes the option, answers, feedback text, notes, consequences, review revision and a single-use token. The consequences say which step reads the text and each note. The decision stays open. Check the destination, option, input, and consequences before you approve. The assistant repeats the same request with the token only after you agree.
 

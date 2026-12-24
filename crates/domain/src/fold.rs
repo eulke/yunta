@@ -12,7 +12,7 @@ use crate::config::RunConfig;
 use crate::document::{FindingSeverity, TokenTotals};
 use crate::event::{
     CapKind, CriterionVerdict, DeadlineKind, DecisionKind, DecisionOption, Event, EventBody,
-    Failure, NoteKey, RunOutcome, RunStatus, RunTarget, StopReason,
+    Failure, NoteKey, RunFollows, RunOutcome, RunStatus, RunTarget, StopReason,
 };
 use crate::grant::GrantScope;
 use crate::id::{
@@ -111,7 +111,7 @@ pub struct ActiveCallFrame {
 pub struct RunState {
     pub run_id: Option<RunId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub corrects: Option<RunId>,
+    pub follows: Option<RunFollows>,
     pub project: Option<ProjectId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<Box<RunTarget>>,
@@ -195,7 +195,7 @@ impl Default for RunState {
     fn default() -> Self {
         Self {
             run_id: None,
-            corrects: None,
+            follows: None,
             project: None,
             target: None,
             workflow: None,
@@ -368,7 +368,12 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
     state.last_seq = event.seq.get();
 
     match &event.body {
-        EventBody::RunCorrectionLinked { original } => state.corrects = Some(original.clone()),
+        EventBody::RunFollows { run, continues } => {
+            state.follows = Some(RunFollows {
+                run: run.clone(),
+                continues: *continues,
+            });
+        }
         EventBody::RunCreated {
             project,
             target,

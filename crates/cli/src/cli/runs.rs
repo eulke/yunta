@@ -66,9 +66,11 @@ pub struct RunArgs {
     /// Git ref to use as the run base commit.
     #[arg(long, value_name = "REF")]
     pub base: Option<String>,
-    /// Use the stopped run's project and workspace to start a correction of the same workflow.
+    /// Follow a stopped run with a correction, or a finished one with the next request. Takes its
+    /// project and workspace. Without --base, starts from the change a finished run delivered
+    /// until the project has it, and from the project's base otherwise.
     #[arg(long, value_name = "RUN_ID")]
-    pub corrects: Option<yunta_domain::id::RunId>,
+    pub follows: Option<String>,
     /// Include uncommitted working tree changes.
     #[arg(long)]
     pub with_changes: bool,

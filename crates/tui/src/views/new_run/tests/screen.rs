@@ -105,7 +105,7 @@ impl Driver<'_> {
     }
 
     /// Opens the correction of `stopped` from its own map.
-    fn corrects(&mut self, stopped: &RunView) {
+    fn prepares_correction(&mut self, stopped: &RunView) {
         self.go_to_runs().expect("Esc goes back to the runs");
         self.app.runs = vec![stopped.clone()];
         self.app.active_run = Some(stopped.clone());
@@ -447,7 +447,7 @@ fn a_correction_is_its_own_draft_and_every_try_of_it_is_one_run() {
         changed_paths: Vec::new(),
         rejected_paths: Vec::new(),
     });
-    driver.corrects(&stopped);
+    driver.prepares_correction(&stopped);
     assert_eq!(driver.text(), TEXT);
     driver.writes("Round them down");
 
@@ -467,11 +467,11 @@ fn a_correction_is_its_own_draft_and_every_try_of_it_is_one_run() {
     driver.press(KeyCode::Char('s'));
     assert_eq!(driver.text(), "The project's own draft");
 
-    driver.corrects(&stopped);
+    driver.prepares_correction(&stopped);
     assert_eq!(driver.text(), "Round them down");
     driver.starts_correcting();
     let first = driver.start_sent();
-    assert_eq!(first.corrects.as_ref(), Some(&stopped.id));
+    assert_eq!(first.follows.as_ref(), Some(&stopped.id));
     assert_eq!(first.run.project.as_deref(), Some("api"));
     assert_eq!(first.run.workspace.as_deref(), Some("billing"));
     assert_eq!(first.run.work_item, None, "the engine links it");
@@ -491,7 +491,7 @@ fn a_correction_is_its_own_draft_and_every_try_of_it_is_one_run() {
     assert_eq!(driver.start_sent().run.idempotency_key.as_ref(), Some(&key));
     driver.run_starts(|_| {});
 
-    driver.corrects(&stopped);
+    driver.prepares_correction(&stopped);
     assert_eq!(driver.text(), TEXT, "a correction that started is over");
     driver.starts_correcting();
     assert_ne!(driver.start_sent().run.idempotency_key, Some(key));
@@ -512,7 +512,7 @@ fn a_correction_that_does_not_start_says_why_where_the_person_is() {
     stopped.status = RunStatus::Stopped;
     let failure = |fix: &str| ProtocolError::new(ErrorCode::Unavailable, None, fix);
 
-    driver.corrects(&stopped);
+    driver.prepares_correction(&stopped);
     driver.starts_correcting();
     assert!(driver.sent_no_start(), "its commit is the one that failed");
     let repeat = Focused::WayOut("Repeat on the same commit".into());

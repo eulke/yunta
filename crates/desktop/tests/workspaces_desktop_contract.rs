@@ -1152,7 +1152,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
         RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FB9").unwrap_or_else(|_| RunId::example());
     let linked_run = RunView {
         id: linked_run_id.clone(),
-        corrects: None,
+        follows: None,
         failures: Vec::new(),
         target: None,
         revision: 1,
@@ -1547,6 +1547,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
                             .unwrap_or("vault-rotate")
                             .to_string(),
                         base_sha: Some("abc1234".into()),
+                        follows: None,
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,
@@ -2845,7 +2846,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                 };
                 let owner_run_view = RunView {
                     id: owner_run_id.clone(),
-                    corrects: None,
+                    follows: None,
                     failures: Vec::new(),
                     target: None,
                     revision: 4,
@@ -2956,6 +2957,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                         }),
                         workflow: "vault-rotate".into(),
                         base_sha: Some("abc1234".into()),
+                        follows: None,
                         warnings: Vec::new(),
                         issues: Vec::new(),
                         project_initialized: true,

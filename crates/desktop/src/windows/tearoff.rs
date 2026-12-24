@@ -1067,10 +1067,10 @@ fn render_session_pane(
         );
     }
     for other in &s.runs {
-        let relation = if run.corrects.as_ref() == Some(&other.id) {
-            "Original run"
-        } else if other.corrects.as_ref() == Some(run_id) {
-            "Corrective run"
+        let relation = if run.follows.as_ref().map(|earlier| &earlier.run) == Some(&other.id) {
+            "Follows"
+        } else if other.follows.as_ref().map(|earlier| &earlier.run) == Some(run_id) {
+            "Followed by"
         } else {
             continue;
         };

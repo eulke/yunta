@@ -196,7 +196,7 @@ it("opens from the first steps of a person with no run", async () => {
 it("opens from a stopped run as its correction", async () => {
   const router = await open(`/runs/${STOPPED.id}`);
   fireEvent.click(await screen.findByRole("button", { name: "Prepare correction" }));
-  await expectScreen(router, { corrects: STOPPED.id });
+  await expectScreen(router, { follows: STOPPED.id });
 });
 
 it("opens from the case of a stopped run as its correction, and closes the case", async () => {
@@ -206,6 +206,6 @@ it("opens from the case of a stopped run as its correction, and closes the case"
   });
   await waitFor(() => expect(prepare.disabled).toBe(false));
   fireEvent.click(prepare);
-  await expectScreen(router, { corrects: STOPPED.id });
+  await expectScreen(router, { follows: STOPPED.id });
   expect(closed).toHaveBeenCalledOnce();
 });

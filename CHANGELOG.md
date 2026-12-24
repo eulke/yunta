@@ -9,6 +9,11 @@ All notable product releases of Yunta are documented here.
 - `decision.resolve` takes `notes`, recorded with the answer in one transaction under the rules of `decision.note`. `yunta decide <run-id> <option> --note PART TEXT` sends them there, so a refused answer leaves no note behind, and MCP's `decision_resolve` takes them too.
 - `decision.get` takes the text and the notes about to be sent and says where each would go under every option. `yunta decide` and the preview of `decision_resolve` print it.
 
+### Following an earlier run
+- `yunta run <workflow> --follows <run-id>` starts the next request after a run that finished, as well as the correction of one that stopped. A run that follows a finished one starts from the change that run delivered, unless the project's base branch has it or the request names a base, and delivers both. MCP's `run_start` and `run_preflight` take `follows` too, and the report says where the run would start.
+- The gate that shows the changes of such a run and its pull request say `Includes the change of <run>`.
+- `follows` replaces `corrects` in `run.start` and in a run's view, where it is `{ run, continues }`, `run_follows` replaces the event `run_correction_linked`, and `--follows` replaces `--corrects`.
+
 ## 0.2.0
 
 ### Reviewing work and configuring runs

@@ -43,7 +43,7 @@ yunta decide <failed-run-id> stop
 printf '%s\\n' 'Example receipt' > receipt.txt
 git add receipt.txt
 git -c user.name=Practice -c user.email=practice@example.invalid commit -m "Add receipt"
-yunta run check-receipt --corrects <failed-run-id>
+yunta run check-receipt --follows <failed-run-id>
 ```
 
 The new run links to the stopped run. Keep both IDs. [Verify the receipt](#verify-the-receipt) with the new ID. Use `yunta status <failed-run-id>` to see the original attempts.

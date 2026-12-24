@@ -548,6 +548,7 @@ nodes:
             &local_admin,
             "run.preflight",
             json!(RunPreflightParams {
+                follows: None,
                 run: RunRequest {
                     workspace: None,
                     work_item: None,
@@ -776,6 +777,7 @@ nodes:
             &local_admin,
             "run.preflight",
             json!(RunPreflightParams {
+                follows: None,
                 run: RunRequest {
                     workspace: None,
                     work_item: None,

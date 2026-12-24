@@ -184,6 +184,7 @@ function call(
     session_id: "one",
     turn: 1,
     seq,
+    at: seq,
     kind,
     text: "Run command",
     tool_call: {

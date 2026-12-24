@@ -115,7 +115,7 @@ fn sample_run_view(status: RunStatus) -> RunView {
         pull_request: None,
         receipt: None,
         failures: Vec::new(),
-        corrects: None,
+        follows: None,
         worker_recovery: None,
         work_item_fingerprint: None,
     }
@@ -1090,11 +1090,11 @@ async fn changes_and_questions_go_to_the_daemon_as_they_were_typed() {
     );
 }
 
-/// A correction checks and starts the original workflow in the same workspace. The daemon
+/// A run that follows another checks and starts its workflow in the same workspace. The daemon
 /// assigns the new work item only at launch.
 /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/cli/src/cli/runs.rs`
 #[tokio::test]
-async fn correcting_a_run_keeps_its_route_through_preflight_and_launch() {
+async fn following_a_run_keeps_its_route_through_preflight_and_launch() {
     let mut original = sample_run_view(RunStatus::Stopped);
     original.project = Some("ledger".into());
     original.target = Some(payments_target());
@@ -1103,7 +1103,7 @@ async fn correcting_a_run_keeps_its_route_through_preflight_and_launch() {
             "run",
             "yunta/fix",
             "--detach",
-            "--corrects",
+            "--follows",
             original.id.as_str(),
         ];
         let mut responses = Vec::new();
@@ -1129,11 +1129,7 @@ async fn correcting_a_run_keeps_its_route_through_preflight_and_launch() {
             assert_eq!(params["project"], "ledger", "{method:?}: {params}");
             assert_eq!(params["workspace"], "payments", "{method:?}: {params}");
             assert!(params.get("work_item").is_none());
-            if *method == Method::RunStart {
-                assert_eq!(params["corrects"], original.id.as_str());
-            } else {
-                assert!(params.get("corrects").is_none());
-            }
+            assert_eq!(params["follows"], original.id.as_str(), "{method:?}");
         }
     }
 }
@@ -2559,6 +2555,7 @@ async fn a_blocked_preflight_and_a_refused_start_exit_with_whose_fix_it_is() {
             mode: PreflightMode::Launch,
             workflow: "yunta/fix".into(),
             base_sha: Some("abc1234".into()),
+            follows: None,
             warnings: Vec::new(),
             issues,
             project_initialized: true,

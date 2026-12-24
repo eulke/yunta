@@ -1569,7 +1569,7 @@ mod tests {
             pull_request: None,
             receipt: None,
             failures: Vec::new(),
-            corrects: None,
+            follows: None,
             worker_recovery: None,
             work_item_fingerprint: Some(format!("github:acme/app#{issue}")),
             project: None,

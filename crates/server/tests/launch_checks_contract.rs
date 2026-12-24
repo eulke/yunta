@@ -801,6 +801,7 @@ async fn preflight(fx: &Fixture, req: &RunRequest, mode: PreflightMode) -> Prefl
             &fx.disp,
             "run.preflight",
             json!(RunPreflightParams {
+                follows: None,
                 run: req.clone(),
                 mode,
             }),
@@ -991,6 +992,7 @@ async fn run_start_is_refused_by_the_launch_report_and_starts_no_run() {
             &fx.disp,
             "run.preflight",
             json!(RunPreflightParams {
+                follows: None,
                 run: first.clone(),
                 mode: PreflightMode::Launch,
             }),

@@ -347,6 +347,7 @@ async fn a_detached_start_decides_what_an_attached_start_decides() {
             &fx.disp,
             "run.preflight",
             json!(RunPreflightParams {
+                follows: None,
                 run: RunRequest {
                     workflow: "held".into(),
                     ..Default::default()

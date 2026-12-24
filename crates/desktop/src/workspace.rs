@@ -1961,7 +1961,7 @@ impl DesktopStore {
         let place = self.new_run_place();
         place.project == self.config_project
             && (place.workspace.is_none() || place.project.is_some())
-            && (place.corrects.is_none() || self.corrected_source().is_some())
+            && (place.follows.is_none() || self.corrected_source().is_some())
     }
 
     /// Returns any pending advisory `ConfigYaml` migration items targeting `scope`.

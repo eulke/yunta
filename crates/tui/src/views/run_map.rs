@@ -344,9 +344,9 @@ fn render_dag_tab(
 
     let dag_inner_w = usize::from(dag_area.width.saturating_sub(2)).max(1);
     let mut dag_lines: Vec<Line<'static>> = Vec::new();
-    if let Some(original) = &run.corrects {
+    if let Some(follows) = &run.follows {
         dag_lines.push(Line::from(Span::styled(
-            format!("Corrects {original}"),
+            format!("Follows {}", follows.run),
             theme.muted(),
         )));
     }

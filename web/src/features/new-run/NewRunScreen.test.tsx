@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-// What the New run screen owes a person beyond its script: who may start and where, a correction,
-// whose draft is whose, a start that ends after they left, the ways out and back, the setup of a
-// project, and the pickers under a hand and under a keyboard.
+// What the New run screen owes a person beyond its script: who may start and where, a run that
+// follows another, whose draft is whose, a start that ends after they left, the ways out and back,
+// the setup of a project, and the pickers under a hand and under a keyboard.
 //
 // Reached by: `web/src/protocol/queries.tsx`, `web/src/features/work/SetupReturn.tsx`.
 
@@ -62,12 +62,16 @@ type Options = {
   projects?: ProjectChoice[];
 };
 
-/** Opens the app at `at` and answers the first check with `verdict`. */
-async function open(at: string, { answers, person, projects }: Options = {}, verdict?: Verdict) {
+/** Opens the app at `at` and answers the first check with `verdict`, or leaves it open on `null`. */
+async function open(
+  at: string,
+  { answers, person, projects }: Options = {},
+  verdict: Verdict | null = {},
+) {
   const daemon = new DaemonStub(answers, person);
   const app = renderApp(at, projects);
   await settle();
-  if (daemon.sent.length > 0) await check(daemon, verdict);
+  if (verdict && daemon.sent.length > 0) await check(daemon, verdict);
   return { daemon, ...app };
 }
 
@@ -164,7 +168,7 @@ describe("who may start", () => {
 
 describe("a correction", () => {
   const answers = { "run.get": () => STOPPED };
-  const at = `/new?corrects=${STOPPED.id}`;
+  const at = `/new?follows=${STOPPED.id}`;
 
   it("holds the stopped run's workflow and project, and starts from its request", async () => {
     const { daemon } = await open(at, { answers, projects: [SHOP] });
@@ -174,7 +178,7 @@ describe("a correction", () => {
     expect(pill.disabled).toBe(true);
     expect(screen.queryByRole("button", { name: PROJECT })).toBeNull();
     await correct(daemon);
-    expect(starts(daemon)).toEqual([expect.objectContaining({ corrects: STOPPED.id })]);
+    expect(starts(daemon)).toEqual([expect.objectContaining({ follows: STOPPED.id })]);
   });
 
   it("says why the daemon named no commit, and asks it again with the next try", async () => {
@@ -213,12 +217,35 @@ describe("a correction", () => {
     daemon.sentTo("run.start")[0]?.resolve(STARTED);
     await settle();
     expect(router.state.location.pathname).toBe(`/runs/${STARTED.id}`);
-    await act(() => router.navigate({ to: "/new", search: { corrects: STOPPED.id } }));
+    await act(() => router.navigate({ to: "/new", search: { follows: STOPPED.id } }));
     await settle();
     expect(request().value).toBe("Round refunds");
     await correct(daemon);
     const [first, second] = starts(daemon).map((params) => params.idempotency_key);
     expect(second).not.toBe(first);
+  });
+});
+
+describe("a run that follows a finished one", () => {
+  it("holds its workflow, asks for the next request and starts from its change", async () => {
+    const finished = { ...STOPPED, status: "finished", branch: "yunta/round-refunds" } as RunView;
+    const answers = { "run.get": () => finished };
+    const { daemon } = await open(`/new?follows=${finished.id}`, { answers }, null);
+    const [asked] = daemon.sentTo("run.preflight");
+    expect(asked?.params).toMatchObject({ follows: finished.id });
+    const follows = { run: finished.id, continues: true };
+    asked?.resolve({ ...reportOf(asked.params, "readiness", {}), follows });
+    await settle();
+    expect(title()).toBe(`Follow-up run in ${PROJECT} from yunta/round-refunds`);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Workflow: tidy" }).disabled).toBe(
+      true,
+    );
+    expect(request().value).toBe("");
+    await write("Round credits too");
+    await press("Start run");
+    expect(starts(daemon)).toEqual([
+      expect.objectContaining({ follows: finished.id, request: "Round credits too" }),
+    ]);
   });
 });
 
@@ -316,11 +343,11 @@ describe("a way out that leaves the screen", () => {
 
   it("comes back to the correction it was paused on", async () => {
     const answers = { "run.get": () => STOPPED };
-    const at = `/new?corrects=${STOPPED.id}`;
+    const at = `/new?follows=${STOPPED.id}`;
     const { router } = await open(at, { answers }, { issues: [NO_RUNNER] });
     await press("Open Project Settings");
     await press("Recheck and continue");
-    expect(router.state.location.search).toEqual({ corrects: STOPPED.id });
+    expect(router.state.location.search).toEqual({ follows: STOPPED.id });
     expect(screen.queryByText("Setup paused · tidy")).toBeNull();
   });
 

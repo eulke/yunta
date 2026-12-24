@@ -103,9 +103,9 @@ export function RunDetailPage({
   const graphQuery = useWorkflowGraph(null, runId, workspaceReady && tab === "map");
   const eventsQuery = useRunEvents(runId, workspaceReady && (tab === "map" || tab === "events"));
   const events = eventsQuery.data?.items ?? [];
-  const corrections = useRuns(
+  const others = useRuns(
     true,
-    workspaceReady && run?.status === "stopped",
+    workspaceReady && (run?.status === "stopped" || run?.status === "finished"),
     run?.target?.project_id ?? run?.project,
     run?.target?.workspace,
   );
@@ -160,7 +160,7 @@ export function RunDetailPage({
   const failure = run.failures?.findLast((f) => f.node === current);
   const outcome = run.delivery.at(-1);
   const final = run.status === "finished" || run.status === "closed";
-  const related = corrections.data?.items?.filter((r) => r.corrects === run.id) ?? [];
+  const followedBy = others.data?.items?.filter((r) => r.follows?.run === run.id) ?? [];
   const started = events.find((e) => e.body.kind === "run_created");
   const finished = events.find(
     (e) => e.body.kind === "run_finished" || e.body.kind === "run_closed",
@@ -307,7 +307,7 @@ export function RunDetailPage({
                 <div className="flex flex-wrap gap-2">
                   <Button
                     variant={failure ? "primary" : "secondary"}
-                    onClick={() => void navigate({ to: "/new", search: { corrects: run.id } })}
+                    onClick={() => void navigate({ to: "/new", search: { follows: run.id } })}
                   >
                     Prepare correction
                   </Button>
@@ -349,22 +349,23 @@ export function RunDetailPage({
           )}
         </section>
       ) : null}
-      {run.corrects ? (
+      {run.follows ? (
         <p className="text-label">
-          Correction for{" "}
-          <Link className={rowAction} to="/runs/$runId" params={{ runId: run.corrects }}>
-            {shortRunId(run.corrects)}
+          Follows{" "}
+          <Link className={rowAction} to="/runs/$runId" params={{ runId: run.follows.run }}>
+            {shortRunId(run.follows.run)}
           </Link>
+          {run.follows.continues ? " and starts from its change" : null}
         </p>
       ) : null}
-      {related.map((item) => (
+      {followedBy.map((item) => (
         <Link className={rowAction} key={item.id} to="/runs/$runId" params={{ runId: item.id }}>
-          Correction {shortRunId(item.id)} · {item.outcome ?? item.status}{" "}
+          Followed by {shortRunId(item.id)} · {item.outcome ?? item.status}{" "}
           <ArrowRight className="size-4" />
         </Link>
       ))}
-      {run.status === "stopped" && corrections.isError ? (
-        <ErrorBanner error={corrections.error} onRetry={() => void corrections.refetch()} />
+      {others.isError ? (
+        <ErrorBanner error={others.error} onRetry={() => void others.refetch()} />
       ) : null}
       <div className="flex items-center gap-x-3 justify-between flex-wrap my-1">
         <details className="group min-w-0 open:basis-full">
