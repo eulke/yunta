@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use yunta_domain::config::Config;
 use yunta_domain::event::{Actor, RunFollows, RunOutcome, RunStatus};
+use yunta_domain::fold::RunState;
 use yunta_domain::id::{ProjectId, RunId};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::RunRequest;
@@ -148,21 +149,20 @@ impl Engine {
 
     /// The change `run` leaves to the one that follows it, before anybody asks whether it merged.
     fn change_left_by(&self, run: &RunView) -> Result<Option<Change>, ProtocolError> {
-        let left = |by: RunId, commit: String| Change {
-            by,
-            commit,
-            merge: None,
-        };
-        if run.status == RunStatus::Finished && run.outcome == Some(RunOutcome::Delivered) {
-            return Ok(Some(left(run.id.clone(), run.head_commit.clone())));
-        }
-        let follows = self.fold_run_state(&run.id)?.follows;
-        Ok(follows.and_then(|follows| follows.includes).map(|by| {
-            // Once the run that made it is deleted, its change is what this one started from.
-            let commit = self
-                .get_run(&by)
-                .map_or_else(|_| run.base_sha.clone(), |by| by.head_commit);
-            left(by, commit)
+        let state = self.fold_run_state(&run.id)?;
+        Ok(whose_change_is_left(&run.id, &state).map(|by| {
+            let commit = if by == run.id {
+                run.head_commit.clone()
+            } else {
+                // Once the run that made it is deleted, its change is what this one started from.
+                self.get_run(&by)
+                    .map_or_else(|_| run.base_sha.clone(), |by| by.head_commit)
+            };
+            Change {
+                by,
+                commit,
+                merge: None,
+            }
         }))
     }
 
@@ -282,6 +282,15 @@ impl Engine {
         }
         Ok(false)
     }
+}
+
+/// The run whose change `run` leaves to the one that follows it: its own, once it delivered one,
+/// or else the one it started from.
+pub(crate) fn whose_change_is_left(run: &RunId, state: &RunState) -> Option<RunId> {
+    if state.status == RunStatus::Finished && state.outcome == Some(RunOutcome::Delivered) {
+        return Some(run.clone());
+    }
+    state.follows.as_ref()?.includes.clone()
 }
 
 /// The base a request names. A blank one names none.

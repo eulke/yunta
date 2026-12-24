@@ -11484,14 +11484,16 @@ impl Engine {
             return Err(unavailable());
         }
         let handle = self
-            .live_sessions
-            .lock()
-            .map_err(|_| unavailable())?
-            .get(&session)
-            .filter(|h| h.run_id == params.run_id)
-            .cloned()
+            .live_session(&params.run_id, &session)
             .ok_or_else(unavailable)?;
         Ok(SteeringTarget::Local(session, handle))
+    }
+
+    fn live_session(&self, run_id: &RunId, session: &SessionId) -> Option<LiveSessionHandle> {
+        let live = self.live_sessions.lock().ok()?;
+        live.get(session)
+            .filter(|handle| handle.run_id == *run_id)
+            .cloned()
     }
 
     pub(crate) fn stop_and_fence_workers(
@@ -12470,6 +12472,17 @@ impl Engine {
         }
     }
 
+    /// What the person asked of `run_id`, for a workflow that takes a request.
+    pub(crate) fn request_of(&self, run_id: &RunId, events: &[Event]) -> Option<String> {
+        let kept = self.requests.lock().ok();
+        kept.and_then(|kept| kept.get(run_id).cloned()).or_else(|| {
+            events.iter().find_map(|event| match &event.body {
+                EventBody::RunCreated { inputs, .. } => inputs.get("request").cloned(),
+                _ => None,
+            })
+        })
+    }
+
     /// Returns the folded [`RunView`] snapshot for `run_id`.
     pub fn get_run(&self, run_id: &RunId) -> Result<RunView, ProtocolError> {
         let (events, live) = self.budgets.snapshot(self, run_id)?;
@@ -12482,17 +12495,7 @@ impl Engine {
             .then(|| self.workflow_for_run(run_id))
             .flatten();
         let wf = checked.as_ref().map(|c| &c.workflow).or(fallback.as_ref());
-        let req = self
-            .requests
-            .lock()
-            .ok()
-            .and_then(|m| m.get(run_id).cloned())
-            .or_else(|| {
-                events.iter().find_map(|ev| match &ev.body {
-                    EventBody::RunCreated { inputs, .. } => inputs.get("request").cloned(),
-                    _ => None,
-                })
-            });
+        let req = self.request_of(run_id, &events);
         let mut view =
             project_run_view(run_id, &events, wf, req, &|digest| self.recent_blob(digest));
         self.ended_pull_requests.show_in(&mut view);
@@ -18770,6 +18773,18 @@ impl Engine {
         frame: &ActiveCallFrame,
     ) -> Option<CheckedWorkflow> {
         let events = self.events_for_run(run_id).ok()?;
+        self.checked_workflow_for_call_in(run_id, &events, root_state, call_path, frame)
+    }
+
+    /// The same, for a caller that already read the log.
+    pub(crate) fn checked_workflow_for_call_in(
+        &self,
+        run_id: &RunId,
+        events: &[Event],
+        root_state: &RunState,
+        call_path: &NodePath,
+        frame: &ActiveCallFrame,
+    ) -> Option<CheckedWorkflow> {
         let mut ancestors: Vec<&ActiveCallFrame> = root_state
             .active_calls
             .values()
@@ -18780,7 +18795,7 @@ impl Engine {
             ancestors.into_iter().map(|f| f.workflow.clone()).collect();
         self.checked_workflow_for_recorded_call(
             run_id,
-            &events,
+            events,
             root_state,
             call_path,
             frame,

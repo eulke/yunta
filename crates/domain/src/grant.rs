@@ -367,10 +367,16 @@ impl GrantProposal {
 }
 
 /// What stopped `node` at a cap, as every screen reads it:
-/// `sort stopped: 30m 1s of wall time, over its cap of 30m`. The measured amount rounds up to the
-/// cap's grain, so a node over its cap reads over it.
+/// `sort stopped: 30m 1s of wall time, over its cap of 30m`.
 #[must_use]
 pub fn cap_stop(node: &NodePath, cap: CapKind, used: u64, allowed: u64) -> String {
+    format!("{node} stopped: {}", at_cap(cap, used, allowed))
+}
+
+/// How much a step used of what it may: `30m 1s of wall time, over its cap of 30m`. The measured
+/// amount rounds up to the cap's grain, so a node over its cap reads over it.
+#[must_use]
+pub fn at_cap(cap: CapKind, used: u64, allowed: u64) -> String {
     let notation = cap.notation();
     let relation = if used > allowed { "over" } else { "at" };
     let whose = if cap.belongs_to_run() {
@@ -379,7 +385,7 @@ pub fn cap_stop(node: &NodePath, cap: CapKind, used: u64, allowed: u64) -> Strin
         "its"
     };
     format!(
-        "{node} stopped: {} {}, {relation} {whose} cap of {}",
+        "{} {}, {relation} {whose} cap of {}",
         notation.reading(notation.round_up(used)),
         cap.unit_words(),
         notation.reading(allowed)

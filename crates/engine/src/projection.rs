@@ -138,6 +138,46 @@ impl TaskPlans {
     }
 }
 
+/// What the run's own checks said of a commit, in numbers. A check that was not meant to run
+/// counts on neither side.
+pub(crate) fn delivery_of(commit: &str, results: &[CriterionJudgment]) -> DeliveryView {
+    let passed_checks = results
+        .iter()
+        .filter(|r| matches!(r.verdict, CriterionVerdict::Green))
+        .count();
+    let failed_checks = results
+        .iter()
+        .filter(|r| {
+            !matches!(
+                r.verdict,
+                CriterionVerdict::Green | CriterionVerdict::Skipped { .. }
+            )
+        })
+        .count();
+    DeliveryView {
+        commit: commit.to_owned(),
+        passed: failed_checks == 0,
+        passed_checks,
+        failed_checks,
+        clone_ms: 0,
+        command_ms: results.iter().map(|r| r.duration_ms).sum(),
+    }
+}
+
+/// What an agent that needs files out of its reach asks.
+pub(crate) fn scope_asks(who: &str, paths: &[String]) -> String {
+    format!("Allow {who} to edit {}?", paths.join(", "))
+}
+
+/// What a waived proof still leaves in place, for the person who is asked to waive it.
+pub(crate) const CONTEST_WAIVES: &str =
+    "Waiving the base proof keeps candidate and delivery checks. Full approval waives all three.";
+
+/// What an agent that finds a check wrong asks.
+pub(crate) fn contest_asks(criterion: &str, who: &str) -> String {
+    format!("Accept {criterion} without proof for {who}?")
+}
+
 /// Folds `events` into a [`RunView`] snapshot using optional `workflow` metadata.
 pub fn project_run_view(
     run_id: &RunId,
@@ -401,28 +441,7 @@ pub fn project_run_view(
             EventBody::DeliveryJudged {
                 commit, results, ..
             } => {
-                let passed_checks = results
-                    .iter()
-                    .filter(|r| matches!(r.verdict, CriterionVerdict::Green))
-                    .count();
-                let failed_checks = results
-                    .iter()
-                    .filter(|r| {
-                        !matches!(
-                            r.verdict,
-                            CriterionVerdict::Green | CriterionVerdict::Skipped { .. }
-                        )
-                    })
-                    .count();
-                let command_ms = results.iter().map(|r| r.duration_ms).sum();
-                deliveries.push(DeliveryView {
-                    commit: commit.clone(),
-                    passed: failed_checks == 0,
-                    passed_checks,
-                    failed_checks,
-                    clone_ms: 0,
-                    command_ms,
-                });
+                deliveries.push(delivery_of(commit, results));
             }
             EventBody::TreeLeased {
                 lease_id,
@@ -807,6 +826,20 @@ fn criteria_of(task: &TaskItem) -> impl Iterator<Item = BaseCriterionView> + '_ 
     })
 }
 
+/// Every check a plan promises with the proofs written for it, before anybody judged one.
+pub(crate) fn promised(
+    plan: &TasksDocument,
+    proof: Option<&SpecDocument>,
+) -> Vec<BaseCriterionView> {
+    let mut documents = ShownSlotDocs::default();
+    for (task, tests) in proof.into_iter().flat_map(|spec| &spec.tasks) {
+        documents.add_proof(task, tests);
+    }
+    let mut checks: Vec<_> = plan.tasks.iter().flat_map(criteria_of).collect();
+    checks.append(&mut documents.checks);
+    checks
+}
+
 /// What a check said of the base commit.
 fn base_status(verdict: &CriterionVerdict) -> &'static str {
     match verdict {
@@ -899,8 +932,7 @@ pub(crate) fn project_run_plan(
     for (task, tests) in proof.iter().flat_map(|spec| &spec.tasks) {
         documents.add_proof(task, tests);
     }
-    let mut base_criteria: Vec<_> = plan.tasks.iter().flat_map(criteria_of).collect();
-    base_criteria.append(&mut documents.checks);
+    let mut base_criteria = promised(&plan, proof.as_ref());
     for check in &mut base_criteria {
         if let Some(status) = on_base.get(check.criterion_id.as_str()) {
             check.base_status = (*status).into();
@@ -1314,10 +1346,8 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                                     .get(&(s, Some(decision)))
                                     .or_else(|| scope_requests.get(&(s, None)))
                             }) {
-                                request_question = Some(format!(
-                                    "Allow {task} to edit {}?\n{reason}",
-                                    paths.join(", ")
-                                ));
+                                request_question =
+                                    Some(format!("{}\n{reason}", scope_asks(&task, paths)));
                             }
                         }
                         DecisionKind::Contest => {
@@ -1327,7 +1357,8 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                             {
                                 let task = owner.as_ref().map_or(task, ToString::to_string);
                                 request_question = Some(format!(
-                                    "Accept {criterion} without proof for {task}? Waiving the base proof keeps candidate and delivery checks. Full approval waives all three.\n{reason}"
+                                    "{} {CONTEST_WAIVES}\n{reason}",
+                                    contest_asks(criterion, &task)
                                 ));
                             }
                         }
