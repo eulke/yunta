@@ -74,7 +74,7 @@ export function NewRunScreen({
   }, [draft, mayStart]);
 
   // The address picks the workflow once: from then on the person does.
-  const listed = workflows.data !== undefined;
+  const listed = workflows.data !== undefined && !model.awaitsWorkflows();
   useLayoutEffect(() => {
     if (!workflow || !listed) return;
     draft.act({ kind: "pick_workflow", workflow });

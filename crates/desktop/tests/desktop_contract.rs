@@ -11409,7 +11409,8 @@ mod new_run_script {
     }
 
     /// A person can write before the workflows of a project arrive. There is none to start, so the
-    /// start is off and no press sends one. Once they arrive it starts with what was written.
+    /// start is off and no press sends one, not even the one they arrive during. After it the
+    /// start sends what was written.
     ///
     /// Reached by: `crates/render/src/new_run.rs`
     #[gpui::test]
@@ -11430,8 +11431,15 @@ mod new_run_script {
         desk.click("new-run-start");
         desk.press(&primary("enter"));
         desk.nothing_sent();
+        let start = desk.bounds("new-run-start").expect("the start is painted");
+        desk.cx
+            .simulate_mouse_down(start.center(), MouseButton::Left, Modifiers::none());
         drop(listing);
         desk.settle();
+        desk.cx
+            .simulate_mouse_up(start.center(), MouseButton::Left, Modifiers::none());
+        desk.settle();
+        assert!(!ScriptDaemon::awaits(&desk.daemon.starts));
         assert_eq!(desk.at("new-run-start").description, "");
         desk.sent_runs();
         desk.click("new-run-start");

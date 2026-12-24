@@ -65,23 +65,28 @@ export class Draft {
   }
 
   projectRead(project: ProjectView): void {
-    this.model.projectRead(project);
-    this.changed();
+    this.land(() => {
+      this.model.projectRead(project);
+      this.changed();
+    });
   }
 
   workflowsListed(workflows: readonly WorkflowSummaryView[]): void {
-    this.react(this.model.workflowsListed(workflows));
+    this.land(() => this.react(this.model.workflowsListed(workflows)));
   }
 
   runsListed(runs: readonly RunView[]): void {
-    this.model.runsListed(runs);
-    this.changed();
+    this.land(() => {
+      this.model.runsListed(runs);
+      this.changed();
+    });
   }
 
   /**
    * Keeps the daemon's answers back until `letAnswersLand`, while the start control is pressed.
    * An answer that paints a notice moves that control, and a press that ends on another element
-   * is no click: the start would be lost.
+   * is no click: the start would be lost. One that turns the control on would make a start of a
+   * click on a control that was off.
    */
   keepAnswersBack(): void {
     this.keptBack ??= [];

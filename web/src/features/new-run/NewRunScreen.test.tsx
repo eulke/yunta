@@ -518,6 +518,26 @@ describe("under a hand and a keyboard", () => {
     expect(starts(daemon)).toEqual([expect.objectContaining({ request: "Round refunds" })]);
   });
 
+  // The click that ends the press is still one on a start that was off, and would send the first
+  // workflow of a list nobody saw.
+  it("starts nothing when the workflows arrive during the press", async () => {
+    let arrive = (_: unknown) => {};
+    const listed = new Promise((resolve) => {
+      arrive = resolve;
+    });
+    const { daemon } = await open("/new", { answers: { "workflow.list": () => listed } });
+    await write("Round refunds");
+    const button = screen.getByRole("button", { name: "Start run" });
+    fireEvent.pointerDown(button);
+    arrive({ items: scriptSummaries() });
+    await settle();
+    fireEvent.pointerUp(button);
+    fireEvent.click(button);
+    await settle();
+    expect(starts(daemon)).toEqual([]);
+    expect(button.getAttribute("aria-disabled")).toBe("false");
+  });
+
   // A notice that lands between the press and its click would move the button from under it.
   it("keeps an answer back while the start is pressed", async () => {
     const { daemon } = await open("/new?workflow=tidy");
