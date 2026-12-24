@@ -112,6 +112,24 @@ impl Engine {
         req: &RunRequest,
         project: &str,
     ) -> Result<FollowedRun, ProtocolError> {
+        let mut followed = self.run_to_follow(follows, req, project)?;
+        if named_base(req.base.as_deref()).is_none() {
+            if let Some(change) = &mut followed.change {
+                // Boxed because every start has room for this question, also the ones that follow
+                // nothing, and asking the forge can go as far as driving the run it is about.
+                change.merge = Box::pin(self.merge_of(change)).await;
+            }
+        }
+        Ok(followed)
+    }
+
+    /// The run `follows` names, before anybody asks whether its change merged.
+    fn run_to_follow(
+        &self,
+        follows: &RunId,
+        req: &RunRequest,
+        project: &str,
+    ) -> Result<FollowedRun, ProtocolError> {
         let earlier = self.get_run(follows)?;
         if earlier.project.as_deref() != Some(project) {
             return Err(ProtocolError::not_found("run", follows.as_str()));
@@ -134,20 +152,14 @@ impl Engine {
                 },
             ));
         }
-        let mut change = self.change_left_by(&earlier)?;
-        if named_base(req.base.as_deref()).is_none() {
-            if let Some(change) = &mut change {
-                change.merge = self.merge_of(change).await;
-            }
-        }
         Ok(FollowedRun {
             id: earlier.id.clone(),
             repository: target.map(|target| target.repository_id.clone()),
-            change,
+            change: self.change_left_by(&earlier)?,
         })
     }
 
-    /// The change `run` leaves to the one that follows it, before anybody asks whether it merged.
+    /// The change `run` leaves to the one that follows it.
     fn change_left_by(&self, run: &RunView) -> Result<Option<Change>, ProtocolError> {
         let state = self.fold_run_state(&run.id)?;
         Ok(whose_change_is_left(&run.id, &state).map(|by| {
