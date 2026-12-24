@@ -7,6 +7,7 @@ mod ops;
 mod organizations;
 mod platform;
 mod reading;
+mod side_chat;
 mod thread;
 mod workspaces;
 
@@ -33,6 +34,7 @@ use yunta_protocol::methods::{
     ProviderProbeResult, RunDeleteResult, RunGrantResult, RunPruneResult, ScheduleEntry,
     ScheduleFireResult, TokenCreatedView, TokenView, WebhookEntry, WorkflowSaveResult,
 };
+use yunta_protocol::side_chat::SideChat;
 use yunta_protocol::thread::{RunChanges, RunPlan, RunThread};
 use yunta_protocol::views::{
     DaemonStatusView, DecisionSummaryView, DecisionView, MigrationApplyResult, MigrationPlanView,
@@ -77,6 +79,7 @@ pub use self::platform::{
     render_metrics_flaky, render_metrics_summary, render_workspace_preview,
 };
 pub use self::reading::{render_run_changes, render_run_plan, render_run_voice};
+pub use self::side_chat::{render_side_answer, render_side_chat};
 pub use self::thread::render_run_thread;
 pub use self::workspaces::{
     render_work_diagnose, render_work_item, render_work_list, render_workspace,
@@ -168,8 +171,11 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
         Method::RunThread => serde_json::from_value::<RunThread>(val.clone())
             .ok()
             .map(|t| render_run_thread(&t)),
-        // The daemon refuses these, so there is no answer of theirs to draw.
-        Method::SideChatGet | Method::SideChatAsk | Method::SideChatStop => None,
+        Method::SideChatGet | Method::SideChatAsk | Method::SideChatStop => {
+            serde_json::from_value::<SideChat>(val.clone())
+                .ok()
+                .map(|chat| render_side_chat(&chat))
+        }
         Method::DecisionList => serde_json::from_value::<Page<DecisionSummaryView>>(val.clone())
             .ok()
             .map(|p| render_decision_list(&p.items)),

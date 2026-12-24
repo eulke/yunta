@@ -30,6 +30,7 @@ Every `yunta` subcommand calls the daemon over JSON-RPC 2.0. Pass `--json` for s
 | `yunta status <run-id> [--follow] [--node <path>]` | Show run status, live map, or a specific node; `--follow` waits until the run settles and exits as `yunta run` does: `3` when it waits for a decision, `1` when the engine failed to drive it |
 | `yunta read <run-id> [--step <node>\|--plan]` | Read a run from top to bottom: what was asked, what each agent did, the plans, checks, decisions and the change. `--step` reads what the agents of one step said and did in its last visit, and `--plan` the plan the run follows with its proofs |
 | `yunta changes <run-id> [path]` | List the files a run changed with how many lines each, or show the changed lines of one file |
+| `yunta ask <run-id> [question]` | Ask what a run is doing, why, or what comes next, without touching it. The answer grows on a terminal and names what it read. Ctrl-C stops it and exits `130`, and an answer that failed exits `1`. Without a question, show what you asked before and what you could ask |
 | `yunta decide <run-id> [option]` | Inspect a waiting gate, attach inline notes (`--note PART TEXT`), or resolve an option (`--text`). With an option, the notes are recorded with the answer or not at all, and the command says where the text and each note go |
 | `yunta say <run-id> [message] [--interrupt]` | Steer or interrupt a live provider session |
 | `yunta open [run-id]` | Open the local web workspace (or a specific run) in a browser |

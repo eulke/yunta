@@ -13,6 +13,7 @@ use yunta_domain::document::{split_lines, DocumentKind, Part, Passage, QuestionT
 use yunta_domain::event::{DecisionKind, Event, EventBody, RunStatus, StopReason};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{Method, PartNote};
+use yunta_protocol::side_chat::{ExchangeState, SideChat};
 use yunta_protocol::views::{
     DecisionSummaryView, DecisionView, Page, PreflightReport, RunView, VoiceMessage,
 };
@@ -899,6 +900,8 @@ fn decoded<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, ProtocolEr
     })
 }
 
+/// Shows what the person asked about a run, or asks and waits for the answer. On a terminal the
+/// answer grows as it is written. Anywhere else it is printed once, when it ends.
 pub(super) async fn handle_ask(
     ctx: &CommandCtx<'_>,
     run: String,
@@ -910,11 +913,115 @@ pub(super) async fn handle_ask(
             .exec(Method::SideChatGet, json!({ "run_id": run }))
             .await;
     }
-    ctx.exec(
+    let mut growing = growing_region(ctx);
+    let answered = wait_for_answer(ctx, &run, &question, growing.as_mut()).await;
+    if let Some(region) = &mut growing {
+        // best-effort: the answer is printed whole below, whatever stays of the region.
+        let _ = region.clear();
+    }
+    match answered {
+        Ok(answered) => answered,
+        Err(err) => ctx.render_error(&err),
+    }
+}
+
+/// Asks, then reads the chat each time it differs until the question has an end. Ctrl-C stops
+/// the answer, and what it had said is printed.
+async fn wait_for_answer(
+    ctx: &CommandCtx<'_>,
+    run: &str,
+    question: &str,
+    mut growing: Option<&mut LiveRegion<io::Stderr>>,
+) -> Result<CliOutput, ProtocolError> {
+    let mut interrupted = std::pin::pin!(async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    });
+    // A Ctrl-C while the question is on its way waits for it to arrive: there is nothing to
+    // stop before.
+    let mut asking = std::pin::pin!(ctx.invoke(
         Method::SideChatAsk,
-        json!({ "run_id": run, "question": question }),
-    )
-    .await
+        json!({ "run_id": run, "question": question })
+    ));
+    let (mut told, mut stop) = tokio::select! {
+        biased;
+        () = &mut interrupted => (asking.await?, true),
+        asked = &mut asking => (asked?, false),
+    };
+    let mut asked = None;
+    loop {
+        let chat: SideChat = decoded(told.clone())?;
+        let id = *asked.get_or_insert(chat.exchanges.last().map_or(0, |last| last.id));
+        let Some(exchange) = chat.exchanges.iter().find(|exchange| exchange.id == id) else {
+            return Err(ProtocolError::not_found("question", question));
+        };
+        let answer = yunta_render::method_views::render_side_answer(&chat, exchange);
+        let exit_code = match exchange.state {
+            ExchangeState::Answering { .. } if stop => {
+                told = ctx
+                    .invoke(Method::SideChatStop, json!({ "run_id": chat.run }))
+                    .await?;
+                continue;
+            }
+            ExchangeState::Answering { .. } => {
+                if let Some(region) = &mut growing {
+                    // best-effort: the answer is printed whole when it ends.
+                    let _ = region.update(&answer);
+                }
+                let known = json!({ "run_id": chat.run, "after": chat.mark });
+                tokio::select! {
+                    biased;
+                    () = &mut interrupted => stop = true,
+                    next = ctx.invoke(Method::SideChatGet, known) => told = next?,
+                }
+                continue;
+            }
+            ExchangeState::Answered => 0,
+            ExchangeState::Stopped if stop => EXIT_SIGINT,
+            ExchangeState::Stopped | ExchangeState::Failed { .. } => 1,
+        };
+        let mut out = if ctx.flags.json || ctx.flags.tsv {
+            ctx.format_output(Method::SideChatAsk, &told, None)
+        } else {
+            CliOutput::ok(ctx.draw(&answer, false))
+        };
+        out.exit_code = exit_code;
+        return Ok(out);
+    }
+}
+
+/// The part of a terminal an answer grows in, when somebody looks at one.
+fn growing_region(ctx: &CommandCtx<'_>) -> Option<LiveRegion<io::Stderr>> {
+    if !ctx.stream.stderr_tty || ctx.flags.json || ctx.flags.tsv {
+        return None;
+    }
+    let glyphs = ctx.flags.glyphs.map(|glyphs| match glyphs {
+        surco_term::GlyphSet::Ascii => "ascii".to_string(),
+        surco_term::GlyphSet::Unicode => "unicode".to_string(),
+    });
+    let env = TerminalEnv::from_lookup(
+        |name| {
+            let asked = (name == super::YUNTA_ENV_NAMES.glyphs).then(|| glyphs.clone());
+            asked.flatten().or_else(|| std::env::var(name).ok())
+        },
+        &super::YUNTA_ENV_NAMES,
+        ctx.stream.stdout_tty,
+        ctx.stream.stderr_tty,
+    );
+    let columns = ctx.stream.measured_columns;
+    let width = columns
+        .and_then(|c| u16::try_from(c).ok())
+        .filter(|c| *c > 0);
+    Some(LiveRegion::new(
+        io::stderr(),
+        width.unwrap_or(DEFAULT_LIVE_REGION_WIDTH),
+        env.theme(),
+        env.color_depth(ctx.stream.stderr_tty, ctx.flags.color),
+        env.glyphs(),
+        false,
+        true,
+    ))
 }
 
 pub(super) async fn handle_say(

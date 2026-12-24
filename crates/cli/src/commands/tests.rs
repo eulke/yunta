@@ -1057,7 +1057,7 @@ async fn reading_a_run_prints_it_from_top_to_bottom_or_as_the_daemon_answers_it(
 
 /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/method_views/reading.rs`
 #[tokio::test]
-async fn changes_and_questions_go_to_the_daemon_as_they_were_typed() {
+async fn changes_go_to_the_daemon_as_they_were_typed() {
     let id = RunId::example();
     let line = |kind: &str, old: Value, new: Value, text: &str| json!({ "kind": kind, "old": old, "new": new, "text": text });
     let changes = json!({
@@ -1097,23 +1097,72 @@ async fn changes_and_questions_go_to_the_daemon_as_they_were_typed() {
     let args = argv(&["changes", id.as_str()]);
     let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
     assert!(out.stdout.contains("It is gone."), "{}", out.stdout);
+}
 
-    let tx = RecordingTransport::new(json!({}));
-    for typed in [
-        &["ask", id.as_str()][..],
-        &["ask", id.as_str(), "why", "did it", "stop?"],
+/// A chat of one question, as the daemon answers with it.
+fn asked_chat(id: &RunId, state: Value, answer: &str) -> Value {
+    json!({
+        "run": id, "answered_by": "haiku", "mark": answer, "suggestions": [],
+        "spent": { "weighted_tokens": 0 },
+        "exchanges": [{
+            "id": 7, "asked_at": 1_767_225_600_000_i64, "moment": "Working",
+            "question": "why did it stop?", "state": state, "answer": answer, "cites": [],
+        }],
+    })
+}
+
+/// Asking waits for the answer, reading the chat again from the mark it has, and prints it once
+/// when somebody pipes it. An answer that fails says so to a script.
+///
+/// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/method_views/side_chat.rs`
+#[tokio::test]
+async fn asking_waits_for_the_answer_and_prints_it_once() {
+    let id = RunId::example();
+    let answering = json!({ "kind": "answering" });
+    let failed = json!({ "kind": "failed", "reason": "It took too long.", "fix": "Ask it again." });
+    let asks = argv(&["ask", id.as_str(), "why", "did it", "stop?"]);
+    for (end, exit_code, words) in [
+        (json!({ "kind": "answered" }), 0, "It waits for you."),
+        (failed, 1, "It took too long."),
     ] {
-        run_cli_with_context(&argv(typed), &tx, StreamContext::non_tty()).await;
+        let tx = RecordingTransport::with_responses(vec![
+            Ok(asked_chat(&id, answering.clone(), "")),
+            Ok(asked_chat(&id, answering.clone(), "It waits")),
+            Ok(asked_chat(&id, end, "It waits for you.")),
+        ]);
+        let out = run_cli_with_context(&asks, &tx, StreamContext::non_tty()).await;
+        assert_eq!(out.exit_code, exit_code, "{out:?}");
+        assert!(out.stdout.contains(words), "{}", out.stdout);
+        assert_eq!(out.stdout.matches("It waits").count(), 1, "{}", out.stdout);
+        let question = json!({ "run_id": id, "question": "why did it stop?" });
+        assert_eq!(
+            tx.recorded(),
+            [
+                (Method::SideChatAsk, question),
+                (Method::SideChatGet, json!({ "run_id": id, "after": "" })),
+                (
+                    Method::SideChatGet,
+                    json!({ "run_id": id, "after": "It waits" })
+                ),
+            ]
+        );
     }
+
+    let answered = asked_chat(&id, json!({ "kind": "answered" }), "It waits for you.");
+    let tx = RecordingTransport::with_responses(vec![Ok(answered.clone())]);
+    let mut as_json = asks.clone();
+    as_json.push("--json".to_string());
+    let out = run_cli_with_context(&as_json, &tx, StreamContext::non_tty()).await;
+    let printed: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(printed["exchanges"], answered["exchanges"]);
+
+    let tx = RecordingTransport::with_responses(vec![Ok(answered)]);
+    let reads = argv(&["ask", id.as_str()]);
+    let out = run_cli_with_context(&reads, &tx, StreamContext::non_tty()).await;
+    assert!(out.stdout.contains("why did it stop?"), "{}", out.stdout);
     assert_eq!(
         tx.recorded(),
-        [
-            (Method::SideChatGet, json!({ "run_id": id })),
-            (
-                Method::SideChatAsk,
-                json!({ "run_id": id, "question": "why did it stop?" })
-            ),
-        ]
+        [(Method::SideChatGet, json!({ "run_id": id }))]
     );
 }
 

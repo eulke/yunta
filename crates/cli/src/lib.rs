@@ -455,6 +455,8 @@ pub struct SocketRpcTransport {
     auto_spawn_idle_exit: String,
     project_root: Option<PathBuf>,
     client: tokio::sync::Mutex<Option<yunta_client::socket::UnixSocketClient>>,
+    /// Connections for calls that wait, free between two of them.
+    waiting: Mutex<Vec<yunta_client::socket::UnixSocketClient>>,
     role: Arc<Mutex<Option<Role>>>,
     subscribed_topics: Mutex<BTreeSet<String>>,
     notifications_tx: broadcast::Sender<RpcNotification>,
@@ -483,6 +485,7 @@ impl SocketRpcTransport {
             auto_spawn_idle_exit: default_auto_spawn_idle_exit(),
             project_root: None,
             client: tokio::sync::Mutex::new(None),
+            waiting: Mutex::new(Vec::new()),
             role: Arc::new(Mutex::new(None)),
             subscribed_topics: Mutex::new(BTreeSet::new()),
             notifications_tx,
@@ -717,7 +720,35 @@ impl SocketRpcTransport {
         Ok(fresh)
     }
 
+    /// Calls on a connection nothing else uses. A caller that gives up closes it, and the daemon
+    /// is left with nobody to answer.
+    async fn call_apart(&self, method: Method, params: Value) -> Result<Value, ProtocolError> {
+        let free = self.waiting.lock().ok().and_then(|mut free| free.pop());
+        let apart = match free.filter(|client| !client.is_closed()) {
+            Some(client) => client,
+            None => {
+                self.get_or_connect(false).await?;
+                yunta_client::socket::UnixSocketClient::connect_with_project_root(
+                    &self.socket_path,
+                    "yunta",
+                    env!("CARGO_PKG_VERSION"),
+                    self.surface,
+                    self.project_root.as_deref(),
+                )
+                .await?
+            }
+        };
+        let answered = apart.call_raw(method.name(), params).await;
+        if let Ok(mut free) = self.waiting.lock() {
+            free.push(apart);
+        }
+        answered
+    }
+
     async fn call_inner(&self, method: Method, params: Value) -> Result<Value, ProtocolError> {
+        if yunta_client::socket::holds_its_connection(method, &params) {
+            return self.call_apart(method, params).await;
+        }
         let client = self.get_or_connect(false).await?;
         match client.call_raw(method.name(), params.clone()).await {
             Ok(val) => Ok(val),
