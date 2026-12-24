@@ -1509,7 +1509,7 @@ fn open_delivery_failure_decision(
             menu: vec![
                 DecisionOption {
                     id: OptionId::parse("retry").unwrap_or_else(|_| OptionId::example()),
-                    label: "Retry delivery judgment".to_string(),
+                    label: "Retry the checks".to_string(),
                     offered: true,
                     withheld_reason: None,
                     to: None,
