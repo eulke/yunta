@@ -1,0 +1,541 @@
+//! The side chat: a person asks about the run and nothing here reaches it.
+//!
+//! The daemon pushes nothing of a chat, so the window waits for it: `side_chat.get` with the
+//! mark of the chat it has answers as soon as the chat differs. It waits only while a question
+//! is being answered and the pane is open, and never asks when nothing is.
+//!
+//! A draft is words for the box. Taking it puts them there, after what the person wrote, and
+//! sends nothing.
+
+use yunta_protocol::side_chat::{
+    ExchangeState, ReferenceTarget, RunReference, SideChat, SideChatExchange,
+};
+
+use super::writing::Quoted;
+use super::*;
+
+/// The first line of the pane.
+pub const SIDE_CHAT_INTRO: &str = "Ask what it's doing, why, or what comes next. \
+     This chat reads the run and can't change it. Only you see it.";
+
+/// More than three suggestions are a menu to read instead of a question to ask.
+const SUGGESTIONS_SHOWN: usize = 3;
+
+/// The least a cost says: a cent reads as cheap, and `$0.00` as a mistake.
+const LEAST_COST_USD: f64 = 0.01;
+
+/// What a person does in the side chat.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChatAct {
+    Open,
+    Close,
+    Write(String),
+    /// `Ask about this`: the next question is about this place.
+    About(Quoted),
+    DropAbout,
+    /// Asks what is written, or the question a quoted place asks by itself.
+    Ask,
+    /// Asks one of the suggestions.
+    Suggest(String),
+    Stop,
+    /// Asks a question that failed, or that somebody stopped, once more.
+    AskAgain(u64),
+    /// Puts the draft of an answer in the run's box.
+    UseDraft(u64),
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct SideChatPane {
+    open: bool,
+    chat: Option<SideChat>,
+    /// A `side_chat.get` is on its way.
+    waits: bool,
+    asked: Option<Asked>,
+    text: String,
+    about: Option<Quoted>,
+    problem: Option<ProtocolError>,
+    /// What became of the draft of an exchange, by its id.
+    used: BTreeMap<u64, &'static str>,
+}
+
+/// A question on its way to the daemon.
+#[derive(Debug, Clone)]
+struct Asked {
+    question: String,
+    about: Option<RunReference>,
+    /// The last exchange there was when it went.
+    after: Option<u64>,
+    /// The connection dropped with it on its way, so only the chat says whether it arrived.
+    lost: bool,
+}
+
+impl Asked {
+    fn arrived_in(&self, chat: &SideChat) -> bool {
+        let last = chat.exchanges.last();
+        last.is_some_and(|last| Some(last.id) > self.after && last.question == self.question)
+    }
+}
+
+impl SideChatPane {
+    pub(super) const fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Whether a question could be asked from the box. Before the chat was read, `may_ask` says.
+    pub(super) fn takes_questions(&self, may_ask: bool) -> bool {
+        may_ask && (self.chat.as_ref()).is_none_or(|chat| chat.unavailable.is_none())
+    }
+
+    /// The window is hidden: nothing waits, and the pane stays as the person left it.
+    pub(super) fn rest(&mut self) {
+        self.waits = false;
+    }
+
+    pub(super) fn forget_the_read(&mut self) {
+        self.waits = false;
+        if let Some(asked) = &mut self.asked {
+            asked.lost = true;
+        }
+    }
+
+    /// Puts a question that did not arrive back in the box, unless something is written there.
+    fn give_the_question_back(&mut self) {
+        let asked = self.asked.take();
+        if let Some(asked) = asked.filter(|_| self.text.trim().is_empty()) {
+            self.text = asked.question;
+        }
+    }
+
+    fn lost_a_question(&self) -> bool {
+        self.asked.as_ref().is_some_and(|asked| asked.lost)
+    }
+
+    fn answering(&self) -> bool {
+        let last = self
+            .chat
+            .iter()
+            .flat_map(|chat| &chat.exchanges)
+            .next_back();
+        self.asked.is_some()
+            || last.is_some_and(|last| matches!(last.state, ExchangeState::Answering { .. }))
+    }
+}
+
+/// A row of the side chat, from top to bottom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatRow {
+    /// Where the run was from here on.
+    Moment(String),
+    Exchange(ExchangeView),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExchangeView {
+    /// Absent while the question is on its way.
+    pub id: Option<u64>,
+    /// The place it is about.
+    pub about: Option<String>,
+    pub question: String,
+    /// `Reading the diff`, while nothing is written yet.
+    pub reading: Option<String>,
+    pub answer: String,
+    pub cites: Vec<RunReference>,
+    /// `Add to my note`, or what it does with what the box takes. Absent without a draft or a
+    /// box.
+    pub draft: Option<String>,
+    /// What became of the draft.
+    pub used: Option<&'static str>,
+    /// Why it has no answer, or that somebody stopped it.
+    pub problem: Option<String>,
+    /// It offers `Stop`, `Ask again` and `Copy`.
+    pub stops: bool,
+    pub asks_again: bool,
+    pub copies: bool,
+}
+
+/// The bottom of the side chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatBox {
+    pub about: Option<String>,
+    pub text: String,
+    pub placeholder: &'static str,
+    pub suggestions: Vec<String>,
+    /// Why nothing can be asked at this time.
+    pub off: Option<String>,
+    /// What answers and what it cost. Empty when nothing can answer.
+    pub cost: String,
+}
+
+impl RunWindow {
+    pub(super) fn may_ask(&self) -> bool {
+        self.reader.role.can_invoke(Method::SideChatAsk)
+    }
+
+    pub(super) fn chat_act(&mut self, act: ChatAct) -> Reaction {
+        match act {
+            ChatAct::Open => {
+                self.chat.open = true;
+                Reaction::focus(Focus::ChatText).and(self.chat_wakes())
+            }
+            ChatAct::Close => {
+                self.chat.open = false;
+                self.chat.waits = false;
+                Reaction::focus(Focus::Text)
+            }
+            ChatAct::Write(text) => {
+                self.chat.text = text;
+                Reaction::default()
+            }
+            ChatAct::About(place) => {
+                self.chat.open = true;
+                self.chat.about = Some(place);
+                Reaction::focus(Focus::ChatText).and(self.chat_wakes())
+            }
+            ChatAct::DropAbout => {
+                self.chat.about = None;
+                Reaction::focus(Focus::ChatText)
+            }
+            ChatAct::Ask => {
+                let typed = self.chat.text.trim().to_string();
+                let question = if typed.is_empty() {
+                    self.question_of_the_place().unwrap_or_default().to_string()
+                } else {
+                    typed
+                };
+                let reaction = self.ask(question, true);
+                if !reaction.send.is_empty() {
+                    self.chat.text.clear();
+                }
+                reaction
+            }
+            ChatAct::Suggest(question) => self.ask(question, true),
+            ChatAct::Stop if self.chat.answering() && self.link == Link::Online => {
+                Reaction::send(Call::StopChat(self.this_run()))
+            }
+            ChatAct::Stop => Reaction::default(),
+            ChatAct::AskAgain(id) => {
+                let failed = self.exchange(id).filter(|exchange| can_ask_again(exchange));
+                match failed.map(|it| (it.question.clone(), it.about.clone())) {
+                    Some((question, about)) => self.ask_about(question, about),
+                    None => Reaction::default(),
+                }
+            }
+            ChatAct::UseDraft(id) => self.use_draft(id),
+        }
+    }
+
+    /// Asks the side chat what is written in the run's box and empties it. When the chat cannot
+    /// take it yet, the words wait in the chat's own box.
+    pub(super) fn ask_aside(&mut self) -> Reaction {
+        let Some(draft) = self.draft_in_the_box() else {
+            return Reaction::default();
+        };
+        let question = std::mem::take(&mut draft.text).trim().to_string();
+        self.chat.open = true;
+        let reaction = self.ask(question.clone(), false);
+        if reaction.send.is_empty() {
+            let held = std::mem::take(&mut self.chat.text);
+            self.chat.text = if held.trim().is_empty() {
+                question
+            } else {
+                format!("{}\n{question}", held.trim_end())
+            };
+            return Reaction::focus(Focus::ChatText).and(self.chat_wakes());
+        }
+        reaction
+    }
+
+    fn ask(&mut self, question: String, about_the_place: bool) -> Reaction {
+        if question.is_empty() || self.chat_off().is_some() {
+            return Reaction::default();
+        }
+        let about = if about_the_place {
+            self.chat.about.take()
+        } else {
+            None
+        };
+        let about = about.map(|place| place.reference(self.entries()));
+        self.ask_about(question, about)
+    }
+
+    fn ask_about(&mut self, question: String, about: Option<RunReference>) -> Reaction {
+        if self.chat_off().is_some() {
+            return Reaction::default();
+        }
+        self.chat.problem = None;
+        let last = (self.chat.chat.iter()).flat_map(|chat| &chat.exchanges);
+        self.chat.asked = Some(Asked {
+            question: question.clone(),
+            about: about.clone(),
+            after: last.map(|exchange| exchange.id).next_back(),
+            lost: false,
+        });
+        Reaction::send(Call::Ask(SideChatAskParams {
+            run_id: self.id.clone(),
+            question,
+            about,
+        }))
+        .and(Reaction::focus(Focus::ChatText))
+    }
+
+    /// What a place asks by itself, when the person writes nothing.
+    fn question_of_the_place(&self) -> Option<&'static str> {
+        let place = self.chat.about.as_ref()?;
+        Some(match place.reference(self.entries()).to {
+            ReferenceTarget::Choice { .. } => "Why not the alternatives?",
+            _ => "What does this do?",
+        })
+    }
+
+    /// The daemon has the question: what `side_chat.ask` answers.
+    pub fn question_taken(&mut self, chat: SideChat) -> Reaction {
+        self.chat.asked = None;
+        self.chat_read(chat)
+    }
+
+    /// The daemon did not take the question. It goes back to its box, with why.
+    pub fn question_refused(&mut self, error: ProtocolError) -> Reaction {
+        self.chat.problem = Some(error);
+        self.chat.give_the_question_back();
+        Reaction::default()
+    }
+
+    /// The chat as the daemon has it: what `side_chat.get` and `side_chat.stop` answer. One that
+    /// lacks a question this window shows is older and is dropped.
+    pub fn chat_read(&mut self, chat: SideChat) -> Reaction {
+        let newest = |chat: &SideChat| chat.exchanges.last().map(|exchange| exchange.id);
+        self.chat.waits = false;
+        let older = (self.chat.chat.as_ref()).is_some_and(|held| newest(&chat) < newest(held));
+        if !older {
+            match self.chat.asked.take() {
+                Some(asked) if asked.lost && asked.arrived_in(&chat) => {}
+                asked => self.chat.asked = asked,
+            }
+            if self.chat.lost_a_question() {
+                self.chat.give_the_question_back();
+            }
+            self.chat.problem = None;
+            self.chat.chat = Some(chat);
+        }
+        self.chat_wakes()
+    }
+
+    /// The chat could not be read. What it showed stays.
+    pub fn chat_unread(&mut self, error: ProtocolError) -> Reaction {
+        self.chat.waits = false;
+        self.chat.problem = Some(error);
+        if self.chat.lost_a_question() {
+            self.chat.give_the_question_back();
+        }
+        Reaction::default()
+    }
+
+    /// Reads the chat when nobody did or a question was lost, and waits for the answer being
+    /// written.
+    pub(super) fn chat_wakes(&mut self) -> Reaction {
+        let pane = &self.chat;
+        let idle = !self.open || !pane.open || pane.waits || self.link != Link::Online;
+        let lost = pane.lost_a_question();
+        let held = pane.chat.as_ref().filter(|_| !lost);
+        let after = held.map(|chat| chat.mark.clone());
+        if idle || (pane.asked.is_some() && !lost) || (after.is_some() && !pane.answering()) {
+            return Reaction::default();
+        }
+        self.chat.waits = true;
+        Reaction::send(Call::ReadChat(SideChatGetParams {
+            run_id: self.id.clone(),
+            after,
+        }))
+    }
+
+    fn exchange(&self, id: u64) -> Option<&SideChatExchange> {
+        let exchanges = self.chat.chat.iter().flat_map(|chat| &chat.exchanges);
+        exchanges.into_iter().find(|exchange| exchange.id == id)
+    }
+
+    /// What taking a draft does and what it says afterwards, by what the box takes.
+    fn draft_goes(&self) -> Option<(String, &'static str)> {
+        let to = &self.addressee()?.to;
+        Some(match to {
+            AddresseeKind::Decision { .. } => ("Add to my note".to_string(), "Added to your note"),
+            AddresseeKind::Session { .. } | AddresseeKind::NextAgent { .. } => {
+                let agent = self.agent_in_the_box().unwrap_or("the agent");
+                (format!("Draft it for {agent}"), "Left in the message box")
+            }
+            AddresseeKind::NextRun { .. } => (
+                "Use it for a follow-up".to_string(),
+                "Left as the next request",
+            ),
+        })
+    }
+
+    fn use_draft(&mut self, id: u64) -> Reaction {
+        let words = self
+            .exchange(id)
+            .and_then(|exchange| exchange.draft.clone());
+        let (Some(words), Some((_, used))) = (words, self.draft_goes()) else {
+            return Reaction::default();
+        };
+        if self.is_sending() || self.chat.used.contains_key(&id) {
+            return Reaction::default();
+        }
+        self.confirming = None;
+        if let Some(draft) = self.draft_in_the_box() {
+            draft.append(&words);
+        }
+        self.chat.used.insert(id, used);
+        Reaction::focus(Focus::Text)
+    }
+
+    // What it says.
+
+    #[must_use]
+    pub const fn side_chat_is_open(&self) -> bool {
+        self.chat.open
+    }
+
+    /// Why no question can be asked at this time.
+    fn chat_off(&self) -> Option<String> {
+        let chat = self.chat.chat.as_ref();
+        if !self.may_ask() && chat.is_none() {
+            return Some("You can read this run. Asking about it spends tokens.".to_string());
+        }
+        if let Some(line) = self.link_line() {
+            return Some(line.text);
+        }
+        if let Some(refusal) = chat.and_then(|chat| chat.unavailable.as_ref()) {
+            return Some(format!("{} {}", refusal.message, refusal.fix));
+        }
+        (self.chat.answering()).then(|| "It is still answering.".to_string())
+    }
+
+    /// The exchanges, with the run's moment wherever it changed between two of them, and once
+    /// more after the last when the run moved since.
+    #[must_use]
+    pub fn side_chat(&self) -> Vec<ChatRow> {
+        let mut rows = Vec::new();
+        let mut at: Option<&str> = None;
+        for exchange in self.chat.chat.iter().flat_map(|chat| &chat.exchanges) {
+            if at.is_some_and(|at| at != exchange.moment) {
+                rows.push(ChatRow::Moment(exchange.moment.clone()));
+            }
+            at = Some(&exchange.moment);
+            rows.push(ChatRow::Exchange(self.exchange_view(exchange)));
+        }
+        let moment = self.thread.as_ref().map(|thread| thread.moment.as_str());
+        if let Some(moment) = moment.filter(|moment| at.is_some_and(|at| at != *moment)) {
+            rows.push(ChatRow::Moment(moment.to_string()));
+        }
+        if let Some(asked) = &self.chat.asked {
+            rows.push(ChatRow::Exchange(ExchangeView {
+                id: None,
+                about: asked.about.as_ref().map(|about| about.label.clone()),
+                question: asked.question.clone(),
+                reading: Some("Reading the run".to_string()),
+                answer: String::new(),
+                cites: Vec::new(),
+                draft: None,
+                used: None,
+                problem: None,
+                stops: false,
+                asks_again: false,
+                copies: false,
+            }));
+        }
+        rows
+    }
+
+    fn exchange_view(&self, exchange: &SideChatExchange) -> ExchangeView {
+        let used = self.chat.used.get(&exchange.id).copied();
+        let ended = !matches!(exchange.state, ExchangeState::Answering { .. });
+        let offered = exchange.draft.as_ref().filter(|_| ended && used.is_none());
+        ExchangeView {
+            id: Some(exchange.id),
+            about: exchange.about.as_ref().map(|about| about.label.clone()),
+            question: exchange.question.clone(),
+            reading: match &exchange.state {
+                ExchangeState::Answering { reading } if exchange.answer.is_empty() => {
+                    let what = reading.as_deref().unwrap_or("the run");
+                    Some(format!("Reading {what}"))
+                }
+                _ => None,
+            },
+            answer: exchange.answer.clone(),
+            cites: exchange.cites.clone(),
+            draft: offered
+                .and_then(|_| self.draft_goes())
+                .map(|(label, _)| label),
+            used,
+            problem: match &exchange.state {
+                ExchangeState::Failed { reason, fix } => Some(format!("{reason} {fix}")),
+                ExchangeState::Stopped => Some("You stopped it.".to_string()),
+                _ => None,
+            },
+            stops: !ended && self.link == Link::Online,
+            asks_again: can_ask_again(exchange) && self.chat_off().is_none(),
+            copies: ended && !exchange.answer.is_empty(),
+        }
+    }
+
+    #[must_use]
+    pub fn chat_box(&self) -> ChatBox {
+        let chat = self.chat.chat.as_ref();
+        let off = self.chat_off();
+        let problem = self.chat.problem.as_ref();
+        let suggestions = match self.question_of_the_place() {
+            Some(question) => vec![question.to_string()],
+            None => {
+                let held = chat.iter().flat_map(|chat| &chat.suggestions);
+                held.take(SUGGESTIONS_SHOWN).cloned().collect()
+            }
+        };
+        ChatBox {
+            about: self.chat.about.as_ref().map(Quoted::place),
+            text: self.chat.text.clone(),
+            placeholder: "Ask about this run…",
+            suggestions: if off.is_none() {
+                suggestions
+            } else {
+                Vec::new()
+            },
+            off: off.or_else(|| problem.map(|error| error.fix.clone())),
+            cost: chat.map(cost_says).unwrap_or_default(),
+        }
+    }
+}
+
+const fn can_ask_again(exchange: &SideChatExchange) -> bool {
+    matches!(
+        exchange.state,
+        ExchangeState::Failed { .. } | ExchangeState::Stopped
+    )
+}
+
+/// `haiku · about $0.01, outside the run's budget`.
+fn cost_says(chat: &SideChat) -> String {
+    let Some(model) = &chat.answered_by else {
+        return String::new();
+    };
+    let outside = "outside the run's budget";
+    let spent = &chat.spent;
+    match spent.cost_usd {
+        _ if spent.weighted_tokens == 0 => format!("{model} · {outside}"),
+        Some(cost) => format!(
+            "{model} · about ${:.2}, {outside}",
+            cost.max(LEAST_COST_USD)
+        ),
+        None => format!("{model} · {} tokens, {outside}", few(spent.weighted_tokens)),
+    }
+}
+
+/// A count of tokens in the least that tells it: `940`, `12k`, `1.2M`.
+fn few(tokens: u64) -> String {
+    match tokens {
+        0..1_000 => tokens.to_string(),
+        1_000..1_000_000 => format!("{}k", tokens / 1_000),
+        _ => {
+            let tenths = tokens / 100_000;
+            format!("{}.{}M", tenths / 10, tenths % 10)
+        }
+    }
+}

@@ -1,0 +1,961 @@
+//! What the window of a run holds, sends and says: the state machine the web, the desktop app and
+//! the terminal paint, with no I/O, no clock, no painting and no key names.
+//!
+//! One [`RunWindow`] is one run for one reader. What a person does goes in through
+//! [`RunWindow::act`], what the daemon answers through one method per answer, and a [`Reaction`]
+//! comes out: the calls to send, where the focus goes and what the screen opens. Everything a
+//! screen paints is read from the other methods, already in words. A call that can be answered
+//! out of order carries a [`Ticket`], and its answer brings it back.
+//!
+//! Its parts, one per thing a person deals with:
+//! - `writing`: the one box, whom it writes to, and the text each addressee keeps.
+//! - `deciding`: what a decision shows above its options, its places, its notes and questions.
+//! - `confirming`: the one way to sign anything, a decision or an act on the run.
+//! - `listening`: what the agents say, kept rows and live frames as one conversation.
+//! - `asking`: the side chat, which reads the run and never touches it.
+//! - `saying`: the words of the thread's entries that the daemon sends as facts.
+//!
+//! The daemon decides who can do what: a reader writes to the addressees `run.thread` lists and
+//! to nobody else. What a person typed stays with its addressee, so an entry that arrives, a
+//! decision that opens or a run that moves never takes words away from under them.
+//!
+//! Nothing is signed by accident or blind. Every act that spends, ends or answers something
+//! turns the box into its confirmation, which takes a second act after [`ARMED_AFTER_MS`], says
+//! what follows, and reads the decision again with the very words that would be sent, because
+//! only the daemon knows where they go. A run that moves meanwhile makes it unsignable until it
+//! is read again. What the model cannot see stays with the screen: a key held down is not a
+//! second act, and a confirmation that does not fit is confirmed after its last line was shown.
+//!
+//! The model has no clock. [`RunWindow::act`], [`RunWindow::tick`] and the methods that speak of
+//! time take the reader's own.
+//!
+//! The web holds the same rules in `web/src/features/runs/runWindow.ts`.
+//! `yunta_testkit::run_window` is the script every screen runs, both models included: a rule all
+//! of them share is a case there.
+
+mod asking;
+mod confirming;
+mod deciding;
+mod listening;
+mod saying;
+mod writing;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use yunta_domain::document::Part;
+use yunta_domain::event::{CapKind, DecisionKind, RunOutcome, RunStatus, StopReason};
+use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId, RunnerName, SessionId, Timestamp};
+use yunta_protocol::error::ProtocolError;
+use yunta_protocol::methods::{
+    DecisionGetParams, DecisionMarkOpenedParams, DecisionNoteParams, DecisionResolveParams, Method,
+    Role, RunActionParams, RunDeleteParams, RunGrantParams, RunIdParams, RunResumeParams,
+    RunStartParams, RunVoiceParams, SessionMessageParams, SideChatAskParams, SideChatGetParams,
+};
+use yunta_protocol::thread::{Addressee, AddresseeKind, RunThread, ThreadEntry, ThreadEntryBody};
+use yunta_protocol::views::RunView;
+
+use confirming::{Confirming, RETRY_WAITS};
+use deciding::Desk;
+use listening::Listening;
+use writing::{Drafts, Outgoing};
+
+pub use asking::{ChatAct, ChatBox, ChatRow, ExchangeView, SIDE_CHAT_INTRO};
+pub use confirming::{Acknowledge, Confirmation, LimitForm, NoteGoing, RunAct, ARMED_AFTER_MS};
+pub use deciding::{
+    KeptNote, NoteStanding, Place, QuestionControl, QuestionRow, QuestionsCard, UNCHECKED_INPUTS,
+};
+pub use listening::{LiveLine, Said, ToolGroup, ToolRow, SILENT_AFTER_MS};
+pub use saying::{
+    changes_say, checks_say, decision_says, failure_says, follows_say, message_says, outcome_rows,
+    plan_says, span,
+};
+pub use writing::{
+    AmountField, Button, MessageState, OutgoingMessage, Press, Quoted, Recipient, Writing,
+    WritingBox,
+};
+
+/// The button of the row of an open decision that is not in the box.
+pub const ANSWER: &str = "Answer";
+/// The button that reads the run again after it moved under a confirmation.
+pub const READ_AGAIN: &str = "Read again";
+/// The two buttons of a message that did not arrive.
+pub const SEND_AGAIN: &str = "Send again";
+pub const TAKE_BACK: &str = "Edit";
+/// The button of the line that says a worker was lost.
+pub const RESUME_FROM_CHECKPOINT: &str = "Resume from checkpoint";
+
+/// Names one call until its answer comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Ticket(u64);
+
+/// Who looks at the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reader {
+    pub role: Role,
+    /// The name the daemon writes on what this person does. `None` on this machine's own socket,
+    /// where the daemon knows nobody by name.
+    pub name: Option<String>,
+}
+
+/// How the screen reaches the daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Link {
+    Online,
+    Offline,
+    /// Back, and still behind what the run did meanwhile.
+    Resyncing,
+    /// The daemon answers and takes no work.
+    Maintenance {
+        reason: String,
+    },
+}
+
+/// What a person does in the window.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    /// The window shows, or its app comes back to the front. Reads everything it paints: what a
+    /// person edits outside, like the configuration, moves no run.
+    Open,
+    /// The person goes elsewhere. What they wrote stays.
+    Leave,
+    /// Brings an open decision to the box: its address, its row, `1 of 2 decisions`.
+    GoTo(DecisionId),
+    WriteTo(AddresseeKind),
+    /// The text of the box is this.
+    Write(String),
+    /// `Quote in note`, or in what the box takes.
+    Quote(Quoted),
+    DropQuote,
+    KeepNote,
+    /// Brings a private note back to the box.
+    OpenNote(Part, Option<yunta_domain::document::Passage>),
+    RemoveNote(Part, Option<yunta_domain::document::Passage>),
+    /// Answers a question of a decision, or takes the answer back.
+    AnswerQuestion {
+        decision: DecisionId,
+        question: String,
+        answer: Option<String>,
+    },
+    SetAmount(String),
+    Press(Press),
+    Pick(MenuAct),
+    /// The runner picker's answer.
+    ResumeWith(RunnerName),
+    ResumeFromCheckpoint,
+    /// What `Raise a limit…` raises, while it asks.
+    SetLimit {
+        cap: CapKind,
+        node: Option<NodePath>,
+    },
+    /// The check that goes on without opening every place.
+    Accept(bool),
+    Confirm,
+    /// Leaves the confirmation. The box is as it was.
+    Back,
+    ReadAgain,
+    SendAgain(Ticket),
+    /// Puts a message that did not arrive back in the box.
+    TakeBack(Ticket),
+    /// A place of what a decision shows is open in the evidence.
+    Opened(Part),
+    /// The row of this session is open: what it says shows.
+    ListenTo(SessionId),
+    StopListening(SessionId),
+    ReadFurtherBack(SessionId),
+    Chat(ChatAct),
+}
+
+/// An entry of the header's menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAct {
+    RefreshPullRequest,
+    RaiseLimit,
+    Stop,
+    Close,
+    Delete,
+    /// The screen's own, like the three below: the model only names them.
+    OpenWorkflow,
+    CopyLink,
+    CopyRunId,
+    CompareInHealth,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuItem {
+    pub does: MenuAct,
+    pub label: &'static str,
+}
+
+/// A request to the daemon. The ticket goes back with the answer. Each names the method that takes
+/// its answer; a refusal goes to the one beside it (`run_unread`, `message_refused`,
+/// `question_refused`), and to [`RunWindow::refused`] where there is none.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Call {
+    /// `run.get`, answered by [`RunWindow::run_read`].
+    ReadRun(RunIdParams),
+    /// `run.thread`, answered by [`RunWindow::thread_read`].
+    ReadThread(RunIdParams),
+    /// `decision.get`, answered by [`RunWindow::decision_read`].
+    ReadDecision(Ticket, DecisionGetParams),
+    /// `run.voice`, answered by [`RunWindow::voice_read`].
+    ReadVoice(RunVoiceParams),
+    /// `decision.note`, answered by [`RunWindow::note_kept`].
+    KeepNote(Ticket, DecisionNoteParams),
+    /// `decision.mark_opened`. Nothing waits for its answer.
+    MarkOpened(DecisionMarkOpenedParams),
+    /// `session.steer`, answered by [`RunWindow::message_accepted`].
+    Steer(Ticket, SessionMessageParams),
+    /// `decision.resolve`, answered by [`RunWindow::answered`].
+    Resolve(DecisionResolveParams),
+    /// `session.interrupt`, answered by [`RunWindow::interrupted`].
+    Interrupt(SessionMessageParams),
+    /// `run.stop`, answered by [`RunWindow::run_acted`], like the four below.
+    Stop(RunActionParams),
+    Close(RunActionParams),
+    Resume(RunResumeParams),
+    /// `run.grant`.
+    Grant(RunGrantParams),
+    /// `run.delete`.
+    Delete(RunDeleteParams),
+    /// `run.start`, answered by [`RunWindow::started`].
+    Start(Box<RunStartParams>),
+    /// `run.sync`, answered by [`RunWindow::run_read`].
+    Sync(RunIdParams),
+    /// `side_chat.get`, on a connection of its own when it waits. Answered by
+    /// [`RunWindow::chat_read`].
+    ReadChat(SideChatGetParams),
+    /// `side_chat.ask`, answered by [`RunWindow::question_taken`].
+    Ask(SideChatAskParams),
+    /// `side_chat.stop`, answered by [`RunWindow::chat_read`].
+    StopChat(RunIdParams),
+}
+
+/// What an act or an answer asks of the screen.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Reaction {
+    /// In order.
+    pub send: Vec<Call>,
+    /// Where the keyboard goes. `None` leaves it.
+    pub focus: Option<Focus>,
+    pub open: Option<Opens>,
+}
+
+impl Reaction {
+    fn send(call: Call) -> Self {
+        Self {
+            send: vec![call],
+            ..Self::default()
+        }
+    }
+
+    fn focus(at: Focus) -> Self {
+        Self {
+            focus: Some(at),
+            ..Self::default()
+        }
+    }
+
+    fn and(mut self, other: Self) -> Self {
+        self.send.extend(other.send);
+        self.focus = other.focus.or(self.focus);
+        self.open = other.open.or(self.open);
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Focus {
+    /// The text of the box, at its end.
+    Text,
+    /// The confirmation, whatever it holds.
+    Confirmation,
+    /// The text of the side chat.
+    ChatText,
+}
+
+/// Something only the screen can open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Opens {
+    /// Its answer is [`Action::ResumeWith`].
+    RunnerPicker,
+    /// The window of another run: the one that follows this one.
+    Run(RunId),
+    /// The New run screen, holding this run's follow-up: the daemon needs more than a text.
+    NewRun { follows: RunId, request: String },
+    /// The run is gone, and its window with it.
+    Runs,
+}
+
+/// How a line reads. Its words already say it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineTone {
+    Plain,
+    Good,
+    Caution,
+    Bad,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TonedLine {
+    pub tone: LineTone,
+    pub text: String,
+}
+
+impl TonedLine {
+    fn plain(text: impl Into<String>) -> Self {
+        Self::toned(LineTone::Plain, text)
+    }
+
+    fn caution(text: impl Into<String>) -> Self {
+        Self::toned(LineTone::Caution, text)
+    }
+
+    fn bad(text: impl Into<String>) -> Self {
+        Self::toned(LineTone::Bad, text)
+    }
+
+    fn toned(tone: LineTone, text: impl Into<String>) -> Self {
+        Self {
+            tone,
+            text: text.into(),
+        }
+    }
+}
+
+/// The run's status as its reader meets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    Running,
+    NeedsYou,
+    WaitingForApprover,
+    Stopped,
+    Delivered,
+    FinishedWithoutChanges,
+    Closed,
+}
+
+impl Standing {
+    #[must_use]
+    pub const fn words(self) -> &'static str {
+        match self {
+            Self::Running => "Running",
+            Self::NeedsYou => "Needs you",
+            Self::WaitingForApprover => "Waiting for an approver",
+            Self::Stopped => "Stopped",
+            Self::Delivered => "Delivered",
+            Self::FinishedWithoutChanges => "Finished without changes",
+            Self::Closed => "Closed",
+        }
+    }
+}
+
+/// The top of the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Header {
+    pub title: String,
+    pub standing: Standing,
+    /// Whether the run needs the reader and when. Empty until the thread arrives.
+    pub calm: String,
+    pub menu: Vec<MenuItem>,
+    /// What is wrong between the reader and the run, one line each.
+    pub lines: Vec<TonedLine>,
+    /// The last line says a worker was lost, and the reader may take [`Action::ResumeFromCheckpoint`].
+    pub offers_checkpoint: bool,
+}
+
+/// An open decision that is not in the box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingDecision {
+    pub decision: DecisionId,
+    pub question: String,
+}
+
+/// A read of which one is in flight at most, and one more waits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Reading {
+    #[default]
+    Idle,
+    InFlight,
+    /// Something changed while it was in flight.
+    Queued,
+}
+
+impl Reading {
+    /// Whether to send the read. When one is in flight, the next goes out on its answer.
+    fn ask(&mut self) -> bool {
+        let idle = *self == Self::Idle;
+        *self = if idle { Self::InFlight } else { Self::Queued };
+        idle
+    }
+
+    /// An answer or a failure came. Whether to send the one that waited.
+    fn done(&mut self) -> bool {
+        let queued = *self == Self::Queued;
+        *self = if queued { Self::InFlight } else { Self::Idle };
+        queued
+    }
+}
+
+/// The window of one run, for one reader.
+#[derive(Debug, Clone)]
+pub struct RunWindow {
+    id: RunId,
+    reader: Reader,
+    link: Link,
+    /// On screen. A hidden window asks for nothing and waits for nothing.
+    open: bool,
+    run: Option<RunView>,
+    run_reading: Reading,
+    thread: Option<RunThread>,
+    thread_reading: Reading,
+    /// Why the run or its thread could not be read.
+    unread: Option<ProtocolError>,
+    desks: BTreeMap<DecisionId, Desk>,
+    drafts: Drafts,
+    /// Whom the person chose to write to, by [`writing::key`]. `None` takes the first addressee.
+    chosen: Option<String>,
+    outgoing: Vec<Outgoing>,
+    confirming: Option<Confirming>,
+    /// The withheld option somebody pressed, while the daemon says whether it is still so.
+    asked_again: Option<(Ticket, OptionId)>,
+    /// A run that follows this one is on its way.
+    starts_a_follow_up: bool,
+    /// The last one was refused, and New run asks for what it lacked.
+    follow_up_refused: bool,
+    /// What the starts of this window are named after, so a retry cannot start two runs.
+    starts_as: String,
+    /// The runs this window started.
+    started: u32,
+    /// What the last act did, until the next one.
+    done: Vec<TonedLine>,
+    listening: BTreeMap<SessionId, Listening>,
+    chat: asking::SideChatPane,
+    tickets: u64,
+}
+
+impl RunWindow {
+    /// The window of `run`, with nothing read. Every start it sends is named after `starts_as`,
+    /// which no other window uses.
+    #[must_use]
+    pub fn new(run: RunId, reader: Reader, starts_as: String) -> Self {
+        Self {
+            id: run,
+            reader,
+            link: Link::Online,
+            open: false,
+            run: None,
+            run_reading: Reading::Idle,
+            thread: None,
+            thread_reading: Reading::Idle,
+            unread: None,
+            desks: BTreeMap::new(),
+            drafts: Drafts::default(),
+            chosen: None,
+            outgoing: Vec::new(),
+            confirming: None,
+            asked_again: None,
+            starts_a_follow_up: false,
+            follow_up_refused: false,
+            starts_as,
+            started: 0,
+            done: Vec::new(),
+            listening: BTreeMap::new(),
+            chat: asking::SideChatPane::default(),
+            tickets: 0,
+        }
+    }
+
+    // What the person does.
+
+    /// Takes what a person does at `now`. An act the window does not offer changes nothing.
+    pub fn act(&mut self, action: Action, now: Timestamp) -> Reaction {
+        match action {
+            Action::Open => self.show(),
+            Action::Leave => {
+                self.open = false;
+                self.back_to_the_box();
+                self.chat.rest();
+                Reaction::default()
+            }
+            Action::GoTo(decision) => self.go_to(&decision),
+            Action::WriteTo(to) => self.write_to(&to),
+            Action::Write(text) => self.write(text),
+            Action::Quote(quoted) => self.quote(quoted),
+            Action::DropQuote => self.drop_quote(),
+            Action::KeepNote => self.keep_note(),
+            Action::OpenNote(part, passage) => self.open_note(&part, passage),
+            Action::RemoveNote(part, passage) => self.remove_note(&part, passage),
+            Action::AnswerQuestion {
+                decision,
+                question,
+                answer,
+            } => self.answer_question(&decision, question, answer),
+            Action::SetAmount(amount) => self.set_amount(amount),
+            Action::Press(press) => self.press(press, now),
+            Action::Pick(item) => self.pick(item, now),
+            Action::ResumeWith(runner) => self.ask_to(
+                RunAct::Resume {
+                    runner: Some(runner),
+                },
+                now,
+            ),
+            Action::ResumeFromCheckpoint => self.ask_to(RunAct::ResumeFromCheckpoint, now),
+            Action::SetLimit { cap, node } => self.set_limit(cap, node),
+            Action::Accept(accepted) => {
+                if let Some(confirming) = &mut self.confirming {
+                    confirming.accepted = accepted;
+                }
+                Reaction::default()
+            }
+            Action::Confirm => self.confirm(now),
+            Action::Back => {
+                if self.back_to_the_box() {
+                    Reaction::focus(Focus::Text)
+                } else {
+                    Reaction::default()
+                }
+            }
+            Action::ReadAgain => self.read_again(now),
+            Action::SendAgain(ticket) => self.send_again(ticket),
+            Action::TakeBack(ticket) => self.take_back(ticket),
+            Action::Opened(part) => self.opened(&part),
+            Action::ListenTo(session) => self.listen_to(session, now),
+            Action::StopListening(session) => {
+                if let Some(listening) = self.listening.get_mut(&session) {
+                    listening.close();
+                }
+                Reaction::default()
+            }
+            Action::ReadFurtherBack(session) => self.read_further_back(&session),
+            Action::Chat(act) => self.chat_act(act),
+        }
+    }
+
+    /// Time goes by. A screen calls it about once a second while the window is open: a session
+    /// that works and went silent is read again.
+    pub fn tick(&mut self, now: Timestamp) -> Reaction {
+        self.read_the_silent(now)
+    }
+
+    fn pick(&mut self, item: MenuAct, now: Timestamp) -> Reaction {
+        if !self.menu().iter().any(|offered| offered.does == item) || self.link != Link::Online {
+            return Reaction::default();
+        }
+        match item {
+            MenuAct::RefreshPullRequest => Reaction::send(Call::Sync(self.this_run())),
+            MenuAct::RaiseLimit => self.ask_to(RunAct::RaiseLimit, now),
+            MenuAct::Stop => self.ask_to(RunAct::Stop, now),
+            MenuAct::Close => self.ask_to(RunAct::Close, now),
+            MenuAct::Delete => self.ask_to(RunAct::Delete, now),
+            MenuAct::OpenWorkflow
+            | MenuAct::CopyLink
+            | MenuAct::CopyRunId
+            | MenuAct::CompareInHealth => Reaction::default(),
+        }
+    }
+
+    // What the daemon answers.
+
+    /// The run as it is: `run.get`, `run.sync`, or a change pushed on its topic. One older than
+    /// the run held is dropped. One of the same revision takes its place, since the state of a
+    /// pull request moves without a revision.
+    pub fn run_read(&mut self, run: RunView, now: Timestamp) -> Reaction {
+        let again = self.run_reading.done();
+        let mut reaction = if again {
+            Reaction::send(Call::ReadRun(self.this_run()))
+        } else {
+            Reaction::default()
+        };
+        let older = |held: &RunView| run.revision < held.revision;
+        if self.run.as_ref().is_some_and(older) {
+            return reaction;
+        }
+        let same = self.run.as_ref() == Some(&run);
+        let moved = (self.run.as_ref()).is_none_or(|held| held.revision != run.revision);
+        self.run = Some(run);
+        self.unread = None;
+        if same {
+            return reaction;
+        }
+        if moved {
+            self.the_run_moved();
+            reaction = reaction.and(self.read_decisions());
+        }
+        reaction
+            .and(self.read_thread())
+            .and(self.read_the_silent(now))
+    }
+
+    /// The run or its thread could not be read. What is on screen stays.
+    pub fn run_unread(&mut self, error: ProtocolError) -> Reaction {
+        self.unread = Some(error);
+        if self.run_reading.done() {
+            return Reaction::send(Call::ReadRun(self.this_run()));
+        }
+        Reaction::default()
+    }
+
+    /// The thread as it is, by the same rule as [`RunWindow::run_read`]: the words of an agent
+    /// change without a revision too.
+    pub fn thread_read(&mut self, thread: RunThread) -> Reaction {
+        let reaction = self.next_thread_read();
+        let older = |held: &RunThread| thread.revision < held.revision;
+        if self.thread.as_ref().is_some_and(older) {
+            return reaction;
+        }
+        self.unread = None;
+        let before = self.thread.replace(thread);
+        self.drafts_follow_their_addressee();
+        self.a_decision_takes_an_empty_box(before.as_ref());
+        self.messages_arrive();
+        reaction
+            .and(self.read_unread_decisions())
+            .and(self.mark_what_the_box_shows())
+    }
+
+    pub fn thread_unread(&mut self, error: ProtocolError) -> Reaction {
+        self.unread = Some(error);
+        self.next_thread_read()
+    }
+
+    /// The screen reaches the daemon in another way than before.
+    pub fn linked(&mut self, link: Link) -> Reaction {
+        let back = link == Link::Online && self.link != Link::Online;
+        if link != Link::Online {
+            self.the_link_dropped();
+        }
+        self.link = link;
+        if !back {
+            return Reaction::default();
+        }
+        // An answer to what was asked before the link dropped never comes.
+        self.run_reading = Reading::Idle;
+        self.thread_reading = Reading::Idle;
+        for desk in self.desks.values_mut() {
+            desk.forget_the_read();
+        }
+        for listening in self.listening.values_mut() {
+            listening.forget_the_read();
+        }
+        self.chat.forget_the_read();
+        self.show()
+    }
+
+    // What the header says.
+
+    /// The top of the window at `now`, or `None` until the run arrives.
+    #[must_use]
+    pub fn header(&self, now: Timestamp) -> Option<Header> {
+        let run = self.run.as_ref()?;
+        let asked = run.request.as_deref().unwrap_or_default().trim();
+        let title = asked.lines().next().unwrap_or(&run.workflow);
+        let offers_checkpoint = self.allows(&RunAct::ResumeFromCheckpoint);
+        let lost = run.worker_recovery.as_ref();
+        let mut lines: Vec<TonedLine> = Vec::new();
+        lines.extend(self.link_line());
+        if let Some(error) = &self.unread {
+            lines.push(TonedLine::bad(format!(
+                "Could not read the run. {}",
+                error.fix
+            )));
+        }
+        if let Some(recovery) = lost.filter(|_| confirming::waits_for_a_worker(run)) {
+            lines.push(TonedLine::caution(format!(
+                "Worker {} lost; checkpoint ready",
+                recovery.lost_worker
+            )));
+        }
+        Some(Header {
+            title: title.to_string(),
+            standing: self.standing(run),
+            calm: self.calm(now),
+            menu: self.menu(),
+            lines,
+            offers_checkpoint,
+        })
+    }
+
+    fn standing(&self, run: &RunView) -> Standing {
+        match (run.status, run.outcome) {
+            (RunStatus::Stopped, _) => Standing::Stopped,
+            (RunStatus::Closed, _) => Standing::Closed,
+            (RunStatus::Finished, Some(RunOutcome::NoChanges)) => Standing::FinishedWithoutChanges,
+            (RunStatus::Finished, _) => Standing::Delivered,
+            (RunStatus::Running | RunStatus::Waiting, _) => {
+                let mut open = run.decisions.iter().filter(|decision| decision.open);
+                let waits = run.status == RunStatus::Waiting;
+                if open.any(|decision| self.may_answer(&decision.id)) {
+                    Standing::NeedsYou
+                } else if waits {
+                    Standing::WaitingForApprover
+                } else {
+                    Standing::Running
+                }
+            }
+        }
+    }
+
+    fn calm(&self, now: Timestamp) -> String {
+        let Some(outlook) = self.thread.as_ref().map(|thread| &thread.outlook) else {
+            return String::new();
+        };
+        match outlook.at {
+            Some(at) => format!("{} {}", outlook.text, saying::due(at, now)),
+            None => outlook.text.clone(),
+        }
+    }
+
+    /// Every act on the run the reader may take, in the order the menu shows them.
+    #[must_use]
+    pub fn menu(&self) -> Vec<MenuItem> {
+        let Some(run) = &self.run else {
+            return Vec::new();
+        };
+        let may = |method| self.reader.role.can_invoke(method);
+        let acts = [
+            (
+                MenuAct::RefreshPullRequest,
+                "Refresh pull request",
+                run.pull_request.is_some() && may(Method::RunSync),
+            ),
+            (
+                MenuAct::RaiseLimit,
+                "Raise a limit…",
+                self.allows(&RunAct::RaiseLimit),
+            ),
+            (MenuAct::Stop, "Stop run…", self.allows(&RunAct::Stop)),
+            (MenuAct::Close, "Close run…", self.allows(&RunAct::Close)),
+            (MenuAct::Delete, "Delete run…", self.allows(&RunAct::Delete)),
+            (MenuAct::OpenWorkflow, "Open workflow", true),
+            (MenuAct::CopyLink, "Copy link", true),
+            (MenuAct::CopyRunId, "Copy run id", true),
+            (MenuAct::CompareInHealth, "Compare in Health", true),
+        ];
+        let offered = acts.into_iter().filter(|(_, _, offered)| *offered);
+        offered
+            .map(|(does, label, _)| MenuItem { does, label })
+            .collect()
+    }
+
+    // The thread.
+
+    #[must_use]
+    pub fn run(&self) -> Option<&RunView> {
+        self.run.as_ref()
+    }
+
+    /// The thread as the daemon words it. [`RunWindow::waiting`] and [`RunWindow::outgoing`] add
+    /// what only this window knows.
+    #[must_use]
+    pub fn thread(&self) -> Option<&RunThread> {
+        self.thread.as_ref()
+    }
+
+    /// The open decisions the reader can answer that are not in the box, in the thread's order.
+    /// Each is a row with its question and [`ANSWER`].
+    #[must_use]
+    pub fn waiting(&self) -> Vec<WaitingDecision> {
+        let in_the_box = self.decision_in_the_box();
+        let others = self.answerable().into_iter();
+        others
+            .filter(|decision| Some(*decision) != in_the_box)
+            .map(|decision| WaitingDecision {
+                decision: decision.clone(),
+                question: self.question_of(decision),
+            })
+            .collect()
+    }
+
+    /// The entry a long thread starts at: what the decision in the box is about, the failure, the
+    /// outcome. `None` starts at the tail.
+    #[must_use]
+    pub fn starts_at(&self) -> Option<&str> {
+        let entries = || self.entries().iter().rev();
+        let run = self.run.as_ref()?;
+        if run.status.is_final() {
+            let ended =
+                |entry: &&ThreadEntry| matches!(entry.body, ThreadEntryBody::Outcome { .. });
+            return entries().find(ended).map(|entry| entry.id.as_str());
+        }
+        let decision = self.decision_in_the_box()?;
+        let summary = run.decisions.iter().find(|held| held.id == *decision)?;
+        let failed_step = |entry: &&ThreadEntry| match &entry.body {
+            ThreadEntryBody::Step { node, .. } => *node == summary.node,
+            ThreadEntryBody::Checks { failed, .. } => *failed > 0,
+            _ => false,
+        };
+        let shown_by_it = |entry: &&ThreadEntry| match &entry.body {
+            ThreadEntryBody::Plan { decision: at, .. }
+            | ThreadEntryBody::Changes { decision: at, .. } => at.as_ref() == Some(decision),
+            ThreadEntryBody::Decision { decision: at, .. } => at == decision,
+            _ => false,
+        };
+        let failure = matches!(summary.kind, DecisionKind::Failure | DecisionKind::Cap);
+        let at = (failure.then(|| entries().find(failed_step)).flatten())
+            .or_else(|| entries().find(shown_by_it))?;
+        Some(at.id.as_str())
+    }
+
+    /// The entry a stop of the rail goes to: the last one of its step.
+    #[must_use]
+    pub fn entry_of(&self, step: &NodePath) -> Option<&str> {
+        let of_the_step = |entry: &&ThreadEntry| match &entry.body {
+            ThreadEntryBody::Step { node, .. }
+            | ThreadEntryBody::Plan { node, .. }
+            | ThreadEntryBody::Decision { node, .. } => node == step,
+            _ => false,
+        };
+        let at = self.entries().iter().rev().find(of_the_step)?;
+        Some(at.id.as_str())
+    }
+
+    // What the parts share.
+
+    fn show(&mut self) -> Reaction {
+        self.open = true;
+        let mut reaction = Reaction::default();
+        if self.run_reading.ask() {
+            reaction.send.push(Call::ReadRun(self.this_run()));
+        }
+        reaction = reaction.and(self.read_thread()).and(self.read_decisions());
+        for session in self.sessions_listened_to() {
+            reaction = reaction.and(self.read_voice(&session));
+        }
+        reaction.and(self.chat_wakes())
+    }
+
+    fn read_thread(&mut self) -> Reaction {
+        if self.open && self.thread_reading.ask() {
+            return Reaction::send(Call::ReadThread(self.this_run()));
+        }
+        Reaction::default()
+    }
+
+    fn next_thread_read(&mut self) -> Reaction {
+        if self.thread_reading.done() && self.open {
+            return Reaction::send(Call::ReadThread(self.this_run()));
+        }
+        self.thread_reading = Reading::Idle;
+        Reaction::default()
+    }
+
+    fn this_run(&self) -> RunIdParams {
+        RunIdParams {
+            run_id: self.id.clone(),
+        }
+    }
+
+    fn ticket(&mut self) -> Ticket {
+        self.tickets += 1;
+        Ticket(self.tickets)
+    }
+
+    fn revision(&self) -> Option<u64> {
+        self.run.as_ref().map(|run| run.revision)
+    }
+
+    fn entries(&self) -> &[ThreadEntry] {
+        self.thread
+            .as_ref()
+            .map_or(&[], |thread| thread.entries.as_slice())
+    }
+
+    fn addressees(&self) -> &[Addressee] {
+        self.thread
+            .as_ref()
+            .map_or(&[], |thread| thread.addressees.as_slice())
+    }
+
+    /// The open decisions the daemon lets the reader answer, in its order.
+    fn answerable(&self) -> Vec<&DecisionId> {
+        let decisions = self.addressees().iter().filter_map(|to| match &to.to {
+            AddresseeKind::Decision { decision } => Some(decision),
+            _ => None,
+        });
+        decisions.collect()
+    }
+
+    /// Whether the reader can answer it. Before the thread arrives the run's own word counts.
+    fn may_answer(&self, decision: &DecisionId) -> bool {
+        if self.thread.is_some() {
+            return self.answerable().contains(&decision);
+        }
+        let held = self.run.iter().flat_map(|run| &run.decisions);
+        let mut held = held.filter(|summary| summary.id == *decision);
+        held.any(|summary| summary.can_resolve == Some(true))
+    }
+
+    fn question_of(&self, decision: &DecisionId) -> String {
+        let asked = self.entries().iter().find_map(|entry| match &entry.body {
+            ThreadEntryBody::Decision {
+                decision: at,
+                question,
+                ..
+            } if at == decision => Some(question),
+            _ => None,
+        });
+        let read = || self.desks.get(decision).and_then(Desk::question);
+        asked.or_else(read).cloned().unwrap_or_default()
+    }
+
+    /// Why nothing can be sent, while something keeps the screen from the run.
+    fn link_line(&self) -> Option<TonedLine> {
+        match &self.link {
+            Link::Online => None,
+            Link::Offline => Some(TonedLine::caution(
+                "Disconnected. What you wrote stays here until you reconnect.",
+            )),
+            Link::Resyncing => Some(TonedLine::caution("Reconnected. Catching up with the run.")),
+            Link::Maintenance { reason } => Some(TonedLine::caution(format!(
+                "Yunta is in maintenance: {reason} What you wrote stays here."
+            ))),
+        }
+    }
+}
+
+/// Why a run stopped, as the box says it under `This run is stopped.`
+fn stop_words(reason: &StopReason, now: Timestamp) -> String {
+    match reason {
+        StopReason::Person => "Somebody stopped it.".to_string(),
+        StopReason::Cap { cap } => {
+            format!("It reached its limit {}.", saying::limit_of(*cap))
+        }
+        StopReason::ProviderLimit { come_back_at }
+            if come_back_at.as_millis() > now.as_millis() =>
+        {
+            format!(
+                "Its provider has quota again {}.",
+                saying::due(*come_back_at, now)
+            )
+        }
+        StopReason::ProviderLimit { .. } => "Its provider had no quota left.".to_string(),
+        StopReason::EngineFault { fault_id } => {
+            format!("Something failed inside Yunta ({fault_id}).")
+        }
+    }
+}
+
+/// The words on an option: the daemon's when it gives some, else its id in sentence case.
+fn option_words(option: &OptionId, label: Option<&str>) -> String {
+    if let Some(label) = label {
+        return label.to_string();
+    }
+    let spaced = option.as_str().replace(['_', '-'], " ");
+    let mut letters = spaced.chars();
+    match letters.next() {
+        Some(first) => first.to_uppercase().chain(letters).collect(),
+        None => spaced,
+    }
+}
+
+/// `one` for a single thing, `many` for any other count.
+const fn counted(count: usize, one: &'static str, many: &'static str) -> &'static str {
+    if count == 1 {
+        one
+    } else {
+        many
+    }
+}
+
+/// The places a person opened, by the names `decision.mark_opened` takes.
+type OpenedPlaces = BTreeSet<String>;

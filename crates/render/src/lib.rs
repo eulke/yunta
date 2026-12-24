@@ -9,6 +9,7 @@
 //! - `blocks`: Ergonomic `surco-core` [`surco_core::Document`] and [`surco_core::Block`] helper builders.
 //! - `new_run`: State machine of the New run screen: what it holds, sends and says, for the terminal and the desktop to paint.
 //! - `plan`: Plan review `Document` builder, proof-file helper folding, exact task finding matching, and confirmation prose formatters.
+//! - `run_window`: State machine of a run's window: its box, decisions, confirmations, live words and side chat, for every screen to paint.
 //! - `voice`: Shared live activity labels, grouped outcomes and tool disclosures for native clients.
 //! - `views`: Human prose glossary, canonical `WorkflowGraphView` to `GraphSpec` topology converter, and `Document` builders for core protocol views and errors.
 //! - `method_views`: Protocol-wide `Document` dispatch covering every non-internal RPC method.
@@ -18,6 +19,7 @@ pub(crate) mod blocks;
 pub mod method_views;
 pub mod new_run;
 pub mod plan;
+pub mod run_window;
 pub mod stories;
 pub mod views;
 pub mod voice;

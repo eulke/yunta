@@ -1,0 +1,1186 @@
+//! The one way to sign: an answer to a decision, or an act on the run.
+//!
+//! A confirmation stands for one revision of the run. An answer is read with `decision.get` and
+//! the very words that would go with it, and is signed against the revision that read stood on,
+//! so nobody signs a destination they did not see. Whatever changes under it makes it
+//! unsignable: a run that moved asks to be read again, and an offer that changed (the option's
+//! consequences, or the configuration `rebind` applies) closes it, since the person chose
+//! something that is no longer there.
+//!
+//! The first act opens it and the second signs, [`ARMED_AFTER_MS`] after the last thing it says
+//! appeared.
+
+use yunta_protocol::methods::{DecisionGetParams, DecisionResolveParams, RunGrantResult};
+use yunta_protocol::methods::{DecisionResolveResult, PartNote};
+use yunta_protocol::views::{ConfigDriftView, DecisionMenuEntry, DecisionView, NoteDestination};
+
+use super::deciding::{drift_lines, open_major_findings, Place, RETRY_IS_RECORDED};
+use super::writing::{key, place_label, with_runner};
+use super::*;
+use crate::plan::{applied_lines, finding_severity_label};
+
+/// A key pressed twice by a tired hand falls inside 400 ms, and a person who read a line does
+/// not.
+pub const ARMED_AFTER_MS: i64 = 400;
+
+/// What the stopped box says after a failure was answered with a retry.
+pub(super) const RETRY_WAITS: &str = "Retry recorded. No new attempt starts until you resume.";
+
+/// How many characters of a checkpoint tell it from another on a line.
+const SHORT_DIGEST_CHARS: usize = 12;
+
+/// A worker was lost and nobody took its run on yet.
+pub(super) fn waits_for_a_worker(run: &RunView) -> bool {
+    let lost = run.worker_recovery.as_ref();
+    !run.status.is_final() && lost.is_some_and(|lost| lost.resumed_worker == "pending")
+}
+
+/// An act on the run that asks once more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunAct {
+    /// Ends the turn of an agent. What is in the box goes with it.
+    Interrupt {
+        session: SessionId,
+    },
+    Stop,
+    Resume {
+        /// Takes the place of the runner of the step it stopped at.
+        runner: Option<RunnerName>,
+    },
+    ResumeFromCheckpoint,
+    Close,
+    Delete,
+    RaiseLimit,
+    /// Another run with what is in the box.
+    StartOver,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Asking {
+    Answer {
+        decision: DecisionId,
+        option: OptionId,
+    },
+    Act(RunAct),
+}
+
+/// What the person chose, apart from where notes go: a new note moves those and nothing else.
+#[derive(Debug, Clone, PartialEq)]
+struct Offer {
+    entry: DecisionMenuEntry,
+    drift: Option<ConfigDriftView>,
+}
+
+impl Offer {
+    fn of(view: &DecisionView, option: &OptionId) -> Option<Self> {
+        let entry = view.menu.iter().find(|entry| entry.option == *option)?;
+        Some(Self {
+            entry: DecisionMenuEntry {
+                note_routing: Vec::new(),
+                ..entry.clone()
+            },
+            drift: view.config_drift.clone(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Limit {
+    cap: CapKind,
+    node: Option<NodePath>,
+    amount: String,
+}
+
+/// An open confirmation.
+#[derive(Debug, Clone)]
+pub(super) struct Confirming {
+    asks: Asking,
+    /// When the last thing it says appeared.
+    since: Timestamp,
+    /// The revision of the run it stands for.
+    revision: Option<u64>,
+    /// The read of the decision with the words that go, while it is on its way.
+    waits_for: Option<Ticket>,
+    /// Its answer.
+    shown: Option<DecisionView>,
+    chose: Option<Offer>,
+    unread: Option<ProtocolError>,
+    moved: bool,
+    pub(super) accepted: bool,
+    sending: bool,
+    refused: Option<ProtocolError>,
+    limit: Limit,
+}
+
+impl Confirming {
+    fn new(asks: Asking, revision: Option<u64>, now: Timestamp) -> Self {
+        Self {
+            asks,
+            since: now,
+            revision,
+            waits_for: None,
+            shown: None,
+            chose: None,
+            unread: None,
+            moved: false,
+            accepted: false,
+            sending: false,
+            refused: None,
+            limit: Limit {
+                cap: CapKind::Tokens,
+                node: None,
+                amount: String::new(),
+            },
+        }
+    }
+
+    fn act(&self) -> Option<&RunAct> {
+        match &self.asks {
+            Asking::Act(act) => Some(act),
+            Asking::Answer { .. } => None,
+        }
+    }
+}
+
+/// What the box says before anything is signed, from top to bottom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Confirmation {
+    pub title: String,
+    /// What follows.
+    pub lines: Vec<TonedLine>,
+    /// What a published operation was given, under [`UNCHECKED_INPUTS`].
+    pub unchecked_inputs: BTreeMap<String, String>,
+    /// Every answer that goes.
+    pub answers: Vec<TonedLine>,
+    /// Every note that goes, and where.
+    pub notes: Vec<NoteGoing>,
+    /// The places nobody opened, with the check that goes on without them.
+    pub acknowledge: Option<Acknowledge>,
+    /// What `Raise a limit…` asks for.
+    pub limit: Option<LimitForm>,
+    /// What it stands for: `fragua · 7KD2QX · revision 42`.
+    pub signs: String,
+    /// The label of its button.
+    pub confirm: String,
+    /// Something ends with it.
+    pub ends_something: bool,
+    /// Why it cannot be signed at this time.
+    pub blocked: Option<String>,
+    /// When it can be, if nothing but its own delay blocks it.
+    pub armed_at: Timestamp,
+    /// It offers [`READ_AGAIN`].
+    pub reads_again: bool,
+    pub refused: Option<String>,
+    pub sending: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteGoing {
+    pub place: String,
+    pub words: String,
+    pub goes: TonedLine,
+    /// What the agent there cannot do about it.
+    pub warning: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Acknowledge {
+    pub heading: String,
+    pub places: Vec<Place>,
+    /// Beside the check, whose act is [`Action::Accept`].
+    pub words: &'static str,
+    pub accepted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LimitForm {
+    pub caps: Vec<(CapKind, &'static str)>,
+    pub cap: CapKind,
+    /// The steps whose own limit it can raise. Empty for a limit that is the run's alone, and
+    /// the whole run is no step.
+    pub nodes: Vec<NodePath>,
+    pub node: Option<NodePath>,
+    pub amount: String,
+    pub placeholder: &'static str,
+}
+
+/// The name of a limit in the form that raises it.
+const fn cap_name(cap: CapKind) -> &'static str {
+    match cap {
+        CapKind::Tokens => "Weighted tokens of the run",
+        CapKind::SessionTokens => "Weighted tokens of a session",
+        CapKind::WallTime => "Wall time",
+        CapKind::Visits => "Step visits",
+        CapKind::Memory => "Memory",
+        CapKind::Processes => "Processes",
+        CapKind::Disk => "Disk space",
+    }
+}
+
+/// How a person writes an amount of a limit.
+const fn amount_example(cap: CapKind) -> &'static str {
+    match cap {
+        CapKind::WallTime => "10m or 1h 30m",
+        CapKind::Memory | CapKind::Disk => "512MiB",
+        CapKind::Tokens | CapKind::SessionTokens | CapKind::Visits | CapKind::Processes => "1000",
+    }
+}
+
+impl RunWindow {
+    // Opening one.
+
+    /// Whether the run and its reader allow `act` as they stand.
+    pub(super) fn allows(&self, act: &RunAct) -> bool {
+        let Some(run) = &self.run else {
+            return false;
+        };
+        let may = |method| self.reader.role.can_invoke(method);
+        let ended = run.status.is_final();
+        let stopped = run.status == RunStatus::Stopped;
+        match act {
+            RunAct::Interrupt { session } => {
+                let listed = self.addressees().iter().any(
+                    |to| matches!(&to.to, AddresseeKind::Session { session: at } if at == session),
+                );
+                let active = run
+                    .sessions
+                    .iter()
+                    .any(|held| held.id == *session && held.active);
+                listed && active
+            }
+            RunAct::Stop => !ended && !stopped && may(Method::RunStop),
+            RunAct::Resume { .. } => stopped && may(Method::RunResume),
+            RunAct::ResumeFromCheckpoint => waits_for_a_worker(run) && may(Method::RunResume),
+            RunAct::Close => !ended && may(Method::RunClose),
+            RunAct::Delete => (ended || stopped) && may(Method::RunDelete),
+            RunAct::RaiseLimit => !ended && may(Method::RunGrant),
+            RunAct::StartOver => {
+                let next = self.addressees().iter();
+                let mut next = next.filter(|to| matches!(to.to, AddresseeKind::NextRun { .. }));
+                stopped && next.next().is_some()
+            }
+        }
+    }
+
+    pub(super) fn ask_to(&mut self, act: RunAct, now: Timestamp) -> Reaction {
+        if !self.allows(&act) || self.link != Link::Online || self.is_sending() {
+            return Reaction::default();
+        }
+        self.done.clear();
+        self.confirming = Some(Confirming::new(Asking::Act(act), self.revision(), now));
+        Reaction::focus(Focus::Confirmation)
+    }
+
+    /// Opens the confirmation of `option`. A withheld one asks the daemon first, because what
+    /// withholds it can be gone: a person who edits the configuration gets `rebind` back.
+    pub(super) fn press_option(&mut self, option: &OptionId, now: Timestamp) -> Reaction {
+        let Some(decision) = self.decision_in_the_box().cloned() else {
+            return Reaction::default();
+        };
+        let view = self
+            .desks
+            .get(&decision)
+            .and_then(|desk| desk.view.as_ref());
+        let chose = view.and_then(|view| Offer::of(view, option));
+        let Some(chose) = chose else {
+            return Reaction::default();
+        };
+        self.done.clear();
+        if !chose.entry.offered {
+            let ticket = self.ticket();
+            self.asked_again = Some((ticket, option.clone()));
+            let read = DecisionGetParams {
+                run_id: self.id.clone(),
+                decision_id: decision,
+                text: None,
+                notes: Vec::new(),
+            };
+            return Reaction::send(Call::ReadDecision(ticket, read));
+        }
+        let asks = Asking::Answer {
+            decision,
+            option: option.clone(),
+        };
+        self.confirming = Some(Confirming {
+            chose: Some(chose),
+            ..Confirming::new(asks, self.revision(), now)
+        });
+        self.read_with_the_words()
+            .and(Reaction::focus(Focus::Confirmation))
+    }
+
+    /// The answer to a press on a withheld option.
+    pub(super) fn withheld_read(&mut self, option: &OptionId, now: Timestamp) -> Reaction {
+        let decision = self.decision_in_the_box();
+        let view = decision.and_then(|at| self.desks.get(at)?.view.as_ref());
+        let Some(entry) = view.and_then(|view| {
+            let mut menu = view.menu.iter();
+            menu.find(|entry| entry.option == *option)
+        }) else {
+            return Reaction::default();
+        };
+        if entry.offered {
+            return self.press_option(option, now);
+        }
+        let reason = entry.not_offered_reason.as_deref().unwrap_or("it is off");
+        self.done = vec![TonedLine::caution(format!(
+            "{} is unavailable: {reason}",
+            option_words(option, entry.label.as_deref())
+        ))];
+        Reaction::default()
+    }
+
+    /// Asks where the words that go with the answer would go.
+    fn read_with_the_words(&mut self) -> Reaction {
+        let Some((decision, entry)) = self.chosen_entry().map(|(at, e)| (at.clone(), e.clone()))
+        else {
+            return Reaction::default();
+        };
+        let (text, notes) = self.what_goes(&decision, &entry);
+        let ticket = self.ticket();
+        if let Some(confirming) = &mut self.confirming {
+            confirming.waits_for = Some(ticket);
+        }
+        Reaction::send(Call::ReadDecision(
+            ticket,
+            DecisionGetParams {
+                run_id: self.id.clone(),
+                decision_id: decision,
+                text: text.filter(|_| entry.grant.is_none()),
+                notes,
+            },
+        ))
+    }
+
+    /// The text and the notes that go with an answer. A grant's text is its amount.
+    fn what_goes(
+        &self,
+        decision: &DecisionId,
+        entry: &DecisionMenuEntry,
+    ) -> (Option<String>, Vec<PartNote>) {
+        if entry.grant.is_none() {
+            return self.words_for(decision, entry);
+        }
+        let amount = self.amount_field(decision).map(|field| field.text);
+        let amount = amount.map(|amount| amount.trim().to_string());
+        (amount.filter(|amount| !amount.is_empty()), Vec::new())
+    }
+
+    /// The option about to be signed, as last read.
+    fn chosen_entry(&self) -> Option<(&DecisionId, &DecisionMenuEntry)> {
+        let confirming = self.confirming.as_ref()?;
+        let Asking::Answer { decision, option } = &confirming.asks else {
+            return None;
+        };
+        let held = || self.desks.get(decision)?.view.as_ref();
+        let view = confirming.shown.as_ref().or_else(held)?;
+        let entry = view.menu.iter().find(|entry| entry.option == *option)?;
+        Some((decision, entry))
+    }
+
+    // What reaches it.
+
+    pub(super) fn confirmation_waits_for(&self, ticket: Ticket) -> bool {
+        let confirming = self.confirming.as_ref();
+        confirming.is_some_and(|confirming| confirming.waits_for == Some(ticket))
+    }
+
+    pub(super) fn confirmation_read(&mut self, view: DecisionView, now: Timestamp) {
+        let Some(confirming) = &mut self.confirming else {
+            return;
+        };
+        let Asking::Answer { option, .. } = &confirming.asks else {
+            return;
+        };
+        let offer = Offer::of(&view, option);
+        confirming.waits_for = None;
+        confirming.unread = None;
+        confirming.since = now;
+        confirming.shown = Some(view);
+        // `Read again` forgets what was chosen, so whatever it reads is what is on offer.
+        let chose = confirming.chose.take().or_else(|| offer.clone());
+        confirming.chose = chose;
+        self.close_unless_offered(offer);
+    }
+
+    pub(super) fn confirmation_unread(&mut self, error: ProtocolError) {
+        if let Some(confirming) = &mut self.confirming {
+            confirming.waits_for = None;
+            confirming.unread = Some(error);
+        }
+    }
+
+    /// A read of `decision` arrived beside the confirmation's own.
+    pub(super) fn the_offer_may_have_changed(&mut self, decision: &DecisionId) {
+        let Some(Asking::Answer {
+            decision: at,
+            option,
+        }) = self.confirming.as_ref().map(|confirming| &confirming.asks)
+        else {
+            return;
+        };
+        if at != decision {
+            return;
+        }
+        let view = self.desks.get(decision).and_then(|desk| desk.view.as_ref());
+        let offer = view.and_then(|view| Offer::of(view, option));
+        self.close_unless_offered(offer);
+    }
+
+    fn close_unless_offered(&mut self, offer: Option<Offer>) {
+        let Some(confirming) = &self.confirming else {
+            return;
+        };
+        if confirming.sending || confirming.chose.is_none() {
+            return;
+        }
+        let same = offer.is_some() && offer == confirming.chose;
+        if !same || offer.is_some_and(|offer| !offer.entry.offered) {
+            self.confirming = None;
+            self.done = vec![TonedLine::caution(
+                "What this answer does changed. Read it and choose again.",
+            )];
+        }
+    }
+
+    /// The run has another revision. An act it no longer allows closes; everything else waits to
+    /// be read again. What is being sent moves the run by itself.
+    pub(super) fn the_run_moved(&mut self) {
+        let Some(confirming) = &mut self.confirming else {
+            return;
+        };
+        if confirming.sending {
+            return;
+        }
+        confirming.moved = true;
+        let gone = match &confirming.asks {
+            Asking::Act(act) => {
+                let act = act.clone();
+                !self.allows(&act)
+            }
+            Asking::Answer { decision, .. } => {
+                let decision = decision.clone();
+                !self.is_open(&decision)
+            }
+        };
+        if gone {
+            let answered = (self.confirming.take()).is_some_and(|was| was.act().is_none());
+            self.done = vec![TonedLine::caution(if answered {
+                "This decision is already answered."
+            } else {
+                "The run moved on, and this no longer applies."
+            })];
+        }
+    }
+
+    fn is_open(&self, decision: &DecisionId) -> bool {
+        let decisions = self.run.iter().flat_map(|run| &run.decisions);
+        let mut open = decisions.filter(|held| held.open);
+        open.any(|held| held.id == *decision)
+    }
+
+    /// Nobody knows what happened to what was on its way.
+    pub(super) fn the_link_dropped(&mut self) {
+        const DROPPED: &str = "The connection dropped before Yunta answered.";
+        if let Some(confirming) = &mut self.confirming {
+            confirming.moved = true;
+            confirming.waits_for = None;
+            if std::mem::take(&mut confirming.sending) {
+                confirming.refused = Some(ProtocolError::new(
+                    yunta_protocol::error::ErrorCode::Unavailable,
+                    None,
+                    DROPPED,
+                ));
+            }
+        }
+        if std::mem::take(&mut self.starts_a_follow_up) {
+            self.done = vec![TonedLine::bad(DROPPED)];
+        }
+        self.asked_again = None;
+        self.messages_are_lost(DROPPED);
+        for desk in self.desks.values_mut() {
+            desk.notes_are_lost(DROPPED);
+        }
+    }
+
+    pub(super) fn is_sending(&self) -> bool {
+        self.confirming.as_ref().is_some_and(|open| open.sending)
+    }
+
+    /// The decision whose answer is on its way.
+    pub(super) fn being_signed(&self) -> Option<&DecisionId> {
+        let confirming = self.confirming.as_ref().filter(|open| open.sending)?;
+        match &confirming.asks {
+            Asking::Answer { decision, .. } => Some(decision),
+            Asking::Act(_) => None,
+        }
+    }
+
+    /// Leaves the confirmation. One whose answer is on its way stays until it comes. Whether the
+    /// box is there.
+    pub(super) fn back_to_the_box(&mut self) -> bool {
+        if self.is_sending() {
+            return false;
+        }
+        self.confirming = None;
+        true
+    }
+
+    /// A question answered under the confirmation of its decision takes the person back to the
+    /// box: what they were about to sign changed by their own hand.
+    pub(super) fn leave_the_confirmation_of(&mut self, decision: &DecisionId) {
+        let asks = self.confirming.as_ref().map(|confirming| &confirming.asks);
+        if matches!(asks, Some(Asking::Answer { decision: at, .. }) if at == decision) {
+            self.back_to_the_box();
+        }
+    }
+
+    pub(super) fn read_again(&mut self, now: Timestamp) -> Reaction {
+        let revision = self.revision();
+        if self.link != Link::Online || self.is_sending() || !self.asks_to_be_read_again() {
+            return Reaction::default();
+        }
+        let Some(confirming) = &mut self.confirming else {
+            return Reaction::default();
+        };
+        let asks = confirming.asks.clone();
+        let limit = confirming.limit.clone();
+        *confirming = Confirming {
+            limit,
+            ..Confirming::new(asks, revision, now)
+        };
+        self.read_with_the_words()
+    }
+
+    fn asks_to_be_read_again(&self) -> bool {
+        let open = self.confirming.as_ref();
+        open.is_some_and(|open| open.moved || open.unread.is_some())
+    }
+
+    // The amounts.
+
+    pub(super) fn set_limit(&mut self, cap: CapKind, node: Option<NodePath>) -> Reaction {
+        if let Some(confirming) = &mut self.confirming {
+            if confirming.limit.cap != cap {
+                confirming.limit.amount.clear();
+            }
+            confirming.limit.cap = cap;
+            confirming.limit.node = node.filter(|_| !cap.belongs_to_run());
+        }
+        Reaction::default()
+    }
+
+    pub(super) fn set_amount(&mut self, amount: String) -> Reaction {
+        match &mut self.confirming {
+            Some(confirming) if confirming.act() == Some(&RunAct::RaiseLimit) => {
+                confirming.limit.amount = amount;
+            }
+            Some(_) => {}
+            None => {
+                if let Some(decision) = self.decision_in_the_box().cloned() {
+                    self.desk(&decision).amount = Some(amount);
+                }
+            }
+        }
+        Reaction::default()
+    }
+
+    // Signing.
+
+    /// Sends what the confirmation says, unless something blocks it.
+    pub(super) fn confirm(&mut self, now: Timestamp) -> Reaction {
+        let blocked = self.confirmation(now).is_none_or(|it| it.blocked.is_some());
+        let call = if blocked { None } else { self.what_it_sends() };
+        let (Some(call), Some(confirming)) = (call, &mut self.confirming) else {
+            return Reaction::default();
+        };
+        confirming.sending = true;
+        confirming.refused = None;
+        Reaction::send(call)
+    }
+
+    fn what_it_sends(&self) -> Option<Call> {
+        let confirming = self.confirming.as_ref()?;
+        let run_id = self.id.clone();
+        let on_the_run = || RunActionParams {
+            run_id: run_id.clone(),
+            delegated_actor: None,
+        };
+        let resume = |runner_override| RunResumeParams {
+            run_id: run_id.clone(),
+            grant_tokens: None,
+            runner_override,
+            delegated_actor: None,
+        };
+        let act = match &confirming.asks {
+            Asking::Act(act) => act,
+            Asking::Answer { option, .. } => {
+                let (decision, entry) = self.chosen_entry()?;
+                let (text, notes) = self.what_goes(decision, entry);
+                return Some(Call::Resolve(DecisionResolveParams {
+                    run_id,
+                    decision_id: decision.clone(),
+                    option: option.clone(),
+                    text,
+                    answers: self.desks.get(decision)?.answers_to_send(),
+                    notes,
+                    delegated_actor: None,
+                    expected_revision: confirming.revision,
+                }));
+            }
+        };
+        Some(match act {
+            RunAct::Interrupt { session } => {
+                let words = self.draft(&AddresseeKind::Session {
+                    session: session.clone(),
+                });
+                let words = words.map(|draft| draft.text.trim().to_string());
+                Call::Interrupt(SessionMessageParams {
+                    run_id,
+                    session_id: Some(session.clone()),
+                    message: words.filter(|words| !words.is_empty()),
+                    delegated_actor: None,
+                })
+            }
+            RunAct::Stop => Call::Stop(on_the_run()),
+            RunAct::Close => Call::Close(on_the_run()),
+            RunAct::Resume { runner } => Call::Resume(resume(runner.clone())),
+            RunAct::ResumeFromCheckpoint => Call::Resume(resume(None)),
+            RunAct::Delete => Call::Delete(RunDeleteParams {
+                run_id,
+                force: self.run.as_ref()?.status == RunStatus::Stopped,
+            }),
+            RunAct::RaiseLimit => Call::Grant(RunGrantParams {
+                run_id,
+                cap: confirming.limit.cap,
+                amount: confirming.limit.amount.trim().to_string(),
+                node: confirming.limit.node.clone(),
+                delegated_actor: None,
+            }),
+            RunAct::StartOver => self.next_run()?,
+        })
+    }
+
+    /// The answer is recorded. The box goes on to whoever comes next.
+    pub fn answered(&mut self, result: DecisionResolveResult, now: Timestamp) -> Reaction {
+        let asks = self.confirming.take().map(|confirming| confirming.asks);
+        self.done = applied_lines(&result)
+            .into_iter()
+            .map(|line| TonedLine::toned(LineTone::Good, line))
+            .collect();
+        if let Some(Asking::Answer { decision, option }) = asks {
+            if option.as_str() == "retry" && result.run.status == RunStatus::Stopped {
+                self.done.push(TonedLine::plain(RETRY_WAITS));
+            }
+            self.desks.remove(&decision);
+            let at = key(&AddresseeKind::Decision { decision });
+            self.drafts.remove(&at);
+            self.chosen.take_if(|chosen| *chosen == at);
+        }
+        Reaction::focus(Focus::Text).and(self.run_read(result.run, now))
+    }
+
+    /// `run.stop`, `run.close` or `run.resume` did it.
+    pub fn run_acted(&mut self, run: RunView, now: Timestamp) -> Reaction {
+        self.confirming = None;
+        self.run_read(run, now)
+    }
+
+    /// `run.grant` raised the limit.
+    pub fn granted(&mut self, result: RunGrantResult, now: Timestamp) -> Reaction {
+        self.confirming = None;
+        self.done = vec![TonedLine::toned(LineTone::Good, result.granted)];
+        self.run_read(result.run, now)
+    }
+
+    /// The agent ended its turn, with the words that went.
+    pub fn interrupted(&mut self) -> Reaction {
+        let asks = self.confirming.take().map(|confirming| confirming.asks);
+        if let Some(Asking::Act(RunAct::Interrupt { session })) = asks {
+            self.drafts
+                .remove(&key(&AddresseeKind::Session { session }));
+        }
+        Reaction::focus(Focus::Text).and(self.read_thread())
+    }
+
+    /// The run is gone.
+    pub fn deleted(&mut self) -> Reaction {
+        self.confirming = None;
+        self.open = false;
+        Reaction {
+            open: Some(Opens::Runs),
+            ..Reaction::default()
+        }
+    }
+
+    /// The daemon refused what was signed, a follow-up or a refresh. What the person wrote stays.
+    /// A refusal because the run moved leaves only reading it again.
+    pub fn refused(&mut self, error: ProtocolError) -> Reaction {
+        let behind = error.code == yunta_protocol::error::ErrorCode::Conflict;
+        let revision = self.revision();
+        match &mut self.confirming {
+            Some(confirming) if confirming.sending => {
+                confirming.sending = false;
+                confirming.moved |= behind || confirming.revision != revision;
+                confirming.refused = Some(error);
+                self.follow_up_refused |= confirming.act() == Some(&RunAct::StartOver);
+                if behind && self.run_reading.ask() {
+                    return Reaction::send(Call::ReadRun(self.this_run()));
+                }
+            }
+            _ => {
+                self.follow_up_refused |= std::mem::take(&mut self.starts_a_follow_up);
+                self.done = vec![TonedLine::bad(error.fix)];
+            }
+        }
+        Reaction::default()
+    }
+
+    // What it says.
+
+    /// The confirmation in place of the box at `now`, while one is open.
+    pub(super) fn confirmation(&self, now: Timestamp) -> Option<Confirmation> {
+        let confirming = self.confirming.as_ref()?;
+        let run = self.run.as_ref()?;
+        let armed_at = confirming.since.saturating_add_millis(ARMED_AFTER_MS);
+        let mut it = Confirmation {
+            title: String::new(),
+            lines: Vec::new(),
+            unchecked_inputs: BTreeMap::new(),
+            answers: Vec::new(),
+            notes: Vec::new(),
+            acknowledge: None,
+            limit: None,
+            signs: signs(run, confirming.revision),
+            confirm: String::new(),
+            ends_something: false,
+            blocked: None,
+            armed_at,
+            reads_again: self.asks_to_be_read_again(),
+            refused: confirming.refused.as_ref().map(|error| error.fix.clone()),
+            sending: confirming.sending,
+        };
+        match &confirming.asks {
+            Asking::Act(act) => self.act_says(&mut it, act, run, confirming),
+            Asking::Answer { .. } => self.answer_says(&mut it, run, confirming)?,
+        }
+        it.blocked = self.blocked(confirming, now, armed_at);
+        Some(it)
+    }
+
+    /// What keeps any confirmation from being signed.
+    fn blocked(&self, open: &Confirming, now: Timestamp, armed_at: Timestamp) -> Option<String> {
+        let link = self.link_line().map(|line| line.text);
+        let fixed = |words: &str| Some(words.to_string());
+        if link.is_some() {
+            link
+        } else if open.sending {
+            fixed("Sending…")
+        } else if open.moved {
+            fixed("The run moved while this was open. Read it again before you sign.")
+        } else if let Some(error) = &open.unread {
+            Some(format!("Could not read the decision. {}", error.fix))
+        } else if open.waits_for.is_some() {
+            fixed("Reading what follows from it…")
+        } else if let Some(missing) = self.missing_questions(open) {
+            Some(missing)
+        } else if !open.accepted && !self.unopened(open).is_empty() {
+            fixed("Open the places left, or say that you go on without them.")
+        } else if open.act() == Some(&RunAct::RaiseLimit) && open.limit.amount.trim().is_empty() {
+            fixed("Say how much to add.")
+        } else if now < armed_at {
+            fixed("Arming confirmation…")
+        } else {
+            None
+        }
+    }
+
+    fn missing_questions(&self, open: &Confirming) -> Option<String> {
+        let Asking::Answer { decision, .. } = &open.asks else {
+            return None;
+        };
+        let missing = self.desks.get(decision)?.missing();
+        let count = missing.len();
+        let texts: Vec<&str> = missing.iter().map(|asked| asked.text.as_str()).collect();
+        let noun = counted(count, "required question", "required questions");
+        (count > 0).then(|| format!("Answer {count} {noun} first: {}", texts.join(" ")))
+    }
+
+    fn unopened(&self, open: &Confirming) -> Vec<Place> {
+        let Asking::Answer { decision, .. } = &open.asks else {
+            return Vec::new();
+        };
+        let desk = self.desks.get(decision);
+        desk.map(Desk::unopened).unwrap_or_default()
+    }
+
+    fn answer_says(&self, it: &mut Confirmation, run: &RunView, open: &Confirming) -> Option<()> {
+        let (decision, entry) = self.chosen_entry()?;
+        let desk = self.desks.get(decision)?;
+        let view = open.shown.as_ref().or(desk.view.as_ref())?;
+        let label = option_words(&entry.option, entry.label.as_deref());
+        let (text, notes) = self.what_goes(decision, entry);
+        it.title = format!("Confirm: {label}");
+        it.confirm = label;
+        it.lines = what_follows(view, entry, run, text.as_deref());
+        let others = self.open_decisions().len().saturating_sub(1);
+        if others > 0 {
+            let noun = counted(others, "decision", "decisions");
+            let more = format!("The run still needs {others} more {noun}.");
+            it.lines.push(TonedLine::plain(more));
+        }
+        it.lines
+            .extend(self.where_the_text_goes(decision, view, entry, text.as_deref()));
+        if entry.to_node.is_none() {
+            it.lines.extend(open_major_findings(view).map(|finding| {
+                TonedLine::bad(format!(
+                    "Accepts {} as it is: {} ({}).",
+                    finding_severity_label(finding.severity),
+                    finding.summary,
+                    finding.id
+                ))
+            }));
+        }
+        it.unchecked_inputs = view.operation_inputs.clone();
+        let private = self.aside(decision).len() + desk.notes_not_kept();
+        it.lines.extend(match private {
+            0 => None,
+            1 => Some(TonedLine::caution(
+                "One private note stays here. Go back to send it with your answer.",
+            )),
+            many => Some(TonedLine::caution(format!(
+                "{many} private notes stay here. Go back to send them with your answer."
+            ))),
+        });
+        it.answers = desk.answers_said();
+        let goes = entry.note_routing.iter().filter(|_| open.shown.is_some());
+        it.notes = goes
+            .map(|to| note_going(to, view, text.as_deref(), &notes))
+            .collect();
+        let unopened = desk.unopened();
+        if !unopened.is_empty() {
+            let noun = counted(unopened.len(), "place", "places");
+            it.acknowledge = Some(Acknowledge {
+                heading: format!("You have not opened {} {noun}", unopened.len()),
+                places: unopened,
+                words: "I understand unopened places remain and want to sign anyway.",
+                accepted: open.accepted,
+            });
+        }
+        Some(())
+    }
+
+    /// What becomes of a text that is no note.
+    fn where_the_text_goes(
+        &self,
+        decision: &DecisionId,
+        view: &DecisionView,
+        entry: &DecisionMenuEntry,
+        text: Option<&str>,
+    ) -> Option<TonedLine> {
+        if entry.grant.is_some() {
+            let wrote = self.words_for(decision, entry).0.is_some();
+            return wrote.then(|| {
+                TonedLine::caution("What you wrote is not sent. A grant carries only its amount.")
+            });
+        }
+        let routed = entry
+            .note_routing
+            .iter()
+            .any(|to| to.part == Part::Decision);
+        let carries = text.is_some() || !entry.note_routing.is_empty();
+        match text {
+            Some(_) if routed => None,
+            Some(_) if view.kind == DecisionKind::Gate => Some(TonedLine::caution(
+                "What you wrote is kept with your answer. No agent reads it.",
+            )),
+            Some(_) => Some(TonedLine::plain("What you wrote goes with your answer.")),
+            None if entry.to_node.is_some() && !carries => Some(TonedLine::caution(
+                "Nothing goes with it. The agent only learns that you sent it back.",
+            )),
+            None => None,
+        }
+    }
+
+    fn act_says(&self, it: &mut Confirmation, act: &RunAct, run: &RunView, open: &Confirming) {
+        let short = run.id.short_id();
+        let wrote = |to: &AddresseeKind| {
+            let draft = self.draft(to);
+            draft.is_some_and(|draft| !draft.text.trim().is_empty())
+        };
+        let mut says = |title: String, confirm: String, ends: bool, lines: Vec<TonedLine>| {
+            it.title = title;
+            it.confirm = confirm;
+            it.ends_something = ends;
+            it.lines = lines;
+        };
+        match act {
+            RunAct::Interrupt { session } => {
+                let mut lines = vec![TonedLine::plain(
+                    "The agent ends its current turn. The run stays open.",
+                )];
+                let to = AddresseeKind::Session {
+                    session: session.clone(),
+                };
+                if wrote(&to) {
+                    lines.push(TonedLine::plain("What you wrote goes with it."));
+                }
+                says(
+                    "Interrupt this turn?".into(),
+                    "Interrupt turn".into(),
+                    true,
+                    lines,
+                );
+            }
+            RunAct::Stop => says(
+                "Stop this run?".into(),
+                "Stop run".into(),
+                true,
+                vec![TonedLine::plain(
+                    "This interrupts active work. Any open decision stays pending.",
+                )],
+            ),
+            RunAct::Resume { runner } => {
+                let mut lines = vec![TonedLine::plain(
+                    "This continues the same run and can spend more tokens. Start over to test a \
+                     new commit.",
+                )];
+                if let Some(StopReason::Cap { cap }) = &run.stop_reason {
+                    lines.push(TonedLine::caution(format!(
+                        "It stopped at its limit {}. Raise it first, or it stops there again.",
+                        saying::limit_of(*cap)
+                    )));
+                }
+                let next = self.addressees().iter().map(|to| &to.to);
+                if next.filter(|to| key(to) == "next").any(wrote) {
+                    lines.push(TonedLine::caution(
+                        "What you wrote does not go with it. Start over to send it.",
+                    ));
+                }
+                says(
+                    format!("Resume on this commit{}?", with_runner(runner.as_ref())),
+                    "Resume run".into(),
+                    false,
+                    lines,
+                );
+            }
+            RunAct::ResumeFromCheckpoint => {
+                let lost = run.worker_recovery.as_ref();
+                let digest = lost.map(|lost| short_digest(&lost.checkpoint_digest));
+                let mut lines = vec![TonedLine::plain(format!(
+                    "Another worker goes on from checkpoint {}.",
+                    digest.unwrap_or_default()
+                ))];
+                if lost.is_some_and(|lost| lost.interrupted_non_repeatable) {
+                    lines.push(TonedLine::caution(
+                        "A step that must not run twice was interrupted. Check what it did first.",
+                    ));
+                }
+                says(
+                    "Resume from checkpoint?".into(),
+                    RESUME_FROM_CHECKPOINT.into(),
+                    false,
+                    lines,
+                );
+            }
+            RunAct::Close => says(
+                format!("Close run {short}?"),
+                "Close run".into(),
+                true,
+                vec![
+                    TonedLine::plain(
+                        "Terminates live sessions and removes the run worktree and exclusively \
+                         owned local branch.",
+                    ),
+                    TonedLine::plain("The recorded history stays available."),
+                ],
+            ),
+            RunAct::Delete => {
+                let mut lines = vec![TonedLine::plain(
+                    "Permanently deletes the event log, snapshots, worktrees, and unreferenced \
+                     blobs for this run.",
+                )];
+                let stopped = run.status == RunStatus::Stopped;
+                if stopped {
+                    lines.push(TonedLine::bad(
+                        "This run is still stopped and resumable. Deleting it discards its \
+                         worktree and branch permanently.",
+                    ));
+                }
+                let confirm = if stopped {
+                    "Force delete stopped run"
+                } else {
+                    "Delete run"
+                };
+                says(format!("Delete run {short}?"), confirm.into(), true, lines);
+            }
+            RunAct::RaiseLimit => {
+                let mut lines = Vec::new();
+                if open.limit.cap == CapKind::Tokens && run.usage.cap > 0 {
+                    let grouped = yunta_domain::grant::grouped;
+                    lines.push(TonedLine::plain(format!(
+                        "This run has used {} of {} weighted tokens.",
+                        grouped(run.usage.weighted_tokens),
+                        grouped(run.usage.cap)
+                    )));
+                }
+                if run.status == RunStatus::Stopped {
+                    lines.push(TonedLine::plain(
+                        "After a grant the run stays stopped. Resume it separately.",
+                    ));
+                }
+                says("Raise a limit".into(), "Raise limit".into(), false, lines);
+                it.limit = Some(limit_form(run, &open.limit));
+            }
+            RunAct::StartOver => {
+                let next = self.addressees().iter().find(|to| key(&to.to) == "next");
+                let from = next.and_then(|to| to.note.as_deref());
+                let from = from.map_or(String::new(), |from| format!(" {from}."));
+                says(
+                    "Start over?".into(),
+                    "Start over".into(),
+                    false,
+                    vec![
+                        TonedLine::plain(format!("Starts another run with what you wrote.{from}")),
+                        TonedLine::plain("This run stays stopped, as it is."),
+                    ],
+                );
+            }
+        }
+    }
+}
+
+fn limit_form(run: &RunView, limit: &Limit) -> LimitForm {
+    let nodes = run.route.nodes.iter().map(|node| node.path.clone());
+    LimitForm {
+        caps: (CapKind::ALL.into_iter())
+            .map(|cap| (cap, cap_name(cap)))
+            .collect(),
+        cap: limit.cap,
+        nodes: nodes.filter(|_| !limit.cap.belongs_to_run()).collect(),
+        node: limit.node.clone(),
+        amount: limit.amount.clone(),
+        placeholder: amount_example(limit.cap),
+    }
+}
+
+fn short_digest(digest: &str) -> String {
+    digest.chars().take(SHORT_DIGEST_CHARS).collect()
+}
+
+fn signs(run: &RunView, revision: Option<u64>) -> String {
+    let revision = revision.unwrap_or(run.revision);
+    let (workflow, short) = (&run.workflow, run.id.short_id());
+    format!("{workflow} · {short} · revision {revision}")
+}
+
+/// What an option does to the run.
+fn what_follows(
+    view: &DecisionView,
+    entry: &DecisionMenuEntry,
+    run: &RunView,
+    amount: Option<&str>,
+) -> Vec<TonedLine> {
+    let mut lines = Vec::new();
+    let option = entry.option.as_str();
+    match (view.kind, option) {
+        (DecisionKind::Failure, "retry") if run.status == RunStatus::Stopped => {
+            lines.push(TonedLine::plain(RETRY_IS_RECORDED));
+        }
+        (DecisionKind::Failure, "retry") => lines.push(TonedLine::plain(format!(
+            "Repeats {} on the same commit. It can fail again.",
+            view.node
+        ))),
+        (DecisionKind::Failure | DecisionKind::Cap, "stop") => {
+            lines.push(TonedLine::plain(
+                "Stops this run and keeps it in its history.",
+            ));
+        }
+        (DecisionKind::Failure, "rebind") => {
+            lines.push(TonedLine::plain(format!(
+                "Repeats {} with what the configuration says when you sign.",
+                view.node
+            )));
+            lines.extend(view.config_drift.iter().flat_map(drift_lines));
+        }
+        (DecisionKind::Scope | DecisionKind::Contest, _) => {
+            lines.push(TonedLine::plain(view.question.clone()));
+            let resumes = "The agent receives your answer when the task resumes.";
+            lines.push(TonedLine::plain(resumes));
+        }
+        _ => {}
+    }
+    if let Some(grant) = &entry.grant {
+        let amount = amount.unwrap_or(&grant.amount);
+        let whose = (grant.node.as_ref()).map_or("the run".to_string(), |node| format!("{node}"));
+        lines.push(TonedLine::plain(format!(
+            "Adds {amount} to the limit {} of {whose}.",
+            saying::limit_of(grant.cap)
+        )));
+    }
+    if let Some(back) = &entry.to_node {
+        let round = match (entry.next_round, entry.max_rounds) {
+            (Some(next), Some(last)) if next >= last => {
+                format!(" (round {next} of {last}, the last one)")
+            }
+            (Some(next), Some(last)) => format!(" (round {next} of {last})"),
+            (Some(next), None) => format!(" (round {next})"),
+            (None, _) => String::new(),
+        };
+        lines.push(TonedLine::plain(format!("Goes back to {back}{round}.")));
+    } else if !entry.next_nodes.is_empty() {
+        let next: Vec<&str> = entry.next_nodes.iter().map(NodePath::as_str).collect();
+        let tasks = entry.next_task_count.map(|count| {
+            let noun = counted(count, "task", "tasks");
+            format!(" ({count} {noun})")
+        });
+        lines.push(TonedLine::plain(format!(
+            "Goes on to {}{}.",
+            next.join(", "),
+            tasks.unwrap_or_default()
+        )));
+    }
+    if !entry.settles_findings.is_empty() {
+        let settled = entry.settles_findings.iter();
+        let settled: Vec<String> = settled.map(|(kind, n)| format!("{n} {kind}")).collect();
+        lines.push(TonedLine::plain(format!(
+            "Settles findings: {}.",
+            settled.join(", ")
+        )));
+    }
+    if lines.is_empty() {
+        lines.push(TonedLine::plain("Records your answer on this run."));
+    }
+    lines
+}
+
+/// Where one note goes. Its words are the ones about to be sent, else the kept ones.
+fn note_going(
+    to: &NoteDestination,
+    view: &DecisionView,
+    text: Option<&str>,
+    sent: &[PartNote],
+) -> NoteGoing {
+    let sent = sent
+        .iter()
+        .find(|note| note.part == to.part && note.passage == to.passage);
+    let mut kept = view.notes.iter();
+    let kept = kept.find(|note| note.part == to.part && note.passage == to.passage);
+    let words = match to.part {
+        Part::Decision => text.map(str::to_string),
+        _ => (sent.map(|note| note.text.clone())).or_else(|| kept.map(|note| note.text.clone())),
+    };
+    let goes = match (to.target_kind.as_str(), &to.target_name) {
+        ("task", Some(name)) => TonedLine::plain(format!("Goes to task {name}.")),
+        ("no_session" | "none", _) | (_, None) => TonedLine::caution("Reaches nobody."),
+        (_, Some(name)) => TonedLine::plain(format!("Goes to {name}.")),
+    };
+    NoteGoing {
+        place: place_label(&to.part, to.passage),
+        words: words.unwrap_or_default(),
+        goes,
+        warning: to
+            .builder_cannot_edit_proof
+            .then_some("The builder cannot edit a proof. Adjust the plan to change it."),
+    }
+}

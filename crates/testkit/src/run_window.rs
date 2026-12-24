@@ -1,0 +1,845 @@
+//! The script of a run's window: one run at the moments it goes through, and the cases every
+//! screen runs, read from `data/run_window_script.json`. The web suite reads that file from disk;
+//! the Rust suites read it through [`RunWindowScript::load`].
+//!
+//! A case is a list of steps in order: something a person does, an answer the daemon gives, or
+//! something the screen must have sent or must show. Each suite has one driver that maps every
+//! [`Step`] to its own helpers and runs every case on a fresh window of the script's one run, at
+//! the case's first moment, for the case's reader. A step a driver cannot run is that driver's
+//! failure, never a skip.
+//!
+//! The driver keeps the moment the run is at, what the daemon keeps of each session, and the side
+//! chat it has. From them it answers every read by itself, at once, the way the daemon would:
+//! `run.get`, `run.thread`, `run.voice`, a `side_chat.get` that waits for nothing, and a
+//! `decision.get` that carries no words. No step mentions those, except in a case that starts
+//! with [`Step::HoldReads`]. `decision.mark_opened` is answered and stated by nobody but
+//! [`Step::MarkedOpened`].
+//!
+//! Every other request waits for a step. A `*_sent` step takes the oldest one not yet taken, and
+//! a case ends with none left, so every request a case causes is one it states. A daemon step
+//! answers the oldest request of its method that has no answer.
+//!
+//! A step a person does is what the person does, whether or not the screen takes it: while an
+//! answer is on its way the box holds still, and a case says so by doing the step and then
+//! stating that nothing was sent and nothing shown changed. A control a step names by its words
+//! is one the screen shows, and a case that presses one it does not show fails.
+//!
+//! Time stands still but for [`Step::Wait`]. A `shows` step states only the fields it has: one
+//! left out may read anything, and `""` or `[]` states that there is nothing.
+//!
+//! Not a fake daemon: nothing here judges a value. Each moment is one the engine leaves a run at,
+//! in the engine's own words, but for `told_in_full`: its thread has one entry of every kind whose
+//! row counts or names something, for the cases that state those words.
+
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use yunta_domain::document::{Part, Passage};
+use yunta_domain::event::CapKind;
+use yunta_domain::id::{DecisionId, Digest, NodePath, RunId, RunnerName, SessionId, Timestamp};
+use yunta_protocol::error::ErrorCode;
+use yunta_protocol::methods::{PartNote, Role};
+use yunta_protocol::side_chat::SideChat;
+use yunta_protocol::thread::{Addressee, Outlook, RunThread, ThreadEntry};
+use yunta_protocol::views::{DecisionView, NoteDestination, Page, RunView, VoiceMessage};
+
+/// The run at its moments and the cases every screen runs.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunWindowScript {
+    /// The clock when a case starts.
+    pub now: Timestamp,
+    /// What `run.get` answers, but for what a moment says otherwise.
+    run: Map<String, Value>,
+    /// The entries of the thread and the addressees, by the names a moment lists them with.
+    entries: BTreeMap<String, ThreadEntry>,
+    addressees: BTreeMap<String, Addressee>,
+    /// What `decision.get` answers.
+    decisions: BTreeMap<String, DecisionView>,
+    moments: BTreeMap<String, ScriptMoment>,
+    /// What `run.voice` answers. A page is read further back at the page its cursor names.
+    voices: BTreeMap<String, Page<VoiceMessage>>,
+    /// What the side chat is. The one called `empty` is what a case starts with.
+    chats: BTreeMap<String, SideChat>,
+    pub cases: Vec<ScriptCase>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScriptMoment {
+    /// The fields of the run that differ from [`RunWindowScript::run`].
+    run: Map<String, Value>,
+    outlook: Outlook,
+    says: String,
+    entries: Vec<String>,
+    addressees: Vec<String>,
+    #[serde(default)]
+    decisions: Vec<String>,
+}
+
+/// The run at one moment, as the daemon answers it.
+#[derive(Debug, Clone)]
+pub struct Moment {
+    pub run: RunView,
+    pub thread: RunThread,
+    pub decisions: Vec<DecisionView>,
+}
+
+/// One case: the rule it proves, in a sentence, and its steps.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptCase {
+    pub name: String,
+    pub rule: String,
+    /// Where the run is when the window opens.
+    pub at: String,
+    #[serde(default)]
+    pub reader: ScriptReader,
+    pub steps: Vec<Step>,
+}
+
+/// Who looks at the window. An approver called `ana` when a case does not say.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptReader {
+    pub role: Role,
+    pub name: Option<String>,
+}
+
+impl Default for ScriptReader {
+    fn default() -> Self {
+        Self {
+            role: Role::Approver,
+            name: Some("ana".to_string()),
+        }
+    }
+}
+
+/// One step of a case.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Step {
+    // What the person does.
+    /// Goes to the window, for the first time or again.
+    Open {},
+    Leave {},
+    /// Follows the address of `decision`.
+    GoTo {
+        decision: DecisionId,
+    },
+    /// Chooses the addressee whose label is `to`.
+    WriteTo {
+        to: String,
+    },
+    /// Makes the text of the box `text`.
+    Write {
+        text: String,
+    },
+    /// Quotes a place of the evidence in the box.
+    Quote(ScriptPlace),
+    /// Takes the chip off.
+    DropQuote {},
+    /// `Keep note`.
+    KeepNote {},
+    /// `Open` on the kept note of `place`.
+    OpenNote {
+        place: String,
+    },
+    /// `Remove` on it.
+    RemoveNote {
+        place: String,
+    },
+    /// Answers the question with id `question`, or takes the answer back when it names none.
+    AnswerQuestion {
+        decision: DecisionId,
+        question: String,
+        answer: Option<String>,
+    },
+    SetAmount {
+        amount: String,
+    },
+    /// Presses the button of the box that reads `button`.
+    Press {
+        button: String,
+    },
+    /// Picks the entry of the header's menu that reads `item`.
+    Pick {
+        item: String,
+    },
+    /// Picks `runner` in the runner picker.
+    PickRunner {
+        runner: RunnerName,
+    },
+    /// `Resume from checkpoint`.
+    ResumeFromCheckpoint {},
+    SetLimit {
+        cap: CapKind,
+        node: Option<NodePath>,
+    },
+    /// Takes the check that goes on without opening every place, or takes it off.
+    Accept {
+        on: bool,
+    },
+    /// The button that signs the confirmation.
+    Confirm {},
+    /// Leaves the confirmation.
+    Back {},
+    ReadAgain {},
+    /// `Send again` on the message that says `text`.
+    SendAgain {
+        text: String,
+    },
+    /// `Edit` on it.
+    TakeBack {
+        text: String,
+    },
+    /// Opens a place in the evidence.
+    OpenPlace {
+        part: Part,
+    },
+    /// Opens the row of a session's step.
+    OpenRow {
+        session: SessionId,
+    },
+    CloseRow {
+        session: SessionId,
+    },
+    ReadFurtherBack {
+        session: SessionId,
+    },
+    OpenChat {},
+    CloseChat {},
+    WriteInChat {
+        text: String,
+    },
+    /// `Ask about this` on a place of the evidence.
+    AskAbout(ScriptPlace),
+    /// Asks what the side chat's box holds.
+    Ask {},
+    /// Asks the suggestion that reads `question`.
+    Suggest {
+        question: String,
+    },
+    StopChat {},
+    /// `Ask again` on the exchange that asked `question`.
+    AskAgain {
+        question: String,
+    },
+    /// Takes the draft of the exchange that asked `question`.
+    UseDraft {
+        question: String,
+    },
+    /// Lets `ms` go by, with the screen's own tick each second.
+    Wait {
+        ms: i64,
+    },
+
+    // What the daemon answers.
+    /// The run is at this moment, and the daemon says it moved.
+    RunMoves {
+        to: String,
+    },
+    /// An answer about an earlier moment arrives late. The run stays where it is.
+    LateAnswer {
+        of: String,
+    },
+    /// The daemon takes its time: every read waits for [`Step::AnswerReads`], this step's own
+    /// moment on.
+    HoldReads {},
+    /// Every read that waits is answered. Those the answers cause wait again.
+    AnswerReads {},
+    /// Every read that waits fails.
+    FailReads {
+        fix: String,
+    },
+    /// How the screen reaches the daemon.
+    Link {
+        state: ScriptLink,
+        #[serde(default)]
+        reason: String,
+    },
+    /// Answers the `decision.get` that carries words: where each option would take them.
+    WordsWouldGo {
+        by_option: BTreeMap<String, Vec<NoteDestination>>,
+    },
+    AcceptMessage {},
+    /// `decision.note` is kept: the decision is `decision`.
+    NoteKept {
+        decision: String,
+    },
+    /// Refuses the oldest request that waits, whatever its method.
+    Refuse {
+        code: ErrorCode,
+        fix: String,
+    },
+    /// `decision.resolve` is recorded and leaves the run at `to`.
+    Answered {
+        to: String,
+        #[serde(default)]
+        granted: Option<String>,
+    },
+    /// `run.stop`, `run.close`, `run.resume` or `run.sync` leaves the run at `to`.
+    Acted {
+        to: String,
+    },
+    Granted {
+        to: String,
+        granted: String,
+    },
+    Interrupted {},
+    Deleted {},
+    /// `run.start` started `run`.
+    Started {
+        run: RunId,
+    },
+    /// What the daemon keeps of `session` is `voice`.
+    Keeps {
+        session: SessionId,
+        voice: String,
+    },
+    /// Live frames arrive, in this order.
+    Hears {
+        frames: Vec<VoiceMessage>,
+    },
+    /// The daemon says that live frames were lost.
+    Lags {},
+    /// The side chat is `chat`: whatever asked, stopped or waited for it is answered.
+    ChatIs {
+        chat: String,
+    },
+    /// `side_chat.ask` is refused.
+    ChatRefuses {
+        code: ErrorCode,
+        fix: String,
+    },
+
+    // What the screen sent and shows.
+    /// The reads sent since [`Step::HoldReads`] or the last step like this one, by method, in any
+    /// order.
+    ReadsSent {
+        methods: Vec<String>,
+    },
+    /// A `decision.get` with the words that would go with an answer.
+    WordsRead {
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        notes: Vec<PartNote>,
+    },
+    MessageSent {
+        session: SessionId,
+        text: String,
+    },
+    NoteSent {
+        part: Part,
+        #[serde(default)]
+        passage: Option<Passage>,
+        text: String,
+    },
+    AnswerSent(SentAnswer),
+    InterruptSent {
+        session: SessionId,
+        text: Option<String>,
+    },
+    /// `run.stop`, `run.close`, `run.resume`, `run.sync` or `run.delete`, by method.
+    ActSent {
+        method: String,
+        #[serde(default)]
+        runner: Option<RunnerName>,
+        /// `run.delete` of a run that did not end.
+        #[serde(default)]
+        force: bool,
+    },
+    GrantSent {
+        cap: CapKind,
+        amount: String,
+        node: Option<NodePath>,
+    },
+    /// `run.start` of the run that follows this one, with this request. `again` says that it is
+    /// named after the same key as the start before it.
+    StartSent {
+        request: String,
+        #[serde(default)]
+        again: bool,
+    },
+    QuestionSent {
+        question: String,
+        /// The label of the place it is about.
+        #[serde(default)]
+        about: Option<String>,
+    },
+    StopChatSent {},
+    /// Every request the screen sent is taken.
+    NothingSent {},
+    /// Whether a `side_chat.get` waits for the chat to change.
+    ChatWaits {
+        waits: bool,
+    },
+    /// The places marked as opened since the case started, in any order.
+    MarkedOpened {
+        places: Vec<String>,
+    },
+    HeaderShows(ShownHeader),
+    /// The box is a box to write in, and shows this.
+    BoxShows(ShownBox),
+    /// One line stands in place of the box, or nothing yet for `""`.
+    NoBox {
+        words: String,
+    },
+    ConfirmationShows(ShownConfirmation),
+    /// The open decisions that are rows of the thread, by their question.
+    WaitingShows {
+        questions: Vec<String>,
+    },
+    QuestionsShow {
+        decision: DecisionId,
+        answered: String,
+        rows: Vec<ShownQuestion>,
+    },
+    /// The messages the thread does not have, after its last entry.
+    OutgoingShows {
+        messages: Vec<ShownMessage>,
+    },
+    /// The entry a long thread starts at, `""` for its tail.
+    ThreadStartsAt {
+        entry: String,
+    },
+    /// What the row of `entry` says of its counts, times and names. A row whose words are all the
+    /// daemon's says nothing here.
+    EntrySays {
+        entry: String,
+        lines: Vec<String>,
+    },
+    SessionSays {
+        session: SessionId,
+        said: Vec<ShownSaid>,
+        /// There is more before it.
+        #[serde(default)]
+        further_back: bool,
+    },
+    LiveLineSays {
+        session: SessionId,
+        does: String,
+        beat: String,
+    },
+    ChatShows {
+        rows: Vec<ShownChatRow>,
+    },
+    ChatBoxShows(ShownChatBox),
+    FocusOn {
+        at: ShownFocus,
+    },
+    /// What the last step made the screen open.
+    ScreenOpens {
+        opens: ShownOpens,
+    },
+}
+
+/// A place of the evidence.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptPlace {
+    pub part: Part,
+    #[serde(default)]
+    pub passage: Option<Passage>,
+    /// The plan it is of.
+    #[serde(default)]
+    pub document: Option<Digest>,
+    #[serde(default)]
+    pub removed: bool,
+    pub words: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptLink {
+    Online,
+    Offline,
+    Resyncing,
+    Maintenance,
+}
+
+/// Everything a `decision.resolve` carries. A field a step leaves out is one the request does not
+/// hold.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SentAnswer {
+    pub decision: DecisionId,
+    pub option: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub notes: Vec<PartNote>,
+    #[serde(default)]
+    pub answers: BTreeMap<String, Value>,
+    /// The revision of the run it stands for.
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownHeader {
+    pub title: Option<String>,
+    pub standing: Option<String>,
+    pub calm: Option<String>,
+    pub menu: Option<Vec<String>>,
+    pub lines: Option<Vec<String>>,
+}
+
+/// What the box shows. The buttons are all of them, in order.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownBox {
+    /// The label of the addressee it writes to.
+    pub to: Option<String>,
+    /// Every addressee, when there is more than one to choose from.
+    pub recipients: Option<Vec<String>>,
+    pub done: Option<Vec<String>>,
+    pub heading: Option<String>,
+    pub details: Option<Vec<String>>,
+    /// What a published operation was given.
+    pub unchecked_inputs: Option<BTreeMap<String, String>>,
+    /// `1 of 2 decisions`.
+    pub which: Option<String>,
+    /// The amount its field holds.
+    pub amount: Option<String>,
+    pub notes: Option<Vec<ShownNote>>,
+    pub quote: Option<String>,
+    pub text: Option<String>,
+    pub placeholder: Option<String>,
+    pub note: Option<String>,
+    pub buttons: Option<Vec<ShownButton>>,
+    /// Why every button is off.
+    pub off: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownButton {
+    pub label: String,
+    /// The step it leads to.
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub main: bool,
+    #[serde(default)]
+    pub recommended: bool,
+    /// Why it is off.
+    #[serde(default)]
+    pub off: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownNote {
+    pub place: String,
+    pub words: String,
+    #[serde(default)]
+    pub says: String,
+    #[serde(default = "yes")]
+    pub removable: bool,
+}
+
+const fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownConfirmation {
+    pub title: Option<String>,
+    pub lines: Option<Vec<String>>,
+    pub unchecked_inputs: Option<BTreeMap<String, String>>,
+    pub answers: Option<Vec<String>>,
+    pub notes: Option<Vec<ShownGoing>>,
+    /// The places nobody opened.
+    pub unopened: Option<Vec<String>>,
+    pub accepted: Option<bool>,
+    /// What the limit to raise holds.
+    pub limit: Option<ShownLimit>,
+    pub signs: Option<String>,
+    /// The label of the button that signs.
+    pub confirm: Option<String>,
+    /// Why it cannot be signed at this time.
+    pub blocked: Option<String>,
+    pub reads_again: Option<bool>,
+    pub refused: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownGoing {
+    pub place: String,
+    pub words: String,
+    pub goes: String,
+    #[serde(default)]
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownLimit {
+    pub cap: CapKind,
+    pub amount: String,
+    pub placeholder: String,
+    pub nodes: Vec<NodePath>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownQuestion {
+    pub text: String,
+    pub answer: String,
+    pub says: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownMessage {
+    pub text: String,
+    pub says: String,
+    #[serde(default)]
+    pub sends_again: bool,
+}
+
+/// Something a session said or did.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ShownSaid {
+    Prose {
+        text: String,
+    },
+    Tools {
+        /// `""` for a call alone.
+        summary: String,
+        folded: bool,
+        calls: Vec<ShownCall>,
+    },
+    Output {
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownCall {
+    pub about: String,
+    pub status: String,
+    #[serde(default)]
+    pub took: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ShownChatRow {
+    Moment {
+        words: String,
+    },
+    Exchange {
+        question: String,
+        #[serde(default)]
+        about: Option<String>,
+        #[serde(default)]
+        reading: Option<String>,
+        #[serde(default)]
+        answer: String,
+        /// What its draft offers.
+        #[serde(default)]
+        draft: Option<String>,
+        /// What became of it.
+        #[serde(default)]
+        used: Option<String>,
+        #[serde(default)]
+        problem: Option<String>,
+        /// `Stop`, `Ask again` and `Copy`, those it offers.
+        offers: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShownChatBox {
+    pub about: Option<String>,
+    pub text: Option<String>,
+    pub suggestions: Option<Vec<String>>,
+    /// Why nothing can be asked, or what became of the last question.
+    pub off: Option<String>,
+    pub cost: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShownFocus {
+    Text,
+    Confirmation,
+    ChatText,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ShownOpens {
+    RunnerPicker,
+    Run(RunId),
+    /// New run, holding this request.
+    NewRun(String),
+    Runs,
+}
+
+impl RunWindowScript {
+    /// The script every screen of a run runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns the parse error when the file does not hold a script.
+    pub fn load() -> Result<Self, serde_json::Error> {
+        serde_json::from_str(include_str!("../data/run_window_script.json"))
+    }
+
+    /// The run at the moment called `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns what the moment names and the script does not have, or why its run does not read.
+    pub fn moment(&self, name: &str) -> Result<Moment, String> {
+        let moment = named(&self.moments, name)?;
+        let mut run = self.run.clone();
+        run.extend(moment.run.clone());
+        let run: RunView = serde_json::from_value(Value::Object(run))
+            .map_err(|error| format!("the run at `{name}`: {error}"))?;
+        let entries = moment.entries.iter();
+        let addressees = moment.addressees.iter();
+        let decisions = moment.decisions.iter();
+        Ok(Moment {
+            thread: RunThread {
+                run: run.id.clone(),
+                revision: run.revision,
+                outlook: moment.outlook.clone(),
+                moment: moment.says.clone(),
+                entries: entries
+                    .map(|entry| named(&self.entries, entry).cloned())
+                    .collect::<Result<_, _>>()?,
+                addressees: addressees
+                    .map(|to| named(&self.addressees, to).cloned())
+                    .collect::<Result<_, _>>()?,
+            },
+            decisions: decisions
+                .map(|decision| self.decision(decision))
+                .collect::<Result<_, _>>()?,
+            run,
+        })
+    }
+
+    /// # Errors
+    ///
+    /// Returns that the script has no decision of this name.
+    pub fn decision(&self, name: &str) -> Result<DecisionView, String> {
+        named(&self.decisions, name).cloned()
+    }
+
+    /// # Errors
+    ///
+    /// Returns that the script has no page of this name.
+    pub fn voice(&self, name: &str) -> Result<Page<VoiceMessage>, String> {
+        named(&self.voices, name).cloned()
+    }
+
+    /// # Errors
+    ///
+    /// Returns that the script has no side chat of this name.
+    pub fn chat(&self, name: &str) -> Result<SideChat, String> {
+        named(&self.chats, name).cloned()
+    }
+}
+
+fn named<'a, T>(all: &'a BTreeMap<String, T>, name: &str) -> Result<&'a T, String> {
+    all.get(name)
+        .ok_or_else(|| format!("the script has no `{name}`"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A name a step or a moment gives is one the script declares, and the run a moment says is
+    /// one the protocol reads: a misspelled one is a step no screen can take.
+    #[test]
+    fn the_script_names_only_what_it_declares() {
+        let script = RunWindowScript::load().expect("the script of a run's window parses");
+        assert!(!script.cases.is_empty());
+        let run = script.run.get("id").and_then(Value::as_str);
+        for name in script.moments.keys() {
+            let moment = script.moment(name).unwrap_or_else(|why| panic!("{why}"));
+            assert_eq!(Some(moment.run.id.as_str()), run, "{name}");
+            for decision in &moment.decisions {
+                let mut listed = moment.run.decisions.iter();
+                let summary = listed.find(|summary| summary.id == decision.id);
+                let summary = summary.unwrap_or_else(|| panic!("{name}: {}", decision.id));
+                assert_eq!(summary.kind, decision.kind, "{name}: {}", decision.id);
+                assert_eq!(summary.node, decision.node, "{name}: {}", decision.id);
+            }
+        }
+        for case in &script.cases {
+            let at = &case.name;
+            script
+                .moment(&case.at)
+                .unwrap_or_else(|why| panic!("{at}: {why}"));
+            for step in &case.steps {
+                let found = match step {
+                    Step::RunMoves { to }
+                    | Step::Answered { to, .. }
+                    | Step::Acted { to }
+                    | Step::Granted { to, .. }
+                    | Step::LateAnswer { of: to } => script.moment(to).map(drop),
+                    Step::NoteKept { decision } => script.decision(decision).map(drop),
+                    Step::Keeps { voice, .. } => script.voice(voice).map(drop),
+                    Step::ChatIs { chat } => script.chat(chat).map(drop),
+                    _ => Ok(()),
+                };
+                found.unwrap_or_else(|why| panic!("{at}: {step:?}: {why}"));
+            }
+        }
+        for (name, page) in &script.voices {
+            let further = page.next_cursor.as_deref();
+            let found = further.is_none_or(|further| script.voices.contains_key(further));
+            assert!(found, "{name}: nothing is further back");
+        }
+        assert!(script.chat("empty").is_ok());
+    }
+
+    /// What nothing uses proves nothing, and a reader takes it for a case that is there.
+    #[test]
+    fn a_case_uses_every_moment_and_every_chat() {
+        let script = RunWindowScript::load().expect("the script of a run's window parses");
+        let steps = || script.cases.iter().flat_map(|case| &case.steps);
+        for name in script.moments.keys() {
+            let used = |step: &Step| match step {
+                Step::RunMoves { to }
+                | Step::Answered { to, .. }
+                | Step::Acted { to }
+                | Step::Granted { to, .. }
+                | Step::LateAnswer { of: to } => to == name,
+                _ => false,
+            };
+            let starts = script.cases.iter().any(|case| case.at == *name);
+            assert!(starts || steps().any(used), "no case is at `{name}`");
+        }
+        for name in script.chats.keys().filter(|name| *name != "empty") {
+            let used = |step: &Step| matches!(step, Step::ChatIs { chat } if chat == name);
+            assert!(steps().any(used), "no case has the side chat `{name}`");
+        }
+    }
+
+    #[test]
+    fn a_step_with_a_field_its_kind_does_not_have_does_not_read() {
+        for refused in [
+            r#"{"step": "confirm", "option": "approve"}"#,
+            r#"{"step": "box_shows", "title": "Approve?"}"#,
+            r#"{"step": "message_sent", "text": "hello"}"#,
+        ] {
+            assert!(serde_json::from_str::<Step>(refused).is_err(), "{refused}");
+        }
+        let read: Step = serde_json::from_str(r#"{"step": "wait", "ms": 400}"#).expect("it reads");
+        assert_eq!(read, Step::Wait { ms: 400 });
+    }
+}
