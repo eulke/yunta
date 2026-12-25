@@ -14,9 +14,7 @@ actions!(
         VerifyReceipt,
         OpenSettings,
         ToggleDiffMode,
-        ToggleProofFold,
         ToggleLeftDock,
-        ToggleRightDock,
         ToggleTerminal,
         MaximizeTerminal,
         ToggleTearOff,
@@ -26,7 +24,6 @@ actions!(
         PrevTab,
         FocusSessions,
         FocusFiles,
-        FocusAgent,
         FocusComposer,
         InterruptSession,
         OpenInEditor,
@@ -38,8 +35,11 @@ actions!(
         NewSession,
         StartRun,
         SendMessage,
-        ArmApprove,
-        ArmAdjust,
+        OpenRecord,
+        NextPlace,
+        PreviousPlace,
+        NextUnopenedPlace,
+        OpenSideChat,
         DismissOverlay,
         QuitApp,
         EditCut,
@@ -59,11 +59,19 @@ pub const PRIMARY_MOD_LABEL: &str = "Cmd";
 #[cfg(not(target_os = "macos"))]
 pub const PRIMARY_MOD_LABEL: &str = "Ctrl";
 
+/// Where the primary modifier and Enter press the main button of a run's box. A binding fires
+/// again while its key is held, so what a person signs is pressed by the window itself, which can
+/// tell. The side chat sends its own text.
+const WRITES_TO_A_RUN: &str = "RunWindow && !Confirming && !SideChat";
+
 /// Builds the complete set of OS-appropriate GPUI keybindings for the workstation.
 ///
 /// Shortcuts that collide with embedded shell controls (including `Escape` and, on
 /// Linux/Windows, `Ctrl+*` bindings) require `!Terminal` context so focused PTY input
 /// passes straight through to the shell while `Ctrl+\`` and `Shift+Escape` stay active.
+///
+/// The keys of one letter of a run's window have no binding: the system would show them in its
+/// menus, and take the letter from the texts. The menus still offer what each one does.
 #[must_use]
 pub fn build_keybindings() -> Vec<KeyBinding> {
     let non_terminal = Some("!Terminal");
@@ -76,9 +84,7 @@ pub fn build_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-k", OpenPalette, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-shift-d", ToggleDiffMode, None),
-        KeyBinding::new("cmd-shift-p", ToggleProofFold, None),
         KeyBinding::new("cmd-b", ToggleLeftDock, None),
-        KeyBinding::new("alt-cmd-b", ToggleRightDock, None),
         KeyBinding::new("ctrl-`", ToggleTerminal, None),
         KeyBinding::new("shift-escape", MaximizeTerminal, None),
         KeyBinding::new("cmd-shift-o", ToggleTearOff, None),
@@ -88,7 +94,6 @@ pub fn build_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-shift-[", PrevTab, None),
         KeyBinding::new("cmd-1", FocusSessions, None),
         KeyBinding::new("cmd-2", FocusFiles, None),
-        KeyBinding::new("cmd-3", FocusAgent, None),
         KeyBinding::new("cmd-l", FocusComposer, None),
         KeyBinding::new("cmd-.", InterruptSession, None),
         KeyBinding::new("alt-cmd-o", OpenInEditor, None),
@@ -100,9 +105,7 @@ pub fn build_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-0", ZoomReset, None),
         KeyBinding::new("cmd-n", NewSession, None),
         KeyBinding::new("cmd-enter", StartRun, Some("NewRun")),
-        KeyBinding::new("cmd-enter", SendMessage, Some("MessageBox")),
-        KeyBinding::new("cmd-shift-a", ArmApprove, None),
-        KeyBinding::new("cmd-shift-r", ArmAdjust, None),
+        KeyBinding::new("cmd-enter", SendMessage, Some(WRITES_TO_A_RUN)),
         KeyBinding::new("escape", DismissOverlay, non_terminal),
         KeyBinding::new("cmd-q", QuitApp, None),
         KeyBinding::new("cmd-x", EditCut, non_terminal),
@@ -121,9 +124,7 @@ pub fn build_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-k", OpenPalette, non_terminal),
         KeyBinding::new("ctrl-,", OpenSettings, non_terminal),
         KeyBinding::new("ctrl-shift-d", ToggleDiffMode, non_terminal),
-        KeyBinding::new("ctrl-shift-p", ToggleProofFold, non_terminal),
         KeyBinding::new("ctrl-b", ToggleLeftDock, non_terminal),
-        KeyBinding::new("alt-ctrl-b", ToggleRightDock, non_terminal),
         KeyBinding::new("ctrl-`", ToggleTerminal, None),
         KeyBinding::new("shift-escape", MaximizeTerminal, None),
         KeyBinding::new("ctrl-shift-o", ToggleTearOff, non_terminal),
@@ -133,7 +134,6 @@ pub fn build_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-shift-[", PrevTab, non_terminal),
         KeyBinding::new("ctrl-1", FocusSessions, non_terminal),
         KeyBinding::new("ctrl-2", FocusFiles, non_terminal),
-        KeyBinding::new("ctrl-3", FocusAgent, non_terminal),
         KeyBinding::new("ctrl-l", FocusComposer, non_terminal),
         KeyBinding::new("ctrl-.", InterruptSession, non_terminal),
         KeyBinding::new("alt-ctrl-o", OpenInEditor, non_terminal),
@@ -145,9 +145,7 @@ pub fn build_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-0", ZoomReset, non_terminal),
         KeyBinding::new("ctrl-n", NewSession, non_terminal),
         KeyBinding::new("ctrl-enter", StartRun, Some("NewRun")),
-        KeyBinding::new("ctrl-enter", SendMessage, Some("MessageBox")),
-        KeyBinding::new("ctrl-shift-a", ArmApprove, non_terminal),
-        KeyBinding::new("ctrl-shift-r", ArmAdjust, non_terminal),
+        KeyBinding::new("ctrl-enter", SendMessage, Some(WRITES_TO_A_RUN)),
         KeyBinding::new("escape", DismissOverlay, non_terminal),
         KeyBinding::new("ctrl-q", QuitApp, non_terminal),
         KeyBinding::new("ctrl-x", EditCut, non_terminal),
@@ -163,8 +161,8 @@ pub fn build_keybindings() -> Vec<KeyBinding> {
 
 /// Builds native OS application menus (`Yunta`, `File`, `Edit`, `View`, `Run`, `Window`).
 ///
-/// No menu item approves a decision directly: approval always arms the Layer 2
-/// confirmation sheet first.
+/// No item answers a decision: a person reads what they sign in the run's window, and signs there.
+/// Every other thing the keys of that window do has its item here.
 #[must_use]
 pub fn build_app_menus() -> Vec<Menu> {
     vec![
@@ -198,11 +196,9 @@ pub fn build_app_menus() -> Vec<Menu> {
             MenuItem::action("Command Palette", OpenPalette),
             MenuItem::separator(),
             MenuItem::action("Toggle Left Dock", ToggleLeftDock),
-            MenuItem::action("Toggle Agent Dock", ToggleRightDock),
             MenuItem::action("Toggle Terminal", ToggleTerminal),
             MenuItem::action("Split Pane Right", SplitRight),
             MenuItem::action("Toggle Unified / Split Diff", ToggleDiffMode),
-            MenuItem::action("Toggle Proof Fold", ToggleProofFold),
             MenuItem::separator(),
             MenuItem::action("Cycle Theme", CycleTheme),
             MenuItem::action("Zoom In", ZoomIn),
@@ -211,13 +207,16 @@ pub fn build_app_menus() -> Vec<Menu> {
         ]),
         Menu::new("Run").items(vec![
             MenuItem::action("Start Run", StartRun),
-            MenuItem::action("Send Message", SendMessage),
+            MenuItem::action("Send", SendMessage),
             MenuItem::separator(),
-            MenuItem::action("Steer Active Session", FocusComposer),
-            MenuItem::action("Interrupt Session", InterruptSession),
+            MenuItem::action("Write to the Run", FocusComposer),
+            MenuItem::action("Ask in a Side Chat", OpenSideChat),
+            MenuItem::action("Interrupt the Agent", InterruptSession),
             MenuItem::separator(),
-            MenuItem::action("Request Adjustment...", ArmAdjust),
-            MenuItem::action("Approve Plan...", ArmApprove),
+            MenuItem::action("Next Task or File", NextPlace),
+            MenuItem::action("Previous Task or File", PreviousPlace),
+            MenuItem::action("Next Unopened Task or File", NextUnopenedPlace),
+            MenuItem::action("Record", OpenRecord),
             MenuItem::separator(),
             MenuItem::action("Refresh Daemon State", RefreshDaemon),
         ]),
@@ -228,7 +227,6 @@ pub fn build_app_menus() -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Focus Sessions", FocusSessions),
             MenuItem::action("Focus Files", FocusFiles),
-            MenuItem::action("Focus Agent", FocusAgent),
         ]),
     ]
 }

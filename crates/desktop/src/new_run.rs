@@ -244,10 +244,8 @@ impl DesktopStore {
         } else if self.new_runs.correcting.is_some() {
             let stands = self
                 .corrected_source()
-                .is_some_and(|source| self.can_prepare_correction(source));
-            (!stands).then_some(
-                "Check that the original is still stopped and you can run in its workspace.",
-            )
+                .is_some_and(|source| self.can_follow(source));
+            (!stands).then_some("Check that the original ended and you can run in its workspace.")
         } else {
             self.why_not_in_project()
         };
@@ -294,12 +292,13 @@ impl DesktopStore {
         self.runs.iter().find(|run| run.id == *id)
     }
 
-    /// Whether this person can correct `source`. A new run needs launch access in the recorded
+    /// Whether this person can start a run that follows `source`: the correction of a stopped one,
+    /// or what comes after one that finished. A new run needs launch access in the recorded
     /// workspace itself, even when another workspace grants control over an existing run of the
     /// same project.
     #[must_use]
-    pub fn can_prepare_correction(&self, source: &RunView) -> bool {
-        if source.status != RunStatus::Stopped
+    pub fn can_follow(&self, source: &RunView) -> bool {
+        if !matches!(source.status, RunStatus::Stopped | RunStatus::Finished)
             || !self.can_control_run(&source.id)
             || self.active_daemon.is_preview
         {
@@ -619,7 +618,7 @@ impl DesktopStore {
         let Some(view) = self.runs.iter().find(|held| held.id == *run) else {
             return;
         };
-        let tab = EditorTab::session(view);
+        let tab = EditorTab::run(view);
         self.new_runs.became = Some((run.clone(), now));
         for torn in self.torn_off_tabs.values_mut() {
             if is_new_run(&torn.tab) {
@@ -634,7 +633,6 @@ impl DesktopStore {
         if session.active_tab().is_some_and(is_new_run) {
             session.close_tab(session.active_tab_index);
             self.switch_session(run.as_str());
-            // A run that already waits for a decision has the review of it in front.
             self.active_session_mut().open_or_focus_tab(tab);
         }
     }

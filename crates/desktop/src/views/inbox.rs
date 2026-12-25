@@ -1,5 +1,5 @@
 //! The same ordered cases drive keyboard selection and the two columns.
-//! A review link asks the destination view to open a place. Only that view
+//! A link opens the run's window at the decision, and at the evidence it names. Only that window
 //! records a visit, so seeing a summary here never acknowledges evidence.
 
 use std::collections::BTreeMap;
@@ -18,10 +18,10 @@ use super::factory_views::{run_destination, small_btn};
 use crate::connection::DaemonConnection;
 use crate::inbox::{attempt_summary, stop_summary, Case, Group, InboxTarget, ReceiptCheck};
 use crate::theme::DesktopTheme;
-use crate::workspace::{
-    role_label, short_decision_id, DesktopStore, FactorySection, PlanPlace, StatusNotice,
-    WindowOrigin,
-};
+use crate::workspace::{role_label, short_decision_id, DesktopStore, FactorySection, StatusNotice};
+
+/// Enough of a request to tell it from another, with its question and its actions still in sight.
+const TITLE_ROWS: usize = 3;
 
 #[derive(Default)]
 pub(crate) struct InboxScroll {
@@ -43,6 +43,32 @@ struct Desk<'a> {
     state: &'a DesktopStore,
     theme: &'a DesktopTheme,
     compact: bool,
+}
+
+/// A line of the featured review that leads to one thing the decision is about.
+struct Detail {
+    id: &'static str,
+    icon: Icon,
+    title: String,
+    description: String,
+    /// The evidence it opens, by the name the daemon marks it opened with. `None` for the decision
+    /// itself.
+    place: Option<String>,
+}
+
+/// Where the changes of `decision` start.
+fn first_changed_file(decision: &DecisionView) -> Option<String> {
+    let path = decision.diff_files.keys().next()?;
+    Some(format!("file:{path}"))
+}
+
+/// The questions no answer can go without. What a person wrote and did not send answers none.
+fn required_questions(decision: &DecisionView) -> Vec<&str> {
+    let asked = decision.questions.iter().flat_map(|held| &held.questions);
+    asked
+        .filter(|question| question.required && question.assumes.is_none())
+        .map(|question| question.text.as_str())
+        .collect()
 }
 
 fn deadline(summary: &DecisionSummaryView) -> Option<String> {
@@ -114,10 +140,11 @@ impl Desk<'_> {
         }
     }
 
+    /// Opens the window of the run at `target`, with the evidence `place` names beside it.
     fn open(
         &self,
         target: &InboxTarget,
-        place: Option<PlanPlace>,
+        place: Option<String>,
     ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
         let store = self.store.clone();
         let conn = self.connection.clone();
@@ -125,15 +152,7 @@ impl Desk<'_> {
         move |_, _, cx| {
             cx.stop_propagation();
             store.update(cx, |s, cx| {
-                s.open_case(&target);
-                if let (InboxTarget::Decision(run, id), Some(place)) = (&target, place) {
-                    if s.open_decisions
-                        .get(run)
-                        .is_some_and(|list| list.iter().any(|d| d.id == *id && d.open))
-                    {
-                        s.pending_plan_jump = Some((WindowOrigin::Main, id.clone(), place, None));
-                    }
-                }
+                s.open_case_at(&target, place.clone());
                 cx.notify();
             });
             conn.update(cx, |c, cx| c.sync_active_session_data(cx));
@@ -356,19 +375,19 @@ impl Desk<'_> {
         })
     }
 
-    fn detail(
-        &self,
-        target: &InboxTarget,
-        icon: Icon,
-        title: String,
-        description: String,
-        place: PlanPlace,
-    ) -> Stateful<Div> {
+    fn detail(&self, target: &InboxTarget, detail: Detail) -> Stateful<Div> {
         let t = self.theme;
-        let id = place.place_key();
+        let Detail {
+            id,
+            icon,
+            title,
+            description,
+            place,
+        } = detail;
         div()
             .id(id)
             .role(gpui::Role::Button)
+            .aria_label(format!("{title}. {description}"))
             .debug_selector(|| format!("inbox-place-{id}"))
             .cursor_pointer()
             .flex()
@@ -381,7 +400,7 @@ impl Desk<'_> {
             .child(icon.draw(
                 t,
                 17.,
-                if place == PlanPlace::FindingsNotes {
+                if matches!(icon, Icon::Flag) {
                     t.tone_warning_fg()
                 } else {
                     t.ink_muted()
@@ -396,7 +415,7 @@ impl Desk<'_> {
                 ),
             )
             .child(Icon::Next.draw(t, 15., t.ink_primary()))
-            .on_click(self.open(target, Some(place)))
+            .on_click(self.open(target, place))
     }
 
     fn priority(&self, case: &Case<'_>, summary: &DecisionSummaryView) -> Div {
@@ -430,7 +449,12 @@ impl Desk<'_> {
                         t,
                     )),
             )
-            .child(heading(title, if compact { 18. } else { 20. }, t))
+            // A request can be a page long, and it is read whole in its run.
+            .child(
+                heading(title, if compact { 18. } else { 20. }, t)
+                    .line_clamp(TITLE_ROWS)
+                    .text_ellipsis(),
+            )
             .child(stages(run, &summary.node, t));
         let prompt = dec
             .map(|d| d.question.clone())
@@ -443,18 +467,13 @@ impl Desk<'_> {
                 )
             });
         card = card.child(div().text_color(t.ink_body()).child(prompt));
-        let mut action = ("Open review", PlanPlace::Summary);
+        let mut action = ("Open review", None);
         if let Some(d) = dec {
             card = card.child(self.evidence(case, d));
-            if !d.diff_files.is_empty() {
-                action = ("Review changes", PlanPlace::Diff);
-            } else if !s
-                .unanswered_required_questions(&run.id, &summary.id)
-                .is_empty()
-            {
-                action = ("Review questions", PlanPlace::Questions);
-            } else if !d.proof_files.is_empty() || !d.base_criteria.is_empty() {
-                action = ("Review proof", PlanPlace::Proof);
+            if let Some(file) = first_changed_file(d) {
+                action = ("Review changes", Some(file));
+            } else if !required_questions(d).is_empty() {
+                action = ("Review questions", None);
             }
         }
         if read_only {
@@ -465,12 +484,12 @@ impl Desk<'_> {
                     "Ask a project approver to answer this decision."
                 },
             ));
-            action = ("View review", PlanPlace::Summary);
+            action = ("View review", None);
         }
         let notes = dec.map_or(summary.note_count, |d| {
             d.notes.len().max(summary.note_count)
         });
-        let unsent = super::diff_and_plan::draft_passages(s, &run.id, &summary.id).count();
+        let unsent = s.unsent_for(&run.id, &summary.id);
         card.child(
             div()
                 .flex()
@@ -491,17 +510,18 @@ impl Desk<'_> {
                         .hover(|st| st.text_color(t.tone_accent_fg()))
                         .child(Icon::Note.draw(t, 15., t.ink_muted()))
                         .child(plural(notes, "note"))
-                        .on_click(self.open(&case.target, Some(PlanPlace::FindingsNotes))),
+                        .on_click(self.open(&case.target, None)),
                 )
                 .when(unsent > 0, |row| {
                     row.child(
                         div()
                             .id("inbox-unsent")
+                            .role(gpui::Role::Button)
                             .debug_selector(|| "inbox-unsent".into())
                             .cursor_pointer()
                             .text_color(t.tone_accent_fg())
                             .child(plural(unsent, "unsent draft"))
-                            .on_click(self.open(&case.target, Some(PlanPlace::FindingsNotes))),
+                            .on_click(self.open(&case.target, None)),
                     )
                 })
                 .child(
@@ -522,7 +542,7 @@ impl Desk<'_> {
                         .hover(|st| st.bg(t.control_primary_highlight()))
                         .child(action.0)
                         .child(Icon::Arrow.draw(t, 15., t.control_primary_ink()))
-                        .on_click(self.open(&case.target, Some(action.1))),
+                        .on_click(self.open(&case.target, action.1)),
                 ),
         )
     }
@@ -547,12 +567,12 @@ impl Desk<'_> {
         if facts.is_empty() {
             facts.push(format!("{} · d/{}", d.node, short_decision_id(&d.id)));
         }
-        let link = if d.previous_round.is_some() {
-            ("What changed", PlanPlace::Summary)
-        } else if !d.diff_files.is_empty() {
-            ("Changes", PlanPlace::Diff)
+        let (id, title, place) = if d.previous_round.is_some() {
+            ("summary", "What changed", Some("round".to_owned()))
+        } else if let Some(file) = first_changed_file(d) {
+            ("diff", "Changes", Some(file))
         } else {
-            ("Decision details", PlanPlace::Summary)
+            ("summary", "Decision details", None)
         };
         let mut block = column(t, 0.)
             .border_1()
@@ -561,17 +581,21 @@ impl Desk<'_> {
             .overflow_hidden()
             .child(self.detail(
                 &case.target,
-                Icon::Changes,
-                link.0.into(),
-                facts.join(" · "),
-                link.1,
+                Detail {
+                    id,
+                    icon: Icon::Changes,
+                    title: title.into(),
+                    description: facts.join(" · "),
+                    place,
+                },
             ));
         let finding = d
             .findings
             .iter()
             .filter(|f| !f.settled)
             .max_by_key(|f| f.severity);
-        let required = self.state.unanswered_required_questions(&d.run, &d.id);
+        let required = required_questions(d);
+        let proven = d.plan.iter().flat_map(|plan| &plan.tasks).next();
         let next = if let Some(f) = finding {
             let mut description = format!(
                 "Open · {}",
@@ -580,37 +604,40 @@ impl Desk<'_> {
             if let Some(location) = &f.location {
                 description.push_str(&format!(" · {location}"));
             }
-            Some((
-                Icon::Flag,
-                f.summary.clone(),
+            Some(Detail {
+                id: "findings",
+                icon: Icon::Flag,
+                title: f.summary.clone(),
                 description,
-                PlanPlace::FindingsNotes,
-            ))
+                place: Some(format!("finding:{}", f.id)),
+            })
         } else if !required.is_empty() {
-            Some((
-                Icon::Note,
-                "Answer required".into(),
-                required.join(", "),
-                PlanPlace::Questions,
-            ))
+            Some(Detail {
+                id: "questions",
+                icon: Icon::Note,
+                title: "Answer required".into(),
+                description: required.join(", "),
+                place: None,
+            })
         } else if !d.proof_files.is_empty() || !d.base_criteria.is_empty() {
-            Some((
-                Icon::Done,
-                "Inspect proof".into(),
-                format!(
+            Some(Detail {
+                id: "proof",
+                icon: Icon::Done,
+                title: "Inspect proof".into(),
+                description: format!(
                     "{} · {}",
                     plural(d.proof_files.len(), "proof file"),
                     plural(d.base_criteria.len(), "check")
                 ),
-                PlanPlace::Proof,
-            ))
+                place: proven.map(|task| format!("task:{}", task.id)),
+            })
         } else {
             None
         };
-        if let Some((icon, title, description, place)) = next {
+        if let Some(next) = next {
             block = block
                 .child(div().h(gpui::px(1.)).bg(t.border_subtle()))
-                .child(self.detail(&case.target, icon, title, description, place));
+                .child(self.detail(&case.target, next));
         }
         block
     }
@@ -680,8 +707,7 @@ impl Desk<'_> {
                     meta.push(format!("{} failed", summary.node));
                 }
             }
-            let drafts =
-                super::diff_and_plan::draft_passages(self.state, &run.id, &summary.id).count();
+            let drafts = self.state.unsent_for(&run.id, &summary.id);
             if drafts > 0 {
                 meta.push(plural(drafts, "unsent draft"));
             }

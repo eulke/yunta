@@ -102,7 +102,7 @@ impl DaemonConnection {
             store.connection_state == ConnectionState::Connected
                 && (store.runs.iter())
                     .find(|run| run.id == *id)
-                    .is_some_and(|run| store.can_prepare_correction(run))
+                    .is_some_and(|run| store.can_follow(run))
         });
         if store.init_submitting || !stands {
             return;

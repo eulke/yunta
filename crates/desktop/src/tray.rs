@@ -6,7 +6,7 @@
 //! - Headless environments (such as `xvfb-run` without a D-Bus StatusNotifierWatcher) degrade
 //!   gracefully without panicking or failing startup.
 //! - Neither the tray menu nor any OS notification ever approves a decision in one click:
-//!   every decision action brings the workstation forward and routes to Layer 2 confirmation.
+//!   every decision action brings the workstation forward, to the window of the run that asks.
 
 use crate::inbox::InboxTarget;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};

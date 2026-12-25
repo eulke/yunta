@@ -17,12 +17,12 @@ pub(crate) enum Icon {
     Sun,
     Moon,
     Plus,
+    Minus,
     Inbox,
     Layers,
     Workflow,
     Delivery,
     Book,
-    Studio,
     Health,
     System,
     Settings,
@@ -53,6 +53,10 @@ pub(crate) enum Icon {
     Lock,
     Warning,
     Spinner,
+    More,
+    Help,
+    Branch,
+    Recommended,
 }
 
 impl Icon {
@@ -65,12 +69,12 @@ impl Icon {
             Self::Sun => "M 17 12A5 5 0 1 1 7 12A5 5 0 1 1 17 12M 12 2V4M 12 20V22M 2 12H4M 20 12H22M 5 5L6 6M 18 18L19 19M 5 19L6 18M 18 6L19 5",
             Self::Moon => "M 20 14A9 9 0 1 1 10 3A8 8 0 0 0 20 14Z",
             Self::Plus => "M 4 12H20M 12 4V20",
+            Self::Minus => "M 5 12H19",
             Self::Inbox => "M 2 13L7 4H17L22 13V18Q22 20 20 20H4Q2 20 2 18ZM 2 13H8L10 16H14L16 13H22",
             Self::Layers => "M 2 7L12 2L22 7L12 12ZM 2 12L12 17L22 12M 2 17L12 22L22 17",
             Self::Workflow => "M 3 3H10V10H3ZM 14 14H21V21H14ZM 6 10V14Q6 18 10 18H14",
             Self::Delivery => "M 8 5A2.5 2.5 0 1 1 3 5A2.5 2.5 0 1 1 8 5M 5.5 8V21M 21 19A2.5 2.5 0 1 1 16 19A2.5 2.5 0 1 1 21 19M 18.5 16V10Q18.5 5 12 5L15 2M 12 5L15 8",
             Self::Book => "M 12 6Q8 3 2 4V19Q8 18 12 21Q16 18 22 19V4Q16 3 12 6V21",
-            Self::Studio => "M 9 2H15V8H9ZM 2 16H8V22H2ZM 16 16H22V22H16ZM 5 16V12H19V16M 12 8V12",
             Self::Health => "M 2 12H6L9 3L14 21L17 12H22",
             Self::System => "M 3 3H21V10H3ZM 3 14H21V21H3ZM 6 6.5H7M 6 17.5H7",
             Self::Settings => "M 3 5H7M 11 5H21M 3 12H14M 18 12H21M 3 19H7M 11 19H21M 7 3H11V7H7ZM 14 10H18V14H14ZM 7 17H11V21H7Z",
@@ -101,6 +105,10 @@ impl Icon {
             Self::Lock => "M 5 11H19Q21 11 21 13V20Q21 22 19 22H5Q3 22 3 20V13Q3 11 5 11ZM 7 11V7A5 5 0 0 1 17 7V11",
             Self::Warning => "M 21.7 18L13.7 4Q12 1.5 10.3 4L2.3 18Q1.3 21 4 21H20Q22.7 21 21.7 18M 12 9V13M 12 17V17.1",
             Self::Spinner => "M 21 12A9 9 0 1 1 14.8 3.4",
+            Self::More => "M 6 12A1 1 0 1 1 4 12A1 1 0 1 1 6 12M 13 12A1 1 0 1 1 11 12A1 1 0 1 1 13 12M 20 12A1 1 0 1 1 18 12A1 1 0 1 1 20 12",
+            Self::Help => "M 22 12A10 10 0 1 1 2 12A10 10 0 1 1 22 12M 9 9A3 3 0 0 1 15 10Q15 12 12 13M 12 17V17.1",
+            Self::Branch => "M 6 3V15M 21 6A3 3 0 1 1 15 6A3 3 0 1 1 21 6M 9 18A3 3 0 1 1 3 18A3 3 0 1 1 9 18M 18 9A9 9 0 0 1 9 18",
+            Self::Recommended => "M 7 10V22M 15 6L14 10H20Q22 10.5 21.7 12.6L19.4 20.6Q18.8 22 17.5 22H4Q2 22 2 20V12Q2 10 4 10H7L11 2Q15 2 15 6",
         };
         let data = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="{path}" stroke="black" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.65"/></svg>"#
@@ -220,6 +228,16 @@ pub(crate) fn stage_name(path: &NodePath) -> String {
         .unwrap_or_default()
 }
 
+/// Centers a bounded strip of workflow stages on the active node.
+fn windowed_rail_range(total: usize, active: usize, max_visible: usize) -> (usize, usize) {
+    if total <= max_visible || max_visible == 0 {
+        return (0, total);
+    }
+    let half = max_visible / 2;
+    let start = active.saturating_sub(half).min(total - max_visible);
+    (start, start + max_visible)
+}
+
 /// Long walks keep the current step in view. The run inspector shows the full route.
 pub(crate) fn stages(run: &RunView, current: &NodePath, t: &DesktopTheme) -> Div {
     let nodes: Vec<_> = run
@@ -229,8 +247,7 @@ pub(crate) fn stages(run: &RunView, current: &NodePath, t: &DesktopTheme) -> Div
         .filter(|n| n.in_walk || &n.path == current)
         .collect();
     let focus = nodes.iter().position(|n| &n.path == current);
-    let (start, end) =
-        super::diff_and_plan::windowed_rail_range(nodes.len(), focus.unwrap_or_default(), 4);
+    let (start, end) = windowed_rail_range(nodes.len(), focus.unwrap_or_default(), 4);
     let mut row = div()
         .flex()
         .items_center()
@@ -291,7 +308,7 @@ pub(crate) fn stages(run: &RunView, current: &NodePath, t: &DesktopTheme) -> Div
     row
 }
 
-/// Reserve only the inline docks. Detached windows and overlay drawers cost no pane width.
+/// Reserve only the inline dock. Detached windows and overlay drawers cost no pane width.
 pub(crate) fn pane_width(
     s: &crate::workspace::DesktopStore,
     origin: crate::workspace::WindowOrigin,
@@ -307,11 +324,6 @@ pub(crate) fn pane_width(
             s.left_dock_px
         } else {
             0.
-        }
-        - if inline && s.right_dock_open && s.active_run().is_some() {
-            s.right_dock_px
-        } else {
-            0.
         };
     if s.active_session()
         .is_some_and(|session| session.split_right_tab.is_some())
@@ -319,5 +331,18 @@ pub(crate) fn pane_width(
         available / 2.
     } else {
         available
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rail_windowing_tracks_active_place_without_overflow() {
+        assert_eq!(windowed_rail_range(7, 0, 5), (0, 5));
+        assert_eq!(windowed_rail_range(7, 3, 5), (1, 6));
+        assert_eq!(windowed_rail_range(7, 6, 5), (2, 7));
+        assert_eq!(windowed_rail_range(4, 2, 5), (0, 4));
     }
 }

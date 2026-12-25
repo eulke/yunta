@@ -50,15 +50,6 @@ pub const MIN_LEFT_DOCK_PX: f32 = 200.0;
 /// Maximum left dock width in logical points (`420px`).
 pub const MAX_LEFT_DOCK_PX: f32 = 420.0;
 
-/// Default right agent dock width in logical points (`384px`).
-pub const DEFAULT_RIGHT_DOCK_PX: f32 = 384.0;
-
-/// Minimum right agent dock width in logical points (`300px`).
-pub const MIN_RIGHT_DOCK_PX: f32 = 300.0;
-
-/// Maximum right agent dock width in logical points (`560px`).
-pub const MAX_RIGHT_DOCK_PX: f32 = 560.0;
-
 /// Default bottom embedded PTY terminal dock height in logical points (`220px`).
 pub const DEFAULT_BOTTOM_DOCK_PX: f32 = 220.0;
 
@@ -247,10 +238,6 @@ pub struct PersistedWorkspaceGeometry {
     #[serde(default = "default_left_dock")]
     pub left_dock_px: f32,
     #[serde(default)]
-    pub right_dock_open: bool,
-    #[serde(default = "default_right_dock")]
-    pub right_dock_px: f32,
-    #[serde(default)]
     pub bottom_dock_open: bool,
     #[serde(default = "default_bottom_dock")]
     pub bottom_dock_px: f32,
@@ -274,10 +261,6 @@ const fn default_left_dock() -> f32 {
     DEFAULT_LEFT_DOCK_PX
 }
 
-const fn default_right_dock() -> f32 {
-    DEFAULT_RIGHT_DOCK_PX
-}
-
 const fn default_bottom_dock() -> f32 {
     DEFAULT_BOTTOM_DOCK_PX
 }
@@ -293,8 +276,6 @@ impl Default for PersistedWorkspaceGeometry {
             tearoff_window: WindowGeometry::default_tearoff(),
             left_dock_open: true,
             left_dock_px: DEFAULT_LEFT_DOCK_PX,
-            right_dock_open: false,
-            right_dock_px: DEFAULT_RIGHT_DOCK_PX,
             bottom_dock_open: false,
             bottom_dock_px: DEFAULT_BOTTOM_DOCK_PX,
             zoom: 1.0,
@@ -325,12 +306,6 @@ impl PersistedWorkspaceGeometry {
             MIN_LEFT_DOCK_PX,
             MAX_LEFT_DOCK_PX,
             DEFAULT_LEFT_DOCK_PX,
-        );
-        self.right_dock_px = clamp_finite(
-            self.right_dock_px,
-            MIN_RIGHT_DOCK_PX,
-            MAX_RIGHT_DOCK_PX,
-            DEFAULT_RIGHT_DOCK_PX,
         );
         self.bottom_dock_px = clamp_finite(
             self.bottom_dock_px,
@@ -419,8 +394,6 @@ mod tests {
             },
             left_dock_open: true,
             left_dock_px: 288.0,
-            right_dock_open: false,
-            right_dock_px: 420.0,
             bottom_dock_open: true,
             bottom_dock_px: 260.0,
             zoom: 1.1,

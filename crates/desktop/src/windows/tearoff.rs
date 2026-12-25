@@ -1,16 +1,15 @@
 //! True multi-window tear-off manager (`Cmd+Shift+O` and status bar button).
 //!
-//! Opens any active Plan Review, Live Session, File Inspector, Workflow Canvas,
-//! or Control-Plane tab into its own native OS window (`980x720`, zero docks)
-//! subscribed reactively to the exact same `Entity<DaemonConnection>` and
-//! `Entity<DesktopStore>`.
+//! Opens any active run, File Inspector, Workflow Canvas, or Control-Plane tab
+//! into its own native OS window (`980x720`, zero docks) subscribed reactively
+//! to the exact same `Entity<DaemonConnection>` and `Entity<DesktopStore>`.
 //!
 //! Closing the tear-off window by `Cmd+Shift+O`, the Re-dock button, or the OS
 //! close button always routes through `DesktopStore::close_tear_off`, returning
-//! the tab to its originating pane and disarming any confirmation armed from
-//! this tear-off window.
+//! the tab to its originating pane and disarming any migration armed from this
+//! tear-off window.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui::{
     div, point, prelude::*, px, size, App, Bounds, Context, Entity, FocusHandle, Focusable, Render,
@@ -20,22 +19,21 @@ use gpui::{
 use surco_tokens::{RadiusStep, Space, TypeRole};
 
 use crate::actions::{
-    ArmAdjust, ArmApprove, CloseTab, CycleTheme, DismissOverlay, FocusComposer, NewSession,
-    OpenPalette, OpenSettings, QuitApp, RefreshDaemon, ToggleDiffMode, ToggleProofFold,
-    ToggleTearOff, ZoomIn, ZoomOut, ZoomReset, PRIMARY_MOD_LABEL,
+    CloseTab, CycleTheme, DismissOverlay, FocusComposer, InterruptSession, NewSession,
+    OpenInEditor, OpenPalette, OpenSettings, QuitApp, RefreshDaemon, ToggleDiffMode, ToggleTearOff,
+    VerifyReceipt, ZoomIn, ZoomOut, ZoomReset, PRIMARY_MOD_LABEL,
 };
 use crate::connection::DaemonConnection;
 use crate::new_run::is_new_run;
+use crate::run_window::run_of;
 use crate::theme::{mono_font_family, ui_font_family, DesktopTheme, ZOOM_STEP};
-use crate::views::arrival::{is_arriving, way_gone, KeptParts};
 use crate::views::canvas::WorkflowCanvasView;
-use crate::views::confirmation::ConfirmationSheet;
-use crate::views::diff_and_plan::{FileInspectorView, PlanReviewView};
 use crate::views::factory_views::FactoryWorkspaceView;
+use crate::views::file_inspector::FileInspectorView;
+use crate::views::migration_confirmation::MigrationConfirmationSheet;
 use crate::views::new_run::NewRunView;
 use crate::views::palette::PaletteOverlay;
-use crate::views::talk::{last_said, MessageBoxView};
-use crate::views::writing_box::COLUMN_WIDTH;
+use crate::views::run_window::{hands_to_the_run, Key, RunPane, RunWindowView};
 use crate::workspace::{
     DesktopStore, EditorTab, FactorySection, OperationalState, TabKind, TearOffToggleOutcome,
     WindowOrigin,
@@ -51,12 +49,11 @@ const BOUNDS_PERSIST_DEBOUNCE_MS: u64 = 250;
 /// workstation window (primary and split-right panes) and every tear-off window.
 pub struct TabViewHosts<'a> {
     pub session_id: &'a str,
-    pub plan_review: &'a Entity<PlanReviewView>,
+    pub run: &'a mut RunPane,
     pub file_inspector: &'a Entity<FileInspectorView>,
     pub workflow_canvas: &'a Entity<WorkflowCanvasView>,
     pub factory_view: &'a Entity<FactoryWorkspaceView>,
     pub new_run: &'a Entity<NewRunView>,
-    pub message_box: &'a Entity<MessageBoxView>,
 }
 
 /// Native GPUI window hosting one torn-off workstation tab without docks.
@@ -67,13 +64,12 @@ pub struct TearOffWindow {
     store: Entity<DesktopStore>,
     connection: Entity<DaemonConnection>,
     palette: Entity<PaletteOverlay>,
-    confirmation: Entity<ConfirmationSheet>,
-    plan_review: Entity<PlanReviewView>,
+    confirmation: Entity<MigrationConfirmationSheet>,
+    run: RunPane,
     file_inspector: Entity<FileInspectorView>,
     workflow_canvas: Entity<WorkflowCanvasView>,
     factory_view: Entity<FactoryWorkspaceView>,
     new_run: Entity<NewRunView>,
-    message_box: Entity<MessageBoxView>,
     focus: FocusHandle,
     _bounds_persist_task: Option<gpui::Task<()>>,
 }
@@ -109,16 +105,8 @@ impl TearOffWindow {
                 cx,
             )
         });
-        let confirmation =
-            cx.new(|cx| ConfirmationSheet::new(store.clone(), connection.clone(), origin, cx));
-        let plan_review = cx.new(|cx| {
-            PlanReviewView::new(
-                store.clone(),
-                connection.clone(),
-                Some(confirmation.clone()),
-                origin,
-                cx,
-            )
+        let confirmation = cx.new(|cx| {
+            MigrationConfirmationSheet::new(store.clone(), connection.clone(), origin, cx)
         });
         let file_inspector = cx.new(|cx| FileInspectorView::new(store.clone(), cx));
         let workflow_canvas =
@@ -128,11 +116,11 @@ impl TearOffWindow {
                 .with_confirmation(confirmation.clone(), origin)
         });
         let new_run = cx.new(|cx| NewRunView::new(store.clone(), connection.clone(), window, cx));
-        let message_box = cx.new(|cx| MessageBoxView::new(store.clone(), connection.clone(), cx));
+        let focus = cx.focus_handle();
+        let run = RunPane::new(origin, new_run.clone(), focus.clone());
 
         cx.on_focus_lost(window, |this, window, cx| {
-            let pane = [(this.tab.clone(), this.message_box.clone())];
-            follow_lost_focus(&this.store, &pane, None, &this.focus, window, cx);
+            follow_lost_focus(&this.focus, window, cx);
         })
         .detach();
 
@@ -145,13 +133,13 @@ impl TearOffWindow {
         cx.observe_window_activation(window, move |this, window, cx| {
             if window.is_window_active() {
                 this.connection.update(cx, |conn, cx| {
-                    conn.read_shown_decisions_again(origin, cx);
+                    conn.read_shown_runs_again(origin, cx);
                 });
             }
         })
         .detach();
 
-        // Ensure OS window close button executes the exact same canonical close + disarm path.
+        // The window's own close button takes the same way back as the toggle.
         let store_for_close = store.clone();
         window.on_window_should_close(cx, move |_window, cx| {
             store_for_close.update(cx, |s, cx| {
@@ -194,13 +182,12 @@ impl TearOffWindow {
             connection,
             palette,
             confirmation,
-            plan_review,
+            run,
             file_inspector,
             workflow_canvas,
             factory_view,
             new_run,
-            message_box,
-            focus: cx.focus_handle(),
+            focus,
             _bounds_persist_task: None,
         }
     }
@@ -242,39 +229,15 @@ impl TearOffWindow {
         window.remove_window();
     }
 
-    fn arm_option(&mut self, want_adjust: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let TabKind::PlanReview {
-            ref run_id,
-            ref decision_id,
-        } = self.tab.kind
-        else {
-            return;
-        };
-        let origin = WindowOrigin::TearOff(self.tear_off_id);
-        let opt = self
-            .store
-            .read(cx)
-            .preferred_arm_option(decision_id, want_adjust);
-        let Some(opt) = opt else {
-            return;
-        };
-        let armed = self.store.update(cx, |s, cx| {
-            s.arm_confirmation(
-                run_id.clone(),
-                decision_id.clone(),
-                opt,
-                origin,
-                Instant::now(),
-            );
-            cx.notify();
-            s.armed_confirmation
-                .as_ref()
-                .is_some_and(|a| a.source_window == origin && &a.decision_id == decision_id)
-        });
-        if armed {
-            self.confirmation.update(cx, |sheet, cx| {
-                sheet.focus_dialog(window, cx);
-            });
+    /// The run's window, while this window holds one.
+    fn run_on_show(&self, cx: &App) -> Option<Entity<RunWindowView>> {
+        let run = run_of(&self.tab)?;
+        self.run.showing(run, cx)
+    }
+
+    fn hand(&self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(run) = self.run_on_show(cx) {
+            run.update(cx, |run, cx| run.key(key, window, cx));
         }
     }
 }
@@ -346,15 +309,16 @@ impl Render for TearOffWindow {
 
         let hosts = TabViewHosts {
             session_id: &self.session_id,
-            plan_review: &self.plan_review,
+            run: &mut self.run,
             file_inspector: &self.file_inspector,
             workflow_canvas: &self.workflow_canvas,
             factory_view: &self.factory_view,
             new_run: &self.new_run,
-            message_box: &self.message_box,
         };
         let body = render_tab_body(&self.tab, &self.store, &self.connection, hosts, cx);
-        let maintenance_banner = maintenance_reason.map(|reason| {
+        // The window of a run says it itself.
+        let banner = maintenance_reason.filter(|_| run_of(&self.tab).is_none());
+        let maintenance_banner = banner.map(|reason| {
             div()
                 .id("tearoff-maintenance-banner")
                 .px(theme.space(Space::Md))
@@ -398,9 +362,8 @@ impl Render for TearOffWindow {
                 )
         });
 
-        div()
-            .id("tearoff-window-root")
-            .key_context("Workspace")
+        let root = div().id("tearoff-window-root").key_context("Workspace");
+        hands_to_the_run(root, Self::run_on_show, cx)
             .track_focus(&self.focus)
             .relative()
             .flex()
@@ -418,21 +381,21 @@ impl Render for TearOffWindow {
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 this.redock_and_close(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &ArmApprove, window, cx| {
-                this.arm_option(false, window, cx);
+            .on_action(cx.listener(|this, _: &FocusComposer, window, cx| {
+                this.hand(Key::TheBox, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &ArmAdjust, window, cx| {
-                this.arm_option(true, window, cx);
+            .on_action(cx.listener(|this, _: &InterruptSession, window, cx| {
+                this.hand(Key::Interrupt, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &VerifyReceipt, window, cx| {
+                this.hand(Key::VerifyReceipt, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenInEditor, window, cx| {
+                this.hand(Key::OpenInEditor, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleDiffMode, _, cx| {
                 this.store.update(cx, |s, cx| {
-                    s.plan_review_ui.diff_mode = s.plan_review_ui.diff_mode.toggle();
-                    cx.notify();
-                });
-            }))
-            .on_action(cx.listener(|this, _: &ToggleProofFold, _, cx| {
-                this.store.update(cx, |s, cx| {
-                    s.plan_review_ui.show_proof = !s.plan_review_ui.show_proof;
+                    s.toggle_diff_mode();
                     cx.notify();
                 });
             }))
@@ -440,12 +403,6 @@ impl Render for TearOffWindow {
                 let shows_it = is_new_run(&this.tab);
                 this.connection
                     .update(cx, |c, cx| c.open_new_run(shows_it, cx));
-            }))
-            .on_action(cx.listener(|this, _: &FocusComposer, window, cx| {
-                if this.store.read(cx).run_written_in(&this.tab).is_some() {
-                    let text = this.message_box.read(cx).focus_handle(cx);
-                    window.focus(&text, cx);
-                }
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.store.update(cx, |s, cx| {
@@ -466,14 +423,6 @@ impl Render for TearOffWindow {
                         } else {
                             s.close_palette();
                         }
-                        handled = true;
-                        cx.notify();
-                    } else if s
-                        .armed_confirmation
-                        .as_ref()
-                        .is_some_and(|a| a.source_window == origin)
-                    {
-                        s.disarm_confirmation();
                         handled = true;
                         cx.notify();
                     } else if s
@@ -600,7 +549,7 @@ fn window_title(tab: &EditorTab) -> String {
 }
 
 /// Executes the canonical tear-off toggle from `source`, opening or closing the native OS
-/// window and disarming tear-off confirmations automatically.
+/// window and disarming a migration armed from it.
 pub fn execute_canonical_tear_off(
     explicit_tab: Option<EditorTab>,
     source: WindowOrigin,
@@ -671,29 +620,11 @@ pub fn execute_canonical_tear_off(
 }
 
 /// Sends the keys somewhere when what had the focus leaves the window, which hears none
-/// otherwise. Someone who waited on the New run screen goes on in the box of the run that took
-/// its place, and someone who wrote in the box of the `dock` goes on in the one of the page that
-/// covers for it. Anyone else goes to what is around what left.
-pub(crate) fn follow_lost_focus(
-    store: &Entity<DesktopStore>,
-    panes: &[(EditorTab, Entity<MessageBoxView>)],
-    dock: Option<&Entity<MessageBoxView>>,
-    root: &FocusHandle,
-    window: &mut Window,
-    cx: &mut App,
-) {
+/// otherwise: to what is around what left, else to `root`.
+pub(crate) fn follow_lost_focus(root: &FocusHandle, window: &mut Window, cx: &mut App) {
     let lost = window.focused(cx);
-    let wrote = lost.is_some() && lost == dock.map(|dock| dock.read(cx).focus_handle(cx));
-    let written_in = panes.iter().find_map(|(tab, message_box)| {
-        let store = store.read(cx);
-        let run = store.run_written_in(tab)?;
-        let came = store
-            .became_run_at(&run.id)
-            .is_some_and(|at| is_arriving(at, cx));
-        (wrote || came).then(|| message_box.read(cx).focus_handle(cx))
-    });
-    let next = written_in
-        .or_else(|| window.focus_lost_restore_target(cx))
+    let next = window
+        .focus_lost_restore_target(cx)
         .unwrap_or_else(|| root.clone());
     window.defer(cx, move |window, cx| {
         // What left may have sent the focus somewhere itself.
@@ -722,6 +653,37 @@ pub fn render_tab_body(
         return hosts.new_run.clone().into_any_element();
     }
 
+    let content: gpui::AnyElement = match &tab.kind {
+        // It says itself how the daemon is, in its box: a line above it would move what is read.
+        TabKind::Run { run_id } => {
+            let view = hosts.run.window_of(run_id, store, connection, cx);
+            return div()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(view)
+                .into_any_element();
+        }
+        TabKind::File { path, line } => {
+            hosts.file_inspector.update(cx, |view, _| {
+                view.bind(hosts.session_id.to_string(), path.clone(), *line);
+            });
+            hosts.file_inspector.clone().into_any_element()
+        }
+        TabKind::Workflow { name } => {
+            hosts.workflow_canvas.update(cx, |view, cx| {
+                view.bind_workflow(name, cx);
+            });
+            hosts.workflow_canvas.clone().into_any_element()
+        }
+        TabKind::FactoryView { section } => {
+            hosts.factory_view.update(cx, |view, cx| {
+                view.bind_section(*section, cx);
+            });
+            hosts.factory_view.clone().into_any_element()
+        }
+    };
+
     let is_control_plane = matches!(tab.kind, TabKind::FactoryView { .. });
     match op_state {
         OperationalState::Loading if !is_control_plane => {
@@ -733,12 +695,7 @@ pub fn render_tab_body(
                 None,
             );
         }
-        OperationalState::Empty
-            if !matches!(
-                tab.kind,
-                TabKind::FactoryView { .. } | TabKind::Workflow { .. }
-            ) =>
-        {
+        OperationalState::Empty if matches!(tab.kind, TabKind::File { .. }) => {
             let conn = connection.clone();
             return render_state_panel(
                 &theme,
@@ -778,46 +735,7 @@ pub fn render_tab_body(
             theme.tone_warning_fg(),
             msg.clone(),
         )),
-        OperationalState::Round3(ref msg) => {
-            Some((theme.tone_info_bg(), theme.tone_info_fg(), msg.clone()))
-        }
         _ => None,
-    };
-
-    let content: gpui::AnyElement = match &tab.kind {
-        TabKind::PlanReview {
-            run_id,
-            decision_id,
-        } => {
-            hosts.plan_review.update(cx, |view, _| {
-                view.set_target(run_id.clone(), decision_id.clone());
-            });
-            hosts.plan_review.clone().into_any_element()
-        }
-        TabKind::Session { run_id } => {
-            hosts
-                .message_box
-                .update(cx, |view, _| view.bind(run_id.clone()));
-            render_session_pane(run_id, store, connection, &hosts, &theme, cx)
-        }
-        TabKind::File { path, line } => {
-            hosts.file_inspector.update(cx, |view, _| {
-                view.bind(hosts.session_id.to_string(), path.clone(), *line);
-            });
-            hosts.file_inspector.clone().into_any_element()
-        }
-        TabKind::Workflow { name } => {
-            hosts.workflow_canvas.update(cx, |view, cx| {
-                view.bind_workflow(name, cx);
-            });
-            hosts.workflow_canvas.clone().into_any_element()
-        }
-        TabKind::FactoryView { section } => {
-            hosts.factory_view.update(cx, |view, cx| {
-                view.bind_section(*section, cx);
-            });
-            hosts.factory_view.clone().into_any_element()
-        }
     };
 
     let mut root = div().flex_1().flex().flex_col().overflow_hidden();
@@ -887,423 +805,4 @@ fn render_state_panel(
         );
     }
     panel.into_any_element()
-}
-
-fn render_session_pane(
-    run_id: &yunta_domain::id::RunId,
-    store: &Entity<DesktopStore>,
-    connection: &Entity<DaemonConnection>,
-    hosts: &TabViewHosts<'_>,
-    theme: &DesktopTheme,
-    cx: &App,
-) -> gpui::AnyElement {
-    use crate::views::components::{badge, heading, plural, run_identity, Icon};
-    use crate::views::route_rail::route_rail;
-    use crate::workspace::{format_run_progress, format_run_status, short_decision_id};
-    use yunta_domain::event::RunStatus;
-
-    let s = store.read(cx);
-    let Some(run) = s.runs.iter().find(|r| &r.id == run_id) else {
-        return render_state_panel(
-            theme,
-            "Session not found",
-            "Choose another run from Runs.",
-            None,
-            None,
-        );
-    };
-    let (key, title) = run_identity(run);
-    let (_, fg, bg) = crate::views::components::run_status(run.status, theme);
-    let KeptParts { writing_box, rail } = hosts.new_run.read(cx).kept_parts();
-    let gone = way_gone(s.became_run_at(&run.id), theme, cx);
-    let block = || {
-        div()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .rounded(theme.scaled(9.))
-            .border_1()
-            .border_color(theme.border_subtle())
-            .gap(theme.scaled(9.))
-            .p(theme.scaled(16.))
-    };
-    let page = || div().flex().flex_col().gap(theme.scaled(15.));
-    let title = div()
-        .flex()
-        .flex_col()
-        .gap(theme.scaled(6.))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(theme.scaled(8.))
-                .text_color(theme.ink_muted())
-                .child(Icon::Folder.draw(theme, 16., theme.ink_muted()))
-                .when_some(
-                    crate::views::factory_views::run_destination(run),
-                    |row, name| {
-                        row.child(div().min_w_0().truncate().child(name))
-                            .child(Icon::Next.draw(theme, 14., theme.ink_muted()))
-                    },
-                )
-                .child(key)
-                .child(Icon::Next.draw(theme, 14., theme.ink_muted()))
-                .child(div().min_w_0().truncate().child(run.workflow.clone())),
-        )
-        .child(
-            div()
-                .flex()
-                .items_start()
-                .gap(theme.scaled(12.))
-                .child(
-                    heading(title.clone(), 22., theme)
-                        .id("run-title")
-                        .role(gpui::Role::Heading)
-                        .aria_level(1)
-                        .aria_label(title)
-                        .flex_1()
-                        .min_w_0(),
-                )
-                .child(badge(format_run_status(run.status), fg, bg, theme).mt(theme.scaled(3.))),
-        );
-    let stops = (!run.route.stops.is_empty())
-        .then(|| rail.bring(route_rail("run", &run.route.rail(), theme), gone));
-    // What the New run screen did not have comes up while its box and its rail get here.
-    let mut col = page().opacity(gone.unwrap_or(1.));
-    if let Some(list) = s.open_decisions.get(&run.id) {
-        for decision in list.iter().filter(|d| d.open) {
-            let target = crate::inbox::InboxTarget::Decision(run.id.clone(), decision.id.clone());
-            let store = store.clone();
-            let conn = connection.clone();
-            let question = s
-                .loaded_decisions
-                .get(&decision.id)
-                .filter(|d| d.open && !s.stale_decisions.contains(&d.id))
-                .map_or_else(
-                    || format!("Decision at {}", decision.node),
-                    |d| d.question.clone(),
-                );
-            let action = if s.can_answer_decision(&decision.id) && s.online() {
-                "Review"
-            } else {
-                "View"
-            };
-            let action = format!("{action} d/{}", short_decision_id(&decision.id));
-            col = col.child(
-                div()
-                    .id(SharedString::from(format!("run-review-{}", decision.id)))
-                    .role(gpui::Role::Button)
-                    .aria_label(question.clone())
-                    .aria_description(action.clone())
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(theme.scaled(10.))
-                    .p(theme.scaled(14.))
-                    .rounded(theme.scaled(8.))
-                    .bg(theme.tone_warning_bg())
-                    .hover(|st| st.bg(theme.control_highlight()))
-                    .child(Icon::Waiting.draw(theme, 17., theme.tone_warning_fg()))
-                    .child(div().flex_1().min_w_0().child(question))
-                    .child(heading(action, 13., theme))
-                    .child(Icon::Arrow.draw(theme, 15., theme.ink_body()))
-                    .on_click(move |_, _, cx| {
-                        store.update(cx, |s, cx| {
-                            s.open_case(&target);
-                            cx.notify();
-                        });
-                        conn.update(cx, |c, cx| c.sync_active_session_data(cx));
-                    }),
-            );
-        }
-    }
-    if run.receipt.is_some() {
-        col = col.child(block().child(crate::views::inbox::receipt(run, s, store, connection)));
-    }
-    if run.status == RunStatus::Stopped {
-        col = col.child(
-            div()
-                .text_color(theme.tone_warning_fg())
-                .child(crate::inbox::stop_summary(run.stop_reason.as_ref())),
-        );
-        if s.can_control_run(&run.id) && s.online() {
-            col = col.child(crate::views::factory_views::resume_controls(
-                run, store, connection, cx,
-            ));
-        }
-        if s.online() && s.can_prepare_correction(run) {
-            let conn = connection.clone();
-            let id = run.id.clone();
-            col = col
-                .child(div().text_color(theme.ink_muted()).child(
-                    "Resume keeps this run’s base. Commit the fix before checking a new base.",
-                ))
-                .child(div().flex().child(crate::views::factory_views::small_btn(
-                    "session-prepare-correction",
-                    "Prepare correction",
-                    !s.init_submitting,
-                    theme,
-                    move |_, _, cx| {
-                        conn.update(cx, |c, cx| c.correct_run(Some(id.clone()), cx));
-                    },
-                )));
-        }
-    }
-    if let Some(said) = last_said(s, run, theme) {
-        col = col.child(said);
-    }
-    if !run.failures.is_empty() {
-        col = col.child(
-            block()
-                .child(heading("Failed attempts", 15., theme))
-                .children(run.failures.iter().rev().map(|failure| {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(theme.scaled(8.))
-                        .child(Icon::Alert.draw(theme, 15., theme.tone_danger_fg()))
-                        .child(crate::inbox::attempt_summary(failure))
-                })),
-        );
-    }
-    for other in &s.runs {
-        let relation = if run.follows.as_ref().map(|earlier| &earlier.run) == Some(&other.id) {
-            "Follows"
-        } else if other.follows.as_ref().map(|earlier| &earlier.run) == Some(run_id) {
-            "Followed by"
-        } else {
-            continue;
-        };
-        let target = crate::inbox::InboxTarget::Run(other.id.clone());
-        let store = store.clone();
-        let conn = connection.clone();
-        col = col.child(
-            div()
-                .id(SharedString::from(format!("linked-{}", other.id)))
-                .cursor_pointer()
-                .text_color(theme.tone_info_fg())
-                .child(format!("{relation} · r/{}  ›", other.id.short_id()))
-                .on_click(move |_, _, cx| {
-                    store.update(cx, |s, cx| {
-                        s.open_case(&target);
-                        cx.notify();
-                    });
-                    conn.update(cx, |c, cx| c.sync_active_session_data(cx));
-                }),
-        );
-    }
-    let mut route = block().child(heading("Run map", 16., theme));
-    let mut linked_tasks = std::collections::BTreeSet::new();
-    let mut nodes: Vec<_> = run.route.nodes.iter().collect();
-    nodes.sort_by_key(|n| {
-        !(n.parked_by.is_some() || matches!(n.status.as_str(), "failed" | "running" | "waiting"))
-    });
-    for node in nodes {
-        let parked =
-            node.parked_by.is_some() || run.decisions.iter().any(|d| d.open && d.node == node.path);
-        let state = if parked && node.status != "failed" {
-            "Awaiting review".into()
-        } else {
-            node.status.clone()
-        };
-        let mut details = Vec::new();
-        for session in run.sessions.iter().filter(|a| a.node == node.path).rev() {
-            if let Some(task) = session
-                .accounting
-                .as_ref()
-                .and_then(|a| a.task.as_ref())
-                .and_then(|id| run.tasks.iter().find(|t| &t.id == id))
-            {
-                if linked_tasks.insert(task.id.clone()) {
-                    details.push(format!("{} · {}", task.title, task.status));
-                }
-            }
-        }
-        if let Some(failure) = run.failures.iter().rev().find(|f| f.node == node.path) {
-            details.push(crate::inbox::attempt_summary(failure));
-        }
-        let agents = run
-            .sessions
-            .iter()
-            .filter(|a| a.node == node.path && a.active && !a.parked)
-            .map(|a| {
-                let st = store.clone();
-                let id = run.id.clone();
-                let target = (a.id.clone(), a.visit);
-                crate::views::factory_views::small_btn(
-                    &format!("open-agent-{}", a.id),
-                    &format!("Live · visit {}", a.visit),
-                    true,
-                    theme,
-                    move |_, _, cx| {
-                        st.update(cx, |s, cx| {
-                            s.switch_session(id.as_str());
-                            s.select_agent(&id, target.clone());
-                            cx.notify();
-                        });
-                    },
-                )
-            });
-        let (icon, color) = match node.status.as_str() {
-            "done" | "finished" => (Icon::Done, theme.tone_success_fg()),
-            "running" if !parked => (Icon::Active, theme.tone_accent_fg()),
-            "running" | "waiting" => (Icon::Waiting, theme.tone_warning_fg()),
-            "failed" => (Icon::Alert, theme.tone_danger_fg()),
-            _ => (Icon::Pending, theme.ink_muted()),
-        };
-        route = route.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(theme.scaled(10.))
-                .py(theme.scaled(5.))
-                .border_t_1()
-                .border_color(theme.border_subtle())
-                .child(icon.draw(theme, 16., color))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(heading(node.path.to_string(), 13., theme))
-                        .children(details.into_iter().map(|text| {
-                            div()
-                                .text_size(theme.scaled(12.))
-                                .text_color(theme.ink_body())
-                                .child(text)
-                        }))
-                        .child(
-                            div()
-                                .text_color(theme.ink_muted())
-                                .text_size(theme.scaled(12.))
-                                .child(node.excluded_reason.as_ref().map_or_else(
-                                    || node.kind.clone(),
-                                    |why| format!("{} · {why}", node.kind),
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_color(theme.ink_muted())
-                        .child(plural(node.visits as usize, "visit")),
-                )
-                .children(agents)
-                .child(div().text_color(color).child(state)),
-        );
-    }
-    if !run.route.nodes.is_empty() {
-        col = col.child(route);
-    }
-    if run
-        .tasks
-        .iter()
-        .any(|task| !linked_tasks.contains(&task.id))
-    {
-        col = col.child(
-            block().child(heading("Tasks", 16., theme)).children(
-                run.tasks
-                    .iter()
-                    .filter(|task| !linked_tasks.contains(&task.id))
-                    .map(|task| {
-                        div()
-                            .flex()
-                            .gap(theme.scaled(10.))
-                            .child(div().flex_1().min_w_0().child(task.title.clone()))
-                            .child(
-                                div()
-                                    .text_color(theme.ink_muted())
-                                    .child(task.status.clone()),
-                            )
-                    }),
-            ),
-        );
-    }
-    let mut progress = block()
-        .child(heading("Usage", 15., theme))
-        .child(format_run_progress(run));
-    if let Some(available) = run.available_tokens() {
-        let fraction = 1. - available as f32 / run.usage.cap as f32;
-        progress = progress.child(
-            div()
-                .rounded_full()
-                .h(theme.scaled(5.))
-                .bg(theme.surface_subtle())
-                .child(
-                    div()
-                        .rounded_full()
-                        .h_full()
-                        .w(gpui::relative(fraction))
-                        .bg(theme.tone_accent_fg()),
-                ),
-        );
-    }
-    col = col.child(progress).child(
-        div()
-            .flex()
-            .flex_col()
-            .gap(theme.scaled(4.))
-            .text_size(theme.scaled(12.))
-            .text_color(theme.ink_muted())
-            .child(format!(
-                "r/{} · Revision {} · {}",
-                run.id.short_id(),
-                run.revision,
-                run.workflow
-            ))
-            .when_some(run.branch.clone(), |col, branch| {
-                col.child(format!("Branch · {branch}"))
-            })
-            .child(format!("Base · {}", run.base_sha))
-            .when(
-                !run.head_commit.is_empty() && run.head_commit != run.base_sha,
-                |col| col.child(format!("Head · {}", run.head_commit)),
-            ),
-    );
-    let message_box = s.takes_messages(run).then(|| {
-        let arriving = writing_box.bring(hosts.message_box.clone(), gone);
-        div()
-            .flex_none()
-            .w_full()
-            .flex()
-            .justify_center()
-            .px(theme.scaled(24.))
-            .pt(theme.scaled(10.))
-            .pb(theme.scaled(18.))
-            .child(
-                div()
-                    .w_full()
-                    .max_w(theme.scaled(COLUMN_WIDTH))
-                    .child(arriving),
-            )
-    });
-    div()
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .id("session-overview-scroll")
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .items_center()
-                .px(theme.scaled(24.))
-                .overflow_y_scroll()
-                .child(
-                    page()
-                        .w_full()
-                        .max_w(theme.scaled(COLUMN_WIDTH))
-                        .flex_shrink_0()
-                        .py(theme.scaled(24.))
-                        .text_size(theme.scaled(13.))
-                        .line_height(theme.scaled(19.))
-                        .text_color(theme.ink_primary())
-                        .child(title)
-                        .children(stops)
-                        .child(col),
-                ),
-        )
-        .children(message_box)
-        .into_any_element()
 }

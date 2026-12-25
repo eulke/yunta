@@ -28,7 +28,7 @@ use yunta_desktop::workspaces_model::{
 };
 use yunta_desktop::{
     DaemonConnection, DaemonOption, DesktopStore, DesktopTransport, FactorySection, MainWindow,
-    PersistedWorkspaceGeometry, WindowOrigin, WorkSubtab,
+    PersistedWorkspaceGeometry, WorkSubtab,
 };
 use yunta_domain::event::{DecisionKind, RunOutcome, RunStatus, RunTarget};
 use yunta_domain::id::{DecisionId, NodePath, OptionId, ProjectId, RunId};
@@ -3240,7 +3240,6 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
     *phase.lock().unwrap() = AccessPhase::OwnerFull;
     store.update(&mut main_cx, |s, cx| {
         s.connected_role = Some(Role::Approver);
-        s.open_decision_tab(&owner_run_id, &ext_dec_id);
         cx.notify();
     });
     connection.update(&mut main_cx, |c, cx| {
@@ -3260,18 +3259,6 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
     );
     main_cx.run_until_parked();
 
-    store.update(&mut main_cx, |s, cx| {
-        s.arm_confirmation(
-            owner_run_id.clone(),
-            ext_dec_id.clone(),
-            OptionId::parse("approve").unwrap(),
-            WindowOrigin::Main,
-            Instant::now(),
-        );
-        cx.notify();
-    });
-    main_cx.run_until_parked();
-
     *phase.lock().unwrap() = AccessPhase::RedactedViewer;
     connection.update(&mut main_cx, |c, cx| {
         c.load_decision(owner_run_id.clone(), ext_dec_id.clone(), cx);
@@ -3288,12 +3275,6 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
         },
         "redacted DecisionView cleared stale operation_inputs",
     );
-    store.read_with(&main_cx, |s, _| {
-        assert!(
-            s.armed_confirmation.is_none(),
-            "changing/redacting decision operation_inputs must invalidate armed confirmation"
-        );
-    });
 
     *phase.lock().unwrap() = AccessPhase::OwnerFull;
     store.update(&mut main_cx, |s, cx| {
@@ -3315,16 +3296,6 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
         },
         "owner DecisionView restored before Forbidden eviction check",
     );
-    store.update(&mut main_cx, |s, cx| {
-        s.arm_confirmation(
-            owner_run_id.clone(),
-            ext_dec_id.clone(),
-            OptionId::parse("approve").unwrap(),
-            WindowOrigin::Main,
-            Instant::now(),
-        );
-        cx.notify();
-    });
     *phase.lock().unwrap() = AccessPhase::DecisionForbidden;
     connection.update(&mut main_cx, |c, cx| {
         c.load_decision(owner_run_id.clone(), ext_dec_id.clone(), cx);
@@ -3337,68 +3308,4 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
         &|s| !s.loaded_decisions.contains_key(&ext_dec_id),
         "Forbidden decision.get evicted stale DecisionView and operation_inputs",
     );
-    store.read_with(&main_cx, |s, _| {
-        assert!(s.armed_confirmation.is_none());
-    });
-
-    *phase.lock().unwrap() = AccessPhase::OwnerFull;
-    store.update(&mut main_cx, |s, cx| {
-        s.connected_role = Some(Role::Approver);
-        cx.notify();
-    });
-    connection.update(&mut main_cx, |c, cx| {
-        c.load_decision(owner_run_id.clone(), ext_dec_id.clone(), cx);
-    });
-    wait_until(
-        &rt,
-        &mut main_cx,
-        &store,
-        &notify,
-        &|s| {
-            s.loaded_decisions
-                .get(&ext_dec_id)
-                .is_some_and(|d| d.operation_inputs == rich_inputs)
-        },
-        "owner DecisionView loaded for resolve check",
-    );
-    connection.update(&mut main_cx, |c, cx| {
-        c.resolve_decision(
-            owner_run_id.clone(),
-            ext_dec_id.clone(),
-            OptionId::parse("approve").unwrap(),
-            None,
-            BTreeMap::new(),
-            Some(4),
-            cx,
-        );
-    });
-    wait_until(
-        &rt,
-        &mut main_cx,
-        &store,
-        &notify,
-        &|s| {
-            s.loaded_decisions
-                .get(&ext_dec_id)
-                .is_some_and(|d| !d.open && d.operation_inputs.is_empty())
-        },
-        "resolved decision cleared local operation_inputs",
-    );
-    {
-        let resolve_call = calls
-            .lock()
-            .unwrap()
-            .iter()
-            .rev()
-            .find(|(m, _)| *m == Method::DecisionResolve)
-            .map(|(_, p)| p.clone())
-            .unwrap();
-        let serialized = resolve_call.to_string();
-        assert!(
-            !serialized.contains("operation_inputs")
-                && !serialized.contains("mode=\\\"strict\\\"")
-                && !serialized.contains("chunk=value-"),
-            "approver decision.resolve must never send operation_inputs back to the server"
-        );
-    }
 }

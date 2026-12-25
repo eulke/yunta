@@ -98,8 +98,6 @@ fn soft_shadow(t: &DesktopTheme) -> Vec<BoxShadow> {
 pub(crate) enum SendFace {
     /// The words, and the keys that do the same.
     Keys(SharedString),
-    /// The words, with an arrow.
-    Arrow(SharedString),
     /// The words while the answer is on its way.
     Busy(SharedString),
 }
@@ -117,7 +115,7 @@ pub(crate) fn send_button(
         t.control_primary_ink()
     };
     let words = match &face {
-        SendFace::Keys(words) | SendFace::Arrow(words) | SendFace::Busy(words) => words.clone(),
+        SendFace::Keys(words) | SendFace::Busy(words) => words.clone(),
     };
     div()
         .id(id)
@@ -164,7 +162,6 @@ pub(crate) fn send_button(
                     .opacity(0.84)
                     .child(SEND_KEYS),
             ),
-            SendFace::Arrow(words) => button.child(words).child(Icon::Up.draw(t, 16., ink)),
             SendFace::Busy(words) => button.child(spinner(ink, t)).child(words),
         })
 }

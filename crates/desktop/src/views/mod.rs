@@ -1,7 +1,6 @@
-//! Focused native GPUI workstation views: IME text input, the New run screen,
-//! virtualized agent voice stream and the box to write to it, Raycast-style `Cmd+K` switcher,
-//! Layer 2 confirmation sheet, 7-place `tree-sitter` Plan Review & Split/Unified
-//! Diff desk, 120fps Workflow DAG Canvas, and on-demand control-plane views.
+//! Focused native GPUI workstation views: IME text input, the New run screen, the window of a run,
+//! Raycast-style `Cmd+K` switcher, the sheet that asks before a migration, 120fps Workflow DAG
+//! Canvas, and on-demand control-plane views.
 
 use std::collections::BTreeMap;
 
@@ -14,17 +13,16 @@ use crate::workspaces_model::format_operation_inputs_for_display;
 pub(crate) mod arrival;
 pub mod canvas;
 pub(crate) mod components;
-pub mod confirmation;
-pub mod diff_and_plan;
 pub mod factory_views;
+pub mod file_inspector;
 pub mod inbox;
+pub mod migration_confirmation;
 pub mod new_run;
 pub mod palette;
 pub(crate) mod picker;
 pub(crate) mod project_setup;
 pub(crate) mod route_rail;
-pub mod session_view;
-pub mod talk;
+pub mod run_window;
 pub mod text_input;
 pub(crate) mod writing_box;
 
