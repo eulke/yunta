@@ -791,7 +791,7 @@
           "type": "object"
         },
         {
-          "description": "The organization policy's `providers.allow` leaves the provider out.",
+          "description": "The organization's policy leaves the provider out: `allowed` is the list that does, of\nproviders or of models.",
           "properties": {
             "allowed": {
               "items": {

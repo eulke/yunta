@@ -12,8 +12,9 @@
 use std::time::Duration;
 
 use gpui::{
-    div, point, prelude::*, px, size, App, Bounds, Context, Entity, FocusHandle, Focusable, Render,
-    SharedString, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
+    div, point, prelude::*, px, size, App, Bounds, Context, Entity, FocusHandle, Focusable,
+    KeyDownEvent, Render, SharedString, TitlebarOptions, Window, WindowBounds, WindowHandle,
+    WindowOptions,
 };
 
 use surco_tokens::{RadiusStep, Space, TypeRole};
@@ -112,7 +113,7 @@ impl TearOffWindow {
         let workflow_canvas =
             cx.new(|cx| WorkflowCanvasView::new(store.clone(), connection.clone(), cx));
         let factory_view = cx.new(|cx| {
-            FactoryWorkspaceView::new(store.clone(), connection.clone(), cx)
+            FactoryWorkspaceView::new(store.clone(), connection.clone(), window, cx)
                 .with_confirmation(confirmation.clone(), origin)
         });
         let new_run = cx.new(|cx| NewRunView::new(store.clone(), connection.clone(), window, cx));
@@ -243,7 +244,7 @@ impl TearOffWindow {
 }
 
 impl Render for TearOffWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (theme, maintenance_reason) = {
             let s = self.store.read(cx);
             (s.theme, s.maintenance_reason.clone())
@@ -315,7 +316,7 @@ impl Render for TearOffWindow {
             factory_view: &self.factory_view,
             new_run: &self.new_run,
         };
-        let body = render_tab_body(&self.tab, &self.store, &self.connection, hosts, cx);
+        let body = render_tab_body(&self.tab, &self.store, &self.connection, hosts, window, cx);
         // The window of a run says it itself.
         let banner = maintenance_reason.filter(|_| run_of(&self.tab).is_none());
         let maintenance_banner = banner.map(|reason| {
@@ -365,6 +366,9 @@ impl Render for TearOffWindow {
         let root = div().id("tearoff-window-root").key_context("Workspace");
         hands_to_the_run(root, Self::run_on_show, cx)
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                walk_controls(&this.store, event, window, cx);
+            }))
             .relative()
             .flex()
             .flex_col()
@@ -619,6 +623,28 @@ pub fn execute_canonical_tear_off(
     }
 }
 
+/// Tab moves over the controls of the window in the order they are read, wherever nothing inside
+/// takes the key. What covers the window keeps the focus to itself.
+pub(crate) fn walk_controls(
+    store: &Entity<DesktopStore>,
+    event: &KeyDownEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let stroke = &event.keystroke;
+    let s = store.read(cx);
+    let covered = s.palette_open || s.armed_migration_confirmation.is_some();
+    if covered || stroke.key != "tab" || stroke.modifiers.control || stroke.modifiers.alt {
+        return;
+    }
+    if stroke.modifiers.shift {
+        window.focus_prev(cx);
+    } else {
+        window.focus_next(cx);
+    }
+    cx.stop_propagation();
+}
+
 /// Sends the keys somewhere when what had the focus leaves the window, which hears none
 /// otherwise: to what is around what left, else to `root`.
 pub(crate) fn follow_lost_focus(root: &FocusHandle, window: &mut Window, cx: &mut App) {
@@ -641,6 +667,7 @@ pub fn render_tab_body(
     store: &Entity<DesktopStore>,
     connection: &Entity<DaemonConnection>,
     hosts: TabViewHosts<'_>,
+    window: &Window,
     cx: &mut App,
 ) -> gpui::AnyElement {
     let (theme, op_state) = {
@@ -656,7 +683,7 @@ pub fn render_tab_body(
     let content: gpui::AnyElement = match &tab.kind {
         // It says itself how the daemon is, in its box: a line above it would move what is read.
         TabKind::Run { run_id } => {
-            let view = hosts.run.window_of(run_id, store, connection, cx);
+            let view = hosts.run.window_of(run_id, store, connection, window, cx);
             return div()
                 .flex_1()
                 .min_h_0()

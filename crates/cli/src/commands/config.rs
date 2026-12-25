@@ -3,13 +3,19 @@
 
 use serde_json::{json, Value};
 use yunta_domain::config::ConfigScope;
+use yunta_domain::model::{adapts, effort_name, ADAPTIVE};
 use yunta_domain::settings::{form as local_form, ConfigEdit, ConfigForm};
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::{ConfigEditParams, ConfigGetParams, ConfigSaveParams, Method};
-use yunta_protocol::views::{ConfigSourceView, ExpectedRevision};
-use yunta_tui::settings::{display_value, field_choices, local_value, readable, rule_hints};
+use yunta_protocol::methods::{
+    ConfigEditParams, ConfigGetParams, ConfigSaveParams, Method, ModelRefresh,
+};
+use yunta_protocol::views::{ConfigSourceView, ExpectedRevision, ProviderModelsView};
+use yunta_tui::geometry::sanitize_terminal_text as clean;
+use yunta_tui::settings::{
+    display_value, field_choices, local_value, readable, rule_hints, Choices,
+};
 
-use super::{tsv_line, CliOutput, CommandCtx};
+use super::{models, tsv_line, CliOutput, CommandCtx};
 use crate::cli::{ConfigKey, ConfigScopeArg};
 
 pub(super) enum FieldAction {
@@ -28,7 +34,7 @@ struct Preview {
     form: ConfigForm,
     revision: Option<String>,
     changed: bool,
-    warnings: Vec<&'static str>,
+    warnings: Vec<String>,
 }
 
 async fn preview(
@@ -82,10 +88,15 @@ async fn preview(
             ConfigScopeArg::Project => ConfigScope::Project,
         };
         let original = local_form(&layer.source, layer_scope, &[], None).ok();
-        yunta_mcp::review_settings(&form, original.as_ref().map_or(&Value::Null, |f| &f.values))
-            .map_err(|reason| {
-                ctx.render_usage_error("config_choice", &format!("{}\n", reason.escape_debug()), 2)
-            })?
+        let before = original.as_ref().map_or(&Value::Null, |form| &form.values);
+        let lists = if yunta_mcp::touches_runners(&form, before) {
+            models::lists(ctx, ModelRefresh::Never).await
+        } else {
+            Vec::new()
+        };
+        yunta_mcp::review_settings(&form, before, &lists).map_err(|reason| {
+            ctx.render_usage_error("config_choice", &format!("{}\n", clean(&reason)), 2)
+        })?
     } else {
         Vec::new()
     };
@@ -241,7 +252,7 @@ pub(super) async fn handle_field(
             ));
         }
         for hint in rule_hints(meta) {
-            out.push_str(&format!("{}\n", hint.escape_debug()));
+            out.push_str(&format!("{}\n", clean(&hint)));
         }
     }
     for warning in warnings {
@@ -255,28 +266,81 @@ pub(super) async fn handle_field(
     CliOutput::ok(out)
 }
 
+/// Leaves in `choices` the levels of the model the runner `name` stands for today. Without a list
+/// that says it, they stay the ones its CLI takes.
+fn of_the_model(
+    choices: &mut Choices,
+    form: &ConfigForm,
+    name: &str,
+    lists: &[ProviderModelsView],
+) {
+    let runners = form.catalog.iter().flat_map(|catalog| &catalog.runners);
+    let Some(runner) = runners.into_iter().find(|runner| runner.name == name) else {
+        return;
+    };
+    let mut lists = lists.iter();
+    let Some(list) = lists.find(|list| list.answers_to(&runner.provider)) else {
+        return;
+    };
+    let Some((rule, model)) = models::stands_for(list, runner.model.as_deref()) else {
+        return;
+    };
+    let Some(levels) = &model.efforts else {
+        return;
+    };
+    choices.values.clone_from(levels);
+    choices.details = levels
+        .iter()
+        .map(|level| (level.clone(), effort_name(level)))
+        .collect();
+    if adapts(levels) {
+        choices.values.push(ADAPTIVE.to_owned());
+        let each = "Low, medium or high, depending on each task".to_owned();
+        choices.details.insert(ADAPTIVE.to_owned(), each);
+    }
+    let label = rule.label(&list.provider_name);
+    let model_of_rule = if label == model.name {
+        label
+    } else {
+        format!("{label} ({})", model.name)
+    };
+    let own = model.default_effort.as_deref().map(effort_name);
+    let own = own.map_or_else(
+        || "its own level".to_owned(),
+        |own| format!("its own, {own}"),
+    );
+    choices.hint = if levels.is_empty() {
+        format!("{model_of_rule} has no effort levels.")
+    } else {
+        format!("{name} runs {model_of_rule}. Unset it for {own}.")
+    };
+}
+
 async fn options(
     ctx: &CommandCtx<'_>,
     field: &ConfigKey,
     path: &[String],
     form: &ConfigForm,
 ) -> CliOutput {
-    let models = if matches!(path, [group,_,key] if group=="runners" && key=="model") {
-        ctx.invoke(Method::ProviderModels, json!({}))
-            .await
-            .ok()
-            .and_then(|v| serde_json::from_value::<Vec<_>>(v).ok())
-            .unwrap_or_default()
+    let of_a_model = matches!(path, [group, _, key]
+        if group == "runners" && matches!(key.as_str(), "model" | "effort"));
+    let lists = if of_a_model {
+        models::lists(ctx, ModelRefresh::WhenOld).await
     } else {
         Vec::new()
     };
-    let Some(mut choices) = field_choices(form, path, &models) else {
+    let Some(mut choices) = field_choices(form, path, &lists) else {
         return ctx.render_usage_error(
             "config_options",
             "No choices for this path. Check the key and scope.\n",
             2,
         );
     };
+    if let [_, name, key] = path {
+        if of_a_model && key == "effort" {
+            of_the_model(&mut choices, form, name, &lists);
+        }
+    }
     let metadata = form.fields.iter().find(|f| f.path == path);
     let rules = metadata.and_then(|f| f.rules.as_ref());
     if let Some(rules) = rules {
@@ -303,7 +367,7 @@ async fn options(
         "{} · {}\n{}\n",
         field.scope.as_str(),
         field.key,
-        choices.hint.escape_debug()
+        clean(&choices.hint)
     );
     for value in &choices.values {
         let detail = choices
@@ -320,7 +384,7 @@ async fn options(
             "  {}{}{}\n",
             value.escape_debug(),
             label.escape_debug(),
-            detail.escape_debug()
+            clean(&detail)
         ));
     }
     if let Some(rules) = rules {
@@ -328,13 +392,13 @@ async fn options(
             out.push_str(&format!(
                 "  {} · Blocked · {}\n",
                 value.escape_debug(),
-                reason.escape_debug()
+                clean(reason)
             ));
         }
     }
     if let Some(meta) = metadata {
         for hint in rule_hints(meta) {
-            out.push_str(&format!("{}\n", hint.escape_debug()));
+            out.push_str(&format!("{}\n", clean(&hint)));
         }
     }
     if form.catalog.is_none() && metadata.is_none() {

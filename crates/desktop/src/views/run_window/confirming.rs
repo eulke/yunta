@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    canvas, div, point, prelude::*, px, AnyElement, Context, Div, FontWeight, Pixels, Role,
+    canvas, div, point, prelude::*, px, AnyElement, App, Context, Div, FontWeight, Pixels, Role,
     ScrollHandle, SharedString, Stateful,
 };
 use yunta_domain::id::Timestamp;
@@ -184,7 +184,7 @@ impl RunWindowView {
             .children(whole(unopened));
 
         let handle = self.handle(&CONFIRMATION.into(), cx);
-        let signs = self.signs(it, t);
+        let signs = self.signs(it, t, cx);
         let bar = self.signing_bar(it, t, cx);
         div()
             .id(CONFIRMATION)
@@ -232,12 +232,21 @@ impl RunWindowView {
         }));
     }
 
+    /// Whether the window says `why` under its title.
+    fn is_told_above(&self, why: &str, cx: &App) -> bool {
+        let now = self.store.read(cx).clock.now();
+        let header = self.screen(cx).and_then(|screen| screen.window.header(now));
+        let lines = header.map(|header| header.lines).unwrap_or_default();
+        self.shows_its_title() && lines.iter().any(|line| line.text == why)
+    }
+
     /// What it stands for, and why it cannot be signed.
-    fn signs(&self, it: &Confirmation, t: &DesktopTheme) -> Div {
+    fn signs(&self, it: &Confirmation, t: &DesktopTheme, cx: &App) -> Div {
         let now_it_arms = self.waits.arming.is_some();
         let why = match &it.blocked {
             // It arms before anybody could read why it is off.
             Some(_) if now_it_arms => None,
+            Some(blocked) if self.is_told_above(blocked, cx) => None,
             Some(blocked) => Some(blocked.clone()),
             None => (!self.has_read()).then(|| READ_ON.to_string()),
         };
@@ -304,6 +313,9 @@ impl RunWindowView {
         let back = back.on_click(cx.listener(|view, _, _, cx| view.act(Action::Back, cx)));
         let main = if it.reads_again {
             let main = self.signing_button("run-read-again", READ_AGAIN, t, cx);
+            let main = main.when_some(it.blocked.clone(), |button, why| {
+                button.aria_description(why)
+            });
             let main = main.on_click(cx.listener(|view, _, _, cx| {
                 view.act(Action::ReadAgain, cx);
             }));

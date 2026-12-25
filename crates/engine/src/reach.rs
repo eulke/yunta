@@ -1,0 +1,317 @@
+//! The workflows a run reaches through its calls, and the sessions their steps open.
+//!
+//! A preflight, a start and the checks of a live run walk the same graph here, so what one of
+//! them asks about a step the others ask too. The walk visits a called workflow once for each
+//! depth, unless the request or the run says something of one path to it (a runner, a picked
+//! model, the workflow a call recorded): that path is walked on its own.
+//! [`ReachedWorkflows::places`] is the walk path by path, for whoever names a step.
+//!
+//! [`ReachedWorkflows::sessions`] is what every check of a launch reads: the models each session
+//! can launch with, a person's picks and the runners' fallbacks included. A check that read
+//! `runners:` by itself would judge a runner no session starts with.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use yunta_domain::config::{Config, KnownCli, LoadsPolicy, RunConfig};
+use yunta_domain::id::{NodeId, NodePath, RunnerName};
+use yunta_domain::model::{Candidate, ExactModel, RunModels};
+use yunta_domain::workflow::{Independence, Node, NodeKind, Seat, Workflow, WorkflowDefaults};
+use yunta_protocol::error::ProtocolError;
+use yunta_protocol::views::Distinct;
+
+use crate::engine::apply_call_overrides_raw;
+use crate::workflows::WorkflowStore;
+
+/// How many paths a branching call graph is expanded to, even if it has exponentially many.
+const PATH_LIMIT: usize = 1024;
+
+/// What decides which workflows a run reaches and which runner each of their steps asks for.
+pub(crate) struct Reach<'a> {
+    pub(crate) workflows: &'a WorkflowStore,
+    pub(crate) allow_person: bool,
+    pub(crate) config: &'a RunConfig,
+    pub(crate) ask_always: bool,
+    /// The runners a request puts in place of a step's, by the step's path or `*`.
+    pub(crate) runners: &'a BTreeMap<String, RunnerName>,
+    /// The steps people pick a model for.
+    pub(crate) picked_steps: Vec<&'a NodePath>,
+    /// The workflows the calls of a live run recorded, by the call's path and by name.
+    pub(crate) recorded: Option<&'a RecordedCalls>,
+}
+
+/// The workflows a live run entered, as they were then.
+#[derive(Debug, Default)]
+pub(crate) struct RecordedCalls {
+    pub(crate) by_path: BTreeMap<NodePath, Workflow>,
+    pub(crate) by_name: BTreeMap<String, Workflow>,
+}
+
+/// The workflow a request names, then the ones it calls, with the request's runners applied.
+#[derive(Default)]
+pub(crate) struct ReachedWorkflows {
+    pub(crate) workflows: Vec<Workflow>,
+    /// The first call that reaches the workflow at the same position; `None` for the root's.
+    at: Vec<Option<NodePath>>,
+    /// Each call of the workflow at the same position: its node and the position of the
+    /// workflow it runs.
+    calls: Vec<Vec<(NodeId, usize)>>,
+    /// Why a call was not followed, in the order the walk met them.
+    pub(crate) refusals: Vec<ProtocolError>,
+}
+
+/// A step that opens sessions, at one of the paths that lead to it.
+pub(crate) struct Place {
+    pub(crate) path: NodePath,
+    pub(crate) loads: LoadsPolicy,
+    pub(crate) seats: Vec<Seat>,
+    pub(crate) distinct: Option<Distinct>,
+    /// What each reviewer whose review stays ran, by its role: no pick reaches it, and the others
+    /// must differ from it. Empty but in the check of a live run, which fills it.
+    pub(crate) reviewed: BTreeMap<RunnerName, ExactModel>,
+}
+
+/// One session a step opens and the models it can launch with, in order.
+pub(crate) struct ReachedSession {
+    /// The first of the paths that lead to its step.
+    pub(crate) step: NodePath,
+    pub(crate) loads: LoadsPolicy,
+    pub(crate) candidates: Vec<Candidate>,
+}
+
+impl RecordedCalls {
+    /// The call at `path` ran `workflow`, named `name`. What an earlier visit of that call
+    /// entered below it is over.
+    pub(crate) fn enter(&mut self, path: &NodePath, name: &str, workflow: Workflow) {
+        self.by_path
+            .retain(|entered, _| entered != path && entered.strip_prefix(path).is_none());
+        self.by_path.insert(path.clone(), workflow.clone());
+        self.by_name.insert(name.to_owned(), workflow);
+    }
+}
+
+impl Reach<'_> {
+    /// The walk from `root`, which the run names `name` and reaches at `at`: nowhere for the
+    /// workflow it started with, or the call that entered it.
+    pub(crate) fn from(
+        &self,
+        root: Workflow,
+        name: Option<&str>,
+        at: Option<&NodePath>,
+    ) -> ReachedWorkflows {
+        let mut reached = ReachedWorkflows::default();
+        let depth = at.map_or(0, |path| u32::try_from(path.depth()).unwrap_or(u32::MAX));
+        let stack: Vec<String> = name.into_iter().map(str::to_owned).collect();
+        let mut positions = BTreeMap::new();
+        let mut found = 1;
+        let mut queue = VecDeque::from([(at.cloned(), root, stack, depth)]);
+        while let Some((prefix, workflow, stack, depth)) = queue.pop_front() {
+            let mut children = Vec::new();
+            for (id, node) in &workflow.nodes {
+                let NodeKind::Call(call) = &node.kind else {
+                    continue;
+                };
+                let target = call.workflow.as_str().to_owned();
+                if stack.contains(&target) {
+                    continue;
+                }
+                let depth = depth.saturating_add(1);
+                if depth > self.config.limits.call_depth {
+                    reached.refusals.push(ProtocolError::invalid(
+                        "call_depth_exceeded",
+                        format!(
+                            "workflow `call` depth {depth} exceeds `limits.call_depth` ({})",
+                            self.config.limits.call_depth
+                        ),
+                    ));
+                    continue;
+                }
+                let path = below(prefix.as_ref(), id);
+                let own_path = self.says_something_of(&path).then(|| path.clone());
+                let key = (own_path, target.clone(), depth);
+                if let Some(&position) = positions.get(&key) {
+                    children.push((id.clone(), position));
+                    continue;
+                }
+                let called = match self.called(&target, &path) {
+                    Ok(called) => called,
+                    Err(refusal) => {
+                        reached.refusals.push(refusal);
+                        continue;
+                    }
+                };
+                positions.insert(key, found);
+                children.push((id.clone(), found));
+                found += 1;
+                let mut stack = stack.clone();
+                stack.push(target);
+                queue.push_back((Some(path), called, stack, depth));
+            }
+            reached.calls.push(children);
+            reached.at.push(prefix);
+            reached.workflows.push(workflow);
+        }
+        reached
+    }
+
+    /// Whether the request or the run says something of a step at or under the call `path`.
+    fn says_something_of(&self, path: &NodePath) -> bool {
+        let covers = |step: &NodePath| step == path || step.strip_prefix(path).is_some();
+        let runner_of = |key: &String| {
+            let key = key.trim();
+            let below = key.strip_prefix(path.as_str());
+            below.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        self.runners.keys().any(runner_of)
+            || self.picked_steps.iter().any(|step| covers(step))
+            || self
+                .recorded
+                .is_some_and(|calls| calls.by_path.keys().any(covers))
+    }
+
+    /// The workflow `target` as the call at `path` runs it. A live run runs the one its call
+    /// recorded; one that no longer loads is the last of its name the run entered.
+    fn called(&self, target: &str, path: &NodePath) -> Result<Workflow, ProtocolError> {
+        let recorded = self.recorded;
+        let mut called = match recorded.and_then(|calls| calls.by_path.get(path)) {
+            Some(workflow) => workflow.clone(),
+            None => match self.workflows.get_scoped(target, None, self.allow_person) {
+                Ok((_, workflow)) => workflow,
+                Err(missing) => recorded
+                    .and_then(|calls| calls.by_name.get(target).cloned())
+                    .ok_or_else(|| {
+                        ProtocolError::refused(
+                            "policy_unresolved_call",
+                            format!(
+                                "cannot evaluate organization policy for called workflow `{target}`: {}",
+                                missing.fix
+                            ),
+                        )
+                    })?,
+            },
+        };
+        apply_call_overrides_raw(
+            &mut called,
+            &mut BTreeMap::new(),
+            path,
+            self.ask_always,
+            self.runners,
+            self.config,
+        )?;
+        Ok(called)
+    }
+}
+
+impl ReachedWorkflows {
+    /// Every step that opens sessions, at every path that leads to it, the workflow that calls
+    /// before the ones it calls. The answer says too whether a graph with too many paths was cut.
+    pub(crate) fn places(&self, config: &RunConfig) -> (Vec<Place>, bool) {
+        let mut places = Vec::new();
+        let mut paths = 1;
+        let mut queue = VecDeque::from([(self.at.first().cloned().flatten(), 0)]);
+        while let Some((prefix, position)) = queue.pop_front() {
+            let (Some(workflow), Some(calls)) =
+                (self.workflows.get(position), self.calls.get(position))
+            else {
+                return (places, true);
+            };
+            for (id, node) in &workflow.nodes {
+                let Some(place) = place(below(prefix.as_ref(), id), node, workflow, config) else {
+                    continue;
+                };
+                if places.len() == PATH_LIMIT {
+                    return (places, true);
+                }
+                places.push(place);
+            }
+            for (id, called) in calls {
+                if paths == PATH_LIMIT {
+                    return (places, true);
+                }
+                paths += 1;
+                queue.push_back((Some(below(prefix.as_ref(), id)), *called));
+            }
+        }
+        (places, false)
+    }
+
+    /// Each session these workflows open, a workflow walked once counted once, with what it can
+    /// launch with: `models` over the runners `config` defines.
+    pub(crate) fn sessions(&self, config: &Config, models: &RunModels) -> Vec<ReachedSession> {
+        let mut sessions = Vec::new();
+        for (workflow, prefix) in self.workflows.iter().zip(&self.at) {
+            for (id, node) in &workflow.nodes {
+                let path = below(prefix.as_ref(), id);
+                let Some(place) = place(path, node, workflow, &config.run) else {
+                    continue;
+                };
+                sessions.extend(place.seats.iter().map(|seat| ReachedSession {
+                    step: place.path.clone(),
+                    loads: place.loads,
+                    candidates: models.candidates(&config.run, place.loads, &place.path, seat),
+                }));
+            }
+        }
+        sessions
+    }
+}
+
+/// `node` of `workflow` at `path`, when it opens sessions.
+pub(crate) fn place(
+    path: NodePath,
+    node: &Node,
+    workflow: &Workflow,
+    config: &RunConfig,
+) -> Option<Place> {
+    node.runs_session().then(|| Place {
+        path,
+        loads: loads(node, &workflow.defaults, config),
+        seats: seats(node, &workflow.defaults, config),
+        distinct: distinct(&node.kind),
+        reviewed: BTreeMap::new(),
+    })
+}
+
+/// What the sessions of `node` load: what the step says, else its workflow, else `config`.
+pub(crate) fn loads(node: &Node, defaults: &WorkflowDefaults, config: &RunConfig) -> LoadsPolicy {
+    let of_step = match &node.kind {
+        NodeKind::Agent(agent) => agent.loads,
+        NodeKind::Tasks(tasks) => tasks.loads,
+        NodeKind::Call(_) | NodeKind::Command(_) | NodeKind::Gate(_) | NodeKind::PullRequest(_) => {
+            None
+        }
+    };
+    of_step.or(defaults.loads).unwrap_or(config.default_loads)
+}
+
+/// The sessions a visit of `node` opens: the default one when it names no runner.
+pub(crate) fn seats(node: &Node, defaults: &WorkflowDefaults, config: &RunConfig) -> Vec<Seat> {
+    let named = node.seats(defaults);
+    if !named.is_empty() || !node.runs_session() {
+        return named;
+    }
+    default_seat(config).into_iter().collect()
+}
+
+/// The session of a step nobody names a runner for: on the first one `config` defines, or on the
+/// default CLI.
+pub(crate) fn default_seat(config: &RunConfig) -> Option<Seat> {
+    let first = config.runners.keys().next().cloned();
+    let default_cli = || RunnerName::parse(KnownCli::DEFAULT.profile().id).ok();
+    first.or_else(default_cli).map(Seat::alone)
+}
+
+/// What the reviewers of a node must not share.
+pub(crate) fn distinct(kind: &NodeKind) -> Option<Distinct> {
+    let NodeKind::Agent(agent) = kind else {
+        return None;
+    };
+    match agent.independence {
+        Independence::Session => None,
+        Independence::Provider => Some(Distinct::Provider),
+        Independence::Model => Some(Distinct::Model),
+    }
+}
+
+fn below(prefix: Option<&NodePath>, id: &NodeId) -> NodePath {
+    prefix.map_or_else(|| NodePath::from_node(id), |prefix| prefix.join(id))
+}

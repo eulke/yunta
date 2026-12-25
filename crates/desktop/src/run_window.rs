@@ -21,8 +21,6 @@ mod evidence;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher, RandomState};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::{DecisionId, RunId, SessionId, Timestamp};
@@ -47,33 +45,6 @@ pub(crate) use evidence::{EvidenceRead, Shelf};
 pub struct RunPlace {
     pub daemon: String,
     pub run: RunId,
-}
-
-/// The reader's own clock, in the time the daemon writes on what it records.
-#[derive(Clone)]
-pub struct WallClock(Arc<dyn Fn() -> Timestamp + Send + Sync>);
-
-impl WallClock {
-    /// A clock somebody else moves.
-    pub fn driven_by(now: impl Fn() -> Timestamp + Send + Sync + 'static) -> Self {
-        Self(Arc::new(now))
-    }
-
-    #[must_use]
-    pub fn now(&self) -> Timestamp {
-        (self.0)()
-    }
-}
-
-impl Default for WallClock {
-    fn default() -> Self {
-        Self::driven_by(|| {
-            let since = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default();
-            Timestamp::from_millis(i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
-        })
-    }
 }
 
 /// Where a window takes the person besides the text it writes in.
@@ -110,8 +81,6 @@ pub struct RunScreen {
     goal: Option<(u64, Goal)>,
     /// The person is away from the thread's tail, or has the keyboard in it.
     reads_the_thread: bool,
-    /// The runner picker is open: the model waits for what the person takes.
-    pub(crate) picks_runner: bool,
     /// How many times the link dropped: a refusal from before the last one says nothing.
     drops: u64,
     /// What a list asked of the run before its window had read it.
@@ -156,7 +125,6 @@ impl RunScreen {
             opens_place: None,
             goal: None,
             reads_the_thread: false,
-            picks_runner: false,
             drops: 0,
             asks: None,
         }
@@ -254,6 +222,7 @@ impl RunScreen {
     /// Nobody is on it.
     fn leave(&mut self, now: Timestamp) {
         self.open = false;
+        self.asks = None;
         // best-effort: leaving asks the daemon for nothing.
         let _ = self.window.act(Action::Leave, now);
         // best-effort: a session nobody listens to asks for nothing either.
@@ -338,10 +307,11 @@ impl RunScreen {
         reactions
     }
 
-    /// Does what a list asked, once the window knows the run.
+    /// Does what a list asked, once the window knows the run and which models can run. The window
+    /// does nothing with what the run no longer takes.
     fn do_what_was_asked(&mut self, now: Timestamp) -> Option<Reaction> {
         let reads = matches!(self.window.writing_box(now), WritingBox::Reading);
-        if reads || self.link != Link::Online {
+        if reads || self.window.waits_for_models() || self.link != Link::Online {
             return None;
         }
         let act = self.asks.take()?;
@@ -604,6 +574,10 @@ impl DesktopStore {
         let Some(screen) = self.run_screen_at(&place) else {
             return Vec::new();
         };
+        if action != Action::Open {
+            // What a list asked for gives way to what the person does since.
+            screen.asks = None;
+        }
         let was_open = screen.window.side_chat_is_open();
         let reactions = screen.answer(now, |window| window.act(action, now));
         let is_open = screen.window.side_chat_is_open();
@@ -930,6 +904,39 @@ mod tests {
             let (mut store, run) = store_of("stopped");
             store.connected_role = Some(role);
             assert_eq!(named(&store, &run), offered, "{role:?}");
+        }
+    }
+
+    /// Somebody else can resume the run while its window opens.
+    #[test]
+    fn what_a_list_asked_is_gone_once_the_run_does_not_take_it() {
+        let (mut store, stopped) = store_of("stopped");
+        let run = stopped.id.clone();
+        store.show_run(run.as_str());
+        let _ = store.attend_run_windows();
+        assert!(store
+            .ask_in_run(&run, Action::Press(Press::Resume))
+            .is_empty());
+
+        let at_work = RecordedRun::in_state("building")
+            .expect("a recorded state")
+            .run;
+        let at_work = RunView {
+            id: run.clone(),
+            ..at_work
+        };
+        let stops_again = RunView {
+            revision: at_work.revision + 1,
+            ..stopped
+        };
+        let now = store.clock.now();
+        let place = store.run_place(&run);
+        let screen = store.run_screen_at(&place).expect("the run's window");
+        for read in [at_work, stops_again] {
+            // What it asks of the daemon has nobody to go to here.
+            drop(screen.answer(now, |window| window.run_read(read, now)));
+            let shows = screen.window.writing_box(now);
+            assert!(!matches!(shows, WritingBox::Confirming(_)), "{shows:?}");
         }
     }
 

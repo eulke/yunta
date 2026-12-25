@@ -13,9 +13,11 @@
 
       plan
       finished · 2 visits
+      Opus 5.6 · High
       Visit 1 at event 91 · Visit 2 at event 95
       spec
       finished · 2 visits
+      Opus 5.6 · High
       Visit 1 at event 92 · Visit 2 at event 96
       approve-plan
       finished · 2 visits
@@ -23,12 +25,10 @@
       Decided: approve
       implement
       finished
+      Opus 5.6 · High
       review
       finished
-      Visit 1 at event 99 · Visit 1 at event 100
-      tests
-      Optional · checked at delivery
-      ship
-      finished
-      12 more below
+      reviewer: Opus 5.6 · High
+      reviewer-alt: Sonnet 5.6 · High
+      17 more below
   ↑↓ Move  ] → Next  Esc Close  ? Keys

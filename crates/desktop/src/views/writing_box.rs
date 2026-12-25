@@ -6,8 +6,7 @@ use std::time::Duration;
 
 use gpui::{
     div, percentage, prelude::*, px, Animation, AnimationExt, AnyElement, BoxShadow, Div,
-    FontWeight, Hsla, KeyDownEvent, MouseButton, Role, SharedString, Stateful, Transformation,
-    Window,
+    FontWeight, Hsla, MouseButton, Pixels, Role, SharedString, Stateful, Transformation, Window,
 };
 
 use super::components::Icon;
@@ -16,6 +15,9 @@ use crate::theme::{rgba_to_hsla, DesktopTheme};
 
 /// The column of both screens: a line of it reads in one look.
 pub(crate) const COLUMN_WIDTH: f32 = 696.;
+
+/// How round the box is: rounder than the buttons it holds, so it reads as what holds them.
+const CORNER: f32 = 12.;
 
 /// The letters of what a person writes.
 pub(crate) const LETTER: f32 = 16.;
@@ -59,22 +61,14 @@ pub(crate) fn writing_box(
         } else {
             t.border_default()
         })
-        .rounded(t.scaled(12.))
+        .rounded(t.scaled(CORNER))
         .shadow(soft_shadow(t))
 }
 
-/// Tab moves over the controls of the window in the order they are read.
-pub(crate) fn walk_controls(event: &KeyDownEvent, window: &mut Window, cx: &mut gpui::App) {
-    let stroke = &event.keystroke;
-    if stroke.key != "tab" || stroke.modifiers.control || stroke.modifiers.alt {
-        return;
-    }
-    if stroke.modifiers.shift {
-        window.focus_prev(cx);
-    } else {
-        window.focus_next(cx);
-    }
-    cx.stop_propagation();
+/// How round what fills the top of the box from side to side is, inside its border. The framework
+/// clips to a rectangle, so a fill with square corners shows past the box's round ones.
+pub(crate) fn inner_corner(t: &DesktopTheme) -> Pixels {
+    t.scaled(CORNER) - px(1.)
 }
 
 /// Lifts the box off the page without the weight of a panel that floats over it.
@@ -162,16 +156,17 @@ pub(crate) fn send_button(
                     .opacity(0.84)
                     .child(SEND_KEYS),
             ),
-            SendFace::Busy(words) => button.child(spinner(ink, t)).child(words),
+            SendFace::Busy(words) => button
+                .child(turning(Icon::Spinner, 16., ink, t))
+                .child(words),
         })
 }
 
-/// Turns while something is on its way.
-fn spinner(ink: Hsla, t: &DesktopTheme) -> AnyElement {
+/// `icon`, turning while something is on its way.
+pub(crate) fn turning(icon: Icon, size: f32, ink: Hsla, t: &DesktopTheme) -> AnyElement {
     let turn = Animation::new(SPIN).repeat();
-    Icon::Spinner
-        .draw(t, 16., ink)
-        .with_animation("spinner", turn, |icon, turned| {
+    icon.draw(t, size, ink)
+        .with_animation("turning", turn, |icon, turned| {
             icon.with_transformation(Transformation::rotate(percentage(turned)))
         })
         .into_any_element()

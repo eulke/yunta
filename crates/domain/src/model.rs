@@ -1,0 +1,1462 @@
+//! Models: what a provider offers, what a runner's configuration says, and what a run fixes.
+//!
+//! Three levels, one type each. A workflow asks for a runner by name and never names a model. The
+//! configuration gives that runner a [`ModelRule`]: whatever its provider runs by default, the
+//! newest version of a family, or one version. A run turns every rule into an [`ExactModel`] when
+//! it starts and keeps it until it ends, so a version that comes out meanwhile changes nothing of
+//! it. A person can also pick exact models for one run ([`ModelPick`]), when it starts or while
+//! it lives. [`RunModels::candidates`] is the one reading of both: every check, plan and launch
+//! asks it what a session runs with.
+//!
+//! What a provider runs by default depends on the settings a session reads, and a person's own
+//! can name another model. So a version stands for it only in the sessions that read what the
+//! run's do by default, under which its CLI said it ([`RunModels::fixed`]).
+//!
+//! A CLI lists its models one by one ([`ListedModel`]) and says nothing about families. An ID
+//! says it: `claude-opus-5-6` is version 5.6 of `opus`. [`models`] reads the IDs, groups the
+//! versions and marks the newest of each family, for every CLI alike. The rejected alternative, a
+//! table of models in Yunta, is out of date the day a provider publishes one.
+//!
+//! An organization can allow some versions and not others, and a company takes its time to try a
+//! new one. So the policy narrows what a provider offers before any rule is read against it
+//! ([`ProviderModels::allowing`]): "the latest Opus" is the newest one people may run, and a
+//! version that comes out stops nobody.
+//!
+//! A person writes a pick as one text wherever they type a command, `fix=claude/opus:high`, and
+//! [`ModelPick::from_str`] is its one reader.
+//!
+//! An ID no list has is not a mistake: a provider can take more than it lists. It stays as it was
+//! written, and the CLI answers for it.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+use std::str::FromStr;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use yunta_provider_catalog::KnownCli;
+
+use crate::config::{LoadsPolicy, RunConfig, RunnerConfig};
+use crate::id::{NodePath, ProviderId, RunnerName};
+use crate::workflow::Seat;
+
+/// The effort that chooses a level for each task, which is no level of any model.
+pub const ADAPTIVE: &str = "adaptive";
+
+/// What a pick says for the level the model uses when none is asked for.
+pub const OWN_EFFORT: &str = "default";
+
+/// The levels [`ADAPTIVE`] chooses among: a model that lacks one cannot follow it.
+const ADAPTIVE_LEVELS: [&str; 3] = ["low", "medium", "high"];
+
+/// The digits of a date in an ID, as `20251001`. No version has as many.
+const DATE_DIGITS: usize = 8;
+
+/// One model a provider offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Model {
+    /// What its CLI takes: `claude-opus-5-6`.
+    pub id: String,
+    /// What people call it: `Opus 5.6`.
+    pub name: String,
+    /// What it is for, in its provider's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    pub family: ModelFamily,
+    /// The version its name shows: `5.6`. Absent when the name shows none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Whether it is the newest of its family that the organization allows.
+    pub latest: bool,
+    /// The effort levels it takes, weakest first. Empty when it takes none, and absent when
+    /// nobody says, as with a model only a session reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efforts: Option<Vec<String>>,
+    /// The level it uses when none is asked for. Absent when its CLI does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+}
+
+/// Models that replace one another as versions come out. Not a tier or a size: `Opus 5.6` and
+/// `Opus 5.5` are one family, `Opus` and `Sonnet` are two.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelFamily {
+    /// What a runner's `model:` says to follow it: `opus`, `gpt-astra`.
+    pub id: String,
+    /// `Opus`, `GPT Astra`.
+    pub name: String,
+}
+
+/// A model as a CLI lists it, before [`models`] sorts it into its family.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListedModel {
+    pub id: String,
+    /// The CLI's name for it. Absent when it only gives the ID.
+    pub name: Option<String>,
+    pub about: Option<String>,
+    /// As [`Model::efforts`].
+    pub efforts: Option<Vec<String>>,
+    pub default_effort: Option<String>,
+    /// Whether the CLI's own name for the newest of a family leads to it, as `opus` does.
+    pub newest: bool,
+}
+
+/// The models one provider offers, as its CLI last listed them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModels {
+    /// The CLI that runs them. Absent for an agent Yunta knows nothing about.
+    pub cli: Option<KnownCli>,
+    /// The ID a session runs when none is asked for. Absent when the CLI does not say.
+    pub default_model: Option<String>,
+    pub models: Vec<Model>,
+}
+
+/// What the configuration of a runner says about its model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ModelRule {
+    /// The provider decides: there is no `model:`, or it is `auto`.
+    ProviderDefault,
+    /// The newest version of a family that the organization allows, whatever comes out.
+    Latest { family: ModelFamily },
+    /// One model until someone changes it.
+    Fixed { id: String, name: String },
+}
+
+/// One version of one model at one effort: what a run fixes for a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExactModel {
+    pub provider: ProviderId,
+    /// The CLI that runs it, for its mark. Absent for an agent Yunta knows nothing about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<KnownCli>,
+    pub id: String,
+    /// What people call it: `Opus 5.6`.
+    pub name: String,
+    /// Absent when nobody asked for a level or the model takes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+/// A model a person asks for in one run, as a request writes it. The most specific pick of a
+/// request wins: one reviewer of a step, a step and its runner, a step, a runner, every step.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPick {
+    /// The step it is for, by its path: `fix`, or `fix/implement` inside a called workflow.
+    /// Absent for every step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<NodePath>,
+    /// The runner whose sessions it is for, as the workflow names it, or one reviewer of `step`
+    /// by its role. Absent for every one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<RunnerName>,
+    /// The provider that runs it, by its ID. It can be left out when only one provider lists the
+    /// model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderId>,
+    /// The ID its provider lists, as `claude-opus-5-6`, a family, as `opus`, for its newest
+    /// version, or `auto` for what the provider runs by default. The run keeps the version it is
+    /// at that moment.
+    pub model: String,
+    /// One of the levels the model lists, or `default` for the model's own. Absent for the level
+    /// the runner asks for when the model has it, else the model's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+/// A [`ModelPick`] as a run keeps it: which runner it replaces, and the version it stood for when
+/// the person made it. One pick of every step is one of these for each runner of the workflow,
+/// because each runner asks for its own effort.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PickedModel {
+    /// Absent for every step that asks for the runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<NodePath>,
+    /// The runner the workflow asks for.
+    pub runner: RunnerName,
+    /// One of the reviewers a step takes from the same runner. Absent for every one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<RunnerName>,
+    pub model: ExactModel,
+}
+
+/// The models of one run: what each runner's rule stood for when the run started, and what people
+/// picked instead.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunModels {
+    /// By runner, for a session that loads what the run's do by default. One whose rule no list
+    /// resolved is absent, and launches as its rule is written.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runners: BTreeMap<RunnerName, ExactModel>,
+    /// Oldest first. The last one that names a session is the one it runs with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picks: Vec<PickedModel>,
+}
+
+/// One model a session can launch with. A session starts with the first of its candidates and
+/// moves to the next when one cannot run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    /// The runner that names it: the one the step asks for, or one of its fallbacks.
+    pub runner: RunnerName,
+    pub provider: ProviderId,
+    /// What the CLI is asked for. Absent when the provider decides.
+    pub model: Option<String>,
+    /// What people call it, when the run fixed the version.
+    pub name: Option<String>,
+    pub effort: Option<String>,
+    /// Whether a person picked it for this run, instead of what the runner stands for.
+    pub picked: bool,
+}
+
+impl Candidate {
+    fn of(runner: &RunnerName, exact: &ExactModel, picked: bool) -> Self {
+        Self {
+            runner: runner.clone(),
+            provider: exact.provider.clone(),
+            model: Some(exact.id.clone()),
+            name: Some(exact.name.clone()),
+            effort: exact.effort.clone(),
+            picked,
+        }
+    }
+}
+
+impl fmt::Display for ExactModel {
+    /// `Opus 5.6 · High`, or the name alone without an effort.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)?;
+        match &self.effort {
+            Some(effort) => write!(f, " · {}", effort_name(effort)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Why a text a person wrote is no [`ModelPick`], with the form it takes.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error(
+    "`{text}` is not a model to pick: {why}. Write [<where>=][<provider>/]<model>[:<effort>], \
+     as opus:high or review@reviewer=codex/gpt-6.3-astra, where <where> is a step (fix/implement), \
+     a runner (@builder) or a runner in a step (review@reviewer)."
+)]
+pub struct NotAPick {
+    text: String,
+    why: String,
+}
+
+impl FromStr for ModelPick {
+    type Err = NotAPick;
+
+    /// Reads `[<where>=][<provider>/]<model>[:<effort>]`. An ID can have a `:` of its own, so
+    /// what follows the last one is an effort only when it is a level some CLI knows,
+    /// [`ADAPTIVE`] or [`OWN_EFFORT`]. The provider's list says whether the rest is a level
+    /// written wrong.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let wrong = |why: String| NotAPick {
+            text: text.to_owned(),
+            why,
+        };
+        let (place, wants) = match text.trim().split_once('=') {
+            Some((place, wants)) => (Some(place), wants),
+            None => (None, text.trim()),
+        };
+        let (step, runner) = match place.map(|place| (place, place.split_once('@'))) {
+            None => (None, None),
+            Some((step, None)) => (Some(step), None),
+            Some((_, Some(("", runner)))) => (None, Some(runner)),
+            Some((_, Some((step, runner)))) => (Some(step), Some(runner)),
+        };
+        let (provider, model) = match wants.split_once('/') {
+            Some((provider, model)) => (Some(provider), model),
+            None => (None, wants),
+        };
+        let (model, effort) = match model.rsplit_once(':') {
+            Some((model, level)) if is_a_level(level) => (model, Some(level.to_lowercase())),
+            _ => (model, None),
+        };
+        if model.is_empty() || model.ends_with(':') {
+            return Err(wrong("it names no model".to_owned()));
+        }
+        let step = step.map(|step| {
+            NodePath::parse(step).map_err(|why| wrong(format!("its step is not a path, {why}")))
+        });
+        let runner = runner.map(|runner| {
+            RunnerName::parse(runner).map_err(|why| wrong(format!("its runner is no name, {why}")))
+        });
+        let provider = provider.map(|provider| {
+            ProviderId::parse(provider)
+                .map_err(|why| wrong(format!("its provider is no name, {why}")))
+        });
+        Ok(Self {
+            step: step.transpose()?,
+            runner: runner.transpose()?,
+            provider: provider.transpose()?,
+            model: model.to_owned(),
+            effort,
+        })
+    }
+}
+
+impl fmt::Display for ModelPick {
+    /// The form [`FromStr`] reads: `fix/implement=codex/gpt-6.3-astra:high`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(step) = &self.step {
+            write!(f, "{step}")?;
+        }
+        if let Some(runner) = &self.runner {
+            write!(f, "@{runner}")?;
+        }
+        if self.step.is_some() || self.runner.is_some() {
+            f.write_str("=")?;
+        }
+        if let Some(provider) = &self.provider {
+            write!(f, "{provider}/")?;
+        }
+        f.write_str(&self.model)?;
+        match &self.effort {
+            Some(effort) => write!(f, ":{effort}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Whether `text` is what a pick can say after its model.
+fn is_a_level(text: &str) -> bool {
+    let of_a_cli = KnownCli::ALL.iter().flat_map(|cli| cli.profile().efforts);
+    let mut levels = of_a_cli.copied().chain([ADAPTIVE, OWN_EFFORT]);
+    levels.any(|level| level.eq_ignore_ascii_case(text))
+}
+
+impl Model {
+    /// The effort a session of this model runs at when `wanted` is asked for: `wanted` unless the
+    /// model lacks it, else the model's own level, which is `None` when its CLI does not say it.
+    #[must_use]
+    pub fn effort_for<'a>(&'a self, wanted: Option<&'a str>) -> Option<&'a str> {
+        wanted
+            .filter(|level| self.takes(level) != Some(false))
+            .or(self.default_effort.as_deref())
+    }
+
+    /// Whether it takes `level`, a level of its own or [`ADAPTIVE`]. `None` when nobody says
+    /// which levels it has.
+    #[must_use]
+    pub fn takes(&self, level: &str) -> Option<bool> {
+        let efforts = self.efforts.as_deref()?;
+        Some(efforts.iter().any(|each| each == level) || (level == ADAPTIVE && adapts(efforts)))
+    }
+}
+
+impl ModelRule {
+    /// What `text`, a runner's `model:`, says for a provider that offers `offered`. A provider
+    /// that lists nothing is read by the text alone: a family has no version in it.
+    #[must_use]
+    pub fn read(text: Option<&str>, offered: &ProviderModels) -> Self {
+        let Some(text) = text.map(str::trim).filter(|text| !says_default(text)) else {
+            return Self::ProviderDefault;
+        };
+        if let Some(listed) = offered.model(text) {
+            return Self::Fixed {
+                id: listed.id.clone(),
+                name: listed.name.clone(),
+            };
+        }
+        let of_family = |model: &&Model| model.family.id == text;
+        if let Some(listed) = offered.models.iter().find(of_family) {
+            return Self::Latest {
+                family: listed.family.clone(),
+            };
+        }
+        let id = ModelId::read(offered.cli, text);
+        if offered.cli.is_some() && id.names_a_family(text) {
+            return Self::Latest {
+                family: id.family(None),
+            };
+        }
+        Self::Fixed {
+            id: text.to_owned(),
+            name: id.name(),
+        }
+    }
+
+    /// `Claude Code default`, `Latest Opus` or `Opus 5.5`, where `provider` is what people call
+    /// the provider.
+    #[must_use]
+    pub fn label(&self, provider: &str) -> String {
+        match self {
+            Self::ProviderDefault => format!("{provider} default"),
+            Self::Latest { family } => format!("Latest {}", family.name),
+            Self::Fixed { name, .. } => name.clone(),
+        }
+    }
+}
+
+impl ProviderModels {
+    #[must_use]
+    pub fn model(&self, id: &str) -> Option<&Model> {
+        self.models.iter().find(|model| model.id == id)
+    }
+
+    /// The model `rule` stands for today. `None` when the provider does not list it.
+    #[must_use]
+    pub fn today(&self, rule: &ModelRule) -> Option<&Model> {
+        match rule {
+            ModelRule::ProviderDefault => self.model(self.default_model.as_deref()?),
+            ModelRule::Latest { family } => self.newest_of(&family.id),
+            ModelRule::Fixed { id, .. } => self.model(id),
+        }
+    }
+
+    /// The newest version of the family of a fixed model, when that model is an older one.
+    #[must_use]
+    pub fn newer_than(&self, rule: &ModelRule) -> Option<&Model> {
+        let ModelRule::Fixed { id, .. } = rule else {
+            return None;
+        };
+        let fixed = self.model(id)?;
+        let newest = self.newest_of(&fixed.family.id)?;
+        (self.version_of(newest) > self.version_of(fixed)).then_some(newest)
+    }
+
+    /// What it offers while an organization lets run only the models `allows` says: the newest of
+    /// a family is the newest allowed, and so is the default when its own is refused. A family
+    /// with none allowed stays as it is, so what refuses it names a version.
+    ///
+    /// The refused models stay in the list, and the two that change places keep every family
+    /// where its CLI has it.
+    #[must_use]
+    pub fn allowing(mut self, allows: impl Fn(&Model) -> bool) -> Self {
+        let models = self.models.iter().enumerate();
+        let refused = models.filter(|(_, model)| model.latest && !allows(model));
+        let refused: Vec<usize> = refused.map(|(at, _)| at).collect();
+        for at in refused {
+            let family = self.models.get(at).map(|model| &model.family.id);
+            let models = self.models.iter().enumerate().rev();
+            let allowed = models.filter(|(_, model)| Some(&model.family.id) == family);
+            let newest = allowed
+                .filter(|(_, model)| allows(model))
+                .max_by_key(|(_, model)| self.version_of(model));
+            let Some((newest, _)) = newest else {
+                continue;
+            };
+            self.models.swap(at, newest);
+            for (place, is_latest) in [(at, true), (newest, false)] {
+                if let Some(model) = self.models.get_mut(place) {
+                    model.latest = is_latest;
+                }
+            }
+        }
+        let own = self.default_model.as_deref().and_then(|id| self.model(id));
+        let refused = own.filter(|model| !allows(model));
+        let instead = refused.and_then(|model| self.newest_of(&model.family.id));
+        if let Some(newest) = instead.filter(|model| allows(model)) {
+            self.default_model = Some(newest.id.clone());
+        }
+        self
+    }
+
+    /// The version and effort `runner` runs at today. A fixed model the provider does not list
+    /// is itself, at the effort the runner asks for. `None` when nothing says which version the
+    /// rule stands for.
+    #[must_use]
+    pub fn exact(&self, runner: &RunnerConfig) -> Option<ExactModel> {
+        let asked = runner.effort.as_deref();
+        let rule = ModelRule::read(runner.model.as_deref(), self);
+        let (id, name, effort) = match (self.today(&rule), rule) {
+            (Some(model), _) => {
+                let effort = model.effort_for(asked);
+                (model.id.clone(), model.name.clone(), effort)
+            }
+            (None, ModelRule::Fixed { id, name }) => (id, name, asked),
+            (None, _) => return None,
+        };
+        Some(ExactModel {
+            provider: runner.provider.clone(),
+            cli: self.cli,
+            id,
+            name,
+            effort: effort.map(str::to_owned),
+        })
+    }
+
+    /// The newest version of `family`, by its ID.
+    #[must_use]
+    pub fn newest_of(&self, family: &str) -> Option<&Model> {
+        let newest = |model: &&Model| model.latest && model.family.id == family;
+        self.models.iter().find(newest)
+    }
+
+    fn version_of(&self, model: &Model) -> Vec<u32> {
+        ModelId::read(self.cli, &model.id).version
+    }
+}
+
+impl RunModels {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.runners.is_empty() && self.picks.is_empty()
+    }
+
+    /// The version the run fixed for `runner` in a session that loads `loads`. A provider's
+    /// default is the one thing `loads:` changes of a runner, so nothing is fixed for it in a
+    /// session that loads anything but what the configuration `run` froze says by default.
+    #[must_use]
+    pub fn fixed(
+        &self,
+        run: &RunConfig,
+        loads: LoadsPolicy,
+        runner: &RunnerName,
+    ) -> Option<&ExactModel> {
+        let asks = run.runners.get(runner).and_then(|it| it.model.as_deref());
+        let of_any = asks.is_some_and(|model| !says_default(model));
+        let exact = self.runners.get(runner);
+        exact.filter(|_| of_any || loads == run.default_loads)
+    }
+
+    /// What a session in `seat` of `step` that loads `loads` can launch with, in order: the model
+    /// a person picked or the one its runner stands for, then those of the runner's fallbacks.
+    /// `run` is the configuration the run froze. A runner it does not define is the provider of
+    /// that name, whose default runs.
+    #[must_use]
+    pub fn candidates(
+        &self,
+        run: &RunConfig,
+        loads: LoadsPolicy,
+        step: &NodePath,
+        seat: &Seat,
+    ) -> Vec<Candidate> {
+        self.candidates_of(run, loads, step, std::slice::from_ref(seat))
+    }
+
+    /// [`Self::candidates`] of a session that can start from the runner of any of `seats`, the
+    /// first one before the others and all of them before their fallbacks: a resume puts the
+    /// runner it names ahead of the step's own.
+    #[must_use]
+    pub fn candidates_of(
+        &self,
+        run: &RunConfig,
+        loads: LoadsPolicy,
+        step: &NodePath,
+        seats: &[Seat],
+    ) -> Vec<Candidate> {
+        let first = seats.iter().map(|seat| &seat.runner);
+        self.chain(run, loads, first, |name| {
+            let seat = seats.iter().find(|seat| seat.runner == *name)?;
+            self.picked_for(step, seat)
+        })
+    }
+
+    /// What a session that starts from `runner` can launch with, in order, when nobody picked a
+    /// model for it.
+    #[must_use]
+    pub fn candidates_without_picks(
+        &self,
+        run: &RunConfig,
+        loads: LoadsPolicy,
+        runner: &RunnerName,
+    ) -> Vec<Candidate> {
+        self.chain(run, loads, std::iter::once(runner), |_| None)
+    }
+
+    fn chain<'a>(
+        &'a self,
+        run: &'a RunConfig,
+        loads: LoadsPolicy,
+        first: impl Iterator<Item = &'a RunnerName>,
+        picked: impl Fn(&RunnerName) -> Option<&'a ExactModel>,
+    ) -> Vec<Candidate> {
+        let mut seen = BTreeSet::new();
+        let mut queue: VecDeque<&RunnerName> = first.collect();
+        let mut candidates = Vec::new();
+        while let Some(name) = queue.pop_front() {
+            if !seen.insert(name) {
+                continue;
+            }
+            let runner = run.runners.get(name);
+            queue.extend(runner.into_iter().flat_map(|runner| &runner.fallback));
+            let written = |provider: ProviderId| Candidate {
+                runner: name.clone(),
+                provider,
+                model: None,
+                name: None,
+                effort: None,
+                picked: false,
+            };
+            let its_own = || match runner {
+                Some(runner) => Some(Candidate {
+                    model: runner.model.clone().filter(|text| !says_default(text)),
+                    effort: runner.effort.clone(),
+                    ..written(runner.provider.clone())
+                }),
+                None => ProviderId::parse(name.as_str()).ok().map(written),
+            };
+            let picked = picked(name).map(|model| Candidate::of(name, model, true));
+            let fixed = || Some(Candidate::of(name, self.fixed(run, loads, name)?, false));
+            candidates.extend(picked.or_else(fixed).or_else(its_own));
+        }
+        candidates
+    }
+
+    /// The model a person picked for `seat` of `step`.
+    #[must_use]
+    pub fn picked_for(&self, step: &NodePath, seat: &Seat) -> Option<&ExactModel> {
+        let names = |pick: &&PickedModel| {
+            pick.runner == seat.runner
+                && pick.step.as_ref().is_none_or(|path| path == step)
+                && pick.role.as_ref().is_none_or(|role| *role == seat.role)
+        };
+        let last = self.picks.iter().rev().find(names);
+        last.map(|pick| &pick.model)
+    }
+
+    /// Gives `runner` another definition, which stands for `model` when a list says so, from here
+    /// on. What people picked in its place goes with the definition it replaced.
+    pub fn rebind(&mut self, runner: &RunnerName, model: Option<ExactModel>) {
+        self.picks.retain(|pick| pick.runner != *runner);
+        match model {
+            Some(model) => self.runners.insert(runner.clone(), model),
+            None => self.runners.remove(runner),
+        };
+    }
+}
+
+impl PickedModel {
+    /// What a session it covers launches with.
+    #[must_use]
+    pub fn candidate(&self) -> Candidate {
+        Candidate::of(&self.runner, &self.model, true)
+    }
+
+    /// How closely it names a session. The picks of one request are kept in this order, so the
+    /// closest one is the last.
+    #[must_use]
+    pub fn closeness(&self) -> (bool, bool) {
+        (self.step.is_some(), self.role.is_some())
+    }
+}
+
+/// The models `listed` by `cli`, each in its family: the newest of every family first, then the
+/// others, both in the order the CLI gives. A provider that is no known CLI keeps each model as
+/// its own family, because nothing says how it writes its IDs.
+#[must_use]
+pub fn models(cli: Option<KnownCli>, listed: Vec<ListedModel>) -> Vec<Model> {
+    let mut seen = BTreeSet::new();
+    let read: Vec<(ListedModel, ModelId)> = listed
+        .into_iter()
+        .filter(|model| seen.insert(model.id.clone()))
+        .map(|model| {
+            let id = ModelId::read(cli, &model.id);
+            (model, id)
+        })
+        .collect();
+    let mut newest: BTreeMap<String, (usize, Reverse<bool>, Vec<u32>)> = BTreeMap::new();
+    for (at, (model, id)) in read.iter().enumerate() {
+        let this = (at, Reverse(!model.newest), id.version.clone());
+        let best = newest.entry(id.family_id()).or_insert_with(|| this.clone());
+        if (this.1, &this.2) > (best.1, &best.2) {
+            *best = this;
+        }
+    }
+    let sorted: Vec<Model> = read
+        .iter()
+        .enumerate()
+        .map(|(at, (model, id))| {
+            let name = called(model, id);
+            Model {
+                id: model.id.clone(),
+                family: id.family(Some(&name)),
+                version: id.version_text().filter(|version| shows(&name, version)),
+                latest: newest.get(&id.family_id()).is_some_and(|best| best.0 == at),
+                about: model.about.clone(),
+                efforts: model.efforts.clone(),
+                default_effort: model.default_effort.clone(),
+                name,
+            }
+        })
+        .collect();
+    let (latest, older): (Vec<_>, Vec<_>) = sorted.into_iter().partition(|model| model.latest);
+    latest.into_iter().chain(older).collect()
+}
+
+/// What people call the model `id` of a provider of `cli` when nothing lists it: `Opus 5.6` for
+/// `claude-opus-5-6`.
+#[must_use]
+pub fn name_of(cli: Option<KnownCli>, id: &str) -> String {
+    ModelId::read(cli, id).name()
+}
+
+/// Whether the family of the model `id` of a provider of `cli` is `family`.
+#[must_use]
+pub fn is_of_family(cli: Option<KnownCli>, id: &str, family: &str) -> bool {
+    ModelId::read(cli, id).family_id() == family
+}
+
+/// Whether [`ADAPTIVE`] finds in `efforts` every level it chooses among.
+#[must_use]
+pub fn adapts(efforts: &[String]) -> bool {
+    let has = |level: &&str| efforts.iter().any(|each| each == level);
+    ADAPTIVE_LEVELS.iter().all(has)
+}
+
+/// What people call an effort level: `Extra high` for `xhigh`.
+#[must_use]
+pub fn effort_name(level: &str) -> String {
+    if level == "xhigh" {
+        return "Extra high".to_owned();
+    }
+    capital(level)
+}
+
+/// Whether `text`, a runner's `model:`, leaves the model to the provider.
+#[must_use]
+pub fn says_default(text: &str) -> bool {
+    text.is_empty() || text.eq_ignore_ascii_case("auto")
+}
+
+/// The name `model` goes by: the CLI's, with its hyphens read as spaces, else the ID's. One that
+/// says no version gets the ID's: the next version of the model would have the same name.
+fn called(model: &ListedModel, id: &ModelId) -> String {
+    let name = model.name.as_deref().map(str::trim).unwrap_or_default();
+    if name.is_empty() {
+        return id.name();
+    }
+    let name = name.replace('-', " ");
+    let is_number = |word: &str| word.starts_with(|first: char| first.is_ascii_digit());
+    match id.version_text() {
+        Some(_) if name == id.words_with("") => id.name(),
+        Some(version) if !name.split(' ').any(is_number) => format!("{name} {version}"),
+        _ => name,
+    }
+}
+
+/// Whether one of the words of `name` is `version`.
+fn shows(name: &str, version: &str) -> bool {
+    name.split(' ').any(|word| word == version)
+}
+
+fn capital(word: &str) -> String {
+    let mut letters = word.chars();
+    letters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(letters).collect()
+    })
+}
+
+/// An ID taken apart: `claude-opus-5-6` is the word `opus`, then version 5.6.
+struct ModelId {
+    /// The words that name the family, without the prefix every ID of the CLI has.
+    words: Vec<String>,
+    version: Vec<u32>,
+    /// How many of `words` stand before the version.
+    before_version: usize,
+    /// What a bracket at the end asks for, as `[1m]` does.
+    variant: String,
+    /// Whether nothing says how the ID is written, so it is its own name.
+    opaque: bool,
+}
+
+impl ModelId {
+    fn read(cli: Option<KnownCli>, id: &str) -> Self {
+        let whole = Self {
+            words: vec![id.to_owned()],
+            version: Vec::new(),
+            before_version: 1,
+            variant: String::new(),
+            opaque: true,
+        };
+        let Some(cli) = cli else {
+            return whole;
+        };
+        let (base, variant) = id.split_at(id.find('[').unwrap_or(id.len()));
+        let prefix = cli.profile().model_prefix;
+        let base = base.strip_prefix(prefix).unwrap_or(base);
+        let mut words = Vec::new();
+        let mut version = Vec::new();
+        let mut before_version = 0;
+        for part in base.split('-').filter(|part| !is_date(part)) {
+            let numbers: Option<Vec<u32>> = part.split('.').map(|n| n.parse().ok()).collect();
+            match numbers {
+                Some(numbers) if version.is_empty() || before_version == words.len() => {
+                    before_version = words.len();
+                    version.extend(numbers);
+                }
+                _ => words.push(part.to_owned()),
+            }
+        }
+        if words.is_empty() {
+            return whole;
+        }
+        Self {
+            words,
+            version,
+            before_version,
+            variant: variant.to_owned(),
+            opaque: false,
+        }
+    }
+
+    fn family_id(&self) -> String {
+        format!("{}{}", self.words.join("-"), self.variant)
+    }
+
+    /// The family, called as `name` is without its version, or as the ID says without a name.
+    fn family(&self, name: Option<&str>) -> ModelFamily {
+        let version = self.version_text().unwrap_or_default();
+        let name = name.map_or_else(
+            || self.words_with(""),
+            |name| {
+                let words = name.split(' ').filter(|word| *word != version);
+                words.collect::<Vec<_>>().join(" ")
+            },
+        );
+        ModelFamily {
+            id: self.family_id(),
+            name,
+        }
+    }
+
+    fn version_text(&self) -> Option<String> {
+        let numbers: Vec<String> = self.version.iter().map(u32::to_string).collect();
+        (!numbers.is_empty()).then(|| numbers.join("."))
+    }
+
+    fn name(&self) -> String {
+        self.words_with(&self.version_text().unwrap_or_default())
+    }
+
+    /// The words as people read them, with `version` where the ID has it.
+    fn words_with(&self, version: &str) -> String {
+        if self.opaque {
+            return self.words.concat();
+        }
+        let words = self.words.iter().map(|word| match word.as_str() {
+            "gpt" => "GPT".to_owned(),
+            word => capital(word),
+        });
+        let mut words: Vec<String> = words.collect();
+        words.insert(self.before_version.min(words.len()), version.to_owned());
+        words.push(self.variant.clone());
+        words.retain(|word| !word.is_empty());
+        words.join(" ")
+    }
+
+    /// Whether `text`, which was read into this, is a family and not one model: it has no version
+    /// and is written as families are.
+    fn names_a_family(&self, text: &str) -> bool {
+        let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+        self.version.is_empty() && text.chars().all(plain)
+    }
+}
+
+fn is_date(part: &str) -> bool {
+    part.len() == DATE_DIGITS && part.chars().all(|c| c.is_ascii_digit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLAUDE: Option<KnownCli> = Some(KnownCli::Claude);
+    const CODEX: Option<KnownCli> = Some(KnownCli::Codex);
+    const ANTIGRAVITY: Option<KnownCli> = Some(KnownCli::Antigravity);
+
+    fn listed(id: &str, name: &str, efforts: &[&str]) -> ListedModel {
+        ListedModel {
+            id: id.into(),
+            name: (!name.is_empty()).then(|| name.into()),
+            efforts: Some(efforts.iter().map(ToString::to_string).collect()),
+            ..ListedModel::default()
+        }
+    }
+
+    fn claude() -> ProviderModels {
+        let all = ["low", "medium", "high", "xhigh", "max"];
+        let newest = |id: &str, name: &str| ListedModel {
+            newest: true,
+            ..listed(id, name, &all)
+        };
+        ProviderModels {
+            cli: CLAUDE,
+            default_model: Some("claude-opus-5-6".into()),
+            models: models(
+                CLAUDE,
+                vec![
+                    newest("claude-opus-5-6", "Opus 5.6"),
+                    newest("claude-haiku-5-5", "Haiku 5.5"),
+                    listed("claude-opus-5-5", "Opus 5.5", &all),
+                    listed("claude-haiku-4-5-20251001", "Haiku 4.5", &[]),
+                    listed("claude-opus-5", "Opus 5", &all),
+                ],
+            ),
+        }
+    }
+
+    fn name(raw: &str) -> RunnerName {
+        RunnerName::parse(raw).unwrap()
+    }
+
+    fn step(raw: &str) -> NodePath {
+        NodePath::parse(raw).unwrap()
+    }
+
+    fn seat(role: &str, runner: &str) -> Seat {
+        Seat {
+            role: name(role),
+            runner: name(runner),
+        }
+    }
+
+    fn exact(id: &str) -> ExactModel {
+        ExactModel {
+            provider: ProviderId::parse("claude").unwrap(),
+            cli: CLAUDE,
+            id: id.into(),
+            name: name_of(CLAUDE, id),
+            effort: None,
+        }
+    }
+
+    fn picked(on: Option<&str>, runner: &str, role: Option<&str>, id: &str) -> PickedModel {
+        PickedModel {
+            step: on.map(step),
+            runner: name(runner),
+            role: role.map(name),
+            model: exact(id),
+        }
+    }
+
+    fn runner(model: Option<&str>, effort: Option<&str>, fallback: &[&str]) -> RunnerConfig {
+        RunnerConfig {
+            provider: ProviderId::parse("claude").unwrap(),
+            model: model.map(Into::into),
+            effort: effort.map(Into::into),
+            fallback: fallback.iter().map(|each| name(each)).collect(),
+        }
+    }
+
+    fn configured(runners: BTreeMap<RunnerName, RunnerConfig>) -> RunConfig {
+        RunConfig {
+            runners,
+            ..RunConfig::default()
+        }
+    }
+
+    /// Every way the three CLIs write an ID, with the family and the name people know it by.
+    #[test]
+    fn an_id_says_its_family_and_its_name() {
+        for (cli, id, family, name) in [
+            (CLAUDE, "claude-opus-5-6", "opus", "Opus 5.6"),
+            (CLAUDE, "claude-sonnet-5", "sonnet", "Sonnet 5"),
+            (CLAUDE, "claude-haiku-4-5-20251001", "haiku", "Haiku 4.5"),
+            (CLAUDE, "claude-3-5-sonnet-20241022", "sonnet", "3.5 Sonnet"),
+            (CLAUDE, "claude-opus-5-5[1m]", "opus[1m]", "Opus 5.5 [1m]"),
+            (CODEX, "gpt-6.3-astra", "gpt-astra", "GPT 6.3 Astra"),
+            (CODEX, "gpt-6-sol", "gpt-sol", "GPT 6 Sol"),
+            (CODEX, "gpt-5.2", "gpt", "GPT 5.2"),
+            (CODEX, "gpt-4o", "gpt-4o", "GPT 4o"),
+            (ANTIGRAVITY, "gemini-4-neon", "gemini-neon", "Gemini 4 Neon"),
+            (
+                ANTIGRAVITY,
+                "gemini-helium",
+                "gemini-helium",
+                "Gemini Helium",
+            ),
+            (
+                ANTIGRAVITY,
+                "claude-opus-5-5",
+                "claude-opus",
+                "Claude Opus 5.5",
+            ),
+            (
+                None,
+                "claude-opus-5-5",
+                "claude-opus-5-5",
+                "claude-opus-5-5",
+            ),
+        ] {
+            assert_eq!(ModelId::read(cli, id).family_id(), family, "{id}");
+            assert_eq!(name_of(cli, id), name, "{id}");
+        }
+    }
+
+    #[test]
+    fn the_newest_of_each_family_comes_first() {
+        let models = claude().models;
+        let read: Vec<(&str, &str, bool)> = models
+            .iter()
+            .map(|model| {
+                (
+                    model.name.as_str(),
+                    model.family.name.as_str(),
+                    model.latest,
+                )
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("Opus 5.6", "Opus", true),
+                ("Haiku 5.5", "Haiku", true),
+                ("Opus 5.5", "Opus", false),
+                ("Haiku 4.5", "Haiku", false),
+                ("Opus 5", "Opus", false),
+            ]
+        );
+    }
+
+    /// A pick as a person writes it, back in the parts of a request.
+    #[test]
+    fn a_pick_reads_where_it_goes_its_provider_its_model_and_its_effort() {
+        for (text, at, runner, provider, model, effort) in [
+            ("opus", "", "", "", "opus", ""),
+            ("opus:high", "", "", "", "opus", "high"),
+            (" claude/opus:XHigh ", "", "", "claude", "opus", "xhigh"),
+            ("codex/gpt-6.3-astra", "", "", "codex", "gpt-6.3-astra", ""),
+            (
+                "codex/gpt-astra:persistent",
+                "",
+                "",
+                "codex",
+                "gpt-astra",
+                "persistent",
+            ),
+            ("opus:adaptive", "", "", "", "opus", "adaptive"),
+            ("opus:default", "", "", "", "opus", "default"),
+            ("fix/implement=opus", "fix/implement", "", "", "opus", ""),
+            ("@builder=claude/opus", "", "builder", "claude", "opus", ""),
+            (
+                "review@review-2=codex/gpt-6.3-astra:low",
+                "review",
+                "review-2",
+                "codex",
+                "gpt-6.3-astra",
+                "low",
+            ),
+            (
+                "myagent/vendor/model",
+                "",
+                "",
+                "myagent",
+                "vendor/model",
+                "",
+            ),
+            ("llama3:8b", "", "", "", "llama3:8b", ""),
+            ("local/llama3:8b:high", "", "", "local", "llama3:8b", "high"),
+            (
+                "claude/claude-opus-5-5[1m]:max",
+                "",
+                "",
+                "claude",
+                "claude-opus-5-5[1m]",
+                "max",
+            ),
+            ("opus:hgih", "", "", "", "opus:hgih", ""),
+        ] {
+            let said = |text: &str| (!text.is_empty()).then(|| text.to_owned());
+            let pick: ModelPick = text.parse().unwrap();
+            assert_eq!(pick.to_string().parse(), Ok(pick.clone()), "{text}");
+            let read = (
+                pick.step.map(|step| step.to_string()),
+                pick.runner.map(|runner| runner.to_string()),
+                pick.provider.map(|provider| provider.to_string()),
+                pick.model,
+                pick.effort,
+            );
+            let parts = (
+                said(at),
+                said(runner),
+                said(provider),
+                model.to_owned(),
+                said(effort),
+            );
+            assert_eq!(read, parts, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_text_that_is_no_pick_says_the_form_with_an_example() {
+        for (text, why) in [
+            ("", "it names no model"),
+            ("claude/", "it names no model"),
+            ("fix=", "it names no model"),
+            ("claude/:high", "it names no model"),
+            ("opus:", "it names no model"),
+            ("=opus", "its step is not a path"),
+            ("@=opus", "its runner is no name"),
+            ("fix@=opus", "its runner is no name"),
+            ("Fix it=opus", "its step is not a path"),
+            ("/opus", "its provider is no name"),
+            ("My Agent/opus", "its provider is no name"),
+        ] {
+            let said = text.parse::<ModelPick>().unwrap_err().to_string();
+            assert!(
+                said.starts_with(&format!("`{text}` is not a model to pick: {why}")),
+                "{said}"
+            );
+            assert!(
+                said.contains("[<where>=][<provider>/]<model>[:<effort>], as opus:high"),
+                "{said}"
+            );
+        }
+    }
+
+    /// The CLI's own name for a family wins over the numbers, and without one the numbers decide
+    /// whatever the order of the list.
+    #[test]
+    fn the_newest_is_what_the_cli_says_or_the_greatest_version() {
+        let mut behind = listed("claude-opus-5-5", "Opus 5.5", &[]);
+        behind.newest = true;
+        let ahead = listed("claude-opus-5-6", "Opus 5.6", &[]);
+        let read = models(CLAUDE, vec![ahead, behind]);
+        assert_eq!(read[0].id, "claude-opus-5-5");
+
+        let read = models(
+            CODEX,
+            vec![
+                listed("gpt-6-sol", "GPT-6-Sol", &[]),
+                listed("gpt-6.2-sol", "GPT-6.2-Sol", &[]),
+                listed("gpt-6.10-sol", "GPT-6.10-Sol", &[]),
+            ],
+        );
+        assert_eq!(read[0].name, "GPT 6.10 Sol");
+        assert_eq!(read[0].family.name, "GPT Sol");
+        assert!(read[1..].iter().all(|model| !model.latest));
+    }
+
+    /// Antigravity calls `gemini-4-neon` Gemini Neon, and will call the next one the same.
+    #[test]
+    fn a_name_says_the_version_its_cli_leaves_out() {
+        for (id, called, name, family, version) in [
+            (
+                "gemini-4-neon",
+                "Gemini Neon",
+                "Gemini 4 Neon",
+                "Gemini Neon",
+                Some("4"),
+            ),
+            (
+                "gemini-4-neon",
+                "Neon (Preview)",
+                "Neon (Preview) 4",
+                "Neon (Preview)",
+                Some("4"),
+            ),
+            (
+                "gemini-helium",
+                "Gemini Helium",
+                "Gemini Helium",
+                "Gemini Helium",
+                None,
+            ),
+            (
+                "claude-opus-5-0",
+                "Claude Opus 5",
+                "Claude Opus 5",
+                "Claude Opus 5",
+                None,
+            ),
+        ] {
+            let read = models(ANTIGRAVITY, vec![listed(id, called, &[])]);
+            assert_eq!(read[0].name, name);
+            assert_eq!(read[0].family.name, family, "{name}");
+            assert_eq!(read[0].version.as_deref(), version, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_rule_reads_with_a_list_and_without_one() {
+        let unlisted = ProviderModels {
+            cli: CLAUDE,
+            ..ProviderModels::default()
+        };
+        for offered in [&claude(), &unlisted] {
+            let label = |text| ModelRule::read(text, offered).label("Claude Code");
+            assert_eq!(label(None), "Claude Code default");
+            assert_eq!(label(Some("auto")), "Claude Code default");
+            assert_eq!(label(Some("opus")), "Latest Opus");
+            assert_eq!(label(Some("claude-opus-5-5")), "Opus 5.5");
+            assert_eq!(label(Some("claude-opus-9")), "Opus 9");
+        }
+        assert_eq!(
+            ModelRule::read(Some("my-model"), &ProviderModels::default()),
+            ModelRule::Fixed {
+                id: "my-model".into(),
+                name: "my-model".into()
+            },
+            "an agent Yunta knows nothing about names its models as it likes"
+        );
+        let helium = ProviderModels {
+            cli: ANTIGRAVITY,
+            default_model: None,
+            models: models(
+                ANTIGRAVITY,
+                vec![listed("gemini-helium", "Gemini Helium", &[])],
+            ),
+        };
+        assert_eq!(
+            ModelRule::read(Some("gemini-helium"), &helium).label("Antigravity"),
+            "Gemini Helium",
+            "an ID with no version is one model when the list has it"
+        );
+    }
+
+    #[test]
+    fn a_rule_stands_for_a_model_of_the_list() {
+        let mut offered = claude();
+        let id = |offered: &ProviderModels, text: Option<&str>| {
+            let rule = ModelRule::read(text, offered);
+            offered.today(&rule).map(|model| model.id.clone())
+        };
+        let found = |id: &str| Some(id.to_owned());
+        assert_eq!(id(&offered, None), found("claude-opus-5-6"));
+        assert_eq!(id(&offered, Some("haiku")), found("claude-haiku-5-5"));
+        assert_eq!(id(&offered, Some("claude-opus-5")), found("claude-opus-5"));
+        assert_eq!(id(&offered, Some("claude-opus-9")), None);
+        offered.default_model = None;
+        assert_eq!(id(&offered, None), None);
+    }
+
+    #[test]
+    fn a_fixed_model_says_when_a_newer_one_is_out() {
+        let offered = claude();
+        let newer = |text: &str| {
+            let rule = ModelRule::read(Some(text), &offered);
+            offered.newer_than(&rule).map(|model| model.name.as_str())
+        };
+        assert_eq!(newer("claude-opus-5"), Some("Opus 5.6"));
+        assert_eq!(newer("claude-opus-5-6"), None);
+        assert_eq!(newer("opus"), None);
+        assert_eq!(newer("claude-opus-9"), None);
+    }
+
+    /// A company that has not allowed a new version yet goes on with the newest it allows: the
+    /// rules that follow a family or the provider's default take it, and nothing calls the
+    /// refused one newer.
+    #[test]
+    fn the_newest_is_the_newest_an_organization_allows() {
+        let limited = |allowed: &[&str]| claude().allowing(|model| allowed.contains(&&*model.id));
+        let id = |offered: &ProviderModels, text: Option<&str>| {
+            let rule = ModelRule::read(text, offered);
+            offered.today(&rule).map(|model| model.id.clone())
+        };
+        let order = |offered: &ProviderModels| -> Vec<String> {
+            let shown = offered.models.iter().map(|model| {
+                let mark = if model.latest { "*" } else { "" };
+                format!("{}{mark}", model.name)
+            });
+            shown.collect()
+        };
+        let found = |id: &str| Some(id.to_owned());
+
+        let older = limited(&["claude-opus-5", "claude-opus-5-5", "claude-haiku-5-5"]);
+        assert_eq!(id(&older, Some("opus")), found("claude-opus-5-5"));
+        assert_eq!(id(&older, None), found("claude-opus-5-5"));
+        assert_eq!(
+            id(&older, Some("claude-opus-5-6")),
+            found("claude-opus-5-6")
+        );
+        assert_eq!(
+            order(&older),
+            ["Opus 5.5*", "Haiku 5.5*", "Opus 5.6", "Haiku 4.5", "Opus 5"]
+        );
+        let newer = |text: &str| {
+            let rule = ModelRule::read(Some(text), &older);
+            older.newer_than(&rule).map(|model| model.name.as_str())
+        };
+        assert_eq!(newer("claude-opus-5"), Some("Opus 5.5"));
+        assert_eq!(newer("claude-opus-5-5"), None);
+        assert_eq!(newer("claude-opus-5-6"), None);
+
+        let no_opus = limited(&["claude-haiku-5-5"]);
+        assert_eq!(
+            no_opus,
+            claude(),
+            "nothing takes the place of a whole family"
+        );
+        assert_eq!(claude().allowing(|_| true), claude());
+    }
+
+    #[test]
+    fn an_effort_a_model_lacks_falls_to_its_own() {
+        let mut offered = claude();
+        offered.models[0].default_effort = Some("medium".into());
+        let (opus, haiku) = (&offered.models[0], &offered.models[3]);
+        assert_eq!(opus.effort_for(Some("max")), Some("max"));
+        assert_eq!(opus.effort_for(Some("ultra")), Some("medium"));
+        assert_eq!(opus.effort_for(Some(ADAPTIVE)), Some(ADAPTIVE));
+        assert_eq!(opus.effort_for(None), Some("medium"));
+        assert_eq!(haiku.name, "Haiku 4.5");
+        assert_eq!(haiku.effort_for(Some("high")), None);
+        assert_eq!(haiku.effort_for(Some(ADAPTIVE)), None);
+        let exact = |model, effort| offered.exact(&runner(model, effort, &[])).unwrap();
+        assert_eq!(
+            exact(Some("opus"), Some("xhigh")).to_string(),
+            "Opus 5.6 · Extra high"
+        );
+        assert_eq!(exact(None, None).to_string(), "Opus 5.6 · Medium");
+        assert_eq!(
+            exact(Some("claude-haiku-4-5-20251001"), Some("high")).to_string(),
+            "Haiku 4.5"
+        );
+        assert_eq!(
+            exact(Some("claude-opus-9"), Some("ultra")).to_string(),
+            "Opus 9 · Ultra",
+            "a model no list has runs as its runner says"
+        );
+        offered.default_model = None;
+        assert_eq!(offered.exact(&runner(None, Some("high"), &[])), None);
+    }
+
+    /// An agent Yunta knows nothing about says which model a session runs and never its levels.
+    #[test]
+    fn an_effort_stays_on_a_model_whose_levels_nobody_says() {
+        let reported = ListedModel {
+            id: "my-model".into(),
+            ..ListedModel::default()
+        };
+        let offered = ProviderModels {
+            models: models(None, vec![reported]),
+            ..ProviderModels::default()
+        };
+        assert_eq!(offered.models[0].takes("thorough"), None);
+        let asks = runner(Some("my-model"), Some("thorough"), &[]);
+        assert_eq!(offered.exact(&asks).unwrap().effort, asks.effort);
+    }
+
+    /// The last pick that names a session wins, whether it came with the start or later.
+    #[test]
+    fn the_last_pick_that_names_a_session_is_its_model() {
+        let mut run = RunModels {
+            picks: vec![
+                picked(None, "reviewer", None, "claude-opus-5-1"),
+                picked(Some("review"), "reviewer", None, "claude-opus-5-2"),
+                picked(
+                    Some("review"),
+                    "reviewer",
+                    Some("review-2"),
+                    "claude-opus-5-3",
+                ),
+            ],
+            ..RunModels::default()
+        };
+        let model = |run: &RunModels, on: &str, role: &str, runner: &str| {
+            let picked = run.picked_for(&step(on), &seat(role, runner));
+            picked.map(|model| model.name.clone())
+        };
+        let opus = |version: &str| Some(format!("Opus {version}"));
+        assert_eq!(model(&run, "plan", "builder", "builder"), None);
+        assert_eq!(model(&run, "plan", "reviewer", "reviewer"), opus("5.1"));
+        assert_eq!(model(&run, "review", "review-1", "reviewer"), opus("5.2"));
+        assert_eq!(model(&run, "review", "review-2", "reviewer"), opus("5.3"));
+
+        run.picks
+            .push(picked(None, "reviewer", None, "claude-opus-5-4"));
+        assert_eq!(model(&run, "review", "review-2", "reviewer"), opus("5.4"));
+
+        run.rebind(&name("reviewer"), Some(exact("claude-opus-5-5")));
+        assert_eq!(model(&run, "review", "review-2", "reviewer"), None);
+        assert_eq!(run.runners[&name("reviewer")].name, "Opus 5.5");
+    }
+
+    /// A pick replaces the model of the runner the step asks for and never a fallback's, so the
+    /// run goes on with the fallback when the picked model cannot run.
+    #[test]
+    fn a_session_falls_from_its_pick_to_the_fallbacks_of_its_runner() {
+        let runners = BTreeMap::from([
+            (
+                name("builder"),
+                runner(Some("opus"), Some("high"), &["spare"]),
+            ),
+            (name("spare"), runner(None, None, &["last", "builder"])),
+            (name("last"), runner(Some("auto"), Some("low"), &[])),
+        ]);
+        let config = configured(runners);
+        let mut run = RunModels {
+            runners: BTreeMap::from([(name("spare"), exact("claude-haiku-5-5"))]),
+            picks: Vec::new(),
+        };
+        let builder = seat("builder", "builder");
+        let launches = |run: &RunModels| -> Vec<(String, Option<String>, Option<String>, bool)> {
+            run.candidates(&config, config.default_loads, &step("build"), &builder)
+                .into_iter()
+                .map(|each| {
+                    let runner = each.runner.as_str().to_owned();
+                    (runner, each.model, each.effort, each.picked)
+                })
+                .collect()
+        };
+        let row = |runner: &str, model: Option<&str>, effort: Option<&str>, picked| {
+            let owned = |text: Option<&str>| text.map(str::to_owned);
+            (runner.to_owned(), owned(model), owned(effort), picked)
+        };
+        let rest = [
+            row("spare", Some("claude-haiku-5-5"), None, false),
+            row("last", None, Some("low"), false),
+        ];
+        let first = row("builder", Some("opus"), Some("high"), false);
+        assert_eq!(launches(&run), [&[first], rest.as_slice()].concat());
+
+        run.picks
+            .push(picked(None, "builder", None, "claude-opus-5-5"));
+        let first = row("builder", Some("claude-opus-5-5"), None, true);
+        assert_eq!(launches(&run), [&[first], rest.as_slice()].concat());
+    }
+
+    /// The CLI said what it runs by default to a session that read the run's settings. One that
+    /// reads the person's can run another model, whose name nobody knows until it opens. What a
+    /// runner or a person names is the same in both.
+    #[test]
+    fn a_default_is_fixed_only_where_its_cli_said_it() {
+        let runners = BTreeMap::from([
+            (name("any"), runner(None, None, &["latest"])),
+            (name("latest"), runner(Some("opus"), None, &[])),
+        ]);
+        let config = configured(runners);
+        let fixed = ["any", "latest"].map(|of| (name(of), exact("claude-opus-5-6")));
+        let mut run = RunModels {
+            runners: BTreeMap::from(fixed),
+            picks: Vec::new(),
+        };
+        let models = |run: &RunModels, loads| -> Vec<Option<String>> {
+            let candidates = run.candidates(&config, loads, &step("build"), &seat("any", "any"));
+            candidates.into_iter().map(|each| each.model).collect()
+        };
+        let opus = || Some("claude-opus-5-6".to_owned());
+        assert_eq!(config.default_loads, LoadsPolicy::Run);
+        assert_eq!(models(&run, LoadsPolicy::Run), [opus(), opus()]);
+        assert_eq!(models(&run, LoadsPolicy::Person), [None, opus()]);
+
+        run.picks.push(picked(None, "any", None, "claude-opus-5-5"));
+        let first = models(&run, LoadsPolicy::Person).swap_remove(0);
+        assert_eq!(first.as_deref(), Some("claude-opus-5-5"));
+    }
+
+    #[test]
+    fn a_runner_nobody_defines_is_the_provider_of_its_name() {
+        let runners = BTreeMap::from([(name("builder"), runner(None, None, &["codex"]))]);
+        let config = configured(runners);
+        let run = RunModels::default();
+        let providers = |seats: &[Seat]| -> Vec<String> {
+            let build = step("build");
+            let candidates = run.candidates_of(&config, config.default_loads, &build, seats);
+            let said = |each: &Candidate| format!("{} on {}", each.runner, each.provider);
+            candidates.iter().map(said).collect()
+        };
+        let builder = seat("builder", "builder");
+        assert_eq!(
+            providers(std::slice::from_ref(&builder)),
+            ["builder on claude", "codex on codex"]
+        );
+        assert_eq!(
+            providers(&[seat("antigravity", "antigravity"), builder]),
+            [
+                "antigravity on antigravity",
+                "builder on claude",
+                "codex on codex"
+            ],
+            "the runner a resume names goes ahead of the step's own"
+        );
+    }
+}

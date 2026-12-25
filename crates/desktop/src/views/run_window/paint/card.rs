@@ -10,7 +10,7 @@ use yunta_protocol::thread::{ChangedFile, ThreadTask, ThreadTaskState};
 use yunta_protocol::views::FindingView;
 use yunta_render::run_window::{Action, QuestionControl, QuestionRow, ANSWER};
 
-use super::{chevron, severity};
+use super::{chevron, round_as_its_card, severity};
 use crate::run_window::Evidence;
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::components::Icon;
@@ -159,13 +159,15 @@ impl RunWindowView {
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        self.control(&row.key, does.role(), label, does, t, cx)
+        let pressed = self
+            .control(&row.key, does.role(), label, does, t, cx)
             .w_full()
             .px(t.scaled(14.))
             .py(t.scaled(9.))
             .border_t_1()
             .border_color(t.border_subtle())
-            .hover(|row| row.bg(t.control_highlight()))
+            .hover(|row| row.bg(t.control_highlight()));
+        round_as_its_card(pressed, row.frame, t)
     }
 
     pub(super) fn task(
@@ -483,7 +485,8 @@ impl RunWindowView {
         let told: Vec<_> = says.iter().map(|(line, _)| line.to_string()).collect();
         let does = Does::Act(Action::GoTo(decision.clone()));
         let label = format!("{ANSWER}: {question}");
-        self.control(&row.key, Role::Button, label, &does, t, cx)
+        let pressed = self.control(&row.key, Role::Button, label, &does, t, cx);
+        round_as_its_card(pressed, row.frame, t)
             .aria_description(told.join(" "))
             .w_full()
             .flex()

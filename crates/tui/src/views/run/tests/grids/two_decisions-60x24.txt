@@ -4,8 +4,8 @@
  ◆ check
 ──────────────────────────────────────────── 1 more above ──
 
- ◆ check · reviewer reviewer · opus                       ▾
- ◆ check · reviewer-alt reviewer-alt · sonnet             ▾
+ ◆ check · reviewer reviewer · Opus 5.6 · High            ▾
+ ◆ check · reviewer-alt reviewer-alt · Sonnet 5.6 · High  ▾
 
  Questions 0 of 1 answered
  Who reads this table?

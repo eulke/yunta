@@ -11,7 +11,7 @@ import {
   Outlet,
   RouterProvider,
 } from "@tanstack/react-router";
-import { act, render } from "@testing-library/react";
+import { render } from "@testing-library/react";
 import { vi } from "vitest";
 import { type ProjectChoice, ProjectChoicesContext } from "../../components/projectChoices";
 import { ActiveProjectProvider, useActiveProject } from "../../lib/project";
@@ -20,7 +20,7 @@ import { type InitializeResult, PROTOCOL_VERSION, type RunRequest } from "../../
 import { useInitialize } from "../../protocol/queries";
 import { SetupReturn } from "../work/SetupReturn";
 import { NewRunPage, type NewRunSearch } from "./NewRunPage";
-import { SCRIPT, scriptSummaries } from "./newRunScript";
+import { SCRIPT, scriptLists, scriptSummaries } from "./newRunScript";
 
 // The run's page has its own suites, and loading it here is time each test would wait.
 vi.mock("../runs/runPage", () => ({ MESSAGE_FIELD: "run-message", RunPage: () => null }));
@@ -62,6 +62,7 @@ export class DaemonStub {
     "workflow.list": () => ({ items: scriptSummaries() }),
     "project.get": () => SCRIPT.project,
     "run.list": () => ({ items: SCRIPT.recent_runs }),
+    "provider.models": () => scriptLists(),
     "project.init": ({ dry_run }) => ({
       project: SCRIPT.project.name,
       config_yaml: "version: 1\n",
@@ -149,28 +150,4 @@ export function renderApp(at = "/work", projects: readonly ProjectChoice[] = [])
     </QueryClientProvider>,
   );
   return { router, queries };
-}
-
-/** Turns of the event loop a step waits for: the screen's queries, renders and effects chain. */
-const SETTLE_TURNS = 12;
-
-export async function settle() {
-  for (let turn = 0; turn < SETTLE_TURNS; turn += 1) {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-  }
-}
-
-/** Shows the app on a screen `width` pixels wide, or on one no query matches when it names none. */
-export function onScreenOf(width: number) {
-  vi.stubGlobal("matchMedia", (query: string) => {
-    const [, below] = /width < (\d+)px/.exec(query) ?? [];
-    return {
-      matches: below !== undefined && width < Number(below),
-      media: query,
-      addEventListener: () => {},
-      removeEventListener: () => {},
-    };
-  });
 }

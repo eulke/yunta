@@ -5,7 +5,7 @@
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
       › Say in the guide when the wait stops growing
 
-      ‖ change builder · opus                                                                          ▾
+      ‖ change builder · Opus 5.6 · High                                                               ▾
       · You stopped the run
 
 
@@ -26,9 +26,9 @@
 
 
 
-
      ┌ ‖ This run is stopped. ──────────────────────────────────────────────────────────────────────────┐
+     │   The change step was using Opus 5.6.                                                            │
      │ What should change?                                                                              │
-     │ From a fresh base                                       [Start over]  [Change runner…]  [Resume] │
+     │ From a fresh base                                      [Start over]  Opus 5.6 · High ▾  [Resume] │
      └──────────────────────────────────────────────────────────────────────────────────────────────────┘
-  m Write  Tab Next  a Side chat  r Record  Esc Back  ? Keys
+  u Resume  o Model  m Write  Tab Next  a Side chat  r Record  Esc Back  ? Keys

@@ -638,6 +638,10 @@
                 "null"
               ]
             },
+            "models": {
+              "$ref": "#/$defs/RunModels",
+              "description": "The version each runner's model stood for when the run started, and the models the\nperson picked. `config` keeps the rules as they were written."
+            },
             "project": {
               "$ref": "#/$defs/ProjectId"
             },
@@ -863,6 +867,17 @@
               "const": "runner_rebound",
               "type": "string"
             },
+            "model": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ExactModel"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The version `config` stood for. Absent when no list said."
+            },
             "runner": {
               "$ref": "#/$defs/RunnerName"
             }
@@ -871,6 +886,28 @@
             "kind",
             "runner",
             "config"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A person picked a model for the sessions a started run has yet to open. Not a rebind: the\nrunner keeps its definition and its fallbacks.",
+          "properties": {
+            "asked": {
+              "$ref": "#/$defs/ModelPick",
+              "description": "What the person asked for, as the request wrote it: `opus`, where `pick` has the\nversion it stood for. An answer sent again is the same one when it asks for the same."
+            },
+            "kind": {
+              "const": "model_picked",
+              "type": "string"
+            },
+            "pick": {
+              "$ref": "#/$defs/PickedModel"
+            }
+          },
+          "required": [
+            "kind",
+            "pick",
+            "asked"
           ],
           "type": "object"
         },
@@ -1108,6 +1145,24 @@
         },
         {
           "properties": {
+            "cli": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/KnownCli"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The CLI it launched. Absent for an agent Yunta knows nothing about."
+            },
+            "effort": {
+              "description": "The effort the CLI was asked for (`None` when it chose).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "kind": {
               "const": "session_opened",
               "type": "string"
@@ -1119,6 +1174,13 @@
             "model": {
               "type": "string"
             },
+            "model_name": {
+              "description": "What people call the model, when the run fixed its version.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "node": {
               "$ref": "#/$defs/NodePath"
             },
@@ -1126,7 +1188,7 @@
               "$ref": "#/$defs/ProviderId"
             },
             "requested_model": {
-              "description": "Original model selector declared on the runner (`None` when automatic).",
+              "description": "The model the CLI was asked for (`None` when it chose).",
               "type": [
                 "string",
                 "null"
@@ -1393,6 +1455,17 @@
             "kind": {
               "const": "session_lost",
               "type": "string"
+            },
+            "refusal": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SessionFailureCause"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Why the provider's account refused the session, when that is what handed its work to\nthe next runner."
             },
             "session": {
               "$ref": "#/$defs/SessionId"
@@ -2909,6 +2982,45 @@
         }
       ]
     },
+    "ExactModel": {
+      "description": "One version of one model at one effort: what a run fixes for a session.",
+      "properties": {
+        "cli": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KnownCli"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The CLI that runs it, for its mark. Absent for an agent Yunta knows nothing about."
+        },
+        "effort": {
+          "description": "Absent when nobody asked for a level or the model takes none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "description": "What people call it: `Opus 5.6`.",
+          "type": "string"
+        },
+        "provider": {
+          "$ref": "#/$defs/ProviderId"
+        }
+      },
+      "required": [
+        "provider",
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
     "Failure": {
       "description": "Closed typed failure enum carried by `node_failed`. Never text-only.",
       "oneOf": [
@@ -3851,6 +3963,15 @@
       ],
       "type": "string"
     },
+    "KnownCli": {
+      "description": "Known built-in provider CLI identifier.",
+      "enum": [
+        "claude",
+        "codex",
+        "antigravity"
+      ],
+      "type": "string"
+    },
     "LaunchGateway": {
       "description": "Where a launch's model traffic went instead of the CLI's public hosts. Carries what a reader\nneeds to redact it for a remote caller without a config lookup.",
       "properties": {
@@ -4229,6 +4350,60 @@
           "type": "string"
         }
       ]
+    },
+    "ModelPick": {
+      "additionalProperties": false,
+      "description": "A model a person asks for in one run, as a request writes it. The most specific pick of a\nrequest wins: one reviewer of a step, a step and its runner, a step, a runner, every step.",
+      "properties": {
+        "effort": {
+          "description": "One of the levels the model lists, or `default` for the model's own. Absent for the level\nthe runner asks for when the model has it, else the model's own.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "description": "The ID its provider lists, as `claude-opus-5-6`, a family, as `opus`, for its newest\nversion, or `auto` for what the provider runs by default. The run keeps the version it is\nat that moment.",
+          "type": "string"
+        },
+        "provider": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The provider that runs it, by its ID. It can be left out when only one provider lists the\nmodel."
+        },
+        "runner": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunnerName"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The runner whose sessions it is for, as the workflow names it, or one reviewer of `step`\nby its role. Absent for every one."
+        },
+        "step": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodePath"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The step it is for, by its path: `fix`, or `fix/implement` inside a called workflow.\nAbsent for every step."
+        }
+      },
+      "required": [
+        "model"
+      ],
+      "type": "object"
     },
     "NetworkCeilingIssue": {
       "description": "What an organization's `network.ceiling` forbids a launch to reach. The policy is read at every\nlaunch, so a run that started under a wider ceiling meets a narrower one at its next launch,\nand the person repairs the step or the policy and retries.",
@@ -4662,6 +4837,45 @@
       ],
       "type": "object"
     },
+    "PickedModel": {
+      "description": "A [`ModelPick`] as a run keeps it: which runner it replaces, and the version it stood for when\nthe person made it. One pick of every step is one of these for each runner of the workflow,\nbecause each runner asks for its own effort.",
+      "properties": {
+        "model": {
+          "$ref": "#/$defs/ExactModel"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunnerName"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "One of the reviewers a step takes from the same runner. Absent for every one."
+        },
+        "runner": {
+          "$ref": "#/$defs/RunnerName",
+          "description": "The runner the workflow asks for."
+        },
+        "step": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodePath"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Absent for every step that asks for the runner."
+        }
+      },
+      "required": [
+        "runner",
+        "model"
+      ],
+      "type": "object"
+    },
     "PricingConfig": {
       "description": "Token-to-currency pricing configuration for organization spend ceiling accounting.",
       "properties": {
@@ -4756,7 +4970,7 @@
           "type": "object"
         },
         {
-          "description": "The organization policy's `providers.allow` leaves the provider out.",
+          "description": "The organization's policy leaves the provider out: `allowed` is the list that does, of\nproviders or of models.",
           "properties": {
             "allowed": {
               "items": {
@@ -5554,6 +5768,26 @@
       "description": "Unique ULID identifier of a workflow run.",
       "type": "string"
     },
+    "RunModels": {
+      "description": "The models of one run: what each runner's rule stood for when the run started, and what people\npicked instead.",
+      "properties": {
+        "picks": {
+          "description": "Oldest first. The last one that names a session is the one it runs with.",
+          "items": {
+            "$ref": "#/$defs/PickedModel"
+          },
+          "type": "array"
+        },
+        "runners": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ExactModel"
+          },
+          "description": "By runner, for a session that loads what the run's do by default. One whose rule no list\nresolved is absent, and launches as its rule is written.",
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
     "RunOutcome": {
       "description": "Terminal outcome of a finished run.",
       "enum": [
@@ -5667,10 +5901,11 @@
       "type": "object"
     },
     "RunnerConfig": {
-      "description": "Named runner mapping to a provider, optional model pin (`None` means provider automatic default),\noptional reasoning effort, and fallback chain.",
+      "description": "Who a step can run with: a provider, the rule for its model, how much effort it asks for, and\nwho takes over.",
       "properties": {
         "effort": {
           "default": null,
+          "description": "A level of the model it stands for, or `adaptive` for a model that adapts its own.",
           "type": [
             "string",
             "null"
@@ -5678,12 +5913,14 @@
         },
         "fallback": {
           "default": [],
+          "description": "The runners that take over in order when the account of this one is refused.",
           "items": {
             "$ref": "#/$defs/RunnerName"
           },
           "type": "array"
         },
         "model": {
+          "description": "Absent or `auto` for the CLI's own default, a family such as `opus` for its newest\nversion, or an ID such as `claude-opus-5-6` to stay on it.",
           "type": [
             "string",
             "null"

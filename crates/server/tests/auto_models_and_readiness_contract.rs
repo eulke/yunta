@@ -18,10 +18,11 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use yunta_domain::config::ConfigScope;
+use yunta_domain::config::{ConfigScope, HostConfig, KnownCli};
 use yunta_domain::event::{Actor, Surface};
-use yunta_domain::id::Timestamp;
+use yunta_domain::id::{ProviderId, Timestamp};
 use yunta_domain::merge_queue::MergeQueueItemState;
+use yunta_domain::model::{models, ListedModel, ProviderModels};
 use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::{
     load_effective_config, sanitize_config_layer_error, Clock, ConfigLayerLoadState, Engine,
@@ -32,8 +33,8 @@ use yunta_protocol::methods::{Method, Role};
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::views::{
     MigrationApplyResult, MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity,
-    ModelDiscoverySource, PreflightIssueKind, PreflightReport, ProjectInitView,
-    ProviderModelCatalogView, RemediationAction, WorkflowCheckView,
+    ModelListSource, PreflightIssueKind, PreflightReport, ProjectInitView, ProviderModelsView,
+    RemediationAction, WorkflowCheckView,
 };
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
 use yunta_providers::port::{
@@ -547,6 +548,21 @@ nodes:
         opens_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         (ProtocolTestProvider::auto_fulfill_factory())(kind)
     }));
+    // Claude Code listed its models and does not say which one it runs by default.
+    let cli = Some(KnownCli::Claude);
+    let opus = ListedModel {
+        id: "claude-opus-4-6".into(),
+        ..ListedModel::default()
+    };
+    engine.record_models(
+        &HostConfig::default(),
+        &ProviderId::parse("claude").unwrap(),
+        ProviderModels {
+            cli,
+            default_model: None,
+            models: models(cli, vec![opus]),
+        },
+    );
     let disp = Dispatcher::new(
         Arc::clone(&engine),
         tmp.path().join("yunta.sock"),
@@ -859,6 +875,7 @@ nodes:
                 option: yunta_domain::id::OptionId::parse("go").unwrap(),
                 text: None,
                 answers: Default::default(),
+                model: None,
                 expected_revision: None,
                 notes: Vec::new(),
                 delegated_actor: None,
@@ -1135,6 +1152,7 @@ async fn async_model_resolved_updates_run_view_and_receipt_and_parked_resume_mat
                     option: yunta_domain::id::OptionId::parse("answer").unwrap(),
                     text: None,
                     answers,
+                    model: None,
                     expected_revision: None,
                     notes: Vec::new(),
                     delegated_actor: None,
@@ -1246,16 +1264,11 @@ runners:
     let statuses = engine.provider_statuses_for(&shadow);
     let custom = statuses.iter().find(|p| p.id == "claude").unwrap();
     assert_eq!(custom.binary, "agent");
-    assert!(matches!(
-        custom.runner_models["custom"],
-        yunta_domain::config::ModelSelection::ExplicitPin { .. }
-    ));
+    // An agent the profile names has no families: its `haiku` is one model.
+    assert_eq!(custom.runner_models["custom"].label, "haiku");
     let team = statuses.iter().find(|p| p.id == "team").unwrap();
     assert_eq!(team.binary, "wrapper");
-    assert!(matches!(
-        team.runner_models["fast"],
-        yunta_domain::config::ModelSelection::FamilyAlias { .. }
-    ));
+    assert_eq!(team.runner_models["fast"].label, "Latest Haiku");
     assert_eq!(custom.hosts, ["api.example.com"]);
     assert!(team.hosts.iter().any(|h| h == "api.example.com"));
     assert_eq!(
@@ -1329,37 +1342,50 @@ runners:
         Some("remote_person_config_forbidden")
     );
 
-    // 2. Remote `Viewer` calling `provider.models` returns truthful cached/passive views without spawning!
-    let viewer_models: Vec<ProviderModelCatalogView> = serde_json::from_value(
+    // 2. A remote `Viewer` reads what there is: nothing yet, each provider with why.
+    let viewer_models: Vec<ProviderModelsView> = serde_json::from_value(
         call_rpc(&disp, &remote_viewer(), "provider.models", json!({}))
             .await
             .unwrap(),
     )
     .unwrap();
-    let claude_cat = viewer_models
+    let read: Vec<_> = viewer_models
         .iter()
-        .find(|c| c.provider == "claude")
-        .expect("claude catalog");
-    assert_eq!(claude_cat.source, ModelDiscoverySource::RollingAliases);
-    assert!(claude_cat.supports_auto);
-    assert_eq!(claude_cat.models, vec!["sonnet", "opus", "haiku"]);
-
-    let codex_cat = viewer_models
-        .iter()
-        .find(|c| c.provider == "codex")
-        .expect("codex catalog");
+        .map(|view| {
+            (
+                view.provider_name.as_str(),
+                view.source,
+                view.note.as_deref(),
+            )
+        })
+        .collect();
+    let unavailable = ModelListSource::Unavailable;
+    let once = |name: &str| {
+        format!("The models of {name} are listed once someone looks for them on the machine that runs Yunta.")
+    };
     assert_eq!(
-        codex_cat.source,
-        ModelDiscoverySource::Unavailable,
-        "remote Viewer must not spawn live Codex probe on cold cache"
+        read,
+        [
+            (
+                "Claude Code",
+                unavailable,
+                Some(once("Claude Code").as_str())
+            ),
+            ("Codex", unavailable, Some(once("Codex").as_str())),
+            (
+                "Antigravity",
+                unavailable,
+                Some(once("Antigravity").as_str())
+            ),
+            (
+                "local",
+                unavailable,
+                Some(
+                    "local does not list its models, so they appear here as its sessions run them."
+                )
+            ),
+        ]
     );
-
-    let agy_cat = viewer_models
-        .iter()
-        .find(|c| c.provider == "antigravity")
-        .expect("antigravity catalog");
-    assert_eq!(agy_cat.source, ModelDiscoverySource::Unavailable);
-    assert!(agy_cat.supports_auto);
 
     // 3. `migration.plan` surfaces both project & person locally, hides person remotely!
     let local_plan: MigrationPlanView = serde_json::from_value(
@@ -1397,7 +1423,7 @@ runners:
             .find(|p| p["id"] == "local")
             .unwrap();
         assert_eq!(
-            custom["runner_models"]["specialist"]["model"],
+            custom["runner_models"]["specialist"]["rule"]["id"],
             "custom-fixed"
         );
         assert_eq!(custom["binary"], "agent");
@@ -1748,141 +1774,109 @@ runners:
         .any(|i| matches!(&i.kind, PreflightIssueKind::MissingRunners { runners } if runners == &vec!["builder".to_string()])));
 }
 
+/// The CLIs of the server's machine start for its own people and for an administrator of the whole
+/// server. Everyone else reads the lists there are, whatever they ask for, and callers at once
+/// share one question.
 #[cfg(unix)]
 #[tokio::test]
-async fn provider_models_restricts_live_probes_to_local_or_admin_and_coalesces_concurrent_calls() {
-    use std::os::unix::fs::PermissionsExt as _;
+async fn provider_models_asks_the_clis_only_for_who_may_and_once_for_callers_at_once() {
+    use yunta_domain::config::KnownCli;
+    use yunta_testkit::models::{plant_cli, starts, DoubleModel};
 
     let tmp = TempDir::new().unwrap();
-    let repo = init_empty_git_repo(&tmp, "disc-rbac");
-    let person = tmp.path().join("person");
-    let data = tmp.path().join("data");
+    let repo = init_empty_git_repo(&tmp, "lists");
     std::fs::create_dir_all(repo.join(".yunta")).unwrap();
-    std::fs::create_dir_all(&person).unwrap();
     std::fs::write(repo.join(".yunta/config.yaml"), "version: 1\n").unwrap();
-
-    // Install a real executable `codex` spy that logs every spawn and answers `initialize` + `model/list`.
-    let spy_bin = tmp.path().join("spy-bin");
-    std::fs::create_dir_all(&spy_bin).unwrap();
-    let spawn_log = tmp.path().join("codex-spawns.log");
-    let spy_codex = spy_bin.join("codex");
-    let script = format!(
-        r#"#!/bin/sh
-printf 'spawn\n' >> '{}'
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '{{"jsonrpc":"2.0","id":1,"result":{{"serverInfo":{{"name":"spy"}}}}}}\n'
-      ;;
-    *'"method":"model/list"'*)
-      printf '{{"jsonrpc":"2.0","id":2,"result":{{"data":[{{"id":"gpt-spy-auto","isDefault":true}}],"defaultModel":"gpt-spy-auto"}}}}\n'
-      exit 0
-      ;;
-  esac
-done
-"#,
-        spawn_log.display()
-    );
-    std::fs::write(&spy_codex, script).unwrap();
-    std::fs::set_permissions(&spy_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let forge = Arc::new(InMemoryForge::new());
+    let host_paths = yunta_testkit::host::host_paths(tmp.path().join("home"));
+    let bin = host_paths.home.join(".local/bin");
+    let astra = DoubleModel::new("gpt-6.3-astra", "GPT 6.3 Astra", &["low", "high"]);
+    let sol = DoubleModel::new("gpt-6.1-sol", "GPT 6.1 Sol", &["low"]);
+    let codex = plant_cli(&bin, KnownCli::Codex, &[astra, sol.by_default(Some("low"))]);
+    let claude = plant_cli(&bin, KnownCli::Claude, &[]);
     let engine = Arc::new(
         Engine::open(
             repo,
-            person,
-            data,
-            forge,
+            tmp.path().join("person"),
+            tmp.path().join("data"),
+            Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
-            yunta_sandbox::host_paths::HostPaths {
-                path_var: format!("{}:/usr/bin:/bin", spy_bin.display()),
-                ..yunta_testkit::host::host_paths(tmp.path().join("home"))
-            },
+            host_paths,
         )
         .unwrap(),
     );
-    let disp = Arc::new(
-        Dispatcher::new(engine, tmp.path().join("yunta.sock"), "local-admin".into()).unwrap(),
-    );
-
-    // 1. Remote Viewer, Remote Runner, AND project-scoped Remote Admin NEVER spawn the host codex binary.
-    let scoped_admin =
-        AuthContext::remote_principal("scoped-admin".into(), Role::Admin, Some("default".into()));
-    for (role_label, caller) in [
-        ("viewer", remote_viewer()),
-        ("runner", remote_runner()),
-        ("scoped-admin", scoped_admin),
-    ] {
-        let cats: Vec<ProviderModelCatalogView> = serde_json::from_value(
-            call_rpc(&disp, &caller, "provider.models", json!({}))
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        let codex = cats
-            .iter()
-            .find(|c| c.provider == "codex")
-            .expect("codex catalog");
-        assert_eq!(
-            codex.source,
-            ModelDiscoverySource::Unavailable,
-            "remote {role_label} must not trigger live probe on cold cache"
-        );
-        assert!(
-            !spawn_log.exists(),
-            "remote {role_label} must produce ZERO codex subprocess spawns"
-        );
-    }
-
-    // 2. Four concurrent remote Admin calls coalesce into ONE single live probe!
-    let admin = remote_admin();
-    let (r1, r2, r3, r4) = tokio::join!(
-        call_rpc(&disp, &admin, "provider.models", json!({})),
-        call_rpc(&disp, &admin, "provider.models", json!({})),
-        call_rpc(&disp, &admin, "provider.models", json!({})),
-        call_rpc(&disp, &admin, "provider.models", json!({})),
-    );
-    for res in [r1, r2, r3, r4] {
-        let cats: Vec<ProviderModelCatalogView> = serde_json::from_value(res.unwrap()).unwrap();
-        let codex = cats
-            .iter()
-            .find(|c| c.provider == "codex")
-            .expect("codex catalog");
-        assert_eq!(codex.source, ModelDiscoverySource::Live);
-        assert_eq!(codex.default_model.as_deref(), Some("gpt-spy-auto"));
-    }
-    let spawn_count = std::fs::read_to_string(&spawn_log)
-        .expect("admin probe must have spawned spy codex")
-        .lines()
-        .count();
-    assert_eq!(
-        spawn_count, 1,
-        "concurrent admin provider.models calls must share exactly one probe, got {spawn_count}"
-    );
-
-    // 3. Subsequent remote Viewer call receives the warm cached Live catalog with ZERO extra spawns.
-    let warm_viewer: Vec<ProviderModelCatalogView> = serde_json::from_value(
-        call_rpc(&disp, &remote_viewer(), "provider.models", json!({}))
-            .await
-            .unwrap(),
+    let disp = Dispatcher::new(
+        Arc::clone(&engine),
+        tmp.path().join("yunta.sock"),
+        "local-admin".into(),
     )
     .unwrap();
-    let codex_warm = warm_viewer
-        .iter()
-        .find(|c| c.provider == "codex")
-        .expect("codex catalog");
-    assert_eq!(codex_warm.source, ModelDiscoverySource::Live);
-    assert_eq!(
-        std::fs::read_to_string(&spawn_log).unwrap().lines().count(),
-        1
+    let read = |auth: AuthContext, params: Value| {
+        let disp = &disp;
+        async move {
+            let views = call_rpc(disp, &auth, "provider.models", params).await;
+            serde_json::from_value::<Vec<ProviderModelsView>>(views.unwrap()).unwrap()
+        }
+    };
+
+    let scoped_admin =
+        AuthContext::remote_principal("scoped-admin".into(), Role::Admin, Some("default".into()));
+    for caller in [remote_viewer(), remote_runner(), scoped_admin] {
+        for refresh in ["never", "when_old", "now"] {
+            let views = read(caller.clone(), json!({ "refresh": refresh })).await;
+            assert_eq!(views[1].source, ModelListSource::Unavailable);
+        }
+    }
+    assert_eq!((starts(&codex), starts(&claude)), (0, 0));
+
+    // A list with no `refresh` asks for the ones that are missing.
+    let (one, two, three) = tokio::join!(
+        read(remote_admin(), json!({})),
+        read(remote_admin(), Value::Null),
+        read(remote_admin(), json!({ "refresh": "now" })),
     );
+    for views in [&one, &two, &three] {
+        let order: Vec<_> = views.iter().map(|view| view.provider.as_str()).collect();
+        assert_eq!(order, ["claude", "codex", "antigravity"]);
+        let codex = &views[1];
+        assert_eq!(codex.source, ModelListSource::Live);
+        assert_eq!(codex.default_model.as_deref(), Some("gpt-6.1-sol"));
+        assert_eq!(codex.checked_at, Some(Timestamp::example()));
+        let names: Vec<_> = codex
+            .models
+            .iter()
+            .map(|model| model.name.as_str())
+            .collect();
+        assert_eq!(names, ["GPT 6.3 Astra", "GPT 6.1 Sol"]);
+        assert_eq!(
+            views[0].note.as_deref(),
+            Some("Claude Code listed no models: check that it is signed in, then look for new models.")
+        );
+    }
+    assert_eq!((starts(&codex), starts(&claude)), (1, 1));
+
+    // The organization's rule marks the models it refuses, and hides none.
+    engine.set_active_policy(Some(OrgPolicy {
+        models_allow: vec!["gpt-6.3-astra".to_string()],
+        ..OrgPolicy::default()
+    }));
+    let viewed = read(remote_viewer(), json!({})).await;
+    assert_eq!(viewed[1].models, one[1].models);
+    assert_eq!(viewed[1].refused, ["gpt-6.1-sol"]);
+    engine.set_active_policy(None);
+
+    read(remote_admin(), json!({ "refresh": "when_old" })).await;
+    read(remote_admin(), json!({ "refresh": "never" })).await;
+    assert_eq!(starts(&codex), 1, "the list is from a moment ago");
+    read(remote_admin(), json!({ "refresh": "now" })).await;
+    assert_eq!(starts(&codex), 2, "an administrator looked for new models");
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn remote_viewer_four_method_matrix_leaks_zero_host_paths_person_items_or_spawns() {
-    use std::os::unix::fs::PermissionsExt as _;
+    use yunta_domain::config::KnownCli;
+    use yunta_testkit::models::{plant_cli, starts};
 
     let tmp = TempDir::new().unwrap();
     let sentinel = "secret-host-mount-7741";
@@ -1916,20 +1910,10 @@ async fn remote_viewer_four_method_matrix_leaks_zero_host_paths_person_items_or_
         assert!(st.success());
     }
 
-    // Install spy executables for every built-in CLI provider; none may be spawned by remote Viewer!
-    let spawn_log = base.join("provider-spawns.log");
-    for bin_name in ["codex", "claude", "agy"] {
-        let bin_path = spy_bin.join(bin_name);
-        std::fs::write(
-            &bin_path,
-            format!(
-                "#!/bin/sh\nprintf '{bin_name}\\n' >> '{}'\nexit 0\n",
-                spawn_log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    // Every built-in CLI counts its starts; none may be spawned by remote Viewer!
+    let clis = KnownCli::ALL.iter();
+    let planted: Vec<_> = clis.map(|cli| plant_cli(&spy_bin, *cli, &[])).collect();
+    let spawned = || planted.iter().map(|path| starts(path)).collect::<Vec<_>>();
 
     let forge = Arc::new(InMemoryForge::new());
     let engine = Arc::new(
@@ -2055,8 +2039,9 @@ async fn remote_viewer_four_method_matrix_leaks_zero_host_paths_person_items_or_
         }
     }
 
-    assert!(
-        !spawn_log.exists(),
+    assert_eq!(
+        spawned(),
+        vec![0; planted.len()],
         "remote Viewer calls across all 4 methods must trigger ZERO host subprocess spawns"
     );
 
@@ -2065,26 +2050,22 @@ async fn remote_viewer_four_method_matrix_leaks_zero_host_paths_person_items_or_
     let broken_models = call_rpc(&disp, &local_admin(), "provider.models", json!({}))
         .await
         .unwrap();
-    assert!(
-        !spawn_log.exists(),
+    assert_eq!(
+        spawned(),
+        vec![0; planted.len()],
         "a broken layer must stop discovery before any spawn"
     );
     let broken_raw = serde_json::to_string(&broken_models).unwrap();
     assert!(broken_raw.contains("is invalid"), "{broken_raw}");
 
-    // Positive control: with valid layers a local Admin `provider.models` call DOES spawn the
-    // spy codex binary, proving the zero-spawn check above is non-vacuous.
+    // Positive control: with valid layers a local Admin `provider.models` call DOES spawn each
+    // CLI, proving the zero-spawn check above is non-vacuous.
     std::fs::write(repo.join(".yunta/config.yaml"), passes[0].1).unwrap();
     std::fs::write(person.join("config.yaml"), passes[0].2).unwrap();
     let _local_models = call_rpc(&disp, &local_admin(), "provider.models", json!({}))
         .await
         .unwrap();
-    let logged = std::fs::read_to_string(&spawn_log)
-        .expect("local Admin provider.models must invoke the spy codex binary");
-    assert!(
-        logged.lines().any(|l| l.trim() == "codex"),
-        "expected positive-control codex spawn entry in spy log, got: {logged:?}"
-    );
+    assert_eq!(spawned(), vec![1; planted.len()]);
 }
 
 #[tokio::test]

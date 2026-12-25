@@ -227,13 +227,7 @@ impl SessionControl for AcpControl {
                                 response_text: text,
                             })
                             .await;
-                        if matches!(
-                            cause,
-                            SessionFailureCause::QuotaExhausted { .. }
-                                | SessionFailureCause::Limit { .. }
-                                | SessionFailureCause::RefusedAuthentication { .. }
-                        ) && !terminal_arc.swap(true, Ordering::SeqCst)
-                        {
+                        if cause.is_refusal() && !terminal_arc.swap(true, Ordering::SeqCst) {
                             // best-effort: emit terminal failure cause at most once.
                             let _ = events_tx
                                 .send(SessionEvent::Ended(SessionEnd::Failed(cause)))
@@ -610,6 +604,8 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
         session_id: String,
         resolved_model: Option<String>,
         observed_models: Vec<String>,
+        /// Why the agent does not run the model asked for.
+        refused: Option<String>,
         supports_resume: bool,
         supports_system_prompt: bool,
         combined_system_prompt: String,
@@ -663,6 +659,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
         let mut resolved_model: Option<String> = None;
         let mut observed_models: Vec<String> = Vec::new();
         let mut thought_level_config_id: Option<String> = None;
+        let mut model_config_id: Option<String> = None;
 
         let session_id = if let Some(handle) = &spec.resume_handle {
             if !supports_resume {
@@ -686,6 +683,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
                     opts,
                     &mut resolved_model,
                     &mut observed_models,
+                    &mut model_config_id,
                     &mut thought_level_config_id,
                 );
             }
@@ -711,24 +709,25 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
                     opts,
                     &mut resolved_model,
                     &mut observed_models,
+                    &mut model_config_id,
                     &mut thought_level_config_id,
                 );
             }
             new_resp.session_id.0.to_string()
         };
 
-        // If the ACP agent exposes `session/set_model`, apply runner model as a session option too.
-        if let Some(model) = &spec.model {
-            if let Ok(msg) = acp::UntypedMessage::new(
-                "session/set_model",
-                json!({ "sessionId": session_id, "modelId": model }),
-            ) {
-                // best-effort: apply optional model override on ACP agents supporting `session/set_model`.
-                if let Ok(Ok(_)) =
-                    tokio::time::timeout(timeout, cx.send_request(msg).block_task()).await
-                {
-                    resolved_model = Some(model.clone());
+        let mut refused = None;
+        if let Some(model) = spec.model.as_ref() {
+            let config_id = model_config_id.as_deref();
+            match set_acp_model(&cx, &session_id, model, config_id, timeout).await {
+                Ok(()) => resolved_model = Some(model.clone()),
+                Err(_) if resolved_model.as_ref() == Some(model) => {}
+                // An agent that lists its models would go on with another one. One that lists
+                // none can take its model from its own command, and nothing says it does not.
+                Err(why) if !observed_models.is_empty() => {
+                    refused = Some(format!("the agent does not run `{model}`: {why}"));
                 }
+                Err(_) => {}
             }
         }
 
@@ -751,6 +750,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
             session_id,
             resolved_model,
             observed_models,
+            refused,
             supports_resume,
             supports_system_prompt,
             combined_system_prompt,
@@ -762,6 +762,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
         session_id,
         resolved_model,
         observed_models,
+        refused,
         supports_resume,
         supports_system_prompt,
         combined_system_prompt,
@@ -775,6 +776,17 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
 
     if let Ok(mut guard) = session_id_arc.lock() {
         *guard = Some(session_id);
+    }
+
+    // The session opened and ends here, as one whose first turn is refused does for the other
+    // CLIs, so whoever reads its events learns which model was refused the same way.
+    if let Some(message) = refused {
+        terminal_emitted_arc.store(true, Ordering::SeqCst);
+        let message = spec.redactor.redact(&message);
+        let end = SessionEnd::Failed(SessionFailureCause::RefusedModel { message });
+        // best-effort: the receiver is handed back below, so it is still open.
+        let _ = tx.send(SessionEvent::Ended(end)).await;
+        cleanup_failed_acp(&closed_arc, &shutdown_tx_arc, &writer, &killer).await;
     }
 
     // Arm the resource/idle watchdog only after startup handshake finishes so
@@ -839,6 +851,34 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
             native_skills: materialized.root_dir.is_some(),
         },
     })
+}
+
+/// Asks the agent to run `model`: by `session/set_model`, or by `config_id`, the model option it
+/// offers, when it does not know that method. `Err` is why it does not, in its words.
+async fn set_acp_model(
+    cx: &ConnectionTo<acp::Agent>,
+    session_id: &str,
+    model: &str,
+    config_id: Option<&str>,
+    timeout: Duration,
+) -> Result<(), String> {
+    let ask = |method: &'static str, params: Value| async move {
+        let request = acp::UntypedMessage::new(method, params)?;
+        let answer = tokio::time::timeout(timeout, cx.send_request(request).block_task());
+        let answer = answer.await.unwrap_or_else(|_| {
+            let words = format!("`{method}` got no answer");
+            Err(acp::Error::new(acp::ErrorCode::INTERNAL_ERROR, words))
+        });
+        answer.map(drop)
+    };
+    let params = json!({ "sessionId": session_id, "modelId": model });
+    let mut set = ask("session/set_model", params).await;
+    let unknown = matches!(&set, Err(err) if err.code == acp::ErrorCode::METHOD_NOT_FOUND);
+    if let Some(config_id) = config_id.filter(|_| unknown) {
+        let params = json!({ "sessionId": session_id, "configId": config_id, "value": model });
+        set = ask("session/set_config_option", params).await;
+    }
+    set.map_err(|err| err.message)
 }
 
 async fn cleanup_failed_acp(
@@ -1442,12 +1482,14 @@ fn extract_acp_config_options(
     options: &[acp_schema::SessionConfigOption],
     resolved_model: &mut Option<String>,
     observed_models: &mut Vec<String>,
+    model_config_id: &mut Option<String>,
     thought_level_config_id: &mut Option<String>,
 ) {
     for opt in options {
         match opt.category {
             Some(acp_schema::SessionConfigOptionCategory::Model) => {
                 if let acp_schema::SessionConfigKind::Select(ref sel) = opt.kind {
+                    *model_config_id = Some(opt.id.0.to_string());
                     let current = sel.current_value.0.trim();
                     if !current.is_empty() {
                         *resolved_model = Some(current.to_string());

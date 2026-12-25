@@ -1,13 +1,16 @@
 //! CLI and TUI choices for one field. Named entries use the draft catalog, even
-//! when it is empty. Model discovery supplies suggestions, never a closed list.
+//! when it is empty. The lists of the providers supply suggestions, never a closed list.
+//! The terminal gives a runner its own table instead, so its keys are here for the CLI.
 
 use std::collections::BTreeMap;
 
 use serde_json::Value;
-use yunta_domain::config::KnownCli;
-use yunta_domain::id::{ByteSize, DurationSpec};
-use yunta_domain::settings::{ConfigField, ConfigForm, ConfigQuantity};
-use yunta_protocol::views::ProviderModelCatalogView;
+use yunta_domain::config::{provider_name, KnownCli};
+use yunta_domain::id::{ByteSize, DurationSpec, ProviderId};
+use yunta_domain::model::{ExactModel, Model, ModelRule, ProviderModels};
+use yunta_domain::settings::{ConfigField, ConfigForm, ConfigQuantity, ConfigRunnerChoice};
+use yunta_protocol::views::{ProviderModelsView, RunnerModelView};
+use yunta_render::views::runner_model_words;
 
 #[derive(Default)]
 pub struct Choices {
@@ -32,14 +35,50 @@ impl Choices {
     }
 }
 
+/// A runner that follows the family of `newest`, the model that rule runs.
+fn follows_latest(list: &ProviderModelsView, newest: &Model) -> RunnerModelView {
+    let rule = ModelRule::Latest {
+        family: newest.family.clone(),
+    };
+    RunnerModelView {
+        label: rule.label(&list.provider_name),
+        rule,
+        today: Some(ExactModel {
+            provider: list.provider.clone(),
+            cli: list.cli,
+            id: newest.id.clone(),
+            name: newest.name.clone(),
+            effort: newest.default_effort.clone(),
+        }),
+        newer: None,
+        from_starter: false,
+    }
+}
+
 pub fn local_value<'a>(form: &'a ConfigForm, path: &[String]) -> Option<&'a Value> {
     path.iter().try_fold(&form.values, |v, k| v.get(k))
+}
+
+/// What the runner writes about its model, in the words every screen uses: `Latest Opus`.
+fn runner_rule(runner: &ConfigRunnerChoice, form: &ConfigForm) -> String {
+    let catalog = form.catalog.as_ref();
+    let provider = catalog.and_then(|catalog| catalog.provider(&runner.provider));
+    let cli = provider.and_then(|provider| KnownCli::lookup(provider.cli.as_deref()?));
+    let unlisted = ProviderModels {
+        cli,
+        ..ProviderModels::default()
+    };
+    let provider = match runner.provider.parse::<ProviderId>() {
+        Ok(id) => provider_name(&id, cli),
+        Err(_) => runner.provider.clone(),
+    };
+    ModelRule::read(runner.model.as_deref(), &unlisted).label(&provider)
 }
 
 pub fn field_choices(
     form: &ConfigForm,
     path: &[String],
-    models: &[ProviderModelCatalogView],
+    models: &[ProviderModelsView],
 ) -> Option<Choices> {
     let mut choices = Choices::default();
     let catalog = form.catalog.as_ref();
@@ -49,8 +88,9 @@ pub fn field_choices(
             let id = runner
                 .map(|r| r.provider.as_str())
                 .or_else(|| form.values.get(group)?.get(name)?.get("provider")?.as_str());
-            let provider =
-                catalog.and_then(|c| c.providers.iter().find(|p| Some(p.id.as_str()) == id));
+            let provider = catalog
+                .zip(id)
+                .and_then(|(catalog, id)| catalog.provider(id));
             match key.as_str() {
                 "provider" | "fallback" => {
                     let fallback = key == "fallback";
@@ -58,14 +98,7 @@ pub fn field_choices(
                         if fallback {
                             for runner in &catalog.runners {
                                 if runner.name != *name {
-                                    choices.add(
-                                        &runner.name,
-                                        format!(
-                                            "{} · {}",
-                                            runner.provider,
-                                            runner.model.as_deref().unwrap_or("Automatic")
-                                        ),
-                                    );
+                                    choices.add(&runner.name, runner_rule(runner, form));
                                 }
                             }
                         }
@@ -104,26 +137,32 @@ pub fn field_choices(
                     .into();
                 }
                 "model" => {
-                    let cli = if catalog.is_some() {
-                        provider.and_then(|p| p.cli.as_deref())
-                    } else {
-                        id.and_then(|id| {
-                            match form.values.get("providers").and_then(|p| p.get(id)) {
-                                Some(profile) => profile.get("cli").and_then(Value::as_str),
-                                None => KnownCli::lookup(id).map(|cli| cli.profile().id),
+                    let mut lists = models.iter();
+                    if let Some(list) = lists.find(|list| id.is_some_and(|id| list.answers_to(id)))
+                    {
+                        let as_allowed = |model: &Model, words: String| {
+                            if list.refused.contains(&model.id) {
+                                format!("{words} (not allowed)")
+                            } else {
+                                words
                             }
-                        })
-                    };
-                    choices.add("auto", String::new());
-                    if let Some(found) = models.iter().find(|m| Some(m.provider.as_str()) == cli) {
-                        for model in &found.models {
-                            choices.add(model, String::new());
+                        };
+                        // An agent Yunta knows nothing about names no families.
+                        let newest = list.models.iter().filter(|model| {
+                            list.cli.is_some() && model.latest && model.version.is_some()
+                        });
+                        for model in newest {
+                            let follows = runner_model_words(&follows_latest(list, model));
+                            choices.add(&model.family.id, as_allowed(model, follows));
+                        }
+                        for model in &list.models {
+                            choices.add(&model.id, as_allowed(model, model.name.clone()));
                         }
                     }
-                    choices.hint = if choices.values.len() > 1 {
-                        "Choose a model or type a custom ID."
+                    choices.hint = if choices.values.is_empty() {
+                        "No list of its models. Enter an ID, or unset it for the provider's default."
                     } else {
-                        "No suggestions. Use Automatic or type a custom ID."
+                        "A family moves to its new versions by itself, an ID stays. Unset it for the provider's default."
                     }
                     .into();
                 }
@@ -132,12 +171,13 @@ pub fn field_choices(
                         choices.values.clone_from(&p.efforts);
                         choices.closed = true;
                         let cli = p.cli.as_deref().unwrap_or_default();
+                        let name = KnownCli::from_id(cli).map_or(cli, |cli| cli.profile().name);
                         choices.hint = if p.id == cli {
                             format!(
-                                "Reasoning levels for {cli}. Unset to use the provider default."
+                                "Reasoning levels for {name}. Unset to use the provider default."
                             )
                         } else {
-                            format!("{} uses {cli}. Unset to use the provider default.", p.id)
+                            format!("{} uses {name}. Unset to use the provider default.", p.id)
                         };
                     } else {
                         choices.hint = if provider.is_some() {
@@ -241,11 +281,6 @@ pub fn readable(field: &ConfigField, value: &str) -> String {
                 }
             }
         }
-    }
-    if matches!(field.path.as_slice(),[g,_,k] if g=="runners" && k=="model")
-        && value.eq_ignore_ascii_case("auto")
-    {
-        return "Automatic".into();
     }
     if field.path == ["adoption", "level"] {
         return match value {

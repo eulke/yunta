@@ -3,12 +3,13 @@
 //! Each view uses the connected actor’s permissions and operational state.
 
 mod initiatives;
+mod provider_models;
 mod settings;
 mod work_items;
 mod workspace_admin;
 mod workspaces;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -26,14 +27,15 @@ use yunta_domain::metrics::{
 };
 use yunta_protocol::methods::{Method, ProbeRowTone, ProbeStepState, ProviderProbeResult};
 use yunta_protocol::views::{
-    DaemonNoticeTone, DaemonStatusView, ExpectedRevision, MigrationSeverity, ModelDiscoverySource,
-    PendingMigrationView, ProviderModelCatalogView,
+    DaemonNoticeTone, DaemonStatusView, ExpectedRevision, MigrationSeverity, PendingMigrationView,
 };
+use yunta_render::model_picker::LOOK_FOR_NEW_MODELS;
 
 use crate::connection::DaemonConnection;
 use crate::run_window::RunAsk;
 use crate::syntax::{build_unified_diff, highlight_lines_for_language, DiffLineKind, LanguageId};
 use crate::theme::{mono_font_family, DesktopTheme};
+use crate::views::components::{agent_mark, heading};
 use crate::views::migration_confirmation::MigrationConfirmationSheet;
 use crate::views::project_setup;
 use crate::views::text_input::{TextInput, TextInputEvent};
@@ -86,6 +88,7 @@ pub struct FactoryWorkspaceView {
     knowledge_search_input: Entity<TextInput>,
     settings_input: Entity<TextInput>,
     settings: settings::Panel,
+    runners: Entity<settings::RunnersView>,
     last_settings_project: Option<String>,
     work_workflow_input: Entity<TextInput>,
     work_request_input: Entity<TextInput>,
@@ -121,9 +124,16 @@ impl FactoryWorkspaceView {
     pub fn new(
         store: Entity<DesktopStore>,
         connection: Entity<DaemonConnection>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let theme = store.read(cx).theme;
+        let runners =
+            cx.new(|cx| settings::RunnersView::new(store.clone(), connection.clone(), window, cx));
+        cx.subscribe(&runners, |this, _, edits, cx| this.edit_runners(edits, cx))
+            .detach();
+        // Whether the draft can be saved depends on the runner being added.
+        cx.observe(&runners, |_, _, cx| cx.notify()).detach();
         let catalog_search = cx.new(|cx| TextInput::new("Find a workflow", false, theme, cx));
         let workflow_name = cx.new(|cx| TextInput::new("Workflow name", false, theme, cx));
         cx.subscribe(&catalog_search, |this, _, event, cx| {
@@ -251,6 +261,7 @@ impl FactoryWorkspaceView {
                 this.disarm_destructive();
                 this.last_settings_yaml.clear();
                 this.settings = settings::Panel::new(theme, cx);
+                this.runners.update(cx, |runners, cx| runners.forget(cx));
                 this.last_settings_project = None;
                 this.last_work_workflow.clear();
                 this.last_work_request.clear();
@@ -294,6 +305,7 @@ impl FactoryWorkspaceView {
             knowledge_search_input,
             settings_input,
             settings: settings::Panel::new(theme, cx),
+            runners,
             last_settings_project: None,
             work_workflow_input,
             work_request_input,
@@ -2136,14 +2148,14 @@ impl FactoryWorkspaceView {
                             cx,
                         ));
                     }
+                    let has_changes = self.runners.read(cx).can_save(ed.is_dirty(), cx);
                     let can_save = !ed.read_only
                         && can_edit
-                        && ed.is_dirty()
+                        && has_changes
                         && ed.fields.is_ok()
                         && !ed.saving
                         && ed.conflict_notice.is_none();
                     let show_diff = ed.show_diff_preview;
-                    let draft_for_save = ed.draft_source.clone();
                     let rev_for_save = ed.revision.clone();
                     row.child(
                         div()
@@ -2183,17 +2195,15 @@ impl FactoryWorkspaceView {
                                             if target != this.store.read(cx).config_target(scope) {
                                                 return;
                                             }
+                                            let Some(draft) = this.draft_to_save(scope, cx) else {
+                                                return;
+                                            };
                                             let expected = match rev_for_save.clone() {
                                                 Some(r) => ExpectedRevision::Revision { sha256: r },
                                                 None => ExpectedRevision::Absent,
                                             };
                                             this.connection.update(cx, |c, cx| {
-                                                c.save_config_scope(
-                                                    scope,
-                                                    draft_for_save.clone(),
-                                                    expected,
-                                                    cx,
-                                                )
+                                                c.save_config_scope(scope, draft, expected, cx)
                                             });
                                         }),
                                     )
@@ -3182,14 +3192,16 @@ impl FactoryWorkspaceView {
     }
 
     fn render_providers(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let (providers, catalogs, probes) = {
+        let (providers, lists, probes, now) = {
             let s = self.store.read(cx);
             (
                 s.providers.clone(),
                 s.provider_models.clone(),
                 s.provider_probes.clone(),
+                s.clock.now(),
             )
         };
+        let checking = lists.is_checking();
         let mut col = div()
             .id("factory-providers-scroll")
             .flex_1()
@@ -3198,12 +3210,28 @@ impl FactoryWorkspaceView {
             .flex()
             .flex_col()
             .gap(theme.space(surco_tokens::Space::Md))
-            .child(section_label(
-                &format!("CONFIGURED PROVIDERS ({})", providers.len()),
-                theme,
-            ));
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(section_label(
+                        &format!("CONFIGURED PROVIDERS ({})", providers.len()),
+                        theme,
+                    ))
+                    .child(small_btn(
+                        "providers-look-for-new",
+                        LOOK_FOR_NEW_MODELS,
+                        !checking,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.connection
+                                .update(cx, |c, cx| c.read_provider_models(true, cx));
+                        }),
+                    )),
+            );
 
-        if providers.is_empty() && catalogs.is_empty() {
+        if providers.is_empty() {
             col = col.child(
                 div()
                     .text_size(theme.scaled(12.5))
@@ -3212,12 +3240,10 @@ impl FactoryWorkspaceView {
             );
         }
 
-        let mut rendered_catalogs = std::collections::BTreeSet::new();
         for prov in providers {
-            let catalog_opt = catalogs.iter().find(|c| c.provider == prov.id).cloned();
-            if let Some(ref cat) = catalog_opt {
-                rendered_catalogs.insert(cat.provider.clone());
-            }
+            let mut known = lists.providers().iter();
+            let list = known.find(|list| list.provider.as_str() == prov.id);
+            let name = list.map_or(prov.id.as_str(), |list| list.provider_name.as_str());
             let hosts = if prov.hosts.is_empty() {
                 "no network egress".to_string()
             } else {
@@ -3245,14 +3271,16 @@ impl FactoryWorkspaceView {
                                 .gap(theme.space(surco_tokens::Space::Xxs))
                                 .child(
                                     div()
-                                        .font_family(mono_font_family())
-                                        .text_size(theme.scaled(12.5))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme.ink_primary())
-                                        .child(SharedString::from(format!(
-                                            "{} ({})",
-                                            prov.id, prov.binary
-                                        ))),
+                                        .flex()
+                                        .items_center()
+                                        .gap(theme.scaled(8.))
+                                        .child(agent_mark(
+                                            list.and_then(|list| list.cli),
+                                            theme,
+                                            16.,
+                                            theme.ink_primary(),
+                                        ))
+                                        .child(heading(name.to_owned(), 14., theme)),
                                 )
                                 .child(
                                     div()
@@ -3260,7 +3288,9 @@ impl FactoryWorkspaceView {
                                         .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                         .text_color(theme.ink_muted())
                                         .child(SharedString::from(format!(
-                                            "egress: {hosts}{}",
+                                            "{} ({}) | egress: {hosts}{}",
+                                            prov.id,
+                                            prov.binary,
                                             if prov.loopback_ipc {
                                                 " | loopback IPC"
                                             } else {
@@ -3386,40 +3416,16 @@ impl FactoryWorkspaceView {
             }
             card =
                 card.child(self.render_provider_probe(&prov.id, probes.get(&prov.id), theme, cx));
-            if let Some(cat) = catalog_opt {
-                card = card.child(render_provider_catalog_block(&cat, theme));
-            }
+            card = card
+                .child(provider_models::models(
+                    &prov.id, list, checking, now, theme,
+                ))
+                .children(provider_models::runners(
+                    &prov.id,
+                    &prov.runner_models,
+                    theme,
+                ));
             col = col.child(card);
-        }
-
-        let extra_catalogs: Vec<ProviderModelCatalogView> = catalogs
-            .into_iter()
-            .filter(|c| !rendered_catalogs.contains(&c.provider))
-            .collect();
-        if !extra_catalogs.is_empty() {
-            col = col.child(section_label("DISCOVERED MODEL CATALOGS", theme));
-            for cat in extra_catalogs {
-                col = col.child(
-                    div()
-                        .p(theme.space(Space::Md))
-                        .rounded(theme.radius(RadiusStep::Sm))
-                        .bg(theme.surface_raised())
-                        .border_1()
-                        .border_color(theme.border_subtle())
-                        .flex()
-                        .flex_col()
-                        .gap(theme.space(Space::Sm))
-                        .child(
-                            div()
-                                .font_family(mono_font_family())
-                                .text_size(theme.scaled(12.5))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.ink_primary())
-                                .child(SharedString::from(cat.provider.clone())),
-                        )
-                        .child(render_provider_catalog_block(&cat, theme)),
-                );
-            }
         }
         col.into_any_element()
     }
@@ -3595,6 +3601,7 @@ impl Render for FactoryWorkspaceView {
         self.prune_stale_destructive_arm(cx);
         let theme = self.store.read(cx).theme;
         let header = self.render_header(&theme, cx);
+        self.place_runners(window, cx);
         let body = match self.active_section {
             // The New run screen is a view of its own, which the window paints instead of this one.
             FactorySection::NewRun => div().into_any_element(),
@@ -4176,112 +4183,4 @@ fn render_migration_preview_text(preview: &str, theme: &DesktopTheme) -> gpui::D
         );
     }
     box_div
-}
-
-fn render_provider_catalog_block(
-    catalog: &ProviderModelCatalogView,
-    theme: &DesktopTheme,
-) -> gpui::Div {
-    let (source_label, source_bg, source_fg) = match catalog.source {
-        ModelDiscoverySource::Live => ("Live", theme.tone_success_bg(), theme.tone_success_fg()),
-        ModelDiscoverySource::Observed => ("Observed", theme.tone_info_bg(), theme.tone_info_fg()),
-        ModelDiscoverySource::RollingAliases => (
-            "Rolling aliases",
-            theme.surface_base(),
-            theme.tone_accent_fg(),
-        ),
-        ModelDiscoverySource::Unavailable => (
-            "Unavailable",
-            theme.tone_warning_bg(),
-            theme.tone_warning_fg(),
-        ),
-    };
-
-    let mut badges = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(theme.space(Space::Xs));
-
-    if catalog.supports_auto {
-        badges = badges.child(
-            div()
-                .px(theme.space(Space::Sm))
-                .py(theme.space(Space::Xxs))
-                .rounded(theme.radius(RadiusStep::Xs))
-                .bg(theme.tone_success_bg())
-                .font_family(mono_font_family())
-                .text_size(theme.type_px(TypeRole::Caption))
-                .text_color(theme.tone_success_fg())
-                .child("Auto (provider default)"),
-        );
-    }
-
-    badges = badges.child(
-        div()
-            .px(theme.space(Space::Sm))
-            .py(theme.space(Space::Xxs))
-            .rounded(theme.radius(RadiusStep::Xs))
-            .bg(source_bg)
-            .border_1()
-            .border_color(theme.border_subtle())
-            .font_family(mono_font_family())
-            .text_size(theme.type_px(TypeRole::Caption))
-            .text_color(source_fg)
-            .child(source_label),
-    );
-
-    if let Some(ref default_model) = catalog.default_model {
-        badges = badges.child(
-            div()
-                .font_family(mono_font_family())
-                .text_size(theme.type_px(TypeRole::Caption))
-                .text_color(theme.ink_muted())
-                .child(SharedString::from(format!("default: {default_model}"))),
-        );
-    }
-
-    let mut block = div()
-        .pt(theme.space(Space::Xs))
-        .border_t_1()
-        .border_color(theme.border_subtle())
-        .flex()
-        .flex_col()
-        .gap(theme.space(Space::Xs))
-        .child(badges);
-
-    if !catalog.models.is_empty() {
-        block = block.child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(theme.space(Space::Xs))
-                .children(catalog.models.iter().map(|model| {
-                    div()
-                        .px(theme.space(Space::Sm))
-                        .py(theme.space(Space::Xxs))
-                        .rounded(theme.radius(RadiusStep::Xs))
-                        .bg(theme.surface_base())
-                        .border_1()
-                        .border_color(theme.border_subtle())
-                        .font_family(mono_font_family())
-                        .text_size(theme.type_px(TypeRole::Caption))
-                        .text_color(theme.ink_body())
-                        .child(SharedString::from(model.clone()))
-                })),
-        );
-    }
-
-    if let Some(ref note) = catalog.note {
-        block = block.child(
-            div()
-                .text_size(theme.type_px(TypeRole::Caption))
-                .text_color(theme.ink_muted())
-                .child(SharedString::from(note.clone())),
-        );
-    }
-
-    block
 }

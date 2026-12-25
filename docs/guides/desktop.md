@@ -60,7 +60,7 @@ A run opens in one window, with the same thread, box and side chat as [in the br
 4. Choose an option. The confirmation takes the place of the box. Read it to its last line and choose its button, or press **Cmd+Enter**. Plain **Enter** signs nothing, and neither does a key that you hold down.
 5. Press **Cmd+Shift+I** to return to the tab you left.
 
-[Answer a decision](web.md#answer-a-decision), [a failure or a limit](web.md#answer-a-failure-or-a-limit), and [ask about a run](web.md#ask-about-a-run) say what each button does. These points are different on Desktop:
+[Answer a decision](web.md#answer-a-decision), [a failure or a limit](web.md#answer-a-failure-or-a-limit), [go on with another model](web.md#go-on-with-another-model), and [ask about a run](web.md#ask-about-a-run) say what each button does. These points are different on Desktop:
 
 - What you write stays while the app is open. Quitting the app drops it.
 - When you come back to the window from another one, it reads the open decision again. A change to your configuration shows without a restart.
@@ -108,17 +108,29 @@ Choose **New run** or press **Cmd+N** or **Ctrl+N**. Write what the run is for, 
 The buttons under the text hold the rest. Each one shows when there is something to choose:
 
 - **Workflow** lists what is installed, what this project defines and your own. Type to find one. Some workflows ask for other values instead of a request, and their fields take its place. Text they do not ask for stays as a note for the agents.
-- **Model** picks one model for all steps, or one for each step. The choice applies to this run only. A locked step keeps the one it has, and so does a step that cannot launch your choice. Choose **Workflow default** to undo a choice. A model with a fallback names what takes over when its provider refuses the account.
+- **Model** says the exact version the run starts with, such as `Opus 5.6 · High`. Open it to [choose another](#choose-the-models-of-a-run) for this run only.
 - **Decisions** answers a gate before the run reaches it. With **Ask at every gate**, nothing passes without you. That includes the workflows the run calls, whose gates the list does not show.
 - **Options** holds the values the workflow does not require. A value left at its default is not sent, so the workflow applies its own.
 
 The line under the box says what the run does and when it asks you. The steps below it show the same path, and **Details** lists the paths it writes, the protected ones and the repository. A warning under the steps does not stop the run. It says, for example, that the provider of a model in use ran out of quota in the last hour. Until you write, **Start from a recent run** offers the request and workflow of an earlier one.
 
 - **Start run** waits for no check. When a value is missing, the screen names it and moves you to its field.
-- When a model, or one it falls back to, cannot launch on the daemon's machine, or a step names a runner the configuration does not declare, a notice says why and offers a model that can. After you fix the provider, choose **Check again**. A warning beside a model describes a past refusal and cannot confirm the current balance. In **Providers**, **Probe** checks a provider's setup and **Test with one turn** sends it one paid turn after you confirm.
+- When a model, or one it falls back to, cannot launch on the daemon's machine, or a step names a runner the configuration does not declare, a notice says why and offers a model that can. After you fix the provider, choose **Check again**. A warning beside a model describes a past refusal and cannot confirm the current balance. **System** opens **Providers**, which lists the models of each one by family, its default and the runners that use it. There, **Probe** checks a provider's setup and **Test with one turn** sends it one paid turn after you confirm.
 - When an administrator adds a runner in Settings, **Back to New run** returns to the request and checks it again.
 - The run takes the place of the screen as soon as the daemon accepts the request, with its box ready to write to its agent. You can leave the screen or switch daemons meanwhile.
 - While the app runs, each daemon, workspace and project keeps its own text and choices. A start clears the text and the choices for its workflow. Without run access, the text stays and a notice says what is missing.
+
+### Choose the models of a run
+
+Open **Model** under the text. Each provider lists the newest version of each family, and **older versions** opens the rest. Type in **Search models** to find one by its name, its ID or its provider. Under the list, **Effort** offers the levels that model has. **Model default is Medium** goes back to the level the model comes with.
+
+- When the steps use different runners, the panel starts with **All steps** and a row for each runner, with the steps that share it. Open **All steps** to pick one model for the whole run, or a row to change only its steps. **Choose by step** splits a row that covers several steps.
+- Reviewers that must differ keep their own rows, even when their runner also works in other steps. A model another reviewer uses cannot be picked for them.
+- A provider that cannot start says why under its name, such as **Not signed in**, and its models cannot be picked. The last line of a provider counts the models your organization does not allow, and a search finds each one with that reason.
+- **Ran out of quota** beside a provider describes a past refusal, and its models can still be picked. The warning under the box says which steps would go on with another model and where the run would stop.
+- **Workflow default** marks what the workflow runs without a choice. **Back to the defaults** undoes every choice.
+- With the keyboard, **↑** and **↓** pick a model, **←** and **→** its effort, and **/** goes to the search. **Esc** goes one level back.
+- The last line says when the lists were checked. Opening the panel asks again for an old list, and **Look for new models** asks every CLI now.
 
 ### Change settings
 
@@ -129,9 +141,12 @@ Open **Settings** with **Cmd+,** or **Ctrl+,**. **Project** follows the project 
 3. Choose **Apply to draft** to keep a field edit. **Other** shows additional properties in the file. **Advanced YAML** opens the same draft for direct edits or repairs. Return to **Fields** to see the result.
 4. **Review changes** compares the draft with the saved layer. **Save** validates the source and checks its revision. If another writer changes the file, the draft stays available. Copy any edits you need before discarding the draft and reloading.
 
-Under **Runners**, choose **Add runner** or edit an existing runner. Select a provider, then choose **Automatic**, pick a suggested model, or enter a model ID. If you change the provider, review the pinned model and choose an effort the provider supports. **Provider default** clears the effort. Custom ACP providers accept their own effort names.
+Under **Runners**, each row says what a runner uses, the version it stands for and what takes over **If it can't run**. A workflow asks for a runner by name, so this is where a project decides its models.
 
-Under **Fallback order**, find a runner or provider and select it to add it. Use **Up**, **Down**, and **Remove** to change the order. You can also enter a name and choose **Add name**. Check unverified references before launch. A runner takes precedence over a provider with the same name.
+- Open the model of a runner to change it. **Latest version** holds the rules: **Default** leaves the choice to the CLI, and a family such as **Opus** moves to each new version your organization allows. **Fixed version** stays on one version until you change it, and takes an ID you type when the provider does not list it. **Effort** offers the levels of the model the rule stands for. The last line of the panel shows what is written in the file.
+- Open **If it can't run** to choose the runners or providers that take over, in order. Move one with the arrows of its row. With none, the run stops and waits for you. These take over when a provider refuses the account, out of quota for example.
+- **Add runner** asks for a name and a model. The **×** of a row removes a runner of this layer, and asks first when another runner falls back to it.
+- A row says when a newer version than its fixed one is out.
 
 Under **Commands**, enter a script with its line breaks. Select an environment and add secret names only. To run a command as a guard, add its name under **Guards**. For a provider or local MCP server, enter the executable separately and use **Add argument** once for each argument, including arguments that contain spaces. A provider's override executable takes precedence over its CLI or ACP program.
 
@@ -142,5 +157,7 @@ Choose **Workflows** to search by name or description. **Recent** keeps the most
 Select a workflow to open it in **Workflow Studio**. Use **← Workflows** above the canvas to return to the catalog. The editor tab keeps unsaved changes. You can also use **Cmd+K** or **Ctrl+K** and select a workflow YAML file. Use the arrows to select a node. **F** toggles **Focus connections** to show just the selected node’s links. The layout and source stay in place. Press **C**, select another node and press **Enter** to link them or **Backspace** to disconnect them. Choose a dependency to reroute it.
 
 Select a gate and press the number next to an option. Change its label, destination or limit. Choose **Apply** or press **Cmd+Enter** or **Ctrl+Enter**. Review the YAML, undo any unwanted change, then choose **Check** and **Save**. If a property is still open, apply or cancel it first. See [the same workflow in Studio](web.md#edit-a-workflow-in-studio).
+
+Select a step to choose its runner among the ones of the project, each with the model it runs. A workflow names a runner and never a model, so each project runs it with its own models. A step that does not write can have several reviewers. With no node selected, the inspector shows the runner of every step that names none. A runner the project does not have stays marked, and **Open Settings** goes to the runners of the project.
 
 [Find a desktop build](../compatibility.md#platform-and-artifact-matrix) · [Connect a team server](server.md) · [Open the same run in a browser](web.md)

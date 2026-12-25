@@ -566,6 +566,7 @@ nodes:
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    models: Vec::new(),
                     idempotency_key: None,
                     project: None,
                 },
@@ -586,6 +587,7 @@ nodes:
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    models: Vec::new(),
                     idempotency_key: None,
                     project: None,
                 },
@@ -928,7 +930,7 @@ printf '%s' "$TEXT" >> "$1"
     }
 
     /// The ordered list keeps the selected entry while it moves. Only a checked save writes it.
-    /// Reached by: `crates/tui/src/state/settings.rs`, `crates/tui/src/views/settings.rs`, `crates/server/src/dispatch.rs`
+    /// Reached by: `crates/tui/src/state/settings.rs`, `crates/tui/src/state/settings/runners.rs`, `crates/tui/src/views/settings.rs`, `crates/tui/src/views/runners.rs`, `crates/server/src/dispatch.rs`
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pty_settings_reorders_fallbacks_and_saves_the_selected_layer() {
         let tmp = TempDir::new().unwrap();
@@ -944,21 +946,22 @@ printf '%s' "$TEXT" >> "$1"
             pty.wait_for("Inbox", |s| s.contents().contains("Inbox"));
             pty.send(b"S");
             pty.wait_for("project fields", |s| s.contents().contains("Base branch"));
-            pty.send(b"/runners.builder.fallback\r");
-            pty.wait_for("selected chain", |s| {
-                s.contents().contains("runners.builder.fallback")
+            pty.send(b"/runners.builder\r");
+            pty.wait_for("selected runner", |s| {
+                s.contents().contains("runners.builder")
             });
-            pty.send(b"\r");
-            pty.wait_for("ordered targets", |s| s.contents().contains("1  review"));
+            // Right goes from the runner's model to its fallbacks, and Enter opens them.
+            pty.send(b"\x1b[C\r");
+            pty.wait_for("ordered fallbacks", |s| s.contents().contains("1 review"));
             pty.send(b"\x1b[C");
-            pty.wait_for("review moves down", |s| s.contents().contains("2  review"));
+            pty.wait_for("review moves down", |s| s.contents().contains("2 review"));
             pty.send(b"\r");
             pty.wait_for("unsaved draft", |s| s.contents().contains("[modified]"));
             assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
             pty.send(b"w");
             pty.wait_for("checked save", |s| {
                 let text = s.contents();
-                text.contains("runners.builder.fallback")
+                text.contains("runners.builder")
                     && !text.contains("[modified]")
                     && !text.contains("[saving]")
             });
@@ -1416,6 +1419,7 @@ fi
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    models: Vec::new(),
                     idempotency_key: None,
                     project: None,
                 },
@@ -1575,6 +1579,7 @@ fi
                         base: None,
                         with_changes: false,
                         runners: Default::default(),
+                        models: Vec::new(),
                         idempotency_key: None,
                         project: None,
                     },
@@ -2166,20 +2171,17 @@ nodes:
     const CLAUDE_BUILDER: &str =
         "version: 1\nproject:\n  base: main\nrunners:\n  builder:\n    provider: claude\n    model: opus\n";
 
-    const CODEX_BUILDER: &str = "version: 1\nproject:\n  base: main\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n";
-
-    /// Why a new runner is withheld while the configuration has the one of the run.
-    const AS_THE_RUN_HAS_IT: &str = "defines the runner as the run has it";
+    const CODEX_BUILDER: &str = "version: 1\nproject:\n  base: main\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.4\n";
 
     const NO_BUILDER: &str =
         "version: 1\nproject:\n  base: main\nrunners:\n  spare:\n    provider: claude\n    model: opus\n";
 
-    /// The whole stumble on the real binary: a spent quota stops the run on a failure decision
-    /// whose `rebind` is withheld. The person edits the project's configuration in another window
-    /// and drops the runner by mistake: asking for `rebind` reads the decision again and says why
-    /// as the file stands, which the screen did not hold. They fix the file and come back:
-    /// regaining focus reads the decision again, the drift shows, `rebind` is chosen and
-    /// confirmed, the window says what it applied, and the run finishes on the new runner.
+    /// The whole stumble on the real binary: a spent quota stops the run on a failure decision,
+    /// which lists no `rebind` while there is nothing to apply. The person edits the project's
+    /// configuration in another window and drops the runner by mistake: coming back reads the
+    /// decision again, and the option says why nobody can take it. They fix the file and come
+    /// back: the drift shows, `rebind` is chosen and confirmed, the run finishes on the new
+    /// runner, and its thread keeps what the answer changed.
     ///
     /// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/state/run.rs`, `crates/tui/src/state/run/opened.rs`, `crates/tui/src/views/run/writing_box.rs`, `crates/render/src/run_window/deciding.rs`, `crates/tui/src/runtime.rs`, `crates/engine/src/engine.rs`, `crates/domain/src/drift.rs`, `crates/render/src/plan.rs`
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2262,6 +2264,7 @@ nodes:
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    models: Vec::new(),
                     idempotency_key: None,
                     project: None,
                 },
@@ -2284,42 +2287,48 @@ nodes:
         tokio::task::spawn_blocking(move || {
             let mut pty =
                 LivePtyHarness::spawn(&sock, &proj, 140, 40, &["decide", run_c.as_str()], &[]);
-            pty.wait_for("the failure decision with rebind withheld", |scr| {
+            pty.wait_for("the failure decision, with nothing to apply yet", |scr| {
                 let txt = scr.contents();
-                txt.contains("The provider account's quota is exhausted")
-                    && txt.contains("Apply the new runner from here")
-                    && txt.contains(AS_THE_RUN_HAS_IT)
+                txt.contains("Claude Code ran out of quota")
+                    && txt.contains("The draft step was using")
+                    && txt.contains("Stop run")
+                    && !txt.contains("Apply the new runner from here")
             });
 
-            // Asked for while withheld, after an edit that dropped the runner: the screen holds
-            // the reason of the file as it was, so only the decision read again can give this one.
-            // Waiting for it also puts that read behind the edit that follows.
-            std::fs::write(proj.join(".yunta/config.yaml"), NO_BUILDER).unwrap();
-            pty.send(b"2");
-            pty.wait_for("why rebind is withheld as the file stands", |scr| {
-                scr.contents().contains("no longer defines runner")
+            // A person edits the configuration in another window. Coming back reads the decision
+            // again.
+            let edits_and_comes_back = |pty: &mut LivePtyHarness, config: &str| {
+                std::fs::write(proj.join(".yunta/config.yaml"), config).unwrap();
+                pty.send(b"\x1b[O");
+                pty.send(b"\x1b[I");
+            };
+            edits_and_comes_back(&mut pty, NO_BUILDER);
+            pty.wait_for("why the new runner cannot be applied", |scr| {
+                let txt = scr.contents();
+                txt.contains("Apply the new runner from here")
+                    && txt.contains("no longer defines runner")
             });
-
-            // Fixed in another window; coming back reads the decision again.
-            std::fs::write(proj.join(".yunta/config.yaml"), CODEX_BUILDER).unwrap();
-            pty.send(b"\x1b[O");
-            pty.send(b"\x1b[I");
-            pty.wait_for("the drift read again on focus", |scr| {
+            edits_and_comes_back(&mut pty, CODEX_BUILDER);
+            pty.wait_for("what the configuration changed", |scr| {
                 let txt = scr.contents();
                 txt.contains("Your .yunta/config.yaml changed since this run started:")
-                    && txt.contains("runners.builder  claude / opus -> codex / gpt-5.3-codex")
-                    && !txt.contains(AS_THE_RUN_HAS_IT)
+                    && txt
+                        .contains("runners.builder  Latest Opus on Claude Code -> GPT 5.4 on Codex")
+                    && !txt.contains("no longer defines runner")
             });
 
             pty.send(b"2");
             pty.signs("Apply the new runner from here");
-            pty.wait_for("the window says what rebind applied", |scr| {
-                scr.contents()
-                    .contains("applied runners.builder  claude / opus -> codex / gpt-5.3-codex")
-            });
             pty.wait_for("the run finishes on the new runner", |_| {
                 engine_c.get_run(&run_c).unwrap().status == RunStatus::Finished
             });
+            pty.wait_for(
+                "the window says who goes on with what, and who chose it",
+                |scr| {
+                    let txt = scr.contents();
+                    txt.contains("builder goes on with GPT 5.4 · you chose it")
+                },
+            );
 
             pty.leaves_the_run();
             pty.send(b"q");
@@ -2338,14 +2347,15 @@ nodes:
             .unwrap()
             .iter()
             .find_map(|e| match &e.body {
-                EventBody::RunnerRebound { runner, config } => {
-                    Some((runner.as_str().to_string(), config.label(), e.actor.clone()))
+                EventBody::RunnerRebound { runner, config, .. } => {
+                    Some((runner.clone(), config.clone(), e.actor.clone()))
                 }
                 _ => None,
             })
             .expect("the log records the rebound runner");
-        assert_eq!(rebound_by.0, "builder");
-        assert_eq!(rebound_by.1, "codex / gpt-5.3-codex");
+        assert_eq!(rebound_by.0.as_str(), "builder");
+        assert_eq!(rebound_by.1.provider.as_str(), "codex");
+        assert_eq!(rebound_by.1.model.as_deref(), Some("gpt-5.4"));
         assert_eq!(rebound_by.2.kind, ActorKind::Person);
         daemon.stop().await;
     }

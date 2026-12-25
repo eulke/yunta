@@ -17,6 +17,7 @@ pub mod factory_views;
 pub mod file_inspector;
 pub mod inbox;
 pub mod migration_confirmation;
+pub(crate) mod model_picker;
 pub mod new_run;
 pub mod palette;
 pub(crate) mod picker;

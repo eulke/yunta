@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use yunta_domain::config::LoadsPolicy;
+use yunta_domain::config::{KnownCli, LoadsPolicy};
 use yunta_domain::document::{
     FindingSeverity, PackManifest, Part, Passage, QuestionsDocument, Receipt, TasksDocument,
     TokenTotals,
@@ -15,7 +15,10 @@ use yunta_domain::document::{
 use yunta_domain::event::{
     DecisionKind, FailureKind, RunFollows, RunOutcome, RunStatus, StopReason,
 };
-use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, RunId, SessionId, Timestamp};
+use yunta_domain::id::{
+    DecisionId, Digest, NodePath, OptionId, ProviderId, RunId, RunnerName, SessionId, Timestamp,
+};
+use yunta_domain::model::{ExactModel, Model, ModelRule, ProviderModels};
 
 use crate::error::{ErrorCode, ProtocolError};
 use crate::methods::PreflightMode;
@@ -90,6 +93,10 @@ pub struct RunView {
     /// Canonical project key that owns this run (when registered or recorded).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// The session a stopped run was on, for a resume with another model. Absent while a failed
+    /// step waits for its answer: a resume goes back to that question, which takes the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_on: Option<StoppedSessionView>,
 }
 
 impl RunView {
@@ -189,6 +196,9 @@ pub struct NodeRouteView {
     /// Independent review roles and the sessions with evidence for this candidate.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub review_roles: BTreeMap<String, Option<SessionId>>,
+    /// The step's session, or one for each of its reviewers. Empty when it opens none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seats: Vec<SeatView>,
     pub path: NodePath,
     pub kind: String,
     pub in_walk: bool,
@@ -198,6 +208,23 @@ pub struct NodeRouteView {
     pub visits: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_by: Option<DecisionId>,
+}
+
+/// One session a step opens and the model it starts with, as the run fixed it. Not
+/// [`SessionView`], which a session has once it opens, and which can run a fallback's model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SeatView {
+    /// Which reviewer it is, or its runner when the step has one session.
+    pub role: RunnerName,
+    pub runner: RunnerName,
+    /// The CLI it starts on, for its mark. Absent for an agent Yunta knows nothing about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<KnownCli>,
+    /// What people call the model and its effort: `Opus 5.6 · High`, or `Antigravity default`
+    /// when nothing says the version.
+    pub model: String,
+    /// Whether a person picked it for this run.
+    pub picked: bool,
 }
 
 /// Folded state of one task within a `tasks` node.
@@ -278,6 +305,47 @@ pub struct DecisionView {
     /// that lists `rebind`. Absent when nothing differs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_drift: Option<ConfigDriftView>,
+    /// The session a failure decision is about, for a retry with another model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_on: Option<StoppedSessionView>,
+}
+
+/// The session a run cannot go on with, so a person can pick another model for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StoppedSessionView {
+    pub step: NodePath,
+    /// The runner the workflow asks for, whose sessions the pick is for.
+    pub runner: RunnerName,
+    /// The one reviewer the pick is for, when it cannot be for every session of `runner`: the step
+    /// takes several reviewers from it, and they must differ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<RunnerName>,
+    pub provider: ProviderId,
+    /// The model it ran, when the run knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ExactModel>,
+    /// The models a provider refused the last time this run asked for them, so no screen proposes
+    /// one. A person can still pick it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<ExactModel>,
+    /// What the step's reviewers must not share, and the models of the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distinct: Option<DistinctFrom>,
+}
+
+/// The other reviewers of a step whose models a pick must stay clear of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DistinctFrom {
+    pub by: Distinct,
+    pub others: Vec<ExactModel>,
+}
+
+/// What the reviewers of a step must not share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Distinct {
+    Provider,
+    Model,
 }
 
 /// What a person's configuration says now that differs from what the run froze at its start,
@@ -300,10 +368,11 @@ pub struct ConfigDriftView {
 }
 
 /// One runner `rebind` would apply, or applied: the definition the run has, or had, and the one
-/// it gets, each named the way screens name a runner (`claude / opus`).
+/// it gets, each as its rule reads (`Latest Opus · High`), with the CLI when that changes too
+/// (`Latest Opus on Claude Code`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunnerChangeView {
-    pub runner: yunta_domain::id::RunnerName,
+    pub runner: RunnerName,
     /// Absent when the run has no definition of the runner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
@@ -570,11 +639,39 @@ pub struct SessionView {
     pub visit: u32,
     pub runner: String,
     pub provider: String,
+    /// The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<KnownCli>,
     pub model: String,
+    /// What people call the model: `Opus 5.6`.
+    pub model_name: String,
+    /// The effort it runs at. Absent when nobody asked for one and its CLI does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Which model it runs in place of, when another one could not go on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub took_over: Option<TookOverView>,
     pub active: bool,
     pub parked: bool,
     /// The box the session ran in, as its launch recorded it: never the reader's machine.
     pub backend: yunta_domain::launch::SandboxBackend,
+}
+
+/// Why a session runs a fallback's model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TookOverView {
+    /// What people call the model that could not go on: `Haiku 5.5`.
+    pub from: String,
+    /// What stopped it, to read after its name: `ran out of quota`.
+    pub because: String,
+}
+
+impl TookOverView {
+    /// The model that runs, with why: `GPT 6.2 Sol · Medium, because Haiku 5.5 ran out of quota`.
+    #[must_use]
+    pub fn after(&self, model: &str) -> String {
+        format!("{model}, because {} {}", self.from, self.because)
+    }
 }
 
 /// Token and cost usage summary including cost-weighted normalized total and KV hit rate.
@@ -1219,9 +1316,9 @@ pub struct ProviderStatusView {
     pub available: bool,
     pub hosts: Vec<String>,
     pub loopback_ipc: bool,
-    /// Requested runner models grouped by the CLI that handles each profile.
+    /// What each runner of this provider says about its model.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub runner_models: BTreeMap<String, yunta_domain::config::ModelSelection>,
+    pub runner_models: BTreeMap<String, RunnerModelView>,
     /// Static gateway binding summary when this provider routes through a gateway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<ProviderGatewayStatusView>,
@@ -1232,27 +1329,86 @@ pub struct ProviderStatusView {
     pub issues: Vec<LaunchIssueView>,
 }
 
-/// How a provider's model catalog was obtained.
+/// The model of one runner: what its configuration says and what that is today.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunnerModelView {
+    pub rule: ModelRule,
+    /// The rule in words: `Latest Opus`.
+    pub label: String,
+    /// The model a session starts with today. Absent when its provider does not list it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub today: Option<ExactModel>,
+    /// What people call the version that came out after a fixed one: `Opus 5.6`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newer: Option<String>,
+    /// Whether the model is one an earlier starter configuration wrote, which nobody chose.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_starter: bool,
+}
+
+/// Where the models of a provider come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum ModelDiscoverySource {
+pub enum ModelListSource {
+    /// Its CLI listed them.
     Live,
+    /// Sessions ran them: the CLI does not list its models.
     Observed,
-    RollingAliases,
+    /// Nothing says. `note` says why.
     Unavailable,
 }
 
-/// Discovered model capabilities and catalog for one provider CLI.
+/// The models one provider offers, as a person picks among them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ProviderModelCatalogView {
-    pub provider: String,
-    pub source: ModelDiscoverySource,
-    pub supports_auto: bool,
+pub struct ProviderModelsView {
+    pub provider: ProviderId,
+    /// What people call the provider: `Claude Code`.
+    pub provider_name: String,
+    /// The other names a runner can write for it: that of the CLI, when a profile takes its
+    /// place, and that of the CLI's program.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<ProviderId>,
+    /// The CLI that runs them, for its mark. Absent for an agent Yunta knows nothing about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<KnownCli>,
+    pub source: ModelListSource,
+    /// The ID a session runs when none is asked for: the newest of its family that the
+    /// organization allows when it refuses the CLI's own. Absent when the CLI does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
-    pub models: Vec<String>,
+    /// The newest of each family first, as `latest` marks it.
+    pub models: Vec<Model>,
+    /// The IDs of `models` the organization does not allow.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<String>,
+    /// When its CLI last answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<Timestamp>,
+    /// When it last refused a session because its account ran out of quota, if that is recent. A
+    /// session may start all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_of_quota_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+impl ProviderModelsView {
+    /// Whether a runner that writes `name` runs on it.
+    #[must_use]
+    pub fn answers_to(&self, name: &str) -> bool {
+        let mut names = std::iter::once(&self.provider).chain(&self.aliases);
+        names.any(|own| own.as_str() == name)
+    }
+
+    /// What it offers, to read a runner's rule against.
+    #[must_use]
+    pub fn offered(&self) -> ProviderModels {
+        ProviderModels {
+            cli: self.cli,
+            default_model: self.default_model.clone(),
+            models: self.models.clone(),
+        }
+    }
 }
 
 /// Actionable client remediation hint attached to a [`PreflightIssue`].
@@ -1520,11 +1676,14 @@ impl WorkflowInputView {
     }
 }
 
-/// Roles reachable with this request. Paths distinguish calls to the same workflow.
+/// What each session of this request runs with. Paths distinguish calls to the same workflow.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecutionPlan {
     pub steps: Vec<ExecutionStep>,
-    pub choices: Vec<ExecutionRunner>,
+    /// The runners the project defines.
+    pub runners: Vec<ExecutionRunner>,
+    /// The providers a person can pick a model of.
+    pub providers: Vec<ExecutionProvider>,
     pub truncated: bool,
 }
 
@@ -1534,40 +1693,70 @@ impl ExecutionPlan {
     }
 }
 
+/// One step that opens sessions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecutionStep {
-    pub path: String,
-    /// The runners the step's sessions start on, the request's pick included.
-    pub runners: Vec<String>,
-    /// The workflow's own runners for the step, when the request picks another.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub replaces: Vec<String>,
+    pub path: NodePath,
+    /// The step's session, or one for each of its reviewers.
+    pub seats: Vec<ExecutionSeat>,
+    /// What its reviewers must not share. Absent when they can run the same model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub locked: Option<String>,
+    pub distinct: Option<Distinct>,
     /// Whose settings the step's sessions load. A runner can launch under one and not the other.
     pub loads: LoadsPolicy,
 }
 
-/// One configured binding. An omitted model leaves selection to the provider.
+/// One session of a step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExecutionSeat {
+    /// Which reviewer it is, or its runner when the step has one session.
+    pub role: RunnerName,
+    /// The runner the workflow asks for.
+    pub runner: RunnerName,
+    /// The model this request picks for it, instead of what the runner stands for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picked: Option<ExactModel>,
+}
+
+/// One runner of the project and what it stands for today.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecutionRunner {
-    pub name: String,
-    pub provider: String,
-    /// What people call the provider: `Claude Code` for `claude`.
-    pub provider_name: String,
+    pub name: RunnerName,
+    pub provider: ProviderId,
+    /// What its configuration says, in words: `Latest Opus`.
+    pub rule: String,
+    /// The model a session starts with. Absent when nothing says it before one opens: its
+    /// provider does not list it, or a step loads settings that can name another default. The
+    /// session starts with what the configuration says as it is written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
+    pub model: Option<ExactModel>,
+    /// The effort its configuration asks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// The runners that take over when this one's provider refuses the account, in order.
-    pub fallback: Vec<String>,
+    pub fallback: Vec<RunnerName>,
     /// Why no session of this runner starts, by what the step `loads`: the organization's policy
     /// refuses the runner, or this machine cannot launch its provider or one it falls back to.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub blocked: BTreeMap<LoadsPolicy, LaunchIssueView>,
-    /// What its provider refused of late. A session may start all the same.
+}
+
+/// One provider a session of this request can run on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExecutionProvider {
+    pub id: ProviderId,
+    /// What people call it: `Claude Code` for `claude`.
+    pub name: String,
+    /// The CLI it runs, for its mark. Absent for an agent Yunta knows nothing about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub warning: Option<String>,
+    pub cli: Option<KnownCli>,
+    /// Why no session starts on it, by what the step `loads`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub blocked: BTreeMap<LoadsPolicy, LaunchIssueView>,
+    /// When it last refused a session because its account ran out of quota, if that is recent. A
+    /// session may start all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_of_quota_at: Option<Timestamp>,
 }
 
 impl ExecutionRunner {
@@ -1685,6 +1874,18 @@ impl PreflightReport {
     #[must_use]
     pub const fn ok(&self) -> bool {
         self.issues.is_empty()
+    }
+
+    /// Whether it refuses a request for a model that only a provider's list says. A check asks no
+    /// CLI for one: whoever sent the request calls `provider.models` and checks again.
+    #[must_use]
+    pub fn lacks_a_list(&self) -> bool {
+        use PreflightIssueKind::{OverrideInvalid, Provider};
+        self.issues.iter().any(|issue| match &issue.kind {
+            OverrideInvalid { rule } => rule == "models_not_listed" || rule == "unknown_model",
+            Provider { issue, .. } => issue == "models_not_listed",
+            _ => false,
+        })
     }
 
     /// What a person reads as the report's status.

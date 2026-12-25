@@ -126,19 +126,12 @@ impl RunWindowView {
                 let id = format!("{}-value-{at}", open.of);
                 let active = at == open.active;
                 let does = value.does.clone();
-                select_option(
-                    id.into(),
-                    value.label.clone(),
-                    value.picked,
-                    active,
-                    false,
-                    &t,
-                )
-                .when(is_menu, |row| row.role(Role::MenuItem))
-                .when(active, |row| row.aria_active_descendant())
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.pick(&does, window, cx);
-                }))
+                select_option(id.into(), value.label.clone(), value.picked, active, &t)
+                    .when(is_menu, |row| row.role(Role::MenuItem))
+                    .when(active, |row| row.aria_active_descendant())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.pick(&does, window, cx);
+                    }))
             }))
             .on_mouse_down_out(cx.listener(move |view, event: &MouseDownEvent, _, cx| {
                 // A press on the control closes the list by itself.

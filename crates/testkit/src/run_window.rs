@@ -10,9 +10,10 @@
 //!
 //! The driver keeps the moment the run is at, what the daemon keeps of each session, and the side
 //! chat it has. From them it answers every read by itself, at once, the way the daemon would:
-//! `run.get`, `run.thread`, `run.voice`, a `side_chat.get` that waits for nothing, and a
-//! `decision.get` that carries no words. No step mentions those, except in a case that starts
-//! with [`Step::HoldReads`]. `decision.mark_opened` is answered and stated by nobody but
+//! `run.get`, `run.thread`, `run.voice`, a `side_chat.get` that waits for nothing, a
+//! `decision.get` that carries no words, `provider.models` and `provider.status`, for which every
+//! provider starts. No step mentions those, except in a case that starts with
+//! [`Step::HoldReads`]. `decision.mark_opened` is answered and stated by nobody but
 //! [`Step::MarkedOpened`].
 //!
 //! Every other request waits for a step. A `*_sent` step takes the oldest one not yet taken, and
@@ -37,12 +38,15 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use yunta_domain::document::{Part, Passage};
 use yunta_domain::event::CapKind;
-use yunta_domain::id::{DecisionId, Digest, NodePath, RunId, RunnerName, SessionId, Timestamp};
+use yunta_domain::id::{DecisionId, Digest, NodePath, ProviderId, RunId, SessionId, Timestamp};
+use yunta_domain::model::{ExactModel, ModelPick};
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{PartNote, Role};
 use yunta_protocol::side_chat::SideChat;
 use yunta_protocol::thread::{Addressee, Outlook, RunThread, ThreadEntry};
-use yunta_protocol::views::{DecisionView, NoteDestination, Page, RunView, VoiceMessage};
+use yunta_protocol::views::{
+    DecisionView, NoteDestination, Page, ProviderModelsView, RunView, VoiceMessage,
+};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +55,8 @@ pub struct RunWindowScript {
     pub now: Timestamp,
     /// What `run.get` answers, but for what a moment says otherwise.
     run: Map<String, Value>,
+    /// What `provider.models` answers, but for the account a moment says ran out.
+    models: Vec<ProviderModelsView>,
     /// The entries of the thread and the addressees, by the names a moment lists them with.
     entries: BTreeMap<String, ThreadEntry>,
     addressees: BTreeMap<String, Addressee>,
@@ -74,6 +80,9 @@ struct ScriptMoment {
     addressees: Vec<String>,
     #[serde(default)]
     decisions: Vec<String>,
+    /// The provider whose account has no quota left.
+    #[serde(default)]
+    out_of_quota: Option<ProviderId>,
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +90,8 @@ pub struct Moment {
     pub run: RunView,
     pub thread: RunThread,
     pub decisions: Vec<DecisionView>,
+    /// What `provider.models` answers.
+    pub models: Vec<ProviderModelsView>,
 }
 
 /// One case: the rule it proves, in a sentence, and its steps.
@@ -150,9 +161,14 @@ pub enum Step {
     Pick {
         item: String,
     },
-    PickRunner {
-        runner: RunnerName,
+    /// Opens the picker from the model beside a button.
+    OpenModels {},
+    /// Picks the row that reads `model` under `provider`.
+    PickModel {
+        provider: String,
+        model: String,
     },
+    CloseModels {},
     ResumeFromCheckpoint {},
     SetLimit {
         cap: CapKind,
@@ -251,6 +267,9 @@ pub enum Step {
         to: String,
         #[serde(default)]
         granted: Option<String>,
+        /// The model a retry goes on with, when the person picked one.
+        #[serde(default)]
+        picked: Option<ExactModel>,
     },
     /// `run.stop`, `run.close`, `run.resume` or `run.sync` leaves the run at `to`.
     Acted {
@@ -318,8 +337,9 @@ pub enum Step {
     /// `run.stop`, `run.close`, `run.resume`, `run.sync` or `run.delete`, by method.
     ActSent {
         method: String,
+        /// The one a `run.resume` goes on with. Absent for the one the run has.
         #[serde(default)]
-        runner: Option<RunnerName>,
+        model: Option<ModelPick>,
         /// `run.delete` of a run that did not end.
         #[serde(default)]
         force: bool,
@@ -356,6 +376,10 @@ pub enum Step {
     HeaderShows(ShownHeader),
     /// The box is a box to write in, and shows this.
     BoxShows(ShownBox),
+    /// Whether the picker of models is open.
+    ModelsOpen {
+        open: bool,
+    },
     /// One line stands in place of the box, or nothing yet for `""`.
     NoBox {
         words: String,
@@ -445,6 +469,8 @@ pub struct SentAnswer {
     pub notes: Vec<PartNote>,
     #[serde(default)]
     pub answers: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub model: Option<ModelPick>,
     /// The revision of the run it stands for.
     pub revision: u64,
 }
@@ -499,6 +525,10 @@ pub struct ShownButton {
     /// Why it is off.
     #[serde(default)]
     pub off: Option<String>,
+    /// What the control before it reads, which picks the model it goes on with:
+    /// `GPT 6.2 Sol · High`.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -647,7 +677,6 @@ pub enum ShownFocus {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ShownOpens {
-    RunnerPicker,
     Run(RunId),
     /// New run, holding this request.
     NewRun(String),
@@ -675,6 +704,13 @@ impl RunWindowScript {
         run.extend(moment.run.clone());
         let run: RunView = serde_json::from_value(Value::Object(run))
             .map_err(|error| format!("the run at `{name}`: {error}"))?;
+        let mut models = self.models.clone();
+        if let Some(provider) = &moment.out_of_quota {
+            let mut lists = models.iter_mut();
+            let list = lists.find(|list| list.provider == *provider);
+            let list = list.ok_or_else(|| format!("`{name}`: `{provider}` lists no model"))?;
+            list.out_of_quota_at = Some(self.now);
+        }
         let entries = moment.entries.iter();
         let addressees = moment.addressees.iter();
         let decisions = moment.decisions.iter();
@@ -694,6 +730,7 @@ impl RunWindowScript {
             decisions: decisions
                 .map(|decision| self.decision(decision))
                 .collect::<Result<_, _>>()?,
+            models,
             run,
         })
     }

@@ -22,9 +22,11 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ErrorCode, Part, ProtocolError } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
+import { openPicker, runInPicker } from "../models/pickerOnScreen";
 import {
   ANSWER,
   READ_AGAIN,
+  READING_OPTIONS,
   RESUME_FROM_CHECKPOINT,
   SEND_AGAIN,
   TAKE_BACK,
@@ -108,8 +110,10 @@ function labelOf(button: HTMLElement): string {
 }
 
 /** What a button and a note say when a step leaves it out. */
-const BUTTON = { to: null, main: false, recommended: false, off: null };
+const BUTTON = { to: null, main: false, recommended: false, model: null, off: null };
 const NOTE = { says: "", removable: true };
+/** The control that says which model the button after it goes on with. */
+const PILL = ".run-goes-on > .pill";
 
 function shownButton(button: HTMLElement) {
   const why = button.querySelector("[hidden]");
@@ -119,6 +123,9 @@ function shownButton(button: HTMLElement) {
     to: words(button.querySelector("small")).replace(/^→ /, "") || null,
     main: button.dataset.main === "true",
     recommended: button.querySelector(".run-recommended") !== null,
+    model: button.previousElementSibling?.matches(PILL)
+      ? words(button.previousElementSibling)
+      : null,
     off: why && words(why),
   };
 }
@@ -224,7 +231,17 @@ function states(
   seen: Readonly<Record<string, unknown>>,
 ) {
   const same = Object.keys(stated).map((name) => [name, seen[name]]);
-  expect(Object.fromEntries(same)).toEqual(stated);
+  expect(withoutMarks(Object.fromEntries(same))).toEqual(withoutMarks(stated));
+}
+
+/** What the eye reads of text with `code` in it: the window paints the code and not its marks. */
+function withoutMarks(said: unknown): unknown {
+  if (typeof said === "string") return said.replace(/`([^`\n]+)`/g, "$1");
+  if (Array.isArray(said)) return said.map(withoutMarks);
+  if (said === null || typeof said !== "object") return said;
+  return Object.fromEntries(
+    Object.entries(said).map(([name, value]) => [name, withoutMarks(value)]),
+  );
 }
 
 class Driver {
@@ -440,8 +457,22 @@ class Driver {
         const amount = all(".run-limit input[type=text], .run-amount input").at(0);
         return this.write(found(amount, "an amount"), step.amount);
       }
-      case "press":
+      case "press": {
+        // A sheet covers the box, and its own button closes it.
+        const done = this.byHand && screen.queryByRole("button", { name: "Done" });
+        if (done) await this.click(done);
         return this.click(this.button(step.button, one(".run-bar", this.box())));
+      }
+      case "open_models":
+        return this.click(one(PILL));
+      case "pick_model":
+        await runInPicker(this.user, step);
+        return settle();
+      case "close_models":
+        await this.user.keyboard("{Escape}");
+        await settle();
+        expect(document.activeElement, "the focus goes back to the pill").toBe(one(PILL));
+        return;
       case "pick": {
         const items = await this.menu();
         return this.click(
@@ -450,11 +481,6 @@ class Driver {
             step.item,
           ),
         );
-      }
-      case "pick_runner": {
-        const dialog = screen.getByRole("dialog", { name: "Switch runner" });
-        await this.write(within(dialog).getByRole("textbox"), step.runner);
-        return this.click(within(dialog).getByRole("button", { name: "Continue" }));
       }
       case "resume_from_checkpoint":
         return this.click(this.button(RESUME_FROM_CHECKPOINT, one(".run-head")));
@@ -615,8 +641,15 @@ class Driver {
       case "answered": {
         const asked = next("decision.resolve");
         daemon.at = momentCalled(step.to);
-        const granted = step.granted === undefined ? {} : { granted: step.granted };
-        return says(() => asked.answer({ run: daemon.at.run, rebound: [], ...granted }));
+        const { granted, picked } = step;
+        return says(() =>
+          asked.answer({
+            run: daemon.at.run,
+            rebound: [],
+            ...(granted === undefined ? {} : { granted }),
+            ...(picked === undefined ? {} : { picked }),
+          }),
+        );
       }
       case "acted": {
         const asked = next("run.stop", "run.close", "run.resume", "run.sync");
@@ -723,8 +756,9 @@ class Driver {
           text: params.text ?? undefined,
           notes: params.notes ?? [],
           answers: params.answers ?? {},
+          model: params.model ?? undefined,
           revision: params.expected_revision,
-        }).toEqual({ text: undefined, notes: [], answers: {}, ...answer });
+        }).toEqual({ text: undefined, notes: [], answers: {}, model: undefined, ...answer });
         return;
       }
       case "interrupt_sent": {
@@ -736,12 +770,12 @@ class Driver {
         return;
       }
       case "act_sent": {
-        const { method, runner, force = false } = step;
+        const { method, model, force = false } = step;
         const params = this.taken(method);
         expect({
-          runner: params.runner_override ?? undefined,
+          model: params.model ?? undefined,
           force: params.force === true,
-        }).toEqual({ runner, force });
+        }).toEqual({ model, force });
         return;
       }
       case "grant_sent": {
@@ -804,9 +838,7 @@ class Driver {
   }
 
   private async opens({ opens }: StepOf<"screen_opens">) {
-    if (opens === "runner_picker") {
-      expect(screen.getByRole("dialog", { name: "Switch runner" })).toBeTruthy();
-    } else if (opens === "runs") {
+    if (opens === "runs") {
       expect(this.place).toBe("/work");
     } else if ("run" in opens) {
       expect(this.place).toBe(`/runs/${opens.run}`);
@@ -837,6 +869,9 @@ class Driver {
         await this.user.keyboard("{Escape}");
         return settle();
       }
+      case "models_open":
+        expect(openPicker() !== null).toBe(step.open);
+        return;
       case "box_shows":
         return this.boxShows(step);
       case "no_box": {
@@ -909,9 +944,12 @@ class Driver {
     expect(document.getElementById("run-confirmation"), "the box confirms").toBeNull();
     const box = this.box();
     const select = box.querySelector("select[aria-label=Recipient]") as HTMLSelectElement | null;
+    // What passes in a moment stands beside whom the box writes to, and not under what it asks.
+    const said = all(".run-to", box).map(words);
+    const passes = said.filter((it) => it === READING_OPTIONS);
     const recipients = select
       ? [...select.options].map(words)
-      : all(".run-to", box).map((to) => words(to));
+      : said.filter((it) => it !== READING_OPTIONS);
     const to = select ? words(select.selectedOptions[0]) : recipients[0];
     const off = all(".run-why .run-line[data-tone]", box).map(words).join(" ");
     const seen: Record<keyof ShownBox, unknown> = {
@@ -919,7 +957,7 @@ class Driver {
       recipients,
       done: all(".run-done .run-line", box).map(words),
       heading: words(box.querySelector(".run-asked h2")),
-      details: all(".run-asked .run-line", box).map(words),
+      details: [...all(".run-asked .run-line", box).map(words), ...passes],
       unchecked_inputs: shownInputs(box),
       which: words(box.querySelector(".run-asked > .run-link")),
       amount: box.querySelector<HTMLInputElement>(".run-amount input")?.value ?? "",
@@ -928,7 +966,7 @@ class Driver {
       text: this.text.value,
       placeholder: this.text.placeholder,
       note: words(box.querySelector(".run-from")),
-      buttons: byLabel(all(".run-bar > button", box).map(shownButton)),
+      buttons: byLabel(all(".run-bar .run-button", box).map(shownButton)),
       off,
     };
     const { buttons, notes, ...rest } = stated;

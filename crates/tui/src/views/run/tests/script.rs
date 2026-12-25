@@ -25,6 +25,9 @@
 //! - The daemon answers the reads of what a terminal opens beside the thread at once, in every
 //!   case. The thread has the plan's tasks and choices from its decision, and the changed file a
 //!   case quotes, as the daemon would list them.
+//! - The picker of models is opened from the pill, on its cursor, and read from the grid. The
+//!   arrows pick each model they pass, so a pick is made on the way to its row, and it is left
+//!   open: what the box shows under it is read once `Esc` closes it.
 //! - An answer leaves the person reading, so `focus_on text` after one holds when `m` writes.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -57,6 +60,7 @@ use crate::intent::{Effect, News};
 use crate::run_calls::RunCall;
 use crate::state::run::step_words;
 use crate::state::{InitialView, ScreenId};
+use crate::views::tests::painted::PressesPicker;
 
 /// The keys of the acts of the header, which `?` lists each with its words.
 const ACTS: [&str; 9] = ["y", "g", "x", "c", "D", "e", "l", "I", "H"];
@@ -77,8 +81,8 @@ fn the_window_runs_the_whole_script() {
     run_cases(&script, |_| true, WIDE, &TuiTheme::plain_unicode());
 }
 
-/// The first case, one that follows an agent, a decision and what signs it, on the smallest
-/// terminal, without color and then without the glyphs of a rich one.
+/// The first case, one that follows an agent, a decision, what signs it and the model a run goes on
+/// with, on the smallest terminal, without color and then without the glyphs of a rich one.
 ///
 /// Reached by: `crates/render/src/run_window.rs`, `crates/testkit/data/run_window_script.json`
 #[test]
@@ -91,6 +95,8 @@ fn a_small_plain_terminal_runs_as_much() {
                 "a_decision_shows_its_question_and_options",
                 "an_option_is_signed_in_two_acts",
                 "major_findings_are_accepted_by_name",
+                "a_stopped_run_goes_on_with_another_model",
+                "a_run_out_of_quota_is_offered_a_model_that_can_run",
             ]
             .contains(&case.name.as_str())
     };
@@ -188,8 +194,31 @@ struct Driver<'a> {
     waits_for_the_chat: Option<SideChatGetParams>,
     opened: Vec<String>,
     start_key: Option<String>,
+    /// What went wrong with the keys pressed on the picker since a step looked.
+    gave: Outcome,
     /// The last thing the person did leaves them writing.
     writes: bool,
+}
+
+impl PressesPicker for Driver<'_> {
+    fn give(&mut self, key: KeyEvent) {
+        let given = self.key(key);
+        if self.gave.is_ok() {
+            self.gave = given;
+        }
+    }
+
+    fn is_writing(&mut self) -> bool {
+        self.at.look().cursor.is_some()
+    }
+
+    fn seen_picker(&mut self) -> Option<PaintedPicker> {
+        self.at.models()
+    }
+
+    fn whole_picker(&mut self) -> Option<PaintedPicker> {
+        self.at.every_model()
+    }
 }
 
 impl<'a> Driver<'a> {
@@ -236,6 +265,7 @@ impl<'a> Driver<'a> {
             waits_for_the_chat: None,
             opened: Vec::new(),
             start_key: None,
+            gave: Ok(()),
             writes: false,
         })
     }
@@ -332,6 +362,8 @@ impl<'a> Driver<'a> {
             Call::ReadRun(_) => Ok(value(&self.here.run)),
             Call::ReadThread(_) => Ok(value(&self.here.thread)),
             Call::ReadDecision(_, params) => self.decision(params),
+            Call::ReadModels(_) => Ok(value(&self.here.models)),
+            Call::ReadProviders => Ok(json!([])),
             Call::ReadVoice(params) => {
                 let kept = self.keeps.get(&params.session_id).map(String::as_str);
                 let page = params.before.as_deref().or(kept).unwrap_or("nothing");
@@ -518,6 +550,11 @@ impl<'a> Driver<'a> {
 
     // What a person does.
 
+    /// Closes the picker of models, which has every key while it is open.
+    fn leave_the_picker(&mut self) -> Outcome {
+        self.press_until(KeyCode::Esc, "the pill", |screen| screen.models().is_none())
+    }
+
     #[allow(clippy::too_many_lines)]
     fn take(&mut self, step: &Step) -> Outcome {
         match step {
@@ -569,6 +606,7 @@ impl<'a> Driver<'a> {
             } => self.answer_question(question, answer.as_deref())?,
             Step::SetAmount { amount } => self.set_amount(amount)?,
             Step::Press { button } => {
+                self.leave_the_picker()?;
                 self.go_to_the_run()?;
                 let buttons = &self.writing()?.buttons;
                 let held = buttons.iter().find(|shown| shown.label == *button);
@@ -582,9 +620,23 @@ impl<'a> Driver<'a> {
                 let key = self.key_of(item)?;
                 self.press(KeyCode::Char(key))?;
             }
-            Step::PickRunner { runner } => {
-                same(&self.list_title().as_deref(), &Some("Resume with"))?;
-                self.take_from_the_list(runner.as_str())?;
+            Step::OpenModels {} => {
+                self.go_to_the_run()?;
+                let buttons = &self.writing()?.buttons;
+                let pill = buttons.iter().find_map(|button| button.model.as_ref());
+                let label = pill.ok_or("no button has a model")?.label.clone();
+                self.walk(&label, &|stop| *stop == Stop::Model)?;
+                self.press(KeyCode::Enter)?;
+            }
+            Step::PickModel { provider, model } => {
+                let model = self.at.theme.words(model);
+                self.pick(provider, &model)?;
+                std::mem::replace(&mut self.gave, Ok(()))?;
+            }
+            Step::CloseModels {} => {
+                same(&self.at.models().is_some(), &true)?;
+                self.leave_the_picker()?;
+                same(&self.at.screen()?.on, &Some(Stop::Model))?;
             }
             Step::ResumeFromCheckpoint {} => {
                 self.go_to_reading()?;
@@ -757,11 +809,6 @@ impl<'a> Driver<'a> {
         let screen = self.at.screen()?;
         let open = screen.confirmation();
         open.ok_or_else(|| format!("the screen has {:?}", screen.desk))
-    }
-
-    fn list_title(&self) -> Option<String> {
-        let picking = self.at.screen().ok()?.picking.as_ref()?;
-        Some(picking.title.to_string())
     }
 
     /// Takes the row that reads `label` in the open list.
@@ -1060,13 +1107,18 @@ impl<'a> Driver<'a> {
                 let call = self.next(|call| !matches!(call, Call::Ask(_) | Call::StopChat(_)))?;
                 self.tell_answer(call.into(), Err(refusal(*code, fix)))
             }
-            Step::Answered { to, granted } => {
+            Step::Answered {
+                to,
+                granted,
+                picked,
+            } => {
                 let call = self.next(|call| matches!(call, Call::Resolve(_)))?;
                 self.moves(to)?;
                 let result = DecisionResolveResult {
                     run: self.here.run.clone(),
                     rebound: Vec::new(),
                     granted: granted.clone(),
+                    picked: picked.clone(),
                 };
                 self.tell_answer(call.into(), Ok(value(result)))
             }
@@ -1235,6 +1287,7 @@ impl<'a> Driver<'a> {
                         text: params.text,
                         notes: params.notes,
                         answers: params.answers,
+                        model: params.model,
                         revision: params.expected_revision.unwrap_or_default(),
                     },
                     answer,
@@ -1250,18 +1303,18 @@ impl<'a> Driver<'a> {
             },
             Step::ActSent {
                 method,
-                runner,
+                model,
                 force,
             } => {
                 let (sent, with, forced) = match self.taken()? {
                     Call::Stop(_) => ("run.stop", None, false),
                     Call::Close(_) => ("run.close", None, false),
                     Call::Sync(_) => ("run.sync", None, false),
-                    Call::Resume(params) => ("run.resume", params.runner_override, false),
+                    Call::Resume(params) => ("run.resume", params.model, false),
                     Call::Delete(params) => ("run.delete", None, params.force),
                     call => return took(&call),
                 };
-                same(&(sent, &with, forced), &(method.as_str(), runner, *force))
+                same(&(sent, &with, forced), &(method.as_str(), model, *force))
             }
             Step::GrantSent { cap, amount, node } => match self.taken()? {
                 Call::Grant(params) => same(
@@ -1349,11 +1402,6 @@ impl<'a> Driver<'a> {
 
     fn screen_opens(&mut self, opens: &ShownOpens) -> Outcome {
         match opens {
-            ShownOpens::RunnerPicker => {
-                same(&self.list_title().as_deref(), &Some("Resume with"))?;
-                let seen = self.at.look();
-                seen.says_in_order(&seen.grid(), ["Resume with", "builder", "reviewer"])
-            }
             ShownOpens::Run(run) => {
                 same(&self.at.app.screen, &ScreenId::Run)?;
                 same(&&self.at.screen()?.id, &run)?;
@@ -1410,6 +1458,10 @@ impl<'a> Driver<'a> {
         match step {
             Step::HeaderShows(shown) => self.header_shows(shown),
             Step::BoxShows(shown) => self.box_shows(shown),
+            Step::ModelsOpen { open } => {
+                let holds = self.at.screen()?.models().is_some();
+                same(&(holds, self.at.models().is_some()), &(*open, *open))
+            }
             Step::NoBox { words } => {
                 match &self.at.screen()?.desk {
                     WritingBox::Reading => same(&"", &words.as_str())?,
@@ -1630,12 +1682,25 @@ impl<'a> Driver<'a> {
         stays(&words)?;
         stated("note", words, note.as_ref())?;
 
+        for button in &held.buttons {
+            let Some(model) = &button.model else {
+                continue;
+            };
+            // Nothing stands between the pill and its button but the digit that presses it.
+            let [starts, _] = here.theme.button_frame();
+            let digit = self.at.screen()?.digit_of(&button.press);
+            let digit = digit.filter(|_| held.off.is_none());
+            let digit = digit.map(String::from).unwrap_or_default();
+            let opens = here.theme.opens_glyph();
+            stays(&[&model.label, opens, &digit, starts, &button.label].concat())?;
+        }
         let offered = held.buttons.into_iter().map(|button| ShownButton {
             label: button.label,
             to: button.to,
             main: button.main,
             recommended: button.recommended,
             off: button.off,
+            model: button.model.map(|model| model.label),
         });
         let offered: Vec<ShownButton> = offered.collect();
         for button in &offered {
@@ -1924,6 +1989,8 @@ fn read_method(call: &Call) -> Option<&'static str> {
             Some("decision.get")
         }
         Call::ReadChat(params) if params.after.is_none() => Some("side_chat.get"),
+        Call::ReadModels(_) => Some("provider.models"),
+        Call::ReadProviders => Some("provider.status"),
         _ => None,
     }
 }

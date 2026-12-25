@@ -406,12 +406,6 @@ impl TuiApp {
                     return self.follow_in_new_run(&read, &request);
                 }
             }
-            Wants::Runners => {
-                let runners = self.available_runner_overrides();
-                if let Some(screen) = self.run_screens.shown_mut() {
-                    screen.pick_runner(&runners);
-                }
-            }
             Wants::EditText => {
                 let text = self.run_screens.shown().map(|screen| {
                     let text = &screen.texts.text;

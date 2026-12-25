@@ -490,6 +490,7 @@ nodes:
                 text: Some("Please tighten".into()),
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -515,6 +516,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -647,6 +649,7 @@ nodes:
         text: Some("The tests pass".into()),
         answers: BTreeMap::new(),
         notes: Vec::new(),
+        model: None,
         delegated_actor: None,
         expected_revision: Some(run.revision),
     };
@@ -1068,6 +1071,7 @@ nodes:
             text: Some(text.into()),
             answers: BTreeMap::new(),
             notes: Vec::new(),
+            model: None,
             delegated_actor: None,
             expected_revision: Some(run.revision),
         }

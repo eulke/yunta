@@ -5,9 +5,9 @@
 ───────────────────────────────────────────────────────────────────────────────────────────── 17 more above ──
       ✓  Cap the delay at 30 seconds                                                             8b3e2f2
          src/retry.rs · proof passes · covers your note
-      ●  Stop attempt 64 from overflowing                                                 builder · opus
+      ●  Stop attempt 64 from overflowing                                      builder · Opus 5.6 · High
          src/attempt.rs · with a proof
-      ●  State the cap in the webhook guide                                               builder · opus
+      ●  State the cap in the webhook guide                                    builder · Opus 5.6 · High
          docs/webhooks.md · with a proof
 
       Choices made for you
@@ -18,12 +18,12 @@
 
          How it works · 1 risk · 1 left out
 
-      ● overflow builder · opus                                                                    5 s ▴
+      ● overflow builder · Opus 5.6 · High                                                         5 s ▴
         A shift by 64 has no result in 64 bits. checked_shl says so, and the largest number stands in
         for it.
         · Running sh tests/attempt_64_stays_bounded.sh                                        active now
 
-      ● docs builder · opus                                                                        5 s ▴
+      ● docs builder · Opus 5.6 · High                                                             5 s ▴
         The guide promises a wait that doubles for ever. I am naming the limit.
         · Running sh tests/guide_names_the_cap.sh                                             active now
 

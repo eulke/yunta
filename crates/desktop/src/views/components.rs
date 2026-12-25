@@ -1,7 +1,8 @@
 //! Shared window chrome, route indicators and run identity. Route chips use the
 //! daemon's walk, including the node holding a decision even if it is on standby.
 
-use gpui::{div, prelude::*, svg, Div, FontWeight, Hsla, Stateful, Svg};
+use gpui::{div, prelude::*, svg, Div, FontWeight, Hsla, SharedString, Stateful, Svg};
+use yunta_domain::config::KnownCli;
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::NodePath;
 use yunta_protocol::views::RunView;
@@ -50,7 +51,8 @@ pub(crate) enum Icon {
     Down,
     Check,
     Up,
-    Lock,
+    Lower,
+    Back,
     Warning,
     Spinner,
     More,
@@ -102,7 +104,8 @@ impl Icon {
             Self::Down => "M 6 9L12 15L18 9",
             Self::Check => "M 20 6L9 17L4 12",
             Self::Up => "M 5 12L12 5L19 12M 12 19V5",
-            Self::Lock => "M 5 11H19Q21 11 21 13V20Q21 22 19 22H5Q3 22 3 20V13Q3 11 5 11ZM 7 11V7A5 5 0 0 1 17 7V11",
+            Self::Lower => "M 19 12L12 19L5 12M 12 5V19",
+            Self::Back => "M 15 6L9 12L15 18",
             Self::Warning => "M 21.7 18L13.7 4Q12 1.5 10.3 4L2.3 18Q1.3 21 4 21H20Q22.7 21 21.7 18M 12 9V13M 12 17V17.1",
             Self::Spinner => "M 21 12A9 9 0 1 1 14.8 3.4",
             Self::More => "M 6 12A1 1 0 1 1 4 12A1 1 0 1 1 6 12M 13 12A1 1 0 1 1 11 12A1 1 0 1 1 13 12M 20 12A1 1 0 1 1 18 12A1 1 0 1 1 20 12",
@@ -119,6 +122,38 @@ impl Icon {
             .flex_shrink_0()
             .text_color(color)
     }
+}
+
+/// The mark of the agent that runs a model. Beside its name it is decoration, and a control that
+/// shows it alone says the name in its label.
+pub(crate) fn agent_mark(cli: Option<KnownCli>, t: &DesktopTheme, size: f32, color: Hsla) -> Svg {
+    let mark: &[u8] = match cli {
+        Some(KnownCli::Claude) => include_bytes!("marks/claude.svg"),
+        Some(KnownCli::Codex) => include_bytes!("marks/codex.svg"),
+        Some(KnownCli::Antigravity) => include_bytes!("marks/antigravity.svg"),
+        None => return Icon::Agent.draw(t, size, color),
+    };
+    svg()
+        .data(mark)
+        .size(t.scaled(size))
+        .flex_shrink_0()
+        .text_color(color)
+}
+
+/// The name of a model or of its rule beside the mark of the agent that runs it.
+pub(crate) fn marked(
+    cli: Option<KnownCli>,
+    words: impl Into<SharedString>,
+    size: f32,
+    t: &DesktopTheme,
+) -> Div {
+    div()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(t.scaled(9.))
+        .child(agent_mark(cli, t, size, t.ink_body()))
+        .child(div().min_w_0().truncate().child(words.into()))
 }
 
 pub(crate) fn icon_button(

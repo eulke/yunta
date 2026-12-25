@@ -30,19 +30,21 @@ use yunta_protocol::methods::{
 use yunta_protocol::views::{
     ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, MigrationDomain,
     MigrationPlanView, MigrationRisk, MigrationSeverity, PackSummary, PendingMigrationView,
-    ProjectInitView, ProviderModelCatalogView, ProviderStatusView, RunView, SubscriptionEvent,
-    WorkflowCheckView, WorkflowDiagnosticView, WorkflowPlace, WorkflowSourceView,
-    WorkflowSummaryView,
+    ProjectInitView, ProviderStatusView, RunView, SubscriptionEvent, WorkflowCheckView,
+    WorkflowDiagnosticView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
+use yunta_render::model_picker::ModelLists;
+use yunta_render::project_runners::ProjectRunners;
 
 use crate::actions::PRIMARY_MOD_LABEL;
+use crate::clock::Clock;
 use crate::geometry::{
     PersistedWorkspaceGeometry, WindowGeometry, MAX_BOTTOM_DOCK_PX, MAX_LEFT_DOCK_PX,
     MIN_BOTTOM_DOCK_PX, MIN_LEFT_DOCK_PX,
 };
 use crate::new_run::{NewRuns, StartAccess};
 use crate::preview::build_preview_dataset;
-use crate::run_window::{run_of, RunWindows, WallClock};
+use crate::run_window::{run_of, RunWindows};
 use crate::theme::DesktopTheme;
 use crate::workspaces_model::{
     effective_project_access, InitiativePanelState, WorkInboxState, WorkspaceAdminState,
@@ -140,7 +142,7 @@ impl FactorySection {
             Self::Settings => "Three-scope Person, Project, and Organization configuration",
             Self::Migrations => "Storage schema, projections, and configuration migrations",
             Self::Packs => "Installed workflow and prompt packs",
-            Self::Providers => "Configured provider CLIs, auto defaults, and model catalogs",
+            Self::Providers => "The CLIs that run your agents and the models each one has",
         }
     }
 
@@ -1134,6 +1136,7 @@ pub struct PaletteItem {
 /// Shared workstation state entity observed by main and tear-off windows.
 pub struct DesktopStore {
     pub theme: DesktopTheme,
+    pub clock: Clock,
     pub last_appearance: gpui::WindowAppearance,
     pub geometry_path: Option<PathBuf>,
     pub main_window_geometry: WindowGeometry,
@@ -1199,7 +1202,6 @@ pub struct DesktopStore {
     pub(crate) run_windows: RunWindows,
     /// How a diff shows in every window of a run.
     pub diff_mode: DiffViewMode,
-    pub clock: WallClock,
     pub stale_decisions: BTreeSet<DecisionId>,
     pub decision_invalidation_seq: BTreeMap<DecisionId, u64>,
     pub run_mutation_seq: u64,
@@ -1228,7 +1230,13 @@ pub struct DesktopStore {
     pub packs: Vec<PackSummary>,
     pub global_packs: Vec<PackSummary>,
     pub providers: Vec<ProviderStatusView>,
-    pub provider_models: Vec<ProviderModelCatalogView>,
+    /// The models the Providers page shows, and which question about them is on its way.
+    pub provider_models: ModelLists,
+    /// The runners of the project the app is on, as its configuration resolves. `None` until the
+    /// daemon says them.
+    pub(crate) project_runners: Option<ProjectRunners>,
+    /// Whether Settings opens at the runners, the next time it paints.
+    pub(crate) settings_at_runners: bool,
     /// The last probe asked for each provider, painted on its card in the Providers view.
     pub provider_probes: BTreeMap<String, ProviderProbe>,
     pub work_subtab: WorkSubtab,
@@ -1262,6 +1270,7 @@ impl DesktopStore {
 
         let mut store = Self {
             theme,
+            clock: Clock::default(),
             last_appearance: gpui::WindowAppearance::Dark,
             geometry_path,
             main_window_geometry: geom.main_window,
@@ -1329,7 +1338,6 @@ impl DesktopStore {
             armed_migration_confirmation: None,
             run_windows: RunWindows::default(),
             diff_mode: DiffViewMode::Unified,
-            clock: WallClock::default(),
             stale_decisions: BTreeSet::new(),
             decision_invalidation_seq: BTreeMap::new(),
             run_mutation_seq: 0,
@@ -1356,7 +1364,9 @@ impl DesktopStore {
             packs: Vec::new(),
             global_packs: Vec::new(),
             providers: Vec::new(),
-            provider_models: Vec::new(),
+            provider_models: ModelLists::default(),
+            project_runners: None,
+            settings_at_runners: false,
             provider_probes: BTreeMap::new(),
             work_subtab: WorkSubtab::MergeQueue,
             work_status_filter: None,
@@ -1441,6 +1451,7 @@ impl DesktopStore {
             .into_iter()
             .map(|(scope, src)| (scope, ConfigScopeEditorState::from_source_view(scope, src)))
             .collect();
+        self.config_project = Some(crate::preview::new_run::PROJECT.to_owned());
         for scope in [
             ConfigScope::Person,
             ConfigScope::Project,
@@ -1455,7 +1466,6 @@ impl DesktopStore {
         self.initiatives = data.initiatives;
         self.packs = data.packs;
         self.providers = data.providers;
-        self.provider_models = data.provider_models;
         self.connected_role = Some(Role::Admin);
         self.maintenance_reason = None;
         self.migration_plan = Some(data.migration_plan);
@@ -1483,6 +1493,15 @@ impl DesktopStore {
         (scope == ConfigScope::Project)
             .then(|| self.config_project.clone())
             .flatten()
+    }
+
+    /// The project of the settings on screen, by name. `None` for a layer of every project.
+    pub(crate) fn settings_project(&self) -> Option<String> {
+        let of_project = self.active_settings_scope == ConfigScope::Project;
+        of_project.then(|| {
+            let project = self.config_project.clone();
+            project.unwrap_or_else(|| "this project".to_owned())
+        })
     }
 
     pub(crate) fn sync_config_project(&mut self) {
@@ -2682,7 +2701,8 @@ impl DesktopStore {
         self.packs.clear();
         self.global_packs.clear();
         self.providers.clear();
-        self.provider_models.clear();
+        self.provider_models = ModelLists::default();
+        self.project_runners = None;
         self.provider_probes.clear();
         self.work_status_filter = None;
         self.needs_project_picker = false;

@@ -148,7 +148,6 @@ test("Work blocks confirmations when another client changes the run or the brows
   await confirm("Stop run");
   await checkStale(/^Resume$/, /Resume run/);
   await checkStale(/^Grant cap/, /^Add 37 weighted tokens/, "37");
-  await checkStale(/^Switch runner/, /Resume with runner/, "other");
   await checkStale(/^Close/, /^Close run/);
   await checkStale(/^Delete/, /Force delete stopped run/);
   await open(/^Resume$/);

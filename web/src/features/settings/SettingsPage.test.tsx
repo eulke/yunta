@@ -7,7 +7,7 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider } from "../../lib/theme";
@@ -19,6 +19,7 @@ vi.mock("../../lib/domainWasm", () => ({
 
 import { YuntaRpcError, yuntaClient } from "../../protocol/client";
 import type {
+  ConfigEdit,
   ConfigEditParams,
   ConfigField,
   ConfigForm,
@@ -26,8 +27,10 @@ import type {
   DaemonStatusView,
   InitializeResult,
   MigrationPlanView,
+  OrgPolicy,
   ProjectInitView,
 } from "../../protocol/generated";
+import { editedRunners, formOf, PICKER_SCRIPT, statusesOf } from "../models/pickerScript";
 import { SettingsPage, type SettingsScope } from "./SettingsPage";
 
 afterEach(() => {
@@ -120,6 +123,12 @@ function mountFields(
   preview: (request: ConfigEditParams) => ConfigForm | Promise<ConfigForm>,
   role: "admin" | "runner" = "admin",
   scope: SettingsScope = "project",
+  signed: OrgPolicy = {
+    max_tokens_per_run: 100,
+    daily_spend_ceiling_cents: 50,
+    adoption_max_level: 3,
+    providers_allow: ["claude"],
+  },
 ) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   let disk: ConfigSourceView = { scope: "project", source: SOURCE, revision: "rev-a" };
@@ -136,12 +145,7 @@ function mountFields(
       return {
         active: false,
         gateway_enabled: false,
-        policy: {
-          max_tokens_per_run: 100,
-          daily_spend_ceiling_cents: 50,
-          adoption_max_level: 3,
-          providers_allow: ["claude"],
-        },
+        policy: signed,
       } as never;
     if (method === "policy.save")
       return {
@@ -156,10 +160,20 @@ function mountFields(
       disk = { scope: "project", source: (params as { source: string }).source, revision: "rev-b" };
     if (method === "migration.plan") return { items: [] } as never;
     if (method === "adoption.status") return null as never;
+    if (method === "provider.models") return PICKER_SCRIPT.lists as never;
+    if (method === "provider.status") return statusesOf() as never;
     return {} as never;
   });
   renderSettings(scope, client);
   return { call, client };
+}
+
+async function sign(user: ReturnType<typeof userEvent.setup>) {
+  const confirm = await screen.findByRole<HTMLButtonElement>("button", {
+    name: "Sign & apply policy",
+  });
+  await waitFor(() => expect(confirm.disabled).toBe(false));
+  await user.click(confirm);
 }
 
 describe("SettingsPage", () => {
@@ -198,6 +212,116 @@ describe("SettingsPage", () => {
           adoption_max_level: 2,
           providers_allow: ["claude"],
         },
+      }),
+    );
+  });
+  it("signs all, some or none of the models of each provider, and shows what it signed", async () => {
+    const user = userEvent.setup();
+    const { call } = mountFields(
+      ({ source }) => ({ source, fields: [], values: {} }),
+      "admin",
+      "organization",
+      { adoption_max_level: 3, providers_allow: [], models_allow: ["codex/gpt-9", "claude/*"] },
+    );
+    const of = async (provider: string) =>
+      within(await screen.findByRole("group", { name: provider }));
+    const picked = async (provider: string) =>
+      (await of(provider)).getAllByRole<HTMLInputElement>("radio").find(({ checked }) => checked)
+        ?.labels?.[0]?.textContent;
+    const checked = async (provider: string) =>
+      (await of(provider))
+        .queryAllByRole<HTMLInputElement>("checkbox")
+        .filter((box) => box.checked)
+        .map((box) => box.labels?.[0]?.textContent?.trim());
+    expect(await picked("Claude Code")).toBe("All");
+    expect(await picked("Codex")).toBe("Some");
+    expect(await checked("Codex")).toEqual(["GPT 9 not in its list"]);
+    expect(await picked("Antigravity")).toBe("None");
+
+    const save = screen.getByRole<HTMLButtonElement>("button", { name: /Save signed policy/ });
+    expect(save.disabled).toBe(true);
+    await user.click((await of("Codex")).getByRole("checkbox", { name: /GPT 9/ }));
+    expect(screen.getByRole("alert").textContent).toBe("Choose a model of Codex, or None.");
+    expect(save.disabled).toBe(true);
+    await user.click((await of("Codex")).getByRole("checkbox", { name: "GPT 6.3 Astra" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    await user.click((await of("Claude Code")).getByRole("radio", { name: "Some" }));
+    expect(await checked("Claude Code")).toEqual([
+      "Opus 5.6",
+      "Opus 5.5",
+      "Sonnet 5.6",
+      "Haiku 5.5",
+      "Haiku 4.5",
+    ]);
+    for (const name of ["Haiku 5.5", "Opus 5.5", "Haiku 4.5"]) {
+      await user.click((await of("Claude Code")).getByRole("checkbox", { name }));
+    }
+    await user.click(save);
+    await sign(user);
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("policy.save", {
+        policy: {
+          adoption_max_level: 3,
+          providers_allow: [],
+          models_allow: [
+            "claude/claude-opus-5-6",
+            "claude/claude-sonnet-5-6",
+            "codex/gpt-6.3-astra",
+          ],
+        },
+      }),
+    );
+    expect(await screen.findByText("Signed organization policy activated.")).toBeTruthy();
+    expect(await checked("Claude Code")).toEqual(["Opus 5.6", "Sonnet 5.6"]);
+    expect(await checked("Codex")).toEqual(["GPT 6.3 Astra"]);
+    expect(save.disabled, "what was signed is what is on screen").toBe(true);
+  });
+  it("shows a family of a policy on its own row, with its versions locked until it is taken out", async () => {
+    const user = userEvent.setup();
+    const { call } = mountFields(
+      ({ source }) => ({ source, fields: [], values: {} }),
+      "admin",
+      "organization",
+      { providers_allow: [], models_allow: ["claude/opus", "codex/*"] },
+    );
+    const claude = within(await screen.findByRole("group", { name: "Claude Code" }));
+    const box = (name: string) => claude.getByRole<HTMLInputElement>("checkbox", { name });
+    expect(box("Every Opus new versions too").checked).toBe(true);
+    for (const version of ["Opus 5.6", "Opus 5.5"]) {
+      expect([box(version).checked, box(version).disabled], version).toEqual([true, true]);
+    }
+    await user.click(box("Sonnet 5.6"));
+    await user.click(box("Every Opus new versions too"));
+    expect([box("Opus 5.6").checked, box("Opus 5.6").disabled]).toEqual([false, false]);
+    await user.click(box("Opus 5.6"));
+    await user.click(screen.getByRole("button", { name: /Save signed policy/ }));
+    await sign(user);
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("policy.save", {
+        policy: {
+          providers_allow: [],
+          models_allow: ["codex/*", "claude/claude-sonnet-5-6", "claude/claude-opus-5-6"],
+        },
+      }),
+    );
+  });
+  it("shows the entries of a policy that no provider here matches, and takes them out one by one", async () => {
+    const user = userEvent.setup();
+    const { call } = mountFields(
+      ({ source }) => ({ source, fields: [], values: {} }),
+      "admin",
+      "organization",
+      { providers_allow: ["claude", "codex", "antigravity", "lab"], models_allow: [] },
+    );
+    const other = await screen.findByRole("group", { name: "Not found here" });
+    const lab = within(other).getByRole<HTMLInputElement>("checkbox", { name: /lab/ });
+    expect(lab.checked).toBe(true);
+    await user.click(lab);
+    await user.click(screen.getByRole("button", { name: /Save signed policy/ }));
+    await sign(user);
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("policy.save", {
+        policy: { providers_allow: [], models_allow: [] },
       }),
     );
   });
@@ -398,43 +522,145 @@ describe("SettingsPage", () => {
     ).toContain("good");
     expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
   });
-  it("applies an exact path edit for a dotted runner name and resets only that field", async () => {
-    const { call } = mountFields(({ source, edits }) => {
-      const op = edits?.[0];
-      return {
-        source: op ? SOURCE + op.op : source,
-        fields: [BASE],
-        values: {
-          runners: {
-            "code.review": {
-              provider: "claude",
-              ...(op?.op === "unset" ? {} : { model: op?.value ?? "sonnet" }),
-            },
-          },
-        },
-      };
+  describe("the runners of the project", () => {
+    /** A daemon whose drafts write runners, or that refuses the edits `refuses` finds wrong. */
+    const mountRunners = (
+      runners: Record<string, unknown>,
+      refuses: (edits: ConfigEdit[]) => string[] | undefined = () => undefined,
+    ) => {
+      let written = runners;
+      let drafts = 0;
+      return mountFields(({ source, edits = [] }) => {
+        const path = refuses(edits);
+        if (path)
+          throw new YuntaRpcError({
+            code: "invalid",
+            rule: "config_edit",
+            fix: "This model is not allowed",
+            data: { path },
+          });
+        if (edits.length > 0) {
+          written = editedRunners(written, edits);
+          drafts += 1;
+        }
+        const form = formOf({}, written);
+        return {
+          ...form,
+          source: drafts ? `${SOURCE}# draft ${drafts}\n` : source,
+          fields: [BASE],
+        };
+      });
+    };
+    const button = (name: string | RegExp) =>
+      screen.getByRole<HTMLButtonElement>("button", { name });
+    const openRunners = async () =>
+      userEvent.click(await screen.findByRole("button", { name: "Runners" }));
+    const takingTheDraft = ["Save", "Validate", "Preview diff", "Advanced YAML"];
+
+    it("change with one edit for each key, whatever their name has in it", async () => {
+      const { call } = mountRunners({ "code.review": { provider: "claude", model: "sonnet" } });
+      await openRunners();
+      await userEvent.click(
+        await screen.findByRole("button", { name: /^Model for code.review: / }),
+      );
+      await userEvent.click(await screen.findByRole("radio", { name: /^Opus/ }));
+      await waitFor(() =>
+        expect(call).toHaveBeenCalledWith(
+          "config.edit",
+          expect.objectContaining({
+            edits: [{ op: "set", path: ["runners", "code.review", "model"], value: "opus" }],
+          }),
+        ),
+      );
+      expect(button(/^Model for code.review: Latest Opus/)).toBeTruthy();
     });
-    fireEvent.click(await screen.findByRole("button", { name: "Runners" }));
-    fireEvent.click(screen.getByRole("button", { name: /code.review/ }));
-    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "opus" } });
-    const path = ["runners", "code.review", "model"];
-    await waitFor(() =>
+
+    it("are saved with the one being added, once it has a name and a model", async () => {
+      const { call } = mountRunners({ builder: { provider: "claude", model: "opus" } });
+      await openRunners();
+      await userEvent.click(button("Add runner"));
+      await userEvent.keyboard("docs");
+      expect(screen.getByText("unsaved")).toBeTruthy();
+      for (const name of takingTheDraft) expect(button(name).disabled).toBe(true);
+      expect(screen.getByText(/needs a name and a model/)).toBeTruthy();
+
+      // Another category does not drop it.
+      await userEvent.click(button("General"));
+      await userEvent.click(button("Runners"));
+      const name = screen.getByRole<HTMLInputElement>("textbox", { name: "Runner name" });
+      expect(name.value).toBe("docs");
+      await userEvent.type(name, "{Enter}");
+      await userEvent.click(await screen.findByRole("radio", { name: /^Sonnet/ }));
+      await userEvent.keyboard("{Enter}");
+      expect(call).not.toHaveBeenCalledWith(
+        "config.edit",
+        expect.objectContaining({ edits: expect.anything() }),
+      );
+      await userEvent.click(button("Save"));
+      await screen.findByText("Configuration saved.");
       expect(call).toHaveBeenCalledWith(
         "config.edit",
-        expect.objectContaining({ edits: [{ op: "set", path, value: "opus" }] }),
-      ),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Use automatic model" }));
-    await waitFor(() =>
-      expect(call).toHaveBeenCalledWith(
-        "config.edit",
-        expect.objectContaining({ edits: [{ op: "unset", path }] }),
-      ),
-    );
-    expect((screen.getByLabelText("Model") as HTMLInputElement).value).toBe("");
+        expect.objectContaining({
+          edits: [
+            {
+              op: "set",
+              path: ["runners", "docs"],
+              value: { provider: "claude", model: "sonnet" },
+            },
+          ],
+        }),
+      );
+      expect(call).toHaveBeenCalledWith("config.save", {
+        scope: "project",
+        source: `${SOURCE}# draft 1\n`,
+        expected: { kind: "revision", sha256: "rev-a" },
+      });
+    });
+
+    it("go back to the draft when the daemon refuses a model, which it points at", async () => {
+      const { call } = mountRunners({ builder: { provider: "claude", model: "opus" } }, (edits) =>
+        edits.length > 0 ? ["runners", "builder", "model"] : undefined,
+      );
+      await openRunners();
+      await userEvent.click(await screen.findByRole("button", { name: /^Model for builder: / }));
+      await userEvent.click(await screen.findByRole("radio", { name: /^Sonnet/ }));
+      await userEvent.keyboard("{Escape}");
+      expect(await screen.findByText("This model is not allowed")).toBeTruthy();
+      await userEvent.click(button("General"));
+      await userEvent.click(button("Fix model"));
+      expect(document.activeElement).toBe(button(/^Model for builder: Latest Sonnet/));
+      await userEvent.click(button("Undo pending edits"));
+      expect(button(/^Model for builder: Latest Opus/)).toBeTruthy();
+      expect(call).not.toHaveBeenCalledWith("config.save", expect.anything());
+    });
+
+    it("lose the one being added when the person discards the draft", async () => {
+      mountRunners({ builder: { provider: "claude", model: "opus" } });
+      await openRunners();
+      await userEvent.click(button("Add runner"));
+      await userEvent.click(button("Discard"));
+      const confirm = await screen.findByRole<HTMLButtonElement>("button", {
+        name: "Discard changes",
+      });
+      await waitFor(() => expect(confirm.disabled).toBe(false));
+      await userEvent.click(confirm);
+      expect(screen.queryByRole("textbox", { name: "Runner name" })).toBeNull();
+      expect(screen.queryByText("unsaved")).toBeNull();
+      expect(await screen.findByRole("button", { name: /^Model for builder: / })).toBeTruthy();
+    });
+
+    it("are found by what their rule reads and by what it stands for today", async () => {
+      mountRunners({
+        builder: { provider: "claude", model: "opus" },
+        reviewer: { provider: "codex", model: "gpt-6.2-sol" },
+      });
+      const search = await screen.findByLabelText("Search settings");
+      fireEvent.change(search, { target: { value: "opus 5.6" } });
+      expect(await screen.findByRole("button", { name: /^Model for builder: / })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: /^Model for reviewer: / })).toBeNull();
+    });
   });
   it.each([
-    ["Runners", "runner", "Provider", "codex", { provider: "codex" }],
     ["Providers", "provider", "Launch with", "claude", { cli: "claude" }],
     ["Commands", "command", "Command", "cargo test", { cmd: "cargo test" }],
   ] as const)(
@@ -459,7 +685,6 @@ describe("SettingsPage", () => {
         ),
       );
       expect(call).not.toHaveBeenCalledWith("config.save", expect.anything());
-      expect(call).not.toHaveBeenCalledWith("provider.models", expect.anything());
     },
   );
   it("repairs unsupported YAML without losing it or replacing the revision", async () => {

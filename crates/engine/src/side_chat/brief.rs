@@ -29,6 +29,7 @@ use yunta_workspace::diff::{DiffLine, FileDiff};
 
 use super::references::{choice_label, line_label, task_label, MarkerKey, References};
 use super::rows::Rows;
+use crate::model_views::models_in_words;
 
 /// 40 lines: the end of an output, where a failure says why. The whole of it is a file beside
 /// the page.
@@ -128,6 +129,7 @@ impl Brief {
             desk: Vec::new(),
             references: References::new(key),
             took: step_times(&record.events),
+            models: models_in_words(&record.events),
             stood_still: StoodStill::of(&record.events, record.now),
         };
         writer.run();
@@ -307,6 +309,8 @@ struct Writer<'a> {
     desk: Vec<DeskFile>,
     references: References,
     took: BTreeMap<NodePath, Vec<VisitTime>>,
+    /// What each session runs: `Opus 5.6 · High`.
+    models: BTreeMap<SessionId, String>,
     stood_still: StoodStill,
 }
 
@@ -714,9 +718,10 @@ impl Writer<'_> {
             "finished"
         };
         let on = task.map_or_else(String::new, |task| format!(", task `{task}`"));
+        let model = self.models.get(&session.id).unwrap_or(&session.model_name);
         self.line(&format!(
-            "- `{}` ({}) on `{label}`{on}: {state}. {mark}",
-            session.runner, session.model
+            "- `{}` ({model}) on `{label}`{on}: {state}. {mark}",
+            session.runner
         ));
         let said = record.said.get(&session.id).map_or(&[][..], Vec::as_slice);
         if let Some(words) = said

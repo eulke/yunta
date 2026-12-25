@@ -9,9 +9,11 @@
 //! A session resolves its provider's executable on the account's `PATH` and its login before it
 //! opens, even when the test runs an in-process provider, so [`host_paths`] plants a stub for
 //! every catalog CLI in the home's `.local/bin`, puts that directory first, and leaves a Codex
-//! login file holding no token where the person's would be. The stubs exit at once: a test that
-//! must reach a real CLI or a protocol double names it with `providers.<id>.command`, and a test
-//! of a missing login removes the file.
+//! login file holding no token where the person's would be. The stubs exit at once, so no test
+//! starts the CLI of whoever runs it, and a question for its models ends with no answer. A test
+//! that must reach a real CLI or a protocol double names it with `providers.<id>.command`, one of
+//! what a CLI offers plants another in that directory with [`crate::models::plant_cli`], and a
+//! test of a missing login removes the file.
 
 use std::path::{Path, PathBuf};
 
@@ -78,7 +80,12 @@ fn plant_login(path: &Path) {
 
 /// An executable that exits at once, standing in for a CLI the test never launches.
 fn plant_stub(path: &Path) {
-    let written = std::fs::write(path, "#!/bin/sh\nexit 0\n");
+    plant_program(path, "#!/bin/sh\nexit 0\n");
+}
+
+/// Writes `text` at `path` as an executable.
+pub(crate) fn plant_program(path: &Path, text: &str) {
+    let written = std::fs::write(path, text);
     assert!(
         written.is_ok(),
         "cannot plant `{}`: {written:?}",

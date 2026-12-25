@@ -1,7 +1,7 @@
 import { Check, Search } from "lucide-react";
 import { type KeyboardEvent, useEffect, useRef, useState } from "react";
+import { PickerList } from "../../components/Picker";
 import { type NewRun, NO_WORKFLOW_MATCHES } from "./newRun";
-import { PickerList } from "./Picker";
 
 /** The workflows on offer, searched by what a person types. */
 export function WorkflowPicker({

@@ -57,6 +57,12 @@ impl DesktopTransport for StubTransport {
     }
 }
 
+/// Leaves the sample with its run that waits for a review and the one at work.
+fn keep_two_runs(store: &mut DesktopStore) {
+    let runs = store.runs.iter().take(2).cloned().collect();
+    store.apply_runs_snapshot(runs);
+}
+
 #[test]
 fn menus_keybindings_and_atomic_geometry_roundtrip_hold() {
     let bindings = build_keybindings();
@@ -1486,6 +1492,7 @@ async fn gpui_destructive_inline_confirmations_enforce_arm_lock_and_auto_disarm(
         is_preview: true,
     };
 
+    let blank = cx.add_window(|_, _| gpui::Empty);
     let (store, factory, canvas) = cx.update(|cx| {
         let mut s = DesktopStore::new(
             preview_opt.clone(),
@@ -1521,7 +1528,10 @@ async fn gpui_destructive_inline_confirmations_enforce_arm_lock_and_auto_disarm(
         let store = cx.new(|_| s);
         let connection =
             cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
-        let factory = cx.new(|cx| FactoryWorkspaceView::new(store.clone(), connection.clone(), cx));
+        let factory = blank.update(cx, |_, window, cx| {
+            cx.new(|cx| FactoryWorkspaceView::new(store.clone(), connection.clone(), window, cx))
+        });
+        let factory = factory.unwrap();
         let canvas = cx.new(|cx| {
             let mut view = WorkflowCanvasView::new(store.clone(), connection.clone(), cx);
             view.bind_workflow("feature", cx);
@@ -3438,215 +3448,6 @@ async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non
         apply_params["expected_revisions"]["config.project.auto_models"],
         json!("rev-init-1")
     );
-}
-
-#[gpui::test]
-async fn gpui_providers_view_decodes_and_renders_truthful_model_catalogs(cx: &mut TestAppContext) {
-    use yunta_desktop::FactorySection;
-    use yunta_protocol::methods::Role;
-    use yunta_protocol::views::{
-        DaemonStatusView, MigrationPlanView, ModelDiscoverySource, ProviderModelCatalogView,
-        ProviderStatusView,
-    };
-
-    struct ProvidersTransport {
-        notify: Arc<tokio::sync::Notify>,
-    }
-
-    impl DesktopTransport for ProvidersTransport {
-        fn connected_role(&self) -> Option<Role> {
-            Some(Role::Admin)
-        }
-
-        fn invoke<'a>(
-            &'a self,
-            method: Method,
-            _params: Value,
-        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
-            let notify = Arc::clone(&self.notify);
-            Box::pin(async move {
-                notify.notify_waiters();
-                match method {
-                    Method::DaemonStatus => Ok(serde_json::to_value(DaemonStatusView {
-                        version: "0.1.0".to_string(),
-                        uptime_secs: 3,
-                        sandbox_backend: "seatbelt".to_string(),
-                        live_runs: 0,
-                        waiting_runs: 0,
-                        socket_path: "/tmp/prov.sock".to_string(),
-                        build_id: None,
-                        exe_path: None,
-                        exe_fingerprint: None,
-                        instance_id: None,
-                        active_clients: 1,
-                        failed_deliveries: 0,
-                        maintenance_reason: None,
-                        warnings: Vec::new(),
-                        trust: Default::default(),
-                        notices: Vec::new(),
-                    })
-                    .unwrap()),
-                    Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
-                        ready: true,
-                        maintenance_mode: false,
-                        schema_version: 7,
-                        supported_schema_version: 7,
-                        projection_version: 1,
-                        supported_projection_version: 1,
-                        items: Vec::new(),
-                    })
-                    .unwrap()),
-                    Method::ProviderStatus => Ok(serde_json::to_value(vec![
-                        ProviderStatusView {
-                            id: "claude".to_string(),
-                            binary: "claude".to_string(),
-                            available: true,
-                            hosts: vec!["api.anthropic.com".to_string()],
-                            loopback_ipc: false,
-                            runner_models: Default::default(),
-                            gateway: None,
-                            issues: Vec::new(),
-                        },
-                        ProviderStatusView {
-                            id: "codex".to_string(),
-                            binary: "codex".to_string(),
-                            available: true,
-                            hosts: vec!["api.openai.com".to_string()],
-                            loopback_ipc: true,
-                            runner_models: Default::default(),
-                            gateway: None,
-                            issues: Vec::new(),
-                        },
-                    ])
-                    .unwrap()),
-                    Method::ProviderModels => Ok(serde_json::to_value(vec![
-                        ProviderModelCatalogView {
-                            provider: "claude".to_string(),
-                            source: ModelDiscoverySource::RollingAliases,
-                            supports_auto: true,
-                            default_model: None,
-                            models: vec!["sonnet".to_string(), "opus".to_string()],
-                            note: Some("Rolling CLI aliases".to_string()),
-                        },
-                        ProviderModelCatalogView {
-                            provider: "codex".to_string(),
-                            source: ModelDiscoverySource::Live,
-                            supports_auto: true,
-                            default_model: Some("codex-default".to_string()),
-                            models: vec!["codex-default".to_string()],
-                            note: None,
-                        },
-                        ProviderModelCatalogView {
-                            provider: "acp".to_string(),
-                            source: ModelDiscoverySource::Observed,
-                            supports_auto: true,
-                            default_model: None,
-                            models: vec!["observed-model".to_string()],
-                            note: Some("Passively observed from session handshake".to_string()),
-                        },
-                        ProviderModelCatalogView {
-                            provider: "custom".to_string(),
-                            source: ModelDiscoverySource::Unavailable,
-                            supports_auto: false,
-                            default_model: None,
-                            models: Vec::new(),
-                            note: Some("Binary missing on PATH".to_string()),
-                        },
-                    ])
-                    .unwrap()),
-                    Method::RunList | Method::WorkflowList | Method::ProjectList => {
-                        Ok(json!({ "items": [], "next_cursor": null }))
-                    }
-                    _ => Ok(json!({ "ok": true })),
-                }
-            })
-        }
-    }
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let notify = Arc::new(tokio::sync::Notify::new());
-    let transport: Arc<dyn DesktopTransport> = Arc::new(ProvidersTransport {
-        notify: Arc::clone(&notify),
-    });
-    let live_opt = DaemonOption {
-        id: "local:/tmp/prov.sock".to_string(),
-        label: "prov-local".to_string(),
-        is_remote: false,
-        is_preview: false,
-    };
-
-    let (store, connection) = cx.update(|cx| {
-        let store = cx.new(|_| {
-            DesktopStore::new(
-                live_opt.clone(),
-                vec![live_opt],
-                PersistedWorkspaceGeometry::default(),
-                None,
-            )
-        });
-        let connection =
-            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
-        (store, connection)
-    });
-
-    let main_handle =
-        cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
-    let mut main_cx = VisualTestContext::from_window(main_handle.into(), cx);
-
-    store.update(&mut main_cx, |s, cx| {
-        s.open_factory_tab(FactorySection::Providers);
-        cx.notify();
-    });
-    connection.update(&mut main_cx, |c, cx| {
-        c.hydrate_factory_section(FactorySection::Providers, cx);
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        main_cx.run_until_parked();
-        if store.read_with(&main_cx, |s, _| s.provider_models.len() == 4) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "provider.models load timed out");
-        let n = Arc::clone(&notify);
-        let _ = rt.block_on(async move {
-            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
-        });
-    }
-
-    store.read_with(&main_cx, |s, _| {
-        assert_eq!(s.providers.len(), 2);
-        assert_eq!(s.provider_models.len(), 4);
-        assert_eq!(
-            s.provider_models[0].source,
-            ModelDiscoverySource::RollingAliases
-        );
-        assert!(s.provider_models[0].supports_auto);
-        assert_eq!(s.provider_models[1].source, ModelDiscoverySource::Live);
-        assert_eq!(
-            s.provider_models[1].default_model.as_deref(),
-            Some("codex-default")
-        );
-        assert_eq!(s.provider_models[2].source, ModelDiscoverySource::Observed);
-        assert_eq!(
-            s.provider_models[3].source,
-            ModelDiscoverySource::Unavailable
-        );
-        assert!(!s.provider_models[3].supports_auto);
-        assert!(matches!(
-            s.active_session()
-                .and_then(|sess| sess.active_tab())
-                .map(|t| &t.kind),
-            Some(yunta_desktop::workspace::TabKind::FactoryView {
-                section: FactorySection::Providers
-            })
-        ));
-    });
-    // Force a full GPUI layout/paint cycle with all four ModelDiscoverySource variants populated.
-    main_cx.run_until_parked();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5826,7 +5627,7 @@ fn providers_view_reads_the_gateway_of_each_provider(cx: &mut TestAppContext) {
     use yunta_protocol::methods::Role;
     use yunta_protocol::views::{
         DaemonStatusView, GatewayStatusState, MigrationPlanView, ProviderGatewayStatusView,
-        ProviderModelCatalogView, ProviderStatusView,
+        ProviderStatusView,
     };
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -5919,9 +5720,7 @@ fn providers_view_reads_the_gateway_of_each_provider(cx: &mut TestAppContext) {
                         },
                     ])
                     .unwrap()),
-                    Method::ProviderModels => {
-                        Ok(serde_json::to_value(Vec::<ProviderModelCatalogView>::new()).unwrap())
-                    }
+                    Method::ProviderModels => Ok(json!([])),
                     Method::WorkflowList
                     | Method::RunList
                     | Method::ProjectList
@@ -6148,6 +5947,7 @@ fn the_inbox_keeps_its_last_known_count_while_it_is_offline() {
     use yunta_desktop::workspace::ConnectionState;
     let option = DaemonTarget::OfflinePreview.to_option();
     let mut store = DesktopStore::new(option.clone(), vec![option], Default::default(), None);
+    keep_two_runs(&mut store);
     let before = store.pending_decision_count();
     assert_ne!(before, 0);
     store.connection_state = ConnectionState::Disconnected("offline".into());
@@ -6407,21 +6207,18 @@ fn native_settings_patch_the_selected_layer_and_keep_pending_text(cx: &mut TestA
     assert!(ui.debug_bounds("settings-save-btn").is_none());
     assert_eq!(editor(&ui).saved_source, original.saved_source);
     click(&mut ui, "settings-cancel");
-    click(&mut ui, "settings-section-Runners");
-    click(&mut ui, "settings-add-runners");
+    click(&mut ui, "settings-section-Commands");
+    click(&mut ui, "settings-add-commands");
     ui.simulate_input("backup");
     ui.run_until_parked();
-    click(&mut ui, "settings-field-provider");
-    ui.simulate_input("codex");
-    ui.run_until_parked();
-    click(&mut ui, "settings-field-model");
-    ui.simulate_input("local-model");
+    click(&mut ui, "settings-field-cmd");
+    ui.simulate_input("echo saved");
     ui.run_until_parked();
     click(&mut ui, "settings-apply");
     let draft = editor(&ui).draft_source;
-    assert!(draft.contains("local-model"), "{draft}");
+    assert!(draft.contains("echo saved"), "{draft}");
     assert!(draft.contains("# Project repository policy") && draft.contains("cargo test"));
-    assert!(ui.debug_bounds("settings-edit-runners-backup").is_some());
+    assert!(ui.debug_bounds("settings-edit-commands-backup").is_some());
     click(&mut ui, "settings-mode");
     assert!(ui.debug_bounds("settings-search").is_none());
     click(&mut ui, "settings-mode");
@@ -6456,6 +6253,7 @@ fn the_inbox_and_the_runs_go_back_to_what_was_written(cx: &mut TestAppContext) {
         cx.bind_keys(build_keybindings());
         let preview = DaemonTarget::OfflinePreview.to_option();
         let mut state = DesktopStore::new(preview.clone(), vec![preview], Default::default(), None);
+        keep_two_runs(&mut state);
         let (run, summary) = state.all_open_decisions().remove(0);
         state.open_inbox();
         state.inbox.return_to = None;
@@ -6597,8 +6395,9 @@ fn the_keys_go_to_the_inbox_and_back_to_what_was_written(cx: &mut TestAppContext
     let (store, connection) = cx.update(|cx| {
         cx.bind_keys(build_keybindings());
         let preview = DaemonTarget::OfflinePreview.to_option();
-        let store =
-            cx.new(|_| DesktopStore::new(preview.clone(), vec![preview], Default::default(), None));
+        let mut state = DesktopStore::new(preview.clone(), vec![preview], Default::default(), None);
+        keep_two_runs(&mut state);
+        let store = cx.new(|_| state);
         let connection = cx.new(|cx| {
             DaemonConnection::new(
                 Arc::new(StubTransport),
@@ -7399,34 +7198,45 @@ fn a_decision_asked_for_while_it_is_read_is_read_once_more(cx: &mut TestAppConte
 /// and keys a person uses and read back from what the window paints.
 #[cfg(unix)]
 mod new_run_script {
-    use std::collections::{BTreeSet, VecDeque};
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::fmt::Debug;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
     use std::sync::Mutex;
 
-    use gpui::{Bounds, Focusable as _, KeyUpEvent, Keystroke, Modifiers, MouseButton, Pixels};
+    use gpui::{px, Bounds, Focusable as _, KeyUpEvent, Keystroke, Modifiers, MouseButton, Pixels};
     use tokio::sync::oneshot;
+    use yunta_desktop::clock::Clock;
     use yunta_desktop::connection::EpochNotification;
     use yunta_desktop::workspace::ConnectionState;
+    use yunta_domain::config::KnownCli;
     use yunta_domain::event::{DecisionKind, RunStatus, RunTarget};
-    use yunta_domain::id::{DecisionId, NodePath, ProjectId, RunId, SessionId};
+    use yunta_domain::id::{DecisionId, NodePath, ProjectId, RunId, SessionId, Timestamp};
     use yunta_domain::launch::SandboxBackend;
     use yunta_domain::outline::RouteStopMark;
     use yunta_domain::workspaces::{Access, Workspace, WorkspaceListResult};
     use yunta_protocol::error::ErrorCode;
     use yunta_protocol::methods::{
-        PreflightMode, Role, RunPreflightParams, RunRequest, RunStartParams, SessionMessageParams,
+        DecisionResolveParams, DecisionSubmission, ModelRefresh, PreflightMode,
+        ProviderModelsParams, Role, RunPreflightParams, RunRequest, RunResumeParams,
+        RunStartParams, SessionMessageParams,
     };
     use yunta_protocol::views::{
-        DaemonStatusView, DecisionSummaryView, MigrationPlanView, RunChange, RunView, SessionView,
-        SubscriptionEvent, WorkflowInputKind, WorkflowInputView,
+        DaemonStatusView, DecisionSummaryView, DecisionView, MigrationPlanView, ProviderModelsView,
+        ProviderStatusView, RunChange, RunView, SessionView, SubscriptionEvent, WorkflowInputKind,
+        WorkflowInputView,
     };
+    use yunta_testkit::model_picker::{CaseLists, ListChange};
     use yunta_testkit::new_run::{
-        NewRunScript, ScriptCase, ScriptWorkflow, Sent, ShownPill, ShownPillState, ShownRun, Step,
-        Verdict, REQUEST_FIELD,
+        NewRunScript, ScriptCase, ScriptWorkflow, Sent, ShownModelPill, ShownModels, ShownPill,
+        ShownPillState, ShownRun, ShownStepModels, ShownStepRow, Step, Verdict, REQUEST_FIELD,
     };
 
     use super::*;
+
+    mod model_picker_script;
+    mod picker;
+    mod providers;
+    mod studio;
 
     /// The daemon a fresh desk connects to.
     const HOME_DAEMON: &str = "local:/tmp/new-run.sock";
@@ -7447,12 +7257,26 @@ mod new_run_script {
         Preflight(RunPreflightParams),
         Start(RunStartParams),
         Message(SessionMessageParams),
+        Resume(RunResumeParams),
+        Resolve(DecisionResolveParams),
     }
 
-    /// Every request of one method the screen sent, oldest first: the run it names, and the
-    /// answer it still waits for until a step gives it.
-    #[derive(Default)]
-    struct Asked(Vec<(RunRequest, Option<Answer>)>);
+    /// Every request of one method the screen sent, oldest first: what it asks, and the answer it
+    /// still waits for until a step gives it.
+    struct Asked<T>(Vec<(T, Option<Answer>)>);
+
+    impl<T> Default for Asked<T> {
+        fn default() -> Self {
+            Self(Vec::new())
+        }
+    }
+
+    /// What `provider.models` answers with some changes on top of what the case says.
+    type Lists =
+        Box<dyn Fn(&BTreeMap<String, ListChange>) -> Vec<ProviderModelsView> + Send + Sync>;
+
+    /// What a method answers with its parameters. `None` leaves it to the rest of the daemon.
+    type Answers = Box<dyn Fn(Method, Value) -> Option<Value> + Send + Sync>;
 
     /// A daemon serving the script's project: it answers every request but the screen's own two
     /// at once, records each `run.preflight` and `run.start`, and holds them until a step
@@ -7470,8 +7294,22 @@ mod new_run_script {
         /// Held by a test to keep `workflow.list` from answering.
         listing: Arc<tokio::sync::Mutex<()>>,
         sent: Mutex<VecDeque<Request>>,
-        preflights: Mutex<Asked>,
-        starts: Mutex<Asked>,
+        preflights: Mutex<Asked<RunRequest>>,
+        starts: Mutex<Asked<RunRequest>>,
+        /// The moment the window opens at.
+        now: Timestamp,
+        lists: Lists,
+        /// Whether a step answers each `provider.models`.
+        lists_by_step: bool,
+        listings: Mutex<Asked<ModelRefresh>>,
+        /// The `provider.models` no step took yet, oldest first, when steps answer them.
+        models_asked: Mutex<VecDeque<ModelRefresh>>,
+        /// What `provider.status` answers.
+        statuses: Mutex<Vec<ProviderStatusView>>,
+        /// What `decision.get` answers, in place of a gate.
+        decision: Option<DecisionView>,
+        /// How it keeps the configuration, when it has any.
+        config: Option<Answers>,
         /// What the daemon tells its subscribers.
         pushes: tokio::sync::broadcast::Sender<EpochNotification>,
         /// The topics the app is subscribed to.
@@ -7518,6 +7356,12 @@ mod new_run_script {
 
     impl ScriptDaemon {
         fn new(script: NewRunScript) -> Self {
+            Self::with_lists(script, CaseLists::default())
+        }
+
+        /// One whose providers list what `case` says.
+        fn with_lists(script: NewRunScript, case: CaseLists) -> Self {
+            let lists_by_step = case.by_step;
             let target = RunTarget {
                 project_id: script.project.name.clone(),
                 repository_id: ProjectId::example(),
@@ -7539,7 +7383,16 @@ mod new_run_script {
                 run.target = Some(target.clone());
             }
             let workspace = workspace(WORKSPACE, &[&script.project.name], Access::Approve);
+            let listed = script.clone();
             Self {
+                now: script.now,
+                lists: Box::new(move |changes| listed.listed(&case, changes)),
+                lists_by_step,
+                listings: Mutex::default(),
+                models_asked: Mutex::default(),
+                statuses: Mutex::default(),
+                decision: None,
+                config: None,
                 script,
                 role: Mutex::new(Role::Admin),
                 maintenance: Mutex::default(),
@@ -7591,13 +7444,9 @@ mod new_run_script {
         }
 
         /// Holds the request until a step answers it, and returns that answer.
-        async fn held(
-            &self,
-            queue: &Mutex<Asked>,
-            run: RunRequest,
-        ) -> Result<Value, ProtocolError> {
+        async fn held<T>(&self, queue: &Mutex<Asked<T>>, asked: T) -> Result<Value, ProtocolError> {
             let (tx, rx) = oneshot::channel();
-            queue.lock().unwrap().0.push((run, Some(tx)));
+            queue.lock().unwrap().0.push((asked, Some(tx)));
             self.progress.fetch_add(1, Ordering::SeqCst);
             self.notify.notify_waiters();
             let answer = rx.await.unwrap_or_else(|_| {
@@ -7612,28 +7461,28 @@ mod new_run_script {
         }
 
         /// Answers the request of `queue` sent `back` requests before the newest one, with what
-        /// `answer` makes of its run.
-        fn answer(
+        /// `answer` makes of what it asked.
+        fn answer<T: Clone>(
             &self,
-            queue: &Mutex<Asked>,
+            queue: &Mutex<Asked<T>>,
             back: usize,
             what: &str,
-            answer: impl FnOnce(&RunRequest) -> Result<Value, ProtocolError>,
+            answer: impl FnOnce(&T) -> Result<Value, ProtocolError>,
         ) {
-            let (run, tx) = {
+            let (asked, tx) = {
                 let mut asked = queue.lock().unwrap();
                 let at = asked
                     .0
                     .len()
                     .checked_sub(1 + back)
                     .unwrap_or_else(|| panic!("no {what} was sent {back} before the newest"));
-                let (run, tx) = &mut asked.0[at];
+                let (of, tx) = &mut asked.0[at];
                 let tx = tx
                     .take()
                     .unwrap_or_else(|| panic!("that {what} is answered already"));
-                (run.clone(), tx)
+                (of.clone(), tx)
             };
-            assert!(tx.send(answer(&run)).is_ok(), "the {what} was dropped");
+            assert!(tx.send(answer(&asked)).is_ok(), "the {what} was dropped");
         }
 
         /// The run a request is about.
@@ -7653,7 +7502,7 @@ mod new_run_script {
         }
 
         /// Whether a request of `queue` still waits for its answer.
-        fn awaits(queue: &Mutex<Asked>) -> bool {
+        fn awaits<T>(queue: &Mutex<Asked<T>>) -> bool {
             queue.lock().unwrap().0.iter().any(|(_, tx)| tx.is_some())
         }
     }
@@ -7724,6 +7573,16 @@ mod new_run_script {
                         self.sent.lock().unwrap().push_back(Request::Start(start));
                         return self.held(&self.starts, run).await;
                     }
+                    Method::ProviderModels => {
+                        let ProviderModelsParams { refresh } =
+                            serde_json::from_value(params).expect("provider.models reads");
+                        if self.lists_by_step {
+                            self.models_asked.lock().unwrap().push_back(refresh);
+                            return self.held(&self.listings, refresh).await;
+                        }
+                        Ok(json!((self.lists)(&BTreeMap::new())))
+                    }
+                    Method::ProviderStatus => Ok(json!(*self.statuses.lock().unwrap())),
                     Method::SessionSteer => {
                         let message = serde_json::from_value(params).expect("session.steer reads");
                         self.sent
@@ -7732,6 +7591,23 @@ mod new_run_script {
                             .push_back(Request::Message(message));
                         Ok(json!({ "ok": true }))
                     }
+                    Method::RunResume => {
+                        let asked = serde_json::from_value(params).expect("run.resume reads");
+                        self.sent.lock().unwrap().push_back(Request::Resume(asked));
+                        // The run stays stopped, so a case can go on with it again.
+                        Err(ProtocolError::new(ErrorCode::Refused, None, "Not yet."))
+                    }
+                    Method::DecisionResolve => {
+                        let DecisionSubmission { answer, .. } =
+                            serde_json::from_value(params).expect("decision.resolve reads");
+                        self.sent
+                            .lock()
+                            .unwrap()
+                            .push_back(Request::Resolve(answer));
+                        // The decision stays open, so a case can answer it again.
+                        Err(ProtocolError::new(ErrorCode::Refused, None, "Not yet."))
+                    }
+                    Method::DecisionGet if self.decision.is_some() => Ok(json!(self.decision)),
                     Method::DecisionGet => Ok(json!({
                         "id": params["decision_id"],
                         "run": params["run_id"],
@@ -7763,7 +7639,11 @@ mod new_run_script {
                     Method::RunThread => self.run_named(&params).map(|run| thread_of(&run)),
                     Method::ProjectList => listed(json!([self.script.project.name])),
                     Method::DecisionList => listed(json!([])),
-                    _ => Ok(json!({ "ok": true })),
+                    method => {
+                        let config = self.config.as_ref();
+                        let answer = config.and_then(|config| config(method, params));
+                        Ok(answer.unwrap_or_else(|| json!({ "ok": true })))
+                    }
                 };
                 self.progress.fetch_add(1, Ordering::SeqCst);
                 self.notify.notify_waiters();
@@ -7814,6 +7694,8 @@ mod new_run_script {
         store: gpui::Entity<DesktopStore>,
         connection: gpui::Entity<DaemonConnection>,
         main: gpui::WindowHandle<MainWindow>,
+        /// How long after [`ScriptDaemon::now`] it is, in milliseconds.
+        later: Arc<AtomicI64>,
         starts_with: StartsWith,
         /// The window the person looks at.
         cx: VisualTestContext,
@@ -7843,19 +7725,27 @@ mod new_run_script {
             visit,
             runner: runner.to_string(),
             provider: "codex".to_string(),
+            cli: Some(KnownCli::Codex),
             model: "gpt-6.2-sol".to_string(),
+            model_name: "GPT 6.2 Sol".to_string(),
+            effort: Some("medium".to_string()),
+            took_over: None,
             active: true,
             parked: false,
             backend: SandboxBackend::Seatbelt,
         }
     }
 
-    /// The thread of `run` with nothing in it but who takes the person's words: the decision that
-    /// waits, else the agent at work, else the one that comes first.
+    /// The thread of `run` with nothing in it but who takes the person's words: the run after one
+    /// that stopped, the decision that waits, else the agent at work, else the one that comes first.
     fn thread_of(run: &RunView) -> Value {
         let decision = run.decisions.iter().find(|decision| decision.open);
         let agent = run.sessions.iter().find(|session| session.active);
         let (to, label) = match (decision, agent) {
+            _ if run.status == RunStatus::Stopped => (
+                json!({ "kind": "next_run" }),
+                "Start over with a change".to_string(),
+            ),
             (Some(decision), _) => (
                 json!({ "kind": "decision", "decision": decision.id }),
                 format!("Answer {}", decision.node),
@@ -7899,15 +7789,21 @@ mod new_run_script {
                 .build()
                 .unwrap();
             let daemon = Arc::new(daemon);
+            let later = Arc::new(AtomicI64::new(0));
             let (store, connection) = cx.update(|cx| {
                 cx.bind_keys(build_keybindings());
                 let store = cx.new(|_| {
-                    DesktopStore::new(
+                    let mut store = DesktopStore::new(
                         daemon_option(HOME_DAEMON),
                         vec![daemon_option(HOME_DAEMON), daemon_option(OTHER_DAEMON)],
                         PersistedWorkspaceGeometry::default(),
                         None,
-                    )
+                    );
+                    let (starts, later) = (daemon.now, Arc::clone(&later));
+                    store.clock = Clock::driven_by(move || {
+                        Timestamp::from_millis(starts.as_millis() + later.load(Ordering::SeqCst))
+                    });
+                    store
                 });
                 let transport: Arc<dyn DesktopTransport> = daemon.clone();
                 let connection = cx.new(|cx| {
@@ -7924,6 +7820,7 @@ mod new_run_script {
                 store,
                 connection,
                 main,
+                later,
                 starts_with: StartsWith::Button,
                 cx: VisualTestContext::from_window(main.into(), cx),
                 window: main.into(),
@@ -7987,6 +7884,15 @@ mod new_run_script {
                 }
             }
             panic!("the window and the daemon never settled");
+        }
+
+        /// Lets `ms` go by, with everything the app does meanwhile.
+        fn passes(&mut self, ms: u32) {
+            self.later.fetch_add(i64::from(ms), Ordering::SeqCst);
+            let ms = Duration::from_millis(u64::from(ms));
+            self.cx.executor().advance_clock(ms);
+            self.store.update(&mut self.cx, |_, cx| cx.notify());
+            self.settle();
         }
 
         /// Goes to `window`. A window that is not active reports no blur, and leaving a field is
@@ -8199,7 +8105,13 @@ mod new_run_script {
         /// opens.
         fn open_picker(&mut self, control: &str) -> bool {
             if !self.at(control).open {
+                let sent = self.daemon.sent.lock().unwrap().len();
                 self.click(control);
+                // Going to another control leaves the text and closes the picker that was open,
+                // and either is checked on its own.
+                let mut asked = self.daemon.sent.lock().unwrap().split_off(sent);
+                asked.retain(|request| !matches!(request, Request::Preflight(_)));
+                assert!(asked.is_empty(), "opening `{control}` sent {asked:?}");
             }
             let open = self.at(control).open;
             let still = ScriptDaemon::awaits(&self.daemon.starts);
@@ -8219,29 +8131,77 @@ mod new_run_script {
             assert!(!self.at(id).open, "a value picked closes the list");
         }
 
-        /// What people call the model of `runner`.
-        fn model_label(&self, runner: Option<&str>) -> String {
-            let Some(runner) = runner else {
-                return "Workflow default".to_string();
-            };
-            let mut models = self.daemon.script.models.iter();
-            let model = models.find(|model| model.name == runner).unwrap();
-            let named = [model.model.as_deref(), model.effort.as_deref()];
-            named.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+        /// What the model pill reads. The provider is its mark, which its name says in words.
+        fn model_pill(&mut self) -> ShownModelPill {
+            let pill = self.at("new-run-pill-model");
+            let label = self.at("new-run-pill-model-reads").says().to_string();
+            let lists = (self.daemon.lists)(&BTreeMap::new());
+            let named = lists.iter().map(|list| list.provider_name.clone());
+            let mut named = named.filter(|name| pill.label.ends_with(&format!(", {name}")));
+            let provider = named.next();
+            let clis = [KnownCli::Claude, KnownCli::Codex, KnownCli::Antigravity];
+            let mut marks: Vec<_> = clis
+                .into_iter()
+                .filter_map(|cli| {
+                    let mark = format!("new-run-mark-{}", cli.profile().id);
+                    Some((self.bounds(&mark)?.left(), cli))
+                })
+                .collect();
+            marks.sort_by(|(left, _), (right, _)| left.partial_cmp(right).unwrap());
+            ShownModelPill {
+                label,
+                provider,
+                marks: marks.into_iter().map(|(_, cli)| cli).collect(),
+                state: Self::pill_state(&pill),
+                spoken: pill.label,
+            }
         }
 
-        fn pick_model(&mut self, path: Option<&str>, runner: Option<&str>) {
-            if !self.open_picker("new-run-pill-model") {
-                return;
+        fn pill_state(pill: &Painted) -> ShownPillState {
+            match pill.description.as_str() {
+                "" => ShownPillState::Default,
+                "Changed" => ShownPillState::Changed,
+                "Needs attention" => ShownPillState::Problem,
+                other => panic!("a pill says {other}"),
             }
-            let row = format!("new-run-model-{}", runner.unwrap_or_default());
-            if self.workflow().steps.len() == 1 {
-                self.click(&row);
-                assert!(self.find("new-run-picker").is_none(), "a pick closes it");
-                return;
+        }
+
+        /// The list of steps in the model picker.
+        fn step_models(&mut self) -> ShownStepModels {
+            assert_eq!(self.at("new-run-picker").label, "Models");
+            assert!(!self.shows_models(), "the picker lists the steps");
+            let rows = self.numbered("new-run-step-").into_iter();
+            let rows = rows.map(|row| {
+                let (changed, stop) = match row.description.strip_prefix("Changed") {
+                    Some(rest) => (true, rest.strip_prefix(". ").unwrap_or(rest)),
+                    None => (false, row.description.as_str()),
+                };
+                ShownStepRow {
+                    changed,
+                    stop: (!stop.is_empty()).then(|| stop.to_string()),
+                    steps: row.label,
+                    model: row.value,
+                }
+            });
+            let rows = rows.collect();
+            ShownStepModels {
+                all: self.find("new-run-step-all").map(|all| all.value),
+                rows,
+                keep: self.find("new-run-keep").map(|at| at.says().to_string()),
+                back_to_defaults: self.find("new-run-defaults").is_some(),
             }
-            let label = self.model_label(runner);
-            self.pick_value(&format!("new-run-models-{}", path.unwrap_or("all")), &label);
+        }
+
+        /// The models of one row in the model picker.
+        fn row_models(&mut self) -> ShownModels {
+            let title = self.find("model-title").map(|at| at.says().to_string());
+            ShownModels {
+                title: title.unwrap_or_else(|| self.at("new-run-picker").label),
+                goes_back: self.find("model-back").is_some(),
+                by_step: self.find("model-by-step").is_some(),
+                sections: self.sections(),
+                no_match: self.no_match(),
+            }
         }
 
         fn choose(&mut self, field: &str, value: &str) {
@@ -8306,6 +8266,21 @@ mod new_run_script {
                 Ok(json!(report))
             });
             self.settle();
+        }
+
+        /// Answers the newest `provider.models`.
+        fn list_models(&mut self, changes: &BTreeMap<String, ListChange>) {
+            let daemon = Arc::clone(&self.daemon);
+            daemon.answer(&daemon.listings, 0, "provider.models", |_| {
+                Ok(json!((daemon.lists)(changes)))
+            });
+            self.settle();
+        }
+
+        /// The oldest `provider.models` no step took yet asks with `refresh`.
+        fn models_were_asked(&self, refresh: ModelRefresh) {
+            let asked = self.daemon.models_asked.lock().unwrap().pop_front();
+            same(&asked, &Some(refresh), "the next provider.models");
         }
 
         fn answer_start(
@@ -8397,6 +8372,21 @@ mod new_run_script {
             assert!(sent.is_empty(), "the screen sent {sent:?}");
         }
 
+        fn no_list_asked(&self) {
+            let asked = self.daemon.models_asked.lock().unwrap();
+            assert!(
+                asked.is_empty(),
+                "the screen asked for the models: {asked:?}"
+            );
+        }
+
+        /// Every `provider.models` was taken and answered.
+        fn no_list_awaited(&self) {
+            self.no_list_asked();
+            let awaits = ScriptDaemon::awaits(&self.daemon.listings);
+            assert!(!awaits, "a provider.models waits for its answer");
+        }
+
         /// The request the daemon receives when the screen sends exactly `sent`.
         fn request(&self, sent: &Sent) -> RunRequest {
             RunRequest {
@@ -8429,9 +8419,35 @@ mod new_run_script {
                         assert!(self.find("new-run-picker").is_none(), "a pick closes it");
                     }
                 }
-                Step::PickModel { path, runner } => {
-                    self.pick_model(path.as_deref(), runner.as_deref());
+                Step::OpenModels {} => {
+                    self.open_picker("new-run-pill-model");
                 }
+                Step::EnterModels { row } => {
+                    let mut rows = self.numbered("new-run-step-");
+                    rows.extend(self.find("new-run-step-all"));
+                    let found = rows.iter().find(|at| at.label == *row);
+                    let found = found.unwrap_or_else(|| panic!("the picker lists {rows:?}"));
+                    self.click(&found.id);
+                    assert!(self.shows_models(), "a step opens its models");
+                }
+                Step::BackToSteps {} => {
+                    self.click("model-back");
+                    assert!(!self.shows_models(), "the steps are back");
+                }
+                Step::ChooseByStep {} => self.click("model-by-step"),
+                Step::BackToDefaults {} => self.click("new-run-defaults"),
+                Step::PickModel { provider, model } => self.pick_model(provider, model),
+                Step::NextModel {} => self.step_model("down"),
+                Step::PreviousModel {} => self.step_model("up"),
+                Step::SearchModels { text } => self.search_models(text),
+                Step::EnterInSearch {} => self.enter_in_search(),
+                Step::FoldOlder { provider } => self.fold_older(provider),
+                Step::TakeEffort { level } => self.take_effort(level),
+                Step::RaiseEffort {} => self.step_effort("right"),
+                Step::LowerEffort {} => self.step_effort("left"),
+                Step::TakeOwnEffort {} => self.click("model-effort-own"),
+                Step::LookForModels {} => self.click("model-look-for-new"),
+                Step::CloseModels {} => self.close_models(),
                 Step::Decide { gate, answer } => {
                     let decisions = self.workflow().outline.decisions;
                     let decision = decisions
@@ -8485,6 +8501,7 @@ mod new_run_script {
                 }
                 Step::Report(verdict) => self.report(0, verdict),
                 Step::LateReport(verdict) => self.report(1, verdict),
+                Step::ModelsListed { changes } => self.list_models(changes),
                 Step::RefuseStart(verdict) => {
                     let daemon = Arc::clone(&self.daemon);
                     self.answer_start(|run| {
@@ -8563,22 +8580,45 @@ mod new_run_script {
                 Step::PillsShow { pills } => {
                     let painted = self.painted().into_iter();
                     let shown = painted.filter(|at| at.id.starts_with("new-run-pill-"));
+                    let shown = shown.filter(|at| !at.id.ends_with("-reads"));
                     let shown: Vec<ShownPill> = shown
                         .map(|pill| {
                             let (name, label) = pill.label.split_once(": ").unwrap();
+                            let label = match pill.id.as_str() {
+                                "new-run-pill-model" => self.model_pill().label,
+                                _ => label.to_string(),
+                            };
                             ShownPill {
                                 name: name.to_string(),
-                                label: label.to_string(),
-                                state: match pill.description.as_str() {
-                                    "" => ShownPillState::Default,
-                                    "Changed" => ShownPillState::Changed,
-                                    "Needs attention" => ShownPillState::Problem,
-                                    other => panic!("a pill says {other}"),
-                                },
+                                label,
+                                state: Self::pill_state(&pill),
                             }
                         })
                         .collect();
                     same(&shown, pills, "the pills");
+                }
+                Step::ModelPillShows(pill) => {
+                    same(&self.model_pill(), pill, "the model pill");
+                }
+                Step::ModelsAsked { refresh } => self.models_were_asked(*refresh),
+                Step::ModelsOpen { open } => {
+                    let shown = self.at("new-run-pill-model").open;
+                    same(&shown, open, "the model picker is open");
+                    same(&self.find("new-run-picker").is_some(), open, "its panel");
+                }
+                Step::StepModelsShow(stated) => {
+                    same(&self.step_models(), stated, "the steps and their models");
+                }
+                Step::ModelsShow(stated) => same(&self.row_models(), stated, "the models"),
+                Step::PickedModelIs { provider, model } => {
+                    let stated = vec![(provider.clone(), model.clone())];
+                    same(&self.picked_models(), &stated, "the model picked");
+                }
+                Step::DockShows(stated) => same(&self.dock(), stated, "under the models"),
+                Step::ModelsFooterSays { scope, checked } => {
+                    let says = ["model-reach", "model-checked"];
+                    let says = says.map(|id| self.at(id).says().to_string());
+                    same(&says, &[scope.clone(), checked.clone()], "the last line");
                 }
                 Step::SummarySays { words } => {
                     let summary = self.at("new-run-summary").says().to_string();
@@ -8639,6 +8679,7 @@ mod new_run_script {
         fn run(&mut self, case: &ScriptCase) {
             self.steps(&case.steps);
             self.nothing_sent();
+            self.no_list_asked();
         }
     }
 
@@ -8649,41 +8690,63 @@ mod new_run_script {
         owned.or_else(borrowed).unwrap_or_default()
     }
 
-    /// Every case of the New run script runs on the desktop's screen: what it sends in
-    /// `run.preflight` and `run.start` and when, what each field, pill, notice and title says,
-    /// where the focus goes, and what a draft keeps. Each case runs in a fresh main window on a
-    /// daemon that answers what the case says, once with the start button and once with its key.
-    ///
-    /// Reached by: `crates/protocol/src/methods.rs`, `crates/protocol/src/views.rs`,
-    /// `crates/render/src/new_run.rs`, `crates/testkit/data/new_run_script.json`,
-    /// `crates/testkit/src/new_run.rs`
-    #[gpui::test]
-    fn the_new_run_screen_runs_every_case_of_the_script(cx: &mut TestAppContext) {
-        let script = NewRunScript::load().expect("the New run script parses");
-        assert!(!script.cases.is_empty(), "the script holds cases");
-        let mut failed = Vec::new();
-        for case in &script.cases {
-            for starts_with in [StartsWith::Button, StartsWith::Keys] {
-                let starts = case.steps.contains(&Step::Start {});
-                if starts_with == StartsWith::Keys && !starts {
-                    continue;
-                }
-                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut desk = Desk::open(cx, &script);
-                    desk.starts_with = starts_with;
-                    desk.run(case);
-                }));
-                if let Err(panic) = ran {
-                    failed.push(format!("{}, {starts_with:?}: {}", case.name, why(&*panic)));
-                }
-            }
-        }
+    /// Runs `run` on each of `cases` and says every one that failed.
+    fn each_case<T>(cases: &[T], name: impl Fn(&T) -> String, mut run: impl FnMut(&T)) {
+        assert!(!cases.is_empty(), "the script holds cases");
+        let failed: Vec<_> = cases
+            .iter()
+            .filter_map(|case| {
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(case)));
+                let panic = ran.err()?;
+                Some(format!("{}: {}", name(case), why(&*panic)))
+            })
+            .collect();
         assert!(
             failed.is_empty(),
             "{} failed:\n{}",
             failed.len(),
             failed.join("\n")
         );
+    }
+
+    fn run_every_case(cx: &mut TestAppContext, starts_with: StartsWith) {
+        let script = NewRunScript::load().expect("the New run script parses");
+        let mut cases: Vec<_> = script.cases.iter().collect();
+        if starts_with == StartsWith::Keys {
+            cases.retain(|case| case.steps.contains(&Step::Start {}));
+        }
+        each_case(
+            &cases,
+            |case| case.name.clone(),
+            |case| {
+                let daemon = ScriptDaemon::with_lists(script.clone(), case.lists.clone());
+                let mut desk = Desk::on(cx, daemon);
+                desk.starts_with = starts_with;
+                desk.run(case);
+            },
+        );
+    }
+
+    /// Every case of the New run script runs on the desktop's screen: what it sends in
+    /// `run.preflight` and `run.start` and when, what each field, pill, notice and title says,
+    /// where the focus goes, and what a draft keeps. Each case runs in a fresh main window on a
+    /// daemon that answers what the case says.
+    ///
+    /// Reached by: `crates/protocol/src/methods.rs`, `crates/protocol/src/views.rs`,
+    /// `crates/render/src/new_run.rs`, `crates/testkit/data/new_run_script.json`,
+    /// `crates/testkit/src/new_run.rs`
+    #[gpui::test]
+    fn the_new_run_screen_runs_every_case_of_the_script(cx: &mut TestAppContext) {
+        run_every_case(cx, StartsWith::Button);
+    }
+
+    /// Every case of the New run script that starts a run does the same with the key that starts
+    /// it.
+    ///
+    /// Reached by: `crates/render/src/new_run.rs`, `crates/testkit/data/new_run_script.json`
+    #[gpui::test]
+    fn the_new_run_screen_starts_every_case_with_its_key(cx: &mut TestAppContext) {
+        run_every_case(cx, StartsWith::Keys);
     }
 
     /// The run.preflight the screen sends for `workflow` with nothing else to say.
@@ -9287,44 +9350,144 @@ mod new_run_script {
         ]));
     }
 
-    /// A list of a picker opens, moves and picks with the keys, and Escape closes the list before
-    /// the picker. Tab stays in an open picker.
+    /// The model picker answers to the keys alone: Tab goes around what is open and stays in it,
+    /// Enter opens the models of a step, the arrows pick as they move, `/` goes to the search, and
+    /// Escape goes back to the step and then to the pill, which sends one check for all of it.
+    ///
+    /// Reached by: `crates/desktop/src/views/model_picker.rs`,
+    /// `crates/desktop/src/views/new_run/pickers.rs`
     #[gpui::test]
-    fn the_keys_pick_from_the_lists_of_a_picker(cx: &mut TestAppContext) {
+    fn the_keys_reach_everything_in_the_model_picker(cx: &mut TestAppContext) {
         let mut desk = Desk::open(cx, &script());
         desk.take(json!([step("open"), asked("acme/build"), step("report")]));
-        desk.click("new-run-pill-model");
-        assert_eq!(desk.focused().id, "new-run-models-all");
-        let mut stops = Vec::new();
-        for _ in 0..3 {
+        while desk.focused().id != "new-run-pill-model" {
             desk.press("tab");
-            stops.push(desk.focused().id);
         }
+        desk.press("enter");
+        let around = |desk: &mut Desk, stops: usize| {
+            let stops = (0..stops).map(|_| {
+                desk.press("tab");
+                desk.focused().id
+            });
+            stops.collect::<Vec<_>>()
+        };
+        assert_eq!(desk.focused().id, "new-run-step-all");
         assert_eq!(
-            stops,
+            around(&mut desk, 5),
             [
-                "new-run-models-plan",
-                "new-run-models-implement",
-                "new-run-models-all"
+                "new-run-step-0",
+                "new-run-step-1",
+                "new-run-step-2",
+                "model-look-for-new",
+                "new-run-step-all"
             ],
-            "the step nobody can pick for is not on the way"
+            "Tab goes around the steps"
         );
         desk.press("tab");
+        desk.press("tab");
+        assert_eq!(desk.focused().label, "implement");
         desk.press("enter");
-        assert!(desk.at("new-run-models-plan").open);
+        let picked = desk.focused();
+        assert_eq!((picked.label.as_str(), picked.on), ("GPT 6.2 Sol", true));
+        assert_eq!(
+            around(&mut desk, 8),
+            [
+                "model-older-codex",
+                "model-older-antigravity",
+                "model-effort-medium",
+                "model-effort-own",
+                "model-look-for-new",
+                "model-back",
+                "yunta-text-input",
+                "model-older-claude",
+            ],
+            "Tab goes around the models, and stops once in each group"
+        );
+        desk.press("tab");
+        assert_eq!(desk.focused().label, "GPT 6.2 Sol");
+        desk.press("up");
+        desk.press("/");
+        assert_eq!(desk.focused().id, TEXT);
+        desk.cx.simulate_input("carbon");
+        desk.settle();
+        desk.press("down");
+        let found = desk.focused();
+        assert_eq!((found.label.as_str(), found.on), ("Gemini Carbon", true));
         desk.press("escape");
-        assert!(!desk.at("new-run-models-plan").open);
-        assert!(desk.find("new-run-picker").is_some(), "the picker stays");
-        desk.press("down");
-        desk.press("down");
-        desk.press("enter");
-        assert_eq!(desk.focused().id, "new-run-models-plan");
-        let sent = desk.sent_runs();
-        assert_eq!(sent.len(), 1, "one pick, one check");
-        assert_eq!(sent[0].runners.len(), 1);
+        assert_eq!(desk.focused().id, "new-run-step-1", "back to its step");
+        desk.take(json!([step("nothing_sent")]));
         desk.press("escape");
         assert!(desk.find("new-run-picker").is_none());
         assert_eq!(desk.focused().id, "new-run-pill-model");
+        desk.take(json!([{
+            "step": "preflight_sent",
+            "workflow": "acme/build",
+            "models": [{
+                "runner": "builder",
+                "provider": "antigravity",
+                "model": "gemini-carbon"
+            }]
+        }]));
+    }
+
+    /// The picker opens on the model in force, in sight, however far down it is. In the smallest
+    /// window the list gives way first: what stands over and under it stays, and the arrows keep
+    /// the model they are on in sight.
+    ///
+    /// Reached by: `crates/desktop/src/views/model_picker.rs`,
+    /// `crates/desktop/src/views/picker.rs`
+    #[gpui::test]
+    fn the_models_scroll_between_what_stays(cx: &mut TestAppContext) {
+        for size in [
+            gpui::size(px(1280.), px(860.)),
+            gpui::size(px(728.), px(520.)),
+        ] {
+            let mut desk = Desk::open(cx, &script());
+            desk.take(json!([
+                step("open"),
+                asked("acme/build"),
+                picked("deep"),
+                asked("deep"),
+                step("report")
+            ]));
+            desk.cx.simulate_resize(size);
+            desk.take(json!([
+                step("open_models"),
+                {"step": "enter_models", "row": "fix"}
+            ]));
+            let picked = desk.focused();
+            assert_eq!(
+                picked.label, "Opus 5.5",
+                "an older version in force opens its fold"
+            );
+            let window = Bounds::new(gpui::point(px(0.), px(0.)), size);
+            let inside = |desk: &mut Desk, id: &str, of: Bounds<Pixels>| {
+                let at = desk
+                    .bounds(id)
+                    .unwrap_or_else(|| panic!("`{id}` is painted"));
+                let within = at.intersect(&of) == at;
+                assert!(within, "`{id}`, {at:?}, is in sight in {of:?}");
+                at
+            };
+            let panel = inside(&mut desk, "new-run-picker", window);
+            let list = inside(&mut desk, "model-list", panel);
+            inside(&mut desk, &picked.id, list);
+            assert!(
+                list.size.height > px(90.),
+                "three models or more are in sight"
+            );
+            let stays = ["model-search", "model-effort", "model-look-for-new"];
+            let before = stays.map(|id| inside(&mut desk, id, panel));
+            for _ in 0..12 {
+                desk.press("down");
+                let at = desk.focused();
+                assert!(at.on);
+                inside(&mut desk, &at.id, list);
+            }
+            assert_eq!(desk.focused().label, "Gemini Carbon", "the last one");
+            let after = stays.map(|id| inside(&mut desk, id, panel));
+            assert_eq!((before[0], before[2]), (after[0], after[2]), "they stay");
+        }
     }
 
     /// A press outside a picker closes it and does what it does with none open. A press on the
@@ -9350,82 +9513,32 @@ mod new_run_script {
         desk.take(json!([step("nothing_sent")]));
     }
 
-    /// A model that cannot launch says why and takes no pick, in the rows of a workflow of one
-    /// step and in the lists of one of many.
+    /// A press on a model that cannot be picked picks nothing and leaves the picker open.
     ///
-    /// Reached by: `crates/render/src/new_run.rs`
+    /// Reached by: `crates/render/src/model_picker.rs`
     #[gpui::test]
-    fn a_model_that_cannot_launch_is_not_picked(cx: &mut TestAppContext) {
-        let cannot = json!({
-            "step": "report",
-            "cannot_launch": {"reviewer-alt": {"run": {
-                "code": "provider_binary_not_found",
-                "message": "`agy`, the binary of provider `antigravity`, is not on `PATH`",
-                "fix": "install the CLI"
-            }}}
-        });
-        let mut desk = Desk::open(cx, &script());
-        desk.take(json!([step("open"), asked("acme/build"), cannot]));
-        desk.click("new-run-pill-model");
-        desk.click("new-run-models-plan");
-        let values = desk.numbered("new-run-models-plan-value-");
-        let blocked = values
-            .iter()
-            .find(|value| value.label.starts_with("gemini"));
-        let blocked = blocked.expect("the list names it").clone();
-        assert_eq!(blocked.label, "gemini-4-neon · Not installed");
-        desk.click(&blocked.id);
-        assert!(desk.at("new-run-models-plan").open, "nothing was picked");
-        desk.press("escape");
-        desk.press("escape");
+    fn a_model_that_cannot_be_picked_takes_no_press(cx: &mut TestAppContext) {
+        let refused = json!({"changes": {"claude": {"refused": ["claude-sonnet-5-6"]}}});
+        let refused = serde_json::from_value(refused).unwrap();
+        let mut desk = Desk::on(cx, ScriptDaemon::with_lists(script(), refused));
         desk.take(json!([
-            step("nothing_sent"),
+            step("open"),
+            asked("acme/build"),
             picked("tidy"),
             asked("tidy"),
-            cannot
+            step("report"),
+            step("open_models")
         ]));
-        desk.click("new-run-pill-model");
-        desk.click("new-run-model-reviewer-alt");
-        assert!(desk.find("new-run-picker").is_some(), "nothing was picked");
-        assert!(desk.at("new-run-model-reviewer").on);
-        desk.take(json!([step("nothing_sent")]));
-    }
-
-    /// A model whose provider ran out of quota says so where it is picked, and one that others take
-    /// over from names them: in its row in a workflow of one step, and under each step in one of
-    /// many.
-    ///
-    /// Reached by: `crates/render/src/new_run.rs`
-    #[gpui::test]
-    fn a_model_says_what_its_provider_refused_and_what_takes_over(cx: &mut TestAppContext) {
-        let ran_out = json!({
-            "step": "report",
-            "ran_out": {"reviewer-alt": "Antigravity ran out of quota."}
-        });
-        let after = "Falls back to opus · high, then gpt-6.2-sol · medium";
-        let mut desk = Desk::open(cx, &script());
-        desk.take(json!([step("open"), asked("acme/build"), ran_out]));
-        desk.click("new-run-pill-model");
-        assert!(
-            desk.find("plan-words").is_none(),
-            "nothing relieves its own"
-        );
-        desk.pick_value("new-run-models-plan", "gemini-4-neon · Quota warning");
-        assert_eq!(desk.at("new-run-models-plan").value, "gemini-4-neon");
-        assert_eq!(
-            desk.at("plan-words").says(),
-            format!("Quota warning. {after}")
-        );
-        desk.press("escape");
-        desk.sent_runs();
-        desk.take(json!([picked("tidy"), asked("tidy"), ran_out]));
-        desk.click("new-run-pill-model");
-        assert_eq!(
-            desk.at("new-run-model-reviewer-alt").description,
-            format!(
-                "Quota warning. reviewer-alt · Antigravity. {after}. Antigravity ran out of quota."
-            )
-        );
+        desk.search_models("sonnet");
+        let row = desk.model_row("Claude Code", "Sonnet 5.6");
+        desk.click(&row);
+        assert!(!desk.at(&row).on);
+        desk.search_models("");
+        desk.take(json!([
+            {"step": "picked_model_is", "provider": "Claude Code", "model": "Opus 5.6"},
+            step("close_models"),
+            step("nothing_sent")
+        ]));
     }
 
     /// A person can write before the workflows of a project arrive. There is none to start, so the

@@ -39,7 +39,7 @@ Initialization creates `.yunta/config.yaml` and installs the starter pack (`yunt
 
 Install and authenticate a [supported provider CLI](../compatibility.md#provider-cli-version-matrix) on the execution host. In the browser, open **Settings** and choose **Project** for the repository. Choose **Personal** for your own machine when you connect locally.
 
-1. In **Runners**, add `builder` and `reviewer`. Choose a provider for each one. Leave the model empty for automatic selection.
+1. In **Runners**, add `builder` and `reviewer`. Choose a provider for each one. Follow the CLI's default, the newest version of a family such as Opus, or one version you choose.
 2. In **Commands**, add `test` and enter the command that tests your repository.
 3. Check the effective values before you save. An organization limit can still cap a value you enter. Reset a field to remove the override in this layer.
 4. Review the changes and save. If someone else saves first, compare your draft with the current file before you replace their changes.
@@ -55,7 +55,7 @@ commands:
   test: { cmd: "sh tests/retry.sh" }
 ```
 
-A **runner** names a role that the workflow uses. See [runner configuration](../reference/language.md#runner-configuration-model-and-effort) for model pins, reasoning effort, and fallbacks.
+A **runner** names a role that the workflow uses. A workflow never names a model, so each project decides which model each role runs. See [runner configuration](../reference/language.md#runner-configuration-model-and-effort) for what `model`, `effort` and `fallback` take, and [pick the models of one run](../reference/cli-and-config.md#pick-the-models-of-one-run) to change them once.
 
 Check the effective value before you save. If your personal settings limit parallel runs to two, requesting eight in the project still allows two. Reset the field to follow the parent. The adoption ceiling also respects organization policy. Raising it leaves each pack at its current adoption level.
 
@@ -71,7 +71,7 @@ A setup check can find an installed CLI even when it cannot complete a turn. It 
 
 ### Set up the side chat
 
-Questions about a run need no setup when the run uses Claude Code, or Codex 0.179 or later. The provider that the run already uses answers with a light model. To choose who answers and what a day can cost, edit your personal configuration (`~/.yunta/config.yaml`), or the machine or organization layer:
+Questions about a run need no setup when the run uses Claude Code, or Codex 0.179 or later. The provider that the run already uses answers with a light model. To choose who answers and what a day can cost, edit your personal configuration (`~/.yunta/config.yaml`). On a server that others use, edit the machine or organization layer, because it reads nobody's personal file:
 
 ```yaml
 version: 1

@@ -18,13 +18,13 @@
 //! source.
 
 use std::collections::BTreeSet;
-use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use yunta_domain::config::{Config, KnownCli, LoadsPolicy, ProviderLookupError, RunConfig};
 use yunta_domain::id::{CommandName, McpServerName, ProviderId, RunnerName, SecretName};
 use yunta_domain::launch::{LaunchIssue, ProviderIssue, SandboxBackend, TrustStoreIssue};
+use yunta_domain::model::{Candidate, RunModels};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::scheduler::node_required_environment;
 use yunta_domain::workflow::{NodeCriterion, NodeKind, Workflow};
@@ -38,6 +38,7 @@ use yunta_sandbox::ca_bundle::CaBundle;
 use crate::engine::Engine;
 use crate::exec_loop::confinement::secret_launch_issue;
 use crate::exec_loop::gateway::{read_gateway_source, PREFLIGHT_LOOPBACK_PROBE_TIMEOUT_MS};
+use crate::reach::ReachedSession;
 
 /// The launch value's view of one machine and one configuration, as a session of a new run
 /// would ask it.
@@ -277,56 +278,19 @@ impl<'a> LaunchCheck<'a> {
     }
 }
 
-pub(crate) fn node_launch<'a>(
-    kind: &'a NodeKind,
-    workflow: &'a Workflow,
-    config: &Config,
-) -> Option<(Vec<Option<&'a RunnerName>>, LoadsPolicy)> {
-    let (runners, loads): (Vec<Option<&RunnerName>>, _) = match kind {
-        NodeKind::Agent(agent) => {
-            let mut runners: Vec<Option<&RunnerName>> = agent.runners.iter().map(Some).collect();
-            if runners.is_empty() {
-                runners.push(agent.runner.as_ref().or(workflow.defaults.runner.as_ref()));
-            }
-            (runners, agent.loads)
-        }
-        NodeKind::Tasks(tasks) => (
-            vec![tasks.runner.as_ref().or(workflow.defaults.runner.as_ref())],
-            tasks.loads,
-        ),
-        NodeKind::Call(_) | NodeKind::Command(_) | NodeKind::Gate(_) | NodeKind::PullRequest(_) => {
-            return None
-        }
-    };
-    let loads = loads
-        .or(workflow.defaults.loads)
-        .unwrap_or(config.run.default_loads);
-    Some((runners, loads))
-}
-
-/// The provider and `loads:` of every session the `launchable` workflows may start, each pair
-/// once: each agent and tasks node's runners and their fallbacks, resolved to providers as a
-/// session resolves them, under the node's `loads:`, else its workflow's, else the run's default.
-/// A node's runner that is neither a configured runner nor a provider is left to the check that
-/// reports undeclared runners. `launchable` holds the nodes a request can launch: the preflight
-/// leaves out those the request's inputs rule out for the whole run.
+/// The provider and `loads:` of every session in `sessions`, each pair once: those each session
+/// can launch with, a picked model's and the fallbacks' included. A runner that is neither
+/// configured nor a provider is left to the check that reports undeclared runners.
 #[must_use]
-pub fn workflow_launches(
-    launchable: &[Workflow],
+pub(crate) fn session_launches(
+    sessions: &[ReachedSession],
     config: &Config,
 ) -> Vec<(ProviderId, LoadsPolicy)> {
     let mut out = Vec::new();
-    for workflow in launchable {
-        for node in workflow.nodes.values() {
-            let Some((runners, loads)) = node_launch(&node.kind, workflow, config) else {
-                continue;
-            };
-            for runner in runners {
-                for provider in runner_providers(config, runner) {
-                    if !out.contains(&(provider.clone(), loads)) {
-                        out.push((provider, loads));
-                    }
-                }
+    for session in sessions {
+        for provider in launchable_providers(config, &session.candidates) {
+            if !out.contains(&(provider.clone(), session.loads)) {
+                out.push((provider, session.loads));
             }
         }
     }
@@ -403,50 +367,32 @@ fn command_secrets<'w>(declared: &'w RunConfig, name: &CommandName) -> &'w [Secr
         .map_or(&[], |command| command.secrets.as_slice())
 }
 
-pub(crate) fn seed_runner(config: &Config, runner: Option<&RunnerName>) -> Option<RunnerName> {
-    runner
-        .cloned()
-        .or_else(|| config.run.runners.keys().next().cloned())
-        .or_else(|| RunnerName::parse(KnownCli::DEFAULT.profile().id).ok())
+/// The providers a session of `runner` would try, in order: the runner's and its fallbacks'.
+#[must_use]
+pub(crate) fn runner_providers(config: &Config, runner: &RunnerName) -> Vec<ProviderId> {
+    let run = &config.run;
+    let candidates = RunModels::default().candidates_without_picks(run, run.default_loads, runner);
+    launchable_providers(config, &candidates)
 }
 
-/// The providers a session of `runner` would try, in order: the runner's and its fallbacks',
-/// with no runner the first configured runner or, with none, the default CLI, as a session seeds
-/// it. A name that is not a configured runner counts when the host resolves it as a provider, or
-/// fails to only because several profiles bind it, which the launch value reports. A fallback
-/// counts even when the host resolves it as no provider, so the launch value reports it unknown:
-/// nothing else says a fallback names nothing, and a start is refused for it.
-#[must_use]
-pub(crate) fn runner_providers(config: &Config, runner: Option<&RunnerName>) -> Vec<ProviderId> {
-    let seed = seed_runner(config, runner);
+/// The providers `candidates` of one session launch on. The first one counts when the
+/// configuration or a person defines it, or the host resolves its name as a provider, or fails to
+/// only because several profiles bind it, which the launch value reports. A fallback counts even
+/// when the host resolves it as no provider, so the launch value reports it unknown: nothing else
+/// says a fallback names nothing, and a start is refused for it.
+fn launchable_providers(config: &Config, candidates: &[Candidate]) -> Vec<ProviderId> {
     let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut queue: VecDeque<(RunnerName, bool)> =
-        seed.into_iter().map(|name| (name, false)).collect();
-    while let Some((name, fallback)) = queue.pop_front() {
-        if !seen.insert(name.clone()) {
+    for (at, candidate) in candidates.iter().enumerate() {
+        let provider = &candidate.provider;
+        let defined = candidate.picked || config.run.runners.contains_key(&candidate.runner);
+        let unknown = matches!(
+            config.host.resolve_provider_config(provider),
+            Err(ProviderLookupError::UnknownProvider(_))
+        );
+        if (at == 0 && !defined && unknown) || out.contains(provider) {
             continue;
         }
-        let provider = if let Some(rc) = config.run.runners.get(&name) {
-            queue.extend(rc.fallback.iter().cloned().map(|name| (name, true)));
-            rc.provider.clone()
-        } else {
-            let Ok(provider) = ProviderId::parse(name.as_str()) else {
-                continue;
-            };
-            if !fallback
-                && matches!(
-                    config.host.resolve_provider_config(&provider),
-                    Err(ProviderLookupError::UnknownProvider(_))
-                )
-            {
-                continue;
-            }
-            provider
-        };
-        if !out.contains(&provider) {
-            out.push(provider);
-        }
+        out.push(provider.clone());
     }
     out
 }
@@ -457,12 +403,10 @@ pub(crate) fn runner_providers(config: &Config, runner: Option<&RunnerName>) -> 
 #[must_use]
 pub fn configured_providers(config: &Config) -> Vec<ProviderId> {
     let mut out = Vec::new();
-    let names: Vec<Option<&RunnerName>> = if config.run.runners.is_empty() {
-        vec![None]
-    } else {
-        config.run.runners.keys().map(Some).collect()
-    };
-    for name in names {
+    if config.run.runners.is_empty() {
+        out.extend(ProviderId::parse(KnownCli::DEFAULT.profile().id).ok());
+    }
+    for name in config.run.runners.keys() {
         for provider in runner_providers(config, name) {
             if !out.contains(&provider) {
                 out.push(provider);

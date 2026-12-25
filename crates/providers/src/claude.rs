@@ -311,6 +311,8 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
         let mut streamed_in_message = false;
         let mut usage = TurnUsage::default();
         let mut framing_error: Option<String> = None;
+        // The last message names its error by code, and the result after it only in words.
+        let mut model_refused = false;
 
         while let Some(frame) = lines.next().await {
             let line = match frame {
@@ -414,6 +416,8 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                     .await;
                 }
                 "assistant" => {
+                    model_refused =
+                        val.get("error").and_then(Value::as_str) == Some("model_not_found");
                     if let Some(model) = val
                         .get("message")
                         .and_then(|m| m.get("model"))
@@ -622,7 +626,13 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
 
                     if is_error || subtype.starts_with("error") {
                         let msg = redactor.redact(&result_str);
-                        let cause = classify_provider_error(&msg);
+                        let cause = if model_refused {
+                            SessionFailureCause::RefusedModel {
+                                message: msg.clone(),
+                            }
+                        } else {
+                            classify_provider_error(&msg)
+                        };
                         // best-effort: emit turn error.
                         let _ = tx
                             .send(SessionEvent::TurnEnded {
@@ -634,13 +644,7 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                                 response_text,
                             })
                             .await;
-                        if matches!(
-                            cause,
-                            SessionFailureCause::QuotaExhausted { .. }
-                                | SessionFailureCause::Limit { .. }
-                                | SessionFailureCause::RefusedAuthentication { .. }
-                        ) && !terminal_bg.swap(true, Ordering::SeqCst)
-                        {
+                        if cause.is_refusal() && !terminal_bg.swap(true, Ordering::SeqCst) {
                             // best-effort: emit terminal failure classification.
                             let _ = tx
                                 .send(SessionEvent::Ended(SessionEnd::Failed(cause)))

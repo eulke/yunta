@@ -2448,7 +2448,7 @@ fn render_receipt_markdown(
         for s in &receipt.sessions {
             out.push_str(&format!(
                 "- `{}` / `{}` (sandbox: `{}`)\n",
-                s.provider, s.model, s.sandbox
+                s.provider, s.model_name, s.sandbox
             ));
         }
     }
@@ -2511,7 +2511,7 @@ fn build_and_store_receipt(
     let mut contests = BTreeMap::new();
     let mut unkeyed = BTreeMap::new();
 
-    let mut session_index_by_id: BTreeMap<SessionId, usize> = BTreeMap::new();
+    let models_run = crate::model_views::models_run(prefix.iter().copied());
     for ev in &prefix {
         match &ev.body {
             EventBody::RunCreated {
@@ -2530,27 +2530,17 @@ fn build_and_store_receipt(
                 }
             }
             EventBody::SessionOpened {
-                session,
-                provider,
-                model,
-                launch,
-                ..
+                session, launch, ..
             } => {
-                if seen_sessions.insert(session.clone()) {
-                    session_index_by_id.insert(session.clone(), sessions.len());
+                let first = seen_sessions.insert(session.clone());
+                if let Some(ran) = models_run.get(session).filter(|_| first) {
                     sessions.push(ReceiptSession {
-                        provider: provider.clone(),
-                        model: model.clone(),
+                        provider: ran.provider.clone(),
+                        model: ran.id.clone(),
+                        model_name: ran.name.clone(),
                         sandbox: receipt_sandbox_label(launch),
                         launch: launch.clone(),
                     });
-                }
-            }
-            EventBody::SessionModelResolved { session, model } => {
-                if let Some(&idx) = session_index_by_id.get(session) {
-                    if let Some(rs) = sessions.get_mut(idx) {
-                        rs.model = model.clone();
-                    }
                 }
             }
             EventBody::DocumentAccepted {
@@ -3822,6 +3812,7 @@ mod tests {
                     spend_project: None,
                     ask_always: false,
                     runner_overrides: BTreeMap::new(),
+                    models: Default::default(),
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
@@ -4065,6 +4056,7 @@ mod tests {
                     spend_project: None,
                     ask_always: false,
                     runner_overrides: BTreeMap::new(),
+                    models: Default::default(),
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,

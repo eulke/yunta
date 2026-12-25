@@ -1,9 +1,8 @@
 //! Codex CLI configuration and confinement profile.
 
 use crate::{
-    BaseUrlSetting, CliProfile, Discovery, LightChoice, LoginFile, ManagedFiles, ManagedFormat,
-    ManagedKey, ManagedSettings, ModelApi, PersonalSwitch, ProviderKind, SkillDelivery,
-    UnkeptConversation,
+    BaseUrlSetting, CliProfile, LightChoice, LoginFile, ManagedFiles, ManagedFormat, ManagedKey,
+    ManagedSettings, ModelApi, PersonalSwitch, ProviderKind, SkillDelivery, UnkeptConversation,
 };
 
 const ID: &str = "codex";
@@ -15,10 +14,11 @@ pub(super) const PROFILE: CliProfile = CliProfile {
     args: &[],
     kind: ProviderKind::Codex,
     minimum_version: (0, 115, 0),
-    efforts: &["low", "medium", "high", "xhigh", "max", "ultra"],
-    discovery: Discovery::CodexAppServer,
-    supports_auto: true,
+    model_prefix: "",
+    takes_families: false,
+    efforts: &["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
     hosts: &["chatgpt.com", "api.openai.com", "auth.openai.com"],
+    list_hosts: &[],
     state: &[".codex"],
     replaceable: &[],
     readable: &[".codex"],

@@ -2,8 +2,9 @@
 //! its commands and its forge, all in this process.
 //!
 //! `cast` is the agents, `project` where they work, `stories` the workflows and what each agent
-//! does in them. `rows` is what each kind of row says; `choices` is what each answer to a decision
-//! is called and leads to; `recording` is the runs the screens are built with.
+//! does in them. `rows` is what each kind of row says; `models` is what they say when a model cannot
+//! go on; `choices` is what each answer to a decision is called and leads to; `recording` is the
+//! runs the screens are built with.
 
 #![cfg(unix)]
 #![allow(
@@ -15,6 +16,7 @@
 
 mod cast;
 mod choices;
+mod models;
 mod project;
 mod recording;
 mod rows;

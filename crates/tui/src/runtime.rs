@@ -955,7 +955,10 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
             (Effect::LoadMigrationPlan | Effect::ApplyMigrations { .. }, _) => {
                 News::MigrationFailed(err)
             }
-            (Effect::GetProviderModels, _) => News::ProviderModelsFailed(err),
+            (Effect::GetProviderModels { refresh }, _) => News::ProviderModelsFailed {
+                refresh: *refresh,
+                error: err,
+            },
             (Effect::ProbeProvider { provider, .. }, _) => News::ProviderProbeFailed {
                 provider: provider.clone(),
                 error: err,

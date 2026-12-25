@@ -14,7 +14,7 @@ use gpui::{
     TestAppContext, VisualTestContext,
 };
 use serde_json::Value;
-use yunta_desktop::run_window::WallClock;
+use yunta_desktop::clock::Clock;
 use yunta_desktop::workspace::ConnectionState;
 use yunta_desktop::{
     build_keybindings, DaemonConnection, DaemonOption, DaemonTarget, DesktopStore,
@@ -46,6 +46,9 @@ const CONNECTS: Duration = Duration::from_secs(5);
 /// The times the window and the daemon get to move before they are taken for stuck.
 const MOST_TURNS: usize = 200;
 
+/// How far one turn of the wheel scrolls: less than a list shows, so nothing is passed over.
+const WHEEL: f32 = 60.;
+
 /// The turns in a row nothing moves in before both are taken for done.
 const STILL_TURNS: usize = 3;
 
@@ -73,6 +76,15 @@ impl Painted {
 
     pub fn is_under(&self, id: &str) -> bool {
         self.under.iter().any(|above| above == id)
+    }
+
+    /// What it reads: words that are no control's are a value, and a control has a label.
+    pub fn says(&self) -> &str {
+        if self.label.is_empty() {
+            &self.value
+        } else {
+            &self.label
+        }
     }
 }
 
@@ -108,7 +120,7 @@ impl Desk {
     /// The app with its examples, which asks no daemon for anything.
     pub fn preview(daemon: ScriptDaemon, height: f32) -> Outcome<Self> {
         let preview = DaemonTarget::OfflinePreview.to_option();
-        Self::start(daemon, preview, WallClock::default().now(), height)
+        Self::start(daemon, preview, Clock::default().now(), height)
     }
 
     fn start(
@@ -135,9 +147,8 @@ impl Desk {
                     None,
                 );
                 let now = Arc::clone(&now);
-                store.clock = WallClock::driven_by(move || {
-                    Timestamp::from_millis(now.load(Ordering::SeqCst))
-                });
+                store.clock =
+                    Clock::driven_by(move || Timestamp::from_millis(now.load(Ordering::SeqCst)));
                 if !is_preview {
                     // An app with nothing open goes to its first run, and here the person is still
                     // to go.
@@ -351,6 +362,14 @@ impl Desk {
         self.find_id(id).map(|at| at.label).unwrap_or_default()
     }
 
+    /// How many times the window says what starts with `words`.
+    pub fn times_told(&mut self, words: &str) -> usize {
+        let told = self.painted().into_iter();
+        let told = told.filter(|at| at.label.starts_with(words));
+        // A line is a control of its own and the text inside, `run-line-0` and `run-line-0#0`.
+        told.filter(|at| !at.id.contains('#')).count()
+    }
+
     pub fn focused(&mut self) -> Outcome<Painted> {
         self.find(|at| at.focused)
             .ok_or_else(|| "the focus is on nothing that has a name".to_string())
@@ -377,6 +396,25 @@ impl Desk {
         }
         self.cx.simulate_click(at, Modifiers::none());
         self.settle()
+    }
+
+    /// Clicks `selector`, which the list `holds`, once it is in sight there.
+    pub fn click_in(&mut self, holds: &str, selector: &str) -> Outcome {
+        for _ in 0..MOST_TURNS {
+            let list = self.bounds(holds);
+            let list = list.ok_or_else(|| format!("`{holds}` is not painted"))?;
+            let at = self.bounds(selector);
+            let at = at.ok_or_else(|| format!("`{selector}` is not painted"))?;
+            let turn = if at.center().y > list.bottom() {
+                -WHEEL
+            } else if at.center().y < list.top() {
+                WHEEL
+            } else {
+                return self.click(selector);
+            };
+            self.turns_the_wheel(holds, turn)?;
+        }
+        Err(format!("`{selector}` never comes in sight"))
     }
 
     /// Opens the window of `run` as a person does: from the runs at work at the side, and one that

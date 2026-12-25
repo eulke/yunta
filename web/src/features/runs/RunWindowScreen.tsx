@@ -18,7 +18,6 @@ import type { EvidenceSearch } from "./evidence/evidence";
 import { Header, SIDE_CHAT_BUTTON } from "./Header";
 import type { GivenFocus, LiveRun } from "./liveRun";
 import type { LiveRuns } from "./liveRuns";
-import { RunnerPicker } from "./RunnerPicker";
 import { type RunScreen, RunScreenContext } from "./runScreen";
 import type { MenuAct, Quoted } from "./runWindow";
 import { QUESTION_FIELD, SideChat } from "./SideChat";
@@ -62,8 +61,7 @@ export function RunWindowScreen({
   const scroll = useSteadyScroll(pane);
   const [rows, setRows] = useState<ReadonlyMap<string, boolean>>(new Map());
   const [marked, setMarked] = useState<{ readonly entry: string } | null>(null);
-  const [picksRunner, setPicksRunner] = useState(false);
-  const { pickHere } = useWaysOut(live, () => setPicksRunner(true));
+  const { pickHere } = useWaysOut(live);
 
   // What the evidence was opened from takes the focus back.
   const opener = useRef<Element | null>(null);
@@ -152,15 +150,6 @@ export function RunWindowScreen({
         {chatIsOpen ? <SideChat /> : null}
         <GivesFocus live={live} foot={foot} />
       </main>
-      {picksRunner ? (
-        <RunnerPicker
-          onClose={() => setPicksRunner(false)}
-          onPick={(runner) => {
-            setPicksRunner(false);
-            live.act({ kind: "resume_with", runner });
-          }}
-        />
-      ) : null}
     </RunScreenContext>
   );
 }

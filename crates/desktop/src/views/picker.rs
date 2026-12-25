@@ -11,20 +11,24 @@
 //! side it fits better and leaves it at its own height: this one also says how tall it may be,
 //! so a long list scrolls inside instead of leaving the window.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
     deferred, div, linear_color_stop, linear_gradient, point, prelude::*, px, size, Animation,
     AnimationExt, AnyElement, App, AvailableSpace, Bounds, BoxShadow, Div, Element, ElementId,
-    FontWeight, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, Role, ScrollHandle,
-    SharedString, Stateful, Text, Window,
+    Entity, FocusHandle, FontWeight, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels,
+    Point, Role, ScrollHandle, SharedString, Stateful, Text, Window,
 };
 use surco_tokens::Space;
+use yunta_domain::config::KnownCli;
 
-use super::components::Icon;
+use super::components::{marked, Icon};
+use super::text_input::TextInput;
 use crate::theme::{eased, DesktopTheme};
 
-/// Two columns of a model picker fit side by side, and it leaves the box it covers in sight.
+/// The width the panel has on the web too. It leaves the box it covers in sight.
 pub(crate) const PANEL_WIDTH: f32 = 372.;
 
 /// The gap that parts a panel from its control without breaking the pair.
@@ -32,6 +36,10 @@ const GAP: Pixels = px(5.);
 
 /// Between a panel and the edge of the window.
 const MARGIN: Pixels = px(12.);
+
+/// Where the buttons end that macOS paints over the corner of the main window: a panel under them
+/// starts below.
+const WINDOW_BUTTONS: Point<Pixels> = point(px(72.), px(36.));
 
 /// Four option rows. With this much room below its control a panel opens there and scrolls,
 /// rather than jump above.
@@ -54,18 +62,25 @@ pub(crate) struct Room {
     pub(crate) control: Bounds<Pixels>,
 }
 
+/// Where the left of an open panel stands, see [`Beside::stays_at`].
+pub(crate) type PanelLeft = Rc<Cell<Option<Pixels>>>;
+
 type PaintPanel = Box<dyn FnOnce(Room, &mut Window, &mut App) -> AnyElement>;
 
 /// A control and the panel it opened: below it while there is room, above it when there is not,
-/// and always inside the window.
+/// over it when the panel needs more than either, and always inside the window.
 pub(crate) struct Beside {
     control: AnyElement,
+    least: Option<Pixels>,
+    left: Option<PanelLeft>,
     panel: Option<(usize, PaintPanel)>,
 }
 
 pub(crate) fn beside(control: impl IntoElement) -> Beside {
     Beside {
         control: control.into_any_element(),
+        least: None,
+        left: None,
         panel: None,
     }
 }
@@ -78,6 +93,21 @@ impl Beside {
         paint: impl FnOnce(Room, &mut Window, &mut App) -> AnyElement + 'static,
     ) -> Self {
         self.panel = Some((layer, Box::new(paint)));
+        self
+    }
+
+    /// The panel is of no use under `least`: with less room below its control it opens above it,
+    /// and covers it when there is less there too. It keeps its side while its rows change.
+    pub(crate) fn at_least(mut self, least: Pixels) -> Self {
+        self.least = Some(least);
+        self
+    }
+
+    /// The panel stays at the `left` it opened at. A control that stands at the right of its row
+    /// and says what is picked moves with its words, and what a person picks from does not. The
+    /// owner empties `left` when the panel opens.
+    pub(crate) fn stays_at(mut self, left: PanelLeft) -> Self {
+        self.left = Some(left);
         self
     }
 }
@@ -119,10 +149,19 @@ impl Element for Beside {
         };
         let view = window.viewport_size();
         let below = view.height - control.bottom() - GAP - MARGIN;
-        let above = control.top() - GAP - MARGIN;
-        let stays_below = below >= px(ENOUGH_ROOM) || below >= above;
+        let under_buttons = cfg!(target_os = "macos") && control.left() < WINDOW_BUTTONS.x;
+        let top = if under_buttons {
+            WINDOW_BUTTONS.y
+        } else {
+            MARGIN
+        };
+        let above = control.top() - GAP - top;
+        let stays_below = below >= self.least.unwrap_or(px(ENOUGH_ROOM)) || below >= above;
         let most = if stays_below { below } else { above };
-        let panel = paint(Room { most, control }, window, cx);
+        let least = self.least.unwrap_or_default();
+        let most = most.max(least.min(view.height - MARGIN - top));
+        let room = Room { most, control };
+        let panel = paint(room, window, cx);
         let mut panel = deferred(panel).with_priority(layer).into_any_element();
         let natural = panel.layout_as_root(
             size(
@@ -132,15 +171,19 @@ impl Element for Beside {
             window,
             cx,
         );
-        let x = control
-            .left()
-            .min(view.width - natural.width - MARGIN)
-            .max(MARGIN);
-        let y = if stays_below || natural.height <= below {
+        let left = self.left.as_ref().map_or(control.left(), |left| {
+            let opened = left.get().unwrap_or(control.left());
+            left.set(Some(opened));
+            opened
+        });
+        let x = left.min(view.width - natural.width - MARGIN).max(MARGIN);
+        let short = self.least.is_none() && natural.height <= below;
+        let y = if stays_below || short {
             control.bottom() + GAP
         } else {
             control.top() - GAP - natural.height
         };
+        let y = y.min(view.height - MARGIN - natural.height).max(top);
         panel.prepaint_at(point(x, y), window, cx);
     }
 
@@ -180,6 +223,69 @@ fn floating(id: impl Into<ElementId>, room: &Room, t: &DesktopTheme) -> Stateful
         .text_color(t.ink_body())
         .text_size(t.scaled(14.))
         .line_height(t.scaled(21.))
+}
+
+/// The outline of the pill that opens a panel, 34 high. Its ink and its words are its owner's.
+pub(crate) fn pill_outline(id: &'static str, t: &DesktopTheme) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_string())
+        .max_w_full()
+        .flex()
+        .items_center()
+        .gap(t.scaled(6.))
+        .h(t.scaled(34.))
+        .pl(t.scaled(9.))
+        .pr(t.scaled(8.))
+        .rounded(t.scaled(8.))
+        .border_1()
+        .text_size(t.scaled(13.))
+        .font_weight(FontWeight::MEDIUM)
+}
+
+/// The outline of a control as wide as its column that opens a panel, 36 high. A `mild` one shows
+/// its border under the pointer.
+pub(crate) fn field_outline(
+    id: &SharedString,
+    open: bool,
+    mild: bool,
+    t: &DesktopTheme,
+) -> Stateful<Div> {
+    let selector = id.to_string();
+    let control = div()
+        .id(id.clone())
+        .role(Role::Button)
+        .aria_expanded(open)
+        .debug_selector(move || selector.clone())
+        .w_full()
+        .min_w_0()
+        .min_h(t.scaled(36.))
+        .flex()
+        .items_center()
+        .gap(t.scaled(9.))
+        .pl(t.scaled(11.))
+        .pr(t.scaled(9.))
+        .rounded(t.scaled(7.))
+        .border_1()
+        .text_size(t.scaled(13.));
+    if mild {
+        let border = if open {
+            t.border_default()
+        } else {
+            gpui::transparent_black()
+        };
+        return control.border_color(border).text_color(t.ink_body());
+    }
+    let border = if open {
+        t.border_focus()
+    } else {
+        t.border_default()
+    };
+    control
+        .border_color(border)
+        .bg(t.surface_raised())
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(t.ink_primary())
 }
 
 /// The panel of a picker, named `label` for someone who does not see it.
@@ -225,7 +331,7 @@ pub(crate) fn entering(panel: Stateful<Div>, id: &'static str, t: &DesktopTheme)
 }
 
 /// The heading a picker opens with.
-pub(crate) fn panel_heading(text: &'static str, t: &DesktopTheme) -> Div {
+pub(crate) fn panel_heading(text: impl Into<SharedString>, t: &DesktopTheme) -> Div {
     div()
         .flex_shrink_0()
         .px(t.scaled(14.))
@@ -233,7 +339,7 @@ pub(crate) fn panel_heading(text: &'static str, t: &DesktopTheme) -> Div {
         .pb(t.scaled(4.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(t.ink_primary())
-        .child(text)
+        .child(text.into())
 }
 
 /// The part of a panel that scrolls, faded at the bottom while more follows.
@@ -279,22 +385,7 @@ pub(crate) fn panel_body(
         })
 }
 
-/// The last line of a panel, under everything that scrolls.
-pub(crate) fn panel_footer(text: impl IntoElement, t: &DesktopTheme) -> Div {
-    div()
-        .flex_shrink_0()
-        .px(t.scaled(14.))
-        .pt(t.scaled(8.))
-        .pb(t.scaled(10.))
-        .border_t_1()
-        .border_color(t.border_subtle())
-        .text_size(t.scaled(12.))
-        .line_height(t.scaled(18.))
-        .text_color(t.ink_muted())
-        .child(text)
-}
-
-pub(crate) fn group_heading(text: impl Into<SharedString>, t: &DesktopTheme) -> Div {
+pub(crate) fn group_heading(words: impl IntoElement, t: &DesktopTheme) -> Div {
     div()
         .flex_shrink_0()
         .px(t.scaled(8.))
@@ -304,7 +395,112 @@ pub(crate) fn group_heading(text: impl Into<SharedString>, t: &DesktopTheme) -> 
         .line_height(t.scaled(18.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(t.ink_muted())
-        .child(text.into())
+        .child(words)
+}
+
+/// The field that searches a panel, in place of its heading.
+pub(crate) fn search_row(
+    search: Entity<TextInput>,
+    id: &'static str,
+    writing: bool,
+    t: &DesktopTheme,
+) -> Div {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(t.scaled(10.))
+        .h(t.scaled(42.))
+        .px(t.scaled(14.))
+        .border_b_1()
+        .border_color(if writing {
+            t.border_focus()
+        } else {
+            t.border_default()
+        })
+        .child(Icon::Search.draw(t, 16., t.ink_muted()))
+        .child(
+            div()
+                .debug_selector(move || id.to_string())
+                .flex_1()
+                .min_w_0()
+                .child(search),
+        )
+}
+
+/// The place after `at`, or before it, of `count` that come round. From nowhere it is the first
+/// or the last.
+pub(crate) fn neighbor(count: usize, at: Option<usize>, forth: bool) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    Some(match (at, forth) {
+        (None, true) => 0,
+        (None, false) => last,
+        (Some(at), true) if at >= last => 0,
+        (Some(at), true) => at + 1,
+        (Some(0), false) => last,
+        (Some(at), false) => at - 1,
+    })
+}
+
+/// Focuses the one of `stops` after the one that has the focus, or before it, and says which.
+pub(crate) fn walk_stops(
+    stops: &[FocusHandle],
+    forth: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<usize> {
+    let at = stops.iter().position(|stop| stop.is_focused(window));
+    let next = neighbor(stops.len(), at, forth)?;
+    stops.get(next)?.focus(window, cx);
+    Some(next)
+}
+
+/// A control that reads as a part of the line it stands in.
+pub(crate) fn text_link(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    t: &DesktopTheme,
+) -> Stateful<Div> {
+    let (id, label) = (id.into(), label.into());
+    let selector = id.to_string();
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .debug_selector(move || selector.clone())
+        .flex_shrink_0()
+        .rounded(t.scaled(4.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_decoration_1()
+        .text_color(t.ink_body())
+        .cursor_pointer()
+        .hover(|link| link.text_color(t.ink_primary()))
+        .focus_visible(|link| link.shadow(focus_ring(t)))
+        .child(label)
+}
+
+/// A button that is an icon, for the caller to draw, in the line of a panel or a table.
+pub(crate) fn icon_place(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    t: &DesktopTheme,
+) -> Stateful<Div> {
+    let id = id.into();
+    let selector = id.to_string();
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label.into())
+        .debug_selector(move || selector.clone())
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(t.scaled(26.))
+        .rounded(t.scaled(6.))
+        .cursor_pointer()
+        .hover(|button| button.bg(t.control_active()))
+        .focus_visible(|button| button.shadow(focus_ring(t)))
 }
 
 pub(crate) fn separator(t: &DesktopTheme) -> Div {
@@ -313,7 +509,47 @@ pub(crate) fn separator(t: &DesktopTheme) -> Div {
         .h(px(1.))
         .mx(t.scaled(8.))
         .my(t.scaled(6.))
-        .bg(t.border_subtle())
+        .bg(t.border_default())
+}
+
+/// A runner and what it runs with, in a list of them. `model` is the CLI that runs it, for its
+/// mark, the words of its model, and its provider for who does not see the mark.
+pub(crate) fn runner_line(
+    id: SharedString,
+    name: &str,
+    model: Option<(Option<KnownCli>, &str, &str)>,
+    t: &DesktopTheme,
+) -> Stateful<Div> {
+    let selector = id.to_string();
+    let says = model.map(|(_, words, provider)| format!(", {words}, {provider}"));
+    div()
+        .id(id)
+        .aria_label(format!("{name}{}", says.unwrap_or_default()))
+        .debug_selector(move || selector.clone())
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(t.scaled(10.))
+        .min_h(t.scaled(36.))
+        .px(t.scaled(8.))
+        .rounded(t.scaled(7.))
+        .text_size(t.scaled(13.))
+        .cursor_pointer()
+        .hover(|line| line.bg(t.control_active()))
+        .focus_visible(|line| line.shadow(focus_ring(t)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.ink_primary())
+                .child(name.to_owned()),
+        )
+        .children(model.map(|(cli, words, _)| {
+            marked(cli, words.to_owned(), 14., t)
+                .gap(t.scaled(7.))
+                .text_color(t.ink_muted())
+        }))
 }
 
 /// One thing to pick, with a check beside the one picked.
@@ -325,12 +561,9 @@ pub(crate) struct OptionRow {
     pub(crate) title: SharedString,
     pub(crate) aside: SharedString,
     pub(crate) detail: SharedString,
-    /// What the aside warns of, in full. An aside with none is a plain fact.
-    pub(crate) why: SharedString,
     pub(crate) picked: bool,
     /// The row the arrows are on while the focus is elsewhere.
     pub(crate) active: bool,
-    pub(crate) off: bool,
 }
 
 impl OptionRow {
@@ -341,15 +574,13 @@ impl OptionRow {
             title: title.into(),
             aside: SharedString::default(),
             detail: SharedString::default(),
-            why: SharedString::default(),
             picked: false,
             active: false,
-            off: false,
         }
     }
 
     pub(crate) fn draw(self, t: &DesktopTheme) -> Stateful<Div> {
-        let said = [&self.aside, &self.detail, &self.why]
+        let said = [&self.aside, &self.detail]
             .into_iter()
             .filter(|part| !part.is_empty())
             .cloned()
@@ -386,10 +617,8 @@ impl OptionRow {
             .rounded(t.scaled(7.))
             .when(self.active, |row| row.bg(t.control_active()))
             .when(self.picked, |row| row.bg(t.control_selected()))
-            .when(self.off, |row| row.cursor_not_allowed())
-            .when(!self.off, |row| {
-                row.cursor_pointer().hover(|row| row.bg(t.control_active()))
-            })
+            .cursor_pointer()
+            .hover(|row| row.bg(t.control_active()))
             .focus_visible(|row| row.shadow(focus_ring(t)))
             .child(
                 div()
@@ -401,11 +630,7 @@ impl OptionRow {
                             .flex_1()
                             .min_w_0()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if self.off {
-                                t.ink_muted()
-                            } else {
-                                t.ink_primary()
-                            })
+                            .text_color(t.ink_primary())
                             .child(self.title),
                     )
                     .when(!self.aside.is_empty(), |line| {
@@ -413,28 +638,21 @@ impl OptionRow {
                             div()
                                 .flex_shrink_0()
                                 .text_size(t.scaled(12.))
-                                .text_color(if self.why.is_empty() {
-                                    t.ink_muted()
-                                } else {
-                                    t.tone_warning_fg()
-                                })
+                                .text_color(t.ink_muted())
                                 .child(self.aside),
                         )
                     })
                     .child(check),
             )
-            .children(
-                [self.detail, self.why]
-                    .into_iter()
-                    .filter(|line| !line.is_empty())
-                    .map(|line| {
-                        div()
-                            .text_size(t.scaled(13.))
-                            .line_height(t.scaled(18.))
-                            .text_color(t.ink_muted())
-                            .child(line)
-                    }),
-            )
+            .when(!self.detail.is_empty(), |row| {
+                row.child(
+                    div()
+                        .text_size(t.scaled(13.))
+                        .line_height(t.scaled(18.))
+                        .text_color(t.ink_muted())
+                        .child(self.detail),
+                )
+            })
     }
 }
 
@@ -570,7 +788,6 @@ pub(crate) fn select_option(
     label: SharedString,
     picked: bool,
     active: bool,
-    off: bool,
     t: &DesktopTheme,
 ) -> Stateful<Div> {
     let selector = id.to_string();
@@ -588,15 +805,10 @@ pub(crate) fn select_option(
         .px(t.scaled(8.))
         .rounded(t.scaled(5.))
         .text_size(t.scaled(13.))
-        .text_color(if off { t.ink_muted() } else { t.ink_primary() })
+        .text_color(t.ink_primary())
         .when(active, |row| row.bg(t.control_active()))
-        .map(|row| {
-            if off {
-                row.cursor_not_allowed()
-            } else {
-                row.cursor_pointer().hover(|row| row.bg(t.control_active()))
-            }
-        })
+        .cursor_pointer()
+        .hover(|row| row.bg(t.control_active()))
         .child(div().flex_1().min_w_0().child(label))
         .child(if picked {
             Icon::Check

@@ -4,7 +4,9 @@
 //! definitions the configuration gives when the answer is recorded, and `grant` applies the amount
 //! the person typed, as the engine read it. The engine records the answer and what it applies in
 //! one batch, in this order: `decision_resolved`, then the `grant_recorded` of a cap decision
-//! answered `grant`, then one `runner_rebound` per runner of a failure decision answered `rebind`.
+//! answered `grant`, then, for a failure decision, one `runner_rebound` per runner when it is
+//! answered `rebind` and one `model_picked` per runner a picked model covers when it is answered
+//! `retry`.
 //! [`applied`] reads that run of events after the answer and stops at the first event of another
 //! kind, so every caller of `decision.resolve`, a replayed answer included, reads the same.
 //!
@@ -17,6 +19,7 @@ use crate::event::{DecisionKind, Event, EventBody};
 use crate::fold::{fold, RunState};
 use crate::grant::GrantScope;
 use crate::id::{DecisionId, RunnerName};
+use crate::model::{ModelPick, PickedModel};
 
 /// What the answer to one decision applied to its run, as the log records it. Empty when the
 /// decision is not answered or its answer applies nothing.
@@ -26,6 +29,10 @@ pub struct Applied {
     pub grant: Option<Grant>,
     /// The runner definitions a failure decision's `rebind` recorded, in the order recorded.
     pub rebound: Vec<Rebound>,
+    /// The models a failure decision's `retry` goes on with, when the person picked one.
+    pub picked: Vec<PickedModel>,
+    /// What the person asked for when they picked it, as the answer wrote it.
+    pub asked: Option<ModelPick>,
 }
 
 /// A recorded grant: the cap it raises, at the node it names, and by how much in the cap's base
@@ -46,11 +53,12 @@ pub struct Rebound {
 }
 
 /// What the answer to `decision` applied, read from `events`, a run's log in order: the
-/// `grant_recorded` and `runner_rebound` events right after its `decision_resolved`, up to the
-/// first event of another kind, each runner beside the definition the run had before the answer.
-/// A grant counts only after a cap decision's `grant` and a runner only after a failure
-/// decision's `rebind`, the engine's conditions for writing them, so a grant `run.grant` appends
-/// right after another answer is not read as that answer's.
+/// `grant_recorded`, `runner_rebound` and `model_picked` events right after its
+/// `decision_resolved`, up to the first event of another kind, each runner beside the definition
+/// the run had before the answer. A grant counts only after a cap decision's `grant`, and after a
+/// failure decision a runner counts only for its `rebind` and a model only for its `retry`: the
+/// engine's conditions for writing them, so a grant `run.grant` appends right after another
+/// answer is not read as that answer's.
 #[must_use]
 pub fn applied(events: &[Event], decision: &DecisionId) -> Applied {
     let mut kind = None;
@@ -78,6 +86,7 @@ pub fn applied(events: &[Event], decision: &DecisionId) -> Applied {
     };
     let records_grant = kind == Some(DecisionKind::Cap) && option == "grant";
     let records_runners = kind == Some(DecisionKind::Failure) && option == "rebind";
+    let records_models = kind == Some(DecisionKind::Failure) && option == "retry";
     let (before, after) = events.split_at(at);
     let mut had: Option<RunState> = None;
     let mut applied = Applied::default();
@@ -94,13 +103,17 @@ pub fn applied(events: &[Event], decision: &DecisionId) -> Applied {
                     amount: *amount,
                 });
             }
-            EventBody::RunnerRebound { runner, config } if records_runners => {
+            EventBody::RunnerRebound { runner, config, .. } if records_runners => {
                 let had = had.get_or_insert_with(|| before.iter().fold(RunState::default(), fold));
                 applied.rebound.push(Rebound {
                     runner: runner.clone(),
                     from: had.config.runners.get(runner).cloned(),
                     to: config.clone(),
                 });
+            }
+            EventBody::ModelPicked { pick, asked } if records_models => {
+                applied.picked.push(pick.clone());
+                applied.asked = Some(asked.clone());
             }
             _ => break,
         }
@@ -161,6 +174,7 @@ mod tests {
                 spend_project: None,
                 ask_always: false,
                 runner_overrides: BTreeMap::new(),
+                models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
@@ -210,6 +224,7 @@ mod tests {
             self.push(EventBody::RunnerRebound {
                 runner: name(runner_name),
                 config,
+                model: None,
             })
         }
 
@@ -261,7 +276,6 @@ mod tests {
         assert_eq!(
             applied(&log.0, &second),
             Applied {
-                grant: None,
                 rebound: vec![
                     Rebound {
                         runner: name("builder"),
@@ -274,6 +288,7 @@ mod tests {
                         to: runner("claude", "sonnet"),
                     },
                 ],
+                ..Applied::default()
             }
         );
         assert_eq!(
@@ -307,7 +322,7 @@ mod tests {
                     },
                     amount: 450_000,
                 }),
-                rebound: Vec::new(),
+                ..Applied::default()
             }
         );
     }

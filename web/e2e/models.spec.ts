@@ -1,0 +1,289 @@
+// Exact models, from the pill to the run they start, against a real daemon whose CLIs are the
+// protocol doubles.
+
+import { expect, type Locator, type Page } from "@playwright/test";
+import { newRunOf } from "./newRun";
+import { agent, testOver } from "./ownDaemon";
+import { runWindow } from "./runWindow";
+
+const CONFIG = `# The runners of the team
+project: { base: main }
+runners:
+  builder: { provider: claude, model: opus, effort: high }
+  reviewer: { provider: codex, model: gpt-6.2-sol, effort: medium }
+`;
+
+const WORKFLOWS = {
+  tidy: agent("tidy"),
+  build:
+    agent("plan") +
+    agent("implement", "    after: [plan]\n") +
+    agent("review", "    after: [implement]\n    runner: reviewer\n"),
+};
+
+const test = testOver({ config: CONFIG, workflows: WORKFLOWS });
+test.setTimeout(90_000);
+test.use({ actionTimeout: 10_000 });
+
+const pill = (page: Page) => page.getByRole("button", { name: /^Model: / });
+const model = (page: Page, name: string) =>
+  page.getByRole("radiogroup", { name: "Model" }).getByRole("radio", { name });
+
+const start = (page: Page) => page.getByRole("button", { name: "Start run", exact: true }).click();
+
+/** Waits for the run on screen to finish, each step on the model of `ran`. */
+async function finishedOn(page: Page, ran: Record<string, string>) {
+  await expect(page).toHaveURL(/\/runs\/[0-9A-Z]+/, { timeout: 15_000 });
+  await expect(page.locator(".run-head .run-status")).toHaveText(/^Finished/i, { timeout: 30_000 });
+  const { evidence, reads, uncover } = runWindow(page);
+  await reads("Steps");
+  for (const [step, words] of Object.entries(ran)) {
+    await expect(
+      evidence.locator(".run-steps").getByRole("listitem").filter({ hasText: step }),
+    ).toContainText(words);
+  }
+  await uncover();
+}
+
+test("runs the exact model a person picks, from the pill to the run with the keyboard alone", async ({
+  page,
+  yunta,
+}) => {
+  await yunta.start();
+  await newRunOf(page, "tidy");
+  await expect(pill(page)).toHaveAccessibleName("Model: Opus 5.6, High effort, Claude Code");
+  await pill(page).focus();
+  await page.keyboard.press("Enter");
+  await expect(model(page, "Opus 5.6")).toHaveAttribute("aria-checked", "true");
+  await page.keyboard.press("/");
+  await page.keyboard.type("haiku");
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(pill(page)).toHaveAccessibleName("Model: Haiku 5.5, High effort, Claude Code");
+  await expect(pill(page)).toBeFocused();
+  await page.keyboard.press("Tab");
+  while (
+    !(await page
+      .getByRole("button", { name: "Start run", exact: true })
+      .evaluate((start) => start === document.activeElement))
+  ) {
+    await page.keyboard.press("Tab");
+  }
+  await page.keyboard.press("Enter");
+  await finishedOn(page, { tidy: "Haiku 5.5 · High" });
+});
+
+test("chooses the model of one step, and the others keep their runner's", async ({
+  page,
+  yunta,
+}) => {
+  await yunta.start();
+  await newRunOf(page, "build");
+  await expect(pill(page)).toHaveAccessibleName("Model: Opus 5.6 and 1 more");
+  await pill(page).click();
+  await page.getByRole("button", { name: /^review: / }).click();
+  await model(page, "GPT 6.3 Astra").click();
+  await page.getByRole("radio", { name: "Low", exact: true }).click();
+  await page.getByRole("button", { name: "Back to every step" }).click();
+  await expect(
+    page.getByRole("button", { name: "review: GPT 6.3 Astra, Low effort, Codex, changed" }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(pill(page)).toHaveAccessibleName("Model: Opus 5.6 and 1 more");
+  await start(page);
+  await finishedOn(page, {
+    plan: "Opus 5.6 · High",
+    implement: "Opus 5.6 · High",
+    review: "GPT 6.3 Astra · Low",
+  });
+});
+
+test("runs a model of another provider when the CLI of the runner is not here, for that run alone", async ({
+  page,
+  yunta,
+}) => {
+  await yunta.start({ codexAlone: true });
+  await newRunOf(page, "tidy");
+  const stops = page.getByRole("alert").filter({ hasText: "Claude Code" });
+  await expect(stops).toBeVisible();
+  await pill(page).click();
+  await model(page, "GPT 6.3 Astra").click();
+  await page.keyboard.press("Escape");
+  await expect(pill(page)).toHaveAccessibleName(/^Model: GPT 6.3 Astra, .*Codex$/);
+  await expect(stops).toHaveCount(0);
+  await start(page);
+  await finishedOn(page, { tidy: "GPT 6.3 Astra" });
+  expect(yunta.config()).toBe(CONFIG);
+  await newRunOf(page, "tidy");
+  await expect(stops).toBeVisible();
+});
+
+test("goes on with another model when the one in use runs out of quota", async ({
+  page,
+  yunta,
+}) => {
+  await yunta.start({ spent: "claude-opus-5-6" });
+  await newRunOf(page, "build");
+  await start(page);
+  const { box, confirmation, asks } = runWindow(page);
+  await expect(box.getByRole("heading", { name: /^Claude Code ran out of quota/ })).toHaveCount(1, {
+    timeout: 30_000,
+  });
+  await expect(pill(page)).toHaveAccessibleName("Model: GPT 6.3 Astra, High effort, Codex");
+  // The buttons take more than one line, and the model stays on the line of the one that uses it.
+  const middle = async (control: Locator) => {
+    const at = await control.boundingBox();
+    return at && at.y + at.height / 2;
+  };
+  const goesOn = box.getByRole("button", { name: "Continue", exact: true });
+  expect(await middle(pill(page))).toBeCloseTo((await middle(goesOn)) ?? 0, 0);
+  const sign = await asks("Continue");
+  await expect(
+    confirmation.getByText("This run uses GPT 6.3 Astra · High from this step on."),
+  ).toBeVisible();
+  await expect(pill(page)).toHaveCount(0);
+  await sign.click();
+  await finishedOn(page, {
+    plan: "GPT 6.3 Astra · High",
+    implement: "GPT 6.3 Astra · High",
+    review: "GPT 6.2 Sol · Medium",
+  });
+});
+
+test("goes on with another model of the same provider after a run was stopped", async ({
+  page,
+  yunta,
+}) => {
+  await yunta.start({ spent: "claude-opus-5-6" });
+  await newRunOf(page, "tidy");
+  await start(page);
+  const { box, signs } = runWindow(page);
+  await expect(box.getByRole("heading", { name: /^Claude Code ran out of quota/ })).toBeVisible({
+    timeout: 30_000,
+  });
+  await signs("Stop run");
+  await expect(box.getByText(/The tidy step was using Opus 5.6/)).toBeVisible();
+  // The picker opens over the box, which stays where it is. On a phone it covers the page, and what
+  // it covers has no role until it closes, so the box is found by its place.
+  const foot = page.locator(".run-foot");
+  const stood = await foot.boundingBox();
+  expect(stood).not.toBeNull();
+  await pill(page).click();
+  await expect(page.getByRole("dialog", { name: "Model" })).toBeVisible();
+  expect(await foot.boundingBox()).toEqual(stood);
+  await model(page, "Haiku 5.5").click();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog", { name: "Model" })).toHaveCount(0);
+  await expect(pill(page)).toBeFocused();
+  await expect(pill(page)).toHaveAccessibleName("Model: Haiku 5.5, High effort, Claude Code");
+  await signs("Continue");
+  await finishedOn(page, { tidy: "Haiku 5.5 · High" });
+});
+
+test("writes the rule of a runner, from the latest version to a fixed one and back", async ({
+  page,
+  yunta,
+}) => {
+  await yunta.start();
+  await page.goto(yunta.at("/settings/project#runners"), { waitUntil: "networkidle" });
+  const builder = page.getByRole("button", { name: /^Model for builder: / });
+  const save = async () => {
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByText("Configuration saved.", { exact: true })).toBeVisible();
+  };
+  await expect(builder).toHaveAccessibleName(
+    "Model for builder: Latest Opus · High, Claude Code. 5.6",
+  );
+  await builder.click();
+  await page.getByRole("tab", { name: "Fixed version" }).click();
+  await page.getByRole("button", { name: "1 older version" }).click();
+  await model(page, "Opus 5.5").click();
+  await save();
+  expect(yunta.config()).toBe(CONFIG.replace("model: opus", 'model: "claude-opus-5-5"'));
+
+  await page.reload({ waitUntil: "networkidle" });
+  await expect(builder).toHaveAccessibleName(
+    "Model for builder: Opus 5.5 · High, Claude Code. Opus 5.6 is out",
+  );
+  await builder.click();
+  await page.getByRole("button", { name: "Follow the latest Opus" }).click();
+  await save();
+  expect(yunta.config()).toBe(CONFIG.replace("model: opus", 'model: "opus"'));
+});
+
+test("allows exact models in the organization, which every picker and rule keep to", async ({
+  page,
+  yunta,
+}) => {
+  await yunta.start();
+  await page.goto(yunta.at("/settings/organization"), { waitUntil: "networkidle" });
+  const of = (provider: string) => page.getByRole("group", { name: provider });
+  await of("Claude Code").getByRole("radio", { name: "Some" }).check();
+  await of("Claude Code").getByRole("checkbox", { name: "Opus 5.6" }).uncheck();
+  await of("Codex").getByRole("radio", { name: "None" }).check();
+  await page.getByRole("button", { name: /Save signed policy/ }).click();
+  await page.getByRole("button", { name: "Sign & apply policy" }).click();
+  await expect(page.getByText("Signed organization policy activated.")).toBeVisible();
+
+  await page.reload({ waitUntil: "networkidle" });
+  await expect(of("Codex").getByRole("radio", { name: "None" })).toBeChecked();
+  for (const [name, isAllowed] of [
+    ["Opus 5.6", false],
+    ["Opus 5.5", true],
+    ["Haiku 5.5", true],
+  ] as const) {
+    await expect(of("Claude Code").getByRole("checkbox", { name })).toBeChecked({
+      checked: isAllowed,
+    });
+  }
+
+  // The latest Opus is the newest one the organization allows.
+  await newRunOf(page, "tidy");
+  await expect(pill(page)).toHaveAccessibleName("Model: Opus 5.5, High effort, Claude Code");
+  await pill(page).click();
+  await expect(model(page, "Opus 5.6")).toHaveCount(0);
+  await expect(page.getByText("1 not allowed by your organization")).toBeVisible();
+  await page.getByRole("textbox", { name: "Search models" }).fill("5.6");
+  await expect(model(page, "Opus 5.6")).toHaveAccessibleName(/Not allowed by your organization/);
+  await page.keyboard.press("Escape");
+  await start(page);
+  await finishedOn(page, { tidy: "Opus 5.5 · High" });
+});
+
+test("gives a step another runner of the project in Studio", async ({ page, yunta }) => {
+  await yunta.start();
+  const before = yunta.workflow("build");
+  await page.goto(yunta.at("/editor/build"), { waitUntil: "networkidle" });
+  await page.getByLabel("Select node", { exact: true }).selectOption("review");
+  await page.getByRole("button", { name: "Runner: reviewer, GPT 6.2 Sol · Medium, Codex" }).click();
+  await page.getByRole("radio", { name: /^builder/ }).click();
+  await expect(
+    page.getByRole("button", { name: "Runner: builder, Opus 5.6 · High, Claude Code" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.getByText(/Saved build/)).toBeVisible();
+  expect(yunta.workflow("build")).toBe(before.replace("runner: reviewer", "runner: builder"));
+});
+
+test("gives a workflow another default runner in Studio, and leaves the rest of its defaults", async ({
+  page,
+  yunta,
+}) => {
+  await yunta.start();
+  const before = yunta.workflow("build");
+  await page.goto(yunta.at("/editor/build"), { waitUntil: "networkidle" });
+  await page
+    .getByLabel("Select node", { exact: true })
+    .selectOption({ label: "Workflow · 3 nodes" });
+  await page
+    .getByRole("button", { name: "Default runner: builder, Opus 5.6 · High, Claude Code" })
+    .click();
+  await page.getByRole("radio", { name: /^reviewer/ }).click();
+  await expect(
+    page.getByRole("button", { name: "Default runner: reviewer, GPT 6.2 Sol · Medium, Codex" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.getByText(/Saved build/)).toBeVisible();
+  expect(yunta.workflow("build")).toBe(before.replace("  runner: builder", "  runner: reviewer"));
+});

@@ -1,6 +1,7 @@
 //! What the run spent, against its limit and by session.
 
 use yunta_protocol::views::{RunView, SessionAccounting, SessionView};
+use yunta_render::views::session_model;
 
 use super::grouped;
 use crate::views::run_window::evidence::Desk;
@@ -96,11 +97,9 @@ fn one_session(
         .or_else(|| counts.review_role.clone())
         .unwrap_or_else(|| session.node.to_string());
     let reviewed = counts.reviewed_commit.as_ref() == Some(&run.head_commit);
-    let effort = counts.requested_effort.as_ref();
     let title = [
         Some(about),
-        Some(session.model.clone()),
-        effort.cloned(),
+        Some(session_model(session)),
         Some(format!("visit {}", session.visit)),
         reviewed.then(|| "reviewed".to_string()),
         counts.uncertain.then(|| "uncertain".to_string()),

@@ -136,6 +136,7 @@ pub fn is_spa_route(clean_path: &str) -> bool {
             | "/today"
             | "/work"
             | "/workspace"
+            | "/new"
             | "/runs"
             | "/health"
             | "/knowledge"
@@ -397,30 +398,24 @@ mod tests {
         assert!(normalize_asset_rel_path("/assets//double.js").is_none());
     }
 
+    /// An address the app has and the daemon does not know opens from a link inside the app, and
+    /// answers `not found` when somebody reloads it.
+    ///
+    /// Reached by: `web/src/routes/router.tsx`
     #[test]
     fn is_spa_route_covers_all_web_views_without_intercepting_api_or_assets() {
-        for route in [
-            "/",
-            "/index.html",
-            "/inbox",
-            "/today",
-            "/work",
-            "/workspace",
-            "/runs",
-            "/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            "/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV/decisions/01ARZ3NDEKTSV4RRFFQ69G5FB2",
-            "/health",
-            "/knowledge",
-            "/editor",
-            "/editor/feature",
-            "/settings",
-            "/settings/organization",
-            "/packs",
-            "/providers",
-            "/queue",
-            "/initiatives",
-            "/daemon",
-        ] {
+        let router = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../web/src/routes/router.tsx"
+        );
+        let router = std::fs::read_to_string(router).unwrap();
+        let paths = router.lines().filter_map(|line| {
+            let path = line.trim().strip_prefix("path: \"")?;
+            path.strip_suffix("\",")
+        });
+        let routes: Vec<String> = paths.map(|path| path.replace('$', "")).collect();
+        assert!(routes.contains(&"/new".to_owned()), "{routes:?}");
+        for route in routes.iter().map(String::as_str).chain(["/index.html"]) {
             assert!(is_spa_route(route), "expected SPA route: {route}");
         }
         for non_spa in [

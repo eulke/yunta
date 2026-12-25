@@ -14,11 +14,14 @@ import type {
   CapKind,
   DecisionView,
   ErrorCode,
+  ExactModel,
+  ModelPick,
   NoteDestination,
   Outlook,
   Part,
   PartNote,
   Passage,
+  ProviderModelsView,
   Role,
   RunThread,
   RunView,
@@ -44,6 +47,7 @@ export interface SentAnswer {
   text?: string;
   notes?: PartNote[];
   answers?: Record<string, unknown>;
+  model?: ModelPick;
   revision: number;
 }
 
@@ -61,6 +65,8 @@ export interface ShownButton {
   main?: boolean;
   recommended?: boolean;
   off?: string;
+  /** What the control before it reads, which picks the model it goes on with. */
+  model?: string;
 }
 
 export interface ShownNote {
@@ -163,7 +169,7 @@ export interface ShownChatBox {
   cost?: string;
 }
 
-export type ShownOpens = "runner_picker" | "runs" | { run: string } | { new_run: string };
+export type ShownOpens = "runs" | { run: string } | { new_run: string };
 
 export type Step =
   // What the person does.
@@ -181,7 +187,9 @@ export type Step =
   | { step: "set_amount"; amount: string }
   | { step: "press"; button: string }
   | { step: "pick"; item: string }
-  | { step: "pick_runner"; runner: string }
+  | { step: "open_models" }
+  | { step: "pick_model"; provider: string; model: string }
+  | { step: "close_models" }
   | { step: "resume_from_checkpoint" }
   | { step: "set_limit"; cap: CapKind; node?: string | null }
   | { step: "accept"; on: boolean }
@@ -215,7 +223,7 @@ export type Step =
   | { step: "accept_message" }
   | { step: "note_kept"; decision: string }
   | { step: "refuse"; code: ErrorCode; fix: string }
-  | { step: "answered"; to: string; granted?: string }
+  | { step: "answered"; to: string; granted?: string; picked?: ExactModel }
   | { step: "acted"; to: string }
   | { step: "granted"; to: string; granted: string }
   | { step: "interrupted" }
@@ -233,7 +241,7 @@ export type Step =
   | { step: "note_sent"; part: Part; passage?: Passage; text: string }
   | ({ step: "answer_sent" } & SentAnswer)
   | { step: "interrupt_sent"; session: string; text?: string | null }
-  | { step: "act_sent"; method: string; runner?: string; force?: boolean }
+  | { step: "act_sent"; method: string; model?: ModelPick; force?: boolean }
   | { step: "grant_sent"; cap: CapKind; amount: string; node?: string | null }
   | { step: "start_sent"; request: string; again?: boolean }
   | { step: "question_sent"; question: string; about?: string }
@@ -243,6 +251,7 @@ export type Step =
   | { step: "marked_opened"; places: string[] }
   | ({ step: "header_shows" } & ShownHeader)
   | ({ step: "box_shows" } & ShownBox)
+  | { step: "models_open"; open: boolean }
   | { step: "no_box"; words: string }
   | ({ step: "confirmation_shows" } & ShownConfirmation)
   | { step: "waiting_shows"; questions: string[] }
@@ -278,6 +287,8 @@ interface Script {
   now: number;
   /** What `run.get` answers, but for what a moment says otherwise. */
   run: RunView;
+  /** What `provider.models` answers, but for the account a moment says ran out. */
+  models: ProviderModelsView[];
   entries: Record<string, ThreadEntry>;
   addressees: Record<string, Addressee>;
   /** What `decision.get` answers. */
@@ -291,6 +302,8 @@ interface Script {
       entries: string[];
       addressees: string[];
       decisions?: string[];
+      /** The provider whose account has no quota left. */
+      out_of_quota?: string;
     }
   >;
   /** What `run.voice` answers. A page is read further back at the page its cursor names. */
@@ -315,6 +328,8 @@ export interface Moment {
   run: RunView;
   thread: RunThread;
   decisions: DecisionView[];
+  /** What `provider.models` answers. */
+  models: ProviderModelsView[];
 }
 
 /** What the script calls `name`, a copy of its own: no case changes what another one reads. */
@@ -340,5 +355,8 @@ export function momentCalled(name: string): Moment {
       addressees: moment.addressees.map((to) => named(SCRIPT.addressees, to)),
     },
     decisions: (moment.decisions ?? []).map((decision) => named(SCRIPT.decisions, decision)),
+    models: structuredClone(SCRIPT.models).map((list) =>
+      list.provider === moment.out_of_quota ? { ...list, out_of_quota_at: SCRIPT.now } : list,
+    ),
   };
 }

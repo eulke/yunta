@@ -2201,6 +2201,7 @@ mod tests {
             worker_recovery: None,
             work_item_fingerprint: Some("jira:acme:PAY-10".into()),
             project: None,
+            stopped_on: None,
         }
     }
 
@@ -2580,6 +2581,7 @@ mod tests {
                 worker_recovery: None,
                 work_item_fingerprint: Some("jira:acme:PAY-20".into()),
                 project: None,
+                stopped_on: None,
             })
             .unwrap()
         };

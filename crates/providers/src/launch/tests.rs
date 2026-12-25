@@ -356,6 +356,19 @@ fn each_provider_issue_comes_from_its_real_case() {
             expect: "policy_provider_denied",
         },
         IssueCase {
+            name: "the policy allows only models of another provider",
+            provider: "claude",
+            config: Config::default(),
+            prepare: nothing,
+            tune: as_is,
+            policy: Some(OrgPolicy {
+                models_allow: vec!["codex/*".to_string()],
+                ..OrgPolicy::default()
+            }),
+            gateway_url: None,
+            expect: "policy_provider_denied",
+        },
+        IssueCase {
             name: "the command names a binary that is not on PATH",
             provider: "corp",
             config: config(vec![("corp", missing_binary)]),
@@ -587,6 +600,26 @@ fn each_provider_issue_comes_from_its_real_case() {
             case.name,
             case.expect
         );
+    }
+}
+
+/// A runner can write the name of a CLI's program. The policy has the CLI by its ID.
+/// Reached by: `crates/domain/src/config.rs`
+#[test]
+fn a_provider_is_judged_by_the_name_it_is_listed_by() {
+    let machine = Machine::new();
+    let config = Config::default();
+    let provider = id("agy");
+    for (allowed, refused) in [("antigravity", false), ("codex", true)] {
+        let policy = OrgPolicy {
+            providers_allow: vec![allowed.to_string()],
+            ..OrgPolicy::default()
+        };
+        let mut request = machine.request(&config, &provider);
+        request.policy = Some(&policy);
+        let found = codes(resolve_provider(&request, None));
+        let is_refused = found.contains(&"policy_provider_denied");
+        assert_eq!(is_refused, refused, "{allowed}: {found:?}");
     }
 }
 

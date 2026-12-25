@@ -15,9 +15,11 @@ use yunta_protocol::methods::{DecisionResolveResult, PartNote};
 use yunta_protocol::views::{ConfigDriftView, DecisionMenuEntry, DecisionView, NoteDestination};
 
 use super::deciding::{drift_lines, open_major_findings, Place};
-use super::writing::{key, place_label, with_runner};
+use super::going_on::NextPick;
+use super::writing::{key, place_label};
 use super::*;
 use crate::plan::{applied_lines, finding_severity_label, what_a_retry_repeats};
+use crate::words::capital;
 
 /// A key pressed twice by a tired hand falls inside 400 ms, and a person who read a line does
 /// not.
@@ -43,10 +45,7 @@ pub enum RunAct {
         session: SessionId,
     },
     Stop,
-    Resume {
-        /// Takes the place of the runner of the step it stopped at.
-        runner: Option<RunnerName>,
-    },
+    Resume,
     ResumeFromCheckpoint,
     Close,
     Delete,
@@ -110,6 +109,8 @@ pub(super) struct Confirming {
     sending: bool,
     refused: Option<ProtocolError>,
     limit: Limit,
+    /// The model a resume or a retry goes on with. `None` keeps the one the session had.
+    with: Option<NextPick>,
 }
 
 impl Confirming {
@@ -131,6 +132,7 @@ impl Confirming {
                 node: None,
                 amount: String::new(),
             },
+            with: None,
         }
     }
 
@@ -249,7 +251,7 @@ impl RunWindow {
                 listed && active
             }
             RunAct::Stop => !ended && !stopped && may(Method::RunStop),
-            RunAct::Resume { .. } => stopped && may(Method::RunResume),
+            RunAct::Resume => stopped && may(Method::RunResume),
             RunAct::ResumeFromCheckpoint => waits_for_a_worker(run) && may(Method::RunResume),
             RunAct::Close => !ended && may(Method::RunClose),
             RunAct::Delete => (ended || stopped) && may(Method::RunDelete),
@@ -269,6 +271,13 @@ impl RunWindow {
         self.done.clear();
         self.confirming = Some(Confirming::new(Asking::Act(act), self.revision(), now));
         Reaction::focus(Focus::Confirmation)
+    }
+
+    /// The confirmation that just opened goes on with this model.
+    pub(super) fn confirm_with(&mut self, with: NextPick) {
+        if let Some(confirming) = &mut self.confirming {
+            confirming.with = Some(with);
+        }
     }
 
     /// Opens the confirmation of `option`. A withheld one asks the daemon first, because what
@@ -463,7 +472,8 @@ impl RunWindow {
                 !self.is_open(&decision)
             }
         };
-        if gone {
+        let with = self.confirming.as_ref().and_then(|open| open.with.as_ref());
+        if gone || with.is_some_and(|with| !self.waits_for(with)) {
             let answered = (self.confirming.take()).is_some_and(|was| was.act().is_none());
             self.done = vec![TonedLine::caution(if answered {
                 "This decision is already answered."
@@ -497,6 +507,10 @@ impl RunWindow {
             self.done = vec![TonedLine::bad(DROPPED)];
         }
         self.asked_again = None;
+        for next in self.every_next_model() {
+            next.close();
+            next.connection_dropped();
+        }
         self.messages_are_lost(DROPPED);
         for desk in self.desks.values_mut() {
             desk.notes_are_lost(DROPPED);
@@ -523,6 +537,7 @@ impl RunWindow {
             return false;
         }
         self.confirming = None;
+        self.close_the_picker();
         true
     }
 
@@ -545,8 +560,10 @@ impl RunWindow {
         };
         let asks = confirming.asks.clone();
         let limit = confirming.limit.clone();
+        let with = confirming.with.take();
         *confirming = Confirming {
             limit,
+            with,
             ..Confirming::new(asks, revision, now)
         };
         self.read_with_the_words()
@@ -606,10 +623,12 @@ impl RunWindow {
             run_id: run_id.clone(),
             delegated_actor: None,
         };
-        let resume = |runner_override| RunResumeParams {
+        let model = confirming.with.as_ref().map(|with| with.pick.clone());
+        let resume = |model| RunResumeParams {
             run_id: run_id.clone(),
             grant_tokens: None,
-            runner_override,
+            runner_override: None,
+            model,
             delegated_actor: None,
         };
         let act = match &confirming.asks {
@@ -624,6 +643,7 @@ impl RunWindow {
                     text,
                     answers: self.desks.get(decision)?.answers_to_send(),
                     notes,
+                    model,
                     delegated_actor: None,
                     expected_revision: confirming.revision,
                 }));
@@ -644,7 +664,7 @@ impl RunWindow {
             }
             RunAct::Stop => Call::Stop(on_the_run()),
             RunAct::Close => Call::Close(on_the_run()),
-            RunAct::Resume { runner } => Call::Resume(resume(runner.clone())),
+            RunAct::Resume => Call::Resume(resume(model)),
             RunAct::ResumeFromCheckpoint => Call::Resume(resume(None)),
             RunAct::Delete => Call::Delete(RunDeleteParams {
                 run_id,
@@ -666,10 +686,10 @@ impl RunWindow {
         let asks = self.confirming.take().map(|confirming| confirming.asks);
         self.done = applied_lines(&result)
             .into_iter()
-            .map(|line| TonedLine::toned(LineTone::Good, line))
+            .map(|line| TonedLine::toned(LineTone::Good, capital(&line)))
             .collect();
         if let Some(Asking::Answer { decision, option }) = asks {
-            if option.as_str() == "retry" && result.run.status == RunStatus::Stopped {
+            if option.as_str() == RETRY && result.run.status == RunStatus::Stopped {
                 self.done.push(TonedLine::plain(RETRY_WAITS));
             }
             self.desks.remove(&decision);
@@ -689,7 +709,7 @@ impl RunWindow {
     /// `run.grant` raised the limit.
     pub fn granted(&mut self, result: RunGrantResult, now: Timestamp) -> Reaction {
         self.confirming = None;
-        self.done = vec![TonedLine::toned(LineTone::Good, result.granted)];
+        self.done = vec![TonedLine::toned(LineTone::Good, capital(&result.granted))];
         self.run_read(result.run, now)
     }
 
@@ -818,11 +838,17 @@ impl RunWindow {
         let (decision, entry) = self.chosen_entry()?;
         let desk = self.desks.get(decision)?;
         let view = open.shown.as_ref().or(desk.view.as_ref())?;
-        let label = option_words(&entry.option, entry.label.as_deref());
         let (text, notes) = self.what_goes(decision, entry);
-        it.title = format!("Confirm: {label}");
-        it.confirm = label;
         it.lines = what_follows(view, entry, run, text.as_deref());
+        if let Some(with) = &open.with {
+            it.title = format!("Confirm: Continue with {}", with.name);
+            it.confirm = "Continue".to_string();
+            it.lines.push(TonedLine::plain(with.reaches()));
+        } else {
+            let label = option_words(&entry.option, entry.label.as_deref());
+            it.title = format!("Confirm: {label}");
+            it.confirm = label;
+        }
         let others = self.open_decisions().len().saturating_sub(1);
         if others > 0 {
             let noun = counted(others, "decision", "decisions");
@@ -940,11 +966,13 @@ impl RunWindow {
                     "This interrupts active work. Any open decision stays pending.",
                 )],
             ),
-            RunAct::Resume { runner } => {
+            RunAct::Resume => {
                 let mut lines = vec![TonedLine::plain(
                     "This continues the same run and can spend more tokens. Start over to test a \
                      new commit.",
                 )];
+                let with = open.with.as_ref();
+                lines.extend(with.map(|with| TonedLine::plain(with.reaches())));
                 if let Some(StopReason::Cap { cap }) = &run.stop_reason {
                     lines.push(TonedLine::caution(format!(
                         "It stopped at its limit {}. Raise it first, or it stops there again.",
@@ -957,12 +985,12 @@ impl RunWindow {
                         "What you wrote does not go with it. Start over to send it.",
                     ));
                 }
-                says(
-                    format!("Resume on this commit{}?", with_runner(runner.as_ref())),
-                    "Resume run".into(),
-                    false,
-                    lines,
-                );
+                let (title, confirm) = match (with, self.resume_word(run)) {
+                    (Some(with), _) => (format!("Continue with {}?", with.name), "Continue"),
+                    (None, "Resume") => ("Resume on this commit?".into(), "Resume run"),
+                    (None, word) => (format!("{word} on this commit?"), word),
+                };
+                says(title, confirm.into(), false, lines);
             }
             RunAct::ResumeFromCheckpoint => {
                 let lost = run.worker_recovery.as_ref();
@@ -1074,6 +1102,12 @@ fn signs(run: &RunView, revision: Option<u64>) -> String {
     format!("{workflow} · {short} · revision {revision}")
 }
 
+/// Whether `entry` starts the step that failed and no other, which the line over it says.
+fn repeats_its_step(view: &DecisionView, entry: &DecisionMenuEntry) -> bool {
+    let its_own = matches!(entry.next_nodes.as_slice(), [next] if *next == view.node);
+    view.kind == DecisionKind::Failure && its_own && !view.about_the_checks
+}
+
 /// What an option does to the run.
 fn what_follows(
     view: &DecisionView,
@@ -1084,12 +1118,12 @@ fn what_follows(
     let mut lines = Vec::new();
     let option = entry.option.as_str();
     match (view.kind, option) {
-        (DecisionKind::Failure, "retry") if run.status == RunStatus::Stopped => {
+        (DecisionKind::Failure, RETRY) if run.status == RunStatus::Stopped => {
             lines.push(TonedLine::plain(
                 "Retry records your choice. The run stays stopped until you resume on this commit.",
             ));
         }
-        (DecisionKind::Failure, "retry") => {
+        (DecisionKind::Failure, RETRY) => {
             lines.push(TonedLine::plain(what_a_retry_repeats(view)));
         }
         (DecisionKind::Failure | DecisionKind::Cap, "stop") => {
@@ -1129,7 +1163,7 @@ fn what_follows(
             (None, _) => String::new(),
         };
         lines.push(TonedLine::plain(format!("Goes back to {back}{round}.")));
-    } else if !entry.next_nodes.is_empty() {
+    } else if !entry.next_nodes.is_empty() && !repeats_its_step(view, entry) {
         let next: Vec<&str> = entry.next_nodes.iter().map(NodePath::as_str).collect();
         let tasks = entry.next_task_count.map(|count| {
             let noun = counted(count, "task", "tasks");

@@ -19,12 +19,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::de::DeserializeOwned;
 use yunta_domain::check::CheckedWorkflow;
+use yunta_domain::config::KnownCli;
 use yunta_domain::document::{
     DocumentKind, Part, QuestionsDocument, RecommendationDocument, SpecDocument, TasksDocument,
 };
 use yunta_domain::event::{
     included_change, Actor, CallInputDocument, CriterionJudgment, CriterionVerdict, DecisionKind,
-    DecisionResolutionHow, Event, EventBody, Failure, RunOutcome, RunStatus, StopReason,
+    DecisionResolutionHow, Event, EventBody, Failure, RunOutcome, RunStatus, SessionFailureCause,
+    StopReason,
 };
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::grant::{at_cap, granted};
@@ -43,6 +45,7 @@ use yunta_protocol::thread::{
 };
 use yunta_protocol::views::{DeliveryView, FindingView, PullRequestView};
 
+use crate::model_views::{models_in_words, out_of_quota, rule_in_words, OutOfQuota};
 use crate::notes::DecisionNotes;
 use crate::projection::{
     contest_asks, delivery_of, promised, scope_asks, Findings, ReadBlob, CONTEST_WAIVES,
@@ -453,6 +456,8 @@ struct FailedTry {
 struct Teller<'a> {
     from: &'a Sources<'a>,
     notes: DecisionNotes,
+    /// What each session runs: `Opus 5.6 · High`.
+    models: BTreeMap<SessionId, String>,
     /// `Includes the change of a run`, for one that starts from it.
     includes: Option<String>,
     state: RunState,
@@ -475,6 +480,9 @@ struct Teller<'a> {
     asking: BTreeMap<DecisionId, Asking>,
     /// The decision the event before answered: what follows in the same act is what came of it.
     just_answered: Option<usize>,
+    /// The model a person picked in the act under way. One that covers several runners leaves an
+    /// event for each, and reads as the first.
+    picked: Option<String>,
     fault: Option<String>,
     lost_worker: bool,
     opened_pull_request: bool,
@@ -488,6 +496,7 @@ impl<'a> Teller<'a> {
         Self {
             from,
             notes: DecisionNotes::read(from.events),
+            models: models_in_words(from.events),
             includes: included_change(from.events),
             state: RunState::default(),
             calls: BTreeMap::new(),
@@ -505,6 +514,7 @@ impl<'a> Teller<'a> {
             questions: BTreeMap::new(),
             asking: BTreeMap::new(),
             just_answered: None,
+            picked: None,
             fault: None,
             lost_worker: false,
             opened_pull_request: false,
@@ -532,9 +542,17 @@ impl<'a> Teller<'a> {
         let at = event.at;
         if !matches!(
             event.body,
-            EventBody::GrantRecorded { .. } | EventBody::RunnerRebound { .. }
+            EventBody::GrantRecorded { .. }
+                | EventBody::RunnerRebound { .. }
+                | EventBody::ModelPicked { .. }
         ) {
             self.just_answered = None;
+        }
+        if !matches!(
+            event.body,
+            EventBody::ModelPicked { .. } | EventBody::RunResumed { .. }
+        ) {
+            self.picked = None;
         }
         match &event.body {
             EventBody::RunCreated { .. } => self.started = Some((at, event.actor.clone())),
@@ -559,8 +577,6 @@ impl<'a> Teller<'a> {
                 node,
                 visit,
                 provider,
-                model,
-                requested_model,
                 review_role,
                 runner_name,
                 ..
@@ -569,7 +585,7 @@ impl<'a> Teller<'a> {
                     runner: runner_name
                         .as_ref()
                         .map_or_else(|| provider.to_string(), ToString::to_string),
-                    model: requested_model.as_ref().unwrap_or(model).clone(),
+                    model: self.models.get(session).cloned().unwrap_or_default(),
                 };
                 let share = match (task, review_role) {
                     (Some(task), _) => Share::Task(task.clone()),
@@ -830,9 +846,9 @@ impl<'a> Teller<'a> {
         }
         let shares: Vec<(StepDoes, Share)> = match self.node(node).map(|node| &node.kind) {
             Some(NodeKind::Agent(agent)) if agent.runners.len() > 1 => agent
-                .review_roles()
+                .review_seats()
                 .into_iter()
-                .map(|role| (StepDoes::Agent, Share::Reviewer(role)))
+                .map(|seat| (StepDoes::Agent, Share::Reviewer(seat.role)))
                 .collect(),
             Some(NodeKind::Agent(_)) => vec![(StepDoes::Agent, Share::Whole)],
             Some(NodeKind::Command(_)) => vec![(StepDoes::Command, Share::Whole)],
@@ -1348,7 +1364,7 @@ impl<'a> Teller<'a> {
                 }
             }
             DecisionKind::Cap => About::Asks {
-                question: format!("{step} reached a limit. How should the run go on?"),
+                question: words::how_to_go_on(&format!("{step} reached a limit")),
                 detail: match self.failed.get(node).map(|last| &last.failure) {
                     Some(Failure::Cap { cap, used, allowed }) => {
                         words::sentence(&at_cap(*cap, *used, *allowed))
@@ -1367,6 +1383,7 @@ impl<'a> Teller<'a> {
                     None => About::Failure {
                         cause: of_its_visit.map(|last| last.failure.clone()),
                         attempt: of_its_visit.map_or(1, |last| last.attempt),
+                        out_of_quota: self.out_of_quota(node, seq),
                     },
                 }
             }
@@ -1383,6 +1400,20 @@ impl<'a> Teller<'a> {
             recommender,
             answer: None,
         });
+    }
+
+    /// The account that left `node` without its agent, when that is why the question at `seq` is
+    /// open.
+    fn out_of_quota(&self, node: &NodePath, seq: u64) -> Option<OutOfQuota> {
+        let Failure::Session {
+            cause: SessionFailureCause::QuotaExhausted,
+        } = &self.failed.get(node)?.failure
+        else {
+            return None;
+        };
+        let events = self.from.events;
+        let before = events.partition_point(|event| event.seq.get() < seq);
+        out_of_quota(events.get(..before)?, node)
     }
 
     /// Keeps what the agent of a session asked, for the row its visit leaves once it is answered.
@@ -1619,32 +1650,46 @@ impl<'a> Teller<'a> {
                 ),
             },
             EventBody::RunResumed { runner_override } => {
-                let on = runner_override
-                    .as_ref()
-                    .map_or_else(String::new, |runner| format!(" on {runner}"));
+                let on = match (runner_override, self.picked.take()) {
+                    (Some(runner), _) => format!(" on {runner}"),
+                    (None, Some(model)) => format!(" with {model}"),
+                    (None, None) => String::new(),
+                };
                 if by_person {
                     (true, format!("resumed the run{on}"), FactTone::Good)
                 } else {
                     (false, format!("The run went on{on}"), FactTone::Good)
                 }
             }
+            EventBody::ModelPicked { pick, asked } => {
+                if self.picked.is_none() {
+                    let model = words::picked(&pick.model, asked);
+                    self.came_of_an_answer(&format!("Goes on with {model}"));
+                    self.picked = Some(model);
+                }
+                return;
+            }
             EventBody::GrantRecorded { cap, amount, node } => {
                 let raised = granted(*cap, *amount, node.as_ref());
-                if self.came_of_an_answer(&raised) {
+                if self.came_of_an_answer(&capitalized(&raised)) {
                     return;
                 }
                 (true, raised, FactTone::Good)
             }
-            EventBody::RunnerRebound { runner, config } => {
-                let model = config
-                    .model
+            EventBody::RunnerRebound {
+                runner,
+                config,
+                model,
+            } => {
+                let cli = KnownCli::lookup(config.provider.as_str());
+                let model = model
                     .as_ref()
-                    .map_or_else(String::new, |model| format!(" on {model}"));
-                let changed = format!("{runner} goes on{model}");
+                    .map_or_else(|| rule_in_words(config, cli), ToString::to_string);
+                let changed = format!("{runner} goes on with {model}");
                 if self.came_of_an_answer(&changed) {
                     return;
                 }
-                (false, capitalized(&changed), FactTone::Neutral)
+                (false, changed, FactTone::Neutral)
             }
             EventBody::EngineFault { detail, .. } => {
                 self.fault = Some(detail.clone());

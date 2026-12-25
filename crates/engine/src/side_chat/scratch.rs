@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use yunta_domain::config::Config;
-use yunta_providers::discovery::ResolvedProviderBinary;
+use yunta_providers::binary::ResolvedProviderBinary;
 use yunta_sandbox::confinement::{canonicalize_best_effort, Confinement, ProxyEndpoint};
 use yunta_sandbox::process::ProcessMark;
 

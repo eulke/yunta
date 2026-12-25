@@ -22,6 +22,7 @@ use yunta_domain::learning::{
 };
 use yunta_domain::merge_queue::{MergeQueueEventRecord, MergeQueueItem, MergeQueueMode};
 use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
+use yunta_domain::model::{ExactModel, ModelPick};
 use yunta_domain::naming::{NamingContext, ResolvedWorkspaceNames, WorkspaceNamingConfig};
 use yunta_domain::organizations::{
     Organization, OrganizationListResult, OrganizationRemoveParams, OrganizationSaveParams, Team,
@@ -43,16 +44,16 @@ use crate::thread::{RunChanges, RunPlan, RunThread};
 use crate::views::{
     ConfigGetResult, DaemonStatusView, DecisionSummaryView, DecisionView, ExpectedRevision,
     LaunchIssueView, PackSummary, Page, PreflightReport, ProjectInitView, ProjectView,
-    ProviderModelCatalogView, ProviderStatusView, RunView, RunnerChangeView, StatsView,
+    ProviderModelsView, ProviderStatusView, RunView, RunnerChangeView, StatsView,
     SubscriptionEvent, VerifyReport, VoiceMessage, WorkflowCheckView, WorkflowGraphView,
     WorkflowPlace, WorkflowSourceView, WorkflowSummaryView, SUBSCRIPTION_EVENT_METHOD,
 };
 
-/// Current wire protocol version negotiated during `initialize`. It is `4` because a version `3`
+/// Current wire protocol version negotiated during `initialize`. It is `5` because a version `4`
 /// peer sends and reads voice frames that do not say when they were spoken, which this protocol
 /// requires; a breaking wire change increments it, so such a peer fails at `initialize`, not on
 /// the first frame it cannot decode.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Closed set of daemon capabilities advertised during `initialize`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -775,6 +776,9 @@ pub struct RunRequest {
     pub with_changes: bool,
     #[serde(default)]
     pub runners: BTreeMap<String, RunnerName>,
+    /// The models a person picks for this run, instead of what its runners stand for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ModelPick>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -979,6 +983,10 @@ pub struct RunResumeParams {
     pub grant_tokens: Option<u64>,
     #[serde(default)]
     pub runner_override: Option<RunnerName>,
+    /// The model the run goes on with, in the sessions it has yet to open. Refused beside
+    /// `runner_override`: both say what the next session runs with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelPick>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_actor: Option<DelegatedActor>,
 }
@@ -1094,6 +1102,26 @@ pub struct DecisionMarkOpenedParams {
     pub delegated_actor: Option<DelegatedActor>,
 }
 
+/// When `provider.models` asks each CLI for its models again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelRefresh {
+    /// Answers at once with the lists the daemon has. A remote caller always gets this.
+    Never,
+    /// Asks the CLIs whose list is missing or old.
+    #[default]
+    WhenOld,
+    /// Asks every CLI: a person looks for new models.
+    Now,
+}
+
+/// Parameters for `provider.models`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderModelsParams {
+    #[serde(default)]
+    pub refresh: ModelRefresh,
+}
+
 /// Parameters for `workflow.list`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkflowListParams {
@@ -1137,6 +1165,10 @@ pub struct DecisionResolveParams {
     /// Notes recorded with the answer, all or none, under the rules of `decision.note`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<PartNote>,
+    /// The model a failure decision's `retry` goes on with, in the sessions the run has yet to
+    /// open. Refused with any other option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelPick>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_actor: Option<DelegatedActor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1181,6 +1213,9 @@ pub struct DecisionResolveResult {
     /// `granted node sort 7m 30s more of wall time`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub granted: Option<String>,
+    /// The model `retry` goes on with, when the person picked one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picked: Option<ExactModel>,
 }
 
 /// Parameters for `session.steer` and `session.interrupt`.
@@ -1933,8 +1968,8 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<Vec<ProviderStatusView>>(),
         ),
         Method::ProviderModels => (
-            schema_val::<EmptyParams>(),
-            schema_val::<Vec<ProviderModelCatalogView>>(),
+            schema_val::<ProviderModelsParams>(),
+            schema_val::<Vec<ProviderModelsView>>(),
         ),
         Method::ProviderProbe => (
             schema_val::<ProviderProbeParams>(),

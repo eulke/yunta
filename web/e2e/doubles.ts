@@ -1,0 +1,175 @@
+// The CLIs of a test, so no real one of the machine runs: the protocol doubles that the drivers of
+// `crates/providers` are proven against, each under the name the daemon looks for on its `PATH`.
+
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { YUNTA_BIN } from "./daemon";
+
+const BIN_DIR = path.dirname(YUNTA_BIN);
+
+/** A model as `DoubleModel` of `crates/testkit/src/models.rs` reads it. */
+interface DoubleModel {
+  id: string;
+  name: string;
+  about?: string;
+  efforts?: string[];
+  default_effort?: string;
+  /** Whether Claude Code's alias of its family leads to it. */
+  newest?: boolean;
+  /** Whether a session runs it when none is asked for. */
+  default?: boolean;
+}
+
+const LEVELS = ["low", "medium", "high"];
+
+const CLAUDE_MODELS: DoubleModel[] = [
+  {
+    id: "claude-opus-5-6",
+    name: "Opus 5.6",
+    about: "Most capable for long work",
+    efforts: LEVELS,
+    default_effort: "high",
+    newest: true,
+    default: true,
+  },
+  { id: "claude-haiku-5-5", name: "Haiku 5.5", efforts: LEVELS, newest: true },
+  { id: "claude-opus-5-5", name: "Opus 5.5", efforts: LEVELS },
+];
+
+const CODEX_MODELS: DoubleModel[] = [
+  {
+    id: "gpt-6.3-astra",
+    name: "GPT-6.3-Astra",
+    efforts: LEVELS,
+    default_effort: "medium",
+    default: true,
+  },
+  { id: "gpt-6.2-sol", name: "GPT-6.2-Sol", efforts: LEVELS, default_effort: "medium" },
+];
+
+/** What a session of a model does: hands in `summary`, or ends because the quota is spent. */
+type Session = "hands in" | "out of quota";
+
+const TURNS: Record<Session, unknown[]> = {
+  "hands in": [
+    {
+      action: "call_bridge_tool",
+      tool: "submit",
+      arg: JSON.stringify({ output: "summary", value: "Done." }),
+    },
+  ],
+  "out of quota": [{ action: "fail_turn", message: "You've hit your limit" }],
+};
+
+const DOUBLES = ["fake-claude", "fake-codex"].map((name) => path.join(BIN_DIR, name));
+
+/** Whether the doubles are built. `cargo build` puts them beside the daemon. */
+export const HAS_DOUBLES = DOUBLES.every((double) => fs.existsSync(double));
+
+export interface Clis {
+  /** An ID of Claude Code whose every session ends without quota. Any other one hands in its output. */
+  spent?: string;
+  /** Leaves Claude Code out, as on a machine that does not have it. */
+  codexAlone?: boolean;
+  /**
+   * What Codex answers to a question about a run. `{marker}` stands for the first mark of a place
+   * in the message it gets, whose key is another one for each question.
+   */
+  answers?: string;
+}
+
+/**
+ * Installs in `homeDir` a `claude` and a `codex` signed in to an invented account, and returns the
+ * directory that holds them. A launch opens that one whole in its box. On Linux the box covers
+ * `/tmp`, so anywhere else there a double would not find the script it reads.
+ */
+export function plantClis(homeDir: string, { spent, codexAlone, answers }: Clis = {}): string {
+  const dir = path.join(homeDir, ".local/bin");
+  fs.mkdirSync(dir, { recursive: true });
+  // As in `plant`: a page would wait for the first start of each.
+  for (const double of DOUBLES) spawnSync(double);
+  if (!codexAlone) plantClaude(dir, spent);
+  plantCodex(dir, homeDir, answers);
+  return dir;
+}
+
+function plantClaude(dir: string, spent: string | undefined): void {
+  for (const model of [null, ...CLAUDE_MODELS]) {
+    writeScript(path.join(dir, model ? `claude.${model.id}.json` : "claude.json"), {
+      models: CLAUDE_MODELS,
+      resolved_model: model?.id ?? null,
+      session: model !== null && model.id === spent ? "out of quota" : "hands in",
+    });
+  }
+  plant(
+    path.join(dir, "claude"),
+    `[ "$1 $2" = "auth status" ] && echo '{"loggedIn":true,"authMethod":"claude.ai"}' && exit 0
+[ "$1" = --version ] && echo '2.1.0 (Claude Code)' && exit 0
+script='${dir}/claude.json'
+for each in "$@"; do
+  [ "$before" = --model ] && [ -f "${dir}/claude.$each.json" ] && script="${dir}/claude.$each.json"
+  before=$each
+done
+exec '${BIN_DIR}/fake-claude' --script "$script" "$@"`,
+  );
+}
+
+function plantCodex(dir: string, homeDir: string, answers: string | undefined): void {
+  const codex = { models: CODEX_MODELS, resolved_model: null };
+  writeScript(path.join(dir, "codex.json"), { ...codex, session: "hands in" });
+  writeScript(path.join(dir, "codex.question.json"), {
+    ...codex,
+    session: [
+      { action: "voice", text: answers ?? "I do not know." },
+      { action: "usage", input: 900, output: 30, cached: 0 },
+    ],
+  });
+  plant(
+    path.join(dir, "codex"),
+    `[ "$1 $2" = "login status" ] && echo 'Logged in using ChatGPT' && exit 0
+[ "$1" = --version ] && echo 'codex-cli 0.150.0' && exit 0
+script='${dir}/codex.json'
+# A question about a run is asked in a directory of this name.
+case "$PWD" in */desk) script='${dir}/codex.question.json' ;; esac
+exec '${BIN_DIR}/fake-codex' --script "$script" "$@"`,
+  );
+  const codexHome = path.join(homeDir, ".codex");
+  fs.mkdirSync(codexHome, { recursive: true });
+  fs.writeFileSync(
+    path.join(codexHome, "auth.json"),
+    JSON.stringify({
+      auth_mode: "chatgpt",
+      tokens: {
+        id_token: "test.fixture.fake",
+        access_token: "fixture-only",
+        refresh_token: "fixture-only",
+        account_id: "fixture",
+      },
+    }),
+  );
+  // As a person on Linux has to: a session with a home of its own cannot use that login there.
+  const yuntaHome = path.join(homeDir, ".yunta");
+  fs.mkdirSync(yuntaHome, { recursive: true });
+  fs.writeFileSync(
+    path.join(yuntaHome, "config.yaml"),
+    "providers: { codex: { cli: codex, loads: person } }\n",
+  );
+}
+
+function writeScript(
+  file: string,
+  {
+    session,
+    ...script
+  }: { models: DoubleModel[]; resolved_model: string | null; session: Session | unknown[] },
+): void {
+  const turn = Array.isArray(session) ? session : TURNS[session];
+  fs.writeFileSync(file, JSON.stringify({ session_id: "double", ...script, turns: [turn] }));
+}
+
+/** Writes a shell program and starts it once: macOS takes seconds over the first start of one. */
+function plant(file: string, body: string): void {
+  fs.writeFileSync(file, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  execFileSync(file, ["--version"], { stdio: "pipe" });
+}

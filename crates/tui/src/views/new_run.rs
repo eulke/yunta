@@ -2,29 +2,30 @@
 //! from, and the list a pill opens over them.
 //!
 //! Everything it paints comes from [`crate::state::new_run`] in words already. The box is painted
-//! as two regions, so on a short terminal the fields scroll while the title and the pills stay;
-//! what goes under the box is a third one. Each [`Region`] knows the lines the focus is on, and
-//! that is all a scroll follows: no state of the painter outlives a frame.
-
-use std::ops::Range;
+//! as two [`Region`]s, so on a short terminal the fields scroll while the title and the pills
+//! stay; what goes under the box is a third one.
 
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use surco_tokens::Tone;
 use yunta_protocol::views::RunTargetView;
+use yunta_render::model_picker::Footer;
 use yunta_render::new_run::{
-    BoxText, Control, FieldView, Notice, Pill, PillState, TextBox, DETAILS, HIDE_DETAILS,
-    MODELS_SCOPE, NO_WORKFLOW_MATCHES, RECENT_RUNS,
+    BoxText, Control, FieldView, Notice, Pill, PillState, StepModels, TextBox, BACK_TO_DEFAULTS,
+    DETAILS, HIDE_DETAILS, NO_WORKFLOW_MATCHES, RECENT_RUNS,
 };
 use yunta_render::views::{run_protected_label, run_scope_label, run_target_label};
 
+use super::model_picker::{self, Extras};
+use super::popup::{cells, ends, flow, on_border, rule, Popup, Region};
 use super::rail::rail_lines;
 use super::text_box::{cut_short, read_text, wrapped, written_text};
 use super::{cell_at, error_line, render_key_bar};
 use crate::geometry::{display_width, pad_to_width, truncate_to_width};
+use crate::state::model_picker::as_open;
 use crate::state::new_run::{
     picker_cells, screen_cells, Above, Field, Menu, NewRunScreen, Picker, Place, Row, RowSign,
     BOX_SIDE, LABEL_GAP, PICKER_SIDE, TEXT_ROWS,
@@ -64,107 +65,6 @@ const PICKER_MIN_CELLS: usize = 34;
 
 /// The rows of a workflow's description in the list, so eight of them fit on a small terminal.
 const DESCRIPTION_ROWS: usize = 2;
-
-/// Lines of one part of the screen, and where the focus is in them.
-#[derive(Default)]
-struct Region {
-    lines: Vec<Line<'static>>,
-    /// The lines of what has the focus.
-    focus: Option<Range<usize>>,
-    /// The column it starts at.
-    focus_column: usize,
-    /// The line and the column of the text cursor.
-    cursor: Option<(usize, usize)>,
-}
-
-impl Region {
-    fn push(&mut self, line: impl Into<Line<'static>>) {
-        self.lines.push(line.into());
-    }
-
-    fn gap(&mut self) {
-        self.push(Line::default());
-    }
-
-    fn extend(&mut self, rows: impl IntoIterator<Item = String>, style: Style) {
-        let lines = rows.into_iter().map(|row| Line::styled(row, style));
-        self.lines.extend(lines);
-    }
-
-    /// Appends `other`, `column` cells to the right for its focus and its cursor, which count
-    /// from its own first cell.
-    fn append(&mut self, other: Self, column: usize) {
-        let from = self.lines.len();
-        if let Some(focus) = other.focus {
-            self.focus = Some(from + focus.start..from + focus.end);
-            self.focus_column = column + other.focus_column;
-        }
-        if let Some((row, at)) = other.cursor {
-            self.cursor = Some((from + row, column + at));
-        }
-        self.lines.extend(other.lines);
-    }
-
-    /// The first line to show when only `rows` fit: the top while the focus is there, else as far
-    /// down as the focus needs, with a line at each cut end to say how much it leaves out.
-    fn first_shown(&self, rows: usize) -> usize {
-        let last = self.lines.len().saturating_sub(rows);
-        let focus = self.focus.clone().unwrap_or(0..1);
-        if focus.end < rows {
-            return 0;
-        }
-        (focus.end + 1)
-            .saturating_sub(rows)
-            .min(focus.start.saturating_sub(1))
-            .min(last)
-    }
-
-    /// Paints the lines that fit in `area`, and returns where the focus and the cursor are on the
-    /// screen.
-    fn paint(self, frame: &mut Frame<'_>, area: Rect, theme: &TuiTheme) -> Painted {
-        let rows = usize::from(area.height);
-        let top = self.first_shown(rows);
-        let total = self.lines.len();
-        let mut shown: Vec<Line<'static>> = self.lines.into_iter().skip(top).take(rows).collect();
-        let more = |left: usize| {
-            let words = format!("{} {left} more", theme.ellipsis());
-            Line::styled(words, theme.muted())
-        };
-        let below = total.saturating_sub(top + rows);
-        if below > 0 && rows > 1 {
-            if let Some(line) = shown.last_mut() {
-                *line = more(below + 1);
-            }
-        }
-        if top > 0 && rows > 1 {
-            if let Some(line) = shown.first_mut() {
-                *line = more(top + 1);
-            }
-        }
-        frame.render_widget(Paragraph::new(shown), area);
-        let at = |line: usize, column: usize| {
-            let row = line.checked_sub(top).filter(|row| *row < rows)?;
-            Some(cell_at(area, column, row))
-        };
-        Painted {
-            focus: self
-                .focus
-                .and_then(|focus| at(focus.start, self.focus_column)),
-            cursor: self.cursor.and_then(|(line, column)| at(line, column)),
-        }
-    }
-}
-
-/// Where a region put the focus and the cursor.
-#[derive(Default)]
-struct Painted {
-    focus: Option<Position>,
-    cursor: Option<Position>,
-}
-
-fn cells(count: usize) -> u16 {
-    u16::try_from(count).unwrap_or(u16::MAX)
-}
 
 /// What a frame of the screen reads: the screen, the terminal and the theme.
 struct View<'a> {
@@ -269,13 +169,18 @@ impl View<'_> {
     /// that says how it stands.
     fn pick_style(&self, place: &Place, otherwise: Style) -> Style {
         if self.on(place) {
-            let selected = self.theme.selected();
-            Style {
-                fg: otherwise.fg.or(selected.fg),
-                ..selected.add_modifier(otherwise.add_modifier)
-            }
+            self.selected_over(otherwise)
         } else {
             otherwise
+        }
+    }
+
+    /// The focus over `style`, which keeps what `style` says.
+    fn selected_over(&self, style: Style) -> Style {
+        let selected = self.theme.selected();
+        Style {
+            fg: style.fg.or(selected.fg),
+            ..selected.add_modifier(style.add_modifier)
         }
     }
 
@@ -366,7 +271,7 @@ impl View<'_> {
         }
         let fields = run.fields();
         for field in &fields {
-            body.append(self.field(field, width), 0);
+            body.append(self.field(field, width));
         }
         let calm = run.needs_nothing().filter(|_| fields.is_empty());
         if let Some(words) = &calm {
@@ -383,7 +288,7 @@ impl View<'_> {
                     body.push(Line::styled(text.label, theme.muted()));
                 }
                 let rows = if asked { REQUEST_ROWS } else { 1 };
-                body.append(self.text(&text, width, rows), 0);
+                body.append(self.text(&text, width, rows));
             }
             BoxText::Offered(words) => {
                 let place = Place::Offer;
@@ -532,14 +437,14 @@ impl View<'_> {
             let style = self.pick_style(&place, theme.tone(Tone::Accent));
             (vec![Span::styled(words, style)], self.on(&place))
         });
-        said.append(flow(buttons, PILL_GAP - 1, width), 0);
+        said.append(flow(buttons, PILL_GAP - 1, width));
         if said.lines.is_empty() {
             return;
         }
         if !body.lines.last().is_some_and(is_empty) {
             body.gap();
         }
-        body.append(said, 0);
+        body.append(said);
     }
 
     fn pills(&self) -> Region {
@@ -645,9 +550,9 @@ impl View<'_> {
     }
 
     fn warnings(&self, under: &mut Region, width: usize) {
-        for warning in self.screen.run.warnings() {
+        for warning in self.screen.run.warnings(self.app.now) {
             let room = width.saturating_sub(WARNING_SIGN_CELLS);
-            let rows = wrapped(&self.said(warning), room);
+            let rows = wrapped(&self.said(&warning), room);
             for (at, row) in rows.into_iter().enumerate() {
                 let sign = if at == 0 { WARNING_SIGN } else { "" };
                 let sign = pad_to_width(sign, WARNING_SIGN_CELLS, "");
@@ -704,16 +609,47 @@ impl View<'_> {
         area: Rect,
         bottom: u16,
     ) -> Option<Position> {
+        let area = Rect {
+            height: bottom.saturating_sub(area.y),
+            ..area
+        };
+        let popup = match self.screen.models_at(self.app.now) {
+            Some(models) => {
+                let title = if models.goes_back {
+                    format!("{} {}", self.theme.back_glyph(), models.title)
+                } else {
+                    models.title.clone()
+                };
+                let extras = Extras {
+                    title,
+                    ..Extras::default()
+                };
+                let width = model_picker::model_cells(self.cols);
+                let (open, footer) = (as_open(&models.models), &models.models.footer);
+                model_picker::popup(&picker.models, &open, footer, extras, width, self.theme)
+            }
+            None => self.menu(picker),
+        };
+        popup.paint(frame, anchor, area, self.theme)
+    }
+
+    fn menu(&self, picker: &Picker) -> Popup {
         let theme = self.theme;
         let rows = self.app.picker_rows();
-        let widest = picker_cells(self.cols);
+        let steps = self.screen.steps_at(self.app.now);
         let heading = theme.words(&self.screen.heading(&picker.menu));
-        let width = picker_width(&rows, &heading, picker, widest, theme);
-        let inner = width.saturating_sub(2 * PICKER_SIDE);
+        let width = if steps.is_some() {
+            model_picker::model_cells(self.cols)
+        } else {
+            let widest = picker_cells(self.cols);
+            picker_width(&rows, &heading, picker, widest, theme)
+        };
+        let inner = Popup::inside(width);
 
         let mut head = Region::default();
+        let title = on_border(&heading, width);
         // A question longer than the border goes on in the list, whole.
-        if display_width(&heading) + 4 > width {
+        if title.is_empty() {
             head.extend(wrapped(&heading, inner), theme.primary());
             head.gap();
         }
@@ -723,95 +659,42 @@ impl View<'_> {
                 if *menu == Menu::Workflows {
                     let search = "Find a workflow";
                     let text = written_text(&picker.search, search, inner, 1, theme);
-                    head.append(
-                        Region {
-                            lines: text.lines,
-                            cursor: Some(text.cursor),
-                            ..Region::default()
-                        },
-                        0,
-                    );
+                    head.append(Region {
+                        lines: text.lines,
+                        cursor: Some(text.cursor),
+                        ..Region::default()
+                    });
                     head.gap();
                 }
                 self.list(&rows, picker.cursor, inner)
             }
         };
-        let foot = match &picker.menu {
-            Menu::Models | Menu::ModelsOf(_) => {
-                vec![Line::default(), Line::styled(MODELS_SCOPE, theme.muted())]
-            }
-            _ => Vec::new(),
-        };
-
-        let fixed = 2 + head.lines.len() + foot.len();
-        let wanted = fixed + list.lines.len();
-        let below = usize::from(bottom.saturating_sub(anchor.y + 1));
-        let above = usize::from(anchor.y.saturating_sub(area.y));
-        let opens_below = below >= wanted.min(PICKER_ROWS) || below >= above;
-        let height = wanted.min(if opens_below { below } else { above });
-        let right = area.right().saturating_sub(cells(width) + 1);
-        let popup = Rect {
-            x: anchor
-                .x
-                .saturating_sub(cells(PICKER_SIDE))
-                .clamp(area.x, right.max(area.x)),
-            y: if opens_below {
-                anchor.y + 1
-            } else {
-                anchor.y.saturating_sub(cells(height))
-            },
-            width: cells(width),
-            height: cells(height),
-        };
-        let list_rows = height.saturating_sub(fixed);
-        let top = list.first_shown(list_rows);
-        let left_out = list.lines.len().saturating_sub(top + list_rows);
-        let cut = |rows: usize| match rows {
-            0 => Line::default(),
-            _ => Line::styled(format!(" {rows} more "), theme.muted()).right_aligned(),
-        };
-        let mut border = Block::default()
-            .borders(Borders::ALL)
-            .border_set(theme.border_set())
-            .border_style(theme.border(true))
-            .style(theme.overlay());
-        if display_width(&heading) + 4 <= width {
-            border = border.title(Line::styled(format!(" {heading} "), theme.primary()));
+        Popup {
+            heading: title,
+            head,
+            list,
+            foot: steps.map_or_else(Region::default, |steps| self.under_steps(&steps, inner)),
+            width,
+            least: PICKER_ROWS,
+            covers: false,
         }
-        border = border.title(cut(top)).title_bottom(cut(left_out));
+    }
 
-        frame.render_widget(Clear, popup);
-        frame.render_widget(border, popup);
-        let inside = Rect {
-            x: popup.x.saturating_add(cells(PICKER_SIDE)),
-            y: popup.y.saturating_add(1),
-            width: cells(inner),
-            height: popup.height.saturating_sub(2),
+    /// Under the rows of a run: how far a pick reaches, and the way back to the defaults while
+    /// something differs from them, else when the lists came.
+    fn under_steps(&self, steps: &StepModels, width: usize) -> Region {
+        let theme = self.theme;
+        let Footer { scope, checked, .. } = &steps.footer;
+        let right = if steps.back_to_defaults {
+            Span::styled(BACK_TO_DEFAULTS, theme.changed())
+        } else {
+            Span::styled(theme.words(checked), theme.muted())
         };
-        let head_rows = cells(head.lines.len());
-        let list_area = Rect {
-            y: inside.y + head_rows,
-            height: cells(list_rows),
-            ..inside
-        };
-        let foot_area = Rect {
-            y: list_area.bottom(),
-            height: cells(foot.len()),
-            ..inside
-        };
-        let list_cursor = list
-            .cursor
-            .and_then(|(row, column)| Some((row.checked_sub(top)?, column)));
-        let cursor = match (head.cursor, list_cursor) {
-            (Some((row, column)), _) => Some(cell_at(inside, column, row)),
-            (None, Some((row, column))) => Some(cell_at(list_area, column, row)),
-            (None, None) => None,
-        };
-        let shown: Vec<Line<'static>> = list.lines.into_iter().skip(top).collect();
-        frame.render_widget(Paragraph::new(head.lines), inside);
-        frame.render_widget(Paragraph::new(shown), list_area);
-        frame.render_widget(Paragraph::new(foot), foot_area);
-        cursor
+        let mut foot = Region::default();
+        foot.push(rule(width, theme));
+        let scope = Span::styled(theme.words(scope), theme.muted());
+        foot.lines.extend(ends(scope, right, width));
+        foot
     }
 
     /// The rows of a list, with the cursor on the one at `cursor`.
@@ -826,6 +709,7 @@ impl View<'_> {
             match row.above {
                 Above::Nothing => {}
                 Above::Gap => list.gap(),
+                Above::Line => list.push(rule(width, theme)),
                 Above::Heading(words) => {
                     if at > 0 {
                         list.gap();
@@ -837,7 +721,7 @@ impl View<'_> {
             if at == cursor {
                 painted.focus = Some(0..painted.lines.len());
             }
-            list.append(painted, 0);
+            list.append(painted);
         }
         list
     }
@@ -882,16 +766,16 @@ impl View<'_> {
                 PillState::Default => theme.muted(),
                 state => self.state_style(state),
             };
-            let line = Line::from(vec![
+            let (plain, of_value) = match (on, row.state) {
+                (false, _) => (plain, of_value),
+                (true, PillState::Default) => (theme.selected(), theme.selected()),
+                (true, _) => (theme.selected(), self.selected_over(of_value)),
+            };
+            region.push(Line::from(vec![
                 Span::styled(gutter, plain),
                 Span::styled(label, plain),
                 Span::styled(value, of_value),
-            ]);
-            region.push(if on {
-                Line::styled(line.to_string(), theme.selected())
-            } else {
-                line
-            });
+            ]));
         }
         let indented = |rows: Vec<String>| {
             let rows = rows.into_iter();
@@ -929,15 +813,12 @@ impl View<'_> {
         }
         let text = written_text(&self.screen.editor, "", width, TEXT_ROWS, theme);
         let (row, _) = text.cursor;
-        region.append(
-            Region {
-                lines: text.lines,
-                focus: Some(row..row + 1),
-                cursor: Some(text.cursor),
-                focus_column: 0,
-            },
-            0,
-        );
+        region.append(Region {
+            lines: text.lines,
+            focus: Some(row..row + 1),
+            cursor: Some(text.cursor),
+            focus_column: 0,
+        });
         region.extend(
             option
                 .words
@@ -954,11 +835,29 @@ impl View<'_> {
     /// terminal leaves out the last ones.
     fn keys(&self) -> (&'static str, Vec<(&'static str, &'static str)>) {
         const MODE: &str = "NEW RUN";
+        const MODELS: &str = "MODEL";
         let screen = self.screen;
         if screen.run.is_starting() {
             return ("STARTING", vec![("Esc", "back keeps it running")]);
         }
         if let Some(picker) = &screen.picker {
+            let start = ("Ctrl+S", "start");
+            if let Some(models) = screen.models_at(self.app.now) {
+                let open = as_open(&models.models);
+                let mut hints = model_picker::keys(&picker.models, &open, self.theme);
+                if !picker.models.writes(&open) {
+                    hints.extend(models.by_step.then_some(("c", "by step")));
+                    hints.push(("Esc", if models.goes_back { "back" } else { "close" }));
+                    hints.extend([("r", "look for new"), start]);
+                }
+                return (MODELS, hints);
+            }
+            if let Some(steps) = screen.steps_at(self.app.now) {
+                let mut hints = vec![(self.theme.up_down_keys(), "step"), ("Enter", "models")];
+                hints.extend(steps.back_to_defaults.then_some(("d", "defaults")));
+                hints.extend([("Esc", "close"), start]);
+                return (MODELS, hints);
+            }
             let close = if picker.opened_from_a_list() {
                 "back"
             } else {
@@ -974,10 +873,10 @@ impl View<'_> {
                         ("Esc", close),
                     ],
                     Menu::Text(_) => vec![("Enter", "done"), ("Esc", close)],
-                    Menu::Models | Menu::Decisions | Menu::Options => vec![
+                    Menu::Decisions | Menu::Options => vec![
                         ("Enter", "choose"),
                         ("Arrows", "move"),
-                        ("Ctrl+S", "start"),
+                        start,
                         ("Esc", close),
                     ],
                     _ => vec![("Enter", "pick"), ("Arrows", "move"), ("Esc", close)],
@@ -1021,45 +920,13 @@ fn is_empty(line: &Line<'static>) -> bool {
 }
 
 fn pill_words(pill: &Pill, theme: &TuiTheme) -> String {
-    let words = theme.words(&pill.label);
+    let provider = pill.provider.iter().map(|name| format!(" · {name}"));
+    let words = theme.words(&(pill.label.clone() + &provider.collect::<String>()));
     if pill.state == PillState::Problem {
         format!("{WARNING_SIGN} {words}")
     } else {
         words
     }
-}
-
-/// Lays `items` out in rows of `width` cells, `gap` cells apart. An item never breaks unless it is
-/// wider than a row by itself.
-fn flow(
-    items: impl IntoIterator<Item = (Vec<Span<'static>>, bool)>,
-    gap: usize,
-    width: usize,
-) -> Region {
-    let mut region = Region::default();
-    let mut row: Vec<Span<'static>> = Vec::new();
-    let mut used = 0;
-    for (item, on) in items {
-        let cells: usize = item.iter().map(Span::width).sum();
-        if used > 0 && used + gap + cells > width {
-            region.push(Line::from(std::mem::take(&mut row)));
-            used = 0;
-        } else if used > 0 {
-            row.push(Span::raw(" ".repeat(gap)));
-            used += gap;
-        }
-        if on {
-            let line = region.lines.len();
-            region.focus = Some(line..line + 1);
-            region.focus_column = used;
-        }
-        used += cells;
-        row.extend(item);
-    }
-    if !row.is_empty() {
-        region.push(Line::from(row));
-    }
-    region
 }
 
 /// What the run may write, in the words of the box: the engine's pattern for every file says

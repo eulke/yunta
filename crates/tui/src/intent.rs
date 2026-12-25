@@ -27,17 +27,18 @@ use yunta_protocol::methods::{
     KnowledgeSearchHit, KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult,
     KnowledgeSyncParams, KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult,
     MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusView, Method,
-    MetricsFlakyResult, PackParams, PolicyStatusView, ProjectInitParams, ProjectParams,
-    ProviderProbeParams, ProviderProbeResult, Role, RunDeleteParams, RunGrantParams,
-    RunGrantResult, RunListParams, RunPreflightParams, RunPruneParams, RunPruneResult,
-    RunResumeParams, RunStartParams, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams,
-    WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult,
+    MetricsFlakyResult, ModelRefresh, PackParams, PolicyStatusView, ProjectInitParams,
+    ProjectParams, ProviderModelsParams, ProviderProbeParams, ProviderProbeResult, Role,
+    RunDeleteParams, RunGrantParams, RunGrantResult, RunListParams, RunPreflightParams,
+    RunPruneParams, RunPruneResult, RunResumeParams, RunStartParams, WorkflowCheckParams,
+    WorkflowGetParams, WorkflowGraphParams, WorkflowListParams, WorkflowSaveParams,
+    WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
     ConfigSourceView, DaemonStatusView, DecisionSummaryView, ExpectedRevision,
     MigrationApplyParams, MigrationApplyResult, MigrationPlanParams, MigrationPlanView,
-    PackSummary, Page, PreflightReport, ProjectInitView, ProjectView, ProviderModelCatalogView,
+    PackSummary, Page, PreflightReport, ProjectInitView, ProjectView, ProviderModelsView,
     ProviderStatusView, RunView, SubscriptionEvent, VoiceMessage, WorkflowCheckView,
     WorkflowGraphView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
@@ -136,7 +137,10 @@ pub enum Effect {
         include_advisory: bool,
         expected_revisions: BTreeMap<String, String>,
     },
-    GetProviderModels,
+    /// Reads the models of every provider.
+    GetProviderModels {
+        refresh: ModelRefresh,
+    },
     /// Proves how one provider would launch on the daemon's machine. With `turn` its CLI also
     /// takes one, which spends tokens.
     ProbeProvider {
@@ -258,7 +262,7 @@ impl Effect {
             Self::PreviewProjectInit { .. } | Self::InitProject { .. } => Method::ProjectInit,
             Self::LoadMigrationPlan => Method::MigrationPlan,
             Self::ApplyMigrations { .. } => Method::MigrationApply,
-            Self::GetProviderModels => Method::ProviderModels,
+            Self::GetProviderModels { .. } => Method::ProviderModels,
             Self::ProbeProvider { .. } => Method::ProviderProbe,
             Self::StartRun { .. } => Method::RunStart,
             Self::StopRun { .. } => Method::RunStop,
@@ -367,7 +371,9 @@ impl Effect {
                 include_advisory: *include_advisory,
                 expected_revisions: expected_revisions.clone(),
             }),
-            Self::GetProviderModels => json!({}),
+            Self::GetProviderModels { refresh } => {
+                to_json(ProviderModelsParams { refresh: *refresh })
+            }
             Self::ProbeProvider { provider, turn } => to_json(ProviderProbeParams {
                 provider: provider.clone(),
                 project: None,
@@ -379,6 +385,7 @@ impl Effect {
                 run_id: run_id.clone(),
                 grant_tokens: None,
                 runner_override: None,
+                model: None,
                 delegated_actor: None,
             }),
             Self::GrantRun {
@@ -591,10 +598,16 @@ impl Effect {
                 News::MigrationsApplied,
                 News::MigrationFailed,
             ),
-            Self::GetProviderModels => decode_or_map::<Vec<ProviderModelCatalogView>>(
+            Self::GetProviderModels { refresh } => decode_or_map::<Vec<ProviderModelsView>>(
                 val,
-                News::ProviderModelsLoaded,
-                News::ProviderModelsFailed,
+                |lists| News::ProviderModelsLoaded {
+                    refresh: *refresh,
+                    lists,
+                },
+                |error| News::ProviderModelsFailed {
+                    refresh: *refresh,
+                    error,
+                },
             ),
             Self::ProbeProvider { provider, .. } => {
                 let provider = provider.clone();
@@ -846,8 +859,15 @@ pub enum News {
     MigrationPlanLoaded(MigrationPlanView),
     MigrationsApplied(MigrationApplyResult),
     MigrationFailed(ProtocolError),
-    ProviderModelsLoaded(Vec<ProviderModelCatalogView>),
-    ProviderModelsFailed(ProtocolError),
+    /// The answer to the [`Effect::GetProviderModels`] with the same `refresh`.
+    ProviderModelsLoaded {
+        refresh: ModelRefresh,
+        lists: Vec<ProviderModelsView>,
+    },
+    ProviderModelsFailed {
+        refresh: ModelRefresh,
+        error: ProtocolError,
+    },
     ProviderProbed {
         provider: String,
         result: Box<ProviderProbeResult>,
@@ -1627,7 +1647,9 @@ mod tests {
                 include_advisory: false,
                 expected_revisions: BTreeMap::new(),
             },
-            Effect::GetProviderModels,
+            Effect::GetProviderModels {
+                refresh: ModelRefresh::Now,
+            },
             Effect::ProbeProvider {
                 provider: "codex".into(),
                 turn: true,

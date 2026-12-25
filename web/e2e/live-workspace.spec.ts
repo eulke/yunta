@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import { mintLocalOpenUrl } from "./daemon";
+import { newRunOf } from "./newRun";
 import { accessible, overflowOf, runWindow } from "./runWindow";
 
 const BASE_URL = process.env.YUNTA_E2E_URL ?? "http://127.0.0.1:8787";
@@ -19,7 +20,6 @@ const YUNTA_E2E_BIN = process.env.YUNTA_E2E_BIN ?? "";
 const YUNTA_E2E_SOCK = process.env.YUNTA_E2E_SOCK ?? "";
 const YUNTA_E2E_HOME = process.env.YUNTA_E2E_HOME ?? "";
 const YUNTA_E2E_REPO = process.env.YUNTA_E2E_REPO ?? "";
-const TEST_PROVIDER = process.env.YUNTA_E2E_TEST_PROVIDER === "1";
 const SCREENSHOT_DIR = process.env.YUNTA_E2E_SCREENSHOT_DIR ?? "";
 
 async function maybeShot(page: Page, projectName: string, slug: string): Promise<void> {
@@ -77,15 +77,6 @@ function commitToRepo(name: string, contents: string) {
   const git = (...args: string[]) => execFileSync("git", ["-C", YUNTA_E2E_REPO, ...args]);
   git("add", "--", name);
   git("commit", "-qm", `Add ${name}`, "--", name);
-}
-
-/** Opens the New run screen from the header and picks `workflow` in it. */
-async function newRunOf(page: Page, workflow: string) {
-  await page.getByRole("link", { name: "New run", exact: true }).click();
-  await page.getByRole("button", { name: /^Workflow: / }).click();
-  await page.getByRole("combobox", { name: "Find a workflow" }).fill(workflow);
-  await page.getByRole("option", { name: new RegExp(`^${workflow}\\b`) }).click();
-  await expect(page.getByRole("button", { name: `Workflow: ${workflow}` })).toBeVisible();
 }
 
 test.describe("Live Yunta Web Workspace", () => {
@@ -600,10 +591,11 @@ nodes:
     await expect(back).toBeInViewport();
     await page.getByLabel("Search settings", { exact: true }).fill("builder");
     await page.getByRole("button", { name: "Add runner", exact: true }).click();
-    const add = page.getByRole("dialog", { name: "Add runner", exact: true });
-    await add.getByLabel("Name", { exact: true }).fill(runner);
-    await add.getByRole("combobox", { name: "Provider", exact: true }).selectOption("codex");
-    await add.getByRole("button", { name: "Add to draft" }).click();
+    await page.getByRole("textbox", { name: "Runner name" }).fill(runner);
+    await page.keyboard.press("Enter");
+    await maybeShot(page, testInfo.project.name, "settings-add");
+    await page.getByRole("radiogroup", { name: "Model" }).getByRole("radio").first().click();
+    await page.keyboard.press("Escape");
     await expect(back).toBeDisabled();
     await maybeShot(page, testInfo.project.name, "settings-runners");
     await page.getByRole("button", { name: "Save", exact: true }).click();
@@ -619,81 +611,6 @@ nodes:
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
     ).toBeLessThanOrEqual(1);
-  });
-
-  test("configure a runner, start with its model and preserve the workflow default", async ({
-    page,
-  }, testInfo) => {
-    test.skip(!TEST_PROVIDER || !BEARER_TOKEN || !YUNTA_E2E_REPO, "Requires --with-test-provider");
-    const initialRuns = await runsOf("e2e-provider");
-    const read = (file: string) => readFileSync(join(YUNTA_E2E_REPO, ".yunta", file), "utf8");
-    const workflow = read("workflows/e2e-provider.yaml");
-    const token = await mintFreshWebToken();
-    await page.goto(`${BASE_URL}/settings/project?t=${encodeURIComponent(token)}`, {
-      waitUntil: "networkidle",
-    });
-    const search = page.getByLabel("Search settings", { exact: true });
-    await search.fill("builder");
-    await page.getByRole("button", { name: "Add runner", exact: true }).click();
-    const add = page.getByRole("dialog", { name: "Add runner", exact: true });
-    const runner = `backup-${testInfo.project.name}`;
-    await add.getByLabel("Name", { exact: true }).fill(runner);
-    await add.getByRole("combobox", { name: "Provider", exact: true }).selectOption("codex");
-    await add.getByLabel("Model (optional)").fill("gpt-5.3-codex");
-    await add.getByRole("button", { name: "Add to draft" }).click();
-    await expect(search).toHaveValue("");
-    const created = page.getByRole("button", { name: new RegExp(`^${runner}.*codex`) });
-    await expect(created).toBeFocused();
-    await expect(created).toBeInViewport();
-    await page.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(page.getByText("Configuration saved.", { exact: true })).toBeVisible();
-    const saved = read("config.yaml");
-    expect(saved).toContain(runner);
-
-    await newRunOf(page, "e2e-provider");
-    const stops = page.getByRole("alert").filter({ hasText: "Claude Code is not available here." });
-    await expect(stops).toBeVisible();
-    await page.getByRole("button", { name: "Model: sonnet" }).click();
-    const models = page.getByRole("dialog");
-    await expect(models.getByRole("radio", { name: /^sonnet/ })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
-    await models
-      .getByRole("radio", { name: /^gpt-5\.3-codex/ })
-      .first()
-      .click();
-    await expect(page.getByRole("button", { name: "Model: gpt-5.3-codex" })).toBeVisible();
-    await expect(stops).toHaveCount(0);
-    expect(await runsOf("e2e-provider")).toEqual(initialRuns);
-    await maybeShot(page, testInfo.project.name, "alternate-ready");
-    await page.getByRole("button", { name: "Start run", exact: true }).click();
-    await page.waitForURL(/\/runs\/[a-z0-9]+/i);
-    const run_id = new URL(page.url()).pathname.split("/")[2];
-    await expect
-      .poll(async () => (await rpcCall<{ status: string }>("run.get", { run_id })).status, {
-        timeout: 15_000,
-      })
-      .toBe("finished");
-    expect((await runsOf("e2e-provider")).filter((id) => !initialRuns.includes(id))).toEqual([
-      run_id,
-    ]);
-    const events = await rpcCall<{
-      items: { body: { kind: string; provider?: string; requested_model?: string } }[];
-    }>("run.events", { run_id });
-    const sessions = events.items
-      .map((event) => event.body)
-      .filter((body) => body.kind === "session_opened");
-    expect(sessions).toMatchObject([{ provider: "codex", requested_model: "gpt-5.3-codex" }]);
-    expect(JSON.stringify(events.items)).toContain("Summary from the configured runner");
-    expect(read("config.yaml")).toBe(saved);
-    expect(read("workflows/e2e-provider.yaml")).toBe(workflow);
-    const preview = await rpcCall<{ execution: { steps: { runners: string[] }[] }; ok: boolean }>(
-      "run.preflight",
-      { workflow: "e2e-provider" },
-    );
-    expect(preview.execution.steps[0]?.runners).toEqual(["builder"]);
-    expect(preview.ok).toBe(false);
   });
 
   test("Settings project CAS save persists fields and Advanced YAML together across reload", async ({
@@ -869,46 +786,6 @@ nodes:
       expect(await overflowOf(page)).toBeLessThanOrEqual(1);
     }
     expect(surfaces.size).toBe(2);
-  });
-
-  test("asks about the run without touching it, and takes the words to the box", async ({
-    page,
-  }, info) => {
-    test.skip(!TEST_PROVIDER || !SEEDED_WORKFLOW, "Requires --with-test-provider");
-    const { id } = await rpcCall<{ id: string }>("run.start", {
-      workflow: SEEDED_WORKFLOW,
-      request: "A question on the side",
-      ask_always: true,
-    });
-    const events = async () =>
-      (await rpcCall<{ items: unknown[] }>("run.events", { run_id: id })).items;
-    const before = await events();
-    const token = await mintFreshWebToken();
-    await page.goto(`${BASE_URL}/runs/${id}?t=${encodeURIComponent(token)}`, {
-      waitUntil: "networkidle",
-    });
-    const { box, text, chat, uncover } = runWindow(page);
-    await page.getByRole("button", { name: "Side chat" }).click();
-    const question = chat.getByRole("textbox", { name: "Question about this run" });
-    // Opened with a finger it covers nothing with a keyboard until the person touches the text.
-    if (info.project.use.hasTouch) await question.tap();
-    await expect(question).toBeFocused();
-    await page.keyboard.type("Where is it?");
-    await page.keyboard.press("Enter");
-    await expect(chat.getByText("Where is it?")).toBeVisible();
-    await expect(chat.locator(".run-prose")).toHaveText("It waits for you at review.");
-
-    // It stays there for who asked, and nothing of it is in the run.
-    await page.reload({ waitUntil: "networkidle" });
-    if (!(await chat.isVisible())) await page.getByRole("button", { name: "Side chat" }).click();
-    await expect(chat.locator(".run-prose")).toHaveText("It waits for you at review.");
-    expect(await events()).toEqual(before);
-
-    await chat.getByRole("button", { name: "Add to my note" }).click();
-    await expect(text).toHaveValue("Name the limit.");
-    await uncover();
-    await expect(box.getByRole("button", { name: /with this note/ })).toBeVisible();
-    expect(await events()).toEqual(before);
   });
 
   test("Health renders calm policy-disabled notice without charts when org policy disables metrics", async ({
@@ -1299,7 +1176,7 @@ nodes:
     await expect(box.getByText("3 node visits, at its cap of 3.")).toBeVisible();
     await expect(box.getByRole("textbox").first()).toHaveValue(amount);
     await signs(label);
-    await expect(box.getByText(/^granted node sort /)).toBeVisible({ timeout: 10_000 });
+    await expect(box.getByText(/^Granted node sort /)).toBeVisible({ timeout: 10_000 });
 
     // The granted visit runs the node again, which fails again: the run then stops.
     answered.push(decisionId);

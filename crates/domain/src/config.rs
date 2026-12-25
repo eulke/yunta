@@ -18,7 +18,7 @@
 
 pub use yunta_provider_catalog::KnownCli;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use schemars::JsonSchema;
@@ -39,6 +39,7 @@ use crate::ingestion::{
 use crate::merge_queue::{
     MergeQueueConfig, MergeQueueMode, StaleApprovalPolicy, DEFAULT_MERGE_QUEUE_MAX_REPAIRS,
 };
+use crate::model::Candidate;
 use crate::yaml::{parse_yaml, reject_unknown_keys, SourceSpan, YamlError, YamlNode, YamlValue};
 
 /// Default cost-weighted token ceiling per run.
@@ -109,6 +110,8 @@ impl PricingConfig {
 
     /// Estimates spend in USD cents for `weighted_tokens` using any matching per-model rate
     /// first, then `weighted_tokens_per_cent`, falling back to [`DEFAULT_WEIGHTED_TOKENS_PER_CENT`].
+    /// A rate is for an ID, for every ID that begins with its key, or for a family, the closest
+    /// first: a runner that follows `opus` runs `claude-opus-5-6`.
     #[must_use]
     pub fn estimate_spend_cents(&self, weighted_tokens: u64, model: Option<&str>) -> u64 {
         if weighted_tokens == 0 {
@@ -121,6 +124,14 @@ impl PricingConfig {
                     .filter(|(k, _)| !k.is_empty() && m.starts_with(k.as_str()))
                     .max_by_key(|(k, _)| k.len())
                     .map(|(_, v)| *v)
+            });
+            let model_rate = model_rate.or_else(|| {
+                let of_family = |family: &str| {
+                    let mut clis = KnownCli::ALL.iter();
+                    clis.any(|cli| crate::model::is_of_family(Some(*cli), m, family))
+                };
+                let mut rates = self.models.iter();
+                rates.find(|(k, _)| of_family(k)).map(|(_, v)| *v)
             });
             if let Some(cents_per_million) = model_rate {
                 if cents_per_million == 0 {
@@ -468,6 +479,18 @@ pub(crate) fn effort_choices(cli: KnownCli) -> impl Iterator<Item = &'static str
     levels.iter().copied().chain(adaptive.then_some("adaptive"))
 }
 
+/// What people call `provider`, which runs `cli`: `Claude Code` for `claude`,
+/// `Claude Code (team)` for a profile of it, and its ID for an agent Yunta knows nothing about.
+#[must_use]
+pub fn provider_name(provider: &ProviderId, cli: Option<KnownCli>) -> String {
+    let id = provider.as_str();
+    match cli.map(KnownCli::profile) {
+        None => id.to_owned(),
+        Some(profile) if id == profile.id || id == profile.binary => profile.name.to_owned(),
+        Some(profile) => format!("{} ({id})", profile.name),
+    }
+}
+
 /// Validate the effort against the effective binding, preserving custom ACP values.
 pub fn validate_runner_effort(
     provider: &str,
@@ -499,79 +522,28 @@ pub fn validate_runner_effort(
     }
 }
 
-/// A runner's requested selection, independent of the model reported by a session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum ModelSelection {
-    Auto,
-    FamilyAlias {
-        model: String,
-    },
-    ExplicitPin {
-        model: String,
-        /// Exact starter value match. A match alone cannot establish the user's intent.
-        #[serde(default)]
-        starter_inherited_pin: bool,
-    },
-}
-
 impl RunnerConfig {
     /// Resolve named provider profiles before interpreting provider-specific aliases.
     pub fn known_cli(&self, config: &Config) -> Option<KnownCli> {
-        let configured = config
-            .host
-            .resolve_provider_config(&self.provider)
-            .ok()
-            .flatten()
-            .map(|(_, cfg)| cfg)
-            .or_else(|| config.host.providers.get(&self.provider));
-        resolve_cli(self.provider.as_str(), configured)
-    }
-
-    pub fn model_selection(&self, config: &Config) -> ModelSelection {
-        match self.model.as_deref() {
-            None => ModelSelection::Auto,
-            Some(model) if model.eq_ignore_ascii_case("auto") => ModelSelection::Auto,
-            Some(model)
-                if self
-                    .known_cli(config)
-                    .is_some_and(|cli| cli.profile().families().contains(&model)) =>
-            {
-                ModelSelection::FamilyAlias {
-                    model: model.into(),
-                }
-            }
-            Some(model) => ModelSelection::ExplicitPin {
-                model: model.into(),
-                starter_inherited_pin: crate::edit::starter_inherited_pin(model),
-            },
-        }
+        config.host.cli_of(&self.provider)
     }
 }
 
-/// Named runner mapping to a provider, optional model pin (`None` means provider automatic default),
-/// optional reasoning effort, and fallback chain.
+/// Who a step can run with: a provider, the rule for its model, how much effort it asks for, and
+/// who takes over.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunnerConfig {
     pub provider: ProviderId,
+    /// Absent or `auto` for the CLI's own default, a family such as `opus` for its newest
+    /// version, or an ID such as `claude-opus-5-6` to stay on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// A level of the model it stands for, or `adaptive` for a model that adapts its own.
     #[serde(default)]
     pub effort: Option<String>,
+    /// The runners that take over in order when the account of this one is refused.
     #[serde(default)]
     pub fallback: Vec<RunnerName>,
-}
-
-impl RunnerConfig {
-    /// How a person names the definition: `claude / opus`, or the provider alone when no model
-    /// is pinned.
-    #[must_use]
-    pub fn label(&self) -> String {
-        match &self.model {
-            Some(model) => format!("{} / {model}", self.provider),
-            None => self.provider.to_string(),
-        }
-    }
 }
 
 /// MCP server definition in `mcp:`.
@@ -1079,6 +1051,40 @@ impl HostConfig {
         Err(ProviderLookupError::UnknownProvider(
             id.as_str().to_string(),
         ))
+    }
+
+    /// The ID of the built-in `cli` beside the profiles: its own, or the name of its program when
+    /// a profile takes that one. `None` when profiles take both.
+    #[must_use]
+    pub fn builtin_id(&self, cli: KnownCli) -> Option<ProviderId> {
+        let profile = cli.profile();
+        let names = [profile.id, profile.binary].into_iter();
+        let mut ids = names.filter_map(|name| ProviderId::parse(name).ok());
+        ids.find(|id| !self.providers.contains_key(id))
+    }
+
+    /// The provider whose session a runner that writes `provider` opens, by the ID that lists,
+    /// sessions and the organization's policy have it by: the profile of that name, the one that
+    /// binds the CLI of that name, or the CLI by its [`Self::builtin_id`]. A name nothing
+    /// answers to stands for itself.
+    #[must_use]
+    pub fn launches_as(&self, provider: &ProviderId) -> ProviderId {
+        let cli = KnownCli::lookup(provider.as_str());
+        let Some(cli) = cli.filter(|_| !self.providers.contains_key(provider)) else {
+            return provider.clone();
+        };
+        match self.cli_gateway_bindings.get(&cli) {
+            Some(CliGatewayResolution::Unique { provider, .. }) => provider.clone(),
+            _ => self.builtin_id(cli).unwrap_or_else(|| provider.clone()),
+        }
+    }
+
+    /// The CLI a session of `provider` runs: that of the profile that binds the name, or the
+    /// built-in of that name. `None` for an agent Yunta knows nothing about.
+    #[must_use]
+    pub fn cli_of(&self, provider: &ProviderId) -> Option<KnownCli> {
+        let bound = self.resolve_provider_config(provider).ok().flatten();
+        resolve_cli(provider.as_str(), bound.map(|(_, profile)| profile))
     }
 
     /// Returns a clone safe to expose over RPC, redacting any embedded username/password
@@ -4867,6 +4873,17 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
         }
     }
 
+    // A layer reads its levels without the profiles of the others, so it is known here which CLI
+    // spells each one. One that CLI lacks stays as written for the check that refuses it.
+    for runner in out.run.runners.values_mut() {
+        let profile = out.host.providers.get(&runner.provider);
+        let spelled = (runner.effort.as_deref())
+            .map(|level| validate_runner_effort(runner.provider.as_str(), profile, level));
+        if let Some(Ok(level)) = spelled {
+            runner.effort = Some(level);
+        }
+    }
+
     out
 }
 
@@ -4936,16 +4953,14 @@ pub fn validate_provider_gateway(
 /// Validates effective cross-layer gateway bindings, provider lookup safety, and layer-merge
 /// violations.
 ///
-/// - `referenced_runners: Some(seeds)` (run start, ingestion, preflight, resume override):
-///   transitively expands `seeds` through `RunnerConfig.fallback`, resolves bare provider ids
-///   for runner names absent from `config.runners`, always fails on `project_scoped == true`
-///   violations, and scopes `project_scoped == false` violations and gateway checks strictly to
-///   the expanded runners.
-/// - `referenced_runners: None` (`yunta check --config`): validates all layer violations, all
-///   configured runners (including fallback targets), and all providers.
+/// - `launches: Some(_)` (run start, ingestion, preflight, resume override): always fails on
+///   `project_scoped == true` violations, and scopes `project_scoped == false` violations and
+///   gateway checks strictly to the providers the sessions can launch on.
+/// - `launches: None` (`yunta check --config`): validates all layer violations, all configured
+///   runners (including fallback targets), and all providers.
 pub fn validate_effective_config_gateways(
     config: &Config,
-    referenced_runners: Option<&BTreeSet<RunnerName>>,
+    launches: Option<&[Candidate]>,
 ) -> Result<(), ConfigGatewayIssue> {
     if let Some(v) = config
         .host
@@ -4963,7 +4978,7 @@ pub fn validate_effective_config_gateways(
         });
     }
 
-    let Some(seeds) = referenced_runners else {
+    let Some(launches) = launches else {
         if let Some(v) = config.host.gateway_violations.first() {
             return Err(ConfigGatewayIssue {
                 rule: "ambiguous_cli_gateway_binding",
@@ -5002,38 +5017,16 @@ pub fn validate_effective_config_gateways(
         return Ok(());
     };
 
-    let mut expanded: BTreeSet<RunnerName> = BTreeSet::new();
-    let mut queue: VecDeque<RunnerName> = seeds.iter().cloned().collect();
-    while let Some(name) = queue.pop_front() {
-        if !expanded.insert(name.clone()) {
-            continue;
-        }
-        if let Some(rc) = config.run.runners.get(&name) {
-            for fb in &rc.fallback {
-                if !expanded.contains(fb) {
-                    queue.push_back(fb.clone());
-                }
-            }
-        }
-    }
-
     let mut validated_providers: BTreeSet<ProviderId> = BTreeSet::new();
-    for runner_name in &expanded {
-        let pid = match config.run.runners.get(runner_name) {
-            Some(rc) => rc.provider.clone(),
-            None => ProviderId::parse(runner_name.as_str()).map_err(|e| ConfigGatewayIssue {
-                rule: "unknown_provider",
-                message: format!("runner `{runner_name}` is not a valid provider id: {e}"),
-                fix: "declare the runner under `runners:` or use a valid provider id".to_string(),
-                provider: runner_name.to_string(),
-                runner: Some(runner_name.clone()),
-            })?,
-        };
+    for Candidate {
+        runner, provider, ..
+    } in launches
+    {
         if let Some(v) = config
             .host
             .gateway_violations
             .iter()
-            .find(|v| !v.project_scoped && v.provider == pid)
+            .find(|v| !v.project_scoped && v.provider == *provider)
         {
             return Err(ConfigGatewayIssue {
                 rule: "ambiguous_cli_gateway_binding",
@@ -5041,18 +5034,18 @@ pub fn validate_effective_config_gateways(
                 fix: "select one of the explicit gateway-bound profiles instead of aliasing the bare CLI"
                         .to_string(),
                 provider: v.provider.to_string(),
-                runner: Some(runner_name.clone()),
+                runner: Some(runner.clone()),
             });
         }
         let resolved = config
             .host
-            .resolve_provider_config(&pid)
-            .map_err(|err| provider_lookup_error_to_issue(runner_name, err))?;
+            .resolve_provider_config(provider)
+            .map_err(|err| provider_lookup_error_to_issue(runner, err))?;
         if let Some((canonical_id, pcfg)) = resolved {
             if validated_providers.insert(canonical_id.clone()) {
                 validate_provider_gateway(config, canonical_id, pcfg).map_err(|issue| {
                     ConfigGatewayIssue {
-                        runner: Some(runner_name.clone()),
+                        runner: Some(runner.clone()),
                         ..issue
                     }
                 })?;
@@ -5221,6 +5214,7 @@ pub fn compile_protected_globs_best_effort(patterns: &[String]) -> Option<globse
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::RunModels;
 
     #[test]
     fn repository_display_strips_credentials_and_never_treats_local_git_paths_as_names() {
@@ -5436,6 +5430,16 @@ workspace:
                 .estimate_spend_cents(1_000_000, Some("claude-opus-4")),
             1500
         );
+        let by_family = PricingConfig {
+            models: BTreeMap::from([("opus".into(), 700), ("claude-opus-5-5".into(), 900)]),
+            ..PricingConfig::default()
+        };
+        for (model, cents) in [("claude-opus-5-6", 700), ("claude-opus-5-5", 900)] {
+            assert_eq!(
+                by_family.estimate_spend_cents(1_000_000, Some(model)),
+                cents
+            );
+        }
         assert!(parse_config(
             "version: 1\npricing:\n  weighted_tokens_per_cent: 999999\n",
             ConfigScope::Project,
@@ -5649,52 +5653,6 @@ permissions:
     }
 
     #[test]
-    fn runner_selection_distinguishes_provider_families_and_exact_starter_matches() {
-        let config = parse_config(
-            r#"version: 1
-providers:
-  profile: {cli: claude}
-runners:
-  default: {provider: claude}
-  automatic: {provider: codex, model: auto}
-  latest: {provider: profile, model: haiku}
-  fixed: {provider: claude, model: claude-haiku-5-5}
-  other: {provider: codex, model: sonnet}
-  starter: {provider: claude, model: claude-haiku-4-5}
-"#,
-            ConfigScope::Project,
-        )
-        .unwrap()
-        .config;
-        let mode =
-            |name| config.run.runners[&RunnerName::parse(name).unwrap()].model_selection(&config);
-        assert_eq!(mode("default"), ModelSelection::Auto);
-        assert_eq!(mode("automatic"), ModelSelection::Auto);
-        assert_eq!(
-            mode("latest"),
-            ModelSelection::FamilyAlias {
-                model: "haiku".into()
-            }
-        );
-        for name in ["fixed", "other"] {
-            assert!(matches!(
-                mode(name),
-                ModelSelection::ExplicitPin {
-                    starter_inherited_pin: false,
-                    ..
-                }
-            ));
-        }
-        assert!(matches!(
-            mode("starter"),
-            ModelSelection::ExplicitPin {
-                starter_inherited_pin: true,
-                ..
-            }
-        ));
-    }
-
-    #[test]
     fn cli_profiles_round_trip_and_validate_named_runners() {
         let mut names = BTreeSet::new();
         for &cli in KnownCli::ALL {
@@ -5709,7 +5667,7 @@ runners:
             assert_eq!(KnownCli::lookup(profile.binary), Some(cli));
             let yaml = format!("version: 1\nproviders: {{team: {{cli: {id}}}}}\nrunners: {{dev: {{provider: team}}}}\n");
             let config = parse_config(&yaml, ConfigScope::Project).unwrap().config;
-            let mut runner = config.run.runners.values().next().unwrap().clone();
+            let runner = config.run.runners.values().next().unwrap().clone();
             assert_eq!(runner.known_cli(&config), Some(cli));
             let configured = config.host.providers.get(&runner.provider);
             for &level in profile.efforts {
@@ -5719,15 +5677,6 @@ runners:
                 );
             }
             assert!(validate_runner_effort("team", configured, "unknown-tier").is_err());
-            for &family in profile.families() {
-                runner.model = Some(family.into());
-                assert_eq!(
-                    runner.model_selection(&config),
-                    ModelSelection::FamilyAlias {
-                        model: family.into()
-                    }
-                );
-            }
         }
     }
 
@@ -5816,6 +5765,26 @@ runners:
             .as_deref()
             .unwrap_or("")
             .contains("xhigh"));
+    }
+
+    /// A layer reads its levels without the profiles of the others, and what lists a model's
+    /// levels spells them as its CLI does: one left in capitals would look like none of them.
+    #[test]
+    fn a_level_is_spelled_as_its_cli_does_whichever_layer_says_the_cli() {
+        let person =
+            "version: 1\nproviders:\n  team: { cli: claude }\n  mine: { acp: [\"mine\"] }\n";
+        let project = "version: 1\nrunners:\n  builder: { provider: team, effort: HIGH }\n  \
+                       other: { provider: mine, effort: HIGH }\n";
+        let effective = resolve_layers(&[
+            parse_config(person, ConfigScope::Person).unwrap(),
+            parse_config(project, ConfigScope::Project).unwrap(),
+        ]);
+        let effort = |runner: &str| {
+            let runner = RunnerName::parse(runner).unwrap();
+            effective.run.runners[&runner].effort.as_deref()
+        };
+        assert_eq!(effort("builder"), Some("high"));
+        assert_eq!(effort("other"), Some("HIGH"));
     }
 
     #[test]
@@ -6710,6 +6679,15 @@ providers:
             .unwrap();
         assert_eq!(canon_id.as_str(), "claude-corp");
         assert_eq!(canon_cfg.gateway.as_ref().unwrap().url, machine_url);
+        for (written, launches_as) in [
+            ("claude", "claude-corp"),
+            ("claude-corp", "claude-corp"),
+            ("agy", "antigravity"),
+            ("totally-unknown", "totally-unknown"),
+        ] {
+            let id = ProviderId::parse(written).unwrap();
+            assert_eq!(resolved.host.launches_as(&id).as_str(), launches_as);
+        }
         // Unknown provider fails closed (no silent Claude default).
         assert!(matches!(
             resolved
@@ -6723,8 +6701,7 @@ providers:
             .gateway_violations
             .iter()
             .any(|v| v.project_scoped && v.provider.as_str() == "sneaky"));
-        let err =
-            validate_effective_config_gateways(&resolved, Some(&BTreeSet::new())).unwrap_err();
+        let err = validate_effective_config_gateways(&resolved, Some(&[])).unwrap_err();
         assert_eq!(err.rule, "config_project_provider_bypasses_gateway");
 
         // JSON round-trip preserves `cli_gateway_bindings`, `source_scope`, and lookup behavior.
@@ -6833,11 +6810,16 @@ providers:
 
         let resolved = resolve_layers(&[org, person]);
         // Explicit profile `us-dev` validates cleanly despite unrelated `stale-alias`.
-        let us_only = BTreeSet::from([RunnerName::parse("us-dev").unwrap()]);
+        let launches = |runner: &str| {
+            let runner = RunnerName::parse(runner).unwrap();
+            let run = &resolved.run;
+            RunModels::default().candidates_without_picks(run, run.default_loads, &runner)
+        };
+        let us_only = launches("us-dev");
         assert!(validate_effective_config_gateways(&resolved, Some(&us_only)).is_ok());
 
         // Bare `claude` runner fails closed as ambiguous.
-        let bare_claude = BTreeSet::from([RunnerName::parse("claude").unwrap()]);
+        let bare_claude = launches("claude");
         assert_eq!(
             validate_effective_config_gateways(&resolved, Some(&bare_claude))
                 .unwrap_err()
@@ -6846,7 +6828,7 @@ providers:
         );
 
         // Transitive fallback into dropped `stale-alias` fails closed!
-        let chain_bad = BTreeSet::from([RunnerName::parse("chain-bad").unwrap()]);
+        let chain_bad = launches("chain-bad");
         assert_eq!(
             validate_effective_config_gateways(&resolved, Some(&chain_bad))
                 .unwrap_err()

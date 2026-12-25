@@ -172,9 +172,8 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
     use yunta_protocol::methods::{Method, Role};
     use yunta_protocol::views::{
         AppliedMigrationView, MigrationApplyResult, MigrationDomain, MigrationPlanView,
-        MigrationRisk, MigrationSeverity, ModelDiscoverySource, PendingMigrationView,
-        PreflightIssue, PreflightIssueKind, PreflightReport, ProjectInitView,
-        ProviderModelCatalogView, RemediationAction,
+        MigrationRisk, MigrationSeverity, PendingMigrationView, PreflightIssue, PreflightIssueKind,
+        PreflightReport, ProjectInitView, RemediationAction,
     };
 
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -223,7 +222,8 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
         "\"migration.apply\"",
         "\"ProjectInitParams\"",
         "\"ProjectInitView\"",
-        "\"ProviderModelCatalogView\"",
+        "\"ProviderModelsView\"",
+        "\"ModelPick\"",
         "\"PreflightIssue\"",
         "\"PreflightIssueKind\"",
         "\"RemediationAction\"",
@@ -268,8 +268,17 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
         ),
         (
             &["provider", "models", "--help"],
-            vec![provider_models_usage.as_str()],
+            vec![provider_models_usage.as_str(), "--refresh"],
         ),
+        (
+            &["run", "--help"],
+            vec!["--model", "opus:high", "@builder=opus"],
+        ),
+        (
+            &["resume", "--help"],
+            vec!["--runner", "--model", "codex/gpt-6.3-astra"],
+        ),
+        (&["decide", "--help"], vec!["--model", "retry"]),
         (&["doctor", "--help"], vec![doctor_usage.as_str()]),
     ];
     #[cfg(unix)]
@@ -354,15 +363,20 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
         detail: None,
     })
     .unwrap();
-    let models_val = serde_json::to_value(vec![ProviderModelCatalogView {
-        provider: "claude".into(),
-        supports_auto: true,
-        source: ModelDiscoverySource::RollingAliases,
-        default_model: None,
-        models: vec!["sonnet".into(), "opus".into(), "haiku".into()],
-        note: None,
-    }])
-    .unwrap();
+    let models_val = serde_json::json!([{
+        "provider": "claude",
+        "provider_name": "Claude Code",
+        "cli": "claude",
+        "source": "live",
+        "default_model": "claude-opus-5-6",
+        "models": [{
+            "id": "claude-opus-5-6",
+            "name": "Opus 5.6",
+            "family": { "id": "opus", "name": "Opus" },
+            "latest": true,
+            "efforts": ["low", "high"],
+        }],
+    }]);
     let preflight_val = serde_json::to_value(PreflightReport {
         outline: Default::default(),
         execution: Default::default(),
@@ -418,7 +432,8 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
         "export type WorkflowInputKind =",
         "export type ProjectInitParams =",
         "export type ProjectInitView =",
-        "export type ProviderModelCatalogView =",
+        "export type ProviderModelsView =",
+        "export type ModelPick =",
         "export type MigrationPlanView =",
         "export type MigrationApplyParams =",
         "export type MigrationApplyResult =",

@@ -325,16 +325,17 @@ fn helpers(lines: &[CodeLine], pinned: impl Fn(&CodeLine) -> bool) -> Vec<Stretc
 }
 
 fn starts_a_test(text: &str) -> bool {
-    const MARKS: [&str; 7] = [
+    const MARKS: [&str; 8] = [
         "#[test]",
         "#[tokio::test",
         "#[cfg(test)]",
         "def test_",
         "func Test",
+        "describe(",
         "it(",
         "test(",
     ];
-    MARKS.iter().any(|mark| text.starts_with(mark)) || text.starts_with("describe(")
+    MARKS.iter().any(|mark| text.starts_with(mark))
 }
 
 fn starts_a_function(text: &str) -> bool {
@@ -589,21 +590,30 @@ mod tests {
         assert_eq!(folded(5), Vec::<String>::new());
     }
 
+    /// What the functions of `text` that are no test fold to, between the lines that show.
+    fn folds(path: &str, text: &str) -> Vec<String> {
+        let lines = lines_of_text(path, text, Part::Plan);
+        let stretches = helpers(&lines, |_| false).into_iter();
+        let said = stretches.map(|stretch| match stretch {
+            Stretch::Shown(lines) => format!("{} shown", lines.len()),
+            Stretch::Folded { says, .. } => says,
+        });
+        said.collect()
+    }
+
     #[test]
     fn a_helper_of_a_proof_folds_and_its_test_does_not() {
-        let text = "fn world() -> World {\n    a();\n    b()\n}\n\n#[test]\nfn it_holds() {\n    \
+        let rust = "fn world() -> World {\n    a();\n    b()\n}\n\n#[test]\nfn it_holds() {\n    \
                     a();\n    b();\n    c();\n}\n";
-        let lines = lines_of_text("tests/a.rs", text, Part::Plan);
-        let said: Vec<String> = helpers(&lines, |_| false)
-            .iter()
-            .map(|stretch| match stretch {
-                Stretch::Shown(lines) => format!("{} shown", lines.len()),
-                Stretch::Folded { says, .. } => says.clone(),
-            })
-            .collect();
         assert_eq!(
-            said,
-            vec!["0 shown", "fn world() -> World · 4 lines", "7 shown"]
+            folds("tests/a.rs", rust),
+            ["0 shown", "fn world() -> World · 4 lines", "7 shown"]
+        );
+        let web = "function world() {\n  a();\n  b();\n}\n\ndescribe(\"it\", function () {\n  \
+                   a();\n  b();\n  c();\n});\n";
+        assert_eq!(
+            folds("tests/a.test.ts", web),
+            ["0 shown", "function world() · 4 lines", "6 shown"]
         );
     }
 

@@ -113,15 +113,50 @@ Set `limits.judgment_timeout` (default `10m`, e.g. `90s` or `15m`) to bound any 
 
 ## Runner configuration (`model` and `effort`)
 
-Each entry under `runners:` declares a `provider` and optional `model`, `effort`, and `fallback` list:
+A workflow names a runner and never a model. The same workflow then runs in projects that use other models, and nobody edits it when a version comes out. Three levels settle what a session runs:
 
-- Omit `model` or set `model: auto` to track the provider's default recommendation.
-- With Claude, `haiku`, `sonnet`, and `opus` track the latest release in each family; supply a full model ID to pin an exact version.
-- Named profiles under `providers:` override built-in names (`cli: claude` uses Claude families/efforts; `acp:` uses the declared command). Only the built-in Codex CLI runs a live model probe.
-- When organization policy defines `models_allow`, automatic runners fail closed (`policy_model_pin_required`) until reachable runners, fallbacks, and called workflows pin allowed models.
-- Set `effort: adaptive` on supported profiles to request low effort for narrow tasks, medium for broader tasks, and high for invariants, multi-dependency work, or integration repairs. `effort` never changes workflow routing or approvals.
+1. **The workflow** asks for a runner by its name: `runner: builder`.
+2. **The configuration** says what that name is here. Each entry under `runners:` has a `provider` and, when you want them, a `model`, an `effort` and a `fallback` list. The `model` is a rule.
+3. **The run** fixes the exact version each rule stands for when it starts, and keeps it until it ends. A version that comes out meanwhile is for the next run. The person who starts a run can [pick other models for it](cli-and-config.md#pick-the-models-of-one-run).
 
-Run `yunta provider status`, `yunta provider models`, and `yunta check --config` to verify effective runner settings, or `yunta migrate --apply --id config.project.auto_models` to upgrade starter model pins cleanly.
+```yaml
+runners:
+  builder: { provider: claude, model: opus, effort: high, fallback: [spare] }
+  spare: { provider: codex }
+  auditor: { provider: claude, model: claude-opus-5-6 }
+```
+
+| `model:` | Yunta calls it | What a new run starts with |
+| --- | --- | --- |
+| Omitted, or `auto` | `Claude Code default` | The model the CLI runs when nobody asks for one |
+| A family, `opus` | `Latest Opus` | The newest version of the family that the CLI lists and your organization allows |
+| An ID, `claude-opus-5-6` | `Opus 5.6` | That version, until someone changes the configuration |
+
+`yunta provider models` prints the families and the IDs each CLI lists:
+
+- **Claude Code** has the families `haiku`, `sonnet`, `opus` and `fable`. It takes a family by its name, so a run can start with one before Yunta has the list.
+- **Codex** has families such as `gpt-sol` and `gpt-astra`, and IDs such as `gpt-6.3-astra`.
+- **Antigravity** has families such as `gemini-neon`, and IDs such as `gemini-4-neon`.
+- **Codex and Antigravity take exact IDs only.** A start that cannot get their list refuses a family (`models_not_listed`).
+- **A provider's default** is the one its CLI has under `defaults.loads`. A step with another `loads:` runs the default of that one, so the run says `Codex default` for it until the session opens and names its model.
+- **A custom `acp:` agent** takes an ID as you write it. A name an agent does not list is not an error: the agent answers for it.
+
+A named profile under `providers:` follows the CLI it runs: `cli: claude` takes the families and the levels of Claude Code. A profile with a `gateway` also takes the place of that CLI, so a runner that writes `provider: claude` runs on it. `provider: agy`, after the program of Antigravity, is `antigravity`. Lists, sessions and organization policies have each provider by one name, the profile's or the CLI's ID, whichever of them a runner writes. Yunta asks a CLI for its models when a screen offers them or a start needs them, and a provider with a `command:` of its own only when a person looks for new models ([how lists are kept](cli-and-config.md#model-lists)).
+
+### Effort
+
+- `effort` takes one of the levels of the model: `low`, `medium`, `high`, `xhigh`, `max`, and on Codex `ultra` and `persistent`. The levels differ from one model to another. Omit it for the model's own level.
+- When the model a rule stands for lacks the level, the session runs at the model's own level and the launch report warns about it. So `effort: xhigh` keeps working when the newest version has no such level.
+- `effort: adaptive` asks for low effort in narrow tasks, medium in broader ones, and high for invariants, tasks with several dependencies and integration repairs. It needs a model with those three levels.
+- `effort` never changes the routes of a workflow or its approvals.
+
+### Fallbacks and picks
+
+- The runners in `fallback` take over in order when the account of the first one is refused, each with its own rule.
+- A model a person picks takes the place of the runner the step asks for and leaves its `fallback` list as it is. Reviewers under `independence: provider` or `independence: model` keep their own models unless the pick names their step.
+- [`models_allow`](../guides/organizations.md#allow-models) judges the exact version, whether a rule or a person chose it. A start that needs a list to know the version asks the CLI for it, and is refused when the CLI gives none (`models_not_listed`). A provider's default is refused (`policy_model_pin_required`) when the provider does not say which model it is.
+
+Run `yunta provider status` to see what each runner stands for, and `yunta check --config` to check the file. `yunta migrate --apply --id config.project.auto_models` takes out the versions an earlier starter configuration wrote.
 
 ### Provider gateways and secrets (`providers.<id>.gateway`, `providers.<id>.secrets`)
 
@@ -195,7 +230,7 @@ cargo run -p yunta-domain --example walk -- packs/fragua/workflows/fragua-guided
 - A run's start refuses what the active ceiling forbids anywhere in the workflow. Once the run has started, the ceiling is read at each launch, so a policy lowered while the run lives fails the launches it forbids instead of stopping the run.
 - The rule is the same for every launch. An agent or task session, a command node, a check or guard of a closing or integration judgment, a proof, and the seed of an environment a node needs fail that node. The delivery judgment, its proofs, and its environment seeds belong to no node: they fail on the delivery point, where a red delivery is reported (`delivery` for the judgment at the end of the run).
 - A refused launch is not something the session or the command did, so a route for `session` or `command` never takes it. A workflow routes it under `on_failure.launch_refused` (or `"*"`) like any other failure; with no route, the step's failure decision asks `<node> could not launch` and shows each issue's message and fix. Retry launches again once the cause is repaired. A `retry` route runs the node's whole visit again, so a `"*"` retry of a closing check that could not launch runs the node's session again, up to the route's count. Yunta does not check the names under `on_failure`: a misspelled kind routes nothing. The runners after the one that could not launch are not tried, because the cause is this machine's, and the next visit's prompt does not present the refusal as feedback on earlier work. A base comparison of a red delivery guard that cannot launch leaves the guard red and says why in its output.
-- A session that fails records its cause in `node_failed`, and the step's failure decision asks `<node> failed: <what happened>`, followed by the fix when the source of the cause knows one. For a node that runs a session, the decision offers `rebind` beside `retry`: it applies the runner definition the configuration gives now, as [Change a live run](../guides/recovery.md#change-a-live-run) describes. The cause comes from the egress proxy (a host that was not allowed, a private address, an upstream proxy that failed, named with its fix), from two facts Yunta reads itself, or from the end of the CLI's process. A quota, a refused credential, and a rate limit are read from the words of the CLI's error. No other fragment of that text decides a cause, and none names a certificate or a sandbox denial; text nobody explains is shown as the CLI wrote it.
+- A session that fails records its cause in `node_failed`, and the step's failure decision asks `<node> failed: <what happened>`, followed by the fix when the source of the cause knows one. For a node that runs a session, the decision offers `rebind` beside `retry` once the configuration gives the runner another definition. It applies that definition, as [Change a live run](../guides/recovery.md#change-a-live-run) describes. The cause comes from the egress proxy (a host that was not allowed, a private address, an upstream proxy that failed, named with its fix), from two facts Yunta reads itself, or from the end of the CLI's process. A quota, a refused credential, and a rate limit are read from the words of the CLI's error. No other fragment of that text decides a cause, and none names a certificate or a sandbox denial; text nobody explains is shown as the CLI wrote it.
   - `untrusted_certificate`: after a session fails with no cause from the CLI or the proxy, Yunta makes a TLS handshake to each model host the session reached (the gateway's when it is `https`, the CLI's public hosts otherwise; a loopback gateway always) through the session's exit (`network.upstream_proxy` for a public host when set) and checks the certificate against the session's roots, the system's roots file plus `network.ca_bundle`. An issuer those roots lack fails the session with the host and the fix: point `network.ca_bundle` at a PEM file holding that issuer. The handshake never gates a launch and is bounded to 10 seconds. A remote reader sees no host a host command printed.
   - `login_account_changed`: a Codex session under a built home can replace the person's login file. Yunta reads the account the file names before the session, after each turn of a task session kept open for integration repair, and again after its process ends. When the account changed, or the file is gone or names no account, the session fails with the fix (log the CLI in as the account the run should use, or keep the session off the login with `providers.<id>.secrets`), whatever else the session did.
 - `fold(RunState, &Event) -> RunState` handles every event variant exhaustively without wildcards; `next(&RunState, &CheckedWorkflow) -> Vec<Step>` derives deterministic next steps and stable step IDs.

@@ -13,10 +13,17 @@ use crate::workspace::{DesktopStore, WindowOrigin};
 /// A pane that shows runs, one at a time. What a person wrote, opened and asked about the others
 /// waits for them in the store.
 pub struct RunPane {
-    origin: WindowOrigin,
-    new_run: Entity<NewRunView>,
-    around: FocusHandle,
+    around: Around,
     shown: Option<Entity<RunWindowView>>,
+}
+
+/// What a pane has around the window of its run.
+#[derive(Clone)]
+pub(super) struct Around {
+    pub(super) origin: WindowOrigin,
+    pub(super) new_run: Entity<NewRunView>,
+    /// The window of the app.
+    pub(super) focus: FocusHandle,
 }
 
 impl RunPane {
@@ -29,9 +36,12 @@ impl RunPane {
         new_run: Entity<NewRunView>,
         around: FocusHandle,
     ) -> Self {
-        Self {
+        let around = Around {
             origin,
             new_run,
+            focus: around,
+        };
+        Self {
             around,
             shown: None,
         }
@@ -43,6 +53,7 @@ impl RunPane {
         run: &RunId,
         store: &Entity<DesktopStore>,
         connection: &Entity<DaemonConnection>,
+        window: &Window,
         cx: &mut App,
     ) -> Entity<RunWindowView> {
         let shown = self.shown.as_ref();
@@ -50,13 +61,13 @@ impl RunPane {
             return shown.clone();
         }
         let view = cx.new(|cx| {
+            let around = self.around.clone();
             RunWindowView::new(
                 run.clone(),
-                self.origin,
+                around,
                 store.clone(),
                 connection.clone(),
-                self.new_run.clone(),
-                self.around.clone(),
+                window,
                 cx,
             )
         });

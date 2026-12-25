@@ -4,8 +4,9 @@ import { ErrorBanner } from "../../../components/StateNotice";
 import { shortCommit } from "../../../lib/format";
 import type { Event, NodeRouteView, RunView } from "../../../protocol/generated";
 import { useRunEvents, useWorkflowGraph } from "../../../protocol/queries";
+import { ModelInUse } from "../../models/ModelInUse";
 import { useRunScreen } from "../runScreen";
-import { stepState } from "../runView";
+import { agentsOf, stepState } from "../runView";
 import { StepsMap } from "./StepsMap";
 
 /** Every step of the workflow, the ones the run left out too, and what became of each. */
@@ -13,12 +14,7 @@ export const Steps = memo(function Steps({ run }: { run: RunView }) {
   const events = useRunEvents(run.id).data?.items ?? [];
   const graph = useWorkflowGraph(null, run.id);
   const [map, setMap] = useState(false);
-  const began = new Map<string, number>();
-  for (const { seq, body } of events) {
-    if (body.kind === "node_started" && !began.has(body.node)) began.set(body.node, seq);
-  }
-  const order = ({ path }: NodeRouteView) => began.get(path) ?? Number.POSITIVE_INFINITY;
-  const steps = run.route.nodes.toSorted((one, other) => order(one) - order(other) || 0);
+  const steps = inTheOrderOfTheRail(run);
   return (
     <>
       {graph.isError ? (
@@ -79,8 +75,17 @@ export const Steps = memo(function Steps({ run }: { run: RunView }) {
   );
 });
 
+/** The steps as the rail of the window has them, and after them the ones it leaves out. */
+function inTheOrderOfTheRail({ route: { nodes, stops = [] } }: RunView): NodeRouteView[] {
+  const order = ({ path }: NodeRouteView) => {
+    const at = stops.findIndex(({ node }) => node === path);
+    return at < 0 ? stops.length : at;
+  };
+  return nodes.toSorted((one, other) => order(one) - order(other));
+}
+
 function OneStep({
-  step: { path, visits, excluded_reason: why },
+  step,
   run,
   events,
 }: {
@@ -88,6 +93,7 @@ function OneStep({
   run: RunView;
   events: readonly Event[];
 }) {
+  const { path, visits, excluded_reason: why } = step;
   const { live, goTo } = useRunScreen();
   const entry = live.model.entryOf(path);
   const began = events.flatMap(({ seq, body }) =>
@@ -110,6 +116,12 @@ function OneStep({
           .filter(Boolean)
           .join(" · ")}
       </small>
+      {agentsOf(run, step).map(({ role, model }) => (
+        <small key={role}>
+          {role === null ? null : <span>{role} </span>}
+          <ModelInUse of={model} />
+        </small>
+      ))}
       {began.length > 1 ? (
         <small>{began.map(({ visit, seq }) => `Visit ${visit} at event ${seq}`).join(" · ")}</small>
       ) : null}

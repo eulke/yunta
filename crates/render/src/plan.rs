@@ -28,6 +28,7 @@ use yunta_protocol::views::{
 use crate::blocks::{
     kv, kv_block, list_block, note, prose, section, section_toned, subsection, titled_doc,
 };
+use crate::model_picker::ModelChoice;
 use crate::views::decision_kind_label;
 
 /// Active note mark highlighted while composing an inline passage note.
@@ -1218,7 +1219,7 @@ fn build_config_drift_block(drift: &ConfigDriftView) -> Block {
 }
 
 /// One runner `rebind` applies, as the decision shows it:
-/// `runners.builder  claude / opus -> antigravity / gemini-4-neon`.
+/// `runners.builder  Latest Opus on Claude Code -> Gemini Neon on Antigravity`.
 #[must_use]
 pub fn runner_change_line(change: &RunnerChangeView) -> String {
     format!(
@@ -1229,18 +1230,21 @@ pub fn runner_change_line(change: &RunnerChangeView) -> String {
     )
 }
 
-/// The lines every surface says after a resolution, in order: `applied runners.builder  claude /
-/// opus -> antigravity / gemini-4-neon` for each runner `rebind` applied, then the sentence of
-/// what `grant` raised. They are the result's rows, never the rows the decision showed, because
+/// The lines every surface says after a resolution, in order: `applied runners.builder  Latest
+/// Opus on Claude Code -> Gemini Neon on Antigravity` for each runner `rebind` applied, then the
+/// sentence of what `grant` raised, then `goes on with GPT 6.3 Astra · Low` for the model a person
+/// picked for `retry`. They are the result's rows, never the rows the decision showed, because
 /// `rebind` applies the configuration as it stands when the answer is recorded. Empty when the
-/// answer applied neither.
+/// answer applied none of them.
 #[must_use]
 pub fn applied_lines(resolved: &DecisionResolveResult) -> Vec<String> {
+    let picked = resolved.picked.as_ref().map(ModelChoice::from);
     resolved
         .rebound
         .iter()
         .map(|change| format!("applied {}", runner_change_line(change)))
         .chain(resolved.granted.clone())
+        .chain(picked.map(|model| format!("goes on with {model}")))
         .collect()
 }
 
@@ -2530,6 +2534,7 @@ def test_payload():
             about_the_checks: false,
             launch_issues: Vec::new(),
             config_drift: None,
+            stopped_on: None,
         };
 
         let doc = render_decision(&view);

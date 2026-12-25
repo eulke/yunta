@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
+use yunta_domain::model::ModelPick;
 
 use super::args::{parse_key_value, AskArg, CheckProfileArg, ConfigScopeArg, KeyValue};
 
@@ -78,6 +79,11 @@ pub struct RunArgs {
     /// (`default=RUNNER`). Repeat for more steps. See --preflight for paths.
     #[arg(long = "runner", value_name = "PATH=RUNNER", value_parser = parse_key_value)]
     pub runners: Vec<KeyValue>,
+    /// Pick the model of this run: `opus:high` for every step, `fix=codex/gpt-6.3-astra` for one.
+    /// `@builder=opus` picks it for a runner, `review@reviewer=opus` for a runner in a step.
+    /// Repeat for more. See `yunta provider models`.
+    #[arg(long = "model", value_name = "[WHERE=][PROVIDER/]MODEL[:EFFORT]")]
+    pub models: Vec<ModelPick>,
     /// Check the exact launch request, target, and blockers without starting a run.
     #[arg(long, conflicts_with = "detach")]
     pub preflight: bool,
@@ -105,6 +111,13 @@ pub struct DecideArgs {
     /// JSON file containing structured question answers.
     #[arg(long, value_name = "FILE", requires = "option")]
     pub answers: Option<PathBuf>,
+    /// With `retry`, the model the failed step goes on with: `codex/gpt-6.3-astra` or `opus:high`.
+    #[arg(
+        long,
+        value_name = "[WHERE=][PROVIDER/]MODEL[:EFFORT]",
+        requires = "option"
+    )]
+    pub model: Option<ModelPick>,
     /// Attach a note to a plan part (`[lines@]part text`). With an option it goes in the answer.
     #[arg(
         short = 'n',

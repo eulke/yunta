@@ -4,6 +4,7 @@
 //! Its map:
 //!
 //! - `actions`: Native GPUI actions, cross-platform keybindings, and OS menu bars.
+//! - `clock`: The time of day the screens read, which a test can drive.
 //! - `connection`: Shared multi-window daemon client (`Unix` + authenticated `WSS` push) with epoch fencing.
 //! - `geometry`: Atomic persistence for window bounds, dock widths, zoom, theme, and session tabs.
 //! - `inbox` selects actionable decisions and stops, tracks return focus and binds receipt checks to a delivery.
@@ -20,6 +21,7 @@
 //! - `workspaces_model`: Wire models, validation, delegated permission evaluation, and UI state for workspace administration and the Work Items inbox.
 
 pub mod actions;
+pub mod clock;
 pub mod connection;
 pub mod geometry;
 pub mod inbox;

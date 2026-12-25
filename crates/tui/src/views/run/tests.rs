@@ -5,6 +5,7 @@
 //! - [`reading`]: what stays under the eyes of a person while the run goes on.
 //! - [`answering`]: what a person has to have seen before a key signs.
 //! - [`keys`]: that the row of keys and `?` say what each key does.
+//! - [`models`]: the model a stopped run goes on with, and the picker it is chosen in.
 //!
 //! [`Seen`] is the grid in the parts a person tells apart. It is read by the lines and the frames
 //! that divide them, so a part that is not where it should be is not found. A [`Terminal`] is
@@ -27,9 +28,11 @@ use crate::state::run::{Keyboard, RunScreen};
 use crate::state::TuiApp;
 use crate::theme::TuiTheme;
 use crate::views::render_frame;
+use crate::views::tests::painted::{Grid, PaintedPicker, PaintedPopup};
 
 mod answering;
 mod keys;
+mod models;
 mod reading;
 mod recorded;
 mod script;
@@ -43,6 +46,12 @@ const SMALL: (u16, u16) = (60, 24);
 
 /// The most rows of a terminal that shows at once what a scroll away holds.
 const TALL: u16 = 400;
+
+/// The rows of a terminal where no list of models scrolls.
+const PICKER_ROWS: u16 = 120;
+
+/// The first column a frame over the window starts at: one past the frame of the box.
+const PICKER_EDGE: usize = 2;
 
 /// The most keys that go to one place: more than any window here has to stop at.
 const MOST_KEYS: usize = 90;
@@ -223,6 +232,24 @@ impl Terminal {
         Seen::of(&drawn, &self.theme)
     }
 
+    /// The picker of models open on the window, as a person reads it.
+    fn models(&self) -> Option<PaintedPicker> {
+        let mut other = self.clone();
+        let drawn = other.paint();
+        let grid = Grid {
+            buffer: drawn.backend().buffer(),
+            theme: &self.theme,
+        };
+        PaintedPicker::read(&grid, &PaintedPopup::read(&grid, PICKER_EDGE)?)
+    }
+
+    /// The same with room for all of its models.
+    fn every_model(&self) -> Option<PaintedPicker> {
+        let mut other = self.clone();
+        other.size.1 = PICKER_ROWS;
+        other.models()
+    }
+
     /// Presses a key on the window as it is painted, and paints what came of it.
     fn key(&mut self, key: KeyEvent) -> Vec<crate::intent::Effect> {
         let outcome = self.app.handle_key(key, false);
@@ -260,6 +287,12 @@ impl Terminal {
     /// The same terminal with nothing open over the thread or the box.
     fn uncovered(&self) -> Self {
         let mut other = self.clone();
+        // Esc takes a search back before it closes the picker.
+        for _ in 0..2 {
+            if other.screen().is_ok_and(|screen| screen.models().is_some()) {
+                other.press(KeyCode::Esc);
+            }
+        }
         for _ in 0..MOST_KEYS {
             let Ok(screen) = other.screen() else {
                 break;

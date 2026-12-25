@@ -103,6 +103,7 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
             if let (Ok(name), Ok(provider)) =
                 (RunnerName::parse(key), ProviderId::parse(provider_str))
             {
+                let model = json_str(robj, "model").map(ToString::to_string);
                 let effort = json_str(robj, "effort").map(ToString::to_string);
                 let fallback = json_arr(robj, "fallback")
                     .map(|arr| {
@@ -116,7 +117,7 @@ fn parse_check_config_json(raw: &str) -> Result<Config, String> {
                     name,
                     RunnerConfig {
                         provider,
-                        model: None,
+                        model,
                         effort,
                         fallback,
                     },
@@ -503,6 +504,7 @@ struct EditFields {
     pattern: Option<String>,
     option_or_failure: Option<String>,
     route: Option<RouteFields>,
+    runner: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -533,6 +535,7 @@ impl EditFields {
             pattern,
             option_or_failure,
             route,
+            runner,
         } = self;
         Some(match op.as_str() {
             "add_node" => WorkflowEdit::AddNode {
@@ -551,6 +554,7 @@ impl EditFields {
                 value: value?,
             },
             "remove_key" => WorkflowEdit::RemoveKey { node, key: key? },
+            "set_default_runner" => WorkflowEdit::SetDefaultRunner { runner },
             "connect" => WorkflowEdit::Connect {
                 from: from?,
                 to: to?,
@@ -1038,6 +1042,97 @@ nodes:
             .is_some_and(|e| e.contains("invalid WorkflowEdit JSON payload:")));
     }
 
+    /// The page sends the edits of the domain, and this crate reads them field by field. One with
+    /// no sample here does not compile.
+    ///
+    /// Reached by: `crates/domain/src/edit.rs`
+    #[test]
+    fn every_edit_of_the_domain_is_read() {
+        let of = |text: &str| text.to_owned();
+        let after = |edit: &WorkflowEdit| {
+            let next = match edit {
+                WorkflowEdit::AddNode { .. } => WorkflowEdit::RemoveNode { id: of("plan") },
+                WorkflowEdit::RemoveNode { .. } => WorkflowEdit::RenameNode {
+                    from: of("plan"),
+                    to: of("draft"),
+                },
+                WorkflowEdit::RenameNode { .. } => WorkflowEdit::SetKey {
+                    node: Some(of("plan")),
+                    key: of("prompt"),
+                    value: of("Write it"),
+                },
+                WorkflowEdit::SetKey { .. } => WorkflowEdit::RemoveKey {
+                    node: None,
+                    key: of("description"),
+                },
+                WorkflowEdit::RemoveKey { .. } => WorkflowEdit::SetDefaultRunner {
+                    runner: Some(of("fixer")),
+                },
+                WorkflowEdit::SetDefaultRunner { .. } => WorkflowEdit::Connect {
+                    from: of("plan"),
+                    to: of("finish"),
+                },
+                WorkflowEdit::Connect { .. } => WorkflowEdit::Disconnect {
+                    from: of("plan"),
+                    to: of("finish"),
+                },
+                WorkflowEdit::Disconnect { .. } => WorkflowEdit::AddOption {
+                    gate: of("finish"),
+                    id: of("again"),
+                    label: of("Do it again"),
+                    to: Some(of("plan")),
+                    max: Some(3),
+                },
+                WorkflowEdit::AddOption { .. } => WorkflowEdit::UpdateOption {
+                    gate: of("finish"),
+                    from: of("again"),
+                    id: of("redo"),
+                    label: of("Redo"),
+                    to: Some(of("plan")),
+                    max: Some(2),
+                    requires: Some(of("a note")),
+                    fits: Some(of("a small fix")),
+                },
+                WorkflowEdit::UpdateOption { .. } => WorkflowEdit::EditFailureRoute {
+                    node: of("plan"),
+                    from: Some(of("timeout")),
+                    pattern: of("*"),
+                    route: Some(FailureRoute::Retry { max: 2 }),
+                },
+                WorkflowEdit::EditFailureRoute { .. } => WorkflowEdit::RemoveOption {
+                    gate: of("finish"),
+                    id: of("redo"),
+                },
+                WorkflowEdit::RemoveOption { .. } => WorkflowEdit::MoveOption {
+                    gate: of("finish"),
+                    id: of("ship"),
+                    index: 1,
+                },
+                WorkflowEdit::MoveOption { .. } => WorkflowEdit::SetRoute {
+                    node: of("finish"),
+                    option_or_failure: of("ship"),
+                    to: of("plan"),
+                },
+                WorkflowEdit::SetRoute { .. } => WorkflowEdit::RemoveRoute {
+                    node: of("finish"),
+                    option_or_failure: of("ship"),
+                },
+                WorkflowEdit::RemoveRoute { .. } => return None,
+            };
+            Some(next)
+        };
+        let first = WorkflowEdit::AddNode {
+            id: of("plan"),
+            kind: of("agent"),
+            detail: of("Plan it"),
+        };
+        for edit in std::iter::successors(Some(first), after) {
+            let sent = serde_json::to_string(&edit).unwrap();
+            let read = serde_json::from_str::<EditFields>(&sent).unwrap();
+            assert_eq!(read.decode(), Some(edit), "{sent}");
+        }
+    }
+
     #[test]
     fn add_node_all_six_kinds_parse_into_valid_graph() {
         let kinds = [
@@ -1145,6 +1240,22 @@ nodes:
             .iter()
             .any(|e| e.style == "dotted" && e.role == "side_lane"));
         assert!(g.nodes.iter().any(|n| n.id == "repair" && n.standby));
+    }
+
+    /// The checker reads a runner as the project writes it, its model included.
+    #[test]
+    fn a_checked_runner_keeps_the_model_its_configuration_says() {
+        let config = serde_json::json!({ "runners": {
+            "latest": { "provider": "claude", "model": "opus", "effort": "high" },
+            "default": { "provider": "claude", "model": null },
+        } });
+        let config = parse_check_config_json(&config.to_string()).unwrap();
+        let written = |name: &str| {
+            let runner = &config.run.runners[&RunnerName::parse(name).unwrap()];
+            (runner.model.as_deref(), runner.effort.as_deref())
+        };
+        assert_eq!(written("latest"), (Some("opus"), Some("high")));
+        assert_eq!(written("default"), (None, None));
     }
 
     #[test]

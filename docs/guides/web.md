@@ -36,7 +36,7 @@ In **More → Settings**, choose **Project** for the repository, **Person** for 
 
 In **Fields**, pick a category or search for a setting, runner name, or model ID. **Inherited** means this scope uses another layer or the default. Choose **Inherit** or **Reset to inherited** to remove an override. Check **Effective** to see what the draft permits. A disabled option explains which restriction applies.
 
-- In **Runners**, open a runner or choose **Add runner**. Choose the provider before the model and reasoning effort. Use automatic selection, **Discover models**, or a manual model ID. Order fallbacks by which runner or provider to try first. Check unresolved references before starting a run.
+- In **Runners**, [choose the model of each runner](#choose-the-model-of-each-runner) and what takes over when it cannot run.
 - In **Commands**, enter the command on one or more lines. Select available environment and secret names when the daemon lists them. Keep secret values out of the draft. For **Guards**, choose the names of configured commands.
 - In **Limits**, check what zero means for each limit. Enter a whole number for a count. For timeouts and sizes, choose an amount and unit. Use **Advanced value** for a compound duration such as `1h 30m`.
 - In **Workspace**, edit the branch and worktree templates. Sample values show how the names resolve. Only the templates go into the configuration.
@@ -44,7 +44,18 @@ In **Fields**, pick a category or search for a setting, runner name, or model ID
 
 Choose **Validate** to check the draft. Open **Preview diff** to compare it with the file on disk, then choose **Save** or **Back to settings**. Nothing in the draft takes effect until you save. If the file changes on disk, compare your draft with the current file before reloading or confirming an overwrite.
 
-In **Organization**, choose the highest adoption level projects can use. Enter whole numbers for weighted tokens and daily spending in cents. A daily ceiling of zero blocks new runs. Choose **Remove daily spend ceiling** to lift it. Review the policy before you choose **Save signed policy** and confirm activation.
+### Choose the model of each runner
+
+Under **Runners**, each row says what a runner uses, the version it stands for and what takes over **If it can't run**. A workflow asks for a runner by name, so this is where a project decides its models.
+
+- Open the model of a runner to change it. **Latest version** holds the rules: **Default** leaves the choice to the CLI, and a family such as **Opus** moves to each new version your organization allows. **Fixed version** stays on one version until you change it, and takes an ID you type when the provider does not list it. **Effort** offers the levels of the model the rule stands for.
+- Open **If it can't run** to choose the runners or providers that take over, in order. With none, the run stops and waits for you. These take over when a provider refuses the account, out of quota for example.
+- **Add runner** asks for a name and a model. The bin of a row removes a runner of this layer, and asks first when another runner falls back to it.
+- A row says when a newer version than its fixed one is out.
+
+### Set the organization's limits
+
+In **Organization**, choose the highest adoption level projects can use. Enter whole numbers for weighted tokens and daily spending in cents. A daily ceiling of zero blocks new runs. Choose **Remove daily spend ceiling** to lift it. Under **Allowed models**, choose **All**, **Some** or **None** for each provider. **Some** lists its versions, so a new one stays off until you check it ([how a policy names models](organizations.md#allow-models)). Review the policy before you choose **Save signed policy** and confirm activation.
 
 ## Start a run
 
@@ -53,7 +64,7 @@ Choose **New run** in the header or in **Runs**. Write what the run is for, then
 The buttons under the text hold the rest. Each one shows when there is something to choose:
 
 - **Workflow** lists what is installed, what this project defines and your own. Type to find one. Some workflows ask for other values instead of a request, and their fields take its place. Text they do not ask for stays as a note for the agents.
-- **Model** picks one model for all steps, or one for each step. The choice applies to this run only. A locked step keeps the one it has, and so does a step that cannot launch your choice. Choose **Workflow default** to undo a choice. A model with a fallback names what takes over when its provider refuses the account.
+- **Model** says the exact version the run starts with, such as `Opus 5.6 · High`. Open it to [choose another](#choose-the-models-of-a-run) for this run only.
 - **Decisions** answers a gate before the run reaches it. With **Ask at every gate**, nothing passes without you. That includes the workflows the run calls, whose gates the list does not show.
 - **Options** holds the values the workflow does not require. A value left at its default is not sent, so the workflow applies its own.
 
@@ -64,6 +75,18 @@ The line under the box says what the run does and when it asks you. The steps be
 - When a notice takes you to Settings, Providers or Workflow Studio, the request waits as you left it. Choose **Recheck and continue** to return to it, or **Discard setup** to drop it.
 - The run opens as soon as the daemon accepts the request, with its box ready to write to its agent.
 - While the app stays open, leaving the screen keeps the text and what you chose for each workflow. A start clears the text and the choices for its workflow. Without run access, the text stays and a notice says what is missing.
+
+### Choose the models of a run
+
+Open **Model** under the text. Each provider lists the newest version of each family, and **older versions** opens the rest. Type in **Search models** to find one by its name, its ID or its provider. Under the list, **Effort** offers the levels that model has. **Model default is Medium** goes back to the level the model comes with.
+
+- When the steps use different runners, the panel starts with **All steps** and a row for each runner, with the steps that share it. Open **All steps** to pick one model for the whole run, or a row to change only its steps. **Choose by step** splits a row that covers several steps.
+- Reviewers that must differ keep their own rows, even when their runner also works in other steps. A model another reviewer uses cannot be picked for them.
+- A provider that cannot start says why under its name, such as **Not signed in**, and its models cannot be picked. The last line of a provider counts the models your organization does not allow, and a search finds each one with that reason.
+- **Ran out of quota** beside a provider describes a past refusal, and its models can still be picked. The warning under the box says which steps would go on with another model and where the run would stop.
+- **Workflow default** marks what the workflow runs without a choice. **Back to the defaults** undoes every choice.
+- With the keyboard, **↑** and **↓** pick a model, **←** and **→** its effort, **/** goes to the search and **Enter** closes the panel.
+- The last line says when the lists were checked. Opening the panel asks again for an old list, and **Look for new models** asks every CLI now.
 
 ## Follow a run
 
@@ -115,17 +138,27 @@ A step that failed stays open in the thread with its output, its attempts and it
 | Option | What it does |
 | --- | --- |
 | **Retry step** or **Retry as it was** | Runs the step again from the same commit. |
-| **Apply the new runner from here** | Goes on with the runner that your edited configuration names. |
+| **Apply the new runner from here** | Goes on with the runner that your edited configuration names. The box lists it once you change that runner. |
 | **Grant 1 more visit** | Raises the limit that stopped the step and goes on. |
 | **Stop run** | Stops the run and keeps its branch and its record. |
 
 - An option that is not available says why beside its name. Edit the configuration in another window and come back: the box reads it again.
-- When your configuration changed since the run started, the box lists what changed, such as `runners.builder  claude / opus -> codex / gpt-5.3-codex`.
+- When your configuration changed since the run started, the box lists what changed, such as `runners.builder  Latest Opus on Claude Code -> GPT 6.3 Astra on Codex`.
 - A grant has a field for the amount, with the proposal in it. Write another amount as `yunta grant` takes it, such as `10m` or `20,000`. A grant carries only the amount, so a note stays in the box.
 - What you write with a retry goes to the agent that runs the step again.
 - When the engine refuses an answer, its reason shows in the box and your text stays.
 
 The alert **Review failures** in the header opens a run that failed while you work somewhere else. When several failed, it lists them. What you wrote in the first run waits in its box.
+
+### Go on with another model
+
+When a session cannot go on, because its account is out of quota or its provider refuses the model, the run waits and keeps what is done. The box names the step and the model it was using. A run you stop in the middle of a session offers the same.
+
+1. Check the model beside **Continue**. Yunta suggests one that can start, from another provider when the account ran out.
+2. Open it to pick another model or effort. **Was in use** marks the one the run stopped with.
+3. Choose **Continue** and confirm. The model applies from this step on, in this run. Steps that are done keep what they ran.
+
+To go on with the same model instead, choose the button beside it: **Retry** when the step failed, **Resume** when the stop cut its work. While the model in the box is the one the step had, **Continue** is not there.
 
 [Practice with a missing file](../tutorial.md#recover-from-a-failed-command)
 
@@ -156,7 +189,7 @@ Choose **Side chat** to ask what a run is doing, why it did something or what co
 The box of a stopped run says why it stopped and offers the ways to go on:
 
 - **Resume** goes on with the same run, on the commit it started from. If one of the run's own limits stopped it, raise that limit first. If a provider's limit stopped it, resume when the limit lifts. The run does not resume by itself.
-- **Change runner…** goes on with another provider or model.
+- **Continue** goes on with another model. [Pick it](#go-on-with-another-model) beside the button.
 - **Start over** begins another run with what you write. Commit your fix first. The box says where the new run starts, such as **From a fresh base**, and the stopped run stays as it is.
 
 The rows under **Runs** offer the same acts without opening the run. There, **Grant cap…** raises a limit of a stopped run. Choose the limit, a step or **the whole run**, and the amount.
@@ -214,6 +247,7 @@ In **Workflows**, search by name or description and filter by source. Select a w
 
 - Select a step on the canvas or in the node menu. Gray edges show `after` ordering. Blue branches show revision routes to standby steps. Turn on **Focus connections** and choose **Fit related** to frame the step and its neighbors. Open the link count to follow a connection. **Canvas only** and **Expand inspector** give either pane more space.
 - Use **Add node** to insert a step. In **Properties**, choose **Runs after** or **Runs before**, select another step and choose **Connect**. Edit gate options and failure routes on the same panel.
+- In an agent's **Properties**, **Runner** lists the runners of the project with what each one uses, and **Workflow default** leaves the choice to the workflow's **Default runner**. A workflow names a runner and never a model, so each project runs it with its own models. A step that does not write can take several **Reviewers**. A runner the project does not declare stays marked until you choose one or declare it.
 - **Apply** writes a pending field to the draft. **Cancel** drops that edit. Switch to **YAML** for direct edits. Both views share undo and redo. Canvas edits preserve comments and key ordering.
 - **Changes** compares the draft with the last load or save. **Download YAML** keeps a local copy of the applied draft. When you leave with unsaved edits, choose **Cancel** to stay in Studio or **Discard and leave** to drop them. If the saved revision changes, download your work before reloading and reconciling the two copies.
 - Studio checks the workflow in the browser using `yunta-domain-wasm` and confirms with the daemon before showing **Valid**. **Trace** overlays a matching run on the graph and links to its details.
@@ -227,7 +261,7 @@ In **Workflows**, search by name or description and filter by source. Select a w
 | Check rework, waiting runs, and spend | [Health](metrics-rag-and-learning.md) |
 | Inspect sources or review learning proposals | [Knowledge](knowledge-sources.md) or [Learning](learning.md) |
 | Edit project settings or apply migrations | [Settings](configure.md) or [Daemon](recovery.md) |
-| Inspect providers, gateway status, or installed packs | **More → Providers** for gateway origin, access class and policy state, or **More → Packs** for installed packs |
+| Inspect providers, gateway status, or installed packs | **More → Providers** for the models of each provider, when they were checked, gateway origin, access class and policy state, or **More → Packs** for installed packs |
 | Follow queued PRs or multi-repo rollouts | **Delivery → Merge Queue** or **Delivery → Initiatives** |
 
 ## Local loopback access and troubleshooting

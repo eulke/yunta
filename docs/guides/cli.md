@@ -31,11 +31,27 @@ The preflight shows the base and destination, access to files, delivery conditio
 
 In your own repository, preview setup with `yunta init --dry-run`. Choose a workflow with `yunta list`, inspect its inputs with `yunta show <workflow>` and include the request and inputs in the preflight. For a registered project, pass the same `--project` and `--workspace` on both commands. Check the target before approving work. A read-only decision needs an authorized approver.
 
-## Choose a provider for one run
+## Choose the models of one run
 
-For a workflow with provider steps, `--preflight` lists the runner at each path and its configured provider, model, effort and fallbacks. Automatic means the provider chooses the model. A quota warning describes an earlier attempt. A sign-in blocker needs attention before launch. Check remaining credits in the provider account. `yunta provider probe <id>` checks setup without sending a turn. Adding `--turn` spends tokens.
+For a workflow with agents, `--preflight` shows the model each step starts with, what each runner stands for and which runner takes over from it:
 
-Keep the workflow defaults by omitting `--runner`. To change inherited steps only, add `--runner default=spare`. For an explicitly assigned step, use its exact path, for example `--runner fix/implement=spare`. Substitute a configured runner from the report. Repeat the flag for more editable steps. Keep fixed reviews intact. Recheck the same request with `--preflight` before launching. These choices leave the workflow and settings unchanged.
+```sh
+yunta run yunta/fragua 'Cap the retry backoff at 30 seconds' --preflight
+```
+
+The models come from the runners of your configuration. To use others in this run only, pick them with `--model`:
+
+```sh
+yunta provider models
+yunta run yunta/fragua 'Cap the retry backoff at 30 seconds' --model opus:high --preflight
+yunta run yunta/fragua 'Cap the retry backoff at 30 seconds' --model review-direct=codex/gpt-6.3-astra --preflight
+```
+
+The first pick is for every step and the second for the step `review-direct`. `opus` is the newest Opus your organization allows, and an ID such as `claude-opus-5-5` is that version. A level follows the model after a colon, and each model has its own levels. When a step takes several reviewers, name one with `review-thorough@reviewer-alt`. [All the forms of a pick](../reference/cli-and-config.md#pick-the-models-of-one-run).
+
+Repeat the command without `--preflight` to launch. The first time Yunta needs the models of a CLI, it asks that CLI and says so. A quota warning describes an earlier attempt, so check the remaining credits in the provider account. `yunta provider probe <id>` checks the setup without sending a turn, and adding `--turn` spends tokens.
+
+To change what every run starts with, [edit the runner](#edit-one-setting) instead. To give a step another configured runner with its fallbacks, use `--runner implement=spare`.
 
 ## Edit one setting
 
@@ -50,7 +66,15 @@ yunta config set limits.parallel_runs 2
 
 Use `yunta config unset limits.parallel_runs` to inherit again. Add `--scope person` to edit personal settings locally. If another writer changes the file, review it again before retrying. Use `yunta config show` to inspect the merged configuration.
 
-Use `yunta config options runners.builder.effort` to see the levels for the runner's CLI. Replace `builder` with a runner in the selected layer. For `runners.builder.model`, suggestions leave room for a custom ID. For `runners.builder.fallback`, list the runner names or provider IDs in retry order. Preview the array with `yunta config set runners.builder.fallback '["review","codex"]' --dry-run`. Check unresolved names before launch.
+A runner's model is a rule. Use `yunta config options runners.builder.model` to see the choices, where `(not allowed)` marks what your organization refuses. Set a family to follow its newest version, an ID to stay on it, or unset the key for the CLI's default:
+
+```sh
+yunta config set runners.builder.model opus --dry-run
+yunta config set runners.builder.model claude-opus-5-5 --dry-run
+yunta config unset runners.builder.model --dry-run
+```
+
+`yunta config options runners.builder.effort` lists the levels of the model that rule stands for, and `config set` refuses a level the model lacks. Replace `builder` with a runner in the selected layer. For `runners.builder.fallback`, list the runner names or provider IDs in retry order. Preview the array with `yunta config set runners.builder.fallback '["review","codex"]' --dry-run`. Check unresolved names before launch.
 
 With `config options`, `--tsv` prints one candidate per line. `--json` includes the field rules, blocked reasons and whether choices are closed. An unavailable catalog leaves manual entry open. For a count, pass a whole number. Use units for durations such as `'1h 30m'`. A size accepts bytes or a value such as `16MiB`. Supply secret names only.
 
@@ -58,7 +82,7 @@ With `config options`, `--tsv` prints one candidate per line. `--json` includes 
 
 ## Recover from a failed step
 
-Use `yunta practice --failure` for an example that checks for a missing file. Inspect the failed attempt and exit status with `yunta status <run-id> --no-tui`, then read the options with `yunta decide <run-id> --no-tui`. Retry uses the same commit. Stop keeps the history. Use `yunta events <run-id>` for the timeline.
+Use `yunta practice --failure` for an example that checks for a missing file. Inspect the failed attempt and exit status with `yunta status <run-id> --no-tui`, then read the options with `yunta decide <run-id> --no-tui`. Retry uses the same commit. Stop keeps the history. When a session failed, the menu and `yunta status` also print the command that [goes on with another model](recovery.md#go-on-with-another-model). Use `yunta events <run-id>` for the timeline.
 
 The failure menu shows the correction preflight to operators who can start a run. For a committed fix, start from the stopped run's project. Use `yunta run <workflow> --follows <stopped-run-id> --preflight` and check the new base and workspace. Remove `--preflight` to launch a separate run.
 

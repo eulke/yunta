@@ -1,6 +1,6 @@
+import { PickerList, RadioRow, RadioRows } from "../../components/Picker";
 import type { Draft } from "./draft";
 import { type StartFromPicker as Branches, INCLUDE_UNCOMMITTED } from "./newRun";
-import { PickerList, RadioRow, RadioRows } from "./Picker";
 
 /** The branch the run starts from, and whether it takes what no commit has. */
 export function StartFromPicker({

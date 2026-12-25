@@ -17,10 +17,12 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::side_chat::SideChat;
 use yunta_protocol::thread::ThreadEntryBody;
+use yunta_render::model_picker::PickerAction;
 use yunta_render::run_window::{
     changes_say, checks_say, decision_says, failure_says, follows_say, message_says, outcome_rows,
-    plan_says, Action, Call, ChatAct, ChatRow, Confirmation, ExchangeView, Focus, Link, Opens,
-    OutgoingMessage, Quoted, Reaction, RunWindow, Said, Ticket, TonedLine, Writing, WritingBox,
+    plan_says, Action, Call, ChatAct, ChatRow, Confirmation, ExchangeView, Focus, Link, ModelAct,
+    Opens, OutgoingMessage, Quoted, Reaction, RunWindow, Said, Ticket, TonedLine, Writing,
+    WritingBox,
 };
 use yunta_testkit::run_window::{
     Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, ShownBox,
@@ -181,6 +183,8 @@ impl<'a> Screen<'a> {
                 self.model.voice_read(&params, page, self.now)
             }
             Call::ReadChat(_) => self.model.chat_read(self.chat.clone()),
+            Call::ReadModels(refresh) => self.model.models_read(refresh, &self.at.models),
+            Call::ReadProviders => self.model.providers_read(&[]),
             other => return Err(format!("{other:?} is no read")),
         };
         self.react(reaction)
@@ -258,7 +262,21 @@ impl<'a> Screen<'a> {
                 let does = picked.ok_or_else(|| format!("the menu has {menu:?}"))?.does;
                 self.act(Action::Pick(does))
             }
-            Step::PickRunner { runner } => self.act(Action::ResumeWith(runner.clone())),
+            Step::OpenModels {} => {
+                let buttons = self.writing()?.buttons;
+                same(&buttons.iter().any(|button| button.model.is_some()), &true)?;
+                self.act(Action::Model(ModelAct::Open))
+            }
+            Step::PickModel { provider, model } => {
+                let shown = self.model.models(self.now).ok_or("the picker is closed")?;
+                let mut sections = shown.sections.iter();
+                let section = sections.find(|section| section.name == *provider);
+                let mut rows = section.ok_or("it does not list the provider")?.shown();
+                let row = rows.find(|row| row.label == *model);
+                let picked = row.ok_or("it does not list the model")?.picks.clone();
+                self.act(Action::Model(ModelAct::Step(PickerAction::Pick(picked))))
+            }
+            Step::CloseModels {} => self.act(Action::Model(ModelAct::Close)),
             Step::ResumeFromCheckpoint {} => {
                 let header = self.model.header(self.now).ok_or("no header shows")?;
                 same(&header.offers_checkpoint, &true)?;
@@ -355,6 +373,9 @@ impl<'a> Screen<'a> {
                         Call::ReadDecision(ticket, _) => self.model.decision_unread(ticket, error),
                         Call::ReadVoice(params) => self.model.voice_unread(&params, error),
                         Call::ReadChat(_) => self.model.chat_unread(error),
+                        Call::ReadModels(refresh) => self.model.models_unread(refresh),
+                        // What stops a provider stays unknown, and nothing waits for it.
+                        Call::ReadProviders => Reaction::default(),
                         other => return Err(format!("{other:?} is no read")),
                     };
                     self.react(reaction)?;
@@ -415,13 +436,18 @@ impl<'a> Screen<'a> {
                     _ => self.model.refused(error),
                 }
             }
-            Step::Answered { to, granted } => {
+            Step::Answered {
+                to,
+                granted,
+                picked,
+            } => {
                 self.next(|call| matches!(call, Call::Resolve(_)))?;
                 self.at = self.script.moment(to)?;
                 let result = DecisionResolveResult {
                     run: self.at.run.clone(),
                     rebound: Vec::new(),
                     granted: granted.clone(),
+                    picked: picked.clone(),
                 };
                 self.model.answered(result, self.now)
             }
@@ -543,6 +569,7 @@ impl<'a> Screen<'a> {
                         text: params.text,
                         notes: params.notes,
                         answers: params.answers,
+                        model: params.model,
                         revision: params.expected_revision.unwrap_or_default(),
                     },
                     answer,
@@ -558,18 +585,18 @@ impl<'a> Screen<'a> {
             },
             Step::ActSent {
                 method,
-                runner,
+                model,
                 force,
             } => {
                 let (sent, with, forced) = match self.taken()? {
                     Call::Stop(_) => ("run.stop", None, false),
                     Call::Close(_) => ("run.close", None, false),
                     Call::Sync(_) => ("run.sync", None, false),
-                    Call::Resume(params) => ("run.resume", params.runner_override, false),
+                    Call::Resume(params) => ("run.resume", params.model, false),
                     Call::Delete(params) => ("run.delete", None, params.force),
                     _ => return took(),
                 };
-                same(&(sent, &with, forced), &(method.as_str(), runner, *force))
+                same(&(sent, &with, forced), &(method.as_str(), model, *force))
             }
             Step::GrantSent { cap, amount, node } => match self.taken()? {
                 Call::Grant(params) => same(
@@ -626,7 +653,6 @@ impl<'a> Screen<'a> {
             }
             Step::ScreenOpens { opens } => {
                 let opened = self.opens.take().map(|opened| match opened {
-                    Opens::RunnerPicker => ShownOpens::RunnerPicker,
                     Opens::Run(run) => ShownOpens::Run(run),
                     Opens::NewRun { request, .. } => ShownOpens::NewRun(request),
                     Opens::Runs => ShownOpens::Runs,
@@ -641,6 +667,7 @@ impl<'a> Screen<'a> {
         match step {
             Step::HeaderShows(shown) => self.header_shows(shown),
             Step::BoxShows(shown) => self.box_shows(shown),
+            Step::ModelsOpen { open } => same(&self.model.models(self.now).is_some(), open),
             Step::NoBox { words } => match self.model.writing_box(self.now) {
                 WritingBox::Reading => same(&String::new(), words),
                 WritingBox::ReadOnly(said) => same(&said, &words.as_str()),
@@ -795,6 +822,7 @@ impl<'a> Screen<'a> {
             main: button.main,
             recommended: button.recommended,
             off: button.off,
+            model: button.model.map(|pill| pill.label),
         });
         stated("buttons", offered.collect(), buttons.as_ref())?;
         let why = seen.off.map(|line| line.text);
@@ -918,6 +946,8 @@ fn read_method(call: &Call) -> Option<&'static str> {
             Some("decision.get")
         }
         Call::ReadChat(params) if params.after.is_none() => Some("side_chat.get"),
+        Call::ReadModels(_) => Some("provider.models"),
+        Call::ReadProviders => Some("provider.status"),
         _ => None,
     }
 }

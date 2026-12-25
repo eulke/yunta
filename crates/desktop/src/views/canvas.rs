@@ -8,7 +8,10 @@
 //! `tree-sitter-yaml` highlighted editor and CAS `workflow.save` workflow.
 
 mod inspector;
+mod runners;
+
 use inspector::{InspectorForm, Target};
+use runners::RunnerPicker;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
@@ -21,6 +24,7 @@ use gpui::{
 use surco_tokens::{RadiusStep, Space, TypeRole};
 use yunta_domain::edit::WorkflowEdit;
 use yunta_domain::graph::{workflow_edges, EdgeKind, WorkflowEdge};
+use yunta_domain::id::RunnerName;
 use yunta_domain::workflow::{
     parse_workflow, FailureRoute, Node, NodeKind, TaskPlanSource, Workflow,
 };
@@ -69,8 +73,8 @@ const MAX_CANVAS_ZOOM: f32 = 2.2;
 /// Canvas zoom step per toolbar button press or scroll wheel detent (`12%`).
 const CANVAS_ZOOM_STEP: f32 = 0.12;
 
-/// Width of the right-hand node inspector sidebar in logical pixels (`284px`).
-const INSPECTOR_WIDTH_PX: f32 = 284.0;
+/// Holds the name of a runner beside the model it runs, on one line.
+const INSPECTOR_WIDTH_PX: f32 = 332.0;
 
 /// Height of the bottom synced YAML editor drawer when visible (`228px`).
 const YAML_DRAWER_HEIGHT_PX: f32 = 228.0;
@@ -155,6 +159,10 @@ pub struct CanvasNode {
     pub outputs: Vec<String>,
     pub options: Vec<CanvasGateOption>,
     pub properties: Vec<(String, Option<String>)>,
+    /// The runner it names, when it names one alone.
+    pub runner: Option<RunnerName>,
+    /// The runners it names as reviewers.
+    pub runners: Vec<RunnerName>,
     pub failure_routes: Vec<(String, FailureRoute)>,
     pub standby: bool,
     pub invariant: bool,
@@ -199,6 +207,8 @@ pub struct WorkflowGraph {
     pub edges: Vec<CanvasEdge>,
     pub parse_error: Option<String>,
     pub properties: Vec<(String, Option<String>)>,
+    /// The runner of the steps that name none.
+    pub default_runner: Option<RunnerName>,
 }
 
 /// Parses `source` and lays out its nodes into a wrapped multi-row DAG (`<= MAX_CANVAS_COLUMNS`
@@ -209,10 +219,8 @@ pub fn build_workflow_graph(source: &str) -> WorkflowGraph {
         Ok(parsed) => parsed,
         Err(err) => {
             return WorkflowGraph {
-                nodes: Vec::new(),
-                edges: Vec::new(),
                 parse_error: Some(err.to_string()),
-                properties: Vec::new(),
+                ..WorkflowGraph::default()
             };
         }
     };
@@ -332,6 +340,7 @@ fn layout_parsed_workflow(wf: &Workflow) -> WorkflowGraph {
         edges,
         parse_error: None,
         properties: Vec::new(),
+        default_runner: wf.defaults.runner.clone(),
     }
 }
 
@@ -435,6 +444,14 @@ fn build_canvas_node(id: &str, node: &Node, col: usize, row: usize, x: f32, y: f
         .map(|(k, (_, route))| (k.clone(), route.clone()))
         .collect();
 
+    let (runner, runners) = match &node.kind {
+        NodeKind::Agent(agent) => (agent.runner.clone(), agent.runners.clone()),
+        NodeKind::Tasks(tasks) => (tasks.runner.clone(), Vec::new()),
+        NodeKind::Command(_) | NodeKind::Gate(_) | NodeKind::Call(_) | NodeKind::PullRequest(_) => {
+            (None, Vec::new())
+        }
+    };
+
     CanvasNode {
         id: id.to_string(),
         kind_label,
@@ -443,6 +460,8 @@ fn build_canvas_node(id: &str, node: &Node, col: usize, row: usize, x: f32, y: f
         outputs,
         options,
         properties: Vec::new(),
+        runner,
+        runners,
         failure_routes,
         standby: node.common.standby,
         invariant: node.is_invariant(),
@@ -482,6 +501,7 @@ pub struct WorkflowCanvasView {
     add_node_kind: &'static str,
     rename_input: Entity<TextInput>,
     forms: BTreeMap<String, InspectorForm>,
+    runner_picker: RunnerPicker,
     inspector_scroll: gpui::ScrollHandle,
     last_synced_yaml: String,
     cached_graph_sig: Option<(u64, usize)>,
@@ -557,6 +577,7 @@ impl WorkflowCanvasView {
             add_node_kind: "agent",
             rename_input,
             forms: BTreeMap::new(),
+            runner_picker: RunnerPicker::default(),
             inspector_scroll: gpui::ScrollHandle::new(),
             last_synced_yaml: String::new(),
             cached_graph_sig: None,
@@ -679,7 +700,9 @@ impl WorkflowCanvasView {
             self.cached_yaml_sig = None;
             self.cached_yaml_lines.clear();
             self.yaml_input.update(cx, |inp, cx| inp.clear(cx));
+            self.runner_picker.close();
         }
+        self.read_runners(cx);
         self.sync_inputs_from_store(cx);
     }
 
@@ -2001,7 +2024,7 @@ impl WorkflowCanvasView {
     }
 
     fn render_inspector(
-        &self,
+        &mut self,
         ed: &CanvasRenderSnapshot,
         graph: &WorkflowGraph,
         theme: &DesktopTheme,
@@ -2308,6 +2331,7 @@ impl WorkflowCanvasView {
                     cx,
                 )));
             }
+            panel = panel.children(self.runners_of(node, graph, theme, cx));
             panel = panel.child(section_heading("DEPENDENCIES", theme));
             for (i, dep) in node.after.iter().enumerate() {
                 panel = panel.child(self.form_button(
@@ -2361,7 +2385,9 @@ impl WorkflowCanvasView {
             ));
             panel = panel.child(self.properties(Some(node), &node.properties, theme, cx));
         } else {
-            panel = panel.child(self.properties(None, &graph.properties, theme, cx));
+            panel = panel
+                .child(self.default_runner(graph, theme, cx))
+                .child(self.properties(None, &graph.properties, theme, cx));
         }
 
         panel.into_any_element()

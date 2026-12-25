@@ -33,6 +33,15 @@
       "route": {
         "nodes": [
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "plan",
             "kind": "agent",
             "in_walk": true,
@@ -40,6 +49,15 @@
             "visits": 1
           },
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "spec",
             "kind": "agent",
             "in_walk": true,
@@ -54,6 +72,15 @@
             "visits": 0
           },
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "implement",
             "kind": "tasks",
             "in_walk": true,
@@ -65,6 +92,22 @@
               "reviewer": null,
               "reviewer-alt": null
             },
+            "seats": [
+              {
+                "role": "reviewer",
+                "runner": "reviewer",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              },
+              {
+                "role": "reviewer-alt",
+                "runner": "reviewer-alt",
+                "cli": "claude",
+                "model": "Sonnet 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "review",
             "kind": "agent",
             "in_walk": true,
@@ -186,7 +229,10 @@
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": true,
           "parked": false,
           "backend": "external"
@@ -240,7 +286,7 @@
             "visit": 1,
             "does": "agent",
             "label": "plan",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "working",
             "summary": "",
             "sessions": [
@@ -352,6 +398,15 @@
       "route": {
         "nodes": [
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "plan",
             "kind": "agent",
             "in_walk": true,
@@ -359,6 +414,15 @@
             "visits": 1
           },
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "spec",
             "kind": "agent",
             "in_walk": true,
@@ -373,6 +437,15 @@
             "visits": 1
           },
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "implement",
             "kind": "tasks",
             "in_walk": true,
@@ -384,6 +457,22 @@
               "reviewer": null,
               "reviewer-alt": null
             },
+            "seats": [
+              {
+                "role": "reviewer",
+                "runner": "reviewer",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              },
+              {
+                "role": "reviewer-alt",
+                "runner": "reviewer-alt",
+                "cli": "claude",
+                "model": "Sonnet 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "review",
             "kind": "agent",
             "in_walk": true,
@@ -525,14 +614,18 @@
             "prompt_bytes": 280,
             "tool_calls": 2,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80KRVQKEBZ99Y1BWWW",
           "node": "plan",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -557,14 +650,18 @@
             "prompt_bytes": 4660,
             "tool_calls": 0,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM807HQF6WQYJKW2QSSR",
           "node": "spec",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -618,7 +715,7 @@
             "visit": 1,
             "does": "agent",
             "label": "plan",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "3 tasks, each with a proof",
             "sessions": [
@@ -637,7 +734,7 @@
             "visit": 1,
             "does": "agent",
             "label": "spec",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "Proofs for 3 tasks",
             "sessions": [
@@ -911,14 +1008,14 @@
           "visit": 1,
           "session_id": "01KZDTMM807HQF6WQYJKW2QSSR",
           "runner": "claude",
-          "model": "opus"
+          "model": "Opus 5.6"
         },
         "tasks": {
           "node": "plan",
           "visit": 1,
           "session_id": "01KZDTMM80KRVQKEBZ99Y1BWWW",
           "runner": "claude",
-          "model": "opus"
+          "model": "Opus 5.6"
         }
       },
       "base_criteria": [
@@ -1274,6 +1371,15 @@
       "route": {
         "nodes": [
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "plan",
             "kind": "agent",
             "in_walk": true,
@@ -1281,6 +1387,15 @@
             "visits": 2
           },
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "spec",
             "kind": "agent",
             "in_walk": true,
@@ -1295,6 +1410,15 @@
             "visits": 2
           },
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "implement",
             "kind": "tasks",
             "in_walk": true,
@@ -1306,6 +1430,22 @@
               "reviewer": null,
               "reviewer-alt": null
             },
+            "seats": [
+              {
+                "role": "reviewer",
+                "runner": "reviewer",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              },
+              {
+                "role": "reviewer-alt",
+                "runner": "reviewer-alt",
+                "cli": "claude",
+                "model": "Sonnet 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "review",
             "kind": "agent",
             "in_walk": true,
@@ -1455,14 +1595,18 @@
             "prompt_bytes": 280,
             "tool_calls": 2,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80KRVQKEBZ99Y1BWWW",
           "node": "plan",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -1487,14 +1631,18 @@
             "prompt_bytes": 4660,
             "tool_calls": 0,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM807HQF6WQYJKW2QSSR",
           "node": "spec",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -1518,14 +1666,18 @@
             "prompt_bytes": 3174,
             "tool_calls": 0,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80VAK6TB3XVXT43PPM",
           "node": "plan",
           "visit": 2,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -1550,14 +1702,18 @@
             "prompt_bytes": 5052,
             "tool_calls": 0,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80F3EYDSFX57R5FKKG",
           "node": "spec",
           "visit": 2,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -1611,7 +1767,7 @@
             "visit": 1,
             "does": "agent",
             "label": "plan",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "3 tasks, each with a proof",
             "sessions": [
@@ -1630,7 +1786,7 @@
             "visit": 1,
             "does": "agent",
             "label": "spec",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "Proofs for 3 tasks",
             "sessions": [
@@ -1743,7 +1899,7 @@
             "visit": 2,
             "does": "agent",
             "label": "plan",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "Answered your 2 notes",
             "sessions": [
@@ -1762,7 +1918,7 @@
             "visit": 2,
             "does": "agent",
             "label": "spec",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "Proofs for 3 tasks",
             "sessions": [
@@ -2044,14 +2200,14 @@
           "visit": 2,
           "session_id": "01KZDTMM80F3EYDSFX57R5FKKG",
           "runner": "claude",
-          "model": "opus"
+          "model": "Opus 5.6"
         },
         "tasks": {
           "node": "plan",
           "visit": 2,
           "session_id": "01KZDTMM80VAK6TB3XVXT43PPM",
           "runner": "claude",
-          "model": "opus"
+          "model": "Opus 5.6"
         }
       },
       "base_criteria": [
@@ -2499,6 +2655,15 @@
       "route": {
         "nodes": [
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "plan",
             "kind": "agent",
             "in_walk": true,
@@ -2506,6 +2671,15 @@
             "visits": 2
           },
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "spec",
             "kind": "agent",
             "in_walk": true,
@@ -2520,6 +2694,15 @@
             "visits": 2
           },
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "implement",
             "kind": "tasks",
             "in_walk": true,
@@ -2531,6 +2714,22 @@
               "reviewer": null,
               "reviewer-alt": null
             },
+            "seats": [
+              {
+                "role": "reviewer",
+                "runner": "reviewer",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              },
+              {
+                "role": "reviewer-alt",
+                "runner": "reviewer-alt",
+                "cli": "claude",
+                "model": "Sonnet 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "review",
             "kind": "agent",
             "in_walk": true,
@@ -2681,14 +2880,18 @@
             "prompt_bytes": 280,
             "tool_calls": 2,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80KRVQKEBZ99Y1BWWW",
           "node": "plan",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -2713,14 +2916,18 @@
             "prompt_bytes": 4660,
             "tool_calls": 0,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM807HQF6WQYJKW2QSSR",
           "node": "spec",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -2744,14 +2951,18 @@
             "prompt_bytes": 3174,
             "tool_calls": 0,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80VAK6TB3XVXT43PPM",
           "node": "plan",
           "visit": 2,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -2776,14 +2987,18 @@
             "prompt_bytes": 5052,
             "tool_calls": 0,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80F3EYDSFX57R5FKKG",
           "node": "spec",
           "visit": 2,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -2809,14 +3024,18 @@
             "prompt_bytes": 2063,
             "tool_calls": 1,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80138JWTVPS16HTQQC",
           "node": "implement",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -2846,7 +3065,10 @@
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": true,
           "parked": false,
           "backend": "external"
@@ -2876,7 +3098,10 @@
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": true,
           "parked": false,
           "backend": "external"
@@ -2930,7 +3155,7 @@
             "visit": 1,
             "does": "agent",
             "label": "plan",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "3 tasks, each with a proof",
             "sessions": [
@@ -2949,7 +3174,7 @@
             "visit": 1,
             "does": "agent",
             "label": "spec",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "Proofs for 3 tasks",
             "sessions": [
@@ -3062,7 +3287,7 @@
             "visit": 2,
             "does": "agent",
             "label": "plan",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "Answered your 2 notes",
             "sessions": [
@@ -3081,7 +3306,7 @@
             "visit": 2,
             "does": "agent",
             "label": "spec",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "Proofs for 3 tasks",
             "sessions": [
@@ -3131,7 +3356,7 @@
                 "state": "done",
                 "proof": "proof passes",
                 "commit": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-                "by": "builder · opus",
+                "by": "builder · Opus 5.6 · High",
                 "change": "covers your note",
                 "sessions": [
                   "01KZDTMM80138JWTVPS16HTQQC"
@@ -3145,7 +3370,7 @@
                 ],
                 "state": "working",
                 "proof": "with a proof",
-                "by": "builder · opus",
+                "by": "builder · Opus 5.6 · High",
                 "sessions": [
                   "01KZDTMM802WAP17VWEHP6VGGC"
                 ]
@@ -3158,7 +3383,7 @@
                 ],
                 "state": "working",
                 "proof": "with a proof",
-                "by": "builder · opus",
+                "by": "builder · Opus 5.6 · High",
                 "sessions": [
                   "01KZDTMM80PN6DMP7VQVM87DD8"
                 ]
@@ -3199,7 +3424,7 @@
             "visit": 1,
             "does": "agent",
             "label": "overflow",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "working",
             "summary": "",
             "task": "overflow",
@@ -3218,7 +3443,7 @@
             "visit": 1,
             "does": "agent",
             "label": "docs",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "working",
             "summary": "",
             "task": "docs",
@@ -3691,6 +3916,15 @@
       "route": {
         "nodes": [
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "plan",
             "kind": "agent",
             "in_walk": true,
@@ -3698,6 +3932,15 @@
             "visits": 2
           },
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "spec",
             "kind": "agent",
             "in_walk": true,
@@ -3712,6 +3955,15 @@
             "visits": 2
           },
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "implement",
             "kind": "tasks",
             "in_walk": true,
@@ -3723,6 +3975,22 @@
               "reviewer": "01KZDTMM80AE2584KV15J9KAA4",
               "reviewer-alt": "01KZDTMM80Y6XWVJZTAFGAZ770"
             },
+            "seats": [
+              {
+                "role": "reviewer",
+                "runner": "reviewer",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              },
+              {
+                "role": "reviewer-alt",
+                "runner": "reviewer-alt",
+                "cli": "claude",
+                "model": "Sonnet 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "review",
             "kind": "agent",
             "in_walk": true,
@@ -3891,14 +4159,18 @@
             "prompt_bytes": 280,
             "tool_calls": 2,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80KRVQKEBZ99Y1BWWW",
           "node": "plan",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -3923,14 +4195,18 @@
             "prompt_bytes": 4660,
             "tool_calls": 0,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM807HQF6WQYJKW2QSSR",
           "node": "spec",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -3954,14 +4230,18 @@
             "prompt_bytes": 3174,
             "tool_calls": 0,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80VAK6TB3XVXT43PPM",
           "node": "plan",
           "visit": 2,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -3986,14 +4266,18 @@
             "prompt_bytes": 5052,
             "tool_calls": 0,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80F3EYDSFX57R5FKKG",
           "node": "spec",
           "visit": 2,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -4019,14 +4303,18 @@
             "prompt_bytes": 2063,
             "tool_calls": 1,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80138JWTVPS16HTQQC",
           "node": "implement",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -4052,14 +4340,18 @@
             "prompt_bytes": 2486,
             "tool_calls": 1,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80PN6DMP7VQVM87DD8",
           "node": "implement",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -4085,14 +4377,18 @@
             "prompt_bytes": 2487,
             "tool_calls": 1,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM802WAP17VWEHP6VGGC",
           "node": "implement",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -4119,14 +4415,18 @@
             "prompt_bytes": 4827,
             "tool_calls": 1,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80AE2584KV15J9KAA4",
           "node": "review",
           "visit": 1,
           "runner": "reviewer",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -4153,14 +4453,18 @@
             "prompt_bytes": 4827,
             "tool_calls": 1,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80Y6XWVJZTAFGAZ770",
           "node": "review",
           "visit": 1,
           "runner": "reviewer-alt",
           "provider": "claude",
-          "model": "sonnet",
+          "cli": "claude",
+          "model": "claude-sonnet-5-6",
+          "model_name": "Sonnet 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -4223,7 +4527,7 @@
             "visit": 1,
             "does": "agent",
             "label": "plan",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "3 tasks, each with a proof",
             "sessions": [
@@ -4242,7 +4546,7 @@
             "visit": 1,
             "does": "agent",
             "label": "spec",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "Proofs for 3 tasks",
             "sessions": [
@@ -4355,7 +4659,7 @@
             "visit": 2,
             "does": "agent",
             "label": "plan",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "Answered your 2 notes",
             "sessions": [
@@ -4374,7 +4678,7 @@
             "visit": 2,
             "does": "agent",
             "label": "spec",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "Proofs for 3 tasks",
             "sessions": [
@@ -4424,7 +4728,7 @@
                 "state": "done",
                 "proof": "proof passes",
                 "commit": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-                "by": "builder · opus",
+                "by": "builder · Opus 5.6 · High",
                 "change": "covers your note",
                 "sessions": [
                   "01KZDTMM80138JWTVPS16HTQQC"
@@ -4439,7 +4743,7 @@
                 "state": "done",
                 "proof": "proof passes",
                 "commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-                "by": "builder · opus",
+                "by": "builder · Opus 5.6 · High",
                 "sessions": [
                   "01KZDTMM802WAP17VWEHP6VGGC"
                 ]
@@ -4453,7 +4757,7 @@
                 "state": "done",
                 "proof": "proof passes",
                 "commit": "fb7334afe2e9445cb9dc31f707241f87cc36c8e1",
-                "by": "builder · opus",
+                "by": "builder · Opus 5.6 · High",
                 "sessions": [
                   "01KZDTMM80PN6DMP7VQVM87DD8"
                 ]
@@ -4494,7 +4798,7 @@
             "visit": 1,
             "does": "agent",
             "label": "review · reviewer",
-            "by": "reviewer · opus",
+            "by": "reviewer · Opus 5.6 · High",
             "state": "done",
             "summary": "No major findings, 1 minor",
             "sessions": [
@@ -4522,7 +4826,7 @@
             "visit": 1,
             "does": "agent",
             "label": "review · reviewer-alt",
-            "by": "reviewer-alt · sonnet",
+            "by": "reviewer-alt · Sonnet 5.6 · High",
             "state": "done",
             "summary": "No findings",
             "sessions": [
@@ -5163,6 +5467,15 @@
       "route": {
         "nodes": [
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "plan",
             "kind": "agent",
             "in_walk": true,
@@ -5170,6 +5483,15 @@
             "visits": 2
           },
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "spec",
             "kind": "agent",
             "in_walk": true,
@@ -5184,6 +5506,15 @@
             "visits": 2
           },
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "implement",
             "kind": "tasks",
             "in_walk": true,
@@ -5195,6 +5526,22 @@
               "reviewer": "01KZDTMM80AE2584KV15J9KAA4",
               "reviewer-alt": "01KZDTMM80Y6XWVJZTAFGAZ770"
             },
+            "seats": [
+              {
+                "role": "reviewer",
+                "runner": "reviewer",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              },
+              {
+                "role": "reviewer-alt",
+                "runner": "reviewer-alt",
+                "cli": "claude",
+                "model": "Sonnet 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "review",
             "kind": "agent",
             "in_walk": true,
@@ -5371,14 +5718,18 @@
             "prompt_bytes": 280,
             "tool_calls": 2,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80KRVQKEBZ99Y1BWWW",
           "node": "plan",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -5403,14 +5754,18 @@
             "prompt_bytes": 4660,
             "tool_calls": 0,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM807HQF6WQYJKW2QSSR",
           "node": "spec",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -5434,14 +5789,18 @@
             "prompt_bytes": 3174,
             "tool_calls": 0,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80VAK6TB3XVXT43PPM",
           "node": "plan",
           "visit": 2,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -5466,14 +5825,18 @@
             "prompt_bytes": 5052,
             "tool_calls": 0,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80F3EYDSFX57R5FKKG",
           "node": "spec",
           "visit": 2,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -5499,14 +5862,18 @@
             "prompt_bytes": 2063,
             "tool_calls": 1,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80138JWTVPS16HTQQC",
           "node": "implement",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -5532,14 +5899,18 @@
             "prompt_bytes": 2486,
             "tool_calls": 1,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80PN6DMP7VQVM87DD8",
           "node": "implement",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -5565,14 +5936,18 @@
             "prompt_bytes": 2487,
             "tool_calls": 1,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM802WAP17VWEHP6VGGC",
           "node": "implement",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -5599,14 +5974,18 @@
             "prompt_bytes": 4827,
             "tool_calls": 1,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80AE2584KV15J9KAA4",
           "node": "review",
           "visit": 1,
           "runner": "reviewer",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -5633,14 +6012,18 @@
             "prompt_bytes": 4827,
             "tool_calls": 1,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80Y6XWVJZTAFGAZ770",
           "node": "review",
           "visit": 1,
           "runner": "reviewer-alt",
           "provider": "claude",
-          "model": "sonnet",
+          "cli": "claude",
+          "model": "claude-sonnet-5-6",
+          "model_name": "Sonnet 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -5711,7 +6094,7 @@
             "visit": 1,
             "does": "agent",
             "label": "plan",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "3 tasks, each with a proof",
             "sessions": [
@@ -5730,7 +6113,7 @@
             "visit": 1,
             "does": "agent",
             "label": "spec",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "Proofs for 3 tasks",
             "sessions": [
@@ -5843,7 +6226,7 @@
             "visit": 2,
             "does": "agent",
             "label": "plan",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "Answered your 2 notes",
             "sessions": [
@@ -5862,7 +6245,7 @@
             "visit": 2,
             "does": "agent",
             "label": "spec",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "Proofs for 3 tasks",
             "sessions": [
@@ -5912,7 +6295,7 @@
                 "state": "done",
                 "proof": "proof passes",
                 "commit": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-                "by": "builder · opus",
+                "by": "builder · Opus 5.6 · High",
                 "change": "covers your note",
                 "sessions": [
                   "01KZDTMM80138JWTVPS16HTQQC"
@@ -5927,7 +6310,7 @@
                 "state": "done",
                 "proof": "proof passes",
                 "commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-                "by": "builder · opus",
+                "by": "builder · Opus 5.6 · High",
                 "sessions": [
                   "01KZDTMM802WAP17VWEHP6VGGC"
                 ]
@@ -5941,7 +6324,7 @@
                 "state": "done",
                 "proof": "proof passes",
                 "commit": "fb7334afe2e9445cb9dc31f707241f87cc36c8e1",
-                "by": "builder · opus",
+                "by": "builder · Opus 5.6 · High",
                 "sessions": [
                   "01KZDTMM80PN6DMP7VQVM87DD8"
                 ]
@@ -5982,7 +6365,7 @@
             "visit": 1,
             "does": "agent",
             "label": "review · reviewer",
-            "by": "reviewer · opus",
+            "by": "reviewer · Opus 5.6 · High",
             "state": "done",
             "summary": "No major findings, 1 minor",
             "sessions": [
@@ -6010,7 +6393,7 @@
             "visit": 1,
             "does": "agent",
             "label": "review · reviewer-alt",
-            "by": "reviewer-alt · sonnet",
+            "by": "reviewer-alt · Sonnet 5.6 · High",
             "state": "done",
             "summary": "No findings",
             "sessions": [
@@ -6316,14 +6699,14 @@
           "visit": 2,
           "session_id": "01KZDTMM80F3EYDSFX57R5FKKG",
           "runner": "claude",
-          "model": "opus"
+          "model": "Opus 5.6"
         },
         "tasks": {
           "node": "plan",
           "visit": 2,
           "session_id": "01KZDTMM80VAK6TB3XVXT43PPM",
           "runner": "claude",
-          "model": "opus"
+          "model": "Opus 5.6"
         }
       },
       "base_criteria": [],
@@ -7229,6 +7612,15 @@
       "route": {
         "nodes": [
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "plan",
             "kind": "agent",
             "in_walk": true,
@@ -7236,6 +7628,15 @@
             "visits": 2
           },
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "spec",
             "kind": "agent",
             "in_walk": true,
@@ -7250,6 +7651,15 @@
             "visits": 2
           },
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "implement",
             "kind": "tasks",
             "in_walk": true,
@@ -7261,6 +7671,22 @@
               "reviewer": "01KZDTMM80AE2584KV15J9KAA4",
               "reviewer-alt": "01KZDTMM80Y6XWVJZTAFGAZ770"
             },
+            "seats": [
+              {
+                "role": "reviewer",
+                "runner": "reviewer",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              },
+              {
+                "role": "reviewer-alt",
+                "runner": "reviewer-alt",
+                "cli": "claude",
+                "model": "Sonnet 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "review",
             "kind": "agent",
             "in_walk": true,
@@ -7437,14 +7863,18 @@
             "prompt_bytes": 280,
             "tool_calls": 2,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80KRVQKEBZ99Y1BWWW",
           "node": "plan",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -7469,14 +7899,18 @@
             "prompt_bytes": 4660,
             "tool_calls": 0,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM807HQF6WQYJKW2QSSR",
           "node": "spec",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -7500,14 +7934,18 @@
             "prompt_bytes": 3174,
             "tool_calls": 0,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80VAK6TB3XVXT43PPM",
           "node": "plan",
           "visit": 2,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -7532,14 +7970,18 @@
             "prompt_bytes": 5052,
             "tool_calls": 0,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80F3EYDSFX57R5FKKG",
           "node": "spec",
           "visit": 2,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -7565,14 +8007,18 @@
             "prompt_bytes": 2063,
             "tool_calls": 1,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80138JWTVPS16HTQQC",
           "node": "implement",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -7598,14 +8044,18 @@
             "prompt_bytes": 2486,
             "tool_calls": 1,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80PN6DMP7VQVM87DD8",
           "node": "implement",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -7631,14 +8081,18 @@
             "prompt_bytes": 2487,
             "tool_calls": 1,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM802WAP17VWEHP6VGGC",
           "node": "implement",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -7665,14 +8119,18 @@
             "prompt_bytes": 4827,
             "tool_calls": 1,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80AE2584KV15J9KAA4",
           "node": "review",
           "visit": 1,
           "runner": "reviewer",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -7699,14 +8157,18 @@
             "prompt_bytes": 4827,
             "tool_calls": 1,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80Y6XWVJZTAFGAZ770",
           "node": "review",
           "visit": 1,
           "runner": "reviewer-alt",
           "provider": "claude",
-          "model": "sonnet",
+          "cli": "claude",
+          "model": "claude-sonnet-5-6",
+          "model_name": "Sonnet 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -7787,7 +8249,7 @@
             "visit": 1,
             "does": "agent",
             "label": "plan",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "3 tasks, each with a proof",
             "sessions": [
@@ -7806,7 +8268,7 @@
             "visit": 1,
             "does": "agent",
             "label": "spec",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "Proofs for 3 tasks",
             "sessions": [
@@ -7919,7 +8381,7 @@
             "visit": 2,
             "does": "agent",
             "label": "plan",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "Answered your 2 notes",
             "sessions": [
@@ -7938,7 +8400,7 @@
             "visit": 2,
             "does": "agent",
             "label": "spec",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "Proofs for 3 tasks",
             "sessions": [
@@ -7988,7 +8450,7 @@
                 "state": "done",
                 "proof": "proof passes",
                 "commit": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-                "by": "builder · opus",
+                "by": "builder · Opus 5.6 · High",
                 "change": "covers your note",
                 "sessions": [
                   "01KZDTMM80138JWTVPS16HTQQC"
@@ -8003,7 +8465,7 @@
                 "state": "done",
                 "proof": "proof passes",
                 "commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-                "by": "builder · opus",
+                "by": "builder · Opus 5.6 · High",
                 "sessions": [
                   "01KZDTMM802WAP17VWEHP6VGGC"
                 ]
@@ -8017,7 +8479,7 @@
                 "state": "done",
                 "proof": "proof passes",
                 "commit": "fb7334afe2e9445cb9dc31f707241f87cc36c8e1",
-                "by": "builder · opus",
+                "by": "builder · Opus 5.6 · High",
                 "sessions": [
                   "01KZDTMM80PN6DMP7VQVM87DD8"
                 ]
@@ -8058,7 +8520,7 @@
             "visit": 1,
             "does": "agent",
             "label": "review · reviewer",
-            "by": "reviewer · opus",
+            "by": "reviewer · Opus 5.6 · High",
             "state": "done",
             "summary": "No major findings, 1 minor",
             "sessions": [
@@ -8086,7 +8548,7 @@
             "visit": 1,
             "does": "agent",
             "label": "review · reviewer-alt",
-            "by": "reviewer-alt · sonnet",
+            "by": "reviewer-alt · Sonnet 5.6 · High",
             "state": "done",
             "summary": "No findings",
             "sessions": [
@@ -9024,6 +9486,15 @@
       "route": {
         "nodes": [
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "brief",
             "kind": "agent",
             "in_walk": true,
@@ -9073,14 +9544,18 @@
             "prompt_bytes": 219,
             "tool_calls": 0,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80KRVQKEBZ99Y1BWWW",
           "node": "brief",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": true,
           "backend": "external"
@@ -9134,7 +9609,7 @@
             "visit": 1,
             "does": "agent",
             "label": "brief",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "waiting",
             "summary": "",
             "sessions": [
@@ -9227,7 +9702,7 @@
           "visit": 1,
           "session_id": "01KZDTMM80KRVQKEBZ99Y1BWWW",
           "runner": "claude",
-          "model": "opus"
+          "model": "Opus 5.6"
         }
       },
       "base_criteria": [],
@@ -9281,6 +9756,15 @@
       "route": {
         "nodes": [
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "change",
             "kind": "agent",
             "in_walk": true,
@@ -9330,14 +9814,18 @@
             "prompt_bytes": 260,
             "tool_calls": 0,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM807HQF6WQYJKW2QSSR",
           "node": "change",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": true,
           "backend": "external"
@@ -9391,7 +9879,7 @@
             "visit": 1,
             "does": "agent",
             "label": "change",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "waiting",
             "summary": "",
             "sessions": [
@@ -9836,6 +10324,22 @@
               "reviewer": null,
               "reviewer-alt": null
             },
+            "seats": [
+              {
+                "role": "reviewer",
+                "runner": "reviewer",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              },
+              {
+                "role": "reviewer-alt",
+                "runner": "reviewer-alt",
+                "cli": "claude",
+                "model": "Sonnet 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "check",
             "kind": "agent",
             "in_walk": true,
@@ -9895,14 +10399,18 @@
             "prompt_bytes": 176,
             "tool_calls": 1,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80VAK6TB3XVXT43PPM",
           "node": "check",
           "visit": 1,
           "runner": "reviewer",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": true,
           "backend": "external"
@@ -9924,14 +10432,18 @@
             "prompt_bytes": 176,
             "tool_calls": 1,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80F3EYDSFX57R5FKKG",
           "node": "check",
           "visit": 1,
           "runner": "reviewer-alt",
           "provider": "claude",
-          "model": "sonnet",
+          "cli": "claude",
+          "model": "claude-sonnet-5-6",
+          "model_name": "Sonnet 5.6",
+          "effort": "high",
           "active": false,
           "parked": true,
           "backend": "external"
@@ -9985,7 +10497,7 @@
             "visit": 1,
             "does": "agent",
             "label": "check · reviewer",
-            "by": "reviewer · opus",
+            "by": "reviewer · Opus 5.6 · High",
             "state": "waiting",
             "summary": "",
             "sessions": [
@@ -10003,7 +10515,7 @@
             "visit": 1,
             "does": "agent",
             "label": "check · reviewer-alt",
-            "by": "reviewer-alt · sonnet",
+            "by": "reviewer-alt · Sonnet 5.6 · High",
             "state": "waiting",
             "summary": "",
             "sessions": [
@@ -10103,7 +10615,7 @@
           "visit": 1,
           "session_id": "01KZDTMM80VAK6TB3XVXT43PPM",
           "runner": "claude",
-          "model": "opus"
+          "model": "Opus 5.6"
         }
       },
       "base_criteria": [],
@@ -10205,6 +10717,15 @@
       "route": {
         "nodes": [
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "change",
             "kind": "agent",
             "in_walk": true,
@@ -10244,14 +10765,18 @@
             "prompt_bytes": 265,
             "tool_calls": 1,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM802WAP17VWEHP6VGGC",
           "node": "change",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -10277,7 +10802,19 @@
         }
       ],
       "delivery": [],
-      "project": "payments-api"
+      "project": "payments-api",
+      "stopped_on": {
+        "step": "change",
+        "runner": "builder",
+        "provider": "claude",
+        "model": {
+          "provider": "claude",
+          "cli": "claude",
+          "id": "claude-opus-5-6",
+          "name": "Opus 5.6",
+          "effort": "high"
+        }
+      }
     },
     "thread": {
       "run": "01KZDTMM80TMSPJRZEZEH0XNN0",
@@ -10305,7 +10842,7 @@
             "visit": 1,
             "does": "agent",
             "label": "change",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "stopped",
             "summary": "",
             "sessions": [
@@ -10590,14 +11127,18 @@
             "prompt_bytes": 119,
             "tool_calls": 0,
             "tool_errors": 0,
-            "repair_turns": 0
+            "repair_turns": 0,
+            "requested_effort": "high"
           },
           "id": "01KZDTMM80PN6DMP7VQVM87DD8",
           "node": "notes/read",
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": false,
           "parked": false,
           "backend": "external"
@@ -10667,7 +11208,7 @@
             "visit": 1,
             "does": "agent",
             "label": "notes / read",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "done",
             "summary": "I read the release notes.",
             "sessions": [
@@ -10914,6 +11455,15 @@
       "route": {
         "nodes": [
           {
+            "seats": [
+              {
+                "role": "builder",
+                "runner": "builder",
+                "cli": "claude",
+                "model": "Opus 5.6 · High",
+                "picked": false
+              }
+            ],
             "path": "fix",
             "kind": "tasks",
             "in_walk": true,
@@ -10961,7 +11511,10 @@
           "visit": 1,
           "runner": "builder",
           "provider": "claude",
-          "model": "opus",
+          "cli": "claude",
+          "model": "claude-opus-5-6",
+          "model_name": "Opus 5.6",
+          "effort": "high",
           "active": true,
           "parked": false,
           "backend": "external"
@@ -11015,7 +11568,7 @@
             "visit": 1,
             "does": "agent",
             "label": "fix",
-            "by": "builder · opus",
+            "by": "builder · Opus 5.6 · High",
             "state": "working",
             "summary": "",
             "sessions": [
@@ -11044,7 +11597,7 @@
                 ],
                 "state": "working",
                 "proof": "with a proof",
-                "by": "builder · opus",
+                "by": "builder · Opus 5.6 · High",
                 "sessions": [
                   "01KZDTMM80AE2584KV15J9KAA4"
                 ]

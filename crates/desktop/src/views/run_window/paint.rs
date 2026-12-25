@@ -11,6 +11,7 @@ use gpui::{
     ClickEvent, Context, Div, FontWeight, HighlightStyle, Hsla, Role, SharedString, Stateful,
     StyledText, Transformation,
 };
+use yunta_domain::config::KnownCli;
 use yunta_domain::document::FindingSeverity;
 use yunta_protocol::thread::StepState;
 use yunta_render::run_window::{span, LineTone, ToolRow};
@@ -20,7 +21,7 @@ use super::roll::{Frame, Row};
 use super::text::{Spot, Words};
 use super::{RunWindowView, Side};
 use crate::theme::{mono_font_family, DesktopTheme};
-use crate::views::components::Icon;
+use crate::views::components::{agent_mark, Icon};
 use crate::views::picker::focus_ring;
 use crate::views::writing_box::COLUMN_WIDTH;
 
@@ -33,6 +34,9 @@ const REQUEST_ROWS: f32 = 8.;
 
 /// The names of a list of values line up, and the longest one, `Weighted tokens`, fits.
 const NAMES_WIDTH: f32 = 118.;
+
+/// How round a card is: a little less than the box a person writes in, which stands out more.
+const CARD_CORNER: f32 = 10.;
 
 /// What an agent does between two tools.
 const WORKING: &str = "Working";
@@ -111,8 +115,12 @@ impl RunWindowView {
                 .border_l_1()
                 .border_r_1()
                 .border_color(line)
-                .when(first, |card| card.border_t_1().rounded_t(t.scaled(10.)))
-                .when(last, |card| card.border_b_1().rounded_b(t.scaled(10.)))
+                .when(first, |card| {
+                    card.border_t_1().rounded_t(t.scaled(CARD_CORNER))
+                })
+                .when(last, |card| {
+                    card.border_b_1().rounded_b(t.scaled(CARD_CORNER))
+                })
                 .pb(t.scaled(row.below))
                 .child(piece),
         };
@@ -191,7 +199,7 @@ impl RunWindowView {
                 first,
                 last,
             } => self
-                .printed(spot, words, (*first, *last), in_card, t, cx)
+                .printed(spot, words, (*first, *last), row.frame, t, cx)
                 .into_any_element(),
             Piece::Heading(words) => padded(in_card, heading(&row.key, words, t), t),
             Piece::Item { words, mono } => padded(in_card, item(&row.key, words, *mono, t), t),
@@ -199,6 +207,7 @@ impl RunWindowView {
                 let link = self.link(&row.key, label, does, 13., t, cx);
                 padded(in_card, div().flex().child(link), t)
             }
+            Piece::Model { cli, words } => padded(in_card, model(&row.key, *cli, words, t), t),
             Piece::Values(values) => padded(in_card, self.values(&row.key, values, t, cx), t),
             Piece::Buttons(buttons) => {
                 let buttons: Vec<_> = (buttons.iter().enumerate())
@@ -621,7 +630,7 @@ impl RunWindowView {
         spot: &Spot,
         words: &Words,
         (first, last): (bool, bool),
-        in_card: bool,
+        frame: Frame,
         t: &DesktopTheme,
         cx: &Context<Self>,
     ) -> Div {
@@ -632,10 +641,11 @@ impl RunWindowView {
             .when(last, |part| part.pb(t.scaled(10.)))
             .bg(t.surface_subtle())
             .map(|part| {
-                if in_card {
-                    part.when(first, |part| {
+                if matches!(frame, Frame::Card { .. }) {
+                    let part = part.when(first, |part| {
                         part.border_t_1().border_color(t.border_subtle())
-                    })
+                    });
+                    round_as_its_card(part, frame, t)
                 } else {
                     part.when(first, |part| part.rounded_t(t.scaled(8.)))
                         .when(last, |part| part.rounded_b(t.scaled(8.)))
@@ -979,6 +989,17 @@ struct Said<'a> {
     quiet: bool,
 }
 
+/// `fill`, which paints a row from side to side, as round as the card where the row starts or ends
+/// it. The framework clips to a rectangle, so square corners would show past the card's.
+fn round_as_its_card<E: Styled + FluentBuilder>(fill: E, frame: Frame, t: &DesktopTheme) -> E {
+    let Frame::Card { first, last } = frame else {
+        return fill;
+    };
+    let inside_the_line = t.scaled(CARD_CORNER) - px(1.);
+    fill.when(first, |fill| fill.rounded_t(inside_the_line))
+        .when(last, |fill| fill.rounded_b(inside_the_line))
+}
+
 /// What has no air of its own starts, inside a card, where the card's rows do.
 fn padded(in_card: bool, piece: impl IntoElement, t: &DesktopTheme) -> AnyElement {
     div()
@@ -1036,6 +1057,25 @@ fn item(key: &SharedString, words: &SharedString, mono: bool, t: &DesktopTheme) 
                     .child(words.clone()),
             ),
     )
+}
+
+fn model(key: &SharedString, cli: Option<KnownCli>, words: &SharedString, t: &DesktopTheme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(t.scaled(6.))
+        .text_size(t.scaled(13.))
+        .line_height(t.scaled(20.))
+        .text_color(t.ink_muted())
+        .child(agent_mark(cli, t, 14., t.ink_muted()))
+        .child(
+            div()
+                .id(key.clone())
+                .role(Role::Label)
+                .aria_label(words.clone())
+                .min_w_0()
+                .child(words.clone()),
+        )
 }
 
 /// What somebody wrote about the place over it.

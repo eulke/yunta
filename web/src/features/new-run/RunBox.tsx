@@ -9,23 +9,25 @@ import {
   Workflow,
 } from "lucide-react";
 import { type ComponentProps, type KeyboardEvent, type ReactNode, useRef } from "react";
+import { Picker } from "../../components/Picker";
 import { GrowingText, WritingBox } from "../../components/WritingBox";
+import { useNow } from "../../lib/useNow";
+import { ProviderMark } from "../models/ProviderMark";
 import { DecisionPicker } from "./DecisionPicker";
 import type { Draft } from "./draft";
 import { fieldId, InputField, invalidBy, typesInto, wordsId } from "./InputField";
-import { ModelPicker } from "./ModelPicker";
+import { MODELS, ModelPicker } from "./ModelPicker";
 import {
   type BoxText,
   type Field,
   type FieldView,
-  modelPickerHeading,
   PILL_NAMES,
   type Pill,
   type PillKind,
   TEXT,
 } from "./newRun";
 import { OptionPicker } from "./OptionPicker";
-import { type OpenPicker, Picker } from "./Picker";
+import type { OpenPicker } from "./openPicker";
 import { WorkflowPicker } from "./WorkflowPicker";
 
 const PILL_SIGNS = {
@@ -35,9 +37,8 @@ const PILL_SIGNS = {
   options: SlidersHorizontal,
 } as const satisfies Record<PillKind, unknown>;
 
-const PICKER_LABELS: Record<PillKind, string> = {
+const PICKER_LABELS: Record<Exclude<PillKind, "model">, string> = {
   workflow: "Choose a workflow",
-  model: "Models",
   decisions: "Decisions",
   options: "Options",
 };
@@ -52,7 +53,6 @@ export function RunBox({
   listing,
   picker,
   onPicker,
-  onWrite,
   onStart,
   onPress,
 }: {
@@ -64,8 +64,6 @@ export function RunBox({
   listing: boolean;
   picker: OpenPicker | null;
   onPicker: (picker: OpenPicker | null) => void;
-  /** Puts the person back in what they write. */
-  onWrite: () => void;
   onStart: () => void;
   /** A pointer went down on a pill or on the start. */
   onPress: () => void;
@@ -120,7 +118,6 @@ export function RunBox({
               pill={pill}
               picker={picker}
               onPicker={onPicker}
-              onWrite={onWrite}
             />
           ))}
           {pills.length === 0 && listing ? (
@@ -194,31 +191,25 @@ function PillPicker({
   pill,
   picker,
   onPicker,
-  onWrite,
 }: {
   draft: Draft;
   pill: Pill;
   picker: OpenPicker | null;
   onPicker: (picker: OpenPicker | null) => void;
-  onWrite: () => void;
 }) {
   const { model } = draft;
+  const { kind } = pill;
   if (!pill.opens) return <PillButton pill={pill} />;
-  const models = pill.kind === "model" ? model.modelPicker() : null;
-  const label = models ? modelPickerHeading(models) : PICKER_LABELS[pill.kind];
-  const backToText = () => {
-    onPicker(null);
-    onWrite();
-  };
+  if (kind === "model") return <ModelPill draft={draft} pill={pill} />;
   return (
     <Picker
-      label={label}
+      label={PICKER_LABELS[kind]}
       trigger={<PillButton pill={pill} />}
-      open={picker?.name === pill.kind && !model.isStarting()}
-      onOpenChange={(open) => onPicker(open ? { name: pill.kind } : null)}
+      open={picker?.name === kind && !model.isStarting()}
+      onOpenChange={(open) => onPicker(open ? { name: kind } : null)}
       startAt={picker?.startAt}
     >
-      {pill.kind === "workflow" ? (
+      {kind === "workflow" ? (
         <WorkflowPicker
           model={model}
           onPick={(workflow) => {
@@ -227,15 +218,39 @@ function PillPicker({
           }}
         />
       ) : null}
-      {models ? <ModelPicker draft={draft} models={models} onPicked={backToText} /> : null}
-      {pill.kind === "decisions" ? <DecisionPicker draft={draft} /> : null}
-      {pill.kind === "options" ? <OptionPicker draft={draft} /> : null}
+      {kind === "decisions" ? <DecisionPicker draft={draft} /> : null}
+      {kind === "options" ? <OptionPicker draft={draft} /> : null}
+    </Picker>
+  );
+}
+
+/** The pill of the models. The model of the run knows whether its picker is open, and on what. */
+function ModelPill({ draft, pill }: { draft: Draft; pill: Pill }) {
+  const picker = draft.model.modelPicker(useNow());
+  const act = (kind: "open" | "close" | "back") => draft.act({ kind: "models", action: { kind } });
+  const label = picker?.kind === "steps" ? MODELS : PILL_NAMES.model;
+  return (
+    <Picker
+      label={label}
+      sheetTitle={label}
+      trigger={<PillButton pill={pill} />}
+      open={picker !== null}
+      onOpenChange={(open) => act(open ? "open" : "close")}
+      onEscape={() => {
+        const goesBack = picker?.kind === "models" && picker.goesBack;
+        if (goesBack) act("back");
+        return goesBack;
+      }}
+      staysOn={(control) => control.closest(".start") !== null}
+    >
+      {picker ? <ModelPicker draft={draft} picker={picker} /> : null}
     </Picker>
   );
 }
 
 function PillButton({ pill, ...rest }: { pill: Pill } & ComponentProps<"button">) {
   const Sign = pill.state === "problem" ? TriangleAlert : PILL_SIGNS[pill.kind];
+  const marks = pill.state === "problem" ? [] : pill.marks;
   return (
     <button
       type="button"
@@ -243,9 +258,12 @@ function PillButton({ pill, ...rest }: { pill: Pill } & ComponentProps<"button">
       className="pill"
       data-pill={pill.state}
       disabled={!pill.opens}
-      aria-label={`${PILL_NAMES[pill.kind]}: ${pill.label}`}
+      aria-label={pill.spoken}
     >
-      <Sign aria-hidden />
+      {marks.length === 0 ? <Sign aria-hidden /> : null}
+      {marks.map((cli) => (
+        <ProviderMark key={cli} cli={cli} />
+      ))}
       <span>{pill.label}</span>
       {pill.opens ? <ChevronDown aria-hidden /> : null}
     </button>

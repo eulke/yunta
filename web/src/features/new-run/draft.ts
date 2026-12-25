@@ -104,13 +104,25 @@ export class Draft {
 
   private react({ send, focus }: Reaction): void {
     this.focus = focus ?? this.focus;
-    if (send) this.send(send);
+    for (const call of send) this.send(call);
     this.changed();
   }
 
   private send(call: Call): void {
     if (call.kind === "start") {
       void this.start(call.params);
+      return;
+    }
+    if (call.kind === "list_models") {
+      const { refresh } = call;
+      yuntaClient.call("provider.models", { refresh }).then(
+        (lists) => this.land(() => this.react(this.model.modelsListed(refresh, lists))),
+        () =>
+          this.land(() => {
+            this.model.modelsUnlisted(refresh);
+            this.changed();
+          }),
+      );
       return;
     }
     const { question, params } = call;

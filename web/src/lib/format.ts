@@ -24,6 +24,11 @@ export function decodeUlidTimestampMs(id: string): number | null {
   return Number.isFinite(ts) && ts > 0 ? ts : null;
 }
 
+/** `text` with a capital first. */
+export function capital(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
 /**
  * The words an option reads as, in sentence case as the thread says the one that was taken: the
  * engine's `label` when the view carries one, else its id (`changes_requested` reads
@@ -31,10 +36,10 @@ export function decodeUlidTimestampMs(id: string): number | null {
  */
 export function formatOptionLabel(entry: Pick<DecisionMenuEntry, "option" | "label">): string {
   const words = entry.label || entry.option.replaceAll(/[_-]+/g, " ").trim() || entry.option;
-  return words.charAt(0).toUpperCase() + words.slice(1);
+  return capital(words);
 }
 
-/** One runner a `rebind` would apply: `runners.builder  claude / opus -> codex / gpt-5.3-codex`. */
+/** One runner a `rebind` would apply: `runners.builder  Latest Opus on Claude Code -> GPT 6.2 Sol on Codex`. */
 export function formatRunnerChange(change: RunnerChangeView): string {
   return `runners.${change.runner}  ${change.from ?? "(not in this run)"} -> ${change.to}`;
 }

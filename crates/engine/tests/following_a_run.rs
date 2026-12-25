@@ -264,6 +264,7 @@ impl Shop {
             option: OptionId::parse("ok").unwrap(),
             text: None,
             notes: Vec::new(),
+            model: None,
             answers: Default::default(),
             delegated_actor: None,
             expected_revision: Some(run.revision),

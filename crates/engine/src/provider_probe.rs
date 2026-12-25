@@ -1240,6 +1240,7 @@ fn ended_before_the_turn(end: &SessionEnd) -> String {
             SessionFailureCause::Limit { message, .. }
             | SessionFailureCause::QuotaExhausted { message }
             | SessionFailureCause::RefusedAuthentication { message }
+            | SessionFailureCause::RefusedModel { message }
             | SessionFailureCause::ProtocolError { message },
         ) => message.clone(),
         SessionEnd::Failed(SessionFailureCause::Died {

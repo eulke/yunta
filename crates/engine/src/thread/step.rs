@@ -38,7 +38,7 @@ pub(super) enum End {
     Cut,
 }
 
-/// Who does a step: `builder · opus`.
+/// Who does a step: `builder · Opus 5.6 · High`.
 #[derive(Debug, Clone)]
 pub(super) struct Agent {
     pub(super) runner: String,

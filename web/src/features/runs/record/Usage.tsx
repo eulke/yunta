@@ -5,6 +5,7 @@ import type { RunView, SessionAccounting, SessionView } from "../../../protocol/
 import { useMaintenanceState, usePolicyStatus } from "../../../protocol/queries";
 import { formatUsdFromCents } from "../../health/healthData";
 import { baselineCents } from "../../health/healthHistory";
+import { ModelInUse, sessionInUse } from "../../models/ModelInUse";
 
 interface Measured {
   readonly session: SessionView;
@@ -120,7 +121,7 @@ function BySession({ measured, head }: { measured: readonly Measured[]; head: st
           <tbody>
             {measured.map((one) => {
               const { session, counts } = one;
-              const { reviewed_commit: reviewed, requested_effort: effort } = counts;
+              const { reviewed_commit: reviewed } = counts;
               return (
                 <tr key={session.id}>
                   <th title={session.id}>
@@ -129,8 +130,7 @@ function BySession({ measured, head }: { measured: readonly Measured[]; head: st
                     {counts.uncertain ? " · uncertain" : ""}
                   </th>
                   <td>
-                    {session.model}
-                    {effort ? ` · ${effort}` : ""}
+                    <ModelInUse of={sessionInUse(session)} />
                   </td>
                   {COUNTS.map(([name, count]) => (
                     <td key={name}>{count(one)?.toLocaleString() ?? "—"}</td>

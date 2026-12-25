@@ -1,13 +1,20 @@
 //! Ratatui view renderers for every screen in the native Yunta TUI cockpit.
 
 mod migrations;
+mod model_picker;
 mod new_run;
 mod palette;
+mod popup;
 mod rail;
 mod run;
+mod runners;
 mod runs;
 mod secondary;
 mod settings;
+// The script comes from a crate that builds on Unix alone.
+#[cfg(unix)]
+#[cfg(test)]
+mod tests;
 mod text_box;
 
 use ratatui::backend::TestBackend;
@@ -138,7 +145,10 @@ pub fn buffer_to_plain_lines(buf: &Buffer) -> Vec<String> {
         while x < end_x {
             let sym = buf.cell((x, y)).map_or(" ", ratatui::buffer::Cell::symbol);
             line.push_str(sym);
-            let step = u16::try_from(display_width(sym).max(1)).unwrap_or(1);
+            let step = match sym.len() {
+                1 => 1,
+                _ => u16::try_from(display_width(sym).max(1)).unwrap_or(1),
+            };
             x = x.saturating_add(step);
         }
         rows.push(line);
@@ -262,7 +272,7 @@ pub(crate) fn render_cockpit_header(
     } else if let Some(stale) = &app.connection.stale_notice {
         stale.clone()
     } else if let Some(notice) = &app.notice {
-        notice.clone()
+        theme.words(notice)
     } else if let Some(daemon) = &app.daemon_status {
         format!(
             "{} {} {} live {} waiting",
@@ -382,6 +392,8 @@ pub(crate) fn render_key_bar(
         ));
         spans.push(Span::styled(format!(" {words}"), theme.subtle()));
     }
+    // An open list has its keys over the ones of the screen under it.
+    spans.push(Span::raw(" ".repeat(room)));
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(theme.subtle()),
         area,

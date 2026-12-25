@@ -1,6 +1,6 @@
 //! Antigravity ACP configuration and confinement profile.
 
-use crate::{CliProfile, Discovery, PersonalSwitch, ProviderKind, SkillDelivery};
+use crate::{CliProfile, PersonalSwitch, ProviderKind, SkillDelivery};
 
 const ID: &str = "antigravity";
 
@@ -11,10 +11,12 @@ pub(super) const PROFILE: CliProfile = CliProfile {
     args: &["acp"],
     kind: ProviderKind::Acp,
     minimum_version: (1, 0, 0),
+    model_prefix: "",
+    takes_families: false,
     efforts: &["low", "medium", "high", "xhigh"],
-    discovery: Discovery::Observed,
-    supports_auto: true,
     hosts: &["daily-cloudcode-pa.googleapis.com", "oauth2.googleapis.com", "cloudcode-pa.googleapis.com"],
+    // `agy models` ends without a list when it cannot check the account there.
+    list_hosts: &["www.googleapis.com"],
     state: &[".config/antigravity", ".cache/antigravity", ".antigravity", ".gemini/antigravity", ".gemini/antigravity-cli"],
     replaceable: &[],
     readable: &[".config/antigravity", ".gemini", ".antigravity"],

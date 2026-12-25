@@ -12,7 +12,7 @@ use yunta_protocol::views::{
     ConfigDriftView, DecisionMenuEntry, DecisionView, FindingView, NoteState,
 };
 
-use super::writing::{inner, place_label, AmountField, Button, Press, Quoted};
+use super::writing::{inner, place_label, AmountField, Button, Press, Quoted, READING_OPTIONS};
 use super::*;
 use crate::plan::runner_change_line;
 
@@ -425,7 +425,7 @@ impl RunWindow {
         if self.confirmation_waits_for(ticket) {
             self.desk(&decision).view = Some(view.clone());
             self.confirmation_read(view, now);
-            return self.mark_what_the_box_shows();
+            return self.the_box_shows();
         }
         let desk = self.desk(&decision);
         if desk.asked != Some(ticket) {
@@ -436,7 +436,7 @@ impl RunWindow {
         desk.unread = None;
         desk.view = Some(view);
         self.the_offer_may_have_changed(&decision);
-        let mut reaction = self.mark_what_the_box_shows();
+        let mut reaction = self.the_box_shows();
         if next {
             // `done` left the next read in flight.
             self.desk(&decision).reading = Reading::Idle;
@@ -507,7 +507,7 @@ impl RunWindow {
         if let Some(view) = &desk.view {
             lines.extend(desk.answered_lines());
             lines.extend(match view.kind {
-                DecisionKind::Failure => offered_drift(view),
+                DecisionKind::Failure => view.config_drift.iter().flat_map(drift_lines).collect(),
                 DecisionKind::Scope | DecisionKind::Contest => budget_risk(view, run),
                 _ => Vec::new(),
             });
@@ -517,7 +517,7 @@ impl RunWindow {
                 error.fix
             )));
         } else {
-            lines.push(TonedLine::plain("Reading what it offers…"));
+            lines.push(TonedLine::plain(READING_OPTIONS));
         }
         if let Some((
             ..,
@@ -542,11 +542,11 @@ impl RunWindow {
             return Vec::new();
         };
         let main = main_option(&view.menu, written).filter(|_| !asks);
-        let options = view.menu.iter().map(|entry| {
+        let options = view.menu.iter().flat_map(|entry| {
             let words = option_words(&entry.option, entry.label.as_deref());
             let carries = written && entry.to_node.is_some();
             let to = entry.to_node.as_ref().or_else(|| entry.next_nodes.first());
-            Button {
+            let option = Button {
                 press: Press::Option(entry.option.clone()),
                 label: if carries {
                     format!("{words} with this note")
@@ -560,7 +560,15 @@ impl RunWindow {
                     let reason = entry.not_offered_reason.clone();
                     reason.unwrap_or_else(|| "It is not available.".to_string())
                 }),
+                model: None,
+            };
+            if entry.option.as_str() != RETRY {
+                return vec![option];
             }
+            // What goes forward comes first among the options.
+            let mut ways_on = self.ways_on(option);
+            ways_on.reverse();
+            ways_on
         });
         options.collect()
     }
@@ -923,14 +931,6 @@ pub(super) fn open_major_findings(view: &DecisionView) -> impl Iterator<Item = &
     use yunta_domain::document::FindingSeverity::{Blocking, Major};
     let open = view.findings.iter().filter(|finding| !finding.settled);
     open.filter(|finding| matches!(finding.severity, Major | Blocking))
-}
-
-/// What the configuration says that the run does not have, for a failure that can take it.
-fn offered_drift(view: &DecisionView) -> Vec<TonedLine> {
-    let mut menu = view.menu.iter();
-    let offered = menu.any(|entry| entry.option.as_str() == "rebind");
-    let drift = view.config_drift.iter().filter(|_| offered);
-    drift.flat_map(drift_lines).collect()
 }
 
 /// What the configuration says that differs from what the run froze, in the engine's words.

@@ -1,0 +1,398 @@
+// Runs every case of the model picker's script on the bare models, through what a screen reads and
+// calls and nothing else, so a rule that fails here is the model's and not a screen's.
+//
+// A person step first finds what it takes in what the picker offers, the way a person finds it on
+// a screen, and a case no person could take fails.
+//
+// Reached by: `crates/testkit/data/model_picker_script.json`, `crates/protocol/src/views.rs`.
+
+import { describe, expect, it } from "vitest";
+import type { ConfigEdit, ModelRefresh } from "../../protocol/generated";
+import { modelWords } from "./model";
+import type { Dock, Section } from "./modelPicker";
+import { NextModel } from "./nextModel";
+import {
+  actionOf,
+  bare,
+  changedLists,
+  editedRunners,
+  formOf,
+  type ListChange,
+  type PersonStep,
+  PICKER_SCRIPT,
+  type PickerCase,
+  pickedRows,
+  runSteps,
+  type SettingsPlace,
+  type Step,
+  type StoppedRunPlace,
+  shownDock,
+  shownSection,
+  statusesOf,
+} from "./pickerScript";
+import {
+  type FallbackRow,
+  NEW_RUNNER,
+  RULE_TABS,
+  type RuleTab,
+  RunnerSettings,
+  type RunnersAction,
+  runnerNamed,
+  sameRunner,
+} from "./runnerSettings";
+
+const { now, lists, cases } = PICKER_SCRIPT;
+
+type Asks = NextModel | RunnerSettings;
+
+/** A place, with what it asked the daemon as a screen keeps it. */
+abstract class Screen<M extends Asks> {
+  /** The `provider.models` no `models_asked` step took yet, oldest first. */
+  private readonly asked: ModelRefresh[] = [];
+  /** The newest one, until it is answered. */
+  private listing: ModelRefresh | null = null;
+
+  constructor(
+    protected readonly model: M,
+    private readonly scriptCase: PickerCase,
+  ) {}
+
+  async run() {
+    this.ask(this.model.shown());
+    await runSteps(this.scriptCase.steps, (step) => this.take(step));
+    expect([this.asked, this.listing], "provider.models no step took").toEqual([[], null]);
+    this.finish();
+  }
+
+  protected ask(refresh: ModelRefresh | null) {
+    if (refresh === null) {
+      return;
+    }
+    this.listing = refresh;
+    if (this.scriptCase.lists?.by_step) {
+      this.asked.push(refresh);
+    } else {
+      this.list();
+    }
+  }
+
+  private list(changes?: Record<string, ListChange>) {
+    const { listing } = this;
+    if (listing === null) {
+      throw new Error("no provider.models to answer");
+    }
+    this.listing = null;
+    const answer = changedLists(lists, now, this.scriptCase.lists?.changes, changes);
+    this.ask(this.model.modelsListed(listing, answer));
+  }
+
+  private take(step: Step) {
+    if (step.step === "models_listed") {
+      this.list(step.changes);
+    } else if (step.step === "models_asked") {
+      expect(this.asked.shift()).toBe(step.refresh);
+    } else {
+      this.step(step);
+    }
+  }
+
+  protected abstract step(step: Step): void;
+  protected finish(): void {}
+}
+
+/** Checks what `step` states of an open picker. False when it is not about one. */
+function shows<P>(
+  step: Step,
+  {
+    sections,
+    noMatch,
+    dock,
+  }: { sections: ReadonlyArray<Section<P>>; noMatch: string | null; dock: Dock },
+): boolean {
+  switch (step.step) {
+    case "models_show": {
+      const { step: _step, ...stated } = step;
+      const shown = { sections: sections.map(shownSection), no_match: noMatch };
+      expect(bare(shown)).toEqual(bare(stated));
+      return true;
+    }
+    case "picked_model_is":
+      expect(pickedRows(sections)).toEqual([{ provider: step.provider, model: step.model }]);
+      return true;
+    case "dock_shows": {
+      const { step: _step, ...stated } = step;
+      expect(shownDock(dock)).toEqual(bare(stated));
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+class StoppedRun extends Screen<NextModel> {
+  constructor(place: StoppedRunPlace, scriptCase: PickerCase) {
+    super(new NextModel(place.stopped_on), scriptCase);
+    this.model.providersRead(statusesOf(place.stops));
+  }
+
+  private picker() {
+    const view = this.model.view(now);
+    if (!view) {
+      throw new Error("the picker is closed");
+    }
+    return view;
+  }
+
+  protected step(step: Step) {
+    switch (step.step) {
+      case "open_models":
+        return this.ask(this.model.open());
+      case "close_models":
+        return this.model.close();
+      case "models_open":
+        return expect(this.model.isOpen()).toBe(step.open);
+      case "goes_on_with": {
+        const choice = this.model.goesOnWith();
+        const shown = choice && {
+          provider: this.model.providerName(choice),
+          model: modelWords(choice),
+        };
+        return expect(bare(shown ?? {})).toEqual(
+          bare({ provider: step.provider, model: step.model }),
+        );
+      }
+      case "pick_sent":
+        return expect(this.model.pick()).toEqual(step.pick ?? null);
+      case "models_footer_says": {
+        const { scope, checked } = this.picker().footer;
+        return expect({ scope, checked }).toEqual({ scope: step.scope, checked: step.checked });
+      }
+      default: {
+        const view = this.picker();
+        if (shows(step, view)) {
+          return;
+        }
+        this.ask(this.model.act(actionOf(step as PersonStep, view.sections, view.dock)));
+        if (step.step === "enter_in_search") {
+          this.model.close();
+        }
+      }
+    }
+  }
+}
+
+/** The runners of a layer, with its draft as a screen keeps it. */
+class Settings extends Screen<RunnerSettings> {
+  private written: Record<string, unknown>;
+  /** The edits no `edits_made` step took yet, oldest first. */
+  private edits: ConfigEdit[] = [];
+
+  constructor(
+    private readonly place: SettingsPlace,
+    scriptCase: PickerCase,
+    /** Whether the daemon answers each edit with the form of the draft. */
+    private readonly answers: boolean,
+  ) {
+    super(new RunnerSettings(place.project ?? null), scriptCase);
+    this.written = place.runners ?? {};
+    this.model.formRead(formOf(place, this.written));
+    this.model.providersRead(statusesOf(place.stops));
+  }
+
+  private act(action: RunnersAction) {
+    const { edits, ask } = this.model.act(action);
+    if (edits.length > 0) {
+      this.edits.push(...edits);
+      this.written = editedRunners(this.written, edits);
+      if (this.answers) {
+        this.model.formRead(formOf(this.place, this.written));
+      }
+    }
+    this.ask(ask);
+  }
+
+  private rule() {
+    const view = this.model.openView(now);
+    if (view?.kind !== "rule") {
+      throw new Error("no rule is open");
+    }
+    return view;
+  }
+
+  private fallbacks() {
+    const view = this.model.openView(now);
+    if (view?.kind !== "fallbacks") {
+      throw new Error("no list of fallbacks is open");
+    }
+    return view;
+  }
+
+  private row(name: string) {
+    const row = this.model.runners().find((each) => sameRunner(each.runner, runnerNamed(name)));
+    if (!row) {
+      throw new Error(`the table has no ${name}`);
+    }
+    return row;
+  }
+
+  private placeOf(name: string): number {
+    const at = this.fallbacks().entries.findIndex((entry) => entry.name === name);
+    expect(at, "the list has the entry").toBeGreaterThanOrEqual(0);
+    return at;
+  }
+
+  private isAdding(): boolean {
+    return this.model.runners().some(({ runner }) => runner.kind === "new");
+  }
+
+  protected step(step: Step) {
+    switch (step.step) {
+      case "open_models":
+        if (step.runner === undefined) {
+          expect(this.isAdding(), "a runner is being added").toBe(true);
+          return this.act({ kind: "open_model", runner: NEW_RUNNER });
+        }
+        return this.act({ kind: "open_model", runner: this.row(step.runner).runner });
+      case "close_models":
+        this.rule();
+        return this.act({ kind: "close" });
+      case "show_tab": {
+        const tabs = Object.keys(RULE_TABS) as RuleTab[];
+        const tab = tabs.find((each) => RULE_TABS[each] === step.tab);
+        if (!tab) {
+          throw new Error("no such tab");
+        }
+        return this.act({ kind: "show_tab", tab });
+      }
+      case "follow_latest":
+        expect(this.rule().followLatest, "it is offered").not.toBeNull();
+        return this.act({ kind: "follow_latest" });
+      case "open_fallbacks":
+        return this.act({ kind: "open_fallbacks", runner: this.row(step.runner).name });
+      case "close_fallbacks":
+        this.fallbacks();
+        return this.act({ kind: "close" });
+      case "add_fallback":
+        expect(this.fallbacks().others.map(({ name }) => name)).toContain(step.runner);
+        return this.act({ kind: "add_fallback", runner: step.runner });
+      case "move_fallback_up":
+      case "move_fallback_down":
+      case "remove_fallback":
+        return this.act({ kind: step.step, at: this.placeOf(step.runner) });
+      case "remove_runner":
+        expect(this.row(step.runner).inherited, "another layer writes it").toBe(false);
+        return this.act({ kind: "remove_runner", runner: step.runner });
+      case "name_runner":
+        expect(this.isAdding(), "a runner is being added").toBe(true);
+        return this.act({ kind: "name_runner", name: step.name });
+      case "add_runner":
+      case "create_runner":
+      case "cancel_runner":
+        return this.act({ kind: step.step });
+      case "models_open":
+        return expect(this.model.openView(now)?.kind === "rule").toBe(step.open);
+      case "lead_says":
+        return expect(this.model.lead()).toBe(step.words);
+      case "runners_show":
+        return expect(this.model.runners().map(shownRunner)).toEqual(step.runners.map(bare));
+      case "runner_shows": {
+        const { step: _step, ...stated } = step;
+        const row = this.model.runners().find(({ name }) => name === stated.name);
+        return expect(row && shownRunner(row)).toEqual(bare(stated));
+      }
+      case "rule_shows": {
+        const { step: _step, ...stated } = step;
+        const { title, tab, yaml, followLatest } = this.rule();
+        const shown = {
+          title,
+          tab: RULE_TABS[tab],
+          yaml: yaml.map(([key, value]) => `${key}: ${value}`).join(" "),
+          follow_latest: followLatest,
+        };
+        return expect(bare(shown)).toEqual(bare(stated));
+      }
+      case "checked_says":
+        return expect(this.rule().checked).toBe(step.words);
+      case "fallbacks_show": {
+        const { step: _step, ...stated } = step;
+        const { title, entries, empty, add, others } = this.fallbacks();
+        const shown = {
+          title,
+          entries: entries.map(shownFallback),
+          empty,
+          add,
+          others: others.map(shownFallback),
+        };
+        return expect(bare(shown)).toEqual(bare(stated));
+      }
+      case "can_save":
+        return expect(this.model.canSave()).toBe(step.can);
+      case "edits_made": {
+        const { edits } = this;
+        this.edits = [];
+        return expect(edits).toEqual(step.edits);
+      }
+      default: {
+        const rule = this.rule();
+        if (shows(step, rule)) {
+          return;
+        }
+        this.act({
+          kind: "picker",
+          action: actionOf(step as PersonStep, rule.sections, rule.dock),
+        });
+        if (step.step === "enter_in_search") {
+          this.act({ kind: "close" });
+        }
+      }
+    }
+  }
+
+  protected override finish() {
+    expect(this.edits, "edits no step took").toEqual([]);
+  }
+}
+
+function shownRunner(row: ReturnType<RunnerSettings["runners"]>[number]) {
+  const { name, model, fallbacks, inherited, namedBy, problem } = row;
+  const state = model?.state;
+  return bare({
+    name,
+    model: model?.label,
+    provider: model?.provider,
+    today: state?.kind === "today" && state.words,
+    newer: state?.kind === "newer_is_out" && state.words,
+    fallbacks,
+    inherited,
+    named_by: namedBy,
+    problem,
+  });
+}
+
+function shownFallback({ name, model, problem }: FallbackRow) {
+  return { name, model: model?.label, problem };
+}
+
+describe("the model a stopped run goes on with runs the script", () => {
+  it.each(
+    cases.flatMap((scriptCase) =>
+      "stopped_run" in scriptCase.place
+        ? [[scriptCase.name, scriptCase, scriptCase.place.stopped_run] as const]
+        : [],
+    ),
+  )("%s", (_name, scriptCase, place) => new StoppedRun(place, scriptCase).run());
+});
+
+// What a person sees is the same before and after the daemon answers with the form of their draft.
+describe.each([
+  ["before", false],
+  ["after", true],
+])("the runners of Settings run the script %s the form of the draft comes", (_when, answers) => {
+  it.each(
+    cases.flatMap((scriptCase) =>
+      "settings" in scriptCase.place
+        ? [[scriptCase.name, scriptCase, scriptCase.place.settings] as const]
+        : [],
+    ),
+  )("%s", (_name, scriptCase, place) => new Settings(place, scriptCase, answers).run());
+});

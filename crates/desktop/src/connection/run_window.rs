@@ -24,10 +24,10 @@ use yunta_domain::id::{RunId, Timestamp};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AckResult, DecisionGetParams, DecisionMarkOpenedParams, DecisionResolveResult,
-    DecisionSubmission, Method, RunChangesParams, RunDeleteResult, RunEventsParams, RunGrantResult,
-    RunIdParams, RunPlanParams, SideChatGetParams,
+    DecisionSubmission, Method, ProviderModelsParams, RunChangesParams, RunDeleteResult,
+    RunEventsParams, RunGrantResult, RunIdParams, RunPlanParams, SideChatGetParams,
 };
-use yunta_protocol::views::{RunView, VoiceMessage};
+use yunta_protocol::views::{ProviderModelsView, ProviderStatusView, RunView, VoiceMessage};
 use yunta_render::new_run;
 use yunta_render::run_window::{Action, Call, Focus, Opens, Reaction, RunWindow};
 
@@ -357,12 +357,6 @@ impl DaemonConnection {
             return;
         }
         match opens {
-            Opens::RunnerPicker => self.store.update(cx, |s, cx| {
-                if let Some(screen) = s.run_screen_at(place) {
-                    screen.picks_runner = true;
-                }
-                cx.notify();
-            }),
             Opens::Run(next) => {
                 self.store.update(cx, |s, cx| {
                     s.show_run_after(&place.run, &next);
@@ -579,6 +573,30 @@ impl DaemonConnection {
                         conn.tell_run(place, cx, |window, _| window.started(&run.id));
                     }
                     Err(error) => conn.tell_run(place, cx, |window, _| window.refused(error)),
+                },
+            ),
+            Call::ReadModels(refresh) => self.ask_for_run(
+                place,
+                Method::ProviderModels,
+                ProviderModelsParams { refresh },
+                cx,
+                move |conn, place, answer: Result<Vec<ProviderModelsView>, _>, cx| {
+                    conn.tell_run(place, cx, |window, _| match answer {
+                        Ok(lists) => window.models_read(refresh, &lists),
+                        Err(_) => window.models_unread(refresh),
+                    });
+                },
+            ),
+            Call::ReadProviders => self.ask_for_run(
+                place,
+                Method::ProviderStatus,
+                json!({}),
+                cx,
+                |conn, place, answer: Result<Vec<ProviderStatusView>, _>, cx| {
+                    // Without an answer nobody knows what stops a provider, and none is held back.
+                    if let Ok(providers) = answer {
+                        conn.tell_run(place, cx, |window, _| window.providers_read(&providers));
+                    }
                 },
             ),
             Call::ReadChat(params) => self.read_side_chat(place, params, cx),

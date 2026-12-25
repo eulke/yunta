@@ -12,6 +12,12 @@
 //!   it. A list stays open when the screen leaves it open, and `Esc` closes it before the next
 //!   step that needs what is under it.
 //! - `leave_field` presses `Tab`, or `Esc` in the text of an option, which goes back to the list.
+//! - The arrows pick each model they pass, so `pick_model` goes the short way from the one picked,
+//!   and `fold_older` comes back to it from the fold.
+//! - A list covers every other place, so a step that leaves the models closes them first. That
+//!   asks again, with what the step asks next still to come, and the case states the last one.
+//! - No mark of a CLI and no screen reader: of `model_pill_shows` the grid has the words and the
+//!   state.
 //! - While a `run.start` is in flight a person step presses the same keys and asserts nothing of
 //!   their effect: the screen takes none, so the presses that look for a place end.
 //! - `text_reads_as` reads the label over the text. The text a workflow asks for has none: it is
@@ -19,28 +25,36 @@
 //! - `pills_show` reads the words and the state of each pill from the grid. A pill does not paint
 //!   what kind it is, so its name is the model's, in the same order.
 //! - `start_says` reads the key bar: `Start run` is a key that starts, `Starting…` its mode.
+//! - On the smallest terminal a part of the screen scrolls, so what a case looks at is read from a
+//!   grid as wide and tall enough for all of it, and every key is pressed on the small one.
 
-use std::collections::VecDeque;
-use std::fmt::Debug;
+use std::collections::{BTreeMap, VecDeque};
+use std::ops::Range;
 
-use ratatui::backend::TestBackend;
-use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Position;
-use ratatui::Terminal;
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers};
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::RunId;
-use yunta_protocol::methods::{PreflightMode, RunPreflightParams, RunRequest, RunStartParams};
+use yunta_protocol::error::ProtocolError;
+use yunta_protocol::methods::{
+    ModelRefresh, PreflightMode, RunPreflightParams, RunRequest, RunStartParams,
+};
 use yunta_protocol::views::{ProjectView, RunView};
 use yunta_render::new_run::{ListedProject, PillKind, Question};
+use yunta_testkit::model_picker::{CaseLists, ListChange};
 use yunta_testkit::new_run::{
-    NewRunScript, ScriptCase, ShownPill, ShownPillState, ShownRun, Step, Verdict, REQUEST_FIELD,
+    NewRunScript, ScriptCase, ShownModels, ShownPill, ShownPillState, ShownRun, ShownStepModels,
+    ShownStepRow, Step, Verdict, REQUEST_FIELD,
 };
 
 use super::*;
 use crate::intent::{Effect, NewRunId, News};
 use crate::state::{seeded_app, ScreenId};
-use crate::views::{buffer_to_plain_lines, render_frame};
+use crate::views::buffer_to_plain_lines;
+use crate::views::tests::painted::{
+    dock_in_text, in_text, read_footer, same, Grid, Ink, Outcome, PaintedPicker, PaintedPopup,
+    PressesPicker, Watched, MOST_KEYS,
+};
 
 mod screen;
 
@@ -50,8 +64,8 @@ const WIDE: (u16, u16) = (99, 60);
 /// The smallest terminal the screen paints on.
 const SMALL: (u16, u16) = (60, 24);
 
-/// The most keys a step presses to reach a place, more than any screen or list of the script has.
-const MOST_KEYS: usize = 40;
+/// The rows of a grid where nothing of the script scrolls.
+const TALL: u16 = 120;
 
 /// The project the terminal is opened in, which the script knows nothing of.
 const OPENED_PROJECT: &str = "storefront";
@@ -64,7 +78,15 @@ const OPENED_PROJECT: &str = "storefront";
 fn the_screen_runs_the_whole_script() {
     let script = NewRunScript::load().expect("the New run script parses");
     let theme = TuiTheme::plain_unicode();
-    run_cases(&script, &script.cases, WIDE, &theme);
+    run_cases(&script, &script.cases, WIDE, WIDE, &theme);
+}
+
+/// Reached by: `crates/render/src/new_run.rs`, `crates/protocol/src/views.rs`, `crates/testkit/data/new_run_script.json`, `crates/testkit/src/new_run.rs`
+#[test]
+fn the_smallest_terminal_runs_the_whole_script() {
+    let script = NewRunScript::load().expect("the New run script parses");
+    let theme = TuiTheme::plain_unicode();
+    run_cases(&script, &script.cases, SMALL, (SMALL.0, TALL), &theme);
 }
 
 /// The first case looks at every part of the screen, the second at a notice with its ways out and
@@ -88,16 +110,22 @@ fn a_small_plain_terminal_shows_as_much() {
     })
     .collect();
     for theme in [TuiTheme::plain_unicode(), TuiTheme::plain_ascii()] {
-        run_cases(&script, &cases, SMALL, &theme);
+        run_cases(&script, &cases, SMALL, SMALL, &theme);
     }
 }
 
-fn run_cases(script: &NewRunScript, cases: &[ScriptCase], size: (u16, u16), theme: &TuiTheme) {
+fn run_cases(
+    script: &NewRunScript,
+    cases: &[ScriptCase],
+    size: (u16, u16),
+    whole: (u16, u16),
+    theme: &TuiTheme,
+) {
     // A screen of its own for each case, so they run at once.
     let failed: Vec<String> = std::thread::scope(|scope| {
         let running: Vec<_> = cases
             .iter()
-            .map(|case| scope.spawn(move || (&case.name, run(script, case, size, theme))))
+            .map(|case| scope.spawn(move || (&case.name, run(script, case, size, whole, theme))))
             .collect();
         let ended = running.into_iter().filter_map(|one| {
             let (name, ended) = one.join().expect("a case ends");
@@ -114,11 +142,15 @@ fn run_cases(script: &NewRunScript, cases: &[ScriptCase], size: (u16, u16), them
     );
 }
 
-/// What keeps a step from holding.
-type Outcome = Result<(), String>;
-
-fn run(script: &NewRunScript, case: &ScriptCase, size: (u16, u16), theme: &TuiTheme) -> Outcome {
-    let mut driver = Driver::new(script, size, theme)?;
+fn run(
+    script: &NewRunScript,
+    case: &ScriptCase,
+    size: (u16, u16),
+    whole: (u16, u16),
+    theme: &TuiTheme,
+) -> Outcome {
+    let mut driver = Driver::on_lists(script, &case.lists, size, theme)?;
+    driver.whole = whole;
     for (at, step) in case.steps.iter().enumerate() {
         driver.take(step).map_err(|why| {
             let grid = driver.paint().rows.join("\n");
@@ -130,14 +162,6 @@ fn run(script: &NewRunScript, case: &ScriptCase, size: (u16, u16), theme: &TuiTh
         .map_err(|why| format!("at the end: {why}"))
 }
 
-fn same<T: PartialEq + Debug>(seen: &T, stated: &T) -> Outcome {
-    if seen == stated {
-        Ok(())
-    } else {
-        Err(format!("the screen has {seen:?}"))
-    }
-}
-
 /// A request the screen sent, as the daemon receives it.
 #[derive(Debug, PartialEq)]
 enum Request {
@@ -147,14 +171,23 @@ enum Request {
 
 struct Driver<'a> {
     script: &'a NewRunScript,
+    lists: CaseLists,
     size: (u16, u16),
+    /// The grid that shows all of the screen at once.
+    whole: (u16, u16),
     theme: &'a TuiTheme,
-    app: TuiApp,
+    app: Watched<Painted>,
     /// Not yet taken by a `*_sent` step, oldest first.
     sent: VecDeque<Request>,
     /// Every `run.preflight`, oldest first.
     asked: Vec<(NewRunId, Question, RunRequest)>,
+    /// The `provider.models` no `models_asked` step took yet, oldest first.
+    models_asked: VecDeque<ModelRefresh>,
+    /// The newest `provider.models`, until it is answered.
+    listing: Option<ModelRefresh>,
     starting: Option<(NewRunId, RunRequest)>,
+    /// Whether the case wrote in a text and stated no question since.
+    wrote: bool,
 }
 
 impl<'a> Driver<'a> {
@@ -163,18 +196,33 @@ impl<'a> Driver<'a> {
         size: (u16, u16),
         theme: &'a TuiTheme,
     ) -> Result<Self, String> {
+        Self::on_lists(script, &CaseLists::default(), size, theme)
+    }
+
+    fn on_lists(
+        script: &'a NewRunScript,
+        lists: &CaseLists,
+        size: (u16, u16),
+        theme: &'a TuiTheme,
+    ) -> Result<Self, String> {
         let mut app = seeded_app();
         app.on_resize(size.0, size.1);
+        app.now = script.now;
         app.screen = ScreenId::Runs;
         app.runs.clear();
         let mut driver = Self {
             script,
+            lists: lists.clone(),
             size,
+            whole: size,
             theme,
-            app,
+            app: Watched::new(app),
             sent: VecDeque::new(),
             asked: Vec::new(),
+            models_asked: VecDeque::new(),
+            listing: None,
             starting: None,
+            wrote: false,
         };
         driver.press(KeyCode::Char('s'));
         driver.reach(|seen| {
@@ -186,6 +234,14 @@ impl<'a> Driver<'a> {
         driver.press(KeyCode::Esc);
         driver.sent.clear();
         driver.asked.clear();
+        // What the screen asked on the way here gets no answer, so the case opens it without lists.
+        for refresh in std::mem::take(&mut driver.models_asked) {
+            driver.tell(News::ProviderModelsFailed {
+                refresh,
+                error: ProtocolError::invalid("unanswered", "the case is yet to start"),
+            });
+        }
+        driver.listing = None;
         Ok(driver)
     }
 
@@ -214,6 +270,15 @@ impl<'a> Driver<'a> {
                     self.sent.push_back(Request::Start(params));
                     continue;
                 }
+                Effect::GetProviderModels { refresh } if self.lists.by_step => {
+                    self.listing = Some(refresh);
+                    self.models_asked.push_back(refresh);
+                    continue;
+                }
+                Effect::GetProviderModels { refresh } => News::ProviderModelsLoaded {
+                    refresh,
+                    lists: self.script.listed(&self.lists, &BTreeMap::new()),
+                },
                 Effect::ListProjects => {
                     News::ProjectsLoaded(vec![ListedProject::parse(&self.script.project.name)])
                 }
@@ -288,24 +353,17 @@ impl<'a> Driver<'a> {
 
     // The keys.
 
-    fn press(&mut self, code: KeyCode) {
-        self.key(KeyEvent::plain(code));
-    }
-
     fn key(&mut self, key: KeyEvent) {
         let outcome = self.app.handle_key(key, false);
         self.send(outcome.effects);
     }
 
-    /// Writes `text` in the place of what the field holds.
-    fn write(&mut self, text: &str) {
-        self.key(KeyEvent {
-            modifiers: KeyModifiers::CONTROL,
-            ..KeyEvent::plain(KeyCode::Char('u'))
-        });
-        for letter in text.chars() {
-            self.press(KeyCode::Char(letter));
-        }
+    /// Answers the newest `provider.models`.
+    fn list_models(&mut self, changes: &BTreeMap<String, ListChange>) -> Outcome {
+        let refresh = self.listing.take().ok_or("no provider.models to answer")?;
+        let lists = self.script.listed(&self.lists, changes);
+        self.tell(News::ProviderModelsLoaded { refresh, lists });
+        Ok(())
     }
 
     /// Closes the open lists, which cover what is under them.
@@ -334,7 +392,12 @@ impl<'a> Driver<'a> {
 
     /// Walks the screen to the place where `there` holds.
     fn reach(&mut self, there: impl Fn(&Painted) -> bool) -> Outcome {
+        let stated = self.sent.len();
+        let picks_models = self.paint().picks_models();
         self.close_lists();
+        if picks_models {
+            self.sent.truncate(stated);
+        }
         self.press_until(KeyCode::Tab, there)
     }
 
@@ -367,8 +430,8 @@ impl<'a> Driver<'a> {
     /// Goes to the row that reads `label` in the open list.
     fn reach_row(&mut self, label: &str) -> Outcome {
         self.press_until(KeyCode::Down, |seen| {
-            let on = seen.list.as_ref().and_then(|list| list.row_on());
-            on.is_some_and(|row| row.label == label)
+            let on = seen.list.as_ref().and_then(PaintedList::label_on);
+            on.is_some_and(|on| on == label)
         })
     }
 
@@ -432,6 +495,7 @@ impl<'a> Driver<'a> {
                 self.press(KeyCode::Esc);
             }
             Step::Type { field, text } => {
+                self.wrote = true;
                 self.reach_field(field)?;
                 let option = self.option(field);
                 let writes = self.paint().list.is_none_or(|list| {
@@ -458,21 +522,55 @@ impl<'a> Driver<'a> {
                 }
                 self.take_row(workflow)?;
             }
-            Step::PickModel { path, runner } => {
-                let label = match runner {
-                    None => "Workflow default".to_string(),
-                    Some(runner) => self.model_words(runner)?,
-                };
+            Step::OpenModels {} => {
+                let stated = self.sent.len();
                 self.open_pill(PillKind::Model)?;
-                let by_step = self.paint().list.is_some_and(|list| {
-                    let mut rows = list.rows.iter();
-                    rows.any(|row| row.label == "All steps")
-                });
-                if by_step {
-                    self.take_row(path.as_deref().unwrap_or("All steps"))?;
+                // The keys leave the text on the way to the pill, which asks about what it says.
+                if self.wrote {
+                    self.sent.truncate(stated);
                 }
-                self.take_row(&label)?;
             }
+            Step::CloseModels {} => self.close_lists(),
+            Step::EnterModels { row } => {
+                self.press_until(KeyCode::Down, |seen| {
+                    let on = seen.steps.as_ref().and_then(|steps| steps.on.as_ref());
+                    on == Some(row)
+                })?;
+                self.press(KeyCode::Enter);
+            }
+            Step::BackToSteps {} => {
+                same(&self.models()?.goes_back, &true)?;
+                self.press_until(KeyCode::Esc, |seen| seen.steps.is_some())?;
+            }
+            Step::ChooseByStep {} => {
+                self.leave_search()?;
+                self.press(KeyCode::Char('c'));
+            }
+            Step::BackToDefaults {} => {
+                same(&self.steps()?.shown.back_to_defaults, &true)?;
+                self.press(KeyCode::Char('d'));
+            }
+            Step::PickModel { provider, model } => self.pick(provider, model)?,
+            Step::NextModel {} => self.step_model(KeyCode::Down, KeyCode::Up)?,
+            Step::PreviousModel {} => self.step_model(KeyCode::Up, KeyCode::Down)?,
+            Step::SearchModels { text } => {
+                self.go_to_search()?;
+                self.write(text);
+            }
+            Step::EnterInSearch {} => {
+                self.go_to_search()?;
+                self.press(KeyCode::Enter);
+            }
+            Step::FoldOlder { provider } => self.fold(provider)?,
+            Step::TakeEffort { level } => self.take_effort(level)?,
+            Step::RaiseEffort {} => self.press(KeyCode::Right),
+            Step::LowerEffort {} => self.press(KeyCode::Left),
+            Step::TakeOwnEffort {} => self.take_own_effort(KeyCode::Tab)?,
+            Step::LookForModels {} => {
+                self.leave_search()?;
+                self.press(KeyCode::Char('r'));
+            }
+            Step::ModelsListed { changes } => self.list_models(changes)?,
             Step::Decide { gate, answer } => {
                 let workflow = self.app.new_runs.current().run.report();
                 let workflow = workflow.map(|report| report.workflow.clone());
@@ -578,24 +676,16 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
-    /// How a list names the model of `runner`.
-    fn model_words(&self, runner: &str) -> Result<String, String> {
-        let mut models = self.script.models.iter();
-        let model = models.find(|model| model.name == runner);
-        let model = model.ok_or("the script has no such model")?;
-        let effort = model.effort.as_ref();
-        let name = model.model.as_deref().unwrap_or(&model.name);
-        let words = match effort {
-            Some(effort) => format!("{name} · {effort}"),
-            None => name.to_string(),
-        };
-        Ok(self.theme.words(&words))
+    fn steps(&mut self) -> Result<PaintedSteps, String> {
+        let steps = self.look().steps;
+        steps.ok_or_else(|| "the steps are not open".into())
     }
 
     fn observe(&mut self, step: &Step) -> Outcome {
         match step {
             Step::PreflightSent(sent) => match self.sent.pop_front() {
                 Some(Request::Preflight(params)) => {
+                    self.wrote = false;
                     same(&params.mode, &PreflightMode::Readiness)?;
                     same(&params.run, &self.script.request(sent))
                 }
@@ -611,6 +701,7 @@ impl<'a> Driver<'a> {
                 }
                 other => Err(format!("the screen sent {other:?}")),
             },
+            Step::ModelsAsked { refresh } => same(&self.models_asked.pop_front(), &Some(*refresh)),
             Step::NothingSent {} => self.nothing_sent(),
             Step::FieldShows { field, text } => same(&self.at(field)?.0, text),
             Step::FieldSays { field, words } => {
@@ -634,15 +725,20 @@ impl<'a> Driver<'a> {
             }
             Step::TitleSays { words } => {
                 self.close_lists();
-                same(&self.paint().title, words)
+                let title = self.look().title;
+                let cut = title.strip_suffix(self.theme.ellipsis());
+                match cut.filter(|_| self.size.0 < WIDE.0) {
+                    Some(start) => same(&words.starts_with(start), &true),
+                    None => same(&title, words),
+                }
             }
             Step::TextReadsAs { label } => {
                 self.close_lists();
-                same(&self.paint().text.map(|text| text.label), label)
+                same(&self.look().text.map(|text| text.label), label)
             }
             Step::BoxSays { words } => {
                 self.close_lists();
-                let says = self.paint().says;
+                let says = self.look().says;
                 if says.contains(words) {
                     Ok(())
                 } else {
@@ -652,11 +748,11 @@ impl<'a> Driver<'a> {
             Step::PillsShow { pills } => {
                 self.close_lists();
                 let named = self.app.new_runs.current().run.pills();
-                let shown = self.paint().pills.into_iter().zip(&named);
+                let shown = self.look().pills.into_iter().zip(&named);
                 let shown: Vec<ShownPill> = shown
                     .map(|(pill, named)| ShownPill {
                         name: named.kind.name().to_string(),
-                        label: pill.label,
+                        label: self.without_provider(&pill.label),
                         state: pill.state,
                     })
                     .collect();
@@ -666,32 +762,99 @@ impl<'a> Driver<'a> {
                 });
                 same(&shown, &stated.collect())
             }
+            Step::ModelPillShows(stated) => {
+                let named = self.app.new_runs.current().run.pills();
+                let at = named.iter().position(|pill| pill.kind == PillKind::Model);
+                // An open list goes under it.
+                let pills = self.paint_on((self.size.0, TALL)).pills;
+                let pill = at.and_then(|at| pills.get(at)).ok_or("no model pill")?;
+                let provider = stated.provider.iter().map(|name| format!(" · {name}"));
+                let words = stated.label.clone() + &provider.collect::<String>();
+                same(
+                    &(pill.label.clone(), pill.state),
+                    &(self.theme.words(&words), stated.state),
+                )
+            }
+            Step::ModelsOpen { open } => same(&self.paint().picks_models(), open),
+            Step::StepModelsShow(stated) => {
+                let rows = stated.rows.iter().map(|row| ShownStepRow {
+                    steps: row.steps.clone(),
+                    model: self.theme.words(&row.model),
+                    changed: row.changed,
+                    stop: row.stop.as_ref().map(|words| self.plain(words)),
+                });
+                let words = |words: &Option<String>| Some(self.theme.words(words.as_ref()?));
+                let stated = ShownStepModels {
+                    all: words(&stated.all),
+                    rows: rows.collect(),
+                    keep: words(&stated.keep),
+                    back_to_defaults: stated.back_to_defaults,
+                };
+                same(&self.steps()?.shown, &stated)
+            }
+            Step::ModelsShow(stated) => {
+                let seen = self.models()?;
+                let by_step = self.paint_on((WIDE.0, TALL)).keys.contains("c by step");
+                let shown = ShownModels {
+                    title: seen.title,
+                    goes_back: seen.goes_back,
+                    // While a person writes, the key is a letter.
+                    by_step: by_step || (stated.by_step && self.paint().cursor.is_some()),
+                    sections: seen.sections,
+                    no_match: seen.no_match,
+                };
+                let sections = stated.sections.iter();
+                let stated = ShownModels {
+                    sections: sections.map(|each| in_text(each, self.theme)).collect(),
+                    no_match: stated
+                        .no_match
+                        .as_ref()
+                        .map(|words| self.theme.words(words)),
+                    ..stated.clone()
+                };
+                same(&shown, &stated)
+            }
+            Step::PickedModelIs { provider, model } => {
+                self.models()?;
+                let picked = self.paint().models.and_then(|models| models.picked());
+                same(&picked, &Some((provider.clone(), model.clone())))
+            }
+            Step::DockShows(stated) => {
+                same(&self.models()?.dock, &dock_in_text(stated, self.theme))
+            }
+            Step::ModelsFooterSays { scope, checked } => {
+                let seen = self.paint();
+                let steps = seen.steps.map(|steps| (steps.scope, steps.checked));
+                let models = seen.models.map(|models| (models.scope, models.checked));
+                let says = steps.or(models).ok_or("the models are not open")?;
+                same(&says, &(scope.clone(), self.theme.words(checked)))
+            }
             Step::SummarySays { words } => {
                 self.close_lists();
-                same(&self.paint().summary, words)
+                same(&self.look().summary, words)
             }
             Step::StopsShow { stops } => {
                 self.close_lists();
-                same(&self.paint().stops, stops)
+                same(&self.look().stops, stops)
             }
             Step::WarningsShow { words } => {
                 self.close_lists();
                 let words = words.iter().map(|words| self.plain(words)).collect();
-                same(&self.paint().warnings, &words)
+                same(&self.look().warnings, &words)
             }
             Step::NoticeSays { words } => {
                 self.close_lists();
                 let words = words.as_ref().map(|words| self.plain(words));
-                same(&self.paint().notice, &words)
+                same(&self.look().notice, &words)
             }
             Step::WaysOut { labels } => {
                 self.close_lists();
                 let labels = labels.iter().map(|label| self.theme.words(label));
-                same(&self.paint().ways_out, &labels.collect())
+                same(&self.look().ways_out, &labels.collect())
             }
             Step::RecentsShow { runs } => {
                 self.close_lists();
-                same(&self.paint().recent, runs)
+                same(&self.look().recent, runs)
             }
             Step::StartSays { words } => {
                 let keys = self.paint().keys;
@@ -708,7 +871,18 @@ impl<'a> Driver<'a> {
     }
 
     fn nothing_sent(&self) -> Outcome {
-        same(&self.sent, &VecDeque::new())
+        same(&self.sent, &VecDeque::new())?;
+        same(&self.models_asked, &VecDeque::new())
+    }
+
+    /// The words of a pill without the provider at the end of the model's.
+    fn without_provider(&self, label: &str) -> String {
+        let mut lists = self.script.lists.iter();
+        let bare = lists.find_map(|list| {
+            let provider = self.theme.words(&format!(" · {}", list.provider_name));
+            label.strip_suffix(&provider)
+        });
+        bare.unwrap_or(label).to_string()
     }
 
     /// `words` as a terminal paints them: it has no typeface for code.
@@ -720,7 +894,7 @@ impl<'a> Driver<'a> {
     fn at(&mut self, field: &str) -> Result<(String, Option<String>), String> {
         let Some(option) = self.option(field) else {
             self.close_lists();
-            let seen = self.paint();
+            let seen = self.look();
             if field == REQUEST_FIELD {
                 let text = seen.text.ok_or("the screen paints no text")?;
                 return Ok((text.text, text.words));
@@ -730,10 +904,7 @@ impl<'a> Driver<'a> {
             let field = field.ok_or("the screen paints no such field")?;
             return Ok((field.text, field.words));
         };
-        let writing = self
-            .paint()
-            .list
-            .filter(|list| list.heading == option.label);
+        let writing = self.look().list.filter(|list| list.heading == option.label);
         if let Some(list) = writing {
             let said = list.rows.iter().filter(|row| row.warns);
             let said: Vec<&str> = said.map(|row| row.label.as_str()).collect();
@@ -742,7 +913,7 @@ impl<'a> Driver<'a> {
             return Ok((text, (!said.is_empty()).then(|| said.join(" "))));
         }
         self.open_pill(PillKind::Options)?;
-        let list = self.paint().list.ok_or("the list is not open")?;
+        let list = self.look().list.ok_or("the list is not open")?;
         let mut rows = list
             .rows
             .into_iter()
@@ -762,15 +933,36 @@ impl<'a> Driver<'a> {
 
     // The grid.
 
+    /// The terminal's own grid.
     fn paint(&mut self) -> Painted {
-        let backend = TestBackend::new(self.size.0, self.size.1);
-        let mut terminal = Terminal::new(backend).expect("a test terminal opens");
-        terminal
-            .draw(|frame| render_frame(frame, &mut self.app, self.theme))
-            .expect("a test terminal draws");
-        let backend = terminal.backend();
-        let cursor = backend.cursor_visible().then(|| backend.cursor_position());
-        Painted::read(backend.buffer(), cursor, self.theme)
+        self.paint_on(self.size)
+    }
+
+    /// The grid that shows all of the screen at once.
+    fn look(&mut self) -> Painted {
+        self.paint_on(self.whole)
+    }
+
+    fn paint_on(&mut self, size: (u16, u16)) -> Painted {
+        self.app.paint(size, self.theme, Painted::read)
+    }
+}
+
+impl PressesPicker for Driver<'_> {
+    fn give(&mut self, key: KeyEvent) {
+        self.key(key);
+    }
+
+    fn is_writing(&mut self) -> bool {
+        self.paint().cursor.is_some()
+    }
+
+    fn seen_picker(&mut self) -> Option<PaintedPicker> {
+        self.paint().models
+    }
+
+    fn whole_picker(&mut self) -> Option<PaintedPicker> {
+        self.paint_on((self.size.0, TALL)).models
     }
 }
 
@@ -810,9 +1002,23 @@ struct PaintedRow {
     label: String,
     value: String,
     checked: Option<bool>,
+    /// Whether the value has the mark of one a person changed.
+    changed: bool,
     on: bool,
+    selected: bool,
+    muted: bool,
     takes: bool,
     warns: bool,
+}
+
+/// The rows of the run with the model of each.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct PaintedSteps {
+    shown: ShownStepModels,
+    /// The label of the row the keys are on.
+    on: Option<String>,
+    scope: String,
+    checked: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -825,10 +1031,24 @@ impl PaintedList {
     fn row_on(&self) -> Option<&PaintedRow> {
         self.rows.iter().find(|row| row.on)
     }
+
+    /// The label of the row the keys are on, with the lines it goes on in.
+    fn label_on(&self) -> Option<String> {
+        let mut rows = self.rows.iter().skip_while(|row| !row.on);
+        let first = rows.next()?;
+        let more = rows.take_while(|row| row.selected && row.value.is_empty());
+        let words = std::iter::once(first).chain(more);
+        Some(
+            words
+                .map(|row| row.label.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    }
 }
 
 /// The screen as a person reads it.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct Painted {
     rows: Vec<String>,
     /// The bottom row.
@@ -850,92 +1070,28 @@ struct Painted {
     warnings: Vec<String>,
     recent: Vec<ShownRun>,
     list: Option<PaintedList>,
-}
-
-/// How a run of cells is painted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ink {
-    Body,
-    Muted,
-    Warning,
-    Selected,
-}
-
-/// Reads the grid of a theme without color, where a mark that color alone tells is one nobody
-/// sees.
-struct Grid<'a> {
-    buffer: &'a Buffer,
-    theme: &'a TuiTheme,
-}
-
-impl Grid<'_> {
-    fn cell(&self, x: usize, y: usize) -> Option<&Cell> {
-        self.buffer
-            .cell((u16::try_from(x).ok()?, u16::try_from(y).ok()?))
-    }
-
-    fn text(&self, y: usize, columns: Range<usize>) -> String {
-        let cells = columns.filter_map(|x| self.cell(x, y));
-        cells.map(Cell::symbol).collect()
-    }
-
-    fn ink(&self, x: usize, y: usize) -> Ink {
-        let modifier = self
-            .cell(x, y)
-            .map_or(Modifier::empty(), |cell| cell.modifier);
-        if modifier.contains(Modifier::REVERSED) {
-            Ink::Selected
-        } else if modifier.contains(Modifier::BOLD) {
-            Ink::Warning
-        } else if modifier.contains(Modifier::DIM) {
-            Ink::Muted
-        } else {
-            Ink::Body
-        }
-    }
-
-    /// The words of `columns` in `y` that stand two cells or more apart, each with the column it
-    /// starts at.
-    fn words(&self, y: usize, columns: Range<usize>) -> Vec<(usize, String)> {
-        let mut words: Vec<(usize, String)> = Vec::new();
-        let mut gap = 2;
-        for x in columns {
-            let symbol = self.cell(x, y).map_or(" ", Cell::symbol);
-            if symbol == " " {
-                gap += 1;
-                continue;
-            }
-            match words.last_mut().filter(|_| gap < 2) {
-                Some((_, word)) => {
-                    word.push_str(&" ".repeat(gap));
-                    word.push_str(symbol);
-                }
-                None => words.push((x, symbol.to_string())),
-            }
-            gap = 0;
-        }
-        words
-    }
-
-    /// `words` without the sign that says they open a list.
-    fn closed(&self, words: &str) -> String {
-        let sign = format!(" {}", self.theme.opens_glyph());
-        words.strip_suffix(&sign).unwrap_or(words).to_string()
-    }
+    steps: Option<PaintedSteps>,
+    models: Option<PaintedPicker>,
 }
 
 impl Painted {
     fn is_new_run(&self) -> bool {
         let keys = self.keys.trim_start();
-        keys.starts_with("NEW RUN") || keys.starts_with("STARTING")
+        let modes = ["NEW RUN", "MODEL", "STARTING"];
+        modes.iter().any(|mode| keys.starts_with(mode))
+    }
+
+    /// Whether the models of the run are open, on its rows or on those of one.
+    const fn picks_models(&self) -> bool {
+        self.steps.is_some() || self.models.is_some()
     }
 
     fn text_is_offered(&self) -> bool {
         self.text.is_none() && !self.says.is_empty()
     }
 
-    fn read(buffer: &Buffer, cursor: Option<Position>, theme: &TuiTheme) -> Self {
-        let rows = buffer_to_plain_lines(buffer);
+    fn read(grid: &Grid<'_>, cursor: Option<Position>) -> Self {
+        let rows = buffer_to_plain_lines(grid.buffer);
         let keys = rows.last().cloned().unwrap_or_default();
         let mut seen = Self {
             rows,
@@ -944,7 +1100,7 @@ impl Painted {
             ..Self::default()
         };
         if seen.is_new_run() {
-            seen.read_screen(&Grid { buffer, theme });
+            seen.read_screen(grid);
         }
         seen
     }
@@ -954,7 +1110,11 @@ impl Painted {
         let foot = grid.theme.border_set().bottom_left;
         let width = usize::from(grid.buffer.area.width);
         let height = self.rows.len();
-        self.list = PaintedList::read(grid);
+        if let Some(popup) = PaintedPopup::read(grid, 2) {
+            self.steps = PaintedSteps::read(grid, &popup);
+            self.models = PaintedPicker::read(grid, &popup);
+            self.list = Some(PaintedList::read(grid, &popup));
+        }
 
         let Some(top) = (0..height).find(|y| grid.text(*y, 1..2) == corner) else {
             return;
@@ -1012,10 +1172,9 @@ impl Painted {
         let ink = grid.ink(x, y);
         let on = ink == Ink::Selected;
         let label = grid.closed(words);
-        let marked = |cell: &Cell| cell.modifier.contains(Modifier::UNDERLINED);
         let (label, state) = match label.strip_prefix("! ") {
             Some(label) => (label.to_string(), ShownPillState::Problem),
-            None if grid.cell(x, y).is_some_and(marked) => (label, ShownPillState::Changed),
+            None if grid.is_marked(x, y) => (label, ShownPillState::Changed),
             None => (label, ShownPillState::Default),
         };
         if on {
@@ -1221,29 +1380,59 @@ fn read_field(
 }
 
 impl PaintedList {
-    /// The list over the screen: the frame that starts past the one of the box.
-    fn read(grid: &Grid<'_>) -> Option<Self> {
-        let set = grid.theme.border_set();
-        let area = grid.buffer.area;
-        let (width, height) = (usize::from(area.width), usize::from(area.height));
-        let is = |x: usize, y: usize, corner: &str| grid.text(y, x..x + 1) == corner;
-        let (left, top) = (0..height)
-            .flat_map(|y| (2..width).map(move |x| (x, y)))
-            .find(|(x, y)| {
-                let heading = grid.text(*y, *x + 1..*x + 3);
-                is(*x, *y, set.top_left) && heading.starts_with(' ') && heading.trim() != ""
-            })?;
-        let bottom = (top + 1..height).find(|y| is(left, *y, set.bottom_left))?;
-        let right = (left + 1..width).find(|x| is(*x, top, set.top_right))?;
-        let heading = grid.text(top, left + 1..right);
-        let heading = heading.split(set.horizontal_top).next();
-        let heading = heading.unwrap_or_default().trim().to_string();
-        let inside = left + PICKER_SIDE..right + 1 - PICKER_SIDE;
-        let rows = (top + 1..bottom).filter_map(|y| PaintedRow::read(grid, y, inside.clone()));
-        Some(Self {
-            heading,
+    fn read(grid: &Grid<'_>, popup: &PaintedPopup) -> Self {
+        let rows = popup.rows();
+        let rows = rows.filter_map(|y| PaintedRow::read(grid, y, popup.columns.clone()));
+        Self {
+            heading: popup.heading.clone(),
             rows: rows.collect(),
-        })
+        }
+    }
+}
+
+impl PaintedSteps {
+    fn read(grid: &Grid<'_>, popup: &PaintedPopup) -> Option<Self> {
+        let (footer, parts) = popup.parts.split_last()?;
+        if popup.heading != "Models" {
+            return None;
+        }
+        let mut rows: Vec<ShownStepRow> = Vec::new();
+        let mut seen = Self::default();
+        let lines = parts.iter().cloned().flatten();
+        for row in lines.filter_map(|y| PaintedRow::read(grid, y, popup.columns.clone())) {
+            let last = rows.last_mut();
+            match last.filter(|_| row.value.is_empty()) {
+                None => rows.push(ShownStepRow {
+                    steps: row.label,
+                    model: row.value,
+                    changed: row.changed,
+                    stop: None,
+                }),
+                Some(last) if row.warns => {
+                    let said = last.stop.take().map(|said| format!("{said} "));
+                    last.stop = Some(said.unwrap_or_default() + &row.label);
+                }
+                Some(_) if row.muted => {
+                    let said = seen.shown.keep.take().map(|said| format!("{said} "));
+                    seen.shown.keep = Some(said.unwrap_or_default() + &row.label);
+                }
+                Some(last) => last.steps = format!("{} {}", last.steps, row.label),
+            }
+            if row.on {
+                seen.on = Some(String::new());
+            }
+            // The label of the row with the keys may go on in the next one.
+            if seen.on.is_some() && row.selected {
+                seen.on = rows.last().map(|row| row.steps.clone());
+            }
+        }
+        if rows.first().is_some_and(|row| row.steps == "All steps") {
+            seen.shown.all = Some(rows.remove(0).model);
+        }
+        seen.shown.rows = rows;
+        (seen.scope, seen.checked) = read_footer(grid, footer.clone(), &popup.columns);
+        seen.shown.back_to_defaults = seen.checked == BACK_TO_DEFAULTS;
+        Some(seen)
     }
 }
 
@@ -1267,8 +1456,9 @@ impl PaintedRow {
         } else {
             start
         };
-        let mut words = grid.words(y, start..columns.end).into_iter();
+        let mut words = grid.words(y, start..columns.end).into_iter().peekable();
         let (x, label) = words.next()?;
+        let changed = words.peek().is_some_and(|(x, _)| grid.is_marked(*x, y));
         let value = words
             .map(|(_, word)| grid.closed(&word))
             .collect::<String>();
@@ -1282,7 +1472,10 @@ impl PaintedRow {
                 value
             },
             checked,
+            changed,
             on,
+            selected: ink == Ink::Selected,
+            muted: ink == Ink::Muted,
             takes: ink == Ink::Body || on,
             warns: ink == Ink::Warning,
         })

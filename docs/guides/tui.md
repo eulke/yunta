@@ -33,7 +33,7 @@ A run has the same thread, box and side chat as [in the browser](web.md#follow-a
 3. Press the number of an option, or write first and then choose the option with `Tab`. `Enter` on an empty text never answers.
 4. Read the confirmation. `Enter` shows the rest when it does not fit, and signs at its end. `Space` checks that you go on without opening everything. `Esc` goes back.
 
-A key that you hold down signs nothing. [Answer a decision](web.md#answer-a-decision) and [a failure or a limit](web.md#answer-a-failure-or-a-limit) say what each option does.
+A key that you hold down signs nothing. [Answer a decision](web.md#answer-a-decision), [a failure or a limit](web.md#answer-a-failure-or-a-limit) and [go on with another model](web.md#go-on-with-another-model) say what each option does.
 
 - Evidence and the side chat open beside the thread from 120 columns, and over it in a narrower terminal. The smallest size is 60 columns by 24 rows.
 - When you come back to the terminal window, Yunta reads the open decision again. A change to your configuration shows without a restart.
@@ -50,8 +50,8 @@ A key that you hold down signs nothing. [Answer a decision](web.md#answer-a-deci
 | `r` | Open the record |
 | `t` | Open or fold the tools of the step |
 | `!` | Interrupt the agent's turn |
-| `x`, `u` | Stop or resume the run |
-| `o` | Change the runner of a stopped run |
+| `x` | Stop the run |
+| `u`, `o` | Go on with a stopped run or a failed step, or pick its model first |
 | `g` | Raise a limit |
 | `y` | Refresh the pull request |
 | `c`, `D` | Close or delete the run |
@@ -82,7 +82,7 @@ Press `s` from Inbox or Runs, write what the run is for and press `Enter`. The t
 `Tab` goes through the options under the text, and the arrows move among neighbours. `Enter` opens one, `Enter` again picks a row and `Esc` closes it:
 
 - The **workflow** comes first. Press `/` while the text is empty to go straight to the list, then type to find one. `Ctrl+O` edits the YAML of the workflow on the cursor. Some workflows ask for other values instead of a request, and their fields take its place. Text they do not ask for stays as a note for the agents.
-- The **model** applies to all steps, or to one step, for this run only. A locked step keeps the one it has, and so does a step that cannot launch your choice. **Workflow default** undoes a choice. A model with a fallback names what takes over when its provider refuses the account.
+- The **model** says the exact version the run starts with, such as `Opus 5.6 · High`. Open it to [choose another](#choose-the-models-of-a-run) for this run only.
 - **Decisions** answers a gate before the run reaches it. With **Ask at every gate**, nothing passes without you. That includes the workflows the run calls, whose gates the list does not show.
 - **Options** holds the values the workflow does not require. A value left at its default is not sent, so the workflow applies its own.
 
@@ -93,7 +93,17 @@ An option shows when there is something to choose. The line under the box says w
 - The run opens as soon as the daemon accepts the request, ready to write to its agent. `Esc` leaves New run meanwhile, and the run starts all the same.
 - While `yunta tui` runs, leaving the screen keeps the text and what you chose for each workflow. A start clears the text and the choices for its workflow.
 
-A warning beside a model describes a past refusal and cannot confirm the current balance. In Providers (`7`), press `p` to check a provider's setup, or `T` to send it one paid test turn after you confirm.
+In Providers (`7`), press `p` to check a provider's setup, or `T` to send it one paid test turn after you confirm. Each provider shows its models by family, the one it runs by default and when its list was checked. Press `r` to look for new models.
+
+### Choose the models of a run
+
+Open the model with `Enter`. Each provider lists the newest version of each family, and `Enter` on **older versions** opens the rest. Move with `↑` and `↓`, change the effort with `←` and `→`, and press `Enter` when you are done. Press `/` to find a model by its name, its ID or its provider, and `r` to look for new ones.
+
+- When the steps use different runners, the panel starts with **All steps** and a row for each runner, with the steps that share it. Open **All steps** to pick one model for the whole run, or a row to change only its steps. In the list, `c` splits a row that covers several steps and `d` goes back to the defaults.
+- Reviewers that must differ keep their own rows, even when their runner also works in other steps. A model another reviewer uses cannot be picked for them.
+- A provider that cannot start says why under its name, such as **Not signed in**, and its models cannot be picked. The last line of a provider counts the models your organization does not allow, and a search finds each one with that reason.
+- **Ran out of quota** beside a provider describes a past refusal, and its models can still be picked. The warning over the steps says which ones would go on with another model and where the run would stop.
+- **Workflow default** marks what the workflow runs without a choice.
 
 ## Edit settings with the keyboard
 
@@ -101,11 +111,13 @@ Press `S` from Inbox or Runs. Switch layers with `Tab`, `←` or `→`. Project 
 
 - Press `/` to search labels, paths and runner values. Use `↑` and `↓` to select a match and `Enter` to focus it. Outside search, `j` and `k` move between fields. Check the effective value and any constraint below the list.
 - Press `Enter` to edit a field. Press `Space` to toggle a local switch. In a picker, type to filter and use the arrows to choose. A blocked choice shows the reason. `Enter` keeps a value in the draft, `Ctrl+U` clears text and `Esc` cancels.
-- Press `+` to name a runner and choose its provider. In **Model**, select Automatic, choose a suggestion or type a custom ID. **Reasoning effort** follows the provider's CLI. Custom ACP profiles accept text. When you switch providers, review existing overrides before you keep or reset them.
-- Open **Fallback runners** to edit the retry order. Press `+`, find a runner or provider ID and press `Enter` to add it. Select a row with `↑` or `↓`, move it with `←` or `→`, and remove it with `x`. Press `Enter` to keep the list. Check unresolved names before launch. Guards and command secret names use the same controls. Enter only secret names.
+- Under **Runners**, each row says what a runner uses, the version it stands for and what takes over **If it can't run**. Press `Enter` on its model to change it. `Tab` moves between **Latest version**, where a family such as **Opus** moves to each new version your organization allows and **Default** leaves the choice to the CLI, and **Fixed version**, which stays on one until you change it. A fixed version also takes an ID you type. `←` and `→` change the effort.
+- Press `→` on a runner and `Enter` to choose what takes over, in order, when its provider refuses the account. In that list, `←` and `→` move a runner and `x` removes it. With nothing in the list, the run stops and waits for you.
+- Press `+` to add a runner: write its name, then choose its model. `x` removes one after you confirm, and says which runners fall back to it.
+- Guards and command secret names are lists too. Press `+` to add a name, move it with `←` or `→` and remove it with `x`. Enter only secret names.
 - Press `c` to add a command. Use `Ctrl+N` for a new line or paste a multiline command. Select its environment by name. Use `a` to add a dotted key with a JSON value.
 - Enter an exact integer for a count. For time or size, type the amount and press `Tab` to cycle units. You can also type a complete value such as `1h 30m` or `16MiB`.
-- Outside the editor, `x` removes a local override. On a runner's provider or a command's command line, confirm removal of the whole entry with `Enter`.
+- Outside the editor, `x` removes a local override. On a command's command line, confirm removal of the whole entry with `Enter`.
 - Use `y` to inspect Advanced YAML and `e` for the external editor. Invalid YAML opens in the source view for repair. An Admin saves the current draft with `w`. Yunta checks the source and the file revision before writing.
 
 ## Command palette, keymap overlay, and external editor

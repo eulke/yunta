@@ -13,11 +13,8 @@ import { TEXT } from "../new-run/newRun";
 import type { LiveRun } from "./liveRun";
 import type { MenuAct, Opens } from "./runWindow";
 
-/**
- * Where the window leads: another run, New run with what the person wrote, the list, the editor.
- * `askRunner` opens the picker of a runner.
- */
-export function useWaysOut(live: LiveRun, askRunner: () => void) {
+/** Where the window leads: another run, New run with what the person wrote, the list, the editor. */
+export function useWaysOut(live: LiveRun) {
   const navigate = useNavigate();
   const queries = useQueryClient();
   const actor = useInitialize().data?.actor_id;
@@ -25,9 +22,6 @@ export function useWaysOut(live: LiveRun, askRunner: () => void) {
 
   const go = (opens: Opens) => {
     switch (opens.kind) {
-      case "runner_picker":
-        askRunner();
-        return;
       case "runs":
         void navigate({ to: "/work" });
         return;

@@ -8,29 +8,33 @@
 use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, AnyElement, Bounds, Context, Div, FocusHandle, Focusable, KeyDownEvent,
-    MouseDownEvent, Pixels, Role, ScrollHandle, SharedString, Stateful, Text, Window,
+    div, prelude::*, AnyElement, Bounds, Context, Div, FocusHandle, Focusable, FontWeight,
+    KeyDownEvent, MouseDownEvent, Pixels, Role, ScrollHandle, SharedString, Stateful, Text, Window,
 };
 use yunta_domain::workspaces::Access;
 use yunta_render::new_run::{
-    Action, Control, Field, ModelNote, ModelPicker, ModelRow, Models, NewRun, PillKind,
-    WorkflowGroup, CHOSEN_BY_STEP, DECIDE_EARLY, INCLUDE_UNCOMMITTED, MODELS_SCOPE,
-    NO_WORKFLOW_MATCHES,
+    Action, Control, Field, ModelPicker, ModelsAction, NewRun, PillKind, RowModels, StepRow,
+    WorkflowGroup, BACK_TO_DEFAULTS, DECIDE_EARLY, INCLUDE_UNCOMMITTED, NO_WORKFLOW_MATCHES,
 };
 
 use super::page::words;
 use super::{control_of, NewRunView, OpenList, Picker, StartsAt, Stop};
 use crate::actions::DismissOverlay;
 use crate::theme::DesktopTheme;
-use crate::views::components::Icon;
+use crate::views::components::{agent_mark, Icon};
+use crate::views::model_picker::{
+    least_height, model_panel, reach, text_link, Head, HoldsModelPicker, Shown,
+};
 use crate::views::picker::{
-    self, beside, checkbox_row, group_heading, panel_body, panel_footer, panel_heading,
-    select_list, select_option, separator, setting_row, OptionRow, Room, Select,
+    self, beside, checkbox_row, focus_ring, group_heading, neighbor, panel_body, panel_heading,
+    search_row, select_list, select_option, separator, setting_row, OptionRow, Room, Select,
 };
 use crate::workspace::{DesktopStore, FactorySection};
 use crate::workspaces_model::effective_project_access;
 
 pub(super) const FIND_A_WORKFLOW: &str = "Find a workflow";
+
+const PANEL: &str = "new-run-picker";
 
 impl Picker {
     /// What the picker is, for someone who does not see it.
@@ -57,9 +61,7 @@ pub(super) struct Choosing {
 pub(super) struct Value {
     label: SharedString,
     picked: bool,
-    off: bool,
-    /// `None` for a value that only says how things are.
-    pick: Option<Action>,
+    pick: Action,
 }
 
 impl Value {
@@ -67,10 +69,17 @@ impl Value {
         Self {
             label: SharedString::from(label.to_string()),
             picked,
-            off: false,
-            pick: Some(pick),
+            pick,
         }
     }
+}
+
+/// The model picker as the screen has it open.
+enum Models {
+    /// The models of some steps, which paint and walk on their own.
+    Painted(AnyElement),
+    /// The heading and the rows of the list of steps.
+    Steps(&'static str, Rows),
 }
 
 /// The rows of a panel, and what a person can walk to in them.
@@ -131,7 +140,11 @@ impl NewRunView {
             return control.into_any_element();
         }
         let view = cx.entity();
+        let t = &self.store.read(cx).theme;
         control
+            .when(picker == Picker::Pill(PillKind::Model), |control| {
+                control.at_least(least_height(t))
+            })
             .panel(1, move |room, window, cx| {
                 view.update(cx, |view, cx| view.panel(picker, &room, window, cx))
             })
@@ -161,7 +174,13 @@ impl NewRunView {
             Picker::StartFrom => self.branches(run, &mut rows, &t, cx),
             Picker::Pill(PillKind::Workflow) => self.workflows(run, &mut rows, &t, cx),
             Picker::Pill(PillKind::Model) => {
-                label = self.models(run, &mut rows, &t, cx).unwrap_or(label);
+                let Some(models) = run.model_picker(store.clock.now()) else {
+                    return div().into_any_element();
+                };
+                match self.models(models, room, &t, window, cx) {
+                    Models::Painted(panel) => return panel,
+                    Models::Steps(title, steps) => (label, rows) = (title, steps),
+                }
             }
             Picker::Pill(PillKind::Decisions) => self.decisions(run, &mut rows, &t, cx),
             Picker::Pill(PillKind::Options) => self.options(run, &mut rows, &t, cx),
@@ -173,7 +192,7 @@ impl NewRunView {
                 body.role(role).aria_label(label)
             });
         let control = room.control;
-        let panel = picker::panel("new-run-picker", label, room, &t)
+        let panel = picker::panel(PANEL, label, room, &t)
             .child(if searches {
                 self.search_row(&t, window, cx)
             } else {
@@ -228,7 +247,8 @@ impl NewRunView {
         cx: &mut Context<Self>,
     ) {
         // A list open over the picker closes first, on its own.
-        if self.list.is_none() && !control.contains(&event.position) {
+        let at = event.position;
+        if self.list.is_none() && !control.contains(&at) && !self.stays_for(at) {
             self.close_picker(window, cx);
         }
     }
@@ -269,27 +289,7 @@ impl NewRunView {
 
     fn search_row(&self, t: &DesktopTheme, window: &Window, cx: &Context<Self>) -> Div {
         let writing = self.search.focus_handle(cx).is_focused(window);
-        div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(t.scaled(8.))
-            .h(t.scaled(42.))
-            .px(t.scaled(14.))
-            .border_b_1()
-            .border_color(if writing {
-                t.border_focus()
-            } else {
-                t.border_subtle()
-            })
-            .child(Icon::Search.draw(t, 16., t.ink_muted()))
-            .child(
-                div()
-                    .debug_selector(|| "new-run-search".to_string())
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.search.clone()),
-            )
+        search_row(self.search.clone(), "new-run-search", writing, t)
     }
 
     fn found(&self, run: &NewRun, cx: &Context<Self>) -> Vec<WorkflowGroup> {
@@ -414,7 +414,7 @@ impl NewRunView {
 
     // The other pickers.
 
-    /// A row a person can walk to while it can be picked. The caller puts it in `rows`.
+    /// A row a person can walk to. The caller puts it in `rows`.
     fn radio(
         &mut self,
         row: OptionRow,
@@ -423,14 +423,9 @@ impl NewRunView {
         cx: &Context<Self>,
         pick: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> AnyElement {
-        let (id, off, picked) = (row.id.clone(), row.off, row.picked);
-        let drawn = row.draw(t);
-        if off {
-            return drawn.into_any_element();
-        }
-        let handle = self.handle(&id, cx);
-        rows.stop(&id, &handle, picked);
-        drawn
+        let handle = self.handle(&row.id, cx);
+        rows.stop(&row.id, &handle, row.picked);
+        row.draw(t)
             .track_focus(&handle)
             .on_click(cx.listener(move |view, _, window, cx| pick(view, window, cx)))
             .into_any_element()
@@ -567,98 +562,159 @@ impl NewRunView {
             .into_any_element()
     }
 
-    /// The models of the only step as rows, or a list of them for each step. Returns the heading.
+    /// The models of some steps, or the list of steps.
     fn models(
         &mut self,
-        run: &NewRun,
+        models: ModelPicker,
+        room: &Room,
+        t: &DesktopTheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Models {
+        let (title, steps) = match models {
+            ModelPicker::Models(models) => {
+                let RowModels {
+                    title,
+                    goes_back,
+                    by_step,
+                    models,
+                } = *models;
+                let shown = Shown {
+                    head: (goes_back || by_step).then_some(Head::Steps {
+                        title,
+                        goes_back,
+                        by_step,
+                    }),
+                    ..Shown::models(PANEL, models)
+                };
+                return Models::Painted(model_panel(self, shown, room, t, window, cx));
+            }
+            ModelPicker::Steps(steps) => ("Models", *steps),
+        };
+        let mut rows = Rows::default();
+        if let Some(all) = &steps.all {
+            let row = self.step_row("new-run-step-all".into(), all, &mut rows, t, cx);
+            rows.push(row);
+            if let Some(keep) = &steps.keep {
+                rows.push(
+                    div()
+                        .px(t.scaled(8.))
+                        .pb(t.scaled(4.))
+                        .text_size(t.scaled(12.))
+                        .line_height(t.scaled(18.))
+                        .text_color(t.ink_muted())
+                        .child(Text::new("new-run-keep".into(), keep.clone().into())),
+                );
+            }
+            rows.push(separator(t));
+        }
+        for (at, step) in steps.rows.iter().enumerate() {
+            let id = format!("new-run-step-{at}");
+            let row = self.step_row(id.into(), step, &mut rows, t, cx);
+            rows.push(row);
+        }
+        self.models.forget_links();
+        let back = steps.back_to_defaults.then(|| {
+            let back = ModelsAction::BackToDefaults;
+            text_link(self, "new-run-defaults", BACK_TO_DEFAULTS, t, cx)
+                .mr(t.scaled(6.))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.act(Action::Models(back.clone()), cx);
+                    // The link goes away with what it undoes.
+                    view.land_at(StartsAt::Usual);
+                }))
+                .into_any_element()
+        });
+        let foot = reach(self, steps.footer, back, t, cx);
+        rows.under.push(foot.into_any_element());
+        for handle in self.models.links() {
+            rows.stops.push(Stop {
+                id: SharedString::default(),
+                handle,
+                row: None,
+                picked: false,
+            });
+        }
+        Models::Steps(title, rows)
+    }
+
+    /// The model of some steps, which opens their models.
+    fn step_row(
+        &mut self,
+        id: SharedString,
+        row: &StepRow,
         rows: &mut Rows,
         t: &DesktopTheme,
         cx: &Context<Self>,
-    ) -> Option<&'static str> {
-        let models = run.model_picker()?;
-        let heading = models.heading();
-        rows.under.push(
-            panel_footer(Text::new("models-scope".into(), MODELS_SCOPE.into()), t)
-                .into_any_element(),
-        );
-        let (all, by_step, steps) = match models {
-            ModelPicker::Step { step, rows: models } => {
-                for model in models {
-                    let note = model.note.as_ref();
-                    let why = note.and_then(ModelNote::why).unwrap_or_default();
-                    let name = model.runner.clone().unwrap_or_default();
-                    let row = OptionRow {
-                        aside: note.map_or("", ModelNote::words).into(),
-                        why: why.replace('`', "").into(),
-                        off: !model.launches(),
-                        detail: model.detail.into(),
-                        picked: model.picked,
-                        ..OptionRow::new(format!("new-run-model-{name}"), model.label)
-                    };
-                    let action = Action::PickModel {
-                        step: Some(step.clone()),
-                        runner: model.runner,
-                    };
-                    let row = self.radio(row, rows, t, cx, move |view, window, cx| {
-                        view.close_picker(window, cx);
-                        view.act(action.clone(), cx);
-                        view.focus_box(window, cx);
-                    });
-                    rows.push(row);
-                }
-                rows.group = Some((Role::RadioGroup, heading));
-                return Some(heading);
-            }
-            ModelPicker::Steps {
-                all,
-                by_step,
-                steps,
-            } => (all, by_step, steps),
+    ) -> AnyElement {
+        let handle = self.handle(&id, cx);
+        rows.stop(&id, &handle, false);
+        let selector = id.to_string();
+        let sessions = row.sessions.clone();
+        let entered = id.clone();
+        let said = [row.changed.then(|| "Changed".to_string()), row.stop.clone()];
+        let said = said.into_iter().flatten().collect::<Vec<_>>().join(". ");
+        let ink = match (&row.model, row.changed) {
+            (None, _) => t.ink_muted(),
+            (_, true) => t.tone_accent_fg(),
+            _ => t.ink_primary(),
         };
-        let own = all.iter().any(|row| row.runner.is_none() && row.picked);
-        let mut values = model_values(&all, None);
-        if by_step {
-            values.insert(
-                0,
-                Value {
-                    label: CHOSEN_BY_STEP.into(),
-                    picked: true,
-                    off: true,
-                    pick: None,
-                },
-            );
-        }
-        let select = select_of("new-run-models-all", "Model for all steps", !own, false);
-        let choosing = Choosing { select, values };
-        self.setting("All steps", "", choosing, rows, t, cx);
-        rows.push(separator(t));
-        for step in steps {
-            match step.models {
-                Models::Open {
-                    rows: models,
-                    changed,
-                    words,
-                } => {
-                    let label = format!("Model for {}", step.step);
-                    let id = format!("new-run-models-{}", step.step);
-                    let values = model_values(&models, Some(&step.step));
-                    let select = select_of(id, label, changed, false);
-                    let choosing = Choosing { select, values };
-                    self.setting(&step.step, &words, choosing, rows, t, cx);
+        div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(row.label.clone())
+            .aria_value(row.reads.clone())
+            .when(!said.is_empty(), |line| line.aria_description(said))
+            .debug_selector(move || selector.clone())
+            .track_focus(&handle)
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(t.scaled(10.))
+            .min_h(t.scaled(40.))
+            .px(t.scaled(8.))
+            .py(t.scaled(6.))
+            .rounded(t.scaled(7.))
+            .text_size(t.scaled(13.))
+            .line_height(t.scaled(18.))
+            .cursor_pointer()
+            .hover(|line| line.bg(t.control_active()))
+            .focus_visible(|line| line.shadow(focus_ring(t)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(t.ink_body())
+                    .child(SharedString::from(row.label.clone()))
+                    .children(row.stop.clone().map(|stop| {
+                        div()
+                            .text_size(t.scaled(12.))
+                            .text_color(t.tone_warning_fg())
+                            .child(SharedString::from(stop))
+                    })),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(t.scaled(7.))
+                    .text_color(ink)
+                    .when(row.model.is_some(), |model| {
+                        model.font_weight(FontWeight::MEDIUM)
+                    })
+                    .children((row.model.as_ref()).map(|model| agent_mark(model.cli, t, 16., ink)))
+                    .child(SharedString::from(row.reads.clone())),
+            )
+            .child(Icon::Next.draw(t, 14., t.ink_muted()))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                if let Some(open) = &mut view.picker {
+                    open.entered = Some(entered.clone());
                 }
-                Models::Locked { label, words } => {
-                    let locked = div()
-                        .flex()
-                        .items_center()
-                        .gap(t.scaled(6.))
-                        .text_color(t.ink_muted())
-                        .child(Icon::Lock.draw(t, 14., t.ink_muted()))
-                        .child(SharedString::from(label));
-                    rows.push(setting_row(&step.step, locked, &words, t));
-                }
-            }
-        }
-        Some(heading)
+                view.models.open();
+                view.act(Action::Models(ModelsAction::Enter(sessions.clone())), cx);
+            }))
+            .into_any_element()
     }
 
     /// `choosing` beside its `label`, with `words` under both.
@@ -864,15 +920,12 @@ impl NewRunView {
                     value.label.clone(),
                     value.picked,
                     at == open.active,
-                    value.off,
                     &t,
                 );
-                let pick = value.pick.clone().filter(|_| !value.off);
-                row.when_some(pick, |row, pick| {
-                    row.on_click(cx.listener(move |view, _, _, cx| {
-                        view.pick_value(pick.clone(), cx);
-                    }))
-                })
+                let pick = value.pick.clone();
+                row.on_click(cx.listener(move |view, _, _, cx| {
+                    view.pick_value(pick.clone(), cx);
+                }))
             }))
             .on_mouse_down_out(cx.listener(move |view, event: &MouseDownEvent, _, cx| {
                 if !control.contains(&event.position) {
@@ -892,9 +945,8 @@ impl NewRunView {
     fn toggle_list(&mut self, id: &SharedString, values: &[Value], cx: &mut Context<Self>) {
         let open = self.list.as_ref().is_some_and(|list| list.id == *id);
         self.list = (!open).then(|| {
-            let picked = values.iter().position(|value| value.picked && !value.off);
-            let first = || values.iter().position(|value| !value.off);
-            let active = picked.or_else(first).unwrap_or_default();
+            let picked = values.iter().position(|value| value.picked);
+            let active = picked.unwrap_or_default();
             let scroll = ScrollHandle::new();
             scroll.scroll_to_item(active);
             OpenList {
@@ -926,20 +978,15 @@ impl NewRunView {
         };
         match stroke.key.as_str() {
             "down" | "up" => {
-                let on: Vec<usize> = (values.iter().enumerate())
-                    .filter(|(_, value)| !value.off)
-                    .map(|(at, _)| at)
-                    .collect();
-                let at = on.iter().position(|at| *at == list.active);
-                let next = neighbor(on.len(), at, stroke.key == "down");
-                if let Some(active) = next.and_then(|next| on.get(next)) {
-                    list.active = *active;
-                    list.scroll.scroll_to_item(*active);
+                let next = neighbor(values.len(), Some(list.active), stroke.key == "down");
+                if let Some(active) = next {
+                    list.active = active;
+                    list.scroll.scroll_to_item(active);
                     cx.notify();
                 }
             }
             "enter" | "space" => {
-                let picked = values.get(list.active).and_then(|value| value.pick.clone());
+                let picked = values.get(list.active).map(|value| value.pick.clone());
                 match picked {
                     Some(action) => self.pick_value(action, cx),
                     None => self.list = None,
@@ -973,34 +1020,4 @@ fn select_of(
         off,
         open: false,
     }
-}
-
-fn model_values(rows: &[ModelRow], step: Option<&str>) -> Vec<Value> {
-    rows.iter()
-        .map(|row| {
-            let label = row.name_among(rows);
-            let pick = Action::PickModel {
-                step: step.map(str::to_string),
-                runner: row.runner.clone(),
-            };
-            Value {
-                off: !row.launches(),
-                ..Value::new(&label, row.picked, pick)
-            }
-        })
-        .collect()
-}
-
-/// The one after `at`, or before it, of `count` that come round. From nowhere it is the first or
-/// the last.
-fn neighbor(count: usize, at: Option<usize>, forth: bool) -> Option<usize> {
-    let last = count.checked_sub(1)?;
-    Some(match (at, forth) {
-        (None, true) => 0,
-        (None, false) => last,
-        (Some(at), true) if at >= last => 0,
-        (Some(at), true) => at + 1,
-        (Some(0), false) => last,
-        (Some(at), false) => at - 1,
-    })
 }

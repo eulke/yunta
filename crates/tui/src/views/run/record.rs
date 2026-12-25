@@ -10,6 +10,7 @@ use yunta_protocol::views::{
 };
 use yunta_render::method_views::format_utc_timestamp_ms;
 use yunta_render::run_window::WritingBox;
+use yunta_render::views::session_model;
 
 use super::super::render_canonical_dag_lines;
 use super::evidence::{short_commit, Around, Tells};
@@ -363,8 +364,7 @@ impl Tells<'_> {
         let reviewed = counts.reviewed_commit.as_ref() == Some(&run.head_commit);
         let title = [
             Some(about),
-            Some(session.model.clone()),
-            counts.requested_effort.clone(),
+            Some(session_model(session)),
             Some(format!("visit {}", session.visit)),
             reviewed.then(|| "reviewed".to_string()),
             counts.uncertain.then(|| "uncertain".to_string()),
@@ -479,6 +479,9 @@ impl Tells<'_> {
             None => self.lines(vec![name], None),
         }
         self.quiet(&says.join(" · "));
+        for model in models_of(run, node) {
+            self.quiet(&model);
+        }
         let events = &self.screen.reads.events.held;
         let began: Vec<String> = (events.iter())
             .filter(|event| {
@@ -591,6 +594,27 @@ fn cost_says(prices: Option<bool>, tokens: u64) -> String {
         "About ${dollars}.{:02}, at $3 per million weighted tokens",
         cents % 100
     )
+}
+
+/// The model of each session of a step: the one that runs it, once it is open, else the one it
+/// starts with. A step with several reviewers says whose each is.
+fn models_of(run: &RunView, node: &NodeRouteView) -> Vec<String> {
+    let last = run.sessions.iter().rev().filter(|session| {
+        session.node == node.path && session.visit == node.visits && !session.model_name.is_empty()
+    });
+    let opened: Vec<&SessionView> = last.collect();
+    let is_alone = node.seats.len() == 1;
+    let seats = node.seats.iter().map(|seat| {
+        let mut own = opened.iter();
+        let own = own.find(|session| is_alone || session.runner == seat.role.as_str());
+        let model = own.map_or_else(|| seat.model.clone(), |session| session_model(session));
+        if is_alone {
+            model
+        } else {
+            format!("{}: {model}", seat.role)
+        }
+    });
+    seats.collect()
 }
 
 /// How a step stands, in the words the Inbox and the list of runs use for the same.

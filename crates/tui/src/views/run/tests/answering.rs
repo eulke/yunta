@@ -22,7 +22,7 @@ fn answers_sent(watched: &Watched) -> usize {
 }
 
 /// Lets the clock go on until the window waits for nothing it said it waits for.
-fn waits(watched: &mut Watched) {
+pub(super) fn waits(watched: &mut Watched) {
     for _ in 0..MOST_KEYS {
         let blocked = |watched: &Watched| {
             let open = watched.screen().confirmation();
@@ -68,7 +68,7 @@ fn signs_from(mut watched: Watched) -> Watched {
 }
 
 /// Presses Enter while the row of keys says that it reads on, and says how many times that was.
-fn reads_on(watched: &mut Watched) -> usize {
+pub(super) fn reads_on(watched: &mut Watched) -> usize {
     let mut pages = 0;
     while watched.at.look().keys().contains("Read on") {
         assert!(pages < MOST_KEYS, "it never ends");

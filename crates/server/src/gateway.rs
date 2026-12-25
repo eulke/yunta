@@ -26,7 +26,8 @@ use http::{HeaderMap, StatusCode};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use yunta_domain::policy::PolicyKeyPair;
+use yunta_domain::config::KnownCli;
+use yunta_domain::policy::{token_allows_model, PolicyKeyPair};
 use yunta_engine::trust::http_client_builder;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_sandbox::ca_bundle::CaBundle;
@@ -1073,7 +1074,9 @@ impl GatewayState {
                     "gateway request must specify an allowed string `model` field",
                 ));
             };
-            if !claims.allowed_models.iter().any(|m| m == model) {
+            let config = self.snapshot();
+            let cli = config.canonical_provider_kind().and_then(KnownCli::from_id);
+            if !token_allows_model(&claims.allowed_models, cli, model) {
                 return Err(ProtocolError::new(
                     ErrorCode::Forbidden,
                     Some("gateway_model_denied"),

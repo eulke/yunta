@@ -271,6 +271,23 @@ export class LiveRun {
         );
         break;
       }
+      case "read_models":
+        this.ask(
+          "provider.models",
+          { refresh: call.refresh },
+          (lists) => model.modelsRead(call.refresh, lists),
+          () => model.modelsUnread(call.refresh),
+        );
+        break;
+      case "read_providers":
+        // Without an answer the person goes on with what the lists of models say.
+        this.ask(
+          "provider.status",
+          {},
+          (providers) => model.providersRead(providers),
+          () => null,
+        );
+        break;
       case "read_voice": {
         const { session_id: session } = call.params;
         const paint = (reaction: Reaction) => {
@@ -396,7 +413,7 @@ export class LiveRun {
     method: M,
     params: MethodParams<M>,
     answered: (result: MethodResult<M>) => Reaction | null,
-    refused: (error: ProtocolError) => Reaction,
+    refused: (error: ProtocolError) => Reaction | null,
   ): void {
     const { drops } = this;
     const land = (tell: () => Reaction | null) =>

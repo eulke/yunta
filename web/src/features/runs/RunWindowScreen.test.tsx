@@ -257,7 +257,8 @@ describe("what an address opens", () => {
 
   it("is another decision when another address comes, on the same page", async () => {
     const app = await open("failed_and_scope_asked");
-    expect(screen.getByRole("heading", { name: "tests failed: exit 101" })).toBeTruthy();
+    const failure = "tests failed. How should the run go on?";
+    expect(screen.getByRole("heading", { name: failure })).toBeTruthy();
     await app.user.type(message(), "Count them too.");
     await act(() => app.router.navigate({ to: `${RUN_ADDRESS}/decisions/${SCOPE}` as never }));
     await settle();
@@ -317,6 +318,75 @@ describe("where the focus goes", () => {
     await moves(app, "plan_gate_noted_by_leo");
     await moves(app, "before_building");
     expect(document.activeElement?.tagName).not.toBe("TEXTAREA");
+  });
+});
+
+describe("the picker of the model a stopped run goes on with", () => {
+  const pill = () => screen.getByRole("button", { name: /^Model: /, hidden: true });
+  const picker = () => screen.queryByRole("dialog", { name: "Model" });
+
+  it.each(["stopped", "out_of_quota"])("is not there for who only reads, at %s", async (moment) => {
+    const daemon = new RunDaemon(moment, "viewer");
+    // The daemon names nobody to write to for a person who may neither answer nor start a run.
+    daemon.at.thread.addressees = [];
+    await open(moment, { daemon });
+    expect(document.querySelector(".run-foot")?.textContent).toMatch(/^You can read this run\./);
+    const goesOn = /^(Model: |Resume|Retry|Continue)/;
+    expect(screen.queryByRole("button", { name: goesOn, hidden: true })).toBeNull();
+  });
+
+  it("closes first with Escape, and gives the focus back to its pill", async () => {
+    const app = await open("stopped");
+    await app.user.click(button("Record"));
+    expect(evidence()).toBeTruthy();
+    await app.user.click(pill());
+    expect(picker()?.contains(document.activeElement)).toBe(true);
+    await app.user.keyboard("{Escape}");
+    await settle();
+    expect([picker(), evidence() !== null]).toEqual([null, true]);
+    expect(document.activeElement).toBe(pill());
+    await app.user.keyboard("{Escape}");
+    expect(evidence()).toBeNull();
+  });
+
+  it("leads to another model with the keyboard alone, and stays open while a pick adds a button", async () => {
+    const app = await open("stopped");
+    const press = async (keys: string) => {
+      await app.user.keyboard(keys);
+      await settle();
+    };
+    const goesOn = () => screen.queryByRole("button", { name: "Continue", hidden: true });
+    pill().focus();
+    await press("{Enter}");
+    const opened = picker();
+    expect([opened !== null, goesOn()]).toEqual([true, null]);
+    await press("{ArrowDown}");
+    expect(goesOn()).toBeTruthy();
+    expect(picker(), "it is the same one").toBe(opened);
+    expect(document.activeElement?.getAttribute("aria-checked")).toBe("true");
+    await press("{Enter}");
+    expect(picker()).toBeNull();
+    expect(document.activeElement).toBe(pill());
+    await app.user.tab();
+    expect(document.activeElement).toBe(goesOn());
+    await press("{Enter}");
+    expect(confirmation()).toBeTruthy();
+    expect(app.daemon.sent, "nothing goes out before it is signed").toEqual([]);
+  });
+
+  it("closes when the person presses anywhere else in the box, and that press lands", async () => {
+    const app = await open("stopped");
+    await app.user.click(pill());
+    expect(picker()).toBeTruthy();
+    await app.user.click(message());
+    await settle();
+    expect(picker()).toBeNull();
+    expect(document.activeElement).toBe(message());
+    await app.user.click(pill());
+    await app.user.click(button("Resume"));
+    await settle();
+    expect([picker(), confirmation() !== null]).toEqual([null, true]);
+    expect(document.activeElement).toBe(confirmation());
   });
 });
 

@@ -5,8 +5,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use serde_json::{json, Value};
+use yunta_testkit::models::{claude_initialize, claude_settings};
 use yunta_testkit::script::{
-    find_script_arg, home, invoke_bridge_tool, load_script, KeptConversation, TurnAction,
+    find_script_arg, hang, home, invoke_bridge_tool, list_refusal, load_script, DoubleScript,
+    KeptConversation, ModelListAnswer, TurnAction,
 };
 
 fn main() -> ExitCode {
@@ -49,6 +51,13 @@ fn main() -> ExitCode {
             model_arg.unwrap_or_default()
         );
         return ExitCode::from(5);
+    }
+
+    if let Some(expected) = &script.expect_model {
+        if model_arg.as_ref() != Some(expected) {
+            eprintln!("fake-claude: expected --model `{expected}`, got {model_arg:?}");
+            return ExitCode::from(5);
+        }
     }
 
     // Check `--effort` when expected by the script.
@@ -115,6 +124,12 @@ fn main() -> ExitCode {
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
+        if val.get("type").and_then(Value::as_str) == Some("control_request") {
+            if let Some(reply) = answer_control_request(&val, &script) {
+                emit(&mut stdout, &reply);
+            }
+            continue;
+        }
         if val.get("type").and_then(Value::as_str) != Some("user") {
             continue;
         }
@@ -478,6 +493,22 @@ fn main() -> ExitCode {
                 TurnAction::FailTurn { message } => {
                     failed_msg = Some(message);
                 }
+                TurnAction::RefuseModel => {
+                    let words = "It is not a model you can use.";
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "type": "assistant",
+                            "session_id": session_id,
+                            "error": "model_not_found",
+                            "message": {
+                                "role": "assistant",
+                                "content": [{ "type": "text", "text": words }]
+                            }
+                        }),
+                    );
+                    failed_msg = Some(words.to_string());
+                }
                 TurnAction::ExitWithCode { code, stderr } => {
                     if !stderr.is_empty() {
                         eprintln!("{stderr}");
@@ -575,6 +606,26 @@ fn wait_for_control_allow<B: BufRead>(lines: &mut io::Lines<B>, req_id: &str) ->
         }
     }
     false
+}
+
+/// What Claude Code answers to a control request, or `None` for one the double does not take.
+fn answer_control_request(request: &Value, script: &DoubleScript) -> Option<Value> {
+    let answer = match request.pointer("/request/subtype")?.as_str()? {
+        "initialize" => claude_initialize(&script.models),
+        "get_settings" => claude_settings(&script.models),
+        _ => return None,
+    };
+    let id = request.get("request_id")?;
+    let response = match script.model_list {
+        ModelListAnswer::Models => {
+            json!({ "subtype": "success", "request_id": id, "response": answer })
+        }
+        ModelListAnswer::Refuses => {
+            json!({ "subtype": "error", "request_id": id, "error": list_refusal() })
+        }
+        ModelListAnswer::Hangs => hang(),
+    };
+    Some(json!({ "type": "control_response", "response": response }))
 }
 
 fn parse_claude_mcp_bridge(args: &[String]) -> Option<(PathBuf, PathBuf)> {

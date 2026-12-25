@@ -9,10 +9,11 @@ import { act, cleanup, fireEvent, screen, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProjectChoice } from "../../components/projectChoices";
+import { onScreenOf, settle } from "../../lib/onScreen";
 import { YuntaRpcError } from "../../protocol/client";
 import type { InitializeResult, PreflightIssue, RunView } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
-import { ADMIN, DaemonStub, onScreenOf, renderApp, settle } from "./newRunApp";
+import { ADMIN, DaemonStub, renderApp } from "./newRunApp";
 import { refusalOf, reportOf, SCRIPT, scriptSummaries, type Verdict } from "./newRunScript";
 
 const RUNNER: InitializeResult = { ...ADMIN, role: "runner" };
@@ -102,8 +103,6 @@ async function write(text: string) {
 }
 
 const title = () => screen.getByRole("heading", { level: 1 }).textContent;
-const describedBy = (control: Element) =>
-  document.getElementById(control.getAttribute("aria-describedby") ?? "")?.textContent;
 const words = () => screen.getAllByRole("alert").map((alert) => alert.textContent);
 const starts = (daemon: DaemonStub) => daemon.sentTo("run.start").map(({ params }) => params);
 
@@ -470,47 +469,64 @@ describe("under a hand and a keyboard", () => {
     expect(document.activeElement).toBe(pill);
   });
 
-  // The mark of a model is two words, and nothing on a phone shows more under a pointer.
-  it("says in full why a model is marked and what takes over from it", async () => {
-    const after = "Falls back to opus · high, then gpt-6.2-sol · medium";
-    const verdict: Verdict = {
-      ran_out: { "reviewer-alt": "Antigravity ran out of quota." },
-      cannot_launch: { builder: { run: { code: "x", message: "`codex` is too old", fix: "" } } },
-    };
-    await open("/new?workflow=tidy", {}, verdict);
-    await user.click(screen.getByRole("button", { name: /^Model: / }));
-    const ranOut = screen.getByRole("radio", { name: /^gemini-4-neon/ });
-    expect(ranOut.textContent).toContain("Quota warning");
-    expect(ranOut.textContent).toContain(after);
-    expect(ranOut.textContent).toContain("Antigravity ran out of quota.");
-    const cannot = screen.getByRole("radio", { name: /^gpt-6.2-sol/ });
-    expect(cannot.textContent).toContain("Not available");
-    expect(cannot.textContent).toContain("codex is too old.");
-    cleanup();
+  /** The picker of models, opened by the keys on its pill. */
+  async function openModels() {
+    const pill = screen.getByRole("button", { name: /^Model: / });
+    pill.focus();
+    await user.keyboard("{Enter}");
+    return pill;
+  }
 
-    await open("/new?workflow=release", {}, verdict);
-    await user.click(screen.getByRole("button", { name: /^Model: / }));
-    const notes = screen.getByRole<HTMLSelectElement>("combobox", { name: "Model for notes" });
-    const offered = [...notes.options].map((option) => [option.text, option.disabled]);
-    expect(offered).toEqual([
-      ["gpt-6.2-sol · medium · Not available", true],
-      ["opus · high", false],
-      ["gemini-4-neon · Quota warning", false],
+  it("opens the models on the one in force, and picks and starts with the keys alone", async () => {
+    const { daemon } = await open("/new?workflow=tidy");
+    await write("Round refunds");
+    const pill = await openModels();
+    const models = screen.getByRole("radiogroup", { name: "Model" });
+    const inForce = within(models).getByRole("radio", { name: /^Opus 5.6/ });
+    expect(document.activeElement).toBe(inForce);
+    expect(inForce.getAttribute("aria-checked")).toBe("true");
+    await user.keyboard("{ArrowDown}{ArrowRight}{Enter}");
+    await settle();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(pill);
+    expect(pill.textContent).toContain("Sonnet 5.6 · Extra high");
+    await user.keyboard("{Meta>}{Enter}{/Meta}");
+    await settle();
+    expect(starts(daemon)).toEqual([
+      expect.objectContaining({
+        models: [
+          { runner: "reviewer", provider: "claude", model: "claude-sonnet-5-6", effort: "xhigh" },
+        ],
+      }),
     ]);
-    await user.selectOptions(notes, "reviewer-alt");
-    expect(notes.selectedOptions[0]?.text).toBe("gemini-4-neon");
-    expect(describedBy(notes)).toBe(`Quota warning. ${after}`);
   });
 
-  // A native list whose value is none of its options shows the first one, as if it were picked.
-  it("shows the runner of a step that nobody declared, and not a model in its place", async () => {
-    await open("/new?workflow=release", {}, { not_declared: ["reviewer"] });
-    await user.click(screen.getByRole("button", { name: /^Model: / }));
-    const notes = screen.getByRole<HTMLSelectElement>("combobox", { name: "Model for notes" });
-    expect(notes.selectedOptions[0]?.text).toBe("reviewer");
-    expect(describedBy(notes)).toBe("Not declared");
-    await user.selectOptions(notes, "builder");
-    expect(notes.selectedOptions[0]?.text).toBe("gpt-6.2-sol · medium");
+  it("goes back from the models of a step, and then closes, with Escape", async () => {
+    await open("/new");
+    const pill = await openModels();
+    screen.getByRole("button", { name: /^implement: / }).focus();
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("heading", { name: "implement" })).toBeTruthy();
+    await user.keyboard("{Escape}");
+    expect(screen.getByRole("heading", { name: "Models" })).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: /^implement: / }));
+    await user.keyboard("{Escape}");
+    await settle();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(pill);
+  });
+
+  // The mark of a CLI is a drawing, so a screen reader hears the provider in words.
+  it("tells a screen reader the provider in words", async () => {
+    await open("/new?workflow=tidy");
+    const pill = await openModels();
+    expect(pill.getAttribute("aria-label")).toBe("Model: Opus 5.6, High effort, Claude Code");
+    for (const mark of document.querySelectorAll(".provider-mark")) {
+      expect(mark.getAttribute("aria-hidden")).toBe("true");
+    }
+    await user.click(screen.getByRole("radio", { name: /^GPT 6.2 Sol/ }));
+    expect(pill.getAttribute("aria-label")).toBe("Model: GPT 6.2 Sol, High effort, Codex");
+    expect(pill.dataset.pill).toBe("changed");
   });
 
   it("starts from inside a picker with the start keys", async () => {

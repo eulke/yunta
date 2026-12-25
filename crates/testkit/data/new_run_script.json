@@ -7,29 +7,190 @@
     "branches": ["feature/retries", "main", "release/2.4"],
     "uncommitted_files": 3
   },
-  "models": [
+  "now": 1790000000000,
+  "lists": [
+    {
+      "provider": "claude",
+      "provider_name": "Claude Code",
+      "cli": "claude",
+      "source": "live",
+      "default_model": "claude-opus-5-6",
+      "models": [
+        {
+          "id": "claude-opus-5-6",
+          "name": "Opus 5.6",
+          "about": "For hard work that takes many steps",
+          "family": { "id": "opus", "name": "Opus" },
+          "version": "5.6",
+          "latest": true,
+          "efforts": ["low", "medium", "high", "xhigh", "max"],
+          "default_effort": "high"
+        },
+        {
+          "id": "claude-sonnet-5-6",
+          "name": "Sonnet 5.6",
+          "about": "Quick at everyday changes",
+          "family": { "id": "sonnet", "name": "Sonnet" },
+          "version": "5.6",
+          "latest": true,
+          "efforts": ["low", "medium", "high", "xhigh", "max"],
+          "default_effort": "high"
+        },
+        {
+          "id": "claude-haiku-5-5",
+          "name": "Haiku 5.5",
+          "about": "Fastest for small answers",
+          "family": { "id": "haiku", "name": "Haiku" },
+          "version": "5.5",
+          "latest": true,
+          "efforts": ["low", "medium", "high"],
+          "default_effort": "medium"
+        },
+        {
+          "id": "claude-opus-5-5",
+          "name": "Opus 5.5",
+          "about": "For hard work that takes many steps",
+          "family": { "id": "opus", "name": "Opus" },
+          "version": "5.5",
+          "latest": false,
+          "efforts": ["low", "medium", "high", "xhigh", "max"],
+          "default_effort": "high"
+        },
+        {
+          "id": "claude-haiku-4-5",
+          "name": "Haiku 4.5",
+          "about": "Fastest for small answers",
+          "family": { "id": "haiku", "name": "Haiku" },
+          "version": "4.5",
+          "latest": false,
+          "efforts": []
+        }
+      ],
+      "checked_at": 1789999880000
+    },
+    {
+      "provider": "codex",
+      "provider_name": "Codex",
+      "cli": "codex",
+      "source": "live",
+      "default_model": "gpt-6.3-astra",
+      "models": [
+        {
+          "id": "gpt-6.3-astra",
+          "name": "GPT 6.3 Astra",
+          "about": "For the hardest problems",
+          "family": { "id": "gpt-astra", "name": "GPT Astra" },
+          "version": "6.3",
+          "latest": true,
+          "efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+          "default_effort": "medium"
+        },
+        {
+          "id": "gpt-6.2-sol",
+          "name": "GPT 6.2 Sol",
+          "about": "For everyday code",
+          "family": { "id": "gpt-sol", "name": "GPT Sol" },
+          "version": "6.2",
+          "latest": true,
+          "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+          "default_effort": "low"
+        },
+        {
+          "id": "gpt-6.2-astra",
+          "name": "GPT 6.2 Astra",
+          "about": "For the hardest problems",
+          "family": { "id": "gpt-astra", "name": "GPT Astra" },
+          "version": "6.2",
+          "latest": false,
+          "efforts": ["low", "medium", "high", "xhigh", "max"],
+          "default_effort": "medium"
+        }
+      ],
+      "checked_at": 1789999700000
+    },
+    {
+      "provider": "antigravity",
+      "provider_name": "Antigravity",
+      "cli": "antigravity",
+      "source": "live",
+      "models": [
+        {
+          "id": "gemini-4-neon",
+          "name": "Gemini 4 Neon",
+          "family": { "id": "gemini-neon", "name": "Gemini Neon" },
+          "version": "4",
+          "latest": true,
+          "efforts": ["low", "medium", "high", "xhigh"],
+          "default_effort": "high"
+        },
+        {
+          "id": "gemini-carbon",
+          "name": "Gemini Carbon",
+          "family": { "id": "gemini-carbon", "name": "Gemini Carbon" },
+          "latest": true,
+          "efforts": ["low", "medium", "high"],
+          "default_effort": "high"
+        },
+        {
+          "id": "gemini-3-neon",
+          "name": "Gemini 3 Neon",
+          "family": { "id": "gemini-neon", "name": "Gemini Neon" },
+          "version": "3",
+          "latest": false,
+          "efforts": ["low", "high"]
+        }
+      ],
+      "checked_at": 1789992800000
+    }
+  ],
+  "runners": [
     {
       "name": "builder",
       "provider": "codex",
-      "provider_name": "Codex",
-      "model": "gpt-6.2-sol",
+      "rule": "Latest GPT Sol",
+      "model": {
+        "provider": "codex",
+        "cli": "codex",
+        "id": "gpt-6.2-sol",
+        "name": "GPT 6.2 Sol",
+        "effort": "medium"
+      },
       "effort": "medium",
       "fallback": []
     },
     {
       "name": "reviewer",
       "provider": "claude",
-      "provider_name": "Claude Code",
-      "model": "opus",
+      "rule": "Latest Opus",
+      "model": {
+        "provider": "claude",
+        "cli": "claude",
+        "id": "claude-opus-5-6",
+        "name": "Opus 5.6",
+        "effort": "high"
+      },
       "effort": "high",
       "fallback": []
     },
     {
       "name": "reviewer-alt",
       "provider": "antigravity",
-      "provider_name": "Antigravity",
-      "model": "gemini-4-neon",
+      "rule": "Antigravity default",
       "fallback": ["reviewer", "builder"]
+    },
+    {
+      "name": "fixer",
+      "provider": "claude",
+      "rule": "Opus 5.5",
+      "model": {
+        "provider": "claude",
+        "cli": "claude",
+        "id": "claude-opus-5-5",
+        "name": "Opus 5.5",
+        "effort": "medium"
+      },
+      "effort": "medium",
+      "fallback": ["builder"]
     }
   ],
   "recent_runs": [
@@ -220,12 +381,18 @@
         ]
       },
       "steps": [
-        { "path": "plan", "runners": ["reviewer"], "loads": "run" },
-        { "path": "implement", "runners": ["builder"], "loads": "run" },
+        { "path": "plan", "seats": [{ "role": "reviewer", "runner": "reviewer" }], "loads": "run" },
+        {
+          "path": "implement",
+          "seats": [{ "role": "builder", "runner": "builder" }],
+          "loads": "run"
+        },
         {
           "path": "review",
-          "runners": ["reviewer", "reviewer-alt"],
-          "locked": "This step requires multiple reviewers.",
+          "seats": [
+            { "role": "reviewer", "runner": "reviewer" },
+            { "role": "reviewer-alt", "runner": "reviewer-alt" }
+          ],
           "loads": "run"
         }
       ],
@@ -293,10 +460,16 @@
             "values": ["slow", "fast"]
           },
           { "name": "count", "kind": { "type": "int" }, "required": false },
-          { "name": "plan", "kind": { "type": "document", "document": "tasks" }, "required": false }
+          {
+            "name": "plan",
+            "kind": { "type": "document", "document": "tasks" },
+            "required": false
+          }
         ]
       },
-      "steps": [{ "path": "change", "runners": ["builder"], "loads": "run" }],
+      "steps": [
+        { "path": "change", "seats": [{ "role": "builder", "runner": "builder" }], "loads": "run" }
+      ],
       "outline": {
         "summary": "Edits in its own worktree and opens a PR to main.",
         "stops": [
@@ -330,12 +503,12 @@
           }
         ]
       },
-      "steps": [{ "path": "tidy", "runners": ["reviewer"], "loads": "run" }],
+      "steps": [
+        { "path": "tidy", "seats": [{ "role": "reviewer", "runner": "reviewer" }], "loads": "run" }
+      ],
       "outline": {
         "summary": "Edits in its own worktree.",
-        "stops": [
-          { "kind": "agent", "label": "tidy", "mark": "ahead", "runners": ["reviewer"] }
-        ]
+        "stops": [{ "kind": "agent", "label": "tidy", "mark": "ahead", "runners": ["reviewer"] }]
       }
     },
     {
@@ -363,14 +536,95 @@
         "has_agents": true
       },
       "steps": [
-        { "path": "notes", "runners": ["reviewer"], "loads": "run" },
-        { "path": "publish/announce", "runners": ["reviewer"], "loads": "person" }
+        {
+          "path": "notes",
+          "seats": [{ "role": "reviewer", "runner": "reviewer" }],
+          "loads": "run"
+        },
+        {
+          "path": "publish/announce",
+          "seats": [{ "role": "reviewer", "runner": "reviewer" }],
+          "loads": "person"
+        }
       ],
       "outline": {
         "summary": "Edits in its own worktree and runs the acme/publish workflow.",
         "stops": [
           { "kind": "agent", "label": "notes", "mark": "ahead", "runners": ["reviewer"] },
           { "kind": "call", "label": "publish", "mark": "ahead" }
+        ]
+      }
+    },
+    {
+      "listed": {
+        "name": "deep",
+        "place": { "kind": "project" },
+        "description": "Plans, changes, fixes and audits, with two reviewers that must not agree by accident",
+        "node_count": 4,
+        "has_agents": true
+      },
+      "steps": [
+        { "path": "plan", "seats": [{ "role": "builder", "runner": "builder" }], "loads": "run" },
+        {
+          "path": "implement",
+          "seats": [{ "role": "builder", "runner": "builder" }],
+          "loads": "run"
+        },
+        { "path": "fix", "seats": [{ "role": "fixer", "runner": "fixer" }], "loads": "run" },
+        {
+          "path": "audit",
+          "seats": [
+            { "role": "reviewer", "runner": "reviewer" },
+            { "role": "reviewer-alt", "runner": "reviewer-alt" }
+          ],
+          "distinct": "model",
+          "loads": "run"
+        }
+      ],
+      "outline": {
+        "summary": "Edits in its own worktree.",
+        "stops": [
+          { "kind": "agent", "label": "plan", "mark": "ahead", "runners": ["builder"] },
+          { "kind": "agent", "label": "implement", "mark": "ahead", "runners": ["builder"] },
+          { "kind": "agent", "label": "fix", "mark": "ahead", "runners": ["fixer"] },
+          {
+            "kind": "agent",
+            "label": "audit",
+            "mark": "ahead",
+            "runners": ["reviewer", "reviewer-alt"]
+          }
+        ]
+      }
+    },
+    {
+      "listed": {
+        "name": "twins",
+        "place": { "kind": "project" },
+        "description": "Makes a change that two reviewers of one runner read",
+        "node_count": 2,
+        "has_agents": true
+      },
+      "steps": [
+        { "path": "change", "seats": [{ "role": "builder", "runner": "builder" }], "loads": "run" },
+        {
+          "path": "review",
+          "seats": [
+            { "role": "review-1", "runner": "reviewer" },
+            { "role": "review-2", "runner": "reviewer" }
+          ],
+          "loads": "run"
+        }
+      ],
+      "outline": {
+        "summary": "Edits in its own worktree.",
+        "stops": [
+          { "kind": "agent", "label": "change", "mark": "ahead", "runners": ["builder"] },
+          {
+            "kind": "agent",
+            "label": "review",
+            "mark": "ahead",
+            "runners": ["reviewer", "reviewer"]
+          }
         ]
       }
     }
@@ -401,7 +655,7 @@
           "step": "pills_show",
           "pills": [
             { "name": "Workflow", "label": "acme/build", "state": "default" },
-            { "name": "Model", "label": "Default models", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
             { "name": "Decisions", "label": "Asks when needed", "state": "default" }
           ]
         },
@@ -411,7 +665,16 @@
         },
         {
           "step": "stops_show",
-          "stops": ["plan", "depth", "steps depend on depth", "implement", "review", "tests", "ship", "pr"]
+          "stops": [
+            "plan",
+            "depth",
+            "steps depend on depth",
+            "implement",
+            "review",
+            "tests",
+            "ship",
+            "pr"
+          ]
         },
         { "step": "notice_says", "words": null },
         { "step": "warnings_show", "words": [] },
@@ -562,7 +825,7 @@
           "step": "pills_show",
           "pills": [
             { "name": "Workflow", "label": "ship", "state": "default" },
-            { "name": "Model", "label": "gpt-6.2-sol · medium", "state": "default" },
+            { "name": "Model", "label": "GPT 6.2 Sol · Medium", "state": "default" },
             { "name": "Options", "label": "1 option changed", "state": "problem" }
           ]
         },
@@ -598,7 +861,7 @@
           "step": "pills_show",
           "pills": [
             { "name": "Workflow", "label": "ship", "state": "default" },
-            { "name": "Model", "label": "gpt-6.2-sol · medium", "state": "default" },
+            { "name": "Model", "label": "GPT 6.2 Sol · Medium", "state": "default" },
             { "name": "Options", "label": "1 option changed", "state": "changed" }
           ]
         }
@@ -606,7 +869,7 @@
     },
     {
       "name": "a_model_that_cannot_launch_offers_another",
-      "rule": "A model that cannot launch marks its pill, and the notice says why and offers one that can; taking it asks again and clears both.",
+      "rule": "A model that cannot launch marks its pill, and the notice says why and offers one that can, at the effort the runner asks for; taking it asks again and clears both.",
       "steps": [
         { "step": "open" },
         { "step": "preflight_sent", "workflow": "acme/build" },
@@ -628,7 +891,7 @@
             }
           ],
           "cannot_launch": {
-            "reviewer": {
+            "claude": {
               "run": {
                 "code": "provider_binary_not_found",
                 "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
@@ -638,24 +901,28 @@
           }
         },
         {
-          "step": "pills_show",
-          "pills": [
-            { "name": "Workflow", "label": "tidy", "state": "default" },
-            { "name": "Model", "label": "opus · high", "state": "problem" },
-            { "name": "Options", "label": "Options", "state": "default" }
-          ]
+          "step": "model_pill_shows",
+          "label": "Opus 5.6 · High",
+          "provider": "Claude Code",
+          "marks": ["claude"],
+          "spoken": "Model: Opus 5.6, High effort, Claude Code",
+          "state": "problem"
         },
         {
           "step": "notice_says",
           "words": "Claude Code is not available here. `claude` is not on PATH. Install it or use another model."
         },
-        { "step": "ways_out", "labels": ["Use gpt-6.2-sol · medium", "Check again"] },
-        { "step": "take_way_out", "label": "Use gpt-6.2-sol · medium" },
-        { "step": "preflight_sent", "workflow": "tidy", "runners": { "tidy": "builder" } },
+        { "step": "ways_out", "labels": ["Use GPT 6.2 Sol", "Check again"] },
+        { "step": "take_way_out", "label": "Use GPT 6.2 Sol" },
+        {
+          "step": "preflight_sent",
+          "workflow": "tidy",
+          "models": [{ "runner": "reviewer", "provider": "codex", "model": "gpt-6.2-sol" }]
+        },
         {
           "step": "report",
           "cannot_launch": {
-            "reviewer": {
+            "claude": {
               "run": {
                 "code": "provider_binary_not_found",
                 "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
@@ -665,12 +932,12 @@
           }
         },
         {
-          "step": "pills_show",
-          "pills": [
-            { "name": "Workflow", "label": "tidy", "state": "default" },
-            { "name": "Model", "label": "gpt-6.2-sol · medium", "state": "changed" },
-            { "name": "Options", "label": "Options", "state": "default" }
-          ]
+          "step": "model_pill_shows",
+          "label": "GPT 6.2 Sol · High",
+          "provider": "Codex",
+          "marks": ["codex"],
+          "spoken": "Model: GPT 6.2 Sol, High effort, Codex",
+          "state": "changed"
         },
         { "step": "notice_says", "words": null }
       ]
@@ -699,7 +966,7 @@
             }
           ],
           "cannot_launch": {
-            "reviewer": {
+            "claude": {
               "run": {
                 "code": "provider_binary_not_found",
                 "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
@@ -730,7 +997,7 @@
             }
           ],
           "cannot_launch": {
-            "reviewer": {
+            "claude": {
               "run": {
                 "code": "provider_binary_not_found",
                 "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
@@ -751,7 +1018,7 @@
           "step": "pills_show",
           "pills": [
             { "name": "Workflow", "label": "tidy", "state": "default" },
-            { "name": "Model", "label": "opus · high", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 · High", "state": "default" },
             { "name": "Options", "label": "Options", "state": "default" }
           ]
         }
@@ -781,7 +1048,7 @@
             }
           ],
           "cannot_launch": {
-            "reviewer": {
+            "claude": {
               "run": {
                 "code": "provider_binary_not_found",
                 "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
@@ -809,7 +1076,7 @@
             }
           ],
           "cannot_launch": {
-            "reviewer": {
+            "claude": {
               "run": {
                 "code": "provider_binary_not_found",
                 "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
@@ -824,7 +1091,7 @@
           "step": "notice_says",
           "words": "Claude Code is not available here. `claude` is not on PATH. Install it or use another model."
         },
-        { "step": "way_out_focused", "label": "Use gpt-6.2-sol · medium" },
+        { "step": "way_out_focused", "label": "Use GPT 6.2 Sol" },
         { "step": "field_shows", "field": "request", "text": "Tidy the docs" },
         { "step": "nothing_sent" }
       ]
@@ -844,7 +1111,8 @@
         { "step": "start_says", "words": "Starting…" },
         { "step": "type", "field": "request", "text": "Something else" },
         { "step": "leave_field", "field": "request" },
-        { "step": "pick_model", "path": "tidy", "runner": "builder" },
+        { "step": "open_models" },
+        { "step": "models_open", "open": false },
         { "step": "start_from", "branch": "release/2.4" },
         { "step": "pick_workflow", "workflow": "check" },
         { "step": "start" },
@@ -855,7 +1123,7 @@
           "step": "pills_show",
           "pills": [
             { "name": "Workflow", "label": "tidy", "state": "default" },
-            { "name": "Model", "label": "opus · high", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 · High", "state": "default" },
             { "name": "Options", "label": "Options", "state": "default" }
           ]
         },
@@ -904,7 +1172,7 @@
           "step": "pills_show",
           "pills": [
             { "name": "Workflow", "label": "ship", "state": "default" },
-            { "name": "Model", "label": "gpt-6.2-sol · medium", "state": "default" },
+            { "name": "Model", "label": "GPT 6.2 Sol · Medium", "state": "default" },
             { "name": "Options", "label": "Options", "state": "default" }
           ]
         }
@@ -935,8 +1203,8 @@
       ]
     },
     {
-      "name": "picking_a_model_for_the_only_step",
-      "rule": "The model of a workflow's only step is on the pill; another is sent for that step, and the default picked back is not sent.",
+      "name": "the_model_of_a_run_with_one_step",
+      "rule": "A run whose steps share one runner has no list of steps: the picker opens on its models, grouped by provider with the newest of each family first. Another is sent for that runner, and the default picked back is not sent.",
       "steps": [
         { "step": "open" },
         { "step": "preflight_sent", "workflow": "acme/build" },
@@ -944,99 +1212,1039 @@
         { "step": "preflight_sent", "workflow": "tidy" },
         { "step": "report" },
         {
-          "step": "pills_show",
-          "pills": [
-            { "name": "Workflow", "label": "tidy", "state": "default" },
-            { "name": "Model", "label": "opus · high", "state": "default" },
-            { "name": "Options", "label": "Options", "state": "default" }
+          "step": "model_pill_shows",
+          "label": "Opus 5.6 · High",
+          "provider": "Claude Code",
+          "marks": ["claude"],
+          "spoken": "Model: Opus 5.6, High effort, Claude Code",
+          "state": "default"
+        },
+        { "step": "open_models" },
+        { "step": "models_open", "open": true },
+        {
+          "step": "models_show",
+          "title": "Model",
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [
+                { "label": "Opus 5.6", "tag": "Workflow default", "picked": true },
+                { "label": "Sonnet 5.6" },
+                { "label": "Haiku 5.5" }
+              ],
+              "older": { "label": "2 older versions" }
+            },
+            {
+              "provider": "Codex",
+              "rows": [{ "label": "GPT 6.3 Astra" }, { "label": "GPT 6.2 Sol" }],
+              "older": { "label": "1 older version" }
+            },
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [{ "label": "Gemini 4 Neon" }, { "label": "Gemini Carbon" }],
+              "older": { "label": "1 older version" }
+            }
           ]
         },
-        { "step": "pick_model", "path": "tidy", "runner": "builder" },
-        { "step": "preflight_sent", "workflow": "tidy", "runners": { "tidy": "builder" } },
+        {
+          "step": "dock_shows",
+          "about": "For hard work that takes many steps",
+          "levels": ["Low", "Medium", "High", "Extra high", "Max"],
+          "level": "High",
+          "note": "Model default"
+        },
+        {
+          "step": "models_footer_says",
+          "scope": "Applies to this run only.",
+          "checked": "Checked 2 min ago"
+        },
+        { "step": "pick_model", "provider": "Codex", "model": "GPT 6.2 Sol" },
+        { "step": "picked_model_is", "provider": "Codex", "model": "GPT 6.2 Sol" },
+        {
+          "step": "dock_shows",
+          "about": "For everyday code",
+          "levels": ["Low", "Medium", "High", "Extra high", "Max", "Ultra"],
+          "level": "High",
+          "action": "Model default is Low"
+        },
+        {
+          "step": "model_pill_shows",
+          "label": "GPT 6.2 Sol · High",
+          "provider": "Codex",
+          "marks": ["codex"],
+          "spoken": "Model: GPT 6.2 Sol, High effort, Codex",
+          "state": "changed"
+        },
+        {
+          "step": "models_show",
+          "title": "Model",
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [
+                { "label": "Opus 5.6", "tag": "Workflow default" },
+                { "label": "Sonnet 5.6" },
+                { "label": "Haiku 5.5" }
+              ],
+              "older": { "label": "2 older versions" }
+            },
+            {
+              "provider": "Codex",
+              "rows": [{ "label": "GPT 6.3 Astra" }, { "label": "GPT 6.2 Sol", "picked": true }],
+              "older": { "label": "1 older version" }
+            },
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [{ "label": "Gemini 4 Neon" }, { "label": "Gemini Carbon" }],
+              "older": { "label": "1 older version" }
+            }
+          ]
+        },
+        { "step": "close_models" },
+        { "step": "models_open", "open": false },
+        {
+          "step": "preflight_sent",
+          "workflow": "tidy",
+          "models": [{ "runner": "reviewer", "provider": "codex", "model": "gpt-6.2-sol" }]
+        },
         { "step": "report" },
         {
-          "step": "pills_show",
-          "pills": [
-            { "name": "Workflow", "label": "tidy", "state": "default" },
-            { "name": "Model", "label": "gpt-6.2-sol · medium", "state": "changed" },
-            { "name": "Options", "label": "Options", "state": "default" }
-          ]
+          "step": "model_pill_shows",
+          "label": "GPT 6.2 Sol · High",
+          "provider": "Codex",
+          "marks": ["codex"],
+          "spoken": "Model: GPT 6.2 Sol, High effort, Codex",
+          "state": "changed"
         },
-        { "step": "pick_model", "path": "tidy", "runner": "reviewer" },
+        { "step": "open_models" },
+        { "step": "pick_model", "provider": "Claude Code", "model": "Opus 5.6" },
+        { "step": "close_models" },
         { "step": "preflight_sent", "workflow": "tidy" },
         { "step": "report" },
         {
-          "step": "pills_show",
-          "pills": [
-            { "name": "Workflow", "label": "tidy", "state": "default" },
-            { "name": "Model", "label": "opus · high", "state": "default" },
-            { "name": "Options", "label": "Options", "state": "default" }
+          "step": "model_pill_shows",
+          "label": "Opus 5.6 · High",
+          "provider": "Claude Code",
+          "marks": ["claude"],
+          "spoken": "Model: Opus 5.6, High effort, Claude Code",
+          "state": "default"
+        }
+      ]
+    },
+    {
+      "name": "moving_over_models_asks_nothing_until_the_picker_closes",
+      "rule": "Each step to another model shows at once and sends nothing, over the ends of a provider and not past the ends of the list. Closing the picker asks once, closing it with nothing changed asks nothing, and a start with the picker open sends the model in it.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        { "step": "report" },
+        { "step": "open_models" },
+        { "step": "close_models" },
+        { "step": "nothing_sent" },
+        { "step": "open_models" },
+        { "step": "next_model" },
+        { "step": "picked_model_is", "provider": "Claude Code", "model": "Sonnet 5.6" },
+        {
+          "step": "model_pill_shows",
+          "label": "Sonnet 5.6 · High",
+          "provider": "Claude Code",
+          "marks": ["claude"],
+          "spoken": "Model: Sonnet 5.6, High effort, Claude Code",
+          "state": "changed"
+        },
+        { "step": "next_model" },
+        { "step": "picked_model_is", "provider": "Claude Code", "model": "Haiku 5.5" },
+        { "step": "next_model" },
+        { "step": "picked_model_is", "provider": "Codex", "model": "GPT 6.3 Astra" },
+        { "step": "previous_model" },
+        { "step": "picked_model_is", "provider": "Claude Code", "model": "Haiku 5.5" },
+        { "step": "previous_model" },
+        { "step": "previous_model" },
+        { "step": "picked_model_is", "provider": "Claude Code", "model": "Opus 5.6" },
+        { "step": "previous_model" },
+        { "step": "picked_model_is", "provider": "Claude Code", "model": "Opus 5.6" },
+        { "step": "next_model" },
+        { "step": "nothing_sent" },
+        { "step": "close_models" },
+        {
+          "step": "preflight_sent",
+          "workflow": "tidy",
+          "models": [{ "runner": "reviewer", "provider": "claude", "model": "claude-sonnet-5-6" }]
+        },
+        { "step": "report" },
+        { "step": "type", "field": "request", "text": "Tidy the docs" },
+        { "step": "open_models" },
+        { "step": "next_model" },
+        { "step": "start" },
+        {
+          "step": "start_sent",
+          "workflow": "tidy",
+          "request": "Tidy the docs",
+          "models": [{ "runner": "reviewer", "provider": "claude", "model": "claude-haiku-5-5" }]
+        },
+        { "step": "models_open", "open": false },
+        { "step": "run_started" }
+      ]
+    },
+    {
+      "name": "an_effort_a_model_lacks_comes_back_with_the_next_one",
+      "rule": "The effort a person takes is kept while they move between models: one that lacks it says so and runs at its own, and the next that has it takes it again. The default model picked back brings its own effort.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        { "step": "report" },
+        { "step": "open_models" },
+        { "step": "take_effort", "level": "Max" },
+        {
+          "step": "dock_shows",
+          "about": "For hard work that takes many steps",
+          "levels": ["Low", "Medium", "High", "Extra high", "Max"],
+          "level": "Max",
+          "action": "Model default is High"
+        },
+        { "step": "pick_model", "provider": "Antigravity", "model": "Gemini Carbon" },
+        {
+          "step": "dock_shows",
+          "about": "gemini-carbon",
+          "levels": ["Low", "Medium", "High"],
+          "level": "High",
+          "note": "Gemini Carbon has no Max, so it uses High"
+        },
+        { "step": "pick_model", "provider": "Claude Code", "model": "Haiku 5.5" },
+        {
+          "step": "dock_shows",
+          "about": "Fastest for small answers",
+          "levels": ["Low", "Medium", "High"],
+          "level": "Medium",
+          "note": "Haiku 5.5 has no Max, so it uses Medium"
+        },
+        { "step": "pick_model", "provider": "Claude Code", "model": "Sonnet 5.6" },
+        {
+          "step": "dock_shows",
+          "about": "Quick at everyday changes",
+          "levels": ["Low", "Medium", "High", "Extra high", "Max"],
+          "level": "Max",
+          "action": "Model default is High"
+        },
+        { "step": "pick_model", "provider": "Claude Code", "model": "Opus 5.6" },
+        {
+          "step": "dock_shows",
+          "about": "For hard work that takes many steps",
+          "levels": ["Low", "Medium", "High", "Extra high", "Max"],
+          "level": "High",
+          "note": "Model default"
+        },
+        { "step": "pick_model", "provider": "Claude Code", "model": "Sonnet 5.6" },
+        { "step": "take_effort", "level": "Max" },
+        { "step": "take_own_effort" },
+        {
+          "step": "dock_shows",
+          "about": "Quick at everyday changes",
+          "levels": ["Low", "Medium", "High", "Extra high", "Max"],
+          "level": "High",
+          "note": "Model default"
+        },
+        { "step": "take_effort", "level": "Low" },
+        { "step": "close_models" },
+        {
+          "step": "preflight_sent",
+          "workflow": "tidy",
+          "models": [
+            {
+              "runner": "reviewer",
+              "provider": "claude",
+              "model": "claude-sonnet-5-6",
+              "effort": "low"
+            }
           ]
         }
       ]
     },
     {
-      "name": "picking_a_model_for_all_steps_leaves_the_locked_one",
-      "rule": "A model for all steps goes to every step that takes one, a step apart reads as changed, and picks back to the default hold nothing.",
+      "name": "effort_levels_say_what_their_names_do_not",
+      "rule": "Effort goes up and down one level at a time and stops at the ends. The two levels whose names explain nothing say what they do, a model without levels says so, and one whose own level nobody knows claims none.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        { "step": "report" },
+        { "step": "open_models" },
+        { "step": "pick_model", "provider": "Codex", "model": "GPT 6.3 Astra" },
+        { "step": "raise_effort" },
+        {
+          "step": "dock_shows",
+          "about": "For the hardest problems",
+          "levels": ["Low", "Medium", "High", "Extra high", "Max", "Ultra", "Persistent"],
+          "level": "Extra high",
+          "action": "Model default is Medium"
+        },
+        { "step": "raise_effort" },
+        { "step": "raise_effort" },
+        {
+          "step": "dock_shows",
+          "about": "For the hardest problems",
+          "levels": ["Low", "Medium", "High", "Extra high", "Max", "Ultra", "Persistent"],
+          "level": "Ultra",
+          "note": "Ultra: maximum reasoning, and it hands out tasks by itself."
+        },
+        { "step": "raise_effort" },
+        { "step": "raise_effort" },
+        {
+          "step": "dock_shows",
+          "about": "For the hardest problems",
+          "levels": ["Low", "Medium", "High", "Extra high", "Max", "Ultra", "Persistent"],
+          "level": "Persistent",
+          "note": "Persistent: keeps working on long tasks."
+        },
+        { "step": "lower_effort" },
+        { "step": "fold_older", "provider": "Antigravity" },
+        { "step": "pick_model", "provider": "Antigravity", "model": "Gemini 3 Neon" },
+        {
+          "step": "dock_shows",
+          "about": "gemini-3-neon",
+          "levels": ["Low", "High"],
+          "note": "Gemini 3 Neon has no Ultra, so it uses its own level"
+        },
+        { "step": "take_effort", "level": "High" },
+        {
+          "step": "dock_shows",
+          "about": "gemini-3-neon",
+          "levels": ["Low", "High"],
+          "level": "High"
+        },
+        { "step": "fold_older", "provider": "Claude Code" },
+        { "step": "pick_model", "provider": "Claude Code", "model": "Haiku 4.5" },
+        {
+          "step": "dock_shows",
+          "about": "Fastest for small answers",
+          "note": "Haiku 4.5 has no effort levels."
+        },
+        { "step": "pick_model", "provider": "Codex", "model": "GPT 6.3 Astra" },
+        { "step": "lower_effort" },
+        {
+          "step": "dock_shows",
+          "about": "For the hardest problems",
+          "levels": ["Low", "Medium", "High", "Extra high", "Max", "Ultra", "Persistent"],
+          "level": "Medium",
+          "note": "Model default"
+        },
+        { "step": "close_models" },
+        {
+          "step": "preflight_sent",
+          "workflow": "tidy",
+          "models": [
+            {
+              "runner": "reviewer",
+              "provider": "codex",
+              "model": "gpt-6.3-astra",
+              "effort": "medium"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_search_finds_models_by_what_people_know_of_them",
+      "rule": "The search reads the provider, the name and the ID in any case, shows the older versions among the others, and says when nothing matches. Enter takes the first match and closes the picker, and opening it again starts with no search.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        { "step": "report" },
+        { "step": "open_models" },
+        { "step": "search_models", "text": "GEMINI" },
+        {
+          "step": "models_show",
+          "title": "Model",
+          "sections": [
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [
+                { "label": "Gemini 4 Neon" },
+                { "label": "Gemini Carbon" },
+                { "label": "Gemini 3 Neon" }
+              ]
+            }
+          ]
+        },
+        { "step": "search_models", "text": "codex" },
+        {
+          "step": "models_show",
+          "title": "Model",
+          "sections": [
+            {
+              "provider": "Codex",
+              "rows": [
+                { "label": "GPT 6.3 Astra" },
+                { "label": "GPT 6.2 Sol" },
+                { "label": "GPT 6.2 Astra" }
+              ]
+            }
+          ]
+        },
+        { "step": "search_models", "text": "claude-haiku-4" },
+        {
+          "step": "models_show",
+          "title": "Model",
+          "sections": [{ "provider": "Claude Code", "rows": [{ "label": "Haiku 4.5" }] }]
+        },
+        { "step": "search_models", "text": " opus 9 " },
+        { "step": "models_show", "title": "Model", "no_match": "No model matches “opus 9”." },
+        { "step": "search_models", "text": "sol" },
+        {
+          "step": "models_show",
+          "title": "Model",
+          "sections": [{ "provider": "Codex", "rows": [{ "label": "GPT 6.2 Sol" }] }]
+        },
+        { "step": "nothing_sent" },
+        { "step": "enter_in_search" },
+        { "step": "models_open", "open": false },
+        {
+          "step": "preflight_sent",
+          "workflow": "tidy",
+          "models": [{ "runner": "reviewer", "provider": "codex", "model": "gpt-6.2-sol" }]
+        },
+        { "step": "open_models" },
+        {
+          "step": "models_show",
+          "title": "Model",
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [
+                { "label": "Opus 5.6", "tag": "Workflow default" },
+                { "label": "Sonnet 5.6" },
+                { "label": "Haiku 5.5" }
+              ],
+              "older": { "label": "2 older versions" }
+            },
+            {
+              "provider": "Codex",
+              "rows": [{ "label": "GPT 6.3 Astra" }, { "label": "GPT 6.2 Sol", "picked": true }],
+              "older": { "label": "1 older version" }
+            },
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [{ "label": "Gemini 4 Neon" }, { "label": "Gemini Carbon" }],
+              "older": { "label": "1 older version" }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "older_versions_stay_folded_until_one_is_wanted",
+      "rule": "The versions a newer one replaced stand behind one line for each provider. Arrows go through them only while they are open, and they stay open around the picked one.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        { "step": "report" },
+        { "step": "open_models" },
+        { "step": "fold_older", "provider": "Claude Code" },
+        {
+          "step": "models_show",
+          "title": "Model",
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [
+                { "label": "Opus 5.6", "tag": "Workflow default", "picked": true },
+                { "label": "Sonnet 5.6" },
+                { "label": "Haiku 5.5" }
+              ],
+              "older": {
+                "label": "2 older versions",
+                "rows": [{ "label": "Opus 5.5" }, { "label": "Haiku 4.5" }]
+              }
+            },
+            {
+              "provider": "Codex",
+              "rows": [{ "label": "GPT 6.3 Astra" }, { "label": "GPT 6.2 Sol" }],
+              "older": { "label": "1 older version" }
+            },
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [{ "label": "Gemini 4 Neon" }, { "label": "Gemini Carbon" }],
+              "older": { "label": "1 older version" }
+            }
+          ]
+        },
+        { "step": "fold_older", "provider": "Claude Code" },
+        {
+          "step": "models_show",
+          "title": "Model",
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [
+                { "label": "Opus 5.6", "tag": "Workflow default", "picked": true },
+                { "label": "Sonnet 5.6" },
+                { "label": "Haiku 5.5" }
+              ],
+              "older": { "label": "2 older versions" }
+            },
+            {
+              "provider": "Codex",
+              "rows": [{ "label": "GPT 6.3 Astra" }, { "label": "GPT 6.2 Sol" }],
+              "older": { "label": "1 older version" }
+            },
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [{ "label": "Gemini 4 Neon" }, { "label": "Gemini Carbon" }],
+              "older": { "label": "1 older version" }
+            }
+          ]
+        },
+        { "step": "fold_older", "provider": "Claude Code" },
+        { "step": "pick_model", "provider": "Claude Code", "model": "Haiku 5.5" },
+        { "step": "next_model" },
+        { "step": "picked_model_is", "provider": "Claude Code", "model": "Opus 5.5" },
+        { "step": "fold_older", "provider": "Claude Code" },
+        {
+          "step": "models_show",
+          "title": "Model",
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [
+                { "label": "Opus 5.6", "tag": "Workflow default" },
+                { "label": "Sonnet 5.6" },
+                { "label": "Haiku 5.5" }
+              ],
+              "older": {
+                "label": "2 older versions",
+                "rows": [{ "label": "Opus 5.5", "picked": true }, { "label": "Haiku 4.5" }]
+              }
+            },
+            {
+              "provider": "Codex",
+              "rows": [{ "label": "GPT 6.3 Astra" }, { "label": "GPT 6.2 Sol" }],
+              "older": { "label": "1 older version" }
+            },
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [{ "label": "Gemini 4 Neon" }, { "label": "Gemini Carbon" }],
+              "older": { "label": "1 older version" }
+            }
+          ]
+        },
+        { "step": "close_models" },
+        {
+          "step": "preflight_sent",
+          "workflow": "tidy",
+          "models": [{ "runner": "reviewer", "provider": "claude", "model": "claude-opus-5-5" }]
+        },
+        { "step": "open_models" },
+        { "step": "picked_model_is", "provider": "Claude Code", "model": "Opus 5.5" }
+      ]
+    },
+    {
+      "name": "one_model_for_all_steps",
+      "rule": "A run on several runners lists its steps by runner, each with its model, and a row over them for all. One model for all is one pick, each step at the effort its runner asks for; a step apart from it splits the pick, and the defaults come back together.",
       "steps": [
         { "step": "open" },
         { "step": "preflight_sent", "workflow": "acme/build" },
         { "step": "report" },
-        { "step": "pick_model", "runner": "reviewer-alt" },
+        {
+          "step": "model_pill_shows",
+          "label": "Opus 5.6 and 2 more",
+          "marks": ["claude", "codex", "antigravity"],
+          "spoken": "Model: Opus 5.6 and 2 more",
+          "state": "default"
+        },
+        { "step": "open_models" },
+        {
+          "step": "step_models_show",
+          "all": "Choose one for all",
+          "rows": [
+            { "steps": "plan, review", "model": "Opus 5.6 · High" },
+            { "steps": "implement", "model": "GPT 6.2 Sol · Medium" },
+            { "steps": "review, second reviewer", "model": "Antigravity default" }
+          ]
+        },
+        {
+          "step": "models_footer_says",
+          "scope": "Applies to this run only.",
+          "checked": "Checked 2 min ago"
+        },
+        { "step": "enter_models", "row": "All steps" },
+        {
+          "step": "models_show",
+          "title": "All steps",
+          "goes_back": true,
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [
+                { "label": "Opus 5.6" },
+                { "label": "Sonnet 5.6" },
+                { "label": "Haiku 5.5" }
+              ],
+              "older": { "label": "2 older versions" }
+            },
+            {
+              "provider": "Codex",
+              "rows": [{ "label": "GPT 6.3 Astra" }, { "label": "GPT 6.2 Sol" }],
+              "older": { "label": "1 older version" }
+            },
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [{ "label": "Gemini 4 Neon" }, { "label": "Gemini Carbon" }],
+              "older": { "label": "1 older version" }
+            }
+          ]
+        },
+        { "step": "dock_shows", "about": "Pick a model to use it in every step." },
+        { "step": "pick_model", "provider": "Claude Code", "model": "Sonnet 5.6" },
+        {
+          "step": "dock_shows",
+          "about": "Quick at everyday changes",
+          "levels": ["Low", "Medium", "High", "Extra high", "Max"]
+        },
+        { "step": "close_models" },
         {
           "step": "preflight_sent",
           "workflow": "acme/build",
-          "runners": { "implement": "reviewer-alt", "plan": "reviewer-alt" }
+          "models": [{ "provider": "claude", "model": "claude-sonnet-5-6" }]
         },
         { "step": "report" },
         {
-          "step": "pills_show",
-          "pills": [
-            { "name": "Workflow", "label": "acme/build", "state": "default" },
-            { "name": "Model", "label": "gemini-4-neon", "state": "changed" },
-            { "name": "Decisions", "label": "Asks when needed", "state": "default" }
-          ]
+          "step": "model_pill_shows",
+          "label": "Sonnet 5.6",
+          "provider": "Claude Code",
+          "marks": ["claude"],
+          "spoken": "Model: Sonnet 5.6, Claude Code",
+          "state": "changed"
         },
-        { "step": "pick_model", "path": "plan", "runner": "reviewer" },
+        { "step": "open_models" },
+        { "step": "enter_models", "row": "All steps" },
+        { "step": "take_effort", "level": "Max" },
+        { "step": "back_to_steps" },
+        {
+          "step": "step_models_show",
+          "all": "Sonnet 5.6 · Max",
+          "rows": [
+            { "steps": "plan, review", "model": "Sonnet 5.6 · Max", "changed": true },
+            { "steps": "implement", "model": "Sonnet 5.6 · Max", "changed": true },
+            { "steps": "review, second reviewer", "model": "Sonnet 5.6 · Max", "changed": true }
+          ],
+          "back_to_defaults": true
+        },
+        { "step": "close_models" },
         {
           "step": "preflight_sent",
           "workflow": "acme/build",
-          "runners": { "implement": "reviewer-alt" }
+          "models": [{ "provider": "claude", "model": "claude-sonnet-5-6", "effort": "max" }]
         },
         { "step": "report" },
-        {
-          "step": "pills_show",
-          "pills": [
-            { "name": "Workflow", "label": "acme/build", "state": "default" },
-            { "name": "Model", "label": "1 model changed", "state": "changed" },
-            { "name": "Decisions", "label": "Asks when needed", "state": "default" }
-          ]
-        },
-        { "step": "pick_model", "path": "plan", "runner": "builder" },
+        { "step": "open_models" },
+        { "step": "enter_models", "row": "implement" },
+        { "step": "pick_model", "provider": "Codex", "model": "GPT 6.2 Sol" },
+        { "step": "close_models" },
         {
           "step": "preflight_sent",
           "workflow": "acme/build",
-          "runners": { "implement": "reviewer-alt", "plan": "builder" }
+          "models": [
+            {
+              "runner": "reviewer",
+              "provider": "claude",
+              "model": "claude-sonnet-5-6",
+              "effort": "max"
+            },
+            {
+              "runner": "reviewer-alt",
+              "provider": "claude",
+              "model": "claude-sonnet-5-6",
+              "effort": "max"
+            }
+          ]
         },
         { "step": "report" },
         {
-          "step": "pills_show",
-          "pills": [
-            { "name": "Workflow", "label": "acme/build", "state": "default" },
-            { "name": "Model", "label": "2 models changed", "state": "changed" },
-            { "name": "Decisions", "label": "Asks when needed", "state": "default" }
+          "step": "model_pill_shows",
+          "label": "Sonnet 5.6 and 1 more",
+          "marks": ["claude", "codex"],
+          "spoken": "Model: Sonnet 5.6 and 1 more",
+          "state": "changed"
+        },
+        { "step": "open_models" },
+        { "step": "back_to_defaults" },
+        {
+          "step": "step_models_show",
+          "all": "Choose one for all",
+          "rows": [
+            { "steps": "plan, review", "model": "Opus 5.6 · High" },
+            { "steps": "implement", "model": "GPT 6.2 Sol · Medium" },
+            { "steps": "review, second reviewer", "model": "Antigravity default" }
           ]
         },
-        { "step": "pick_model" },
+        { "step": "close_models" },
+        { "step": "preflight_sent", "workflow": "acme/build" }
+      ]
+    },
+    {
+      "name": "a_runner_chosen_by_step_has_a_row_for_each",
+      "rule": "A row of several steps splits into one for each, which keep the model it had, and each pick is sent for its step. Going back to the defaults joins them again.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "deep" },
+        { "step": "preflight_sent", "workflow": "deep" },
+        { "step": "report" },
+        {
+          "step": "model_pill_shows",
+          "label": "GPT 6.2 Sol and 3 more",
+          "marks": ["codex", "claude", "antigravity"],
+          "spoken": "Model: GPT 6.2 Sol and 3 more",
+          "state": "default"
+        },
+        { "step": "open_models" },
+        { "step": "enter_models", "row": "plan, implement" },
+        {
+          "step": "models_show",
+          "title": "plan, implement",
+          "goes_back": true,
+          "by_step": true,
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [
+                { "label": "Opus 5.6" },
+                { "label": "Sonnet 5.6" },
+                { "label": "Haiku 5.5" }
+              ],
+              "older": { "label": "2 older versions" }
+            },
+            {
+              "provider": "Codex",
+              "rows": [
+                { "label": "GPT 6.3 Astra" },
+                { "label": "GPT 6.2 Sol", "tag": "Workflow default", "picked": true }
+              ],
+              "older": { "label": "1 older version" }
+            },
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [{ "label": "Gemini 4 Neon" }, { "label": "Gemini Carbon" }],
+              "older": { "label": "1 older version" }
+            }
+          ]
+        },
+        { "step": "pick_model", "provider": "Codex", "model": "GPT 6.3 Astra" },
+        { "step": "choose_by_step" },
+        {
+          "step": "step_models_show",
+          "all": "Choose one for all",
+          "rows": [
+            { "steps": "plan", "model": "GPT 6.3 Astra · Medium", "changed": true },
+            { "steps": "implement", "model": "GPT 6.3 Astra · Medium", "changed": true },
+            { "steps": "fix", "model": "Opus 5.5 · Medium" },
+            { "steps": "audit", "model": "Opus 5.6 · High" },
+            { "steps": "audit, second reviewer", "model": "Antigravity default" }
+          ],
+          "keep": "audit keeps its own models: its reviewers must not share one.",
+          "back_to_defaults": true
+        },
+        { "step": "enter_models", "row": "implement" },
+        { "step": "pick_model", "provider": "Claude Code", "model": "Sonnet 5.6" },
+        { "step": "close_models" },
+        {
+          "step": "preflight_sent",
+          "workflow": "deep",
+          "models": [
+            { "step": "plan", "runner": "builder", "provider": "codex", "model": "gpt-6.3-astra" },
+            {
+              "step": "implement",
+              "runner": "builder",
+              "provider": "claude",
+              "model": "claude-sonnet-5-6"
+            }
+          ]
+        },
+        { "step": "report" },
+        {
+          "step": "model_pill_shows",
+          "label": "GPT 6.3 Astra and 4 more",
+          "marks": ["codex", "claude", "antigravity"],
+          "spoken": "Model: GPT 6.3 Astra and 4 more",
+          "state": "changed"
+        },
+        { "step": "open_models" },
+        { "step": "back_to_defaults" },
+        { "step": "close_models" },
+        { "step": "preflight_sent", "workflow": "deep" }
+      ]
+    },
+    {
+      "name": "a_model_for_all_steps_leaves_reviewers_that_must_differ",
+      "rule": "A step whose reviewers must not share a model keeps the ones it has when one is picked for all, and the list of steps says so.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "deep" },
+        { "step": "preflight_sent", "workflow": "deep" },
+        { "step": "report" },
+        { "step": "open_models" },
+        { "step": "enter_models", "row": "All steps" },
+        { "step": "pick_model", "provider": "Claude Code", "model": "Sonnet 5.6" },
+        {
+          "step": "dock_shows",
+          "about": "Quick at everyday changes",
+          "levels": ["Low", "Medium", "High", "Extra high", "Max"],
+          "level": "Medium",
+          "action": "Model default is High"
+        },
+        { "step": "back_to_steps" },
+        {
+          "step": "step_models_show",
+          "all": "Sonnet 5.6 · Medium",
+          "rows": [
+            { "steps": "plan, implement", "model": "Sonnet 5.6 · Medium", "changed": true },
+            { "steps": "fix", "model": "Sonnet 5.6 · Medium", "changed": true },
+            { "steps": "audit", "model": "Opus 5.6 · High" },
+            { "steps": "audit, second reviewer", "model": "Antigravity default" }
+          ],
+          "keep": "audit keeps its own models: its reviewers must not share one.",
+          "back_to_defaults": true
+        },
+        { "step": "close_models" },
+        {
+          "step": "preflight_sent",
+          "workflow": "deep",
+          "models": [{ "provider": "claude", "model": "claude-sonnet-5-6" }]
+        },
+        { "step": "report" },
+        {
+          "step": "model_pill_shows",
+          "label": "Sonnet 5.6 and 2 more",
+          "marks": ["claude", "antigravity"],
+          "spoken": "Model: Sonnet 5.6 and 2 more",
+          "state": "changed"
+        }
+      ]
+    },
+    {
+      "name": "reviewers_that_must_differ_cannot_share_a_model",
+      "rule": "The model one reviewer has cannot be picked for the other, which says who uses it, and neither arrows nor the search land on it. A default whose version nobody knows stands first, by its name. Each model comes at its own effort while the person asked for none, whatever they pass over.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "deep" },
+        { "step": "preflight_sent", "workflow": "deep" },
+        { "step": "report" },
+        { "step": "open_models" },
+        { "step": "enter_models", "row": "audit, second reviewer" },
+        {
+          "step": "models_show",
+          "title": "audit, second reviewer",
+          "goes_back": true,
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [
+                {
+                  "label": "Opus 5.6",
+                  "forbidden": "reviewer uses it, and this step asks for different models"
+                },
+                { "label": "Sonnet 5.6" },
+                { "label": "Haiku 5.5" }
+              ],
+              "older": { "label": "2 older versions" }
+            },
+            {
+              "provider": "Codex",
+              "rows": [{ "label": "GPT 6.3 Astra" }, { "label": "GPT 6.2 Sol" }],
+              "older": { "label": "1 older version" }
+            },
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [
+                { "label": "Antigravity default", "tag": "Workflow default", "picked": true },
+                { "label": "Gemini 4 Neon" },
+                { "label": "Gemini Carbon" }
+              ],
+              "older": { "label": "1 older version" }
+            }
+          ]
+        },
+        { "step": "dock_shows", "about": "Antigravity decides the model and doesn't say which." },
+        { "step": "pick_model", "provider": "Codex", "model": "GPT 6.3 Astra" },
+        { "step": "pick_model", "provider": "Claude Code", "model": "Sonnet 5.6" },
+        {
+          "step": "dock_shows",
+          "about": "Quick at everyday changes",
+          "levels": ["Low", "Medium", "High", "Extra high", "Max"],
+          "level": "High",
+          "note": "Model default"
+        },
+        { "step": "previous_model" },
+        { "step": "picked_model_is", "provider": "Claude Code", "model": "Sonnet 5.6" },
+        { "step": "search_models", "text": "opus" },
+        {
+          "step": "models_show",
+          "title": "audit, second reviewer",
+          "goes_back": true,
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [
+                {
+                  "label": "Opus 5.6",
+                  "forbidden": "reviewer uses it, and this step asks for different models"
+                },
+                { "label": "Opus 5.5" }
+              ]
+            }
+          ]
+        },
+        { "step": "enter_in_search" },
+        {
+          "step": "preflight_sent",
+          "workflow": "deep",
+          "models": [
+            { "runner": "reviewer-alt", "provider": "claude", "model": "claude-opus-5-5" }
+          ]
+        },
+        { "step": "report" },
+        { "step": "open_models" },
+        { "step": "enter_models", "row": "audit" },
+        { "step": "fold_older", "provider": "Claude Code" },
+        {
+          "step": "models_show",
+          "title": "audit",
+          "goes_back": true,
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [
+                { "label": "Opus 5.6", "tag": "Workflow default", "picked": true },
+                { "label": "Sonnet 5.6" },
+                { "label": "Haiku 5.5" }
+              ],
+              "older": {
+                "label": "2 older versions",
+                "rows": [
+                  {
+                    "label": "Opus 5.5",
+                    "forbidden": "reviewer-alt uses it, and this step asks for different models"
+                  },
+                  { "label": "Haiku 4.5" }
+                ]
+              }
+            },
+            {
+              "provider": "Codex",
+              "rows": [{ "label": "GPT 6.3 Astra" }, { "label": "GPT 6.2 Sol" }],
+              "older": { "label": "1 older version" }
+            },
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [{ "label": "Gemini 4 Neon" }, { "label": "Gemini Carbon" }],
+              "older": { "label": "1 older version" }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_second_reviewer_of_one_runner_has_a_model_of_its_own",
+      "rule": "A step that takes two reviewers from one runner gives the second a row, and while only one of them changes its pick names that reviewer alone.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "twins" },
+        { "step": "preflight_sent", "workflow": "twins" },
+        { "step": "report" },
+        { "step": "open_models" },
+        {
+          "step": "step_models_show",
+          "all": "Choose one for all",
+          "rows": [
+            { "steps": "change", "model": "GPT 6.2 Sol · Medium" },
+            { "steps": "review", "model": "Opus 5.6 · High" },
+            { "steps": "review, second reviewer", "model": "Opus 5.6 · High" }
+          ]
+        },
+        { "step": "enter_models", "row": "review" },
+        { "step": "pick_model", "provider": "Claude Code", "model": "Sonnet 5.6" },
+        { "step": "close_models" },
+        {
+          "step": "preflight_sent",
+          "workflow": "twins",
+          "models": [
+            {
+              "step": "review",
+              "runner": "review-1",
+              "provider": "claude",
+              "model": "claude-sonnet-5-6"
+            }
+          ]
+        },
+        { "step": "report" },
+        { "step": "open_models" },
+        { "step": "enter_models", "row": "review, second reviewer" },
+        { "step": "pick_model", "provider": "Codex", "model": "GPT 6.3 Astra" },
+        { "step": "close_models" },
+        {
+          "step": "preflight_sent",
+          "workflow": "twins",
+          "models": [
+            { "runner": "reviewer", "provider": "claude", "model": "claude-sonnet-5-6" },
+            {
+              "step": "review",
+              "runner": "review-2",
+              "provider": "codex",
+              "model": "gpt-6.3-astra"
+            }
+          ]
+        },
+        { "step": "report" },
+        {
+          "step": "model_pill_shows",
+          "label": "GPT 6.2 Sol and 2 more",
+          "marks": ["codex", "claude"],
+          "spoken": "Model: GPT 6.2 Sol and 2 more",
+          "state": "changed"
+        }
+      ]
+    },
+    {
+      "name": "anything_else_a_person_does_closes_the_model_picker",
+      "rule": "What a person does elsewhere on the screen closes the picker, and one check carries the model in it and what they did.",
+      "steps": [
+        { "step": "open" },
         { "step": "preflight_sent", "workflow": "acme/build" },
         { "step": "report" },
+        { "step": "open_models" },
+        { "step": "enter_models", "row": "plan, review" },
+        { "step": "pick_model", "provider": "Claude Code", "model": "Sonnet 5.6" },
+        { "step": "nothing_sent" },
+        { "step": "start_from", "branch": "release/2.4" },
+        { "step": "models_open", "open": false },
         {
-          "step": "pills_show",
-          "pills": [
-            { "name": "Workflow", "label": "acme/build", "state": "default" },
-            { "name": "Model", "label": "Default models", "state": "default" },
-            { "name": "Decisions", "label": "Asks when needed", "state": "default" }
-          ]
+          "step": "preflight_sent",
+          "workflow": "acme/build",
+          "base": "release/2.4",
+          "models": [{ "runner": "reviewer", "provider": "claude", "model": "claude-sonnet-5-6" }]
         }
       ]
     },
@@ -1054,7 +2262,7 @@
           "step": "pills_show",
           "pills": [
             { "name": "Workflow", "label": "acme/build", "state": "default" },
-            { "name": "Model", "label": "Default models", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
             { "name": "Decisions", "label": "Depth: Quick", "state": "changed" }
           ]
         },
@@ -1069,7 +2277,7 @@
           "step": "pills_show",
           "pills": [
             { "name": "Workflow", "label": "acme/build", "state": "default" },
-            { "name": "Model", "label": "Default models", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
             { "name": "Decisions", "label": "2 decided", "state": "changed" }
           ]
         },
@@ -1080,7 +2288,7 @@
           "step": "pills_show",
           "pills": [
             { "name": "Workflow", "label": "acme/build", "state": "default" },
-            { "name": "Model", "label": "Default models", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
             { "name": "Decisions", "label": "Asks at every gate", "state": "changed" }
           ]
         },
@@ -1095,7 +2303,7 @@
           "step": "pills_show",
           "pills": [
             { "name": "Workflow", "label": "acme/build", "state": "default" },
-            { "name": "Model", "label": "Default models", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
             { "name": "Decisions", "label": "2 decided", "state": "changed" }
           ]
         },
@@ -1106,7 +2314,7 @@
           "step": "pills_show",
           "pills": [
             { "name": "Workflow", "label": "acme/build", "state": "default" },
-            { "name": "Model", "label": "Default models", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
             { "name": "Decisions", "label": "1 decided", "state": "changed" }
           ]
         }
@@ -1224,7 +2432,7 @@
           "step": "pills_show",
           "pills": [
             { "name": "Workflow", "label": "tidy", "state": "default" },
-            { "name": "Model", "label": "opus · high", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 · High", "state": "default" },
             { "name": "Options", "label": "Options", "state": "default" }
           ]
         },
@@ -1290,7 +2498,7 @@
           "step": "pills_show",
           "pills": [
             { "name": "Workflow", "label": "acme/build", "state": "default" },
-            { "name": "Model", "label": "Default models", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
             { "name": "Decisions", "label": "Depth: Quick", "state": "changed" }
           ]
         },
@@ -1310,7 +2518,7 @@
           "step": "pills_show",
           "pills": [
             { "name": "Workflow", "label": "acme/build", "state": "default" },
-            { "name": "Model", "label": "Default models", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 and 2 more", "state": "default" },
             { "name": "Decisions", "label": "Asks when needed", "state": "default" }
           ]
         },
@@ -1338,7 +2546,7 @@
           "step": "pills_show",
           "pills": [
             { "name": "Workflow", "label": "tidy", "state": "default" },
-            { "name": "Model", "label": "opus · high", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 · High", "state": "default" },
             { "name": "Options", "label": "1 option off", "state": "changed" }
           ]
         },
@@ -1354,7 +2562,7 @@
           "step": "pills_show",
           "pills": [
             { "name": "Workflow", "label": "tidy", "state": "default" },
-            { "name": "Model", "label": "opus · high", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 · High", "state": "default" },
             { "name": "Options", "label": "2 options changed", "state": "changed" }
           ]
         },
@@ -1366,7 +2574,7 @@
           "step": "pills_show",
           "pills": [
             { "name": "Workflow", "label": "tidy", "state": "default" },
-            { "name": "Model", "label": "opus · high", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 · High", "state": "default" },
             { "name": "Options", "label": "1 option changed", "state": "changed" }
           ]
         }
@@ -1390,14 +2598,14 @@
             }
           ],
           "cannot_launch": {
-            "reviewer": {
+            "claude": {
               "run": {
                 "code": "policy_provider_denied",
                 "message": "provider `claude` is not allowed by organization policy (allowed: codex)",
                 "fix": "use a provider the organization policy allows"
               }
             },
-            "reviewer-alt": {
+            "antigravity": {
               "run": {
                 "code": "policy_provider_denied",
                 "message": "provider `antigravity` is not allowed by organization policy (allowed: codex)",
@@ -1407,31 +2615,51 @@
           }
         },
         {
-          "step": "pills_show",
-          "pills": [
-            { "name": "Workflow", "label": "tidy", "state": "default" },
-            { "name": "Model", "label": "opus · high", "state": "problem" },
-            { "name": "Options", "label": "Options", "state": "default" }
-          ]
+          "step": "model_pill_shows",
+          "label": "Opus 5.6 · High",
+          "provider": "Claude Code",
+          "marks": ["claude"],
+          "spoken": "Model: Opus 5.6, High effort, Claude Code",
+          "state": "problem"
         },
         {
           "step": "notice_says",
           "words": "Provider `claude` is not allowed by organization policy (allowed: codex). Use a provider the organization policy allows."
         },
-        { "step": "ways_out", "labels": ["Use gpt-6.2-sol · medium"] },
-        { "step": "take_way_out", "label": "Use gpt-6.2-sol · medium" },
-        { "step": "preflight_sent", "workflow": "tidy", "runners": { "tidy": "builder" } },
+        { "step": "ways_out", "labels": ["Use GPT 6.2 Sol"] },
+        { "step": "open_models" },
+        {
+          "step": "models_show",
+          "title": "Model",
+          "sections": [
+            { "provider": "Claude Code", "status": "Not allowed by your organization" },
+            {
+              "provider": "Codex",
+              "rows": [{ "label": "GPT 6.3 Astra" }, { "label": "GPT 6.2 Sol" }],
+              "older": { "label": "1 older version" }
+            },
+            { "provider": "Antigravity", "status": "Not allowed by your organization" }
+          ]
+        },
+        { "step": "close_models" },
+        { "step": "nothing_sent" },
+        { "step": "take_way_out", "label": "Use GPT 6.2 Sol" },
+        {
+          "step": "preflight_sent",
+          "workflow": "tidy",
+          "models": [{ "runner": "reviewer", "provider": "codex", "model": "gpt-6.2-sol" }]
+        },
         {
           "step": "report",
           "cannot_launch": {
-            "reviewer": {
+            "claude": {
               "run": {
                 "code": "policy_provider_denied",
                 "message": "provider `claude` is not allowed by organization policy (allowed: codex)",
                 "fix": "use a provider the organization policy allows"
               }
             },
-            "reviewer-alt": {
+            "antigravity": {
               "run": {
                 "code": "policy_provider_denied",
                 "message": "provider `antigravity` is not allowed by organization policy (allowed: codex)",
@@ -1444,8 +2672,168 @@
       ]
     },
     {
+      "name": "a_model_the_organization_refuses_cannot_be_picked",
+      "rule": "A model the policy refuses in a provider it allows is not in the list: one line says how many, and no key stops there. A search finds it with the reason, and nothing lands on it.",
+      "lists": { "changes": { "claude": { "refused": ["claude-sonnet-5-6"] } } },
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        { "step": "report" },
+        { "step": "open_models" },
+        {
+          "step": "models_show",
+          "title": "Model",
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [
+                { "label": "Opus 5.6", "tag": "Workflow default", "picked": true },
+                { "label": "Haiku 5.5" }
+              ],
+              "older": { "label": "2 older versions" },
+              "refused": "1 not allowed by your organization"
+            },
+            {
+              "provider": "Codex",
+              "rows": [{ "label": "GPT 6.3 Astra" }, { "label": "GPT 6.2 Sol" }],
+              "older": { "label": "1 older version" }
+            },
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [{ "label": "Gemini 4 Neon" }, { "label": "Gemini Carbon" }],
+              "older": { "label": "1 older version" }
+            }
+          ]
+        },
+        { "step": "next_model" },
+        { "step": "picked_model_is", "provider": "Claude Code", "model": "Haiku 5.5" },
+        { "step": "search_models", "text": "sonnet" },
+        {
+          "step": "models_show",
+          "title": "Model",
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [{ "label": "Sonnet 5.6", "forbidden": "Not allowed by your organization" }]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_provider_that_cannot_start_is_its_name_and_why",
+      "rule": "A provider no session starts on is a heading that says why, with no model under it: arrows pass over it and no search finds it.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        {
+          "step": "report",
+          "cannot_launch": {
+            "codex": {
+              "run": {
+                "code": "provider_binary_not_found",
+                "message": "`codex`, the binary of provider `codex`, is not on `PATH`",
+                "fix": "install the CLI, or set `providers.codex.command` to where it is installed"
+              }
+            }
+          }
+        },
+        {
+          "step": "model_pill_shows",
+          "label": "Opus 5.6 · High",
+          "provider": "Claude Code",
+          "marks": ["claude"],
+          "spoken": "Model: Opus 5.6, High effort, Claude Code",
+          "state": "default"
+        },
+        { "step": "notice_says", "words": null },
+        { "step": "open_models" },
+        {
+          "step": "models_show",
+          "title": "Model",
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [
+                { "label": "Opus 5.6", "tag": "Workflow default", "picked": true },
+                { "label": "Sonnet 5.6" },
+                { "label": "Haiku 5.5" }
+              ],
+              "older": { "label": "2 older versions" }
+            },
+            { "provider": "Codex", "status": "Not installed" },
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [{ "label": "Gemini 4 Neon" }, { "label": "Gemini Carbon" }],
+              "older": { "label": "1 older version" }
+            }
+          ]
+        },
+        { "step": "pick_model", "provider": "Claude Code", "model": "Haiku 5.5" },
+        { "step": "next_model" },
+        { "step": "picked_model_is", "provider": "Antigravity", "model": "Gemini 4 Neon" },
+        { "step": "search_models", "text": "gpt" },
+        { "step": "models_show", "title": "Model", "no_match": "No model matches “gpt”." }
+      ]
+    },
+    {
+      "name": "a_provider_without_a_list_names_its_default_and_no_version",
+      "rule": "A provider whose CLI lists nothing keeps its heading and the row of its default, which a run cannot fix: no version is known. The row says so, in the words of the list when it has some.",
+      "lists": {
+        "changes": {
+          "codex": { "missing": true, "note": "Codex did not answer in time" },
+          "antigravity": { "missing": true }
+        }
+      },
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        { "step": "report" },
+        { "step": "open_models" },
+        {
+          "step": "models_show",
+          "title": "Model",
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [
+                { "label": "Opus 5.6", "tag": "Workflow default", "picked": true },
+                { "label": "Sonnet 5.6" },
+                { "label": "Haiku 5.5" }
+              ],
+              "older": { "label": "2 older versions" }
+            },
+            {
+              "provider": "Codex",
+              "rows": [{ "label": "Codex default", "forbidden": "Codex did not answer in time" }]
+            },
+            {
+              "provider": "Antigravity",
+              "rows": [
+                {
+                  "label": "Antigravity default",
+                  "forbidden": "Antigravity doesn't say which version it is"
+                }
+              ]
+            }
+          ]
+        },
+        { "step": "pick_model", "provider": "Claude Code", "model": "Haiku 5.5" },
+        { "step": "next_model" },
+        { "step": "picked_model_is", "provider": "Claude Code", "model": "Haiku 5.5" }
+      ]
+    },
+    {
       "name": "a_model_is_offered_only_where_it_can_launch",
-      "rule": "A model that launches with the settings one step loads and not with those of another marks its pill for the second; the way out changes that step alone, and picking the model for all steps leaves that step with what it has.",
+      "rule": "A model that launches with the settings one step loads and not with those of another marks its pill for the second. The way out changes that step alone, which gives each step a row, and a model picked for all steps goes only to the steps it starts in. It is then the picked one, and its effort is that of those steps alone.",
       "steps": [
         { "step": "open" },
         { "step": "preflight_sent", "workflow": "acme/build" },
@@ -1466,14 +2854,14 @@
             }
           ],
           "cannot_launch": {
-            "reviewer": {
+            "claude": {
               "person": {
                 "code": "person_loads_from_remote",
                 "message": "a remote caller cannot launch provider `claude` with `loads: person`",
                 "fix": "launch with `loads: run` and no `providers.<id>.loads: person`, or start the run on this machine"
               }
             },
-            "reviewer-alt": {
+            "antigravity": {
               "person": {
                 "code": "person_loads_from_remote",
                 "message": "a remote caller cannot launch provider `antigravity` with `loads: person`",
@@ -1486,7 +2874,7 @@
           "step": "pills_show",
           "pills": [
             { "name": "Workflow", "label": "release", "state": "default" },
-            { "name": "Model", "label": "opus · high", "state": "problem" },
+            { "name": "Model", "label": "Opus 5.6 · High", "state": "problem" },
             { "name": "Decisions", "label": "Asks when needed", "state": "default" }
           ]
         },
@@ -1494,24 +2882,31 @@
           "step": "notice_says",
           "words": "Claude Code is not available here. A remote caller cannot launch provider `claude` with `loads: person`. Launch with `loads: run` and no `providers.<id>.loads: person`, or start the run on this machine."
         },
-        { "step": "ways_out", "labels": ["Use gpt-6.2-sol · medium", "Check again"] },
-        { "step": "take_way_out", "label": "Use gpt-6.2-sol · medium" },
+        { "step": "ways_out", "labels": ["Use GPT 6.2 Sol", "Check again"] },
+        { "step": "take_way_out", "label": "Use GPT 6.2 Sol" },
         {
           "step": "preflight_sent",
           "workflow": "release",
-          "runners": { "publish/announce": "builder" }
+          "models": [
+            {
+              "step": "publish/announce",
+              "runner": "reviewer",
+              "provider": "codex",
+              "model": "gpt-6.2-sol"
+            }
+          ]
         },
         {
           "step": "report",
           "cannot_launch": {
-            "reviewer": {
+            "claude": {
               "person": {
                 "code": "person_loads_from_remote",
                 "message": "a remote caller cannot launch provider `claude` with `loads: person`",
                 "fix": "launch with `loads: run` and no `providers.<id>.loads: person`, or start the run on this machine"
               }
             },
-            "reviewer-alt": {
+            "antigravity": {
               "person": {
                 "code": "person_loads_from_remote",
                 "message": "a remote caller cannot launch provider `antigravity` with `loads: person`",
@@ -1522,20 +2917,246 @@
         },
         { "step": "notice_says", "words": null },
         {
-          "step": "pills_show",
-          "pills": [
-            { "name": "Workflow", "label": "release", "state": "default" },
-            { "name": "Model", "label": "1 model changed", "state": "changed" },
-            { "name": "Decisions", "label": "Asks when needed", "state": "default" }
+          "step": "model_pill_shows",
+          "label": "Opus 5.6 and 1 more",
+          "marks": ["claude", "codex"],
+          "spoken": "Model: Opus 5.6 and 1 more",
+          "state": "changed"
+        },
+        { "step": "open_models" },
+        {
+          "step": "step_models_show",
+          "all": "Choose one for all",
+          "rows": [
+            { "steps": "notes", "model": "Opus 5.6 · High" },
+            { "steps": "publish/announce", "model": "GPT 6.2 Sol · High", "changed": true }
+          ],
+          "back_to_defaults": true
+        },
+        { "step": "enter_models", "row": "All steps" },
+        {
+          "step": "models_show",
+          "title": "All steps",
+          "goes_back": true,
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "status": "Not in every step",
+              "rows": [
+                { "label": "Opus 5.6" },
+                { "label": "Sonnet 5.6" },
+                { "label": "Haiku 5.5" }
+              ],
+              "older": { "label": "2 older versions" }
+            },
+            {
+              "provider": "Codex",
+              "rows": [{ "label": "GPT 6.3 Astra" }, { "label": "GPT 6.2 Sol" }],
+              "older": { "label": "1 older version" }
+            },
+            {
+              "provider": "Antigravity",
+              "status": "Not in every step",
+              "rows": [{ "label": "Gemini 4 Neon" }, { "label": "Gemini Carbon" }],
+              "older": { "label": "1 older version" }
+            }
           ]
         },
-        { "step": "pick_model", "runner": "reviewer" },
-        { "step": "nothing_sent" }
+        { "step": "pick_model", "provider": "Claude Code", "model": "Sonnet 5.6" },
+        { "step": "picked_model_is", "provider": "Claude Code", "model": "Sonnet 5.6" },
+        {
+          "step": "dock_shows",
+          "about": "Quick at everyday changes",
+          "levels": ["Low", "Medium", "High", "Extra high", "Max"],
+          "level": "High",
+          "note": "Model default"
+        },
+        { "step": "next_model" },
+        { "step": "picked_model_is", "provider": "Claude Code", "model": "Haiku 5.5" },
+        { "step": "previous_model" },
+        { "step": "picked_model_is", "provider": "Claude Code", "model": "Sonnet 5.6" },
+        { "step": "take_effort", "level": "Max" },
+        { "step": "back_to_steps" },
+        {
+          "step": "step_models_show",
+          "all": "Choose one for all",
+          "rows": [
+            { "steps": "notes", "model": "Sonnet 5.6 · Max", "changed": true },
+            { "steps": "publish/announce", "model": "GPT 6.2 Sol · High", "changed": true }
+          ],
+          "back_to_defaults": true
+        },
+        { "step": "close_models" },
+        {
+          "step": "preflight_sent",
+          "workflow": "release",
+          "models": [
+            {
+              "step": "notes",
+              "runner": "reviewer",
+              "provider": "claude",
+              "model": "claude-sonnet-5-6",
+              "effort": "max"
+            },
+            {
+              "step": "publish/announce",
+              "runner": "reviewer",
+              "provider": "codex",
+              "model": "gpt-6.2-sol"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_provider_that_starts_in_some_steps_of_a_row_waits_for_the_split",
+      "rule": "A provider that starts in one step of a row and not in another cannot be picked for both, and choosing by step gives it back where it starts.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "release" },
+        { "step": "preflight_sent", "workflow": "release" },
+        {
+          "step": "report",
+          "cannot_launch": {
+            "claude": {
+              "person": {
+                "code": "person_loads_from_remote",
+                "message": "a remote caller cannot launch provider `claude` with `loads: person`",
+                "fix": "launch with `loads: run` and no `providers.<id>.loads: person`, or start the run on this machine"
+              }
+            },
+            "antigravity": {
+              "person": {
+                "code": "person_loads_from_remote",
+                "message": "a remote caller cannot launch provider `antigravity` with `loads: person`",
+                "fix": "launch with `loads: run` and no `providers.<id>.loads: person`, or start the run on this machine"
+              }
+            }
+          }
+        },
+        { "step": "open_models" },
+        {
+          "step": "models_show",
+          "title": "Model",
+          "by_step": true,
+          "sections": [
+            { "provider": "Claude Code", "status": "Not in every step" },
+            {
+              "provider": "Codex",
+              "rows": [{ "label": "GPT 6.3 Astra" }, { "label": "GPT 6.2 Sol" }],
+              "older": { "label": "1 older version" }
+            },
+            { "provider": "Antigravity", "status": "Not in every step" }
+          ]
+        },
+        { "step": "choose_by_step" },
+        {
+          "step": "step_models_show",
+          "all": "Opus 5.6 · High",
+          "rows": [
+            { "steps": "notes", "model": "Opus 5.6 · High" },
+            {
+              "steps": "publish/announce",
+              "model": "Opus 5.6 · High",
+              "stop": "A remote caller cannot launch provider `claude` with `loads: person`."
+            }
+          ],
+          "back_to_defaults": true
+        },
+        { "step": "enter_models", "row": "notes" },
+        {
+          "step": "models_show",
+          "title": "notes",
+          "goes_back": true,
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [
+                { "label": "Opus 5.6", "tag": "Workflow default", "picked": true },
+                { "label": "Sonnet 5.6" },
+                { "label": "Haiku 5.5" }
+              ],
+              "older": { "label": "2 older versions" }
+            },
+            {
+              "provider": "Codex",
+              "rows": [{ "label": "GPT 6.3 Astra" }, { "label": "GPT 6.2 Sol" }],
+              "older": { "label": "1 older version" }
+            },
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [{ "label": "Gemini 4 Neon" }, { "label": "Gemini Carbon" }],
+              "older": { "label": "1 older version" }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "no_model_is_offered_when_a_fallback_cannot_launch",
+      "rule": "A runner whose fallback cannot launch does not start whatever its own model is, so its step says so and no model is offered as the way out.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "deep" },
+        { "step": "preflight_sent", "workflow": "deep" },
+        {
+          "step": "report",
+          "issues": [
+            {
+              "kind": {
+                "code": "provider",
+                "provider": "codex",
+                "issue": "provider_binary_not_found",
+                "binary": "codex"
+              },
+              "message": "`codex`, the binary of provider `codex`, is not on `PATH`",
+              "fix": "install the CLI, or set `providers.codex.command` to where it is installed",
+              "remediation": { "kind": "check_providers" }
+            }
+          ],
+          "cannot_launch": {
+            "codex": {
+              "run": {
+                "code": "provider_binary_not_found",
+                "message": "`codex`, the binary of provider `codex`, is not on `PATH`",
+                "fix": "install the CLI, or set `providers.codex.command` to where it is installed"
+              }
+            }
+          }
+        },
+        {
+          "step": "notice_says",
+          "words": "Codex is not available here. `codex` is not on PATH. Install it."
+        },
+        { "step": "ways_out", "labels": ["Check again"] },
+        { "step": "open_models" },
+        {
+          "step": "step_models_show",
+          "all": "Choose one for all",
+          "rows": [
+            {
+              "steps": "plan, implement",
+              "model": "GPT 6.2 Sol · Medium",
+              "stop": "Not installed"
+            },
+            { "steps": "fix", "model": "Opus 5.5 · Medium", "stop": "Fallback not available" },
+            { "steps": "audit", "model": "Opus 5.6 · High" },
+            {
+              "steps": "audit, second reviewer",
+              "model": "Antigravity default",
+              "stop": "Fallback not available"
+            }
+          ],
+          "keep": "audit keeps its own models: its reviewers must not share one."
+        }
       ]
     },
     {
       "name": "a_step_on_a_runner_nobody_declared_offers_a_model",
-      "rule": "A step whose runner the configuration does not declare names that runner on its pill and stops the start; the way out gives a model to every step that has none.",
+      "rule": "A step whose runner the configuration does not declare asks for a model on its pill and stops the start; the way out gives one to every step that has none.",
       "steps": [
         { "step": "open" },
         { "step": "preflight_sent", "workflow": "acme/build" },
@@ -1554,36 +3175,115 @@
           "not_declared": ["reviewer"]
         },
         {
-          "step": "pills_show",
-          "pills": [
-            { "name": "Workflow", "label": "release", "state": "default" },
-            { "name": "Model", "label": "reviewer", "state": "problem" },
-            { "name": "Decisions", "label": "Asks when needed", "state": "default" }
-          ]
+          "step": "model_pill_shows",
+          "label": "Choose a model",
+          "marks": [],
+          "spoken": "Model: Choose a model",
+          "state": "problem"
         },
         {
           "step": "notice_says",
           "words": "Workflow `release` requires undeclared runner: reviewer. Add the missing runners under `runners:` in `.yunta/config.yaml`."
         },
+        { "step": "ways_out", "labels": ["Use GPT 6.2 Sol", "Open Project Settings"] },
+        { "step": "open_models" },
         {
-          "step": "ways_out",
-          "labels": ["Use gpt-6.2-sol · medium", "Open Project Settings"]
+          "step": "models_show",
+          "title": "Model",
+          "by_step": true,
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [
+                { "label": "Opus 5.6" },
+                { "label": "Sonnet 5.6" },
+                { "label": "Haiku 5.5" }
+              ],
+              "older": { "label": "2 older versions" }
+            },
+            {
+              "provider": "Codex",
+              "rows": [{ "label": "GPT 6.3 Astra" }, { "label": "GPT 6.2 Sol" }],
+              "older": { "label": "1 older version" }
+            },
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [{ "label": "Gemini 4 Neon" }, { "label": "Gemini Carbon" }],
+              "older": { "label": "1 older version" }
+            }
+          ]
         },
-        { "step": "take_way_out", "label": "Use gpt-6.2-sol · medium" },
+        {
+          "step": "dock_shows",
+          "about": "The configuration declares no runner reviewer. Pick a model for this run."
+        },
+        { "step": "close_models" },
+        { "step": "take_way_out", "label": "Use GPT 6.2 Sol" },
         {
           "step": "preflight_sent",
           "workflow": "release",
-          "runners": { "notes": "builder", "publish/announce": "builder" }
+          "models": [{ "runner": "reviewer", "provider": "codex", "model": "gpt-6.2-sol" }]
         },
         { "step": "report", "not_declared": ["reviewer"] },
         { "step": "notice_says", "words": null },
         {
-          "step": "pills_show",
-          "pills": [
-            { "name": "Workflow", "label": "release", "state": "default" },
-            { "name": "Model", "label": "gpt-6.2-sol · medium", "state": "changed" },
-            { "name": "Decisions", "label": "Asks when needed", "state": "default" }
+          "step": "model_pill_shows",
+          "label": "GPT 6.2 Sol · Low",
+          "provider": "Codex",
+          "marks": ["codex"],
+          "spoken": "Model: GPT 6.2 Sol, Low effort, Codex",
+          "state": "changed"
+        }
+      ]
+    },
+    {
+      "name": "a_model_picked_for_an_undeclared_runner_clears_its_stop",
+      "rule": "Among several rows, the one of an undeclared runner says why it cannot start, and a model picked for it clears the stop before the next report.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        {
+          "step": "report",
+          "issues": [
+            {
+              "kind": { "code": "missing_runners", "runners": ["builder"] },
+              "message": "workflow `acme/build` requires undeclared runner: builder",
+              "fix": "add the missing runners under `runners:` in `.yunta/config.yaml`",
+              "remediation": { "kind": "edit_config", "scope": "project" }
+            }
+          ],
+          "not_declared": ["builder"]
+        },
+        { "step": "open_models" },
+        {
+          "step": "step_models_show",
+          "all": "Choose one for all",
+          "rows": [
+            { "steps": "plan, review", "model": "Opus 5.6 · High" },
+            { "steps": "implement", "model": "Choose a model", "stop": "Not declared" },
+            { "steps": "review, second reviewer", "model": "Antigravity default" }
           ]
+        },
+        { "step": "enter_models", "row": "implement" },
+        { "step": "pick_model", "provider": "Codex", "model": "GPT 6.3 Astra" },
+        { "step": "back_to_steps" },
+        {
+          "step": "step_models_show",
+          "all": "Choose one for all",
+          "rows": [
+            { "steps": "plan, review", "model": "Opus 5.6 · High" },
+            { "steps": "implement", "model": "GPT 6.3 Astra · Medium", "changed": true },
+            { "steps": "review, second reviewer", "model": "Antigravity default" }
+          ],
+          "back_to_defaults": true
+        },
+        { "step": "notice_says", "words": null },
+        { "step": "close_models" },
+        {
+          "step": "preflight_sent",
+          "workflow": "acme/build",
+          "models": [{ "runner": "builder", "provider": "codex", "model": "gpt-6.3-astra" }]
         }
       ]
     },
@@ -1612,7 +3312,7 @@
             }
           ],
           "cannot_launch": {
-            "reviewer": {
+            "claude": {
               "run": {
                 "code": "provider_binary_not_found",
                 "message": "`claude`, the binary of provider `claude`, is not on `PATH`",
@@ -1645,7 +3345,7 @@
           "step": "pills_show",
           "pills": [
             { "name": "Workflow", "label": "release", "state": "default" },
-            { "name": "Model", "label": "opus · high", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 · High", "state": "default" },
             { "name": "Decisions", "label": "Asks at every gate", "state": "changed" }
           ]
         },
@@ -1656,7 +3356,7 @@
           "step": "pills_show",
           "pills": [
             { "name": "Workflow", "label": "release", "state": "default" },
-            { "name": "Model", "label": "opus · high", "state": "default" },
+            { "name": "Model", "label": "Opus 5.6 · High", "state": "default" },
             { "name": "Decisions", "label": "Asks when needed", "state": "default" }
           ]
         }
@@ -1664,7 +3364,7 @@
     },
     {
       "name": "a_warning_is_said_and_stops_nothing",
-      "rule": "What a person should know and does not stop the run is said before the start: that some steps are out of reach of a pick, that the provider of a model in use ran out of quota, and what the report warns of. A model nobody uses says nothing there, and no warning marks a pill.",
+      "rule": "What a person should know and does not stop the run is said before the start: that some steps are not in the picker, that the provider of a model in use ran out of quota, and what the report warns of. A provider no step runs on says nothing there, and no warning marks a pill.",
       "steps": [
         { "step": "open" },
         { "step": "preflight_sent", "workflow": "acme/build" },
@@ -1672,7 +3372,7 @@
         {
           "step": "warnings_show",
           "words": [
-            "This run has more steps than the model picker lists. The rest keep their own models."
+            "This run has more steps than the model picker lists. A step it leaves out runs with the model of its runner."
           ]
         },
         { "step": "pick_workflow", "workflow": "tidy" },
@@ -1680,47 +3380,336 @@
         {
           "step": "report",
           "warnings": ["Fixed pins in .yunta/config.yaml match a starter template: reviewer."],
-          "ran_out": {
-            "reviewer": "Claude Code reported exhausted quota in this project within the last hour. Current balance is unknown."
-          }
+          "ran_out_ms_ago": { "claude": 1200000 }
         },
         {
           "step": "warnings_show",
           "words": [
-            "Claude Code reported exhausted quota in this project within the last hour. Current balance is unknown.",
+            "Claude Code ran out of quota 20 min ago. If it still has none, the run stops and asks you.",
             "Fixed pins in .yunta/config.yaml match a starter template: reviewer."
           ]
         },
         { "step": "notice_says", "words": null },
         {
-          "step": "pills_show",
-          "pills": [
-            { "name": "Workflow", "label": "tidy", "state": "default" },
-            { "name": "Model", "label": "opus · high", "state": "default" },
-            { "name": "Options", "label": "Options", "state": "default" }
+          "step": "model_pill_shows",
+          "label": "Opus 5.6 · High",
+          "provider": "Claude Code",
+          "marks": ["claude"],
+          "spoken": "Model: Opus 5.6, High effort, Claude Code",
+          "state": "default"
+        },
+        { "step": "open_models" },
+        {
+          "step": "models_show",
+          "title": "Model",
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "status": "Ran out of quota 20 min ago",
+              "rows": [
+                { "label": "Opus 5.6", "tag": "Workflow default", "picked": true },
+                { "label": "Sonnet 5.6" },
+                { "label": "Haiku 5.5" }
+              ],
+              "older": { "label": "2 older versions" }
+            },
+            {
+              "provider": "Codex",
+              "rows": [{ "label": "GPT 6.3 Astra" }, { "label": "GPT 6.2 Sol" }],
+              "older": { "label": "1 older version" }
+            },
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [{ "label": "Gemini 4 Neon" }, { "label": "Gemini Carbon" }],
+              "older": { "label": "1 older version" }
+            }
           ]
         },
-        { "step": "pick_model", "path": "tidy", "runner": "builder" },
-        { "step": "preflight_sent", "workflow": "tidy", "runners": { "tidy": "builder" } },
+        { "step": "pick_model", "provider": "Codex", "model": "GPT 6.2 Sol" },
+        { "step": "close_models" },
         {
-          "step": "report",
-          "ran_out": {
-            "reviewer": "Claude Code reported exhausted quota in this project within the last hour. Current balance is unknown."
-          }
+          "step": "preflight_sent",
+          "workflow": "tidy",
+          "models": [{ "runner": "reviewer", "provider": "codex", "model": "gpt-6.2-sol" }]
         },
+        { "step": "report", "ran_out_ms_ago": { "claude": 1200000 } },
         { "step": "warnings_show", "words": [] },
-        { "step": "pick_model", "path": "tidy", "runner": "reviewer" },
+        { "step": "open_models" },
+        { "step": "pick_model", "provider": "Claude Code", "model": "Opus 5.6" },
+        { "step": "close_models" },
         { "step": "preflight_sent", "workflow": "tidy" },
-        {
-          "step": "report",
-          "ran_out": {
-            "reviewer": "Claude Code reported exhausted quota in this project within the last hour. Current balance is unknown."
-          }
-        },
+        { "step": "report", "ran_out_ms_ago": { "claude": 1200000 } },
         { "step": "type", "field": "request", "text": "Tidy the docs" },
         { "step": "start" },
         { "step": "start_sent", "workflow": "tidy", "request": "Tidy the docs" },
         { "step": "run_started" }
+      ]
+    },
+    {
+      "name": "a_spent_quota_says_what_goes_on_and_what_stops",
+      "rule": "The warning of a provider without quota names the steps that go on with a fallback and the model that takes over, and the ones that stop: reviewers that must differ take no fallback.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "deep" },
+        { "step": "preflight_sent", "workflow": "deep" },
+        { "step": "report", "ran_out_ms_ago": { "claude": 1200000 } },
+        {
+          "step": "warnings_show",
+          "words": [
+            "Claude Code ran out of quota 20 min ago. If it still has none, fix goes on with GPT 6.2 Sol; the run stops at audit and asks you."
+          ]
+        }
+      ]
+    },
+    {
+      "name": "models_that_come_after_the_report_name_the_version",
+      "rule": "The picker opens before any list arrives, with what the report says. The first answer is what the daemon had, so the lists that are old are asked for next, and a runner whose version the report did not know is checked again.",
+      "lists": { "by_step": true },
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "models_asked", "refresh": "never" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        { "step": "report", "stands_for": { "reviewer": null } },
+        {
+          "step": "model_pill_shows",
+          "label": "Latest Opus · High",
+          "provider": "Claude Code",
+          "marks": ["claude"],
+          "spoken": "Model: Latest Opus, High effort, Claude Code",
+          "state": "default"
+        },
+        { "step": "open_models" },
+        {
+          "step": "models_show",
+          "title": "Model",
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "status": "Checking…",
+              "rows": [{ "label": "Latest Opus", "tag": "Workflow default", "picked": true }]
+            },
+            { "provider": "Codex", "status": "Checking…" },
+            { "provider": "Antigravity", "status": "Checking…" }
+          ]
+        },
+        { "step": "dock_shows", "about": "Claude Code has not said which version that is." },
+        {
+          "step": "models_footer_says",
+          "scope": "Applies to this run only.",
+          "checked": "Checking…"
+        },
+        { "step": "models_listed" },
+        { "step": "models_asked", "refresh": "when_old" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        { "step": "report" },
+        {
+          "step": "models_show",
+          "title": "Model",
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [
+                { "label": "Opus 5.6", "tag": "Workflow default", "picked": true },
+                { "label": "Sonnet 5.6" },
+                { "label": "Haiku 5.5" }
+              ],
+              "older": { "label": "2 older versions" }
+            },
+            {
+              "provider": "Codex",
+              "rows": [{ "label": "GPT 6.3 Astra" }, { "label": "GPT 6.2 Sol" }],
+              "older": { "label": "1 older version" }
+            },
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [{ "label": "Gemini 4 Neon" }, { "label": "Gemini Carbon" }],
+              "older": { "label": "1 older version" }
+            }
+          ]
+        },
+        {
+          "step": "models_footer_says",
+          "scope": "Applies to this run only.",
+          "checked": "Checking…"
+        },
+        { "step": "models_listed" },
+        { "step": "nothing_sent" },
+        {
+          "step": "models_footer_says",
+          "scope": "Applies to this run only.",
+          "checked": "Checked 2 min ago"
+        },
+        {
+          "step": "model_pill_shows",
+          "label": "Opus 5.6 · High",
+          "provider": "Claude Code",
+          "marks": ["claude"],
+          "spoken": "Model: Opus 5.6, High effort, Claude Code",
+          "state": "default"
+        }
+      ]
+    },
+    {
+      "name": "looking_for_new_models_moves_a_runner_to_the_newest",
+      "rule": "Looking for new models asks every CLI once, however many times it is pressed. A runner that follows a family moves to the version that came out, which is checked, and a screen a person comes back to asks only for the lists that are old.",
+      "lists": { "by_step": true },
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "models_asked", "refresh": "never" },
+        { "step": "models_listed" },
+        { "step": "models_asked", "refresh": "when_old" },
+        { "step": "models_listed" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        { "step": "report" },
+        { "step": "open_models" },
+        {
+          "step": "models_footer_says",
+          "scope": "Applies to this run only.",
+          "checked": "Checked 2 min ago"
+        },
+        { "step": "look_for_models" },
+        { "step": "models_asked", "refresh": "now" },
+        { "step": "look_for_models" },
+        { "step": "nothing_sent" },
+        {
+          "step": "models_footer_says",
+          "scope": "Applies to this run only.",
+          "checked": "Checking…"
+        },
+        {
+          "step": "models_listed",
+          "changes": {
+            "claude": {
+              "models": [
+                {
+                  "id": "claude-opus-5-7",
+                  "name": "Opus 5.7",
+                  "about": "For hard work that takes many steps",
+                  "family": { "id": "opus", "name": "Opus" },
+                  "version": "5.7",
+                  "latest": true,
+                  "efforts": ["low", "medium", "high", "xhigh", "max"],
+                  "default_effort": "high"
+                },
+                {
+                  "id": "claude-sonnet-5-6",
+                  "name": "Sonnet 5.6",
+                  "about": "Quick at everyday changes",
+                  "family": { "id": "sonnet", "name": "Sonnet" },
+                  "version": "5.6",
+                  "latest": true,
+                  "efforts": ["low", "medium", "high", "xhigh", "max"],
+                  "default_effort": "high"
+                },
+                {
+                  "id": "claude-haiku-5-5",
+                  "name": "Haiku 5.5",
+                  "about": "Fastest for small answers",
+                  "family": { "id": "haiku", "name": "Haiku" },
+                  "version": "5.5",
+                  "latest": true,
+                  "efforts": ["low", "medium", "high"],
+                  "default_effort": "medium"
+                },
+                {
+                  "id": "claude-opus-5-6",
+                  "name": "Opus 5.6",
+                  "about": "For hard work that takes many steps",
+                  "family": { "id": "opus", "name": "Opus" },
+                  "version": "5.6",
+                  "latest": false,
+                  "efforts": ["low", "medium", "high", "xhigh", "max"],
+                  "default_effort": "high"
+                },
+                {
+                  "id": "claude-opus-5-5",
+                  "name": "Opus 5.5",
+                  "about": "For hard work that takes many steps",
+                  "family": { "id": "opus", "name": "Opus" },
+                  "version": "5.5",
+                  "latest": false,
+                  "efforts": ["low", "medium", "high", "xhigh", "max"],
+                  "default_effort": "high"
+                },
+                {
+                  "id": "claude-haiku-4-5",
+                  "name": "Haiku 4.5",
+                  "about": "Fastest for small answers",
+                  "family": { "id": "haiku", "name": "Haiku" },
+                  "version": "4.5",
+                  "latest": false,
+                  "efforts": []
+                }
+              ],
+              "checked_ms_ago": 0
+            }
+          }
+        },
+        {
+          "step": "models_footer_says",
+          "scope": "Applies to this run only.",
+          "checked": "Checked just now"
+        },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        {
+          "step": "report",
+          "stands_for": {
+            "reviewer": {
+              "provider": "claude",
+              "cli": "claude",
+              "id": "claude-opus-5-7",
+              "name": "Opus 5.7",
+              "effort": "high"
+            }
+          }
+        },
+        {
+          "step": "models_show",
+          "title": "Model",
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [
+                { "label": "Opus 5.7", "tag": "Workflow default", "picked": true },
+                { "label": "Sonnet 5.6" },
+                { "label": "Haiku 5.5" }
+              ],
+              "older": { "label": "3 older versions" }
+            },
+            {
+              "provider": "Codex",
+              "rows": [{ "label": "GPT 6.3 Astra" }, { "label": "GPT 6.2 Sol" }],
+              "older": { "label": "1 older version" }
+            },
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [{ "label": "Gemini 4 Neon" }, { "label": "Gemini Carbon" }],
+              "older": { "label": "1 older version" }
+            }
+          ]
+        },
+        {
+          "step": "model_pill_shows",
+          "label": "Opus 5.7 · High",
+          "provider": "Claude Code",
+          "marks": ["claude"],
+          "spoken": "Model: Opus 5.7, High effort, Claude Code",
+          "state": "default"
+        },
+        { "step": "close_models" },
+        { "step": "nothing_sent" },
+        { "step": "leave" },
+        { "step": "come_back" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        { "step": "models_asked", "refresh": "when_old" }
       ]
     },
     {
@@ -1755,7 +3744,7 @@
           "step": "pills_show",
           "pills": [
             { "name": "Workflow", "label": "ship", "state": "default" },
-            { "name": "Model", "label": "gpt-6.2-sol · medium", "state": "default" },
+            { "name": "Model", "label": "GPT 6.2 Sol · Medium", "state": "default" },
             { "name": "Options", "label": "1 option changed", "state": "problem" }
           ]
         }

@@ -1,8 +1,11 @@
 //! Every scope owns a YAML draft, a field cursor and a read-only preview.
 //! Local edits are checked before changing the draft. A late server preview
 //! can update effective labels for the matching generation, never the source.
+//!
+//! The runners of a layer have lines among its fields and rules of their own: [`runners`].
 
 mod controls;
+pub(crate) mod runners;
 #[cfg(test)]
 mod tests;
 mod values;
@@ -11,19 +14,25 @@ pub(crate) use crate::settings::local_value;
 use crate::settings::{field_choices, Choices};
 use controls::ordered;
 pub(crate) use controls::Selection;
+use runners::{runner_line, RUNNERS};
 use values::{cycle_unit, json_value, typed_value};
-use yunta_domain::id::{CommandName, RunnerName};
+use yunta_domain::id::CommandName;
 
 use serde_json::{json, Value};
 use yunta_domain::config::ConfigScope;
 use yunta_domain::settings::{form, ConfigEdit, ConfigField, ConfigForm};
+use yunta_render::runner_settings::RunnersAction;
 
 use super::{
     Effect, KeyCode, KeyEvent, KeyModifiers, ScopeConfigState, SettingsScope, TuiApp, UpdateOutcome,
 };
 
+/// What to send after a key, or why the key did nothing.
+type Edited = Result<Vec<Effect>, String>;
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Fields {
+    pub runners: runners::Runners,
     pub form: Option<ConfigForm>,
     pub cursor: usize,
     pub advanced: bool,
@@ -46,10 +55,6 @@ pub(crate) enum Edit {
         at: usize,
         adding: Option<usize>,
     },
-    Switch {
-        name: String,
-        provider: String,
-    },
     Name(&'static str),
     New {
         group: &'static str,
@@ -57,13 +62,15 @@ pub(crate) enum Edit {
     },
     Remove {
         path: Vec<String>,
+        /// What else asks for it.
+        says: Option<String>,
     },
 }
 
 impl Edit {
     pub fn prompt(&self) -> String {
         match self {
-            Self::Name("runners") => "Runner name".into(),
+            Self::Name(RUNNERS) => "Runner name".into(),
             Self::Name("commands") => "Command name".into(),
             Self::Name(_) => "Dotted field path".into(),
             Self::Search(_) => "Find a setting".into(),
@@ -75,13 +82,12 @@ impl Edit {
                     field.label.clone()
                 }
             }
-            Self::Switch { name, provider } => format!("Use {provider} for {name}?"),
             Self::New {
                 group: "commands",
                 name,
             } => format!("Command for {name}"),
             Self::New { name, .. } => format!("JSON value for {name}"),
-            Self::Remove { path } => format!("Remove {}? Enter confirms", path.join(".")),
+            Self::Remove { path, .. } => format!("Remove {}? Enter confirms", path.join(".")),
             Self::Field(field) => field.label.clone(),
         }
     }
@@ -111,15 +117,9 @@ impl ScopeConfigState {
     fn set_form(&mut self, scope: SettingsScope, mut draft: ConfigForm) -> Effect {
         let selected = self.fields.selected().map(|f| f.path.clone());
         add_named_fields(&mut draft);
-        if let Some(index) = draft
-            .fields
-            .iter()
-            .position(|f| Some(&f.path) == selected.as_ref())
-        {
-            self.fields.cursor = index;
-        }
-        self.fields.cursor = self.fields.cursor.min(draft.fields.len().saturating_sub(1));
+        self.fields.runners.settings.form_read(&draft);
         self.fields.form = Some(draft);
+        self.fields.list_runners(selected.as_deref());
         self.fields.error = None;
         self.fields.preview_error = None;
         self.fields.generation = self.fields.generation.wrapping_add(1);
@@ -151,7 +151,9 @@ impl Fields {
                     }
                 }
             }
+            self.runners.settings.form_read(form);
         }
+        self.place_runners();
     }
 }
 
@@ -177,42 +179,23 @@ fn field(path: Vec<String>, section: &str, label: &str, kind: &str) -> ConfigFie
 
 fn add_named_fields(form: &mut ConfigForm) {
     let mut extra = Vec::new();
-    for group in ["runners", "commands"] {
-        let Some(names) = form.values.get(group).and_then(Value::as_object) else {
-            continue;
-        };
-        for (name, value) in names {
-            let (title, items): (_, &[_]) = if group == "runners" {
-                (
-                    format!("Runner · {name}"),
-                    &[
-                        ("provider", "Provider", "text"),
-                        ("model", "Model", "text"),
-                        ("effort", "Reasoning effort", "text"),
-                        ("fallback", "Fallback runners", "list"),
-                    ],
-                )
-            } else {
-                (
-                    format!("Command · {name}"),
-                    &[
-                        ("cmd", "Command", "command"),
-                        ("network", "Network", "list"),
-                        ("secrets", "Secret names", "list"),
-                        ("repeatable", "Repeatable", "toggle"),
-                        ("flake_sensitive", "Flake sensitive", "toggle"),
-                        ("report", "Report", "select"),
-                        ("environment", "Environment", "text"),
-                    ],
-                )
-            };
-            for &(key, label, kind) in items {
-                let mut path = vec![group.to_owned(), name.clone()];
-                if key != "cmd" || !value.is_string() {
-                    path.push(key.into());
-                }
-                extra.push(field(path, &title, label, kind));
+    let commands = form.values.get("commands").and_then(Value::as_object);
+    for (name, value) in commands.into_iter().flatten() {
+        let title = format!("Command · {name}");
+        for (key, label, kind) in [
+            ("cmd", "Command", "command"),
+            ("network", "Network", "list"),
+            ("secrets", "Secret names", "list"),
+            ("repeatable", "Repeatable", "toggle"),
+            ("flake_sensitive", "Flake sensitive", "toggle"),
+            ("report", "Report", "select"),
+            ("environment", "Environment", "text"),
+        ] {
+            let mut path = vec!["commands".to_owned(), name.clone()];
+            if key != "cmd" || !value.is_string() {
+                path.push(key.into());
             }
+            extra.push(field(path, &title, label, kind));
         }
     }
     if let Some(providers) = form.values.get("providers").and_then(Value::as_object) {
@@ -239,7 +222,7 @@ fn add_named_fields(form: &mut ConfigForm) {
         .count();
     form.fields.splice(at..at, extra);
     fn visit(value: &Value, path: &mut Vec<String>, fields: &mut Vec<ConfigField>) {
-        if path == &["version"] || fields.iter().any(|f| &f.path == path) {
+        if path == &["version"] || path == &[RUNNERS] || fields.iter().any(|f| &f.path == path) {
             return;
         }
         if let Some(map) = value.as_object() {
@@ -270,15 +253,15 @@ impl TuiApp {
                 }
                 return;
             }
-            if matches!(
-                edit,
-                Edit::Order { adding: None, .. } | Edit::Switch { .. } | Edit::Remove { .. }
-            ) {
+            if matches!(edit, Edit::Order { adding: None, .. } | Edit::Remove { .. }) {
                 return;
             }
             edit.select(0);
         }
         self.settings_edit_line.insert_paste(raw);
+        if matches!(self.editing_field, Some(Edit::Name(RUNNERS))) {
+            self.runner_name_changed();
+        }
     }
 
     fn open_setting(&mut self, edit: Edit, text: String) {
@@ -295,7 +278,7 @@ impl TuiApp {
         self.config_state_mut(self.settings_scope).fields.error = None;
     }
 
-    fn apply_setting(&mut self, edit: ConfigEdit) -> Result<Option<Effect>, String> {
+    fn apply_setting(&mut self, edit: ConfigEdit) -> Edited {
         let scope = self.settings_scope;
         let layer = layer(scope).ok_or("Read-only settings.")?;
         let cfg = self.config_state_mut(scope);
@@ -311,17 +294,6 @@ impl TuiApp {
                         .and_then(|f| Choices::blocked(f, &option))
                     {
                         return Err(reason.into());
-                    }
-                    if matches!(path.as_slice(), [g, _, k] if g == "runners" && k == "effort")
-                        && field_choices(form, &path, &[]).is_some_and(|c| {
-                            c.closed
-                                && !c
-                                    .values
-                                    .iter()
-                                    .any(|v| v.eq_ignore_ascii_case(option.trim()))
-                        })
-                    {
-                        return Err("Choose an available effort or reset the override.".into());
                     }
                 }
                 focus = Some(path.clone());
@@ -352,17 +324,13 @@ impl TuiApp {
         self.keep_draft(draft, focus)
     }
 
-    fn keep_draft(
-        &mut self,
-        draft: ConfigForm,
-        focus: Option<Vec<String>>,
-    ) -> Result<Option<Effect>, String> {
+    fn keep_draft(&mut self, draft: ConfigForm, focus: Option<Vec<String>>) -> Edited {
         let scope = self.settings_scope;
         let cfg = self.config_state_mut(scope);
         if draft.source == cfg.source {
             self.close_setting();
             self.notice = Some("No change.".into());
-            return Ok(None);
+            return Ok(Vec::new());
         }
         cfg.source.clone_from(&draft.source);
         cfg.dirty = true;
@@ -379,62 +347,13 @@ impl TuiApp {
         }
         self.close_setting();
         self.notice = Some("Draft updated · w saves this layer.".into());
-        Ok(Some(effect))
+        Ok(vec![effect])
     }
 
-    fn switch_provider(
-        &mut self,
-        name: String,
-        provider: String,
-        reset: bool,
-    ) -> Result<Option<Effect>, String> {
-        let scope = self.settings_scope;
-        let cfg = self.config_state(scope);
-        let path = |key: &str| vec!["runners".to_string(), name.clone(), key.to_string()];
-        let mut edits = Vec::new();
-        if reset {
-            for key in ["model", "effort"] {
-                edits.push(ConfigEdit::Unset { path: path(key) });
-            }
-        } else if let Some(form) = &cfg.fields.form {
-            let binding = form
-                .catalog
-                .as_ref()
-                .and_then(|c| c.providers.iter().find(|p| p.id == provider));
-            if let (Some(p), Some(effort)) = (
-                binding,
-                local_value(form, &path("effort")).and_then(Value::as_str),
-            ) {
-                if p.cli.is_some()
-                    && !p
-                        .efforts
-                        .iter()
-                        .any(|s| s.eq_ignore_ascii_case(effort.trim()))
-                {
-                    return Err(
-                        "Unsupported effort. Reset both with x, or Esc to edit them first.".into(),
-                    );
-                }
-            }
-        }
-        edits.push(ConfigEdit::Set {
-            path: path("provider"),
-            value: json!(provider),
-        });
-        let draft = form(
-            &cfg.source,
-            layer(scope).ok_or("Read-only settings.")?,
-            &edits,
-            None,
-        )?;
-        self.keep_draft(draft, Some(path("model")))
-    }
-
-    fn commit_setting(&mut self, edit: Edit) -> Result<Option<Effect>, String> {
+    fn commit_setting(&mut self, edit: Edit) -> Edited {
         let text = self.settings_edit_line.as_str().to_owned();
         let action = match edit {
             Edit::Search(_) | Edit::Pick { .. } | Edit::Order { .. } => return self.choose(edit),
-            Edit::Switch { name, provider } => return self.switch_provider(name, provider, false),
             Edit::Field(f) => {
                 let current = self
                     .config_state(self.settings_scope)
@@ -448,18 +367,12 @@ impl TuiApp {
                     value,
                 }
             }
+            Edit::Name(RUNNERS) => return self.keep_runner_name(),
             Edit::Name(group) => {
                 let name = text.trim().to_owned();
-                match group {
-                    "runners" => {
-                        RunnerName::parse(&name)
-                            .map_err(|_| "Use a runner name such as code-review.")?;
-                    }
-                    "commands" => {
-                        CommandName::parse(&name)
-                            .map_err(|_| "Use a command name such as cargo-test.")?;
-                    }
-                    _ => {}
+                if group == "commands" {
+                    CommandName::parse(&name)
+                        .map_err(|_| "Use a command name such as cargo-test.")?;
                 }
                 let path = if group.is_empty() {
                     name.split('.').map(str::to_owned).collect()
@@ -481,24 +394,8 @@ impl TuiApp {
                 {
                     return Err("Already in this layer. Edit the existing field.".into());
                 }
-                if group == "runners" {
-                    let field = field(
-                        vec![group.into(), name.clone(), "provider".into()],
-                        "Runners",
-                        &format!("Provider for {name}"),
-                        "text",
-                    );
-                    self.open_setting(
-                        Edit::Pick {
-                            field: Box::new(field),
-                            at: 0,
-                        },
-                        String::new(),
-                    );
-                } else {
-                    self.open_setting(Edit::New { group, name }, String::new());
-                }
-                return Ok(None);
+                self.open_setting(Edit::New { group, name }, String::new());
+                return Ok(Vec::new());
             }
             Edit::New { group, name } => {
                 if text.trim().is_empty() {
@@ -515,7 +412,17 @@ impl TuiApp {
                     },
                 }
             }
-            Edit::Remove { path } => ConfigEdit::Unset { path },
+            Edit::Remove { path, .. } => {
+                if let Some(name) = path
+                    .get(1)
+                    .filter(|_| path.first().is_some_and(|at| at == RUNNERS))
+                {
+                    let remove = RunnersAction::RemoveRunner(name.clone());
+                    self.close_setting();
+                    return Ok(self.act_on_runners(remove));
+                }
+                ConfigEdit::Unset { path }
+            }
         };
         self.apply_setting(action)
     }
@@ -538,8 +445,8 @@ impl TuiApp {
         }
         let text = value.map(value_text).unwrap_or_default();
         let reference = matches!(field.path.as_slice(), [g, _, k]
-            if (g == "runners" && k == "provider") || (g == "commands" && k == "environment"));
-        let choices = field_choices(form, &field.path, &self.provider_models);
+            if g == "commands" && k == "environment");
+        let choices = field_choices(form, &field.path, &[]);
         if let Some(choices) = choices.filter(|c| c.closed || !c.values.is_empty() || reference) {
             let current = value.map(|_| text.as_str()).or(field.effective.as_deref());
             let custom = !choices.closed && !text.is_empty();
@@ -559,7 +466,7 @@ impl TuiApp {
         Ok((Edit::Field(Box::new(field)), text))
     }
 
-    fn field_action(&mut self, key: KeyEvent) -> Result<Option<Effect>, String> {
+    fn field_action(&mut self, key: KeyEvent) -> Edited {
         if let Some(mut edit) = self.editing_field.clone() {
             self.config_state_mut(self.settings_scope).fields.error = None;
             if matches!(edit, Edit::Order { adding: None, .. }) {
@@ -571,17 +478,14 @@ impl TuiApp {
                     if let Edit::Order { adding, .. } = &mut edit {
                         *adding = None;
                         self.open_setting(edit, String::new());
+                    } else if matches!(edit, Edit::Name(RUNNERS)) {
+                        self.leave_runner_name();
                     } else {
                         self.close_setting();
                     }
                 }
                 KeyCode::Enter => return self.commit_setting(edit),
-                KeyCode::Char('x') if matches!(edit, Edit::Switch { .. }) => {
-                    if let Edit::Switch { name, provider } = edit {
-                        return self.switch_provider(name, provider, true);
-                    }
-                }
-                _ if matches!(edit, Edit::Remove { .. } | Edit::Switch { .. }) => {}
+                _ if matches!(edit, Edit::Remove { .. }) => {}
                 KeyCode::Up
                 | KeyCode::Down
                 | KeyCode::Left
@@ -621,13 +525,17 @@ impl TuiApp {
                         KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                             self.settings_edit_line.insert_char(c)
                         }
-                        _ => return Ok(None),
+                        _ => return Ok(Vec::new()),
                     }
                     edit.select(0);
+                    let names_a_runner = matches!(edit, Edit::Name(RUNNERS));
                     self.editing_field = Some(edit);
+                    if names_a_runner {
+                        self.runner_name_changed();
+                    }
                 }
             }
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let fields = &self.config_state(self.settings_scope).fields;
         let form = fields
@@ -635,9 +543,16 @@ impl TuiApp {
             .as_ref()
             .ok_or("Open Advanced YAML to repair this layer.")?;
         let selected = fields.selected().ok_or("No field selected.")?.clone();
+        if let Some(line) = runner_line(&selected) {
+            match key.code {
+                KeyCode::Enter | KeyCode::Char(' ') => return self.open_runner_line(line),
+                KeyCode::Char('x') => return self.remove_runner_line(line),
+                _ => {}
+            }
+        }
         let value = local_value(form, &selected.path);
         match key.code {
-            KeyCode::Char('+') => self.open_setting(Edit::Name("runners"), String::new()),
+            KeyCode::Char('+') => return self.add_runner(),
             KeyCode::Char('c') => self.open_setting(Edit::Name("commands"), String::new()),
             KeyCode::Char('a') => self.open_setting(Edit::Name(""), String::new()),
             KeyCode::Char('x') => {
@@ -647,16 +562,11 @@ impl TuiApp {
                 let path = selected.path;
                 let group = match path.as_slice() {
                     [g, n] if g == "commands" => Some(vec![g.clone(), n.clone()]),
-                    [g, n, k]
-                        if (g == "commands" && k == "cmd")
-                            || (g == "runners" && k == "provider") =>
-                    {
-                        Some(vec![g.clone(), n.clone()])
-                    }
+                    [g, n, k] if g == "commands" && k == "cmd" => Some(vec![g.clone(), n.clone()]),
                     _ => None,
                 };
                 if let Some(path) = group {
-                    self.open_setting(Edit::Remove { path }, String::new());
+                    self.open_setting(Edit::Remove { path, says: None }, String::new());
                 } else {
                     return self.apply_setting(ConfigEdit::Unset { path });
                 }
@@ -679,7 +589,7 @@ impl TuiApp {
             }
             _ => {}
         }
-        Ok(None)
+        Ok(Vec::new())
     }
 
     pub(super) fn settings_field_key(&mut self, key: KeyEvent) -> Option<UpdateOutcome> {
@@ -706,6 +616,12 @@ impl TuiApp {
                 self.open_setting(Edit::Search(0), String::new());
                 return idle();
             }
+            if matches!(key.code, KeyCode::Left | KeyCode::Right)
+                && self.step_in_runner(key.code == KeyCode::Right)
+            {
+                return idle();
+            }
+            let fields = &self.config_state(scope).fields;
             let cursor = fields.cursor;
             let total = fields.form.as_ref()?.fields.len();
             let half = usize::from((self.viewport.1 / 2).max(4));
@@ -749,7 +665,7 @@ impl TuiApp {
             return idle();
         }
         match self.field_action(key) {
-            Ok(effect) => Some(UpdateOutcome::handled(effect.into_iter().collect())),
+            Ok(effects) => Some(UpdateOutcome::handled(effects)),
             Err(error) => {
                 self.config_state_mut(scope).fields.error = Some(error);
                 idle()

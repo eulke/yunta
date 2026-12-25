@@ -4,6 +4,7 @@
 use std::cmp::Ordering;
 use std::time::Duration;
 
+use gpui::px;
 use serde_json::json;
 use yunta_desktop::run_window::Evidence;
 use yunta_desktop::WindowOrigin;
@@ -11,7 +12,8 @@ use yunta_domain::id::{RunId, Timestamp};
 use yunta_domain::outline::{RouteStop, RouteStopKind, RouteStopMark};
 use yunta_protocol::methods::{Method, Role};
 use yunta_protocol::thread::{StepState, ThreadEntry, ThreadEntryBody};
-use yunta_protocol::views::{Page, VoiceMessage};
+use yunta_protocol::views::{NodeRouteView, Page, TookOverView, VoiceMessage};
+use yunta_render::run_window::{Action, Press};
 use yunta_testkit::run_thread::RecordedRun;
 use yunta_testkit::run_window::RunWindowScript;
 
@@ -43,14 +45,19 @@ impl Seen {
 
     /// The same, once `prepares` changed what the daemon has.
     fn after(moment: &str, height: f32, prepares: impl FnOnce(&ScriptDaemon)) -> Outcome<Self> {
+        let mut seen = Self::away(moment, height, prepares)?;
+        seen.goes_to_the_run(&seen.run.clone())?;
+        Ok(seen)
+    }
+
+    /// The same, with the person still in the Inbox.
+    fn away(moment: &str, height: f32, prepares: impl FnOnce(&ScriptDaemon)) -> Outcome<Self> {
         let script = RunWindowScript::load().map_err(|error| error.to_string())?;
         let daemon = ScriptDaemon::new(script, moment, Role::Approver)?;
         prepares(&daemon);
         let run = daemon.served().at.run.id.clone();
         let desk = Desk::open(daemon, height)?;
-        let mut seen = Self { desk, run };
-        seen.goes_to_the_run(&seen.run.clone())?;
-        Ok(seen)
+        Ok(Self { desk, run })
     }
 
     fn goes_to_the_run(&mut self, run: &RunId) -> Outcome {
@@ -546,6 +553,74 @@ fn a_daemon_that_goes_away_is_looked_for_until_it_is_back() -> Outcome {
     Ok(())
 }
 
+/// A lost connection holds the whole window, which says so once: under the title, or over the
+/// buttons while what a person reads takes the place of the title.
+#[test]
+fn a_lost_connection_is_said_once() -> Outcome {
+    let is_lost = |seen: &mut Seen| {
+        seen.desk.daemon.goes_away();
+        seen.desk.settle()
+    };
+    let mut seen = Seen::at("plan_gate", TALL)?;
+    is_lost(&mut seen)?;
+    assert_eq!(seen.desk.times_told("Disconnected."), 1, "over the text");
+    let send = seen.desk.at("run-option-approve")?;
+    assert!(send.description.starts_with("Disconnected."), "{send:?}");
+
+    let mut seen = Seen::at("plan_gate", TALL)?;
+    seen.desk.click("run-option-approve")?;
+    seen.desk.passes(ARMED)?;
+    is_lost(&mut seen)?;
+    assert_eq!(
+        seen.desk.times_told("Disconnected."),
+        1,
+        "over what is to sign"
+    );
+    let again = seen.desk.at("run-read-again")?;
+    assert!(again.description.starts_with("Disconnected."), "{again:?}");
+
+    let mut seen = Seen::at("plan_gate", TALL)?;
+    seen.desk.is_this_big(SMALLEST.0, SMALLEST.1)?;
+    seen.desk.press("j")?;
+    assert!(!seen.desk.shows("run-title"), "the plan takes its place");
+    is_lost(&mut seen)?;
+    assert_eq!(seen.desk.times_told("Disconnected."), 1, "with no title");
+    seen.desk.click("run-option-approve")?;
+    assert_eq!(seen.desk.times_told("Disconnected."), 1, "with no title");
+    Ok(())
+}
+
+/// The questions of a decision that waits outside the box are its card, with no other row that
+/// says it waits.
+#[test]
+fn the_questions_of_a_second_decision_are_one_card() -> Outcome {
+    let mut seen = Seen::after("failed", TALL, |daemon| {
+        let script = daemon.script();
+        let asks = script.moment("questions").expect("the run asks questions");
+        let mut served = daemon.served();
+        served.at.decisions.extend(asks.decisions);
+        let asked = asks.run.decisions.into_iter().filter(|held| held.open);
+        served.at.run.decisions.extend(asked);
+        let entries = asks.thread.entries.into_iter();
+        let entries =
+            entries.filter(|entry| matches!(entry.body, ThreadEntryBody::Decision { .. }));
+        served.at.thread.entries.extend(entries);
+        served.at.thread.addressees.extend(asks.thread.addressees);
+    })?;
+    assert_eq!(
+        seen.desk.label("run-asks"),
+        "tests failed. How should the run go on?"
+    );
+    let painted = seen.desk.painted();
+    let cards = painted.iter().filter(|at| at.label == "Questions");
+    assert_eq!(cards.count(), 1, "the questions are asked in the thread");
+    let waits: Vec<_> = (painted.iter())
+        .filter(|at| at.id.ends_with("/answer"))
+        .collect();
+    assert!(waits.is_empty(), "{waits:#?}");
+    Ok(())
+}
+
 /// Each run keeps what was written for it, while the person writes in another and while both move.
 #[test]
 fn each_run_keeps_what_was_written_for_it() -> Outcome {
@@ -615,6 +690,210 @@ fn the_keys_reach_everything() -> Outcome {
         stops.iter().any(Painted::is_text),
         "nor at the text: {ids:?}"
     );
+    Ok(())
+}
+
+/// The control that says which model a stopped run goes on with.
+const PILL: &str = "run-model-pill";
+
+/// The panel it opens, and the list in it.
+const PICKER: &str = "run-model";
+const MODELS: &str = "model-list";
+
+/// The picker opens over the window and moves nothing of it, and stays put while what it is on
+/// changes the words of its control. Escape closes it before anything else that is open and goes
+/// back to the control. A press elsewhere closes it and does what it does.
+#[test]
+fn the_picker_of_models_opens_over_the_window() -> Outcome {
+    let mut seen = Seen::at("stopped", 900.)?;
+    seen.desk.press("[")?;
+    let parts = ["run-box", "run-thread", "run-evidence", PILL, "run-resume"];
+    let stand = |desk: &mut Desk| parts.map(|part| desk.bounds(part));
+    let stood = stand(&mut seen.desk);
+    assert!(stood.iter().all(Option::is_some), "{stood:?}");
+
+    seen.desk.click(PILL)?;
+    assert!(seen.desk.shows(MODELS));
+    assert_eq!(stand(&mut seen.desk), stood, "nothing moves");
+    let opened = seen.desk.bounds(PICKER).ok_or("the panel shows")?;
+    seen.desk.press("down")?;
+    assert!(seen.desk.shows("run-continue"), "another model is picked");
+    let goes_on = seen.desk.bounds(PICKER).ok_or("the panel stays")?;
+    assert_eq!(goes_on.left(), opened.left(), "it stays under the hand");
+    assert_eq!(goes_on.bottom(), opened.bottom(), "it stays under the hand");
+
+    seen.desk.press("escape")?;
+    assert!(!seen.desk.shows(MODELS));
+    assert_eq!(seen.desk.focused()?.id, PILL);
+    assert!(
+        seen.desk.shows("run-evidence"),
+        "one thing closes at a time"
+    );
+
+    seen.desk.press("enter")?;
+    assert!(seen.desk.shows(MODELS), "a key opens it");
+    seen.desk.click(PILL)?;
+    assert!(!seen.desk.shows(MODELS), "the same press closes it");
+
+    seen.desk.click(PILL)?;
+    seen.desk.click("run-text")?;
+    assert!(!seen.desk.shows(MODELS));
+    assert!(seen.text().focused, "the person writes");
+    Ok(())
+}
+
+/// The letters a person types in the picker are of its search and never the keys of the window, and
+/// the key that sends goes on with the model it shows.
+#[test]
+fn the_picker_of_models_keeps_its_letters() -> Outcome {
+    let mut seen = Seen::at("stopped", TALL)?;
+    seen.desk.click(PILL)?;
+    for key in ["a", "[", "j", "c"] {
+        seen.desk.press(key)?;
+        assert!(seen.desk.shows(MODELS), "`{key}` leaves the picker open");
+        for opens in ["run-side-chat-pane", "run-evidence"] {
+            assert!(!seen.desk.shows(opens), "`{key}` opens `{opens}`");
+        }
+    }
+    seen.desk.press("down")?;
+    seen.desk.press(&primary("enter"))?;
+    let title = seen.desk.label("run-confirmation-title");
+    assert!(title.starts_with("Continue with "), "{title}");
+    for part in [MODELS, PICKER, PILL] {
+        assert!(!seen.desk.shows(part), "`{part}` shows over what is signed");
+    }
+    seen.desk.press("escape")?;
+    assert!(seen.desk.shows(PILL));
+    assert!(!seen.desk.shows(MODELS), "it stays closed");
+    Ok(())
+}
+
+/// In the smallest window the model and its button stand whole, and so does the picker.
+#[test]
+fn the_smallest_window_shows_the_way_on() -> Outcome {
+    for moment in ["stopped", "out_of_quota"] {
+        let mut seen = Seen::at(moment, SMALLEST.1)?;
+        seen.desk.is_this_big(SMALLEST.0, SMALLEST.1)?;
+        let whole = |desk: &mut Desk, id: &str| {
+            let at = desk.bounds(id).ok_or(format!("`{id}` does not show"))?;
+            let fits = at.top() >= px(0.)
+                && f32::from(at.bottom()) <= SMALLEST.1
+                && f32::from(at.right()) <= SMALLEST.0;
+            fits.then_some(at)
+                .ok_or(format!("`{id}` goes past the window: {at:?}"))
+        };
+        let pill = whole(&mut seen.desk, PILL)?;
+        let button = match moment {
+            "stopped" => "run-resume",
+            _ => "run-continue",
+        };
+        let button = whole(&mut seen.desk, button)?;
+        assert!(pill.right() < button.left(), "{pill:?} before {button:?}");
+        assert_eq!(pill.center().y, button.center().y, "in one row");
+        seen.desk.click(PILL)?;
+        whole(&mut seen.desk, PICKER)?;
+        whole(&mut seen.desk, MODELS)?;
+        whole(&mut seen.desk, "model-effort")?;
+    }
+    Ok(())
+}
+
+/// What a list asks of a stopped run waits until its window knows which models can run, and what
+/// the person does meanwhile takes its place.
+#[test]
+fn a_list_resumes_a_run_once_its_window_offers_it() -> Outcome {
+    let resumes = |seen: &mut Seen| {
+        let run = seen.run.clone();
+        seen.desk.daemon.served().holds = true;
+        let connection = seen.desk.connection.clone();
+        connection.update(&mut seen.desk.cx, |connection, cx| {
+            let resume = Action::Press(Press::Resume);
+            connection.ask_in_run(&run, resume, cx);
+        });
+        seen.desk.settle()
+    };
+    let answers = |seen: &mut Seen| {
+        for _ in 0..4 {
+            seen.desk.daemon.answer_reads();
+            seen.desk.settle()?;
+        }
+        Ok::<_, String>(())
+    };
+    let mut seen = Seen::away("stopped", TALL, |_| {})?;
+    resumes(&mut seen)?;
+    assert!(!seen.desk.shows("run-confirmation"));
+    answers(&mut seen)?;
+    let title = seen.desk.label("run-confirmation-title");
+    assert!(title.starts_with("Resume"), "{title}");
+
+    let mut seen = Seen::away("stopped", TALL, |_| {})?;
+    resumes(&mut seen)?;
+    seen.desk.daemon.answer_reads();
+    seen.desk.settle()?;
+    seen.desk.write("run-text", "Shorter, please")?;
+    answers(&mut seen)?;
+    assert!(!seen.desk.shows("run-confirmation"), "they went on writing");
+    Ok(())
+}
+
+/// Record › Steps says the models of each step: the ones it starts with, then the one its agents
+/// run, with why it took over from another.
+///
+/// Reached by: `crates/protocol/src/views.rs`, `crates/render/src/views.rs`
+#[test]
+fn the_record_says_the_models_of_the_steps() -> Outcome {
+    let seats = json!([
+        {"role": "reviewer", "runner": "reviewer", "cli": "claude",
+            "model": "Opus 5.6 · High", "picked": false},
+        {"role": "reviewer-alt", "runner": "reviewer-alt", "cli": "antigravity",
+            "model": "Antigravity default", "picked": true},
+    ]);
+    let is_reviewed = |node: &NodeRouteView| node.path.as_str() == "review";
+    let mut seen = Seen::after("building", TALL, |daemon| {
+        let mut served = daemon.served();
+        let nodes = &mut served.at.run.route.nodes;
+        nodes.retain(|node| !is_reviewed(node));
+        let review = json!({
+            "path": "review", "kind": "agent", "in_walk": true, "status": "pending",
+            "visits": 0, "seats": seats,
+        });
+        nodes.push(serde_json::from_value(review).expect("a step reads"));
+    })?;
+    seen.desk.click("run-record")?;
+    seen.desk.click("run-record-steps")?;
+    let models = |desk: &mut Desk| {
+        let painted = desk.painted().into_iter();
+        let models = painted.filter(|at| at.id.contains("step:review/model/"));
+        models.map(|at| at.label).collect::<Vec<_>>()
+    };
+    let starts = [
+        "reviewer: Opus 5.6 · High",
+        "reviewer-alt: Antigravity default",
+    ];
+    assert_eq!(models(&mut seen.desk), starts);
+
+    let run = {
+        let mut served = seen.desk.daemon.served();
+        let run = &mut served.at.run;
+        let mut review = run.sessions[0].clone();
+        review.node = "review".parse().map_err(|_| "a path")?;
+        review.model_name = "GPT 6.2 Sol".to_string();
+        review.effort = Some("medium".to_string());
+        review.took_over = Some(TookOverView {
+            from: "Opus 5.6".to_string(),
+            because: "ran out of quota".to_string(),
+        });
+        run.sessions.push(review);
+        let mut nodes = run.route.nodes.iter_mut();
+        let review = nodes.find(|node| is_reviewed(node));
+        review.expect("the step is there").seats.truncate(1);
+        run.revision += 1;
+        run.clone()
+    };
+    seen.desk.daemon.push_run(&run)?;
+    seen.desk.settle()?;
+    let runs = "GPT 6.2 Sol · Medium, because Opus 5.6 ran out of quota";
+    assert_eq!(models(&mut seen.desk), [runs]);
     Ok(())
 }
 

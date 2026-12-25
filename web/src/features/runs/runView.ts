@@ -1,4 +1,11 @@
-import type { DecisionSummaryView, RunView } from "../../protocol/generated";
+import type {
+  DecisionSummaryView,
+  NodeRouteView,
+  RunView,
+  SeatView,
+  SessionView,
+} from "../../protocol/generated";
+import { type InUse, sessionInUse } from "../models/ModelInUse";
 export function runDecision(run: RunView, canApprove: boolean) {
   const open = run.decisions.filter((d) => d.open);
   return (canApprove ? open.find((d) => d.can_resolve !== false) : undefined) ?? open[0];
@@ -12,6 +19,33 @@ export function statusOf(run: RunView, d?: DecisionSummaryView, canApprove = fal
   if (run.status === "waiting")
     return d && canApprove && d.can_resolve !== false ? "Needs you" : "Waiting for an approver";
   return run.outcome ? run.outcome.replaceAll("_", " ") : run.status;
+}
+/** A session of a step, or the seat it takes, and the model it runs on. */
+export interface StepAgent {
+  /** Which reviewer it is. `null` when the step has one session. */
+  role: string | null;
+  model: InUse;
+}
+/**
+ * What runs the step `node`: the last session of each of its seats in this visit, and what a seat
+ * that has none yet starts with. A run whose steps say no seats has its sessions alone.
+ */
+export function agentsOf(run: RunView, { path, visits, seats = [] }: NodeRouteView): StepAgent[] {
+  const ran = run.sessions.filter(({ node, visit }) => node === path && visit === visits);
+  const last = ran.at(-1);
+  if (seats.length === 0) return last ? [{ role: null, model: sessionInUse(last) }] : [];
+  const alone = seats.length === 1;
+  const isIn = (seat: SeatView, { runner, accounting }: SessionView) =>
+    alone || (accounting?.review_role ?? runner) === seat.role;
+  return seats.map((seat) => {
+    const session = ran.findLast((each) => isIn(seat, each));
+    return {
+      role: alone ? null : seat.role,
+      model: session
+        ? sessionInUse(session)
+        : { cli: seat.cli ?? null, words: seat.model, tookOver: null },
+    };
+  });
 }
 export function focusStep(run: RunView, d?: DecisionSummaryView) {
   return (

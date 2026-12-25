@@ -8,9 +8,13 @@ use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 use yunta_domain::config::ConfigScope;
 use yunta_domain::id::Digest;
-use yunta_domain::settings::{form, ConfigForm};
-use yunta_protocol::methods::{ConfigEditParams, ConfigSaveParams, Method, ProviderProbeParams};
-use yunta_protocol::views::{ConfigSourceView, ExpectedRevision};
+use yunta_domain::model::{Model, ModelRule};
+use yunta_domain::settings::{form, ConfigForm, ConfigProviderChoice, ConfigRunnerChoice};
+use yunta_protocol::methods::{
+    ConfigEditParams, ConfigSaveParams, Method, ModelRefresh, ProviderModelsParams,
+    ProviderProbeParams,
+};
+use yunta_protocol::views::{ConfigSourceView, ExpectedRevision, ProviderModelsView};
 
 use super::{
     map_protocol_error, reject_unknown_keys, JsonRpcErrorCode, McpError, McpTransport,
@@ -145,11 +149,22 @@ async fn preview_settings<T: McpTransport>(
             McpError::internal_error("Cannot verify this exact draft. Nothing saved.", None)
         })?;
     let original = form(&layer.source, scope, &[], None).ok();
-    let warnings = review_settings(
-        &draft,
-        original.as_ref().map_or(&Value::Null, |f| &f.values),
-    )
-    .map_err(|reason| McpError::invalid_params(reason, None))?;
+    let before = original.as_ref().map_or(&Value::Null, |form| &form.values);
+    let lists = if touches_runners(&draft, before) {
+        let known = json!(ProviderModelsParams {
+            refresh: ModelRefresh::Never
+        });
+        // Without the lists, an effort is checked against what its CLI takes.
+        let lists = transport.invoke(Method::ProviderModels, known).await;
+        lists
+            .ok()
+            .and_then(|lists| serde_json::from_value(lists).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let warnings = review_settings(&draft, before, &lists)
+        .map_err(|reason| McpError::invalid_params(reason, None))?;
     let target = if matches!(scope, ConfigScope::Person) {
         "personal settings"
     } else {
@@ -173,7 +188,7 @@ async fn preview_settings<T: McpTransport>(
     );
     for warning in warnings {
         message.push(' ');
-        message.push_str(warning);
+        message.push_str(&warning);
     }
     Ok(message)
 }
@@ -205,11 +220,68 @@ fn nested<'a>(root: &'a Value, path: &[String]) -> Option<&'a Value> {
     path.iter().try_fold(root, |v, k| v.get(k))
 }
 
-/// Check a non-interactive write against the daemon's preview. Existing policy
-/// conflicts can stay while the user repairs a different setting. Never return
-/// local values in a warning or in a request for confirmation.
-pub fn review_settings(draft: &ConfigForm, before: &Value) -> Result<Vec<&'static str>, String> {
-    let mut warnings = BTreeSet::new();
+/// Whether an edit of `before` changes a runner, whose review reads the lists of the providers.
+#[must_use]
+pub fn touches_runners(draft: &ConfigForm, before: &Value) -> bool {
+    draft.values.get("runners") != before.get("runners")
+}
+
+/// The model a runner stands for today, when `lists` say it: `runner` is what the edited layer
+/// writes, and `resolved` what every layer says together.
+fn stands_for(
+    runner: &Value,
+    resolved: Option<&ConfigRunnerChoice>,
+    lists: &[ProviderModelsView],
+) -> Option<Model> {
+    let written = |key: &str| runner.get(key).and_then(Value::as_str);
+    let provider = written("provider").or(resolved.map(|it| it.provider.as_str()))?;
+    let model = written("model").or(resolved.and_then(|it| it.model.as_deref()));
+    let mut lists = lists.iter();
+    let list = lists.find(|list| list.answers_to(provider))?;
+    let offered = list.offered();
+    offered.today(&ModelRule::read(model, &offered)).cloned()
+}
+
+/// Why `effort` cannot be the one of the runner `name`: the model it stands for today says which
+/// levels it takes, and the CLI answers while nothing says the model.
+fn wrong_effort(
+    name: &str,
+    effort: &str,
+    model: Option<&Model>,
+    provider: &ConfigProviderChoice,
+) -> Option<String> {
+    let effort = effort.trim().to_lowercase();
+    if let Some((model, takes)) = model.and_then(|model| Some((model, model.takes(&effort)?))) {
+        let levels = model.efforts.as_deref().unwrap_or_default();
+        return (!takes).then(|| {
+            if levels.is_empty() {
+                format!("{} takes no effort level. Remove the effort of runner {name}.", model.name)
+            } else {
+                format!(
+                    "{} does not have that effort. Choose {} for runner {name}, or remove its effort.",
+                    model.name,
+                    levels.join(", ")
+                )
+            }
+        });
+    }
+    let known = provider.cli.is_none()
+        || provider
+            .efforts
+            .iter()
+            .any(|level| level.eq_ignore_ascii_case(&effort));
+    (!known).then(|| format!("Choose a supported effort for runner {name} or remove its override."))
+}
+
+/// Check a non-interactive write against the daemon's preview and the `lists` of the providers
+/// it has. Existing policy conflicts can stay while the user repairs a different setting. Never
+/// return local values in a warning or in a request for confirmation.
+pub fn review_settings(
+    draft: &ConfigForm,
+    before: &Value,
+    lists: &[ProviderModelsView],
+) -> Result<Vec<String>, String> {
+    let mut warnings: BTreeSet<String> = BTreeSet::new();
     for field in &draft.fields {
         let Some(rules) = &field.rules else { continue };
         let Some(value) = nested(&draft.values, &field.path) else {
@@ -236,7 +308,8 @@ pub fn review_settings(draft: &ConfigForm, before: &Value) -> Result<Vec<&'stati
             return Err(format!("{} is blocked. {reason}", field.label));
         }
         if rules.impact.is_some() {
-            warnings.insert("A constraint changes the effective value. Review the field rules.");
+            warnings
+                .insert("A constraint changes the effective value. Review the field rules.".into());
         }
     }
     let catalog = draft.catalog.as_ref();
@@ -244,25 +317,28 @@ pub fn review_settings(draft: &ConfigForm, before: &Value) -> Result<Vec<&'stati
         for (name, runner) in runners {
             let previous = before.get("runners").and_then(|r| r.get(name));
             let changed = |key: &str| previous.and_then(|r| r.get(key)) != runner.get(key);
-            if changed("provider") || changed("effort") {
+            if changed("provider") || changed("model") || changed("effort") {
                 let id = runner.get("provider").and_then(Value::as_str);
-                let provider =
-                    catalog.and_then(|c| c.providers.iter().find(|p| Some(p.id.as_str()) == id));
+                let provider = catalog
+                    .zip(id)
+                    .and_then(|(catalog, id)| catalog.provider(id));
                 if catalog.is_some() && provider.is_none() {
-                    warnings.insert("The runner provider is unresolved.");
+                    warnings.insert("The runner provider is unresolved.".into());
                 }
-                if let (Some(p), Some(effort)) =
-                    (provider, runner.get("effort").and_then(Value::as_str))
-                {
-                    if p.cli.is_some()
-                        && !p
-                            .efforts
-                            .iter()
-                            .any(|v| v.eq_ignore_ascii_case(effort.trim()))
-                    {
-                        return Err(format!(
-                            "Choose a supported effort for runner {name} or remove its override."
-                        ));
+                let effort = runner.get("effort").and_then(Value::as_str);
+                if let (Some(provider), Some(effort)) = (provider, effort) {
+                    let mut resolved = catalog.iter().flat_map(|catalog| &catalog.runners);
+                    let resolved = resolved.find(|choice| choice.name == *name);
+                    let model = stands_for(runner, resolved, lists);
+                    let wrong = wrong_effort(name, effort, model.as_ref(), provider);
+                    // Another model does not ask for the effort again: the run goes on at the
+                    // model's own level, and the next edit can set one.
+                    match wrong {
+                        Some(why) if changed("provider") || changed("effort") => return Err(why),
+                        Some(why) => {
+                            warnings.insert(why);
+                        }
+                        None => {}
                     }
                 }
                 if changed("provider")
@@ -271,7 +347,8 @@ pub fn review_settings(draft: &ConfigForm, before: &Value) -> Result<Vec<&'stati
                     && runner.get("model").is_some()
                 {
                     warnings.insert(
-                        "The provider changes. Verify the existing model ID with the new provider.",
+                        "The provider changes. Verify the existing model ID with the new provider."
+                            .into(),
                     );
                 }
             }
@@ -290,10 +367,9 @@ pub fn review_settings(draft: &ConfigForm, before: &Value) -> Result<Vec<&'stati
                         ));
                     }
                     if catalog.is_some_and(|c| {
-                        !c.runners.iter().any(|r| r.name == target)
-                            && !c.providers.iter().any(|p| p.id == target)
+                        !c.runners.iter().any(|r| r.name == target) && c.provider(target).is_none()
                     }) {
-                        warnings.insert("A fallback is unresolved. Check before launch.");
+                        warnings.insert("A fallback is unresolved. Check before launch.".into());
                     }
                 }
             }
@@ -314,7 +390,7 @@ pub fn review_settings(draft: &ConfigForm, before: &Value) -> Result<Vec<&'stati
                     .and_then(Value::as_str)
                     .is_some_and(|env| !catalog.environments.iter().any(|v| v == env))
             {
-                warnings.insert("A command environment is unresolved. Check before launch.");
+                warnings.insert("A command environment is unresolved. Check before launch.".into());
             }
         }
     }
@@ -330,7 +406,105 @@ pub fn review_settings(draft: &ConfigForm, before: &Value) -> Result<Vec<&'stati
                     .any(|g| !catalog.commands.iter().any(|v| v == g))
             })
     {
-        warnings.insert("A guard command is unresolved. Check before launch.");
+        warnings.insert("A guard command is unresolved. Check before launch.".into());
     }
     Ok(warnings.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "adaptive"];
+
+    /// The effort a person writes is refused when the model the runner stands for lacks it, and
+    /// a new model that lacks the effort of its runner is a warning: the run goes on at the
+    /// model's own level. A model of another layer counts, and the levels of the CLI answer
+    /// while nothing says the model. A runner can write any name its provider answers to.
+    /// Reached by: `crates/domain/src/settings/controls.rs`, `crates/protocol/src/views.rs`
+    #[test]
+    fn an_effort_is_reviewed_against_the_model_of_its_runner() {
+        for (written, choice, listed) in [
+            ("claude", "claude", "claude"),
+            ("claude", "claude", "claude-corp"),
+            ("agy", "antigravity", "antigravity"),
+        ] {
+            review_efforts(written, choice, listed);
+        }
+    }
+
+    fn review_efforts(written: &str, choice: &str, listed: &str) {
+        let lists: Vec<ProviderModelsView> = serde_json::from_value(json!([{
+            "provider": listed, "provider_name": listed, "aliases": [written], "cli": choice,
+            "source": "live", "default_model": "claude-opus-5-6",
+            "models": [
+                {
+                    "id": "claude-opus-5-6", "name": "Opus 5.6", "latest": true,
+                    "family": { "id": "opus", "name": "Opus" }, "efforts": ["low", "high"],
+                },
+                {
+                    "id": "claude-haiku-5-5", "name": "Haiku 5.5", "latest": true,
+                    "family": { "id": "haiku", "name": "Haiku" }, "efforts": [],
+                },
+            ],
+        }]))
+        .unwrap();
+        let lacks = "Opus 5.6 does not have that effort. Choose low, high for runner build, or remove its effort.";
+        let none = "Haiku 5.5 takes no effort level. Remove the effort of runner build.";
+        let unknown = "Choose a supported effort for runner build or remove its override.";
+        for (before, after, inherited, said) in [
+            (json!({}), json!({ "fallback": [written] }), None, Ok(None)),
+            (json!({}), json!({ "effort": "high" }), None, Ok(None)),
+            (json!({}), json!({ "effort": "max" }), None, Err(lacks)),
+            (
+                json!({}),
+                json!({ "effort": "low" }),
+                Some("haiku"),
+                Err(none),
+            ),
+            (
+                json!({ "model": "opus", "effort": "low" }),
+                json!({ "model": "haiku", "effort": "low" }),
+                None,
+                Ok(Some(none)),
+            ),
+            (
+                json!({}),
+                json!({ "model": "claude-opus-9", "effort": "max" }),
+                None,
+                Ok(None),
+            ),
+            (
+                json!({}),
+                json!({ "model": "claude-opus-9", "effort": "huge" }),
+                None,
+                Err(unknown),
+            ),
+        ] {
+            let layer = |mut runner: Value| {
+                runner["provider"] = json!(written);
+                json!({ "runners": { "build": runner } })
+            };
+            let case = format!("{written} of {listed}, {before} to {after} over {inherited:?}");
+            let resolved = after["model"].as_str().or(inherited);
+            let draft: ConfigForm = serde_json::from_value(json!({
+                "source": "", "fields": [],
+                "catalog": {
+                    "providers": [{ "id": choice, "cli": choice, "efforts": EFFORTS }],
+                    "runners": [{
+                        "name": "build", "provider": written, "model": resolved,
+                        "effort": after["effort"], "fallback": [],
+                    }],
+                    "commands": [], "environments": [], "secrets": [],
+                },
+                "values": layer(after),
+            }))
+            .unwrap();
+            let reviewed = review_settings(&draft, &layer(before), &lists);
+            let said = said
+                .map(|warning: Option<&str>| warning.map(str::to_owned).into_iter().collect())
+                .map_err(str::to_owned);
+            assert_eq!(reviewed, said, "{case}");
+        }
+    }
 }

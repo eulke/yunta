@@ -10,7 +10,8 @@ use yunta_domain::event::{
     SessionFailureCause,
 };
 use yunta_domain::grant::at_cap;
-use yunta_domain::outline;
+use yunta_domain::model::{ExactModel, ModelPick};
+use yunta_domain::outline::{self, step_name};
 
 use crate::tools::session_handler::{JUDGE_CHANGE_APPROVE_PREFIX, REOPEN_PREFIX};
 
@@ -319,7 +320,23 @@ pub(super) fn fix(failure: &Failure, remote: bool) -> Option<String> {
 }
 
 pub(crate) fn failure_asks(what: &str) -> String {
-    format!("{what} failed. How should the run go on?")
+    how_to_go_on(&format!("{what} failed"))
+}
+
+pub(super) fn how_to_go_on(happened: &str) -> String {
+    format!("{happened}. How should the run go on?")
+}
+
+/// The model a person picked for a run to go on, and whom for when they said it:
+/// `GPT 6.2 Sol · Medium for review · security`.
+pub(super) fn picked(model: &ExactModel, asked: &ModelPick) -> String {
+    let runner = asked.runner.as_ref().map(ToString::to_string);
+    let whom: Vec<String> = asked.step.iter().map(step_name).chain(runner).collect();
+    if whom.is_empty() {
+        model.to_string()
+    } else {
+        format!("{model} for {}", whom.join(" · "))
+    }
 }
 
 /// What the run's own checks over a commit go by: the invariant, when only one failed or only

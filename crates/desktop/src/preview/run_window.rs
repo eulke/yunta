@@ -15,11 +15,13 @@ use yunta_domain::id::{Digest, RunId, SessionId};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{AckResult, Method};
 use yunta_protocol::thread::{
-    Addressee, AddresseeKind, DecisionState, Outlook, RunChanges, RunPlan, RunThread, ThreadEntry,
-    ThreadEntryBody,
+    Addressee, AddresseeKind, DecisionState, Outlook, RunChanges, RunPlan, RunThread, StepDoes,
+    StepState, ThreadEntry, ThreadEntryBody,
 };
 use yunta_protocol::views::{DecisionView, Page, RunView, VoiceMessage};
 
+use super::models;
+use crate::clock::Clock;
 use crate::workspace::DesktopStore;
 
 const RECORDED: &str = include_str!("../../../testkit/data/run_thread.json");
@@ -60,7 +62,7 @@ impl RecordedRun {
 }
 
 static RUNS: LazyLock<Vec<RecordedRun>> = LazyLock::new(|| {
-    let now = crate::run_window::WallClock::default().now();
+    let now = Clock::default().now();
     read(RECORDED, now.as_millis()).unwrap_or_default()
 });
 
@@ -121,6 +123,11 @@ pub(crate) fn answer(
     method: Method,
     params: &Value,
 ) -> Result<Value, ProtocolError> {
+    match method {
+        Method::ProviderModels => return Ok(json!(models::lists(store.clock.now()))),
+        Method::ProviderStatus => return Ok(json!(models::statuses())),
+        _ => {}
+    }
     let word = |name: &str| params.get(name).and_then(Value::as_str);
     let id = word("run_id").and_then(|id| RunId::parse(id).ok());
     let id = id.ok_or_else(|| missing("run"))?;
@@ -134,7 +141,7 @@ pub(crate) fn answer(
             Some(asked) => held.id.as_str() == asked,
             None => held.run == run.id && held.open,
         });
-        return an_example(run, decision, method);
+        return an_example(store, run, decision, method);
     };
     match method {
         Method::RunGet | Method::RunSync => Ok(json!(it.run)),
@@ -175,6 +182,7 @@ pub(crate) fn answer(
 
 /// A run of the preview that nobody recorded: a line of the lists, with nothing behind it.
 fn an_example(
+    store: &DesktopStore,
     run: &RunView,
     decision: Option<&DecisionView>,
     method: Method,
@@ -185,28 +193,51 @@ fn an_example(
             .map(|held| json!(held))
             .ok_or_else(|| missing("decision")),
         Method::RunThread => {
-            let at = crate::run_window::WallClock::default().now();
-            let request = ThreadEntry {
-                id: "request".to_string(),
-                at,
-                body: ThreadEntryBody::Request {
-                    text: run.request.clone().unwrap_or_default(),
-                    by: "you".to_string(),
-                    follows: None,
-                },
+            let at = store.clock.now();
+            let entry = |id: String, body| ThreadEntry { id, at, body };
+            let request = ThreadEntryBody::Request {
+                text: run.request.clone().unwrap_or_default(),
+                by: "you".to_string(),
+                follows: None,
             };
-            let question = decision.map(|held| ThreadEntry {
-                id: format!("decision:{}", held.id),
-                at,
-                body: ThreadEntryBody::Decision {
+            let asks = decision.and_then(|held| held.stopped_on.as_ref());
+            let step = run.stopped_on.as_ref().or(asks).map(|session| {
+                let model = session.model.as_ref().map(ToString::to_string);
+                let by = [Some(session.runner.to_string()), model];
+                let by: Vec<String> = by.into_iter().flatten().collect();
+                let body = ThreadEntryBody::Step {
+                    node: session.step.clone(),
+                    visit: 1,
+                    does: StepDoes::Agent,
+                    label: session.step.to_string(),
+                    by: Some(by.join(" · ")),
+                    state: if asks.is_some() {
+                        StepState::Failed
+                    } else {
+                        StepState::Stopped
+                    },
+                    summary: String::new(),
+                    task: None,
+                    sessions: Vec::new(),
+                    ended_at: Some(at),
+                    output: None,
+                    findings: Vec::new(),
+                };
+                entry(format!("step:{}:1", session.step), body)
+            });
+            let question = decision.map(|held| {
+                let (question, detail) =
+                    (held.question.split_once('\n')).unwrap_or((held.question.as_str(), ""));
+                let body = ThreadEntryBody::Decision {
                     decision: held.id.clone(),
                     decision_kind: held.kind,
                     node: held.node.clone(),
-                    question: held.question.clone(),
-                    detail: String::new(),
+                    question: question.to_string(),
+                    detail: detail.to_string(),
                     caution: None,
                     state: DecisionState::Open { deadline: None },
-                },
+                };
+                entry(format!("decision:{}", held.id), body)
             });
             let answers = decision.map(|held| Addressee {
                 to: AddresseeKind::Decision {
@@ -215,6 +246,12 @@ fn an_example(
                 label: format!("Answer {}", held.node),
                 prompt: "Add a note to your answer…".to_string(),
                 note: None,
+            });
+            let next_run = run.stopped_on.as_ref().map(|_| Addressee {
+                to: AddresseeKind::NextRun { includes: None },
+                label: "Start over".to_string(),
+                prompt: "What should change?".to_string(),
+                note: Some("From a fresh base".to_string()),
             });
             let moment = match run.status {
                 RunStatus::Waiting => "Waiting",
@@ -230,8 +267,11 @@ fn an_example(
                     at: None,
                 },
                 moment: moment.to_string(),
-                entries: std::iter::once(request).chain(question).collect(),
-                addressees: answers.into_iter().collect(),
+                entries: std::iter::once(entry("request".to_string(), request))
+                    .chain(step)
+                    .chain(question)
+                    .collect(),
+                addressees: answers.or(next_run).into_iter().collect(),
             }))
         }
         _ => Err(only_an_example()),

@@ -1068,6 +1068,7 @@ fn jira_truncation_closes_open_code_fence_so_adf_preserves_clickable_gatelink() 
         about_the_checks: false,
         launch_issues: Vec::new(),
         config_drift: None,
+        stopped_on: None,
     };
     let gate_url = "https://yunta.example/runs/run-01/decisions/dec-01?t=secret123&place=overview";
     let md = format_jira_decision_markdown(&dec, Some(gate_url));
@@ -1396,6 +1397,7 @@ nodes:
         base: None,
         with_changes: false,
         runners: BTreeMap::new(),
+        models: Vec::new(),
         idempotency_key: Some("jira-canonical-1".into()),
         project: None,
     };
@@ -1433,6 +1435,7 @@ nodes:
                 option: OptionId::parse("approve").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                model: None,
                 expected_revision: None,
                 notes: Vec::new(),
                 delegated_actor: None,

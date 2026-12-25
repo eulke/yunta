@@ -11,8 +11,8 @@
 //! and [`roll`] keeps each column where the person put it. Nothing is written again until what it
 //! is written from moves, see [`Written`].
 //!
-//! [`header`], [`writing`] and [`confirming`] paint what does not scroll. [`keys`] holds every key
-//! and the way Tab goes, which has to cross rows that are not painted.
+//! [`header`], [`writing`], [`going_on`] and [`confirming`] paint what does not scroll. [`keys`]
+//! holds every key and the way Tab goes, which has to cross rows that are not painted.
 //!
 //! The model asks for the focus with a count that grows, see [`Goal`]. The view moves its focus
 //! once per count, after the frame that paints what the focus goes to.
@@ -21,6 +21,7 @@ mod choose;
 mod confirming;
 mod evidence;
 mod fields;
+mod going_on;
 mod header;
 mod keys;
 mod paint;
@@ -28,7 +29,6 @@ mod pane;
 mod piece;
 mod record;
 mod roll;
-mod runner;
 mod side_chat;
 mod text;
 mod thread;
@@ -52,7 +52,8 @@ use yunta_render::run_window::{Action, ChatAct, Focus, WritingBox};
 
 use super::arrival::{is_arriving, way_gone, KeptParts};
 use super::components::{pane_width, Icon};
-use super::picker::focus_ring;
+use super::model_picker::ModelPanel;
+use super::picker::{focus_ring, PanelLeft};
 use crate::connection::DaemonConnection;
 use crate::inbox::ReceiptCheck;
 use crate::run_window::{Evidence, Goal, Pointed, RecordSection, RunScreen};
@@ -62,6 +63,7 @@ use choose::{OpenList, Value};
 use confirming::Signing;
 use fields::{Field, TextField};
 use paint::TURN;
+use pane::Around;
 use piece::{Does, Piece, Quoting};
 use record::Narrowed;
 use roll::Roll;
@@ -268,7 +270,9 @@ pub struct RunWindowView {
     box_height: Rc<Cell<Pixels>>,
     list: Option<OpenList>,
     rail: header::Rail,
-    runner: Option<runner::Picking>,
+    /// The picker of the model on the pill, while it is open and closed.
+    models: ModelPanel,
+    models_left: PanelLeft,
     signing: Option<Signing>,
     selection: Option<Selection>,
 
@@ -296,15 +300,15 @@ struct Waits {
 }
 
 impl RunWindowView {
-    pub fn new(
+    fn new(
         run: RunId,
-        origin: WindowOrigin,
+        around: Around,
         store: Entity<DesktopStore>,
         connection: Entity<DaemonConnection>,
-        new_run: Entity<super::new_run::NewRunView>,
-        around: FocusHandle,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let theme = store.read(cx).theme;
         cx.observe(&store, |view, store, cx| {
             let shown = store.read(cx).runs_shown_in(view.origin);
             view.comes |= !shown.contains(&view.run);
@@ -320,11 +324,11 @@ impl RunWindowView {
             .set_scroll_handler(move |_, _, _| holds.set(false));
         Self {
             run,
-            origin,
+            origin: around.origin,
             store,
             connection,
-            kept: new_run,
-            around,
+            kept: around.new_run,
+            around: around.focus,
             focus: cx.focus_handle(),
             thread_focus,
             evidence_focus,
@@ -354,7 +358,8 @@ impl RunWindowView {
             box_height: Rc::default(),
             list: None,
             rail: header::Rail::default(),
-            runner: None,
+            models: ModelPanel::new(theme, window, cx),
+            models_left: PanelLeft::default(),
             signing: None,
             selection: None,
             marked: None,
@@ -1253,6 +1258,12 @@ impl RunWindowView {
         canvas(measures, |_, (), _, _| {}).absolute().size_full()
     }
 
+    /// Whether the title stands over the thread, with what is wrong under it. In a short window what
+    /// covers the thread takes its place.
+    fn shows_its_title(&self) -> bool {
+        !(self.short && self.shares.evidence == Lies::Over)
+    }
+
     /// What the page says while it knows nothing of the run.
     fn reading_the_run(&self, t: &DesktopTheme) -> Div {
         let says = "Reading the run…";
@@ -1367,7 +1378,7 @@ impl Render for RunWindowView {
         let gone = self.way_gone(&t, cx);
         let covers = self.shares.evidence == Lies::Over;
         let head =
-            (!(covers && self.short)).then(|| self.header(header.as_ref(), gone, &t, window, cx));
+            (self.shows_its_title()).then(|| self.header(header.as_ref(), gone, &t, window, cx));
         let untold = (header.as_ref()).and_then(|header| self.untold(header, &t, cx));
         let writes = untold.is_none() || !matches!(writing, WritingBox::Reading);
         let middle = if covers {
@@ -1412,11 +1423,10 @@ impl Render for RunWindowView {
             Lies::Beside(width) => page.child(beside(width, self.evidence_pane(&t, cx))),
             _ => page,
         };
-        let page = match self.shares.chat {
+        match self.shares.chat {
             Lies::Beside(width) => page.child(beside(width, self.side_chat(None, &t, window, cx))),
             _ => page,
-        };
-        page.children(self.runner_picker(&t, window, cx))
+        }
     }
 }
 

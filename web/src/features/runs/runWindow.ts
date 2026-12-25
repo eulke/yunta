@@ -15,7 +15,13 @@
 // The page alone lets go of its memory when it reloads, so this twin also gives what the person
 // wrote and did not send (`written`) and takes it back (`restore`).
 
-import { formatOptionLabel, formatRunnerChange, partKey, shortRunId } from "../../lib/format";
+import {
+  capital,
+  formatOptionLabel,
+  formatRunnerChange,
+  partKey,
+  shortRunId,
+} from "../../lib/format";
 import { hasMinimumRole } from "../../protocol/client";
 import {
   type Addressee,
@@ -38,12 +44,16 @@ import {
   type DecisionView,
   type FindingView,
   type MethodMap,
+  type ModelPick,
+  type ModelRefresh,
   type NoteDestination,
   type Part,
   type PartNote,
   type Passage,
   type PlanStanding,
   type ProtocolError,
+  type ProviderModelsView,
+  type ProviderStatusView,
   type QuestionItem,
   type ReferenceTarget,
   type Role,
@@ -65,12 +75,16 @@ import {
   type SideChatAskParams,
   type SideChatExchange,
   type SideChatGetParams,
+  type StoppedSessionView,
   type StopReason,
   type ThreadEntry,
   type ThreadEntryBody,
   type ToolCallView,
   type VoiceMessage,
 } from "../../protocol/generated";
+import { modelWords } from "../models/model";
+import type { ModelsView, PickerAction } from "../models/modelPicker";
+import { type ModelPill, NextModel, sameModelButton } from "../models/nextModel";
 
 /** The button of the row of an open decision that is not in the box. */
 export const ANSWER = "Answer";
@@ -100,6 +114,8 @@ export const ARMED_AFTER_MS = 400;
 export const SILENT_AFTER_MS = 5_000;
 
 const RETRY_WAITS = "Retry recorded. No new attempt starts until you resume.";
+/** The option of a failure that runs its step again, the one that takes a model. */
+const RETRY = "retry";
 const DROPPED = "The connection dropped before Yunta answered.";
 /** What a quoted line stands for when the person sends work back with no word of their own. */
 const SEE_THE_PLACE = "See the quoted line.";
@@ -124,7 +140,7 @@ type ActMethod =
 
 /** What stands for the box while a command runs, or while whom to write to next is on its way. */
 export const NOBODY_WORKS = "No agent is working now.";
-/** Under a question until its options arrive. */
+/** The last line over the text while what can be done is on its way, for a moment. */
 export const READING_OPTIONS = "Reading what it offers…";
 
 /** The least role of each act, held to the protocol's own by the type. */
@@ -194,8 +210,8 @@ export type Action =
   | { readonly kind: "set_amount"; readonly amount: string }
   | { readonly kind: "press"; readonly press: Press }
   | { readonly kind: "pick"; readonly item: MenuAct }
-  /** The runner picker's answer. */
-  | { readonly kind: "resume_with"; readonly runner: string }
+  /** The model a stopped session goes on with. */
+  | { readonly kind: "model"; readonly act: ModelAct }
   | { readonly kind: "resume_from_checkpoint" }
   /** What `Raise a limit…` raises, while it asks. */
   | { readonly kind: "set_limit"; readonly cap: CapKind; readonly node: string | null }
@@ -215,6 +231,15 @@ export type Action =
   | { readonly kind: "stop_listening"; readonly session: string }
   | { readonly kind: "read_further_back"; readonly session: string }
   | { readonly kind: "chat"; readonly act: ChatAct };
+
+/** What a person does with the model on the pill. */
+export type ModelAct =
+  /** Opens the picker. */
+  | { readonly kind: "open" }
+  /** Takes a step inside it. */
+  | { readonly kind: "step"; readonly step: PickerAction }
+  /** Closes it, which settles on the model it shows. */
+  | { readonly kind: "close" };
 
 /** What a person does in the side chat. */
 export type ChatAct =
@@ -292,15 +317,17 @@ export type Call =
   /** `side_chat.ask`, answered by `questionTaken`. */
   | { readonly kind: "ask"; readonly params: SideChatAskParams }
   /** `side_chat.stop`, answered by `chatRead`. */
-  | { readonly kind: "stop_chat"; readonly params: RunIdParams };
+  | { readonly kind: "stop_chat"; readonly params: RunIdParams }
+  /** `provider.models`, answered by `modelsRead`. Its error goes to `modelsUnread`. */
+  | { readonly kind: "read_models"; readonly refresh: ModelRefresh }
+  /** `provider.status`, answered by `providersRead`. Nothing waits for its answer. */
+  | { readonly kind: "read_providers" };
 
 /** Where the keyboard goes: the end of the box's text, the confirmation, the side chat's text. */
 export type Focus = "text" | "confirmation" | "chat_text";
 
 /** Something only the screen can open. */
 export type Opens =
-  /** Its answer is `resume_with`. */
-  | { readonly kind: "runner_picker" }
   /** The window of another run: the one that follows this one. */
   | { readonly kind: "run"; readonly run: string }
   /** New run, holding this run's follow-up: the daemon needs more than a text. */
@@ -361,8 +388,10 @@ export type Press =
   | { readonly kind: "option"; readonly option: string }
   | { readonly kind: "ask_in_side_chat" }
   | { readonly kind: "start_over" }
-  | { readonly kind: "change_runner" }
+  /** Goes on with the stopped run and the model it has. */
   | { readonly kind: "resume" }
+  /** Goes on with the model on the pill: resumes the run, or answers its failure with a retry. */
+  | { readonly kind: "continue" }
   | { readonly kind: "start_follow_up" }
   /** Opens New run with what a start from here lacks. */
   | { readonly kind: "set_up_follow_up" };
@@ -378,6 +407,8 @@ export interface Button {
   readonly recommended: boolean;
   /** Why it is off. A withheld option can be pressed all the same: it asks the daemon again. */
   readonly off: string | null;
+  /** The model it goes on with, on a control painted before the button, which opens the picker. */
+  readonly model: ModelPill | null;
 }
 
 /** Somebody the box can write to. */
@@ -570,8 +601,7 @@ export type RunAct =
   /** Ends the turn of an agent. What is in the box goes with it. */
   | { readonly kind: "interrupt"; readonly session: string }
   | { readonly kind: "stop" }
-  /** `runner` takes the place of the runner of the step it stopped at. */
-  | { readonly kind: "resume"; readonly runner: string | null }
+  | { readonly kind: "resume" }
   | { readonly kind: "resume_from_checkpoint" }
   | { readonly kind: "close" }
   | { readonly kind: "delete" }
@@ -1070,12 +1100,16 @@ function isEmpty(draft: Draft | undefined): boolean {
 }
 
 function buttonOf(press: Press, label: string, held: Partial<Button> = {}): Button {
-  return { press, label, to: null, main: false, recommended: false, off: null, ...held };
-}
-
-/** The runner of an act that names one, in words. */
-function withRunner(runner: string | null): string {
-  return runner ? ` with ${runner}` : "";
+  return {
+    press,
+    label,
+    to: null,
+    main: false,
+    recommended: false,
+    off: null,
+    model: null,
+    ...held,
+  };
 }
 
 // ---- Tools.
@@ -1454,11 +1488,6 @@ function driftLines(drift: ConfigDriftView | null | undefined): TonedLine[] {
   return [drift.heading, ...(drift.runners ?? []).map(formatRunnerChange), ...kept].map(plain);
 }
 
-/** What the configuration says that the run does not have, for a failure that can take it. */
-function offeredDrift({ menu, config_drift }: DecisionView): TonedLine[] {
-  return menu.some(({ option }) => option === "rebind") ? driftLines(config_drift) : [];
-}
-
 /**
  * Whether the tasks that did not start may not fit in what the run has left, by what each one that
  * did start spent so far.
@@ -1526,6 +1555,46 @@ type Asking =
   | { readonly kind: "answer"; readonly decision: string; readonly option: string }
   | { readonly kind: "act"; readonly act: RunAct };
 
+/** Another model than the one a session had, as it was when its confirmation opened. */
+interface NextPick {
+  readonly stoppedOn: StoppedSessionView;
+  readonly pick: ModelPick;
+  /** `GPT 6.2 Sol · Medium`. */
+  readonly name: string;
+}
+
+/** How far a pick reaches, as a person reads it before they sign. */
+function reaches({ stoppedOn, name }: NextPick): TonedLine {
+  return plain(
+    stoppedOn.role == null
+      ? `This run uses ${name} from this step on.`
+      : `Only the reviewer ${stoppedOn.role} uses ${name}, in this run.`,
+  );
+}
+
+function sameSession(a: StoppedSessionView, b: StoppedSessionView): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * Where a person goes on from: the question about a step that failed, or the whole run, for a reason.
+ * The same session can stop twice, the second time because its account ran out, so what was read
+ * about the models at one stop is asked again at the next.
+ */
+function stopOf(decision: string | null, reason: StopReason | null | undefined): string {
+  return decision ?? JSON.stringify(reason ?? null);
+}
+
+/** Sends the `provider.models` a picker gives, when it gives one. */
+function readModels(refresh: ModelRefresh | null): Reaction {
+  return refresh === null ? NOTHING : send({ kind: "read_models", refresh });
+}
+
+/** Asks who ran out of quota, what each provider has and which of them start. */
+function askForModels(next: NextModel): Reaction {
+  return all(readModels(next.shown()), send({ kind: "read_providers" }));
+}
+
 /** An open confirmation. */
 interface Confirming {
   readonly asks: Asking;
@@ -1545,9 +1614,16 @@ interface Confirming {
   sending: boolean;
   refused: string | null;
   limit: { cap: CapKind; node: string | null; amount: string };
+  /** The model a resume or a retry goes on with. `null` keeps the one the session had. */
+  readonly with: NextPick | null;
 }
 
-function confirmingOf(asks: Asking, revision: number | null, now: number): Confirming {
+function confirmingOf(
+  asks: Asking,
+  revision: number | null,
+  now: number,
+  goesOnWith: NextPick | null = null,
+): Confirming {
   return {
     asks,
     since: now,
@@ -1561,6 +1637,7 @@ function confirmingOf(asks: Asking, revision: number | null, now: number): Confi
     sending: false,
     refused: null,
     limit: { cap: "tokens", node: null, amount: "" },
+    with: goesOnWith,
   };
 }
 
@@ -1578,6 +1655,13 @@ function whatARetryRepeats(view: DecisionView): string {
     : `Repeats ${view.node} on the same commit. It can fail again.`;
 }
 
+/** Whether `entry` starts the step that failed and no other, which the line over it says. */
+function repeatsItsStep(view: DecisionView, entry: DecisionMenuEntry): boolean {
+  const [next, ...others] = entry.next_nodes ?? [];
+  const itsOwn = next === view.node && others.length === 0;
+  return view.kind === "failure" && itsOwn && !view.about_the_checks;
+}
+
 /** What an option does to the run. */
 function whatFollows(
   view: DecisionView,
@@ -1587,7 +1671,7 @@ function whatFollows(
 ): TonedLine[] {
   const lines: TonedLine[] = [];
   const failure = view.kind === "failure";
-  if (failure && entry.option === "retry") {
+  if (failure && entry.option === RETRY) {
     lines.push(
       plain(
         run.status === "stopped"
@@ -1618,7 +1702,7 @@ function whatFollows(
     const of = last == null ? "" : ` of ${last}`;
     const round = next == null ? "" : ` (round ${next}${of}${final})`;
     lines.push(plain(`Goes back to ${entry.to_node}${round}.`));
-  } else if (entry.next_nodes?.length) {
+  } else if (entry.next_nodes?.length && !repeatsItsStep(view, entry)) {
     const count = entry.next_task_count;
     const tasks = count == null ? "" : ` (${count} ${counted(count, "task", "tasks")})`;
     lines.push(plain(`Goes on to ${entry.next_nodes.join(", ")}${tasks}.`));
@@ -1749,6 +1833,8 @@ export class RunWindow {
   /** What the last act did, until the next one. */
   private done: readonly TonedLine[] = [];
   private readonly listening = new Map<string, Listening>();
+  /** The model each session that stopped goes on with, and the stop its lists were asked at. */
+  private nextModels: readonly { askedAt: string; readonly next: NextModel }[] = [];
   private tickets = 0;
 
   private chatOpen = false;
@@ -1789,7 +1875,7 @@ export class RunWindow {
         // Its address can open the window before the thread says who answers what.
         this.backToTheBox();
         this.chosen = keyOf({ kind: "decision", decision: action.decision });
-        return this.markWhatTheBoxShows();
+        return this.theBoxShows();
       case "write_to":
         return this.writeTo(action.to);
       case "write": {
@@ -1818,8 +1904,8 @@ export class RunWindow {
         return this.press(action.press, now);
       case "pick":
         return this.pick(action.item, now);
-      case "resume_with":
-        return this.askTo({ kind: "resume", runner: action.runner }, now);
+      case "model":
+        return this.modelAct(action.act);
       case "resume_from_checkpoint":
         return this.askTo({ kind: "resume_from_checkpoint" }, now);
       case "set_limit": {
@@ -1884,6 +1970,7 @@ export class RunWindow {
     if (!this.menu().some((offered) => offered.does === item) || this.link.kind !== "online") {
       return NOTHING;
     }
+    this.closeThePicker();
     switch (item) {
       case "refresh_pull_request":
         return send({ kind: "sync", params: this.thisRun() });
@@ -1941,7 +2028,7 @@ export class RunWindow {
     this.draftsFollowTheirAddressee();
     this.aDecisionTakesAnEmptyBox(before);
     this.messagesArrive();
-    return all(again, this.readUnreadDecisions(), this.markWhatTheBoxShows());
+    return all(again, this.readUnreadDecisions(), this.theBoxShows());
   }
 
   threadUnread(error: ProtocolError): Reaction {
@@ -2123,8 +2210,17 @@ export class RunWindow {
       this.readThread(),
       this.readDecisions(),
       ...this.sessionsListenedTo().map((session) => this.readVoice(session)),
+      this.askForModelsAgain(),
       this.chatWakes(),
     );
+  }
+
+  /**
+   * What follows from what the box shows now: the places of its decision count as opened, and a
+   * session that stopped asks what it can go on with.
+   */
+  private theBoxShows(): Reaction {
+    return all(this.markWhatTheBoxShows(), this.followTheStops());
   }
 
   private readRun(): Reaction {
@@ -2223,7 +2319,6 @@ export class RunWindow {
     const buttons = this.buttons(run, to);
     const decision = to.to.kind === "decision" ? to.to.decision : null;
     const stopped = to.to.kind === "next_run" && run.status === "stopped";
-    const why = run.stop_reason ? stopWords(run.stop_reason, now) : null;
     const quotesAs = {
       decision: "Quote in note",
       session: "Quote in message",
@@ -2235,11 +2330,11 @@ export class RunWindow {
       to: to.to,
       done: this.done,
       heading: decision ? this.questionOf(decision) : stopped ? "This run is stopped." : null,
-      details: decision
-        ? this.decisionDetails(run, decision, now)
-        : stopped
-          ? [...(why ? [plain(why)] : []), ...(retryWaits(run) ? [plain(RETRY_WAITS)] : [])]
-          : [],
+      details: [
+        ...(decision ? this.decisionDetails(run, decision, now) : []),
+        ...(stopped ? stoppedDetails(run, now) : []),
+        ...(this.waitsForModels() ? [plain(READING_OPTIONS)] : []),
+      ],
       uncheckedInputs: (decision && this.desks.get(decision)?.view?.operation_inputs) || {},
       which: decision ? this.whichDecision(decision) : null,
       amount: decision ? this.amountField(decision) : null,
@@ -2287,7 +2382,7 @@ export class RunWindow {
       return NOTHING;
     }
     this.chosen = at;
-    return all(focus("text"), this.markWhatTheBoxShows());
+    return all(focus("text"), this.theBoxShows());
   }
 
   private whichDecision(at: string): Writing["which"] {
@@ -2379,6 +2474,7 @@ export class RunWindow {
     if (asks || (text !== "" && !this.chatOpen && mayAsk)) {
       buttons.push(buttonOf({ kind: "ask_in_side_chat" }, "Ask in side chat", { main: asks }));
     }
+    if (this.waitsForModels()) return buttons;
     switch (to.kind) {
       case "session":
         if (this.allows({ kind: "interrupt", session: to.session })) {
@@ -2423,9 +2519,9 @@ export class RunWindow {
             ...offWithoutWords("Say what should change first."),
           }),
         );
-        if (this.allows({ kind: "resume", runner: null })) {
-          buttons.push(buttonOf({ kind: "change_runner" }, "Change runner…"));
-          buttons.push(buttonOf({ kind: "resume" }, "Resume", { main: !written }));
+        if (this.allows({ kind: "resume" })) {
+          const same = buttonOf({ kind: "resume" }, resumeWord(run), { main: !written });
+          buttons.push(...this.waysOn(same));
         }
       }
     }
@@ -2433,6 +2529,7 @@ export class RunWindow {
   }
 
   private press(press: Press, now: number): Reaction {
+    this.closeThePicker();
     const writing = this.writingBox(now);
     if (writing.kind !== "writing" || writing.off) return NOTHING;
     const same = (button: Button) => JSON.stringify(button.press) === JSON.stringify(press);
@@ -2451,10 +2548,10 @@ export class RunWindow {
         return this.askAside();
       case "start_over":
         return this.askTo({ kind: "start_over" }, now);
-      case "change_runner":
-        return { ...NOTHING, open: { kind: "runner_picker" } };
       case "resume":
-        return this.askTo({ kind: "resume", runner: null }, now);
+        return this.askTo({ kind: "resume" }, now);
+      case "continue":
+        return this.askToContinue(now);
       case "start_follow_up": {
         const params = this.nextRun();
         if (!params) return NOTHING;
@@ -2742,7 +2839,7 @@ export class RunWindow {
     if (this.confirming?.waitsFor === ticket) {
       this.desk(view.id).view = view;
       this.confirmationRead(this.confirming, view, now);
-      return this.markWhatTheBoxShows();
+      return this.theBoxShows();
     }
     const desk = this.desk(view.id);
     if (desk.asked !== ticket) return NOTHING;
@@ -2751,7 +2848,7 @@ export class RunWindow {
     desk.unread = null;
     desk.view = view;
     this.theOfferMayHaveChanged(view.id);
-    return all(this.markWhatTheBoxShows(), next ? this.readDecision(view.id) : NOTHING);
+    return all(this.theBoxShows(), next ? this.readDecision(view.id) : NOTHING);
   }
 
   decisionUnread(ticket: Ticket, error: ProtocolError): Reaction {
@@ -2797,7 +2894,7 @@ export class RunWindow {
     const { view } = desk;
     if (view) {
       lines.push(...desk.answeredLines());
-      if (view.kind === "failure") lines.push(...offeredDrift(view));
+      if (view.kind === "failure") lines.push(...driftLines(view.config_drift));
       if (view.kind === "scope" || view.kind === "contest") lines.push(...budgetRisk(view, run));
     } else if (desk.unread) {
       lines.push(bad(`Could not read what it offers. ${desk.unread.fix}`));
@@ -2813,10 +2910,10 @@ export class RunWindow {
   private optionButtons(decision: string, written: boolean, asks: boolean): Button[] {
     const menu = this.desks.get(decision)?.view?.menu ?? [];
     const main = asks ? null : mainOption(menu, written);
-    return menu.map((entry) => {
+    return menu.flatMap((entry) => {
       const words = formatOptionLabel(entry);
       const carries = written && entry.to_node != null;
-      return buttonOf(
+      const option = buttonOf(
         { kind: "option", option: entry.option },
         carries ? `${words} with this note` : words,
         {
@@ -2826,6 +2923,8 @@ export class RunWindow {
           off: entry.offered ? null : (entry.not_offered_reason ?? "It is not available."),
         },
       );
+      // What goes forward comes first among the options.
+      return entry.option === RETRY ? this.waysOn(option).toReversed() : [option];
     });
   }
 
@@ -3054,6 +3153,158 @@ export class RunWindow {
     }
   }
 
+  // The model it goes on with.
+  //
+  // A person goes on from a stopped run, or from the question about a step that failed. Both have
+  // two ways: `Resume` or `Retry` keeps the model the session had, and `Continue` takes another one.
+  // The pill beside them says which one and opens the picker. `Continue` is there only while the pill
+  // says another model, so no two buttons do the same.
+
+  /** The sessions a person has yet to go on from. */
+  private stoppedSessions(): readonly StoppedSessionView[] {
+    const views = [this.held, ...[...this.desks.values()].map(({ view }) => view)];
+    return views.flatMap((view) => (view?.stopped_on ? [view.stopped_on] : []));
+  }
+
+  /** Whether what `pick` is for still waits. */
+  private waitsFor({ stoppedOn }: NextPick): boolean {
+    return this.stoppedSessions().some((session) => sameSession(session, stoppedOn));
+  }
+
+  /** The session the box is about and its stop, while the reader can go on from it. */
+  private stoppedInTheBox(): { stop: string; session: StoppedSessionView } | null {
+    const to = this.addressee()?.to;
+    if (to?.kind === "decision") {
+      const session = this.offersRetry() ? this.desks.get(to.decision)?.view?.stopped_on : null;
+      return session ? { stop: stopOf(to.decision, null), session } : null;
+    }
+    const session =
+      to?.kind === "next_run" && this.allows({ kind: "resume" }) ? this.held?.stopped_on : null;
+    return session ? { stop: stopOf(null, this.held?.stop_reason), session } : null;
+  }
+
+  /** Whether the decision in the box offers to run the failed step again. */
+  private offersRetry(): boolean {
+    const decision = this.decisionInTheBox();
+    const menu = decision ? (this.desks.get(decision)?.view?.menu ?? []) : [];
+    return menu.some(({ option, offered }) => option === RETRY && offered);
+  }
+
+  private nextModel(): NextModel | null {
+    const stopped = this.stoppedInTheBox();
+    if (!stopped) return null;
+    const known = this.nextModels.find(({ next }) => sameSession(next.stoppedOn, stopped.session));
+    return known?.next ?? null;
+  }
+
+  /**
+   * Once the box is about a session that stopped, asks what it can go on with, and again each time it
+   * stops. A pick goes away with the session it was for.
+   */
+  private followTheStops(): Reaction {
+    const waits = this.stoppedSessions();
+    this.nextModels = this.nextModels.filter(({ next }) =>
+      waits.some((session) => sameSession(session, next.stoppedOn)),
+    );
+    const stopped = this.open ? this.stoppedInTheBox() : null;
+    if (!stopped) return NOTHING;
+    const { stop, session } = stopped;
+    const known = this.nextModels.find(({ next }) => sameSession(next.stoppedOn, session));
+    if (known?.askedAt === stop) return NOTHING;
+    if (known) {
+      known.askedAt = stop;
+      return askForModels(known.next);
+    }
+    const next = new NextModel(session);
+    this.nextModels = [...this.nextModels, { askedAt: stop, next }];
+    return askForModels(next);
+  }
+
+  /** The window shows again: a list can be old, and an account out of quota can have some again. */
+  private askForModelsAgain(): Reaction {
+    const next = this.nextModel();
+    return next ? askForModels(next) : NOTHING;
+  }
+
+  /**
+   * Whether the first answer about the models is on its way. It says which button goes on with what,
+   * so until it lands the box has none that a person could miss.
+   */
+  private waitsForModels(): boolean {
+    return this.nextModel()?.waitsForItsLists() ?? false;
+  }
+
+  private modelAct(act: ModelAct): Reaction {
+    const next = this.nextModel();
+    if (!next || this.link.kind !== "online" || this.confirming) return NOTHING;
+    switch (act.kind) {
+      case "open":
+        return readModels(next.open());
+      case "step":
+        return readModels(next.act(act.step));
+      case "close":
+        next.close();
+        return NOTHING;
+    }
+  }
+
+  /** Something else than the picker has the person: it closes on the model it shows. */
+  private closeThePicker() {
+    for (const { next } of this.nextModels) next.close();
+  }
+
+  /** The picker of models, or `null` while it is closed. */
+  models(now: number): ModelsView | null {
+    return this.nextModel()?.view(now) ?? null;
+  }
+
+  /**
+   * The buttons that go on from what the box is about: `same`, which keeps the model the session had,
+   * and `Continue` while the pill says another one. The pill goes with the one that takes what it says.
+   */
+  private waysOn(same: Button): readonly Button[] {
+    const next = this.nextModel();
+    if (!next) return [same];
+    const model = next.pill();
+    if (next.keepsItsModel()) return [{ ...same, model }];
+    // Another one leads when a person picked it, or when the one it had cannot run. Nobody knows that
+    // of a session whose model nobody knows.
+    const leads = next.isSettled() || next.stoppedOn.model != null;
+    return [
+      { ...same, main: same.main && !leads },
+      buttonOf({ kind: "continue" }, "Continue", { main: same.main && leads, model }),
+    ];
+  }
+
+  /** Opens the confirmation of going on with the model on the pill. */
+  private askToContinue(now: number): Reaction {
+    const next = this.nextModel();
+    const pick = next?.pick();
+    const choice = next?.goesOnWith();
+    if (!next || !pick || !choice) return NOTHING;
+    const goesOnWith = { stoppedOn: next.stoppedOn, pick, name: modelWords(choice) };
+    return this.decisionInTheBox() === null
+      ? this.askTo({ kind: "resume" }, now, goesOnWith)
+      : this.pressOption(RETRY, now, goesOnWith);
+  }
+
+  /** The lists of models, as `provider.models` gave them for `refresh`. */
+  modelsRead(refresh: ModelRefresh, lists: readonly ProviderModelsView[]): Reaction {
+    return all(...this.nextModels.map(({ next }) => readModels(next.modelsListed(refresh, lists))));
+  }
+
+  /** `provider.models` could not say. The person goes on with what is known. */
+  modelsUnread(refresh: ModelRefresh): Reaction {
+    for (const { next } of this.nextModels) next.modelsUnlisted(refresh);
+    return NOTHING;
+  }
+
+  /** Which providers start and why the others do not, as `provider.status` says it. */
+  providersRead(providers: readonly ProviderStatusView[]): Reaction {
+    for (const { next } of this.nextModels) next.providersRead(providers);
+    return NOTHING;
+  }
+
   // Confirming.
 
   /** Whether the run and its reader allow `act` as they stand. */
@@ -3086,12 +3337,13 @@ export class RunWindow {
     }
   }
 
-  private askTo(act: RunAct, now: number): Reaction {
+  private askTo(act: RunAct, now: number, goesOnWith: NextPick | null = null): Reaction {
     if (!this.allows(act) || this.link.kind !== "online" || this.confirming?.sending) {
       return NOTHING;
     }
     this.done = [];
-    this.confirming = confirmingOf({ kind: "act", act }, this.held?.revision ?? null, now);
+    const revision = this.held?.revision ?? null;
+    this.confirming = confirmingOf({ kind: "act", act }, revision, now, goesOnWith);
     return focus("confirmation");
   }
 
@@ -3099,7 +3351,7 @@ export class RunWindow {
    * Opens the confirmation of `option`. A withheld one asks the daemon first, because what withholds
    * it can be gone: a person who edits the configuration gets `rebind` back.
    */
-  private pressOption(option: string, now: number): Reaction {
+  private pressOption(option: string, now: number, goesOnWith: NextPick | null = null): Reaction {
     const decision = this.decisionInTheBox();
     const view = decision && this.desks.get(decision)?.view;
     const entry = view ? view.menu.find((held) => held.option === option) : null;
@@ -3110,8 +3362,9 @@ export class RunWindow {
       this.askedAgain = { ticket, option };
       return this.askForDecision(ticket, decision);
     }
+    const revision = this.held?.revision ?? null;
     this.confirming = {
-      ...confirmingOf({ kind: "answer", decision, option }, this.held?.revision ?? null, now),
+      ...confirmingOf({ kind: "answer", decision, option }, revision, now, goesOnWith),
       chose: offerOf(view, option),
     };
     return all(this.readWithTheWords(), focus("confirmation"));
@@ -3205,7 +3458,8 @@ export class RunWindow {
     confirming.moved = true;
     const { asks } = confirming;
     const answers = asks.kind === "answer";
-    if (answers ? this.openDecisions().includes(asks.decision) : this.allows(asks.act)) return;
+    const applies = answers ? this.openDecisions().includes(asks.decision) : this.allows(asks.act);
+    if (applies && (!confirming.with || this.waitsFor(confirming.with))) return;
     this.confirming = null;
     this.done = [
       caution(
@@ -3228,6 +3482,10 @@ export class RunWindow {
     if (this.startsAFollowUp) this.done = [bad(DROPPED)];
     this.startsAFollowUp = false;
     this.askedAgain = null;
+    for (const { next } of this.nextModels) {
+      next.close();
+      next.connectionDropped();
+    }
     for (const message of this.outgoing_) {
       if (message.state.kind === "sending") {
         message.state = { kind: "not_sent", reason: DROPPED };
@@ -3252,6 +3510,7 @@ export class RunWindow {
   private backToTheBox(): boolean {
     if (this.confirming?.sending) return false;
     this.confirming = null;
+    this.closeThePicker();
     return true;
   }
 
@@ -3260,7 +3519,7 @@ export class RunWindow {
     if (!confirming || this.link.kind !== "online" || confirming.sending) return NOTHING;
     if (!confirming.moved && !confirming.unread) return NOTHING;
     this.confirming = {
-      ...confirmingOf(confirming.asks, this.held?.revision ?? null, now),
+      ...confirmingOf(confirming.asks, this.held?.revision ?? null, now, confirming.with),
       limit: confirming.limit,
     };
     return this.readWithTheWords();
@@ -3289,8 +3548,9 @@ export class RunWindow {
     return send(call);
   }
 
-  private whatItSends({ asks, revision, limit }: Confirming): Call | null {
+  private whatItSends({ asks, revision, limit, with: goesOnWith }: Confirming): Call | null {
     const run_id = this.id;
+    const model = goesOnWith ? { model: goesOnWith.pick } : {};
     if (asks.kind === "answer") {
       const chosen = this.chosenEntry();
       const desk = this.desks.get(asks.decision);
@@ -3304,6 +3564,7 @@ export class RunWindow {
         ...(text !== null ? { text } : {}),
         ...(Object.keys(answers).length > 0 ? { answers } : {}),
         ...(notes.length > 0 ? { notes } : {}),
+        ...model,
         expected_revision: revision,
       };
       return { kind: "resolve", params };
@@ -3320,10 +3581,7 @@ export class RunWindow {
       case "close":
         return { kind: act.kind, params: { run_id } };
       case "resume":
-        return {
-          kind: "resume",
-          params: { run_id, ...(act.runner ? { runner_override: act.runner } : {}) },
-        };
+        return { kind: "resume", params: { run_id, ...model } };
       case "resume_from_checkpoint":
         return { kind: "resume", params: { run_id } };
       case "delete":
@@ -3347,9 +3605,10 @@ export class RunWindow {
     const done: TonedLine[] = [
       ...(result.rebound ?? []).map((change) => `applied ${formatRunnerChange(change)}`),
       ...(result.granted ? [result.granted] : []),
-    ].map((text) => ({ tone: "good", text }));
+      ...(result.picked ? [`goes on with ${modelWords(result.picked)}`] : []),
+    ].map((text) => ({ tone: "good", text: capital(text) }));
     if (asks?.kind === "answer") {
-      if (asks.option === "retry" && result.run.status === "stopped") {
+      if (asks.option === RETRY && result.run.status === "stopped") {
         done.push(plain(RETRY_WAITS));
       }
       const at = keyOf({ kind: "decision", decision: asks.decision });
@@ -3370,7 +3629,7 @@ export class RunWindow {
   /** `run.grant` raised the limit. */
   granted(result: RunGrantResult, now: number): Reaction {
     this.confirming = null;
-    this.done = [{ tone: "good", text: result.granted }];
+    this.done = [{ tone: "good", text: capital(result.granted) }];
     return this.runRead(result.run, now);
   }
 
@@ -3477,6 +3736,7 @@ export class RunWindow {
     const label = formatOptionLabel(entry);
     const { text, notes } = this.whatGoes(decision, entry);
     const lines = whatFollows(view, entry, run, text);
+    if (open.with) lines.push(reaches(open.with));
     const others = this.openDecisions().length - 1;
     if (others > 0) {
       const noun = counted(others, "decision", "decisions");
@@ -3499,8 +3759,8 @@ export class RunWindow {
     const unopened = desk.unopened();
     const noun = counted(unopened.length, "place", "places");
     return {
-      title: `Confirm: ${label}`,
-      confirm: label,
+      title: `Confirm: ${open.with ? `Continue with ${open.with.name}` : label}`,
+      confirm: open.with ? "Continue" : label,
       lines,
       uncheckedInputs: view.operation_inputs ?? {},
       answers: desk.answersSaid(),
@@ -3571,6 +3831,7 @@ export class RunWindow {
           plain(
             "This continues the same run and can spend more tokens. Start over to test a new commit.",
           ),
+          ...(open.with ? [reaches(open.with)] : []),
         ];
         if (run.stop_reason?.kind === "cap") {
           const limit = LIMIT_OF[run.stop_reason.cap];
@@ -3581,9 +3842,13 @@ export class RunWindow {
         if (wrote(NEXT)) {
           lines.push(caution("What you wrote does not go with it. Start over to send it."));
         }
+        if (open.with) {
+          return { title: `Continue with ${open.with.name}?`, confirm: "Continue", lines };
+        }
+        const word = resumeWord(run);
         return {
-          title: `Resume on this commit${withRunner(act.runner)}?`,
-          confirm: "Resume run",
+          title: `${word} on this commit?`,
+          confirm: word === "Resume" ? "Resume run" : word,
           lines,
         };
       }
@@ -4078,5 +4343,22 @@ function belongsToRun(cap: CapKind): boolean {
 /** Somebody answered a failure with a retry and the run did not go on since. */
 function retryWaits(run: RunView): boolean {
   const answered = run.decisions.findLast(({ open, kind }) => !open && kind === "failure");
-  return run.status === "stopped" && answered?.resolved_option === "retry";
+  return run.status === "stopped" && answered?.resolved_option === RETRY;
+}
+
+/** What going on with the stopped run and the model it has is called. */
+function resumeWord(run: RunView): "Resume" | "Retry" {
+  // The box says that a retry waits for the resume, so it must have one.
+  return retryWaits(run) ? "Resume" : sameModelButton(run);
+}
+
+/** Why the run stopped, and what the step it stopped at was using. */
+function stoppedDetails(run: RunView, now: number): readonly TonedLine[] {
+  const why = run.stop_reason ? stopWords(run.stop_reason, now) : null;
+  const { step, model } = run.stopped_on ?? {};
+  return [
+    ...(why ? [plain(why)] : []),
+    ...(retryWaits(run) ? [plain(RETRY_WAITS)] : []),
+    ...(model ? [plain(`The ${step} step was using ${model.name}.`)] : []),
+  ];
 }

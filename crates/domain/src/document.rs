@@ -1070,6 +1070,8 @@ pub struct AcceptedDeviation {
 pub struct ReceiptSession {
     pub provider: ProviderId,
     pub model: String,
+    /// What people call the model: `Opus 5.6`.
+    pub model_name: String,
     /// The box the session ran in: the sandbox backend, and the read mode it launched with.
     pub sandbox: String,
     /// How the session's CLI was launched, as its `session_opened` recorded it.

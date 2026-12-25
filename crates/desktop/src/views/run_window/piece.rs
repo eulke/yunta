@@ -9,6 +9,7 @@
 use std::rc::Rc;
 
 use gpui::SharedString;
+use yunta_domain::config::KnownCli;
 use yunta_domain::document::{Part, Passage, PlanChoice};
 use yunta_domain::id::{DecisionId, Digest, RunId, SessionId, Timestamp};
 use yunta_protocol::thread::{ChangedFile, FactTone, StepState, ThreadTask};
@@ -219,6 +220,11 @@ pub(super) enum Piece {
     Link {
         label: SharedString,
         does: Does,
+    },
+    /// A model at work, after the mark of the agent that runs it.
+    Model {
+        cli: Option<KnownCli>,
+        words: SharedString,
     },
     Values(Vec<NamedValue>),
     /// Small buttons, one beside the other.

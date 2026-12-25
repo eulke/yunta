@@ -390,6 +390,7 @@ pub fn project_call_state(
         changed_paths: root_state.changed_paths.clone(),
         ask_always: root_state.ask_always,
         runner_overrides: root_state.runner_overrides.clone(),
+        models: root_state.models.clone(),
         merge_repair_item_id: root_state.merge_repair_item_id.clone(),
         worker_interruptions: root_state.worker_interruptions.clone(),
         active_calls: BTreeMap::new(),
@@ -2172,6 +2173,7 @@ pub fn run_pure_driver(
             spend_project: None,
             ask_always: false,
             runner_overrides: BTreeMap::new(),
+            models: Default::default(),
             merge_repair_item_id: None,
             workflow_pack: None,
             workflow_pack_digest: None,
@@ -2496,6 +2498,7 @@ mod tests {
             spend_project: None,
             ask_always: false,
             runner_overrides: BTreeMap::new(),
+            models: Default::default(),
             merge_repair_item_id: None,
             workflow_pack: None,
             workflow_pack_digest: None,
@@ -2795,6 +2798,7 @@ nodes:
             for cause in [
                 SessionFailureCause::QuotaExhausted,
                 SessionFailureCause::RefusedAuthentication,
+                SessionFailureCause::RefusedModel,
             ] {
                 let steps = next(&failed(cause.clone()), &plan);
                 assert!(

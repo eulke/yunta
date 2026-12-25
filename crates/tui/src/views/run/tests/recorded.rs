@@ -2,15 +2,17 @@
 //! run: it answers what the window reads at once, and leaves unanswered what the window asks it
 //! to do, for a test to answer as it wants.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::LazyLock;
 
 use yunta_domain::id::Timestamp;
 use yunta_protocol::side_chat::{
     ExchangeState, ReferenceTarget, RunReference, SideChat, SideChatExchange, SideChatSpent,
 };
 use yunta_protocol::thread::{RunChanges, ThreadEntry, ThreadEntryBody};
-use yunta_protocol::views::{Page, RunView};
+use yunta_protocol::views::{Page, ProviderModelsView, ProviderStatusView, RunView};
 use yunta_render::run_window::Call;
+use yunta_testkit::model_picker::{CaseLists, ModelPickerScript};
 use yunta_testkit::run_thread::RecordedRun;
 
 use super::*;
@@ -29,6 +31,12 @@ const MOST_READS: usize = 100;
 /// gives ends before the run does.
 const NOT_READ: u64 = 1;
 
+/// The models of every provider, which no recording of a run has.
+static MODELS: LazyLock<Vec<ProviderModelsView>> = LazyLock::new(|| {
+    let script = ModelPickerScript::load().expect("the model picker script parses");
+    script.listed(&CaseLists::default(), &BTreeMap::new())
+});
+
 #[derive(Clone)]
 pub(super) struct Watched {
     pub(super) at: Terminal,
@@ -38,6 +46,9 @@ pub(super) struct Watched {
     pub(super) asked: Vec<RunCall>,
     /// The daemon answers nothing.
     pub(super) is_silent: bool,
+    /// What `provider.models` answers, or `None` where the test answers it.
+    pub(super) models: Option<Vec<ProviderModelsView>>,
+    pub(super) providers: Vec<ProviderStatusView>,
 }
 
 impl Watched {
@@ -73,6 +84,8 @@ impl Watched {
             run,
             asked: Vec::new(),
             is_silent: false,
+            models: Some(MODELS.clone()),
+            providers: Vec::new(),
         };
         watched.at.app.now = watched.looks_at();
         watched
@@ -220,6 +233,8 @@ impl Watched {
                     }))
                 }
                 Call::ReadChat(asked) if asked.after.is_none() => Ok(value(&self.chat)),
+                Call::ReadModels(_) => Ok(value(self.models.as_ref()?)),
+                Call::ReadProviders => Ok(value(&self.providers)),
                 _ => return None,
             },
             RunCall::Plan(_) => match &self.run.plan {

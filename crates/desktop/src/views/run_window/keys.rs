@@ -168,9 +168,9 @@ impl RunWindowView {
 
     /// Does what `key` says, whoever asks for it.
     pub fn key(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
-        if self.runner.is_some() {
-            // Nothing behind a question answers while it is open.
-            return;
+        if self.is_picking_a_model(cx) {
+            // Whoever goes elsewhere settled on the model the picker shows.
+            self.leave_the_models(window, cx);
         }
         let evidence = self.screen(cx).and_then(RunScreen::evidence).cloned();
         let evidence = evidence.as_ref();
@@ -334,8 +334,8 @@ impl RunWindowView {
         let in_the_confirmation = signs.is_some_and(|it| it.contains_focused(window, cx));
         if self.list.take().is_some() {
             cx.notify();
-        } else if self.runner.is_some() {
-            self.close_runner_picker(window, cx);
+        } else if self.is_picking_a_model(cx) {
+            self.leave_the_models(window, cx);
         } else if chat && self.is_in_the_chat(window, cx) {
             self.close_chat(cx);
         } else if confirms && in_the_confirmation {
@@ -374,10 +374,6 @@ impl RunWindowView {
 
     /// Takes a key nobody inside took. Says whether it was one of the window's.
     fn takes(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.runner.is_some() {
-            // The keys are of the question over the window, and what it takes is typed there.
-            return false;
-        }
         let stroke = &event.keystroke;
         let held = stroke.modifiers;
         if stroke.key == "enter" && held.secondary(cx) {
@@ -391,7 +387,8 @@ impl RunWindowView {
             self.walk(!held.shift, window, cx);
             return true;
         }
-        if self.is_typing(window, cx) {
+        // The letters of the picker are of its search.
+        if self.is_typing(window, cx) || self.is_picking_a_model(cx) {
             return false;
         }
         if let Some(key) = letter(stroke) {

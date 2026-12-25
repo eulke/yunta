@@ -509,8 +509,9 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"spy-thread"}}}\n' "$id" ;;
     *'"method":"model/list"'*)
       models=$(all_facts | tr -d '"\\' | sed 's/.*/{"id":"&","isDefault":false}/' | paste -s -d , -)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[%s]}}\n' "$id" "$models"
-      exit 0 ;;
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[%s]}}\n' "$id" "$models" ;;
+    *'"method":"config/read"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id" ;;
   esac
 done
 "#
@@ -657,17 +658,19 @@ fn codex_state(home: &Path) -> BTreeMap<PathBuf, (u64, std::time::SystemTime)> {
 
 /// Asks the engine for its catalogs live and returns what the spy reported for `provider`.
 async fn discovered_facts(engine: &Engine, provider: &str) -> BTreeMap<String, String> {
-    let catalogs = engine.discover_provider_models(true, false).await;
+    let catalogs = engine
+        .provider_models(yunta_protocol::methods::ModelRefresh::Now, false)
+        .await;
     let catalog = catalogs
         .iter()
-        .find(|catalog| catalog.provider == provider)
+        .find(|catalog| catalog.provider.as_str() == provider)
         .unwrap_or_else(|| panic!("a catalog for `{provider}`: {catalogs:?}"));
     assert_eq!(
         catalog.source,
-        yunta_protocol::views::ModelDiscoverySource::Live,
+        yunta_protocol::views::ModelListSource::Live,
         "{catalog:?}"
     );
-    spy_facts(catalog.models.iter().map(String::as_str))
+    spy_facts(catalog.models.iter().map(|model| model.id.as_str()))
 }
 
 /// Model discovery runs the launch the value derives for it, read-only under `loads: run`, for
@@ -761,10 +764,10 @@ async fn model_discovery_runs_the_launch_the_value_derives_for_each_credential()
 }
 
 /// Under Yunta's built-in gateway the credential is a run token, which only a run's session is
-/// minted, so model discovery launches nothing and answers the catalog sessions observed.
+/// minted, so nothing launches to list models, and the note says where they come from instead.
 #[cfg(unix)]
 #[tokio::test]
-async fn model_discovery_under_the_builtin_gateway_launches_nothing() {
+async fn a_model_list_under_the_builtin_gateway_launches_nothing() {
     let machine = CodexMachine::new();
     plant_spy_codex(&machine, "unused");
     let engine = spy_engine(&machine, "version: 1\n");
@@ -774,24 +777,21 @@ async fn model_discovery_under_the_builtin_gateway_launches_nothing() {
             api: yunta_providers::launch::ModelApi::OpenAiResponses,
         })
     }));
-    let catalogs = engine.discover_provider_models(true, false).await;
+    let catalogs = engine
+        .provider_models(yunta_protocol::methods::ModelRefresh::Now, false)
+        .await;
     let codex = catalogs
         .iter()
-        .find(|catalog| catalog.provider == "codex")
+        .find(|catalog| catalog.provider.as_str() == "codex")
         .expect("a catalog for codex");
-    // What sessions observed, not a refused launch: both leave the catalog unavailable, and only
-    // the note tells them apart.
-    let passive = yunta_providers::discovery::passive_catalog(
-        Some(yunta_domain::config::KnownCli::Codex),
-        (None, Vec::new()),
-    );
     assert_eq!(
-        (
-            codex.default_model.clone(),
-            codex.models.clone(),
-            codex.note.clone()
-        ),
-        (passive.default_model, passive.models, passive.note),
+        codex.source,
+        yunta_protocol::views::ModelListSource::Unavailable,
+        "{codex:?}"
+    );
+    let note = codex.note.as_deref();
+    assert!(
+        note.is_some_and(|note| note.starts_with("Codex runs through Yunta's gateway")),
         "{codex:?}"
     );
 }
@@ -1989,6 +1989,7 @@ async fn pass_gate(
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -2001,6 +2002,7 @@ fn resume_params(run_id: &RunId) -> yunta_protocol::methods::RunResumeParams {
     yunta_protocol::methods::RunResumeParams {
         run_id: run_id.clone(),
         runner_override: None,
+        model: None,
         grant_tokens: None,
         delegated_actor: None,
     }
@@ -2127,6 +2129,7 @@ async fn retry(
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -2553,6 +2556,7 @@ async fn a_refused_launch_opens_the_failure_decision_and_retries(
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -2636,20 +2640,20 @@ async fn the_preflight_names_a_missing_binary_in_the_words_the_launch_is_refused
     the_preflight_says_what_refuses_the_launch(&fx.engine(), "provider_binary_not_found").await;
 }
 
-/// A runner whose CLI is not installed is blocked among the choices, whether or not the workflow
+/// A runner whose CLI is not installed is blocked in the plan, whether or not the workflow
 /// uses it, in the words its launch is refused with; a remote reader learns neither the program
 /// nor where it was looked for. A runner whose CLI is there stays free.
 ///
 /// Reached by: `crates/engine/src/execution.rs`, `crates/engine/src/launch_check.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
-async fn a_runner_whose_cli_is_missing_is_blocked_among_the_choices() {
+async fn a_runner_whose_cli_is_missing_is_blocked_in_the_plan() {
     let fx = LaunchRepo::with(
         concat!(
             "version: 1\n",
             "runners:\n",
             "  builder: { provider: claude, model: sonnet }\n",
             "  second: { provider: claude, model: haiku }\n",
-            "  spare: { provider: codex, model: gpt }\n",
+            "  spare: { provider: codex, model: gpt-6.3-astra }\n",
         ),
         "",
     );
@@ -2681,25 +2685,25 @@ async fn a_runner_whose_cli_is_missing_is_blocked_among_the_choices() {
         );
         assert_eq!(message.contains(&program), !remote, "{message}");
 
-        let choices: Vec<_> = report
+        let runners: Vec<_> = report
             .execution
-            .choices
+            .runners
             .iter()
-            .map(|choice| {
+            .map(|runner| {
                 (
-                    choice.name.as_str(),
-                    choice.provider_name.as_str(),
-                    choice.cannot_launch_in(&report.execution.steps[0]).cloned(),
+                    runner.name.as_str(),
+                    runner.provider.as_str(),
+                    runner.cannot_launch_in(&report.execution.steps[0]).cloned(),
                 )
             })
             .collect();
         let missing = Some(yunta_protocol::views::LaunchIssueView { code, message, fix });
         assert_eq!(
-            choices,
+            runners,
             vec![
-                ("builder", "Claude Code", missing.clone()),
-                ("second", "Claude Code", missing),
-                ("spare", "Codex", None),
+                ("builder", "claude", missing.clone()),
+                ("second", "claude", missing),
+                ("spare", "codex", None),
             ],
             "{report:#?}"
         );
@@ -2707,17 +2711,17 @@ async fn a_runner_whose_cli_is_missing_is_blocked_among_the_choices() {
 }
 
 /// A start is refused for a provider its runner only falls back to, so that runner is blocked
-/// among the choices too, and says that what cannot launch is its fallback.
+/// in the plan too, and says that what cannot launch is its fallback.
 ///
 /// Reached by: `crates/engine/src/execution.rs`, `crates/engine/src/launch_check.rs`
 #[tokio::test]
-async fn a_runner_whose_fallback_cannot_launch_is_blocked_among_the_choices() {
+async fn a_runner_whose_fallback_cannot_launch_is_blocked_in_the_plan() {
     let fx = LaunchRepo::with(
         concat!(
             "version: 1\n",
             "runners:\n",
-            "  builder: { provider: codex, model: gpt, fallback: [spare] }\n",
-            "  second: { provider: codex, model: mini }\n",
+            "  builder: { provider: codex, model: gpt-6.3-astra, fallback: [spare] }\n",
+            "  second: { provider: codex, model: gpt-6.3-mini }\n",
             "  spare: { provider: claude, model: sonnet }\n",
         ),
         "",
@@ -2735,12 +2739,12 @@ async fn a_runner_whose_fallback_cannot_launch_is_blocked_among_the_choices() {
     let [(_, missing, _)] = said.as_slice() else {
         panic!("the start is refused for one provider: {report:#?}");
     };
-    let ExecutionPlan { steps, choices, .. } = &report.execution;
-    let stops: Vec<_> = choices
+    let ExecutionPlan { steps, runners, .. } = &report.execution;
+    let stops: Vec<_> = runners
         .iter()
-        .map(|choice| {
-            let stop = choice.cannot_launch_in(&steps[0]);
-            (choice.name.as_str(), stop.map(|stop| stop.message.clone()))
+        .map(|runner| {
+            let stop = runner.cannot_launch_in(&steps[0]);
+            (runner.name.as_str(), stop.map(|stop| stop.message.clone()))
         })
         .collect();
     assert_eq!(
@@ -2756,7 +2760,7 @@ async fn a_runner_whose_fallback_cannot_launch_is_blocked_among_the_choices() {
     );
 }
 
-/// Whether a runner launches depends on whose settings a step loads, so a choice is blocked under
+/// Whether a runner launches depends on whose settings a step loads, so it is blocked under
 /// the `loads` that keep it from launching and free in the steps that load the others. Here a
 /// remote caller gets no `loads: person`.
 ///
@@ -2777,9 +2781,9 @@ async fn a_runner_is_blocked_only_in_the_steps_that_could_not_launch_it() {
             .engine()
             .preflight_for_caller_with_mode(&request, PreflightMode::Launch, true, true)
             .unwrap();
-        let ExecutionPlan { steps, choices, .. } = report.execution;
-        let [builder] = choices.as_slice() else {
-            panic!("the project has one runner: {choices:#?}");
+        let ExecutionPlan { steps, runners, .. } = report.execution;
+        let [builder] = runners.as_slice() else {
+            panic!("the project has one runner: {runners:#?}");
         };
         steps
             .into_iter()
@@ -2787,7 +2791,7 @@ async fn a_runner_is_blocked_only_in_the_steps_that_could_not_launch_it() {
                 let stop = builder
                     .cannot_launch_in(&step)
                     .map(|issue| issue.code.clone());
-                (step.path, stop)
+                (step.path.to_string(), stop)
             })
             .collect::<Vec<_>>()
     };
@@ -2800,26 +2804,25 @@ async fn a_runner_is_blocked_only_in_the_steps_that_could_not_launch_it() {
     );
 }
 
-/// A step the request gives another runner says which runners the workflow has for it, and a step
-/// the request leaves alone says nothing.
+/// A step shows the runner that has it: the workflow's, or the one the request puts in its place.
 ///
 /// Reached by: `crates/engine/src/execution.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
-async fn a_step_says_which_runners_the_pick_of_a_request_replaces() {
+async fn a_step_shows_the_runner_a_request_puts_in_its_place() {
     let fx = LaunchRepo::with(
         concat!(
             "version: 1\n",
             "runners:\n",
             "  builder: { provider: claude, model: sonnet }\n",
-            "  spare: { provider: codex, model: gpt }\n",
+            "  spare: { provider: codex, model: gpt-6.3-astra }\n",
         ),
         "",
     );
     let engine = fx.engine();
-    for (picked, runners, replaces) in [
-        (None, vec!["builder"], Vec::new()),
-        (Some("builder"), vec!["builder"], Vec::new()),
-        (Some("spare"), vec!["spare"], vec!["builder"]),
+    for (picked, runner) in [
+        (None, "builder"),
+        (Some("builder"), "builder"),
+        (Some("spare"), "spare"),
     ] {
         let report = engine
             .preflight(&RunRequest {
@@ -2836,21 +2839,11 @@ async fn a_step_says_which_runners_the_pick_of_a_request_replaces() {
                 ..Default::default()
             })
             .unwrap();
-        let steps: Vec<_> = report
-            .execution
-            .steps
-            .iter()
-            .map(|step| (step.path.as_str(), &step.runners, &step.replaces))
-            .collect();
-        assert_eq!(
-            steps,
-            vec![(
-                "work",
-                &runners.iter().map(ToString::to_string).collect(),
-                &replaces.iter().map(ToString::to_string).collect()
-            )],
-            "{report:#?}"
-        );
+        let [step] = report.execution.steps.as_slice() else {
+            panic!("one step opens sessions: {report:#?}");
+        };
+        let runners: Vec<_> = step.seats.iter().map(|seat| seat.runner.as_str()).collect();
+        assert_eq!((step.path.as_str(), runners), ("work", vec![runner]));
     }
 }
 
@@ -2911,6 +2904,7 @@ async fn the_stops_of_a_run_move_as_it_goes() {
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -3362,6 +3356,7 @@ async fn a_refused_launch_fails_its_step_and_retries(
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },

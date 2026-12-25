@@ -113,7 +113,11 @@ fn is_a_read(sent: &Sent) -> bool {
         _ => true,
     };
     match sent.method {
-        Method::RunGet | Method::RunThread | Method::RunVoice => true,
+        Method::RunGet
+        | Method::RunThread
+        | Method::RunVoice
+        | Method::ProviderModels
+        | Method::ProviderStatus => true,
         Method::DecisionGet => !has("text") && !has("notes"),
         Method::SideChatGet => !has("after"),
         _ => false,
@@ -425,6 +429,9 @@ impl ScriptDaemon {
                 Ok(json!(page))
             }
             Method::SideChatGet => Ok(json!(served.chat)),
+            Method::ProviderModels => Ok(json!(served.at.models)),
+            // None of them says that it does not start.
+            Method::ProviderStatus => Ok(json!([])),
             other => Err(refusal(ErrorCode::Internal, other.name())),
         }
     }

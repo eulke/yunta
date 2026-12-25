@@ -13,6 +13,7 @@ use super::plan::Written;
 use super::words::{self, Reads};
 use super::{Place, Sources};
 use crate::answers;
+use crate::model_views::OutOfQuota;
 
 pub(super) struct Asked {
     pub(super) place: Place,
@@ -53,6 +54,7 @@ pub(super) enum About {
     Failure {
         cause: Option<Failure>,
         attempt: u32,
+        out_of_quota: Option<OutOfQuota>,
     },
     /// The run's own checks, by what they go by, which failed before the step started.
     RedChecks(String),
@@ -134,6 +136,10 @@ impl Asked {
                     None => format!("{whom} has a question"),
                 }
             }
+            About::Failure {
+                out_of_quota: Some(out),
+                ..
+            } => words::how_to_go_on(&out.account),
             About::Failure { .. } | About::RedChecks(_) => words::failure_asks(&whom),
         }
     }
@@ -178,9 +184,15 @@ impl Asked {
             About::Questions(_) => format!("{} waits for the answer.", self.whom()),
             About::Asks { detail, .. } => detail.clone(),
             About::RedChecks(_) => self.way_on(run, waits, "the checks").unwrap_or_default(),
-            About::Failure { cause, attempt } => {
+            About::Failure {
+                cause,
+                attempt,
+                out_of_quota,
+            } => {
                 let mut said = Vec::new();
-                if let Some(cause) = cause {
+                if let Some(out) = out_of_quota {
+                    said.push(out.step.clone());
+                } else if let Some(cause) = cause {
                     said.push(words::sentence(&words::failure(
                         cause,
                         *attempt,
@@ -202,12 +214,19 @@ impl Asked {
             // on with the reason.
             [stop] if unexplained => words::said_after(self.kind, &stop.label).map(words::sentence),
             menu if waits && menu.iter().any(|option| option.id.as_str() == "retry") => {
-                Some(if run.status == RunStatus::Stopped {
-                    "Retry records your choice. The run stays stopped until you resume on this commit."
-                        .to_owned()
-                } else {
-                    format!("Retry runs {again} again on the same commit.")
-                })
+                if run.status == RunStatus::Stopped {
+                    let stays = "Retry records your choice. The run stays stopped until you resume on this commit.";
+                    return Some(stays.to_owned());
+                }
+                // What the step was using already says what a retry is worth.
+                let is_told = matches!(
+                    &self.about,
+                    About::Failure {
+                        out_of_quota: Some(_),
+                        ..
+                    }
+                );
+                (!is_told).then(|| format!("Retry runs {again} again on the same commit."))
             }
             _ => None,
         }
@@ -248,7 +267,7 @@ impl Asked {
             (_, written) => (None, written),
         };
         let label = label
-            .or_else(|| answer.applied.as_deref().map(words::capitalized))
+            .or_else(|| answer.applied.clone())
             .or_else(|| option.map(|option| words::option_name(self.kind, &option.label)))
             .unwrap_or_else(|| words::capitalized(answer.option.as_str()));
         // A cap's text is the amount granted, which the answer already says.

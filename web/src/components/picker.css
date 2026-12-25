@@ -1,0 +1,498 @@
+/* biome-ignore-all lint/style/noDescendingSpecificity: the rule compares the last part of a selector alone, and these are parts of different controls */
+
+/* What a control opens to pick something: beside it, or a sheet from the bottom of a narrow screen. */
+
+/* Tints that show on a surface that rises over the page, which in the dark theme is as light as
+   the control tokens. */
+.picker,
+.pill {
+  --hover: color-mix(in srgb, var(--s-border-strong) 13%, transparent);
+  --press: color-mix(in srgb, var(--s-border-strong) 24%, transparent);
+  --line: color-mix(in srgb, var(--s-border-strong) 24%, transparent);
+}
+.picker :is(button, select):not(:disabled) {
+  cursor: pointer;
+}
+.picker :is(button, select, input, textarea):focus-visible {
+  outline: 2px solid var(--s-border-focus);
+  outline-offset: 1px;
+}
+/* Its own line shows the focus. */
+.picker .picker-search > input:focus-visible {
+  outline: 0;
+}
+.picker code {
+  font-family: var(--s-font-mono);
+  font-size: 12px;
+}
+
+/* The control that opens one and says what is picked. */
+.pill:not(:disabled) {
+  cursor: pointer;
+}
+.pill:focus-visible {
+  outline: 2px solid var(--s-border-focus);
+  outline-offset: 1px;
+}
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 34px;
+  padding: 0 8px 0 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--s-radius-md);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  color: var(--s-ink-body);
+  transition:
+    background-color 120ms,
+    border-color 120ms;
+}
+.pill > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pill > svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  color: var(--s-ink-muted);
+}
+.pill > .provider-mark {
+  color: var(--s-ink-primary);
+}
+.pill > .provider-mark + .provider-mark {
+  margin-left: -2px;
+}
+.pill > svg:last-child:not(:first-child) {
+  width: 14px;
+  height: 14px;
+  margin-left: -2px;
+}
+.pill:disabled {
+  padding-right: 11px;
+}
+.pill:not(:disabled):hover {
+  border-color: var(--s-border-default);
+  background: var(--hover);
+}
+.pill[data-state="open"] {
+  border-color: var(--s-border-default);
+  background: var(--press);
+}
+.pill[data-pill="changed"] {
+  border-color: var(--s-tone-accent-border);
+  background: var(--s-tone-accent-bg);
+  color: var(--s-tone-accent-fg);
+}
+.pill[data-pill="problem"] {
+  border-color: var(--s-tone-warning-border);
+  background: var(--s-tone-warning-bg);
+  color: var(--s-tone-warning-fg);
+}
+.pill:is([data-pill="changed"], [data-pill="problem"]) > svg {
+  color: inherit;
+}
+
+.picker {
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  width: min(372px, calc(100vw - 24px));
+  max-height: var(--radix-popover-content-available-height);
+  overflow: hidden;
+  border: 1px solid var(--s-border-default);
+  border-radius: 10px;
+  background: var(--s-surface-overlay);
+  box-shadow: var(--s-shadow-lg);
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--s-ink-body);
+  animation: picker-opens var(--s-motion-fast) var(--s-ease-standard);
+}
+.picker:focus {
+  outline: 0;
+}
+@keyframes picker-opens {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+.picker svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+.picker h3 {
+  padding: 12px 14px 4px;
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.picker hr {
+  height: 1px;
+  margin: 6px 8px;
+  border: 0;
+  background: var(--line);
+}
+.picker-list {
+  min-height: 0;
+  padding: 4px 6px 6px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.picker-list[data-slide] {
+  animation: picker-slides var(--s-motion-normal) var(--s-ease-standard);
+}
+.picker-list[data-slide="out"] {
+  --slides-from: -10px;
+}
+@keyframes picker-slides {
+  from {
+    opacity: 0;
+    transform: translateX(var(--slides-from, 10px));
+  }
+}
+.picker-list[data-more="true"] {
+  mask-image: linear-gradient(#000 calc(100% - 34px), transparent);
+}
+.picker-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--line);
+  color: var(--s-ink-muted);
+}
+.picker-search:focus-within {
+  border-color: var(--s-border-focus);
+}
+.picker .picker-search > input {
+  flex: 1;
+  min-width: 0;
+  height: 42px;
+  outline: 0;
+  font-size: 14px;
+  color: var(--s-ink-primary);
+}
+.picker-search > input::placeholder {
+  color: var(--s-ink-muted);
+  opacity: 1;
+}
+.picker-heading {
+  padding: 8px 8px 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--s-ink-muted);
+}
+.picker-empty {
+  padding: 14px 8px;
+  color: var(--s-ink-muted);
+}
+/* What a picker says last, and what can be done with all of it. */
+.picker-foot {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 34px;
+  padding: 0 8px 0 14px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--s-ink-muted);
+}
+.picker-foot > span + span {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  white-space: nowrap;
+}
+.picker-foot > .picker-link {
+  margin-right: 6px;
+}
+.picker-icon {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  color: var(--s-ink-muted);
+}
+.picker-icon:not(:disabled):hover {
+  background: var(--hover);
+  color: var(--s-ink-primary);
+}
+.picker .picker-icon > svg {
+  width: 14px;
+  height: 14px;
+}
+.picker-link {
+  border-radius: 3px;
+  font-weight: 500;
+  white-space: nowrap;
+  color: var(--s-ink-body);
+  text-decoration: underline;
+  text-decoration-color: var(--s-border-strong);
+  text-underline-offset: 3px;
+}
+.picker-link:hover {
+  color: var(--s-ink-primary);
+  text-decoration-color: currentColor;
+}
+/* The way back to the list a person came from. */
+.picker-back {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px 6px 6px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+.picker .picker-back > h3 {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 18px;
+  text-wrap: pretty;
+}
+.picker .picker-back > h3:first-child {
+  padding-block: 4px;
+  padding-left: 8px;
+}
+.picker .picker-back > .picker-icon > svg {
+  width: 18px;
+  height: 18px;
+}
+.picker-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 16px;
+  gap: 1px 10px;
+  align-items: center;
+  width: 100%;
+  padding: 7px 8px;
+  border-radius: 7px;
+  text-align: left;
+}
+.picker-row > b {
+  font-weight: 600;
+  color: var(--s-ink-primary);
+  overflow-wrap: anywhere;
+}
+.picker-row > small {
+  font-size: 12px;
+  color: var(--s-ink-muted);
+}
+.picker-row > em {
+  grid-column: 1 / -1;
+  font-size: 13px;
+  font-style: normal;
+  line-height: 18px;
+  color: var(--s-ink-muted);
+}
+.picker-row > svg {
+  grid-row: 1;
+  grid-column: 3;
+  color: var(--s-tone-accent-fg);
+}
+.picker-row:is(:hover, [data-active="true"]) {
+  background: var(--hover);
+}
+.picker-row:is([aria-selected="true"], [aria-checked="true"]) {
+  background: var(--s-ctrl-selected);
+}
+.picker .picker-row[aria-disabled="true"] {
+  background: none;
+  cursor: not-allowed;
+}
+.picker-row[aria-disabled="true"] > b {
+  color: var(--s-ink-muted);
+}
+.picker-row[data-warns="true"] > small {
+  color: var(--s-tone-warning-fg);
+}
+.picker-set {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 12px;
+  align-items: center;
+  padding: 5px 8px;
+  font-size: 13px;
+}
+.picker-set > :is(span, label):first-child {
+  overflow-wrap: anywhere;
+  color: var(--s-ink-primary);
+  text-wrap: pretty;
+}
+.picker-set > small {
+  grid-column: 1 / -1;
+  margin-top: -4px;
+  font-size: 12px;
+  color: var(--s-ink-muted);
+}
+.picker-set:is([data-control="short_text"], [data-control="long_text"]) {
+  grid-template-columns: minmax(0, 1fr);
+}
+.picker-set > :is(input, textarea) {
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 10px;
+  border: 1px solid var(--s-border-default);
+  border-radius: var(--s-radius-sm);
+  background: var(--s-surface-base);
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--s-ink-primary);
+}
+.picker-set > :is(input, textarea)::placeholder {
+  color: var(--s-ink-muted);
+  opacity: 1;
+}
+.picker-words {
+  grid-column: 1 / -1;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--s-tone-danger-fg);
+}
+.picker-check {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: 0 10px;
+  padding: 7px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.picker-check:hover {
+  background: var(--hover);
+}
+.picker-check > input {
+  width: 16px;
+  height: 16px;
+  margin-top: 3px;
+  accent-color: var(--s-ctrl-primary-bg);
+}
+.picker-check > b {
+  font-weight: 500;
+  color: var(--s-ink-primary);
+}
+.picker-check > :is(small, p) {
+  grid-column: 2;
+  font-size: 13px;
+  line-height: 18px;
+}
+.picker-check > small {
+  color: var(--s-ink-muted);
+}
+
+.select-of {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  color: var(--s-ink-muted);
+}
+.select-of > select {
+  appearance: none;
+  height: 32px;
+  max-width: 178px;
+  padding: 0 28px 0 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border: 1px solid var(--s-border-default);
+  border-radius: var(--s-radius-sm);
+  background: var(--s-surface-base);
+  font-size: 13px;
+  color: var(--s-ink-primary);
+}
+.select-of > select:disabled {
+  border-color: var(--s-border-subtle);
+  background: none;
+  color: var(--s-ink-muted);
+  cursor: not-allowed;
+}
+.select-of > select[aria-invalid="true"] {
+  border-color: var(--s-tone-danger-fg);
+}
+.select-of[data-changed="true"] {
+  color: var(--s-tone-accent-fg);
+}
+.select-of[data-changed="true"] > select {
+  border-color: var(--s-tone-accent-border);
+  background: var(--s-tone-accent-bg);
+  color: var(--s-tone-accent-fg);
+}
+.select-of > svg {
+  position: absolute;
+  right: 8px;
+  width: 14px;
+  height: 14px;
+  pointer-events: none;
+}
+
+@media (width < 560px) {
+  .pill {
+    height: 44px;
+  }
+  .picker-sheet {
+    position: fixed;
+    inset: auto 0 var(--keyboard-inset, 0px);
+    width: auto;
+    min-height: 252px;
+    max-height: min(66dvh, calc(100dvh - var(--keyboard-inset, 0px) - 56px));
+    padding-bottom: env(safe-area-inset-bottom);
+    border-width: 1px 0 0;
+    border-radius: 16px 16px 0 0;
+    box-shadow: 0 -12px 32px -4px rgb(15 17 23 / 0.18);
+  }
+  .picker-sheet-head {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 8px 2px 16px;
+  }
+  .picker-sheet-head > h2 {
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--s-ink-primary);
+  }
+  .picker-sheet-head > button {
+    height: 44px;
+    padding: 0 10px;
+    border-radius: 8px;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--s-tone-accent-fg);
+  }
+  /* Its head says it. */
+  .picker-sheet-head ~ h3 {
+    display: none;
+  }
+  .picker-sheet .picker-icon {
+    width: 44px;
+    height: 44px;
+  }
+  .picker-sheet .picker-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 32px;
+  }
+  .picker-sheet :is(.picker-row, .picker-check) {
+    padding-block: 12px;
+  }
+  .picker-sheet .select-of > select {
+    height: 44px;
+  }
+  /* Safari zooms the page into a field whose text is smaller. */
+  .picker-sheet .picker-search > input,
+  .picker-sheet .picker-set > :is(input, textarea) {
+    min-height: 44px;
+    font-size: 16px;
+  }
+}

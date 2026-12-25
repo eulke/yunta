@@ -720,29 +720,29 @@ impl Dispatcher {
             })
         }));
         self.engine.set_gateway_token_hook(Arc::new(
-            move |run_id, _session_id, project_id, actor_id, max_tokens, ttl_ms| {
+            move |asked: &yunta_engine::engine::GatewayTokenRequest<'_>| {
                 let cfg = gateway.snapshot();
                 if !cfg.enabled {
                     return None;
                 }
                 let allowed_models = policy
                     .active_policy()
-                    .map(|p| p.models_allow)
+                    .map(|policy| policy.models_allowed_on(asked.provider.as_str(), asked.cli))
                     .unwrap_or_default();
                 let keypair = policy.keypair();
-                let clamped_ttl_ms = ttl_ms.clamp(
+                let clamped_ttl_ms = asked.ttl_ms.clamp(
                     MIN_GATEWAY_SESSION_TOKEN_TTL_MS,
                     MAX_GATEWAY_SESSION_TOKEN_TTL_MS,
                 );
-                let effective_max_tokens = if max_tokens > 0 {
-                    max_tokens
+                let effective_max_tokens = if asked.max_tokens > 0 {
+                    asked.max_tokens
                 } else {
                     DEFAULT_GATEWAY_RUN_TOKEN_CAP
                 };
                 let claims = crate::gateway::RunTokenClaims {
-                    run_id: run_id.as_str().to_string(),
-                    actor_id: actor_id.to_string(),
-                    project: project_id.to_string(),
+                    run_id: asked.run.as_str().to_string(),
+                    actor_id: asked.actor.to_string(),
+                    project: asked.project.to_string(),
                     allowed_models,
                     max_tokens: effective_max_tokens,
                     expires_at_ms: now_epoch_ms().saturating_add(clamped_ttl_ms),
@@ -2683,6 +2683,14 @@ impl Dispatcher {
                 self.check_followed_run(p.follows.as_ref(), &project_id)?;
                 let reserved = self.reserve_workspace_run(&catalog, &actor.id, &mut p)?;
                 let launch_report = async |followed: Option<FollowedRun>| {
+                    target_engine
+                        .ask_for_models_of(
+                            &p.run,
+                            &target_engine.load_config(),
+                            !auth.remote,
+                            auth.remote,
+                        )
+                        .await;
                     let report = self
                         .preflight_report(
                             &project_id,
@@ -2810,28 +2818,19 @@ impl Dispatcher {
                     self.policy
                         .check_decision_approver(starter.as_deref(), &approver_id)?;
                 }
-                let cfg = eng.load_config();
-                let existing = eng.get_run(&p.run_id).ok();
                 let project_id = self
                     .resolve_run_spend_project(&p.run_id)
                     .or_else(|| auth.project.clone())
                     .unwrap_or_else(|| "default".to_string());
-                let runners = if let Some(ref ovr) = p.runner_override {
-                    Some(vec![ovr.as_str().to_string()])
-                } else {
-                    existing.as_ref().and_then(|r| {
-                        self.referenced_runners_for_workflow(
-                            &eng,
-                            r.workflow.as_str(),
-                            &cfg,
-                            !auth.remote,
-                        )
-                    })
-                };
-                self.policy.check_run_start_for_project_with_runners(
+                if let Some(pick) = &p.model {
+                    eng.ask_for_models_to_go_on(&p.run_id, pick.provider.as_ref(), auth.remote)
+                        .await?;
+                }
+                let (cfg, launches) = eng.launches_of_a_resume(&p)?;
+                self.policy.check_run_start_for_project_with_launches(
                     &project_id,
                     &cfg,
-                    runners.as_deref(),
+                    Some(&launches),
                     auth.remote,
                     now_epoch_ms(),
                 )?;
@@ -3331,6 +3330,13 @@ impl Dispatcher {
                     .check_decision_approver(starter.as_deref(), &approver_id)?;
                 self.check_delegated_replay_not_seen(replay.as_ref())?;
                 self.authorize_handoff_entry_gate_resolve(&catalog, auth, &eng, p)?;
+                // Another model and a runner's new definition are fixed from the lists there are
+                // when the answer is written.
+                if p.model.is_some() || p.option.as_str() == "rebind" {
+                    let provider = p.model.as_ref().and_then(|pick| pick.provider.as_ref());
+                    eng.ask_for_models_to_go_on(&p.run_id, provider, auth.remote)
+                        .await?;
+                }
                 let continue_run = eng.commit_decision(
                     &request,
                     effective_actor.clone(),
@@ -3338,7 +3344,7 @@ impl Dispatcher {
                     replay.map(|r| r.replay_key),
                     auth.remote,
                 )?;
-                let (rebound, granted) = eng.decision_applied(&p.run_id, &p.decision_id)?;
+                let applied = eng.decision_applied(&p.run_id, &p.decision_id)?;
                 let mut run = eng.get_run(&p.run_id)?;
                 if continue_run {
                     let remote = auth.remote;
@@ -3374,8 +3380,9 @@ impl Dispatcher {
                 self.publish_decisions_change(&run);
                 to_val(yunta_protocol::methods::DecisionResolveResult {
                     run,
-                    rebound,
-                    granted,
+                    rebound: applied.rebound,
+                    granted: applied.granted,
+                    picked: applied.picked,
                 })
             }
             "session.steer" => {
@@ -3981,18 +3988,20 @@ impl Dispatcher {
                 to_val(target_engine.provider_statuses_for_caller(&config, auth.remote))
             }
             "provider.models" => {
-                // Only local callers and unscoped remote `Admin` callers may trigger host Codex
-                // discovery probes; scoped and non-admin remote callers receive cached or
-                // passively observed results only.
-                let allow_live_probe = !auth.remote
+                let p: yunta_protocol::methods::ProviderModelsParams = parse_params(params)?;
+                // A CLI starts on this machine for its own people and for an administrator of the
+                // whole server. Everyone else reads the lists it has.
+                let may_ask = !auth.remote
                     || (auth.role == yunta_protocol::methods::Role::Admin
                         && auth.project.is_none());
+                let refresh = if may_ask {
+                    p.refresh
+                } else {
+                    yunta_protocol::methods::ModelRefresh::Never
+                };
                 let (_, target_engine) =
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?;
-                let catalogs = target_engine
-                    .discover_provider_models(allow_live_probe, auth.remote)
-                    .await;
-                to_val(catalogs)
+                to_val(target_engine.provider_models(refresh, auth.remote).await)
             }
             "provider.probe" => {
                 let p: yunta_protocol::methods::ProviderProbeParams = parse_params(params)?;
@@ -6948,27 +6957,19 @@ impl Dispatcher {
             let live_policy = target_engine
                 .active_policy()
                 .or_else(|| self.policy.active_policy());
-            if live_policy.is_some() {
-                let cfg = (*target_validated.config).clone();
-                let wf_name = resolved_wf.trim();
-                let runners = if wf_name.is_empty() {
-                    None
-                } else {
-                    self.referenced_runners_for_workflow(
-                        &target_engine,
-                        wf_name,
-                        &cfg,
-                        !auth.remote,
-                    )
-                };
-                self.policy.check_run_start_for_project_with_runners(
-                    &resolved_project,
-                    &cfg,
-                    runners.as_deref(),
-                    auth.remote,
-                    now_epoch_ms(),
-                )?;
-            }
+            let ingested = RunRequest {
+                workflow: resolved_wf.trim().to_owned(),
+                ..RunRequest::default()
+            };
+            self.check_unattended_start(
+                &resolved_project,
+                &target_engine,
+                &target_validated.config,
+                &ingested,
+                !auth.remote,
+                auth.remote,
+            )
+            .await?;
             let preloaded = Some(target_validated);
             let resolved_route = yunta_engine::engine::ResolvedIngestionRoute {
                 project_id: resolved_project,
@@ -7309,106 +7310,6 @@ impl Dispatcher {
         items
     }
 
-    /// Collects runner names referenced by `workflow_name` on `engine`, expanding
-    /// `NodeKind::Call` target workflows and `RunnerConfig.fallback` chains transitively.
-    fn referenced_runners_for_workflow(
-        &self,
-        engine: &yunta_engine::engine::Engine,
-        workflow_name: &str,
-        cfg: &yunta_domain::config::Config,
-        allow_person: bool,
-    ) -> Option<Vec<String>> {
-        use std::collections::VecDeque;
-        use yunta_domain::workflow::NodeKind;
-
-        let (_, root_wf) = engine
-            .workflows()
-            .get_scoped(workflow_name, None, allow_person)
-            .ok()?;
-
-        let mut wf_queue = VecDeque::from([(root_wf, 0u32)]);
-        let mut best_depth: BTreeMap<String, u32> =
-            BTreeMap::from([(workflow_name.to_string(), 0)]);
-        let mut runner_queue: VecDeque<String> = VecDeque::new();
-
-        while let Some((wf, depth)) = wf_queue.pop_front() {
-            let default_runner = wf
-                .defaults
-                .runner
-                .as_ref()
-                .map(|r| r.as_str().to_string())
-                .or_else(|| {
-                    cfg.run
-                        .runners
-                        .keys()
-                        .next()
-                        .map(|r| r.as_str().to_string())
-                })
-                .unwrap_or_else(|| {
-                    yunta_domain::config::KnownCli::DEFAULT
-                        .profile()
-                        .id
-                        .to_string()
-                });
-
-            for node in wf.nodes.values() {
-                match &node.kind {
-                    NodeKind::Agent(agent) => {
-                        if !agent.runners.is_empty() {
-                            for r in &agent.runners {
-                                runner_queue.push_back(r.as_str().to_string());
-                            }
-                        } else if let Some(ref r) = agent.runner {
-                            runner_queue.push_back(r.as_str().to_string());
-                        } else {
-                            runner_queue.push_back(default_runner.clone());
-                        }
-                    }
-                    NodeKind::Tasks(tasks) => {
-                        if let Some(ref r) = tasks.runner {
-                            runner_queue.push_back(r.as_str().to_string());
-                        } else {
-                            runner_queue.push_back(default_runner.clone());
-                        }
-                    }
-                    NodeKind::Call(call) => {
-                        let next_depth = depth.saturating_add(1);
-                        if next_depth > cfg.run.limits.call_depth {
-                            continue;
-                        }
-                        let target = call.workflow.as_str().to_string();
-                        if best_depth
-                            .get(&target)
-                            .is_some_and(|&seen_depth| seen_depth <= next_depth)
-                        {
-                            continue;
-                        }
-                        best_depth.insert(target.clone(), next_depth);
-                        if let Ok((_, sub_wf)) =
-                            engine.workflows().get_scoped(&target, None, allow_person)
-                        {
-                            wf_queue.push_back((sub_wf, next_depth));
-                        }
-                    }
-                    NodeKind::Command(_) | NodeKind::Gate(_) | NodeKind::PullRequest(_) => {}
-                }
-            }
-        }
-
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        while let Some(name) = runner_queue.pop_front() {
-            if !seen.insert(name.clone()) {
-                continue;
-            }
-            if let Some((_, rc)) = cfg.run.runners.iter().find(|(k, _)| k.as_str() == name) {
-                for fb in &rc.fallback {
-                    runner_queue.push_back(fb.as_str().to_string());
-                }
-            }
-        }
-        Some(seen.into_iter().collect())
-    }
-
     /// The report `run.preflight` answers and `run.start` is refused by: the engine's report
     /// with its gateway step, then this server's run-start policy, which the engine does not
     /// hold, over the configuration the engine checked. The policy is not asked while the
@@ -7422,7 +7323,11 @@ impl Dispatcher {
         mode: PreflightMode,
         auth: &AuthContext,
     ) -> Result<PreflightReport, ProtocolError> {
-        let yunta_engine::engine::CheckedPreflight { mut report, config } = engine
+        let yunta_engine::engine::CheckedPreflight {
+            mut report,
+            config,
+            launches,
+        } = engine
             .preflight_dialing_gateways(
                 req,
                 followed,
@@ -7435,17 +7340,10 @@ impl Dispatcher {
         let Some(cfg) = config else {
             return Ok(report);
         };
-        let runners = self.referenced_runners_for_workflow_with_overrides(
-            engine,
-            &req.workflow,
-            &cfg,
-            &req.runners,
-            !auth.remote,
-        );
-        if let Err(err) = self.policy.check_run_start_for_project_with_runners(
+        if let Err(err) = self.policy.check_run_start_for_project_with_launches(
             project_id,
             &cfg,
-            runners.as_deref(),
+            launches.as_deref(),
             auth.remote,
             now_epoch_ms(),
         ) {
@@ -7468,36 +7366,29 @@ impl Dispatcher {
         Ok(report)
     }
 
-    fn referenced_runners_for_workflow_with_overrides(
+    /// This server's run-start policy for a run nobody watches start, over what `req` launches
+    /// under `config`. The providers it reaches that never listed their models are asked first,
+    /// so the start after it fixes the versions those lists give.
+    pub(crate) async fn check_unattended_start(
         &self,
+        project_id: &str,
         engine: &yunta_engine::engine::Engine,
-        workflow_name: &str,
-        cfg: &yunta_domain::config::Config,
-        overrides: &BTreeMap<String, yunta_domain::id::RunnerName>,
+        config: &yunta_domain::config::Config,
+        req: &RunRequest,
         allow_person: bool,
-    ) -> Option<Vec<String>> {
-        let mut base =
-            self.referenced_runners_for_workflow(engine, workflow_name, cfg, allow_person)?;
-        if overrides.is_empty() {
-            return Some(base);
-        }
-        let mut seen: BTreeSet<String> = base.drain(..).collect();
-        let mut queue: VecDeque<String> = overrides
-            .values()
-            .map(|v| v.as_str().trim().to_string())
-            .filter(|v| !v.is_empty())
-            .collect();
-        while let Some(name) = queue.pop_front() {
-            if !seen.insert(name.clone()) {
-                continue;
-            }
-            if let Some((_, rc)) = cfg.run.runners.iter().find(|(k, _)| k.as_str() == name) {
-                for fb in &rc.fallback {
-                    queue.push_back(fb.as_str().to_string());
-                }
-            }
-        }
-        Some(seen.into_iter().collect())
+        remote: bool,
+    ) -> Result<(), ProtocolError> {
+        engine
+            .ask_for_models_of(req, config, allow_person, remote)
+            .await;
+        let launches = engine.launches_of(req, config, allow_person);
+        self.policy.check_run_start_for_project_with_launches(
+            project_id,
+            config,
+            launches.as_deref(),
+            remote,
+            now_epoch_ms(),
+        )
     }
 
     /// Claims `(name, fire_at_ms)` idempotently and executes or queues the scheduled run
@@ -7628,18 +7519,6 @@ impl Dispatcher {
             Ok(eng) => eng,
             Err(err) => return Err(finish_err(err)),
         };
-        let cfg = target_eng.load_config();
-        let runners =
-            self.referenced_runners_for_workflow(&target_eng, &entry.workflow, &cfg, !remote);
-        if let Err(err) = self.policy.check_run_start_for_project_with_runners(
-            project_id,
-            &cfg,
-            runners.as_deref(),
-            remote,
-            now_epoch_ms(),
-        ) {
-            return Err(finish_err(err));
-        }
         let req = RunRequest {
             workspace: None,
             work_item: None,
@@ -7654,6 +7533,7 @@ impl Dispatcher {
             base: None,
             with_changes: false,
             runners: BTreeMap::new(),
+            models: Vec::new(),
             idempotency_key: Some(format!(
                 "{}schedule:{}:g{schedule_generation}@{fire_at_ms}",
                 yunta_engine::engine::INTERNAL_IDEMPOTENCY_PREFIX,
@@ -7661,6 +7541,13 @@ impl Dispatcher {
             )),
             project: Some(project_id.to_string()),
         };
+        let cfg = target_eng.load_config();
+        if let Err(err) = self
+            .check_unattended_start(project_id, &target_eng, &cfg, &req, !remote, remote)
+            .await
+        {
+            return Err(finish_err(err));
+        }
         match target_eng
             .start_scheduled_run_with_reserved_id(
                 &req,
@@ -8188,20 +8075,19 @@ impl Dispatcher {
                         .flatten()
                         .is_some_and(|root| Path::new(&root).exists())
                 {
-                    let cfg = target_engine.load_config();
-                    let runners = self.referenced_runners_for_workflow(
-                        &target_engine,
-                        &stage.workflow,
-                        &cfg,
-                        !auth.remote,
-                    );
-                    self.policy.check_run_start_for_project_with_runners(
+                    let first = RunRequest {
+                        workflow: stage.workflow.clone(),
+                        ..RunRequest::default()
+                    };
+                    self.check_unattended_start(
                         &stage.project_id,
-                        &cfg,
-                        runners.as_deref(),
+                        &target_engine,
+                        &target_engine.load_config(),
+                        &first,
+                        !auth.remote,
                         auth.remote,
-                        now_epoch_ms(),
-                    )?;
+                    )
+                    .await?;
                 }
             }
         }
@@ -9184,21 +9070,6 @@ self.engine.person_root(),
                 self.engine_for_project(&stage_spec.project_id)?
             };
 
-            let cfg = target_engine.load_config();
-            let runners = self.referenced_runners_for_workflow(
-                &target_engine,
-                &stage_spec.workflow,
-                &cfg,
-                !remote,
-            );
-            self.policy.check_run_start_for_project_with_runners(
-                &stage_spec.project_id,
-                &cfg,
-                runners.as_deref(),
-                remote,
-                now_epoch_ms(),
-            )?;
-
             let rendered_inputs = yunta_domain::initiative::render_stage_inputs(stage_spec, &view)
                 .map_err(|e| ProtocolError::invalid("initiative_inputs", e))?;
             let request_text = rendered_inputs.get("request").cloned();
@@ -9216,11 +9087,21 @@ self.engine.person_root(),
                 gates: BTreeMap::new(),
                 ask_always: false,
                 runners: BTreeMap::new(),
+                models: Vec::new(),
                 base: None,
                 with_changes: false,
                 idempotency_key: Some(idem_key),
                 project: Some(stage_spec.project_id.clone()),
             };
+            self.check_unattended_start(
+                &stage_spec.project_id,
+                &target_engine,
+                &target_engine.load_config(),
+                &req,
+                !remote,
+                remote,
+            )
+            .await?;
             let mut stage_actor = actor.clone();
             let reserved =
                 self.stage_admission(spec, &stage_id, stage_attempt, &mut req, &mut stage_actor)?;
@@ -10410,6 +10291,7 @@ mod run_change_tests {
             worker_recovery: None,
             work_item_fingerprint: None,
             project: None,
+            stopped_on: None,
             target: None,
         }
     }

@@ -20,7 +20,13 @@
     "findings": [],
     "sessions": [],
     "usage": {
-      "tokens": { "uncached_input": 0, "cache_write": 0, "cache_read": 0, "output": 0, "weighted_tokens": 0 },
+      "tokens": {
+        "uncached_input": 0,
+        "cache_write": 0,
+        "cache_read": 0,
+        "output": 0,
+        "weighted_tokens": 0
+      },
       "weighted_tokens": 0,
       "cap": 2000000,
       "cache_hit_rate": 0.0
@@ -28,6 +34,55 @@
     "trees": [],
     "delivery": []
   },
+  "models": [
+    {
+      "provider": "claude",
+      "provider_name": "Claude Code",
+      "cli": "claude",
+      "source": "live",
+      "default_model": "claude-opus-5-6",
+      "models": [
+        {
+          "id": "claude-opus-5-6",
+          "name": "Opus 5.6",
+          "family": { "id": "opus", "name": "Opus" },
+          "version": "5.6",
+          "latest": true,
+          "efforts": ["low", "medium", "high"],
+          "default_effort": "high"
+        },
+        {
+          "id": "claude-haiku-5-5",
+          "name": "Haiku 5.5",
+          "family": { "id": "haiku", "name": "Haiku" },
+          "version": "5.5",
+          "latest": true,
+          "efforts": ["low", "medium", "high"],
+          "default_effort": "medium"
+        }
+      ],
+      "checked_at": 1766570220000
+    },
+    {
+      "provider": "codex",
+      "provider_name": "Codex",
+      "cli": "codex",
+      "source": "live",
+      "default_model": "gpt-6.2-sol",
+      "models": [
+        {
+          "id": "gpt-6.2-sol",
+          "name": "GPT 6.2 Sol",
+          "family": { "id": "gpt-sol", "name": "GPT Sol" },
+          "version": "6.2",
+          "latest": true,
+          "efforts": ["low", "medium", "high"],
+          "default_effort": "medium"
+        }
+      ],
+      "checked_at": 1766570220000
+    }
+  ],
   "entries": {
     "request": {
       "id": "request",
@@ -47,7 +102,7 @@
         "visit": 1,
         "does": "agent",
         "label": "plan",
-        "by": "builder · opus",
+        "by": "builder · Opus 5.6 · High",
         "state": "working",
         "summary": "Reads the retry policy",
         "sessions": ["01J00000000000000000S0P1AN"],
@@ -63,7 +118,7 @@
         "visit": 1,
         "does": "agent",
         "label": "plan",
-        "by": "builder · opus",
+        "by": "builder · Opus 5.6 · High",
         "state": "done",
         "summary": "2 tasks, 1 without a proof",
         "sessions": ["01J00000000000000000S0P1AN"],
@@ -123,7 +178,7 @@
         "visit": 1,
         "does": "agent",
         "label": "cap",
-        "by": "builder · opus",
+        "by": "builder · Opus 5.6 · High",
         "state": "working",
         "summary": "Caps the delay",
         "sessions": ["01J000000000000000000S0CAP"],
@@ -139,7 +194,7 @@
         "visit": 1,
         "does": "agent",
         "label": "overflow",
-        "by": "builder · opus",
+        "by": "builder · Opus 5.6 · High",
         "state": "working",
         "summary": "Stops the overflow",
         "sessions": ["01J000000000000000000S0VER"],
@@ -180,8 +235,8 @@
         "decision": "01J0000000000000000000FA1R",
         "decision_kind": "failure",
         "node": "tests",
-        "question": "tests failed: exit 101",
-        "detail": "Retry runs the same step again on the same commit.",
+        "question": "tests failed. How should the run go on?",
+        "detail": "Exit 101 · attempt 1. Retry runs the same step again on the same commit.",
         "state": { "kind": "open" }
       }
     },
@@ -193,9 +248,61 @@
         "decision": "01J0000000000000000000FA1R",
         "decision_kind": "failure",
         "node": "tests",
-        "question": "tests failed: exit 101",
-        "detail": "Retry runs the same step again on the same commit.",
-        "state": { "kind": "answered", "answer": "Retry", "by": "you signed", "notes": [] }
+        "question": "tests failed. How should the run go on?",
+        "detail": "Exit 101 · attempt 1. Retry runs the same step again on the same commit.",
+        "state": { "kind": "answered", "answer": "Retry step", "by": "you signed", "notes": [] }
+      }
+    },
+    "out_of_quota": {
+      "id": "decision:plan-failed",
+      "at": 1766570100000,
+      "body": {
+        "kind": "decision",
+        "decision": "01J000000000000000P1ANFA1R",
+        "decision_kind": "failure",
+        "node": "plan",
+        "question": "Claude Code ran out of quota. How should the run go on?",
+        "detail": "The plan step was using Opus 5.6, and builder has no fallback. Wait and retry, or go on with another model.",
+        "state": { "kind": "open" }
+      }
+    },
+    "plan_failed_again": {
+      "id": "decision:plan-failed-again",
+      "at": 1766570160000,
+      "body": {
+        "kind": "decision",
+        "decision": "01J00000000000000P1ANFA1R2",
+        "decision_kind": "failure",
+        "node": "plan",
+        "question": "plan failed. How should the run go on?",
+        "detail": "The provider process exited. Retry runs the same step again on the same commit.",
+        "state": { "kind": "open" }
+      }
+    },
+    "agent_lost": {
+      "id": "decision:plan-failed",
+      "at": 1766570100000,
+      "body": {
+        "kind": "decision",
+        "decision": "01J000000000000000P1ANFA1R",
+        "decision_kind": "failure",
+        "node": "plan",
+        "question": "plan failed. How should the run go on?",
+        "detail": "The provider process exited. Retry runs the same step again on the same commit.",
+        "state": { "kind": "open" }
+      }
+    },
+    "reviewer_lost": {
+      "id": "decision:review-failed",
+      "at": 1766570100000,
+      "body": {
+        "kind": "decision",
+        "decision": "01J0000000000000REV1EWFA1R",
+        "decision_kind": "failure",
+        "node": "review",
+        "question": "review failed. How should the run go on?",
+        "detail": "The provider process exited. Retry runs the same step again on the same commit.",
+        "state": { "kind": "open" }
       }
     },
     "failure_of_the_checks": {
@@ -456,7 +563,10 @@
         "passed": 213,
         "failed": 2,
         "attempt": 2,
-        "failures": [{ "name": "tests", "exit_code": 101, "output": "" }, { "name": "lint", "output": "" }]
+        "failures": [
+          { "name": "tests", "exit_code": 101, "output": "" },
+          { "name": "lint", "output": "" }
+        ]
       }
     },
     "interruption": {
@@ -590,37 +700,52 @@
     "failure": {
       "to": { "kind": "decision", "decision": "01J0000000000000000000FA1R" },
       "label": "Answer tests",
-      "prompt": "What should the agent know?"
+      "prompt": "Add a note to your answer…"
+    },
+    "failed_plan": {
+      "to": { "kind": "decision", "decision": "01J000000000000000P1ANFA1R" },
+      "label": "Answer plan",
+      "prompt": "Add a note to your answer…"
+    },
+    "plan_failed_again": {
+      "to": { "kind": "decision", "decision": "01J00000000000000P1ANFA1R2" },
+      "label": "Answer plan",
+      "prompt": "Add a note to your answer…"
+    },
+    "failed_review": {
+      "to": { "kind": "decision", "decision": "01J0000000000000REV1EWFA1R" },
+      "label": "Answer review",
+      "prompt": "Add a note to your answer…"
     },
     "scope": {
       "to": { "kind": "decision", "decision": "01J000000000000000000SC0PE" },
       "label": "Answer overflow",
-      "prompt": "Why, or why not?"
+      "prompt": "Add a note to your answer…"
     },
     "cap": {
       "to": { "kind": "decision", "decision": "01J0000000000000000000CAP1" },
       "label": "Answer build",
-      "prompt": "Why this amount?"
+      "prompt": "Add a note to your answer…"
     },
     "questions": {
       "to": { "kind": "decision", "decision": "01J0000000000000000000ASKS" },
       "label": "Answer plan",
-      "prompt": "Anything else it should know?"
+      "prompt": "Add a note to your answer…"
     },
     "one_question": {
       "to": { "kind": "decision", "decision": "01J0000000000000000000ASK1" },
       "label": "Answer plan",
-      "prompt": "Anything else it should know?"
+      "prompt": "Add a note to your answer…"
     },
     "ship_gate": {
       "to": { "kind": "decision", "decision": "01J0000000000000000000SH1P" },
       "label": "Answer ship-gate",
-      "prompt": "What should change?"
+      "prompt": "What should change before it ships?"
     },
     "refund_gate": {
       "to": { "kind": "decision", "decision": "01J00000000000000000REFVND" },
       "label": "Answer refund-gate",
-      "prompt": "What should change?"
+      "prompt": "Add a note to your answer…"
     },
     "start_over": {
       "to": { "kind": "next_run" },
@@ -826,15 +951,33 @@
       "kind": "failure",
       "node": "tests",
       "open": true,
-      "question": "tests failed: exit 101",
+      "question": "tests failed. How should the run go on?",
       "menu": [
-        { "option": "retry", "offered": true, "recommended": false, "label": "Retry" },
+        {
+          "option": "retry",
+          "offered": true,
+          "next_nodes": ["tests"],
+          "recommended": false,
+          "label": "Retry step"
+        },
+        { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
+      ]
+    },
+    "failure_without_its_runner": {
+      "id": "01J0000000000000000000FA1R",
+      "run": "01J00000000000000000RETRY1",
+      "kind": "failure",
+      "node": "tests",
+      "open": true,
+      "question": "tests failed. How should the run go on?",
+      "menu": [
+        { "option": "retry", "offered": true, "recommended": false, "label": "Retry step" },
         {
           "option": "rebind",
           "offered": false,
           "recommended": false,
-          "label": "Apply the runner of today",
-          "not_offered_reason": "the configuration did not change"
+          "label": "Apply the new runner from here",
+          "not_offered_reason": "the configuration no longer defines runner `builder`; define it again, then apply it"
         },
         { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
       ]
@@ -845,20 +988,26 @@
       "kind": "failure",
       "node": "tests",
       "open": true,
-      "question": "tests failed: exit 101",
+      "question": "tests failed. How should the run go on?",
       "menu": [
-        { "option": "retry", "offered": true, "recommended": false, "label": "Retry" },
+        { "option": "retry", "offered": true, "recommended": false, "label": "Retry as it was" },
         {
           "option": "rebind",
           "offered": true,
           "recommended": false,
-          "label": "Apply the runner of today"
+          "label": "Apply the new runner from here"
         },
         { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
       ],
       "config_drift": {
         "heading": "Your .yunta/config.yaml changed since this run started:",
-        "runners": [{ "runner": "builder", "from": "claude / opus", "to": "codex / gpt-6.2-sol" }]
+        "runners": [
+          {
+            "runner": "builder",
+            "from": "Latest Opus on Claude Code",
+            "to": "GPT 6.2 Sol on Codex"
+          }
+        ]
       }
     },
     "failure_drifted_again": {
@@ -867,20 +1016,124 @@
       "kind": "failure",
       "node": "tests",
       "open": true,
-      "question": "tests failed: exit 101",
+      "question": "tests failed. How should the run go on?",
       "menu": [
-        { "option": "retry", "offered": true, "recommended": false, "label": "Retry" },
+        { "option": "retry", "offered": true, "recommended": false, "label": "Retry as it was" },
         {
           "option": "rebind",
           "offered": true,
           "recommended": false,
-          "label": "Apply the runner of today"
+          "label": "Apply the new runner from here"
         },
         { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
       ],
       "config_drift": {
         "heading": "Your .yunta/config.yaml changed since this run started:",
-        "runners": [{ "runner": "builder", "from": "claude / opus", "to": "antigravity / gemini-4-neon" }]
+        "runners": [
+          {
+            "runner": "builder",
+            "from": "Latest Opus on Claude Code",
+            "to": "Gemini 4 Neon on Antigravity"
+          }
+        ]
+      }
+    },
+    "out_of_quota": {
+      "id": "01J000000000000000P1ANFA1R",
+      "run": "01J00000000000000000RETRY1",
+      "kind": "failure",
+      "node": "plan",
+      "open": true,
+      "question": "Claude Code ran out of quota. How should the run go on?",
+      "menu": [
+        { "option": "retry", "offered": true, "recommended": false, "label": "Retry step" },
+        { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
+      ],
+      "stopped_on": {
+        "step": "plan",
+        "runner": "builder",
+        "provider": "claude",
+        "model": {
+          "provider": "claude",
+          "cli": "claude",
+          "id": "claude-opus-5-6",
+          "name": "Opus 5.6",
+          "effort": "high"
+        }
+      }
+    },
+    "plan_failed_again": {
+      "id": "01J00000000000000P1ANFA1R2",
+      "run": "01J00000000000000000RETRY1",
+      "kind": "failure",
+      "node": "plan",
+      "open": true,
+      "question": "plan failed. How should the run go on?",
+      "menu": [
+        { "option": "retry", "offered": true, "recommended": false, "label": "Retry step" },
+        { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
+      ],
+      "stopped_on": {
+        "step": "plan",
+        "runner": "builder",
+        "provider": "claude",
+        "model": {
+          "provider": "claude",
+          "cli": "claude",
+          "id": "claude-opus-5-6",
+          "name": "Opus 5.6",
+          "effort": "high"
+        }
+      }
+    },
+    "agent_lost": {
+      "id": "01J000000000000000P1ANFA1R",
+      "run": "01J00000000000000000RETRY1",
+      "kind": "failure",
+      "node": "plan",
+      "open": true,
+      "question": "plan failed. How should the run go on?",
+      "menu": [
+        { "option": "retry", "offered": true, "recommended": false, "label": "Retry step" },
+        { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
+      ],
+      "stopped_on": { "step": "plan", "runner": "builder", "provider": "claude" }
+    },
+    "reviewer_lost": {
+      "id": "01J0000000000000REV1EWFA1R",
+      "run": "01J00000000000000000RETRY1",
+      "kind": "failure",
+      "node": "review",
+      "open": true,
+      "question": "review failed. How should the run go on?",
+      "menu": [
+        { "option": "retry", "offered": true, "recommended": false, "label": "Retry step" },
+        { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
+      ],
+      "stopped_on": {
+        "step": "review",
+        "runner": "reviewer",
+        "role": "security",
+        "distinct": {
+          "by": "provider",
+          "others": [
+            {
+              "provider": "codex",
+              "cli": "codex",
+              "id": "gpt-6.2-sol",
+              "name": "GPT 6.2 Sol",
+              "effort": "high"
+            }
+          ]
+        },
+        "provider": "claude",
+        "model": {
+          "provider": "claude",
+          "cli": "claude",
+          "id": "claude-opus-5-6",
+          "name": "Opus 5.6",
+          "effort": "high"
+        }
       }
     },
     "failure_of_the_checks": {
@@ -1074,7 +1327,10 @@
             "visit": 1,
             "runner": "builder",
             "provider": "claude",
-            "model": "opus",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
             "active": true,
             "parked": false,
             "backend": "seatbelt"
@@ -1159,7 +1415,10 @@
             "visit": 1,
             "runner": "builder",
             "provider": "claude",
-            "model": "opus",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
             "active": true,
             "parked": false,
             "backend": "seatbelt"
@@ -1212,7 +1471,10 @@
             "visit": 1,
             "runner": "builder",
             "provider": "claude",
-            "model": "opus",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
             "active": true,
             "parked": false,
             "backend": "seatbelt"
@@ -1223,7 +1485,10 @@
             "visit": 1,
             "runner": "builder",
             "provider": "claude",
-            "model": "opus",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
             "active": true,
             "parked": false,
             "backend": "seatbelt"
@@ -1277,7 +1542,10 @@
             "visit": 1,
             "runner": "builder",
             "provider": "claude",
-            "model": "opus",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
             "active": true,
             "parked": false,
             "backend": "seatbelt"
@@ -1288,7 +1556,10 @@
             "visit": 1,
             "runner": "builder",
             "provider": "claude",
-            "model": "opus",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
             "active": true,
             "parked": false,
             "backend": "seatbelt"
@@ -1321,7 +1592,10 @@
             "visit": 1,
             "runner": "builder",
             "provider": "claude",
-            "model": "opus",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
             "active": true,
             "parked": false,
             "backend": "seatbelt"
@@ -1332,7 +1606,10 @@
             "visit": 1,
             "runner": "builder",
             "provider": "claude",
-            "model": "opus",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
             "active": true,
             "parked": false,
             "backend": "seatbelt"
@@ -1391,7 +1668,10 @@
             "visit": 1,
             "runner": "builder",
             "provider": "claude",
-            "model": "opus",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
             "active": true,
             "parked": false,
             "backend": "seatbelt"
@@ -1402,7 +1682,10 @@
             "visit": 1,
             "runner": "builder",
             "provider": "claude",
-            "model": "opus",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
             "active": true,
             "parked": false,
             "backend": "seatbelt"
@@ -1456,7 +1739,10 @@
             "visit": 1,
             "runner": "builder",
             "provider": "claude",
-            "model": "opus",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
             "active": true,
             "parked": false,
             "backend": "seatbelt",
@@ -1602,6 +1888,35 @@
       "entries": ["request", "planned", "plan_approved", "checks_failed", "failure"],
       "addressees": ["failure"],
       "decisions": ["failure"]
+    },
+    "failed_without_its_runner": {
+      "run": {
+        "revision": 30,
+        "status": "waiting",
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          },
+          {
+            "id": "01J0000000000000000000FA1R",
+            "kind": "failure",
+            "node": "tests",
+            "open": true,
+            "note_count": 0,
+            "can_resolve": true
+          }
+        ]
+      },
+      "outlook": { "text": "The change is safe on the run's branch" },
+      "says": "tests failed",
+      "entries": ["request", "planned", "plan_approved", "checks_failed", "failure"],
+      "addressees": ["failure"],
+      "decisions": ["failure_without_its_runner"]
     },
     "checks_failed": {
       "run": {
@@ -1777,6 +2092,91 @@
       "addressees": ["refund_gate"],
       "decisions": ["refund"]
     },
+    "out_of_quota": {
+      "run": {
+        "revision": 4,
+        "status": "waiting",
+        "decisions": [
+          {
+            "id": "01J000000000000000P1ANFA1R",
+            "kind": "failure",
+            "node": "plan",
+            "open": true,
+            "note_count": 0,
+            "can_resolve": true
+          }
+        ]
+      },
+      "outlook": { "text": "The run waits for your answer" },
+      "says": "plan failed",
+      "entries": ["request", "out_of_quota"],
+      "addressees": ["failed_plan"],
+      "decisions": ["out_of_quota"],
+      "out_of_quota": "claude"
+    },
+    "plan_failed_again": {
+      "run": {
+        "revision": 14,
+        "status": "waiting",
+        "decisions": [
+          {
+            "id": "01J00000000000000P1ANFA1R2",
+            "kind": "failure",
+            "node": "plan",
+            "open": true,
+            "note_count": 0,
+            "can_resolve": true
+          }
+        ]
+      },
+      "outlook": { "text": "The run waits for your answer" },
+      "says": "plan failed",
+      "entries": ["request", "plan_failed_again"],
+      "addressees": ["plan_failed_again"],
+      "decisions": ["plan_failed_again"]
+    },
+    "agent_lost": {
+      "run": {
+        "revision": 4,
+        "status": "waiting",
+        "decisions": [
+          {
+            "id": "01J000000000000000P1ANFA1R",
+            "kind": "failure",
+            "node": "plan",
+            "open": true,
+            "note_count": 0,
+            "can_resolve": true
+          }
+        ]
+      },
+      "outlook": { "text": "The run waits for your answer" },
+      "says": "plan failed",
+      "entries": ["request", "agent_lost"],
+      "addressees": ["failed_plan"],
+      "decisions": ["agent_lost"]
+    },
+    "reviewer_lost": {
+      "run": {
+        "revision": 4,
+        "status": "waiting",
+        "decisions": [
+          {
+            "id": "01J0000000000000REV1EWFA1R",
+            "kind": "failure",
+            "node": "review",
+            "open": true,
+            "note_count": 0,
+            "can_resolve": true
+          }
+        ]
+      },
+      "outlook": { "text": "The run waits for your answer" },
+      "says": "review failed",
+      "entries": ["request", "reviewer_lost"],
+      "addressees": ["failed_review"],
+      "decisions": ["reviewer_lost"]
+    },
     "stopped": {
       "run": {
         "revision": 40,
@@ -1803,6 +2203,18 @@
           "weighted_tokens": 1640000,
           "cap": 2000000,
           "cache_hit_rate": 0.0
+        },
+        "stopped_on": {
+          "step": "build",
+          "runner": "builder",
+          "provider": "claude",
+          "model": {
+            "provider": "claude",
+            "cli": "claude",
+            "id": "claude-opus-5-6",
+            "name": "Opus 5.6",
+            "effort": "high"
+          }
         }
       },
       "outlook": { "text": "It goes on when you resume it" },
@@ -1853,12 +2265,25 @@
             "resolved_option": "approve"
           }
         ],
-        "stop_reason": { "kind": "provider_limit", "come_back_at": 1766570460000 }
+        "stop_reason": { "kind": "provider_limit", "come_back_at": 1766570460000 },
+        "stopped_on": {
+          "step": "build",
+          "runner": "builder",
+          "provider": "claude",
+          "model": {
+            "provider": "claude",
+            "cli": "claude",
+            "id": "claude-opus-5-6",
+            "name": "Opus 5.6",
+            "effort": "high"
+          }
+        }
       },
       "outlook": { "text": "It goes on when you resume it" },
       "says": "Stopped",
       "entries": ["request", "planned", "plan_approved"],
-      "addressees": ["start_over"]
+      "addressees": ["start_over"],
+      "out_of_quota": "claude"
     },
     "stopped_by_a_fault": {
       "run": {
@@ -2068,7 +2493,7 @@
   "chats": {
     "empty": {
       "run": "01J00000000000000000RETRY1",
-      "answered_by": "haiku",
+      "answered_by": "Haiku 5.5",
       "exchanges": [],
       "suggestions": [
         "Is it on track?",
@@ -2081,7 +2506,7 @@
     },
     "answering": {
       "run": "01J00000000000000000RETRY1",
-      "answered_by": "haiku",
+      "answered_by": "Haiku 5.5",
       "exchanges": [
         {
           "id": 1,
@@ -2099,7 +2524,7 @@
     },
     "reading_the_plan": {
       "run": "01J00000000000000000RETRY1",
-      "answered_by": "haiku",
+      "answered_by": "Haiku 5.5",
       "exchanges": [
         {
           "id": 1,
@@ -2117,7 +2542,7 @@
     },
     "half_answered": {
       "run": "01J00000000000000000RETRY1",
-      "answered_by": "haiku",
+      "answered_by": "Haiku 5.5",
       "exchanges": [
         {
           "id": 1,
@@ -2135,7 +2560,7 @@
     },
     "answered": {
       "run": "01J00000000000000000RETRY1",
-      "answered_by": "haiku",
+      "answered_by": "Haiku 5.5",
       "exchanges": [
         {
           "id": 1,
@@ -2153,7 +2578,7 @@
     },
     "answered_with_a_draft": {
       "run": "01J00000000000000000RETRY1",
-      "answered_by": "haiku",
+      "answered_by": "Haiku 5.5",
       "exchanges": [
         {
           "id": 1,
@@ -2172,7 +2597,7 @@
     },
     "stopped": {
       "run": "01J00000000000000000RETRY1",
-      "answered_by": "haiku",
+      "answered_by": "Haiku 5.5",
       "exchanges": [
         {
           "id": 1,
@@ -2190,7 +2615,7 @@
     },
     "failed": {
       "run": "01J00000000000000000RETRY1",
-      "answered_by": "haiku",
+      "answered_by": "Haiku 5.5",
       "exchanges": [
         {
           "id": 1,
@@ -2217,7 +2642,7 @@
     },
     "over_two_moments": {
       "run": "01J00000000000000000RETRY1",
-      "answered_by": "haiku",
+      "answered_by": "Haiku 5.5",
       "exchanges": [
         {
           "id": 1,
@@ -2342,7 +2767,9 @@
         { "step": "accept_message" },
         {
           "step": "outgoing_shows",
-          "messages": [{ "text": "Keep the constant private.", "says": "To builder · Accepted by Yunta" }]
+          "messages": [
+            { "text": "Keep the constant private.", "says": "To builder · Accepted by Yunta" }
+          ]
         },
         { "step": "run_moves", "to": "building_messaged" },
         { "step": "outgoing_shows", "messages": [] }
@@ -2847,7 +3274,9 @@
         {
           "step": "confirmation_shows",
           "lines": ["Goes back to plan (round 2 of 3)."],
-          "notes": [{ "place": "the whole decision", "words": "Prove attempt 64.", "goes": "Goes to plan." }],
+          "notes": [
+            { "place": "the whole decision", "words": "Prove attempt 64.", "goes": "Goes to plan." }
+          ],
           "unopened": [],
           "signs": "fragua · RETRY1 · revision 10",
           "blocked": "Arming confirmation…"
@@ -2906,7 +3335,11 @@
           "step": "confirmation_shows",
           "title": "Confirm: Approve plan",
           "lines": ["Goes on to build (2 tasks)."],
-          "unopened": ["Cap the delay at one minute", "Stop the overflow at attempt 64", "Choices made for you"],
+          "unopened": [
+            "Cap the delay at one minute",
+            "Stop the overflow at attempt 64",
+            "Choices made for you"
+          ],
           "accepted": false,
           "blocked": "Open the places left, or say that you go on without them."
         },
@@ -2976,13 +3409,13 @@
       "steps": [
         { "step": "open" },
         { "step": "accept", "on": false },
-        { "step": "press", "button": "Apply the runner of today" },
+        { "step": "press", "button": "Apply the new runner from here" },
         {
           "step": "confirmation_shows",
           "lines": [
             "Repeats tests with what the configuration says when you sign.",
             "Your .yunta/config.yaml changed since this run started:",
-            "runners.builder  claude / opus -> codex / gpt-6.2-sol"
+            "runners.builder  Latest Opus on Claude Code -> GPT 6.2 Sol on Codex"
           ]
         },
         { "step": "run_moves", "to": "failed_and_drifted_again" },
@@ -2990,7 +3423,7 @@
         {
           "step": "box_shows",
           "done": ["What this answer does changed. Read it and choose again."],
-          "heading": "tests failed: exit 101"
+          "heading": "tests failed. How should the run go on?"
         },
         { "step": "nothing_sent" }
       ]
@@ -3205,30 +3638,35 @@
     {
       "name": "a_withheld_option_is_asked_about_again",
       "rule": "It is off with its reason, and pressing it finds out whether it still is.",
-      "at": "failed",
+      "at": "failed_without_its_runner",
       "steps": [
         { "step": "open" },
         {
           "step": "box_shows",
-          "details": ["Retry runs the same step again on the same commit."],
+          "details": ["Exit 101 · attempt 1. Retry runs the same step again on the same commit."],
           "buttons": [
-            { "label": "Retry", "main": true },
-            { "label": "Apply the runner of today", "off": "the configuration did not change" },
+            { "label": "Retry step", "main": true },
+            {
+              "label": "Apply the new runner from here",
+              "off": "the configuration no longer defines runner `builder`; define it again, then apply it"
+            },
             { "label": "Stop run" }
           ]
         },
-        { "step": "press", "button": "Apply the runner of today" },
+        { "step": "press", "button": "Apply the new runner from here" },
         {
           "step": "box_shows",
-          "done": ["Apply the runner of today is unavailable: the configuration did not change"]
+          "done": [
+            "Apply the new runner from here is unavailable: the configuration no longer defines runner `builder`; define it again, then apply it"
+          ]
         },
         { "step": "hold_reads" },
-        { "step": "press", "button": "Apply the runner of today" },
+        { "step": "press", "button": "Apply the new runner from here" },
         { "step": "reads_sent", "methods": ["decision.get"] },
-        { "step": "late_answer", "of": "failed" },
+        { "step": "late_answer", "of": "failed_without_its_runner" },
         { "step": "run_moves", "to": "failed_and_drifted" },
         { "step": "answer_reads" },
-        { "step": "confirmation_shows", "title": "Confirm: Apply the runner of today" },
+        { "step": "confirmation_shows", "title": "Confirm: Apply the new runner from here" },
         { "step": "nothing_sent" }
       ]
     },
@@ -3239,7 +3677,7 @@
       "steps": [
         { "step": "open" },
         { "step": "thread_starts_at", "entry": "checks:1" },
-        { "step": "press", "button": "Retry" },
+        { "step": "press", "button": "Retry step" },
         {
           "step": "confirmation_shows",
           "lines": ["Repeats tests on the same commit. It can fail again."],
@@ -3276,7 +3714,7 @@
       "at": "failed",
       "steps": [
         { "step": "open" },
-        { "step": "press", "button": "Retry" },
+        { "step": "press", "button": "Retry step" },
         { "step": "wait", "ms": 400 },
         { "step": "confirm" },
         {
@@ -3303,7 +3741,11 @@
       "at": "failed_and_scope_asked",
       "steps": [
         { "step": "open" },
-        { "step": "box_shows", "heading": "tests failed: exit 101", "which": "1 of 2 decisions" },
+        {
+          "step": "box_shows",
+          "heading": "tests failed. How should the run go on?",
+          "which": "1 of 2 decisions"
+        },
         { "step": "waiting_shows", "questions": ["Let overflow write src/clock.rs?"] },
         { "step": "write", "text": "It is my test." },
         { "step": "go_to", "decision": "01J000000000000000000SC0PE" },
@@ -3313,7 +3755,7 @@
           "which": "2 of 2 decisions",
           "text": ""
         },
-        { "step": "waiting_shows", "questions": ["tests failed: exit 101"] },
+        { "step": "waiting_shows", "questions": ["tests failed. How should the run go on?"] },
         { "step": "press", "button": "Allow it" },
         {
           "step": "confirmation_shows",
@@ -3334,7 +3776,7 @@
         { "step": "answered", "to": "failed" },
         {
           "step": "box_shows",
-          "heading": "tests failed: exit 101",
+          "heading": "tests failed. How should the run go on?",
           "which": "",
           "text": "It is my test."
         }
@@ -3407,7 +3849,10 @@
         {
           "step": "box_shows",
           "details": ["4 files, 214 checks passed.", "1 major finding is still open."],
-          "buttons": [{ "label": "Ship pull request", "main": true }, { "label": "Revise plan", "to": "plan" }]
+          "buttons": [
+            { "label": "Ship pull request", "main": true },
+            { "label": "Revise plan", "to": "plan" }
+          ]
         },
         { "step": "press", "button": "Ship pull request" },
         {
@@ -3510,7 +3955,9 @@
         { "step": "refuse", "code": "refused", "fix": "Shorten it." },
         {
           "step": "box_shows",
-          "notes": [{ "place": "task cap", "words": "Name the constant.", "says": "Not kept. Shorten it." }]
+          "notes": [
+            { "place": "task cap", "words": "Name the constant.", "says": "Not kept. Shorten it." }
+          ]
         },
         { "step": "open_note", "place": "task cap" },
         { "step": "box_shows", "quote": "task cap", "text": "Name the constant.", "notes": [] }
@@ -3806,7 +4253,7 @@
           "to": "building",
           "granted": "granted node build 15m more of wall time"
         },
-        { "step": "box_shows", "done": ["granted node build 15m more of wall time"] },
+        { "step": "box_shows", "done": ["Granted node build 15m more of wall time"] },
         { "step": "run_moves", "to": "delivered" },
         { "step": "box_shows", "done": [] }
       ]
@@ -3846,12 +4293,11 @@
         {
           "step": "box_shows",
           "heading": "This run is stopped.",
-          "details": [],
+          "details": ["The build step was using Opus 5.6."],
           "note": "From a fresh base",
           "buttons": [
             { "label": "Start over", "off": "Say what should change first." },
-            { "label": "Change runner…" },
-            { "label": "Resume", "main": true }
+            { "label": "Resume", "main": true, "model": "Opus 5.6 · High" }
           ]
         }
       ]
@@ -3867,7 +4313,10 @@
         {
           "step": "confirmation_shows",
           "title": "Interrupt this turn?",
-          "lines": ["The agent ends its current turn. The run stays open.", "What you wrote goes with it."],
+          "lines": [
+            "The agent ends its current turn. The run stays open.",
+            "What you wrote goes with it."
+          ],
           "confirm": "Interrupt turn"
         },
         { "step": "wait", "ms": 400 },
@@ -3884,27 +4333,337 @@
     },
     {
       "name": "resuming_goes_on_from_the_same_commit",
-      "rule": "It says that it can spend more and that it reads nothing the person wrote.",
+      "rule": "It says that it can spend more, and a run that keeps its model sends none.",
       "at": "stopped",
       "steps": [
         { "step": "open" },
-        { "step": "press", "button": "Change runner…" },
-        { "step": "screen_opens", "opens": "runner_picker" },
-        { "step": "pick_runner", "runner": "reviewer" },
+        { "step": "press", "button": "Resume" },
         {
           "step": "confirmation_shows",
-          "title": "Resume on this commit with reviewer?",
+          "title": "Resume on this commit?",
           "lines": [
             "This continues the same run and can spend more tokens. Start over to test a new commit."
           ],
           "confirm": "Resume run"
         },
         { "step": "wait", "ms": 400 },
-        { "step": "confirmation_shows", "blocked": "" },
         { "step": "confirm" },
-        { "step": "act_sent", "method": "run.resume", "runner": "reviewer" },
+        { "step": "act_sent", "method": "run.resume" },
         { "step": "acted", "to": "building_on" },
         { "step": "box_shows", "to": "To cap · builder" }
+      ]
+    },
+    {
+      "name": "a_stopped_run_goes_on_with_another_model",
+      "rule": "Resume keeps the model it had, and Continue is there while another one is picked.",
+      "at": "stopped",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "box_shows",
+          "buttons": [
+            { "label": "Start over", "off": "Say what should change first." },
+            { "label": "Resume", "main": true, "model": "Opus 5.6 · High" }
+          ]
+        },
+        { "step": "open_models" },
+        { "step": "models_open", "open": true },
+        { "step": "pick_model", "provider": "Codex", "model": "GPT 6.2 Sol" },
+        {
+          "step": "box_shows",
+          "buttons": [
+            { "label": "Start over", "off": "Say what should change first." },
+            { "label": "Resume" },
+            { "label": "Continue", "main": true, "model": "GPT 6.2 Sol · High" }
+          ]
+        },
+        { "step": "press", "button": "Continue" },
+        { "step": "models_open", "open": false },
+        {
+          "step": "confirmation_shows",
+          "title": "Continue with GPT 6.2 Sol · High?",
+          "lines": [
+            "This continues the same run and can spend more tokens. Start over to test a new commit.",
+            "This run uses GPT 6.2 Sol · High from this step on."
+          ],
+          "confirm": "Continue"
+        },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirm" },
+        {
+          "step": "act_sent",
+          "method": "run.resume",
+          "model": {
+            "runner": "builder",
+            "provider": "codex",
+            "model": "gpt-6.2-sol",
+            "effort": "high"
+          }
+        },
+        { "step": "acted", "to": "building_on" },
+        { "step": "box_shows", "to": "To cap · builder" }
+      ]
+    },
+    {
+      "name": "a_run_out_of_quota_is_offered_a_model_that_can_run",
+      "rule": "One press goes on where the account it had cannot, and Retry waits for that account.",
+      "at": "out_of_quota",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "box_shows",
+          "heading": "Claude Code ran out of quota. How should the run go on?",
+          "details": [
+            "The plan step was using Opus 5.6, and builder has no fallback. Wait and retry, or go on with another model."
+          ],
+          "buttons": [
+            { "label": "Continue", "main": true, "model": "GPT 6.2 Sol · High" },
+            { "label": "Retry step" },
+            { "label": "Stop run" }
+          ]
+        },
+        { "step": "press", "button": "Retry step" },
+        {
+          "step": "confirmation_shows",
+          "title": "Confirm: Retry step",
+          "lines": ["Repeats plan on the same commit. It can fail again."]
+        },
+        { "step": "back" },
+        { "step": "press", "button": "Continue" },
+        {
+          "step": "confirmation_shows",
+          "title": "Confirm: Continue with GPT 6.2 Sol · High",
+          "lines": [
+            "Repeats plan on the same commit. It can fail again.",
+            "This run uses GPT 6.2 Sol · High from this step on."
+          ],
+          "confirm": "Continue"
+        },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirm" },
+        {
+          "step": "answer_sent",
+          "decision": "01J000000000000000P1ANFA1R",
+          "option": "retry",
+          "model": {
+            "runner": "builder",
+            "provider": "codex",
+            "model": "gpt-6.2-sol",
+            "effort": "high"
+          },
+          "revision": 4
+        },
+        {
+          "step": "answered",
+          "to": "planning_again",
+          "picked": {
+            "provider": "codex",
+            "cli": "codex",
+            "id": "gpt-6.2-sol",
+            "name": "GPT 6.2 Sol",
+            "effort": "high"
+          }
+        },
+        {
+          "step": "box_shows",
+          "to": "To plan · builder",
+          "done": ["Goes on with GPT 6.2 Sol · High"]
+        }
+      ]
+    },
+    {
+      "name": "a_retry_with_the_model_it_had_sends_none",
+      "rule": "The daemon runs the step as the run has it.",
+      "at": "out_of_quota",
+      "steps": [
+        { "step": "open" },
+        { "step": "press", "button": "Retry step" },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirm" },
+        {
+          "step": "answer_sent",
+          "decision": "01J000000000000000P1ANFA1R",
+          "option": "retry",
+          "revision": 4
+        },
+        { "step": "answered", "to": "planning_again" }
+      ]
+    },
+    {
+      "name": "a_second_failure_on_the_same_session_asks_again_who_can_run",
+      "rule": "What an account had at one failure says nothing of the next.",
+      "at": "out_of_quota",
+      "steps": [
+        { "step": "open" },
+        { "step": "press", "button": "Retry step" },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirm" },
+        {
+          "step": "answer_sent",
+          "decision": "01J000000000000000P1ANFA1R",
+          "option": "retry",
+          "revision": 4
+        },
+        { "step": "answered", "to": "plan_failed_again" },
+        {
+          "step": "box_shows",
+          "heading": "plan failed. How should the run go on?",
+          "buttons": [
+            { "label": "Retry step", "main": true, "model": "Opus 5.6 · High" },
+            { "label": "Stop run" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "an_agent_whose_model_nobody_knows_is_tried_again_first",
+      "rule": "What it had may well run, so another model leads only once a person settled on it.",
+      "at": "agent_lost",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "box_shows",
+          "buttons": [
+            { "label": "Continue", "model": "Opus 5.6 · High" },
+            { "label": "Retry step", "main": true },
+            { "label": "Stop run" }
+          ]
+        },
+        { "step": "open_models" },
+        { "step": "close_models" },
+        { "step": "models_open", "open": false },
+        {
+          "step": "box_shows",
+          "buttons": [
+            { "label": "Continue", "main": true, "model": "Opus 5.6 · High" },
+            { "label": "Retry step" },
+            { "label": "Stop run" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "one_reviewer_goes_on_with_another_model",
+      "rule": "Reviewers that must differ are picked for one by one, and the confirmation says whom it is for.",
+      "at": "reviewer_lost",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "box_shows",
+          "buttons": [
+            { "label": "Retry step", "main": true, "model": "Opus 5.6 · High" },
+            { "label": "Stop run" }
+          ]
+        },
+        { "step": "open_models" },
+        { "step": "pick_model", "provider": "Claude Code", "model": "Haiku 5.5" },
+        { "step": "press", "button": "Continue" },
+        {
+          "step": "confirmation_shows",
+          "lines": [
+            "Repeats review on the same commit. It can fail again.",
+            "Only the reviewer security uses Haiku 5.5 · High, in this run."
+          ]
+        },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirm" },
+        {
+          "step": "answer_sent",
+          "decision": "01J0000000000000REV1EWFA1R",
+          "option": "retry",
+          "model": {
+            "step": "review",
+            "runner": "security",
+            "provider": "claude",
+            "model": "claude-haiku-5-5",
+            "effort": "high"
+          },
+          "revision": 4
+        }
+      ]
+    },
+    {
+      "name": "nothing_goes_on_before_the_models_are_read",
+      "rule": "The buttons that go on come once, where they stay. A daemon that cannot list the models holds nobody back.",
+      "at": "stopped",
+      "steps": [
+        { "step": "hold_reads" },
+        { "step": "open" },
+        { "step": "answer_reads" },
+        {
+          "step": "reads_sent",
+          "methods": ["run.get", "run.thread", "run.thread", "provider.models", "provider.status"]
+        },
+        {
+          "step": "box_shows",
+          "details": ["The build step was using Opus 5.6.", "Reading what it offers…"],
+          "buttons": []
+        },
+        { "step": "fail_reads", "fix": "Try again." },
+        {
+          "step": "box_shows",
+          "details": ["The build step was using Opus 5.6."],
+          "buttons": [
+            { "label": "Start over", "off": "Say what should change first." },
+            { "label": "Resume", "main": true, "model": "Opus 5.6 · High" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_model_is_picked_for_the_session_a_run_waits_on",
+      "rule": "It stays while the run waits on that session, whatever else moves, and goes with it.",
+      "at": "stopped",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_models" },
+        { "step": "pick_model", "provider": "Codex", "model": "GPT 6.2 Sol" },
+        { "step": "press", "button": "Continue" },
+        { "step": "run_moves", "to": "stopped_without_quota" },
+        {
+          "step": "confirmation_shows",
+          "title": "Continue with GPT 6.2 Sol · High?",
+          "blocked": "The run moved while this was open. Read it again before you sign."
+        },
+        { "step": "read_again" },
+        {
+          "step": "confirmation_shows",
+          "title": "Continue with GPT 6.2 Sol · High?",
+          "blocked": "Arming confirmation…"
+        },
+        { "step": "run_moves", "to": "stopped_by_a_fault" },
+        {
+          "step": "box_shows",
+          "done": ["The run moved on, and this no longer applies."],
+          "buttons": [
+            { "label": "Start over", "off": "Say what should change first." },
+            { "label": "Resume", "main": true }
+          ]
+        },
+        { "step": "nothing_sent" }
+      ]
+    },
+    {
+      "name": "nobody_picks_a_model_without_a_connection",
+      "rule": "The picker closes with the connection, on the model it shows.",
+      "at": "stopped",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_models" },
+        { "step": "pick_model", "provider": "Codex", "model": "GPT 6.2 Sol" },
+        { "step": "link", "state": "offline" },
+        { "step": "models_open", "open": false },
+        { "step": "open_models" },
+        { "step": "models_open", "open": false },
+        { "step": "link", "state": "online" },
+        {
+          "step": "box_shows",
+          "buttons": [
+            { "label": "Start over", "off": "Say what should change first." },
+            { "label": "Resume" },
+            { "label": "Continue", "main": true, "model": "GPT 6.2 Sol · High" }
+          ]
+        }
       ]
     },
     {
@@ -3919,8 +4678,7 @@
           "buttons": [
             { "label": "Ask in side chat" },
             { "label": "Start over", "main": true },
-            { "label": "Change runner…" },
-            { "label": "Resume" }
+            { "label": "Resume", "model": "Opus 5.6 · High" }
           ]
         },
         { "step": "press", "button": "Resume" },
@@ -4027,7 +4785,7 @@
           "to": "stopped",
           "granted": "granted node build 10m more of wall time"
         },
-        { "step": "box_shows", "done": ["granted node build 10m more of wall time"] }
+        { "step": "box_shows", "done": ["Granted node build 10m more of wall time"] }
       ]
     },
     {
@@ -4109,7 +4867,13 @@
           "step": "header_shows",
           "standing": "Delivered",
           "calm": "Pull request #212 is open",
-          "menu": ["Refresh pull request", "Open workflow", "Copy link", "Copy run id", "Compare in Health"]
+          "menu": [
+            "Refresh pull request",
+            "Open workflow",
+            "Copy link",
+            "Copy run id",
+            "Compare in Health"
+          ]
         },
         { "step": "thread_starts_at", "entry": "outcome" },
         {
@@ -4381,7 +5145,12 @@
               "turn": 1,
               "kind": "tool_finished",
               "text": "",
-              "tool_call": { "id": 1, "name": "bash", "command": "cargo check", "duration_ms": 1200 }
+              "tool_call": {
+                "id": 1,
+                "name": "bash",
+                "command": "cargo check",
+                "duration_ms": 1200
+              }
             },
             {
               "run_id": "01J00000000000000000RETRY1",
@@ -4491,7 +5260,7 @@
           "session": "01J000000000000000000S0CAP",
           "said": [{ "kind": "prose", "text": "I read the policy first." }]
         },
-        { "step": "run_moves", "to": "stopped" },
+        { "step": "run_moves", "to": "stopped_after_retry" },
         { "step": "answer_reads" },
         { "step": "answer_reads" },
         { "step": "reads_sent", "methods": ["run.thread"] },
@@ -4833,11 +5602,22 @@
       "at": "stopped",
       "steps": [
         { "step": "open" },
-        { "step": "box_shows", "details": [] },
+        { "step": "box_shows", "details": ["The build step was using Opus 5.6."] },
         { "step": "run_moves", "to": "stopped_without_quota" },
-        { "step": "box_shows", "details": ["Its provider has quota again in 1 m."] },
+        {
+          "step": "box_shows",
+          "details": ["Its provider has quota again in 1 m.", "The build step was using Opus 5.6."],
+          "buttons": [
+            { "label": "Start over", "off": "Say what should change first." },
+            { "label": "Retry" },
+            { "label": "Continue", "main": true, "model": "GPT 6.2 Sol · High" }
+          ]
+        },
         { "step": "wait", "ms": 60000 },
-        { "step": "box_shows", "details": ["Its provider had no quota left."] },
+        {
+          "step": "box_shows",
+          "details": ["Its provider had no quota left.", "The build step was using Opus 5.6."]
+        },
         { "step": "run_moves", "to": "stopped_by_a_fault" },
         { "step": "box_shows", "details": ["Something failed inside Yunta (F-7KD2)."] }
       ]
@@ -4890,9 +5670,17 @@
         {
           "step": "entry_says",
           "entry": "checks:5",
-          "lines": ["Checks failed", "tests exit 101 · attempt 2", "lint did not finish · attempt 2"]
+          "lines": [
+            "Checks failed",
+            "tests exit 101 · attempt 2",
+            "lint did not finish · attempt 2"
+          ]
         },
-        { "step": "entry_says", "entry": "message:21", "lines": ["To builder · Accepted by Yunta"] },
+        {
+          "step": "entry_says",
+          "entry": "message:21",
+          "lines": ["To builder · Accepted by Yunta"]
+        },
         {
           "step": "entry_says",
           "entry": "message:30",
@@ -4900,7 +5688,11 @@
         },
         { "step": "entry_says", "entry": "decision:words", "lines": ["You chose Adjust plan"] },
         { "step": "entry_says", "entry": "decision:leo", "lines": ["Approve plan · leo signed"] },
-        { "step": "entry_says", "entry": "decision:closed", "lines": ["Closed without a decision"] },
+        {
+          "step": "entry_says",
+          "entry": "decision:closed",
+          "lines": ["Closed without a decision"]
+        },
         {
           "step": "entry_says",
           "entry": "outcome",
@@ -4938,13 +5730,18 @@
           "text": "",
           "suggestions": ["Is it on track?", "Why two agents at once?", "When will it need me?"],
           "off": "",
-          "cost": "haiku · outside the run's budget"
+          "cost": "Haiku 5.5 · outside the run's budget"
         },
         { "step": "chat_shows", "rows": [] },
         { "step": "write_in_chat", "text": "Is it on track?" },
         { "step": "ask" },
         { "step": "question_sent", "question": "Is it on track?" },
-        { "step": "chat_box_shows", "text": "", "suggestions": [], "off": "It is still answering." },
+        {
+          "step": "chat_box_shows",
+          "text": "",
+          "suggestions": [],
+          "off": "It is still answering."
+        },
         {
           "step": "chat_shows",
           "rows": [
@@ -5015,7 +5812,7 @@
           "step": "chat_box_shows",
           "suggestions": ["Why two agents at once?"],
           "off": "",
-          "cost": "haiku · about $0.01, outside the run's budget"
+          "cost": "Haiku 5.5 · about $0.01, outside the run's budget"
         },
         { "step": "nothing_sent" }
       ]
@@ -5204,7 +6001,7 @@
             { "kind": "moment", "words": "Stopped" }
           ]
         },
-        { "step": "chat_box_shows", "cost": "haiku · 1.2M tokens, outside the run's budget" }
+        { "step": "chat_box_shows", "cost": "Haiku 5.5 · 1.2M tokens, outside the run's budget" }
       ]
     },
     {
@@ -5216,7 +6013,7 @@
         { "step": "write", "text": "Test attempt 64." },
         { "step": "open_chat" },
         { "step": "chat_is", "chat": "answered_with_a_draft" },
-        { "step": "chat_box_shows", "cost": "haiku · 12k tokens, outside the run's budget" },
+        { "step": "chat_box_shows", "cost": "Haiku 5.5 · 12k tokens, outside the run's budget" },
         {
           "step": "chat_shows",
           "rows": [

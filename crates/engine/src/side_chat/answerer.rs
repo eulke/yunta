@@ -5,12 +5,14 @@
 //! closed instead of a question that fails. A question is checked the same way again when it is
 //! asked, because the configuration, the policy and the login are read live.
 
-use yunta_domain::config::{Config, KnownCli, ReadMode};
+use yunta_domain::config::{Config, LoadsPolicy, ReadMode, RunnerConfig};
 use yunta_domain::event::{Event, EventBody};
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{NodeId, NodePath, ProviderId, RunnerName};
 use yunta_domain::launch::{LaunchIssue, SandboxBackend};
+use yunta_domain::model::{says_default, Candidate};
 use yunta_domain::policy::OrgPolicy;
+use yunta_domain::workflow::Seat;
 use yunta_protocol::side_chat::SideChatRefusal;
 use yunta_protocol::views::RunView;
 use yunta_providers::launch::{check_provider, ProviderRequest, StateAccess};
@@ -18,8 +20,13 @@ use yunta_sandbox::ca_bundle::CaBundle;
 
 use crate::engine::{Engine, HostConfigError};
 use crate::exec_loop::prompt::{resolve_runner_chain, resolve_single_runner, ResolvedRunner};
+use crate::model_picks::Providers;
+use crate::model_views::rule_in_words;
 
 const NAME_ANOTHER: &str = "Name a runner of Claude Code or Codex in `side_chat.runner`.";
+
+/// What an answer loads: the run's own things, never the person's.
+const LOADS: LoadsPolicy = LoadsPolicy::Run;
 
 pub(super) struct Answerer {
     pub(super) runner: ResolvedRunner,
@@ -30,12 +37,19 @@ pub(super) struct Answerer {
 }
 
 impl Answerer {
-    /// What a person reads as the author of the answers: the model, or the CLI that picks it.
+    /// What a person reads as the author of the answers: `Haiku 5.5`, or `Latest Haiku` while
+    /// nothing says the version.
     pub(super) fn name(&self) -> String {
-        self.runner
-            .model
-            .clone()
-            .unwrap_or_else(|| self.runner.provider_id.to_string())
+        let runner = &self.runner;
+        runner.model_name.clone().unwrap_or_else(|| {
+            let rule = RunnerConfig {
+                provider: runner.provider_id.clone(),
+                model: runner.model.clone(),
+                effort: None,
+                fallback: Vec::new(),
+            };
+            rule_in_words(&rule, runner.declaration.builtin)
+        })
     }
 }
 
@@ -151,7 +165,7 @@ impl Engine {
         ProviderRequest {
             provider: &answerer.runner.provider_id,
             config: &answerer.config,
-            loads: yunta_domain::config::LoadsPolicy::Run,
+            loads: LOADS,
             state_access: StateAccess::LoginOnly,
             host_paths: self.host_paths(),
             data_dir: self.data_dir(),
@@ -174,11 +188,15 @@ impl Engine {
     ) -> Result<ResolvedRunner, SideChatRefusal> {
         let allowed = |runner: &ResolvedRunner| {
             policy.map_or(Ok(()), |policy| {
-                policy
-                    .check_provider_and_model(runner.provider_id.as_str(), runner.model.as_deref())
+                policy.check_provider_and_model(
+                    runner.provider_id.as_str(),
+                    runner.declaration.builtin,
+                    runner.model.as_deref(),
+                )
             })
         };
         let refused = |(rule, message): (&str, String)| refusal(rule, message, NAME_ANOTHER);
+        let providers = self.providers(config);
         if let Some(name) = &config.host.side_chat.runner {
             // Whoever named it writes the configuration of today, which a run froze a copy of.
             let live = self.load_config_report_scoped(!state.remote_caller);
@@ -189,21 +207,15 @@ impl Engine {
                 .get(name)
                 .or_else(|| config.run.runners.get(name));
             let runner = match named {
-                Some(named) => resolve_single_runner(
-                    name.as_str(),
-                    &named.provider,
-                    named.model.clone(),
-                    named.effort.clone(),
-                    config,
-                ),
+                Some(named) => as_of_today(name, named, config, &providers),
                 None => ProviderId::parse(name.as_str())
-                    .map_err(|err| yunta_protocol::error::ProtocolError::internal(err.to_string()))
+                    .ok()
                     .and_then(|provider| {
-                        resolve_single_runner(name.as_str(), &provider, None, None, config)
+                        as_of_today(name, &default_of(provider), config, &providers)
                     })
-                    .map(light),
+                    .map(|runner| light(runner, config, &providers)),
             }
-            .map_err(|_| {
+            .ok_or_else(|| {
                 refusal(
                     "side_chat_runner_unknown",
                     format!("`side_chat.runner` names `{name}`, and no runner has that name."),
@@ -215,19 +227,20 @@ impl Engine {
                 Err(why) => Err(refused(why)),
             };
         }
-        let own = runs_own(config, run, events).ok_or_else(|| {
+        let own = runs_own(config, state, run, events).ok_or_else(|| {
             refusal(
                 "side_chat_launch",
                 "The run names no provider this configuration knows.",
                 NAME_ANOTHER,
             )
         })?;
-        let cheap = light(own.clone());
+        let cheap = light(own.clone(), config, &providers);
         if allowed(&cheap).is_ok() {
             return Ok(cheap);
         }
+        let least = providers.least_effort(&own.provider_id, own.model.as_deref());
         let own = ResolvedRunner {
-            effort: least_effort(&own).or_else(|| own.effort.clone()),
+            effort: least.map(str::to_owned).or(own.effort),
             ..own
         };
         match allowed(&own) {
@@ -244,50 +257,106 @@ pub(super) fn project_of(state: &RunState) -> &str {
         .map_or("default", yunta_domain::id::ProjectId::as_str)
 }
 
-fn light(runner: ResolvedRunner) -> ResolvedRunner {
+fn default_of(provider: ProviderId) -> RunnerConfig {
+    RunnerConfig {
+        provider,
+        model: None,
+        effort: None,
+        fallback: Vec::new(),
+    }
+}
+
+/// `asks` at the version its provider lists today, or by its rule when no list says one.
+fn as_of_today(
+    name: &RunnerName,
+    asks: &RunnerConfig,
+    config: &Config,
+    providers: &Providers<'_>,
+) -> Option<ResolvedRunner> {
+    let model = asks.model.clone().filter(|text| !says_default(text));
+    // The list says which model is the default under what the run's sessions load.
+    let is_listed = model.is_some() || config.run.default_loads == LOADS;
+    let exact = providers.exact(asks).filter(|_| is_listed);
+    let by_its_rule = Candidate {
+        runner: name.clone(),
+        provider: asks.provider.clone(),
+        model,
+        name: None,
+        effort: asks.effort.clone(),
+        picked: false,
+    };
+    let candidate = match exact {
+        Some(exact) => Candidate {
+            model: Some(exact.id),
+            name: Some(exact.name),
+            effort: exact.effort,
+            ..by_its_rule
+        },
+        None => by_its_rule,
+    };
+    resolve_single_runner(name.as_str(), &candidate, config).ok()
+}
+
+/// The provider of `runner` on the choice its CLI answers a short question with, or `runner` as
+/// it is when no choice is known to be light.
+fn light(runner: ResolvedRunner, config: &Config, providers: &Providers<'_>) -> ResolvedRunner {
     let choice = runner
         .declaration
         .builtin
         .and_then(|cli| cli.profile().light);
-    match choice {
-        Some(light) => ResolvedRunner {
-            model: light.model.map(str::to_string),
-            effort: light.effort.map(str::to_string),
-            ..runner
-        },
-        None => runner,
-    }
-}
-
-fn least_effort(runner: &ResolvedRunner) -> Option<String> {
-    let cli: KnownCli = runner.declaration.builtin?;
-    cli.profile().efforts.first().map(ToString::to_string)
+    let choice = choice.zip(RunnerName::parse(&runner.name).ok());
+    let light = choice.and_then(|(light, name)| {
+        let asks = RunnerConfig {
+            model: light.model.map(str::to_owned),
+            effort: light.effort.map(str::to_owned),
+            ..default_of(runner.provider_id.clone())
+        };
+        as_of_today(&name, &asks, config, providers)
+    });
+    light.unwrap_or(runner)
 }
 
 /// The runner the run works with: the one of its last session, else of the agent to come, else
 /// its first.
-fn runs_own(config: &Config, run: &RunView, events: &[Event]) -> Option<ResolvedRunner> {
+fn runs_own(
+    config: &Config,
+    state: &RunState,
+    run: &RunView,
+    events: &[Event],
+) -> Option<ResolvedRunner> {
     let last = events.iter().rev().find_map(|event| match &event.body {
         EventBody::SessionOpened {
             provider,
             requested_model,
+            model_name,
+            effort,
             runner_name,
             ..
-        } => Some((provider, requested_model, runner_name)),
+        } => Some(Candidate {
+            runner: runner_name
+                .clone()
+                .or_else(|| RunnerName::parse(provider.as_str()).ok())?,
+            provider: provider.clone(),
+            model: requested_model.clone(),
+            name: requested_model.as_ref().and(model_name.clone()),
+            effort: effort.clone(),
+            picked: false,
+        }),
         _ => None,
     });
-    if let Some((provider, model, name)) = last {
-        let name = name
-            .as_ref()
-            .map_or_else(|| provider.to_string(), ToString::to_string);
-        if let Ok(runner) = resolve_single_runner(&name, provider, model.clone(), None, config) {
-            return Some(runner);
-        }
-    }
-    let to_come: Option<&RunnerName> = run.route.next_agent().and_then(|stop| stop.runners.first());
-    let step = NodePath::from_node(&NodeId::parse("question").ok()?);
-    resolve_runner_chain(config, &[], &step, to_come)
-        .ok()?
-        .into_iter()
-        .next()
+    let of_last =
+        last.and_then(|ran| resolve_single_runner(ran.runner.as_str(), &ran, config).ok());
+    of_last.or_else(|| {
+        let to_come = run.route.next_agent();
+        let seat = to_come.and_then(|stop| stop.runners.first());
+        let seat = seat.cloned().map(Seat::alone);
+        // A model a person picked for a step is for its agent, and no step has this name.
+        let nowhere = || Some(NodePath::from_node(&NodeId::parse("question").ok()?));
+        let step = to_come.and_then(|stop| stop.node.clone());
+        let step = step.or_else(nowhere)?;
+        resolve_runner_chain(config, &state.models, &[], &step, LOADS, seat.as_ref())
+            .ok()?
+            .into_iter()
+            .next()
+    })
 }

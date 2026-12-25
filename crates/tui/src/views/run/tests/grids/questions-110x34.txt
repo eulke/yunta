@@ -5,7 +5,7 @@
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
       › Say in the guide when the wait stops growing
 
-      ◆ brief builder · opus                                                                           ▾
+      ◆ brief builder · Opus 5.6 · High                                                                ▾
 
       Questions 1 of 3 answered
       Who reads this guide?

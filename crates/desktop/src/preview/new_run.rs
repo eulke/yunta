@@ -4,19 +4,20 @@
 //! fields of the workflow's own, options, nothing at all, and a model this machine cannot launch.
 //! A pick or an answer shows in the report as the daemon's does.
 
-use std::collections::BTreeMap;
-
 use yunta_domain::config::LoadsPolicy;
-use yunta_domain::id::{NodePath, ProjectId, RunnerName};
+use yunta_domain::id::{NodePath, ProjectId, ProviderId, RunnerName, Timestamp};
+use yunta_domain::model::ModelPick;
 use yunta_domain::outline::{
     EarlyAnswer, EarlyDecision, RouteStop, RouteStopKind as Kind, RouteStopMark as Mark, RunOutline,
 };
 use yunta_protocol::methods::{PreflightMode, RunPreflightParams, RunRequest};
 use yunta_protocol::views::{
-    ExecutionPlan, ExecutionRunner, ExecutionStep, LaunchIssueView, PreflightIssue,
-    PreflightIssueKind, PreflightReport, ProjectView, RunTargetView, WorkflowInputKind,
-    WorkflowInputView, WorkflowPlace, WorkflowSummaryView,
+    Distinct, ExecutionPlan, ExecutionProvider, ExecutionRunner, ExecutionSeat, ExecutionStep,
+    PreflightIssue, PreflightIssueKind, PreflightReport, ProjectView, RunTargetView,
+    WorkflowInputKind, WorkflowInputView, WorkflowPlace, WorkflowSummaryView,
 };
+
+use super::models;
 
 /// The sample project.
 pub(crate) const PROJECT: &str = "payments-api";
@@ -146,100 +147,63 @@ fn option(name: &str, description: &str) -> WorkflowInputView {
     }
 }
 
-/// The models of the sample project. Antigravity is the one this machine lacks.
-fn models() -> Vec<ExecutionRunner> {
-    let model =
-        |name: &str, provider: &str, called: &str, model: &str, effort: &str| ExecutionRunner {
-            name: name.to_string(),
-            provider: provider.to_string(),
-            provider_name: called.to_string(),
-            model: Some(model.to_string()),
-            effort: (!effort.is_empty()).then(|| effort.to_string()),
-            fallback: Vec::new(),
-            blocked: BTreeMap::new(),
-            warning: None,
-        };
-    let not_installed = LaunchIssueView {
-        code: "provider_binary_not_found".to_string(),
-        message: "`agy` is not on PATH.".to_string(),
-        fix: "Install Antigravity or pick another model.".to_string(),
-    };
-    let absent = ExecutionRunner {
-        blocked: BTreeMap::from([(LoadsPolicy::Run, not_installed)]),
-        ..model(
-            "reviewer-alt",
-            "antigravity",
-            "Antigravity",
-            "gemini-4-neon",
-            "",
-        )
-    };
-    let relieved = ExecutionRunner {
-        fallback: vec!["builder".to_string()],
-        ..model("reviewer", "claude", "Claude Code", "opus", "high")
-    };
-    vec![
-        model("builder", "codex", "Codex", "gpt-6.2-sol", "medium"),
-        relieved,
-        model("fixer", "codex", "Codex", "gpt-6.2-sol", "low"),
-        model("triage", "claude", "Claude Code", "haiku", ""),
-        absent,
-    ]
-}
-
-/// The steps of each sample workflow, the runner an agent's step starts on beside its name.
-fn steps_of(workflow: &str) -> &'static [(Kind, &'static str, &'static str)] {
+/// The steps of each sample workflow, the runners an agent's step takes beside its name.
+fn steps_of(workflow: &str) -> &'static [(Kind, &'static str, &'static [&'static str])] {
     match workflow {
         "yunta/fix" => &[
-            (Kind::Agent, "fix", "builder"),
-            (Kind::Command, "tests", ""),
-            (Kind::Gate, "ship", ""),
-            (Kind::PullRequest, "pr", ""),
+            (Kind::Agent, "fix", &["builder"]),
+            (Kind::Command, "tests", &[]),
+            (Kind::Gate, "ship", &[]),
+            (Kind::PullRequest, "pr", &[]),
         ],
         "yunta/fragua" => &[
-            (Kind::Agent, "sort", "triage"),
-            (Kind::Gate, "kind", ""),
-            (Kind::Gate, "depth", ""),
-            (Kind::Agent, "change", "builder"),
-            (Kind::Agent, "plan", "builder"),
-            (Kind::Agent, "spec", "builder"),
-            (Kind::Gate, "approve-plan", ""),
-            (Kind::Agent, "implement", "builder"),
-            (Kind::Agent, "review-direct", "reviewer"),
-            (Kind::Agent, "review-thorough", "reviewer"),
-            (Kind::Agent, "fix-findings", "fixer"),
-            (Kind::Command, "tests", ""),
-            (Kind::Gate, "ship", ""),
-            (Kind::PullRequest, "pr", ""),
+            (Kind::Agent, "sort", &["triage"]),
+            (Kind::Gate, "kind", &[]),
+            (Kind::Gate, "depth", &[]),
+            (Kind::Agent, "change", &["builder"]),
+            (Kind::Agent, "plan", &["builder"]),
+            (Kind::Agent, "spec", &["builder"]),
+            (Kind::Gate, "approve-plan", &[]),
+            (Kind::Agent, "implement", &["builder"]),
+            (Kind::Agent, "review-direct", &["reviewer"]),
+            (
+                Kind::Agent,
+                "review-thorough",
+                &["reviewer", "reviewer-alt"],
+            ),
+            (Kind::Agent, "fix-findings", &["fixer"]),
+            (Kind::Command, "tests", &[]),
+            (Kind::Gate, "ship", &[]),
+            (Kind::PullRequest, "pr", &[]),
         ],
         "fragua" => &[
-            (Kind::Agent, "plan", "builder"),
-            (Kind::Gate, "plan-gate", ""),
-            (Kind::Agent, "implement", "builder"),
-            (Kind::Command, "verify", ""),
+            (Kind::Agent, "plan", &["builder"]),
+            (Kind::Gate, "plan-gate", &[]),
+            (Kind::Agent, "implement", &["builder"]),
+            (Kind::Command, "verify", &[]),
         ],
         "yunta/fragua-guided" => &[
-            (Kind::Agent, "plan", "builder"),
-            (Kind::Agent, "coordination", "reviewer"),
-            (Kind::Agent, "spec", "builder"),
-            (Kind::Gate, "approve-plan", ""),
-            (Kind::Agent, "implement", "builder"),
-            (Kind::Agent, "review", "reviewer"),
-            (Kind::Agent, "second-review", "fixer"),
-            (Kind::Command, "tests", ""),
-            (Kind::Gate, "ship", ""),
-            (Kind::PullRequest, "pr", ""),
+            (Kind::Agent, "plan", &["builder"]),
+            (Kind::Agent, "coordination", &["reviewer"]),
+            (Kind::Agent, "spec", &["builder"]),
+            (Kind::Gate, "approve-plan", &[]),
+            (Kind::Agent, "implement", &["builder"]),
+            (Kind::Agent, "review", &["reviewer"]),
+            (Kind::Agent, "second-review", &["fixer"]),
+            (Kind::Command, "tests", &[]),
+            (Kind::Gate, "ship", &[]),
+            (Kind::PullRequest, "pr", &[]),
         ],
         "yunta/review" => &[
-            (Kind::Agent, "review", "reviewer-alt"),
-            (Kind::Gate, "settle", ""),
+            (Kind::Agent, "review", &["auditor"]),
+            (Kind::Gate, "settle", &[]),
         ],
         "yunta/merge-repair" => &[
-            (Kind::Agent, "diagnose", "builder"),
-            (Kind::Agent, "repair", "builder"),
-            (Kind::Gate, "approve-repair", ""),
+            (Kind::Agent, "diagnose", &["builder"]),
+            (Kind::Agent, "repair", &["builder"]),
+            (Kind::Gate, "approve-repair", &[]),
         ],
-        "intro" => &[(Kind::Command, "check", ""), (Kind::Gate, "review", "")],
+        "intro" => &[(Kind::Command, "check", &[]), (Kind::Gate, "review", &[])],
         _ => &[],
     }
 }
@@ -354,9 +318,9 @@ fn answer(run: &RunRequest, gate: &str) -> Option<String> {
 fn outline(run: &RunRequest, execution: &ExecutionPlan) -> RunOutline {
     let runners = |label: &str| {
         let mut steps = execution.steps.iter();
-        let step = steps.find(|step| step.path == label).into_iter();
-        step.flat_map(|step| &step.runners)
-            .filter_map(|runner| RunnerName::parse(runner).ok())
+        let step = steps.find(|step| step.path.as_str() == label).into_iter();
+        step.flat_map(|step| &step.seats)
+            .map(|seat| seat.runner.clone())
             .collect()
     };
     let decisions = decisions_of(&run.workflow);
@@ -418,30 +382,79 @@ fn summary(run: &RunRequest, ship: Option<&str>) -> String {
 }
 
 fn execution(run: &RunRequest) -> ExecutionPlan {
+    let configured = models::runners();
     let steps: Vec<ExecutionStep> = steps_of(&run.workflow)
         .iter()
         .filter(|(kind, _, _)| *kind == Kind::Agent)
-        .map(|(_, path, runner)| {
-            let own = vec![(*runner).to_string()];
-            let picked = run.runners.get(*path);
-            ExecutionStep {
-                path: (*path).to_string(),
-                runners: picked.map_or_else(|| own.clone(), |picked| vec![picked.to_string()]),
-                replaces: picked.map(|_| own).unwrap_or_default(),
-                locked: None,
+        .filter_map(|(_, path, runners)| {
+            let path = NodePath::parse(path).ok()?;
+            let runners = runners
+                .iter()
+                .filter_map(|name| RunnerName::parse(name).ok());
+            let seats = runners.map(|runner| ExecutionSeat {
+                role: runner.clone(),
+                picked: (configured.get(&runner))
+                    .and_then(|config| models::picked(pick_for(run, &path, &runner)?, config)),
+                runner,
+            });
+            let seats: Vec<_> = seats.collect();
+            Some(ExecutionStep {
+                distinct: (seats.len() > 1).then_some(Distinct::Provider),
                 loads: LoadsPolicy::Run,
-            }
+                seats,
+                path,
+            })
         })
         .collect();
+    if steps.is_empty() {
+        return ExecutionPlan::default();
+    }
+    let blocked = |provider: &ProviderId| {
+        let stop = models::stop_of(provider);
+        stop.map(|why| (LoadsPolicy::Run, why))
+            .into_iter()
+            .collect()
+    };
+    let providers = models::lists(Timestamp(0)).into_iter();
+    let runners = configured
+        .into_iter()
+        .map(|(name, config)| ExecutionRunner {
+            name,
+            rule: models::rule_of(&config),
+            model: models::today(&config),
+            blocked: blocked(&config.provider),
+            provider: config.provider,
+            effort: config.effort,
+            fallback: config.fallback,
+        });
     ExecutionPlan {
-        choices: if steps.is_empty() {
-            Vec::new()
-        } else {
-            models()
-        },
         steps,
+        runners: runners.collect(),
+        providers: providers
+            .map(|list| ExecutionProvider {
+                blocked: blocked(&list.provider),
+                id: list.provider,
+                name: list.provider_name,
+                cli: list.cli,
+                out_of_quota_at: None,
+            })
+            .collect(),
         truncated: false,
     }
+}
+
+/// The closest pick of `run` for the session of `runner` in `step`.
+fn pick_for<'a>(
+    run: &'a RunRequest,
+    step: &NodePath,
+    runner: &RunnerName,
+) -> Option<&'a ModelPick> {
+    let names = |pick: &&ModelPick| {
+        pick.step.as_ref().is_none_or(|at| at == step)
+            && pick.runner.as_ref().is_none_or(|of| of == runner)
+    };
+    let closeness = |pick: &&ModelPick| (pick.step.is_some(), pick.runner.is_some());
+    run.models.iter().filter(names).max_by_key(closeness)
 }
 
 fn issues(
@@ -450,15 +463,17 @@ fn issues(
     inputs: &[WorkflowInputView],
     execution: &ExecutionPlan,
 ) -> Vec<PreflightIssue> {
-    let absent = execution.choices.iter().find_map(|model| {
-        let mut steps = execution.steps.iter();
-        let starts = |step: &&ExecutionStep| step.runners.contains(&model.name);
-        let why = model.cannot_launch_in(steps.find(starts)?)?;
+    let absent = execution.runners.iter().find_map(|runner| {
+        let starts = |step: &&ExecutionStep| {
+            let mut seats = step.seats.iter();
+            seats.any(|seat| seat.runner == runner.name && seat.picked.is_none())
+        };
+        let why = runner.cannot_launch_in(execution.steps.iter().find(starts)?)?;
         Some(PreflightIssue {
             kind: PreflightIssueKind::Provider {
-                provider: model.provider.clone(),
+                provider: runner.provider.to_string(),
                 issue: why.code.clone(),
-                binary: Some("agy".to_string()),
+                binary: Some(runner.provider.to_string()),
             },
             message: why.message.clone(),
             fix: why.fix.clone(),

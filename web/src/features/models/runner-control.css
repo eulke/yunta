@@ -1,0 +1,53 @@
+/* The control that says a runner, or its model, and opens the picker that changes it. */
+.runner-control {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-width: 0;
+  height: 36px;
+  padding: 0 9px 0 11px;
+  border: 1px solid var(--s-border-default);
+  border-radius: 7px;
+  background: var(--s-surface-base);
+  font-weight: 500;
+  text-align: left;
+  color: var(--s-ink-primary);
+  transition: border-color var(--s-motion-fast);
+}
+.runner-control:focus-visible {
+  outline: 2px solid var(--s-border-focus);
+  outline-offset: 1px;
+}
+.runner-control:not(:disabled) {
+  cursor: pointer;
+}
+.runner-control:not(:disabled):hover {
+  border-color: var(--s-border-strong);
+}
+.runner-control:not(:disabled)[data-state="open"] {
+  border-color: var(--s-border-focus);
+}
+.runner-control > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.runner-control > small {
+  font-size: 12px;
+  font-weight: 400;
+  white-space: nowrap;
+  color: var(--s-ink-muted);
+}
+.runner-control > svg:last-child {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-left: -3px;
+  color: var(--s-ink-muted);
+}
+.runner-control:disabled > svg:last-child {
+  display: none;
+}

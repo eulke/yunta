@@ -24,6 +24,7 @@
 //! - `learning`: Continuous learning signals, deterministic pre-clustering, Draft PR proposals, and anti-weakening guards.
 //! - `merge_queue`: PR-only merge queue state model, protected-branch direct-push guard, repair re-approval checks, and polling backoff.
 //! - `metrics`: Zero-phone-home four-quadrant organization metrics and shared flaky test quarantine rules.
+//! - `model`: What a provider offers (`Model`, grouped into families by `models`), what a runner's configuration says (`ModelRule`), what a run fixes (`ExactModel`, `RunModels`) and what a person picks for one run (`ModelPick`).
 //! - `naming`: Configurable `${...}` workspace branch and worktree naming with 7-step git ref normalization and collision fallbacks.
 //! - `network_address`: Reach classification of IP addresses and loopback host names (global, private, loopback, cloud metadata, forbidden).
 //! - `organizations`: Persistent organizations, teams, subject validation, and project ownership invariants.
@@ -65,6 +66,7 @@ pub mod launch;
 pub mod learning;
 pub mod merge_queue;
 pub mod metrics;
+pub mod model;
 pub mod naming;
 pub mod network_address;
 pub mod organizations;

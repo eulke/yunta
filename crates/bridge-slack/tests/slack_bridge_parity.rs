@@ -159,6 +159,7 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
         base: None,
         with_changes: false,
         runners: BTreeMap::new(),
+        models: Vec::new(),
         idempotency_key: Some("slack-parity-1".into()),
         project: None,
     };
@@ -445,6 +446,152 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
     bridge_srv.stop().await;
     srv_a.stop().await;
     srv_b.stop().await;
+}
+
+/// A retry from Slack goes on with the model its command names: the dialog says which one before
+/// the person confirms, and the run gets it.
+///
+/// Reached by: `crates/client/src/bridge.rs`, `crates/bridge-slack/src/blocks.rs`, `crates/bridge-slack/src/lib.rs`
+#[tokio::test]
+async fn a_retry_from_slack_goes_on_with_the_model_it_names() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use yunta_bridge_slack::SLACK_CONFIRM_LOCK_MS;
+    use yunta_domain::config::{HostConfig, KnownCli};
+    use yunta_domain::event::{Actor, RunStatus};
+    use yunta_domain::id::ProviderId;
+    use yunta_domain::model::{models, ListedModel, ProviderModels};
+    use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
+
+    let (_tmp, disp) = setup_repo();
+    let engine = disp.engine();
+    let spent = ProtocolTestMode::QuotaExhaustedFirst { fail_count: 1 };
+    engine.set_provider_factory(ProtocolTestProvider::factory(
+        spent,
+        TestProviderTrace::new(),
+    ));
+    let haiku = ListedModel {
+        id: "claude-haiku-5-5".into(),
+        ..ListedModel::default()
+    };
+    let claude = ProviderModels {
+        cli: Some(KnownCli::Claude),
+        default_model: None,
+        models: models(Some(KnownCli::Claude), vec![haiku]),
+    };
+    let provider = ProviderId::parse("claude").unwrap();
+    engine.record_models(&HostConfig::default(), &provider, claude);
+
+    let trusts = yunta_domain::policy::OrgPolicy {
+        trusted_identity_mapping: true,
+        ..Default::default()
+    };
+    // The server signs a policy with the real clock, and refuses the ones that expired by it.
+    let signed_at = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
+    let signed_at = i64::try_from(signed_at).unwrap();
+    disp.policy()
+        .save_policy(trusts, signed_at, None, false)
+        .unwrap();
+    engine.set_active_policy(disp.policy().active_policy());
+    engine
+        .set_identity_mapping("slack", "U_ALICE", "alice")
+        .unwrap();
+    let request = RunRequest {
+        workflow: "review".into(),
+        ..RunRequest::default()
+    };
+    let alice = Actor::person("alice", Surface::Cli);
+    let run = engine.start_run(&request, alice).await.unwrap();
+    assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
+
+    let server = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&disp))
+        .await
+        .unwrap();
+    let mut tokens = Vec::new();
+    for (name, role) in [("alice", Role::Admin), ("relay", Role::BridgeRelay)] {
+        let token = disp.tokens().create(&TokenCreateParams {
+            name: name.into(),
+            role,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        });
+        tokens.push(token.unwrap().token);
+    }
+    let address = server.local_addr().to_string();
+    let relay = HttpClient::connect(&address, &tokens[1], "slack", "0.1.0", Surface::Bridge);
+    let secret = "slack-retry-signing-secret";
+    let clock_ms = Arc::new(AtomicI64::new(1_700_000_000_000));
+    let now_ms = Arc::clone(&clock_ms);
+    let bridge = SlackBridgeServer::bind_with_clock(
+        SlackBridgeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            signing_secret: secret.into(),
+            allowed_users: std::collections::BTreeSet::from(["U_ALICE".to_string()]),
+            poll_interval: std::time::Duration::from_secs(60),
+            ..Default::default()
+        },
+        relay.await.unwrap(),
+        None,
+        Arc::new(move || now_ms.load(Ordering::SeqCst)),
+    )
+    .await
+    .unwrap();
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = |path: &str, form: &[(&str, &str)]| {
+        let form = serde_urlencoded::to_string(form).unwrap();
+        let at = clock_ms.load(Ordering::SeqCst) / 1_000;
+        let signature = sign_slack_request(secret, at, form.as_bytes());
+        http.post(format!("http://{}{path}", bridge.local_addr()))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("x-slack-request-timestamp", at.to_string())
+            .header("x-slack-signature", signature)
+            .body(form)
+            .send()
+    };
+    let retry = format!(
+        "--run {} decide retry --model claude/claude-haiku-5-5",
+        run.id
+    );
+    let asked = post(
+        "/slack/commands",
+        &[
+            ("text", &retry),
+            ("user_id", "U_ALICE"),
+            ("channel_id", "C_PAR"),
+            ("trigger_id", "trig-retry"),
+        ],
+    );
+    let asked: serde_json::Value = asked.await.unwrap().json().await.unwrap();
+    let dialog = &asked["modal"];
+    assert!(
+        dialog["blocks"]
+            .to_string()
+            .contains("Goes on with the model `claude/claude-haiku-5-5`."),
+        "{asked}"
+    );
+    assert_eq!(engine.get_run(&run.id).unwrap().status, RunStatus::Waiting);
+
+    clock_ms.fetch_add(SLACK_CONFIRM_LOCK_MS + 1_000, Ordering::SeqCst);
+    let confirms = serde_json::json!({
+        "type": "view_submission",
+        "user": { "id": "U_ALICE" },
+        "view": {
+            "callback_id": dialog["callback_id"],
+            "private_metadata": dialog["private_metadata"],
+        },
+    });
+    let confirmed = post("/slack/interactions", &[("payload", &confirms.to_string())]);
+    let confirmed: serde_json::Value = confirmed.await.unwrap().json().await.unwrap();
+    assert_eq!(confirmed["response_action"], "clear", "{confirmed}");
+    let run = engine.get_run(&run.id).unwrap();
+    let ran: Vec<_> = (run.sessions.iter())
+        .map(|session| session.model_name.as_str())
+        .collect();
+    assert_eq!(ran.last(), Some(&"Haiku 5.5"), "{run:#?}");
+
+    bridge.stop().await;
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -1508,6 +1655,7 @@ async fn slack_confirmation_modal_detects_same_build_daemon_restart_via_instance
                 base: None,
                 with_changes: false,
                 runners: BTreeMap::new(),
+                models: Vec::new(),
                 idempotency_key: None,
                 project: None,
             },
@@ -1786,6 +1934,7 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
         base: None,
         with_changes: false,
         runners: BTreeMap::new(),
+        models: Vec::new(),
         idempotency_key: Some("slack-canonical-1".into()),
         project: None,
     };
@@ -1823,6 +1972,7 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
                 option: OptionId::parse("approve").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                model: None,
                 expected_revision: None,
                 notes: Vec::new(),
                 delegated_actor: None,

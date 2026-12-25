@@ -15,11 +15,13 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
+use yunta_domain::config::{HostConfig, KnownCli};
 use yunta_domain::document::{PlanChoice, TaskChange, TaskCriterion, TaskItem, TasksDocument};
 use yunta_domain::event::{Actor, RunStatus, Surface};
-use yunta_domain::id::{OptionId, RunId, TaskId, Timestamp};
+use yunta_domain::id::{OptionId, ProviderId, RunId, TaskId, Timestamp};
+use yunta_domain::model::{models, ListedModel, ProviderModels};
 use yunta_domain::policy::OrgPolicy;
-use yunta_engine::engine::{Clock, Engine};
+use yunta_engine::engine::{Clock, Engine, GatewayTokenRequest};
 use yunta_engine::side_chat::{Person, Reader};
 use yunta_engine::thread::RunReader;
 use yunta_forge::port::InMemoryForge;
@@ -435,6 +437,13 @@ impl World {
         &self.run.id
     }
 
+    /// Writes `setting` in the configuration of whoever has the daemon's machine.
+    fn the_person_sets(&self, setting: &str) {
+        let person = self.root.path().join("person/config.yaml");
+        std::fs::create_dir_all(person.parent().unwrap()).unwrap();
+        std::fs::write(&person, format!("version: 1\n{setting}\n")).unwrap();
+    }
+
     fn another_daemon(&self) -> Arc<Engine> {
         open_engine(self.root.path(), &self.kept, &self.now, false, &self.asked)
     }
@@ -454,6 +463,7 @@ impl World {
             text: text.map(str::to_string),
             answers: Default::default(),
             notes: Vec::new(),
+            model: None,
             delegated_actor: None,
             expected_revision: Some(self.run.revision),
         };
@@ -539,6 +549,18 @@ fn open_engine(
         yunta_testkit::host::host_paths(root.join("home")),
     )
     .unwrap();
+    let versions = ["claude-sonnet-5-6", "claude-haiku-5-5"].map(|id| ListedModel {
+        id: id.to_string(),
+        ..ListedModel::default()
+    });
+    let cli = Some(KnownCli::Claude);
+    let offered = ProviderModels {
+        cli,
+        default_model: None,
+        models: models(cli, versions.to_vec()),
+    };
+    let claude = ProviderId::parse("claude").unwrap();
+    engine.record_models(&HostConfig::default(), &claude, offered);
     let asked = asked.clone();
     engine.set_provider_factory(Arc::new(move |kind| {
         Box::new(Providers {
@@ -575,7 +597,7 @@ async fn a_question_changes_nothing_in_its_run() {
     let chat = world.asks(&local(), "What am I approving?").await;
     assert_eq!(last(&chat).question, "What am I approving?");
     assert_eq!(last(&chat).moment, "The plan is ready for you");
-    assert_eq!(chat.answered_by.as_deref(), Some("haiku"));
+    assert_eq!(chat.answered_by.as_deref(), Some("Haiku 5.5"));
     let mut cli = world.cli().await;
     let message = cli.message().await;
     let source = marker_beside(&message, "Task `cap-wait`");
@@ -1328,22 +1350,26 @@ async fn a_failed_check_is_told_with_what_it_printed() {
     assert_eq!(last(&chat).cites.len(), 1);
 }
 
-/// What answers is the run's own provider on its light choice. An organization that does not
-/// allow it leaves the run's own model, at its least effort, and one that allows neither leaves
-/// nobody. A project at its ceiling answers nothing, and no question counts in what it spent.
+/// What answers is the run's own provider on its light choice, at the version it lists today. An
+/// organization that does not allow it leaves the run's own model, at its least effort, and one
+/// that allows neither leaves nobody. A project at its ceiling answers nothing, and no question
+/// counts in what it spent.
 ///
 /// Reached by: `crates/domain/src/policy.rs`, `crates/providers/catalog/src/claude.rs`
 #[tokio::test]
 async fn the_organization_and_the_project_decide_who_answers() {
     let mut world = World::at_the_gate().await;
     let me = local();
-    for (allowed, model, effort) in [("haiku", "haiku", None), ("sonnet", "sonnet", Some("low"))] {
+    for (allowed, name, model, effort) in [
+        ("haiku", "Haiku 5.5", "claude-haiku-5-5", None),
+        ("sonnet", "Sonnet 5.6", "claude-sonnet-5-6", Some("low")),
+    ] {
         world.daemon.set_active_policy(Some(OrgPolicy {
             models_allow: vec![allowed.to_string()],
             ..OrgPolicy::default()
         }));
         let chat = world.asks(&me, "Why?").await;
-        assert_eq!(chat.answered_by.as_deref(), Some(model));
+        assert_eq!(chat.answered_by.as_deref(), Some(name));
         let cli = world.cli().await;
         assert_eq!(cli.spec.model.as_deref(), Some(model));
         assert_eq!(cli.spec.effort.as_deref(), effort);
@@ -1380,6 +1406,20 @@ async fn the_organization_and_the_project_decide_who_answers() {
     assert_eq!(chat.unavailable.unwrap().code, "side_chat_project_ceiling");
 }
 
+/// A CLI that never said which versions it has is asked by the rule, and the rule is its name.
+#[tokio::test]
+async fn a_model_nobody_listed_answers_by_its_rule() {
+    let mut world = World::at_the_gate().await;
+    world.the_person_sets("side_chat: { runner: codex }");
+    let chat = world.asks(&local(), "Why?").await;
+    assert_eq!(chat.answered_by.as_deref(), Some("Codex default"));
+    let cli = world.cli().await;
+    assert_eq!(cli.spec.model, None);
+    assert_eq!(cli.spec.effort.as_deref(), Some("low"));
+    cli.ends(None).await;
+    world.sees_the_end(&local()).await;
+}
+
 /// On Yunta's gateway a question gets a token of its own: an id no run has, which the gateway
 /// serves only while the question is open, and a limit of its own. The run's token never
 /// answers, so asking cannot take a run to its ceiling.
@@ -1396,9 +1436,15 @@ async fn a_question_through_the_gateway_spends_under_an_id_of_its_own() {
     }));
     let minted = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mint = Arc::clone(&minted);
-    world.daemon.set_gateway_token_hook(Arc::new(
-        move |run, _, _, person, raw_tokens, lives_ms| {
-            let asked = (run.clone(), person.to_string(), raw_tokens, lives_ms);
+    world
+        .daemon
+        .set_gateway_token_hook(Arc::new(move |wants: &GatewayTokenRequest<'_>| {
+            let asked = (
+                wants.run.clone(),
+                wants.actor.to_string(),
+                wants.max_tokens,
+                wants.ttl_ms,
+            );
             mint.lock().unwrap().push(asked);
             let url = "http://127.0.0.1:43210".to_string();
             Some((
@@ -1406,8 +1452,7 @@ async fn a_question_through_the_gateway_spends_under_an_id_of_its_own() {
                 "Authorization".to_string(),
                 "token-of-a-question".to_string(),
             ))
-        },
-    ));
+        }));
 
     world.asks(&named("ana"), "Why?").await;
     let cli = world.cli().await;
@@ -1436,8 +1481,6 @@ async fn a_chat_that_cannot_answer_says_why_and_what_would() {
         can_ask: false,
         ..named("vera")
     };
-    let person = world.root.path().join("person/config.yaml");
-    std::fs::create_dir_all(person.parent().unwrap()).unwrap();
     let me = local();
     for (setting, daemon, who, code, fix) in [
         (
@@ -1476,7 +1519,7 @@ async fn a_chat_that_cannot_answer_says_why_and_what_would() {
             "`runners`",
         ),
     ] {
-        std::fs::write(&person, format!("version: 1\n{setting}\n")).unwrap();
+        world.the_person_sets(setting);
         let chat = daemon.side_chat(world.id(), who, None).await.unwrap();
         let closed = chat.unavailable.unwrap();
         assert_eq!(closed.code, code);

@@ -171,7 +171,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_create_runner_command_and_extend_command_shorthand() {
+    fn settings_create_a_command_and_extend_command_shorthand() {
         let mut app = seeded_app();
         app.connected_role = Some(yunta_protocol::methods::Role::Admin);
         app.screen = ScreenId::Settings;
@@ -182,26 +182,17 @@ mod tests {
             revision: Some("rev".into()),
             req_id: 0,
         });
-        for (shortcut, name, value) in [('+', "writer", "codex"), ('c', "lint", "cargo clippy")] {
-            press_code(&mut app, KeyCode::Char(shortcut));
-            typed(&mut app, name);
-            press_code(&mut app, KeyCode::Enter);
-            typed(&mut app, value);
-            let effects = press_code(&mut app, KeyCode::Enter);
-            assert!(
-                matches!(effects.as_slice(), [Effect::PreviewSettings { .. }]),
-                "{:?}",
-                app.project_config.fields.error
-            );
-        }
-        press_code(&mut app, KeyCode::Home);
-        let named = assert_exact_grid_geometry(&mut app, 60, 24, &TuiTheme::plain_unicode());
+        press_code(&mut app, KeyCode::Char('c'));
+        typed(&mut app, "lint");
+        press_code(&mut app, KeyCode::Enter);
+        typed(&mut app, "cargo clippy");
+        let effects = press_code(&mut app, KeyCode::Enter);
         assert!(
-            named
-                .lines()
-                .any(|line| line.contains("Model") && line.contains("Automatic")),
-            "{named}"
+            matches!(effects.as_slice(), [Effect::PreviewSettings { .. }]),
+            "{:?}",
+            app.project_config.fields.error
         );
+        press_code(&mut app, KeyCode::Home);
         let path = ["commands", "test", "repeatable"];
         for _ in 0..30 {
             if app.project_config.fields.selected().unwrap().path == path {
@@ -214,7 +205,6 @@ mod tests {
         press_code(&mut app, KeyCode::Right);
         press_code(&mut app, KeyCode::Enter);
         let values = &app.project_config.fields.form.as_ref().unwrap().values;
-        assert_eq!(values["runners"]["writer"]["provider"], "codex");
         assert_eq!(values["commands"]["lint"]["cmd"], "cargo clippy");
         assert_eq!(values["commands"]["test"]["cmd"], "cargo test");
         assert_eq!(values["commands"]["test"]["repeatable"], true);
@@ -491,6 +481,13 @@ mod tests {
                 txt.is_ascii(),
                 "ASCII fallback on {screen:?} must emit only ASCII characters; found non-ASCII in:\n{txt}"
             );
+        }
+
+        for screen in [ScreenId::Run, ScreenId::Runs, ScreenId::Settings] {
+            app.screen = screen;
+            app.notice = Some("Draft updated · w saves this layer.".into());
+            let txt = assert_exact_grid_geometry(&mut app, 80, 24, &ascii_theme);
+            assert!(txt.is_ascii(), "{screen:?} with a notice:\n{txt}");
         }
     }
 
@@ -1644,122 +1641,122 @@ nodes:
         assert!(app.migrations.confirm.is_none());
     }
 
+    /// Reached by: `crates/render/src/views.rs`, `crates/testkit/data/model_picker_script.json`
+    #[cfg(unix)]
     #[test]
-    fn providers_view_renders_live_observed_rolling_aliases_and_unavailable_catalogs_at_all_sizes()
-    {
-        use yunta_protocol::views::{
-            ModelDiscoverySource, ProviderModelCatalogView, ProviderStatusView,
+    fn providers_says_each_list_by_family_and_why_there_is_none() {
+        use yunta_domain::model::{ModelFamily, ModelRule};
+        use yunta_protocol::methods::ModelRefresh;
+        use yunta_protocol::views::RunnerModelView;
+        use yunta_testkit::model_picker::{CaseLists, ListChange, ModelPickerScript};
+
+        let script = ModelPickerScript::load().expect("the model picker script parses");
+        let not_installed = yunta_protocol::views::LaunchIssueView {
+            code: "provider_binary_not_found".into(),
+            message: "`codex` is not on `PATH`".into(),
+            fix: "install the CLI".into(),
+        };
+        let mut statuses = script.statuses(&[("codex".to_string(), not_installed)].into());
+        let latest = RunnerModelView {
+            rule: ModelRule::Latest {
+                family: ModelFamily {
+                    id: "opus".into(),
+                    name: "Opus".into(),
+                },
+            },
+            label: "Latest Opus".into(),
+            today: None,
+            newer: None,
+            from_starter: false,
+        };
+        statuses[0].runner_models = [("builder".to_string(), latest)].into();
+        let changes = CaseLists {
+            changes: [
+                (
+                    "claude".to_string(),
+                    ListChange {
+                        refused: Some(vec!["claude-sonnet-5-6".into()]),
+                        ran_out_ms_ago: Some(20 * 60 * 1000),
+                        ..ListChange::default()
+                    },
+                ),
+                (
+                    "codex".to_string(),
+                    ListChange {
+                        missing: true,
+                        note: Some("Codex did not answer in time.".into()),
+                        ..ListChange::default()
+                    },
+                ),
+            ]
+            .into(),
+            ..CaseLists::default()
         };
 
-        let uni = TuiTheme::plain_unicode();
-        let asc = TuiTheme::plain_ascii();
-
         let mut app = seeded_app();
-        app.handle_key(KeyEvent::plain(KeyCode::Char('7')), false);
-        assert_eq!(app.screen, ScreenId::Providers);
+        app.now = script.now;
+        let asked = app.handle_key(KeyEvent::plain(KeyCode::Char('7')), false);
+        let never = Effect::GetProviderModels {
+            refresh: ModelRefresh::Never,
+        };
+        assert!(asked.effects.contains(&never), "{:?}", asked.effects);
+        let _ = app.apply_news(News::ProvidersLoaded(statuses));
+        let lists = script.listed(&changes, &Default::default());
+        let listed = |app: &mut TuiApp, refresh| {
+            app.apply_news(News::ProviderModelsLoaded {
+                refresh,
+                lists: lists.clone(),
+            })
+        };
+        let next = listed(&mut app, ModelRefresh::Never);
+        let when_old = Effect::GetProviderModels {
+            refresh: ModelRefresh::WhenOld,
+        };
+        assert_eq!(next, [when_old]);
+        assert_eq!(listed(&mut app, ModelRefresh::WhenOld), []);
 
-        let _ = app.apply_news(News::ProvidersLoaded(vec![
-            ProviderStatusView {
-                id: "codex".into(),
-                binary: "codex".into(),
-                available: true,
-                hosts: vec!["api.openai.com".into()],
-                loopback_ipc: false,
-                runner_models: Default::default(),
-                gateway: None,
-                issues: Vec::new(),
-            },
-            ProviderStatusView {
-                id: "acp".into(),
-                binary: "agy".into(),
-                available: true,
-                hosts: Vec::new(),
-                loopback_ipc: true,
-                runner_models: Default::default(),
-                gateway: None,
-                issues: Vec::new(),
-            },
-            ProviderStatusView {
-                id: "claude".into(),
-                binary: "claude".into(),
-                available: true,
-                hosts: vec!["api.anthropic.com".into()],
-                loopback_ipc: false,
-                runner_models: Default::default(),
-                gateway: None,
-                issues: Vec::new(),
-            },
-            ProviderStatusView {
-                id: "custom".into(),
-                binary: "custom-cli".into(),
-                available: false,
-                hosts: Vec::new(),
-                loopback_ipc: false,
-                runner_models: Default::default(),
-                gateway: None,
-                issues: Vec::new(),
-            },
-        ]));
-        let _ = app.apply_news(News::ProviderModelsLoaded(vec![
-            ProviderModelCatalogView {
-                provider: "codex".into(),
-                source: ModelDiscoverySource::Live,
-                supports_auto: true,
-                default_model: Some("codex-default".into()),
-                models: vec!["codex-default".into(), "codex-mini".into()],
-                note: Some("Discovered inside confined read-only probe.".into()),
-            },
-            ProviderModelCatalogView {
-                provider: "acp".into(),
-                source: ModelDiscoverySource::Observed,
-                supports_auto: true,
-                default_model: Some("acp-observed-model".into()),
-                models: vec!["acp-observed-model".into()],
-                note: Some("Passively observed from completed sessions.".into()),
-            },
-            ProviderModelCatalogView {
-                provider: "claude".into(),
-                source: ModelDiscoverySource::RollingAliases,
-                supports_auto: true,
-                default_model: Some("sonnet".into()),
-                models: vec!["sonnet".into(), "opus".into(), "haiku".into()],
-                note: Some("Rolling CLI aliases resolve to current models.".into()),
-            },
-            ProviderModelCatalogView {
-                provider: "custom".into(),
-                source: ModelDiscoverySource::Unavailable,
-                supports_auto: false,
-                default_model: None,
-                models: Vec::new(),
-                note: Some("Binary not found in PATH.".into()),
-            },
-        ]));
-
-        let expected = [
-            ("live", "Auto (provider default)", "codex-default"),
-            ("observed", "Auto (provider default)", "acp-observed-model"),
-            ("rolling_aliases", "Auto (provider default)", "sonnet"),
-            ("unavailable", "Explicit model required", "Binary not found"),
+        let expected: [&[&str]; 3] = [
+            &[
+                "Runs Opus 5.6 by default",
+                "Checked 2 min ago",
+                "Ran out of quota 20 min ago",
+                "Opus    5.6, 5.5",
+                "Sonnet  5.6 (not allowed)",
+                "builder: Latest Opus",
+            ],
+            &["Doesn't say its default", "Codex did not answer in time."],
+            &["Doesn't say its default", "Checked 2 hours ago"],
         ];
-
-        for (cols, rows) in [(60_u16, 24_u16), (80_u16, 24_u16), (120_u16, 35_u16)] {
+        for (cols, rows) in [(60_u16, 24_u16), (99_u16, 60_u16), (120_u16, 35_u16)] {
             app.selected_provider = 0;
-            for (idx, (src, mode, needle)) in expected.iter().enumerate() {
-                if idx > 0 {
-                    app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
+            for (at, needles) in expected.iter().enumerate() {
+                if at > 0 {
+                    press_code(&mut app, KeyCode::Char('j'));
                 }
-                let rendered = assert_exact_grid_geometry(&mut app, cols, rows, &uni);
-                assert!(
-                    rendered.contains(src) && rendered.contains(mode) && rendered.contains(needle),
-                    "Providers catalog #{idx} missing ({src}, {mode}, {needle}) at {cols}x{rows}:\n{rendered}"
-                );
-                let asc_rendered = assert_exact_grid_geometry(&mut app, cols, rows, &asc);
-                assert!(
-                    asc_rendered.is_ascii(),
-                    "Providers ASCII mode leaked non-ASCII at {cols}x{rows}"
-                );
+                // On a short terminal the rest of the list is a page away.
+                let mut painted = String::new();
+                for _ in 0..4 {
+                    let uni = TuiTheme::plain_unicode();
+                    painted += &assert_exact_grid_geometry(&mut app, cols, rows, &uni);
+                    press_code(&mut app, KeyCode::PageDown);
+                }
+                for needle in *needles {
+                    assert!(
+                        painted.contains(needle),
+                        "{needle:?} is not on the screen at {cols}x{rows}:\n{painted}"
+                    );
+                }
+                let ascii =
+                    assert_exact_grid_geometry(&mut app, cols, rows, &TuiTheme::plain_ascii());
+                assert!(ascii.is_ascii(), "{ascii}");
             }
         }
+
+        let looks = press_code(&mut app, KeyCode::Char('r'));
+        let now = Effect::GetProviderModels {
+            refresh: ModelRefresh::Now,
+        };
+        assert!(looks.contains(&now), "{looks:?}");
     }
 
     #[test]

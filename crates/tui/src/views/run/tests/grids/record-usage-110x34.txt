@@ -20,13 +20,13 @@
       By session
       The output of a finished turn counts its reasoning too.
 
-      plan · opus · visit 1
+      plan · Opus 5.6 · High · visit 1
       Weighted 8,800 · in progress 0 · reserved 0
       New input 3,200 · cache read 21,000 · cache write 0 · output 700 · reasoning not reported
       Turns 1 · repairs 0 · tools 2 · tool errors 0
       Prompt 280 bytes
 
-      spec · opus · visit 1
+      spec · Opus 5.6 · High · visit 1
       Weighted 8,800 · in progress 0 · reserved 0
       New input 3,200 · cache read 21,000 · cache write 0 · output 700 · reasoning not reported
       Turns 1 · repairs 0 · tools 0 · tool errors 0

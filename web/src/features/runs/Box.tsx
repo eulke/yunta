@@ -1,4 +1,5 @@
 import {
+  ChevronDown,
   CircleAlert,
   CircleHelp,
   Diamond,
@@ -10,7 +11,11 @@ import {
 } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from "react";
 import { OperationInputs } from "../../components/OperationInputs";
+import { Picker } from "../../components/Picker";
 import { GrowingText, WritingBox } from "../../components/WritingBox";
+import { ModelList, ModelsFooter } from "../models/ModelList";
+import type { ModelPill } from "../models/nextModel";
+import { ProviderMark } from "../models/ProviderMark";
 import { Confirming } from "./Confirming";
 import { Lines } from "./Lines";
 import { PlainText } from "./PlainText";
@@ -255,7 +260,7 @@ function Bar({ box }: { box: Writing }) {
   const aside = buttons.filter(({ press }) => press.kind === "ask_in_side_chat");
   const others = buttons.filter(({ press }) => press.kind !== "ask_in_side_chat");
   // The daemon names first the option that goes forward, and it stands last, where Send does.
-  const ends = others.every(({ press }) => press.kind === "option") ? others.toReversed() : others;
+  const ends = to.kind === "decision" ? others.toReversed() : others;
   const why = [...new Set(others.filter((button) => saysWhyOff(button, box)).map(whyOff(others)))];
   // What passes in a moment stands where there is room for it, so that the box keeps its size.
   const passes =
@@ -299,9 +304,17 @@ function Bar({ box }: { box: Writing }) {
           <BoxButton key={button.label} button={button} box={box} />
         ))}
         {recipients.length > 0 ? <span className="run-spring" /> : null}
-        {ends.map((button) => (
-          <BoxButton key={keyOf(button)} button={button} box={box} />
-        ))}
+        {ends.map((button) =>
+          button.model ? (
+            // One key for all, so its picker stays open when a pick hands it to another button.
+            <span key="model" className="run-goes-on">
+              <NextModelPill pill={button.model} off={box.off?.text ?? null} />
+              <BoxButton key={keyOf(button)} button={button} box={box} />
+            </span>
+          ) : (
+            <BoxButton key={keyOf(button)} button={button} box={box} />
+          ),
+        )}
       </div>
     </>
   );
@@ -389,6 +402,55 @@ function BoxButton({ button, box }: { button: Button; box: Writing }) {
         </span>
       )}
     </button>
+  );
+}
+
+/** The model the button after it goes on with, and the picker of another one. */
+function NextModelPill({ pill, off }: { pill: ModelPill; off: string | null }) {
+  const { live } = useRunScreen();
+  const view = live.model.models(useClock(live));
+  const close = () => live.act({ kind: "model", act: { kind: "close" } });
+  return (
+    <Picker
+      label="Model"
+      sheetTitle="Model"
+      align="end"
+      open={view !== null}
+      onOpenChange={(open) => {
+        if (open) live.act({ kind: "model", act: { kind: "open" } });
+        else close();
+      }}
+      trigger={
+        <button
+          type="button"
+          className="pill"
+          data-pill="open"
+          aria-disabled={off !== null}
+          title={off ?? undefined}
+          aria-label={pill.spoken}
+        >
+          {pill.provider === null ? null : <ProviderMark cli={pill.cli} />}
+          <span>{pill.label}</span>
+          <ChevronDown aria-hidden />
+        </button>
+      }
+    >
+      {view ? (
+        <>
+          <ModelList
+            view={view}
+            onAct={(step) => live.act({ kind: "model", act: { kind: "step", step } })}
+            onDone={close}
+          />
+          <ModelsFooter
+            footer={view.footer}
+            onLook={() =>
+              live.act({ kind: "model", act: { kind: "step", step: { kind: "look_for_new" } } })
+            }
+          />
+        </>
+      ) : null}
+    </Picker>
   );
 }
 

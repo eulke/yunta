@@ -26,7 +26,7 @@ mod tests;
 
 use std::ops::Range;
 
-use ratatui::layout::Rect;
+use ratatui::layout::{Position as Cell, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
@@ -37,9 +37,12 @@ use yunta_render::run_window::{Header, Standing, RESUME_FROM_CHECKPOINT};
 use self::evidence::Around;
 use self::pen::{Pen, RowInk};
 use self::writing_box::{line_tone, Desk};
+use super::model_picker::{self, Extras};
+use super::popup::paint_with_keys;
 use super::rail::rail_around_now;
 use super::{cell_at, error_line, render_key_bar};
 use crate::geometry::display_width;
+use crate::state::model_picker::as_open;
 use crate::state::run::evidence::Sheet;
 use crate::state::run::keys::Key;
 use crate::state::run::laid::{Laid, Pane, Position, Roll, Row, Stop};
@@ -95,6 +98,7 @@ pub(crate) fn render_run(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, th
         frame,
         theme,
         screen: &mut screen,
+        pill: None,
     }
     .paint(area, app);
     app.run_screens.put_back(screen);
@@ -104,6 +108,8 @@ struct Window<'a, 'b> {
     frame: &'a mut Frame<'b>,
     theme: &'a TuiTheme,
     screen: &'a mut RunScreen,
+    /// Where the pill that says a model was painted, which its picker opens beside.
+    pill: Option<Cell>,
 }
 
 /// The rows at the top of the run's column.
@@ -224,6 +230,7 @@ impl Window<'_, '_> {
         if self.screen.picking.is_some() {
             self.list(body);
         }
+        self.models(area, app);
     }
 
     /// Paints `row` in `area`, a cell in from its start. That first cell has the sign of what the
@@ -239,6 +246,8 @@ impl Window<'_, '_> {
         }
         self.frame
             .render_widget(Paragraph::new(row.line.clone()), words);
+        let pill = row.spots.iter().find(|spot| spot.stop == Stop::Model);
+        self.pill = (pill.map(|pill| cell_at(words, pill.column, 0))).or(self.pill);
         let on = self.cursor();
         let spot = on.and_then(|on| row.spots.iter().find(|spot| spot.stop == on));
         let is_on = spot.is_some();
@@ -402,6 +411,39 @@ impl Window<'_, '_> {
             hints.push((&hint.0, &hint.1));
         }
         render_key_bar(self.frame, area, "", &hints, theme);
+    }
+
+    /// The open picker of models, beside the pill that opened it, with its keys in the last row
+    /// of `area`.
+    fn models(&mut self, area: Rect, app: &TuiApp) {
+        let (Some(pill), Some(models)) = (self.pill, self.screen.models()) else {
+            return;
+        };
+        let (keys, open) = (&self.screen.model_keys, as_open(&models));
+        let mut hints = model_picker::keys(keys, &open, self.theme);
+        if !keys.writes(&open) {
+            // The way back stays named where not all of them fit. The search says its own key.
+            let search = hints.iter().position(|(key, _)| *key == "/");
+            let search = search.map(|at| hints.remove(at));
+            hints.push(("Esc", "close"));
+            hints.extend(search);
+            hints.push(("r", "look for new"));
+        }
+        let extras = Extras {
+            title: "Model".to_string(),
+            ..Extras::default()
+        };
+        let width = model_picker::model_cells(usize::from(area.width));
+        let popup = model_picker::popup(keys, &open, &models.footer, extras, width, self.theme);
+        paint_with_keys(
+            self.frame,
+            app,
+            popup,
+            pill,
+            area,
+            ("MODEL", &hints),
+            self.theme,
+        );
     }
 
     /// The list a person picks from, over the box that opened it.

@@ -1,10 +1,12 @@
 //! What the script every screen runs leaves out: the words of each pill at its limits, of each
 //! notice and of the pickers, a run that follows another, the recent runs, and answers that
-//! arrive out of step. The project, models and workflows are the script's, changed where a test says so.
+//! arrive out of step. The project, lists, runners and workflows are the script's, changed where a
+//! test says so.
 
 use yunta_domain::config::LoadsPolicy;
 use yunta_domain::event::RunFollows;
 use yunta_protocol::views::{LaunchIssueView, RouteStopKind, RunTargetView};
+use yunta_testkit::model_picker::CaseLists;
 use yunta_testkit::new_run::{NewRunScript, ScriptWorkflow, Verdict};
 
 use super::*;
@@ -26,13 +28,17 @@ impl Screen {
 
     /// On the script's `workflow` with `change` made to it.
     fn changed(workflow: &str, change: impl FnOnce(&mut ScriptWorkflow)) -> Self {
+        Self::with(workflow, |script| {
+            let mut workflows = script.workflows.iter_mut();
+            let offered = workflows.find(|offered| offered.listed.name == workflow);
+            change(offered.expect("the script has the workflow"));
+        })
+    }
+
+    /// On `workflow` with `change` made to the script.
+    fn with(workflow: &str, change: impl FnOnce(&mut NewRunScript)) -> Self {
         let mut script = script();
-        let mut workflows = script.workflows.iter_mut();
-        change(
-            workflows
-                .find(|offered| offered.listed.name == workflow)
-                .expect("the script has the workflow"),
-        );
+        change(&mut script);
         let target = Target {
             project: Some(script.project.name.clone()),
             workspace: None,
@@ -65,15 +71,22 @@ impl Screen {
     }
 
     fn react(&mut self, reaction: Reaction) {
-        match reaction.send {
-            Some(Call::Preflight { question, params }) => self.asked = Some((question, params.run)),
-            Some(Call::Start(params)) => self.start = Some(*params),
-            None => {}
-        }
         self.focus = reaction.focus.or(self.focus.take());
+        for call in reaction.send {
+            match call {
+                Call::Preflight { question, params } => self.asked = Some((question, params.run)),
+                Call::Start(params) => self.start = Some(*params),
+                Call::ListModels(params) => {
+                    let lists = (self.script).listed(&CaseLists::default(), &BTreeMap::new());
+                    let listed = self.model.models_listed(params.refresh, lists);
+                    self.react(listed);
+                }
+            }
+        }
     }
 
-    /// Answers the last question with `issues`, on a machine where `blocked` cannot launch.
+    /// Answers the last question with `issues`, on a machine where no session starts on the
+    /// providers `blocked`.
     fn report(&mut self, issues: Vec<PreflightIssue>, blocked: &[&str]) {
         self.answer(verdict(issues, blocked), |_| {});
     }
@@ -124,11 +137,62 @@ impl Screen {
         });
     }
 
-    fn pick_model(&mut self, step: Option<&str>, runner: Option<&str>) {
-        self.act(Action::PickModel {
-            step: step.map(str::to_string),
-            runner: runner.map(str::to_string),
-        });
+    fn models(&mut self, action: ModelsAction) {
+        self.act(Action::Models(action));
+    }
+
+    /// Opens the model picker on the row that reads `row`, or on the only one there is.
+    fn open_row(&mut self, row: Option<&str>) {
+        self.models(ModelsAction::Open);
+        if let Some(row) = row {
+            let steps = self.step_models();
+            let mut rows = steps.all.iter().chain(&steps.rows);
+            let found = rows.find(|each| each.label == row).expect("the row");
+            self.models(ModelsAction::Enter(found.sessions.clone()));
+        }
+    }
+
+    /// Picks the model that reads `model` for `row`, and closes the picker.
+    fn pick_model(&mut self, row: Option<&str>, model: &str) {
+        self.open_row(row);
+        let models = self.row_models().models;
+        let mut rows = models.sections.iter().flat_map(|section| section.shown());
+        let found = rows.find(|each| each.label == model).expect("the model");
+        self.models(ModelsAction::Picker(PickerAction::Pick(
+            found.picks.clone(),
+        )));
+        self.models(ModelsAction::Close);
+    }
+
+    fn step_models(&self) -> StepModels {
+        match self.model.model_picker(self.script.now) {
+            Some(ModelPicker::Steps(steps)) => *steps,
+            other => panic!("the picker lists the steps: {other:?}"),
+        }
+    }
+
+    fn row_models(&self) -> RowModels {
+        match self.model.model_picker(self.script.now) {
+            Some(ModelPicker::Models(row)) => *row,
+            other => panic!("the picker lists models: {other:?}"),
+        }
+    }
+
+    /// What the last question picks, as `step runner: model effort`.
+    fn picks(&self) -> Vec<String> {
+        let read = |pick: &ModelPick| {
+            let step = pick.step.as_ref().map(|step| format!("{step} "));
+            let runner = pick.runner.as_ref().map(|runner| format!("{runner}"));
+            let effort = pick.effort.as_ref().map(|effort| format!(" {effort}"));
+            format!(
+                "{}{}: {}{}",
+                step.unwrap_or_default(),
+                runner.unwrap_or_default(),
+                pick.model,
+                effort.unwrap_or_default()
+            )
+        };
+        self.asked().models.iter().map(read).collect()
     }
 
     fn decide(&mut self, gate: &str, answer: Option<&str>) {
@@ -157,31 +221,18 @@ impl Screen {
         (says.collect(), ways_out.collect())
     }
 
-    /// The step rows of the model picker, as `step: models` and what is picked or why not.
-    fn step_rows(&self) -> Vec<(String, String)> {
-        let Some(ModelPicker::Steps { steps, .. }) = self.model.model_picker() else {
-            panic!("the picker lists the steps");
+    /// The rows of the model picker, as their steps, what they run with and why they cannot start.
+    fn step_rows(&mut self) -> Vec<(String, String)> {
+        self.models(ModelsAction::Open);
+        let read = |row: StepRow| {
+            let changed = if row.changed { ", changed" } else { "" };
+            let stop = row.stop.map(|stop| format!(": {stop}"));
+            let words = format!("{}{changed}{}", row.reads, stop.unwrap_or_default());
+            (row.label, words)
         };
-        let read = |models: Models| match models {
-            Models::Open {
-                rows,
-                changed,
-                words,
-            } => {
-                let picked = rows.into_iter().find(|row| row.picked);
-                let mut read = picked.expect("a row is picked").label;
-                if changed {
-                    read.push_str(", changed");
-                }
-                if !words.is_empty() {
-                    read.push_str(&format!(": {words}"));
-                }
-                read
-            }
-            Models::Locked { label, words } => format!("{label}: {words}"),
-        };
-        let rows = steps.into_iter().map(|at| (at.step, read(at.models)));
-        rows.collect()
+        let rows = self.step_models().rows.into_iter().map(read).collect();
+        self.models(ModelsAction::Close);
+        rows
     }
 }
 
@@ -190,13 +241,13 @@ fn script() -> NewRunScript {
 }
 
 fn verdict(issues: Vec<PreflightIssue>, blocked: &[&str]) -> Verdict {
-    let not_found = |runner: &&str| {
+    let not_found = |provider: &&str| {
         let issue = LaunchIssueView {
             code: "provider_binary_not_found".into(),
             message: "its program is not on `PATH`".into(),
             fix: "install it".into(),
         };
-        (runner.to_string(), [(LoadsPolicy::Run, issue)].into())
+        (provider.to_string(), [(LoadsPolicy::Run, issue)].into())
     };
     Verdict {
         issues,
@@ -261,20 +312,25 @@ fn correction() -> Screen {
 
 // The pills.
 
-/// The setup of a new project names no model, so a runner is told from another by its effort.
+/// A provider that has not said which version a rule stands for leaves the words of the rule.
 #[test]
-fn a_model_reads_without_the_parts_its_runner_does_not_name() {
-    for (model, effort, label) in [
-        (Some("opus"), Some("high"), "opus · high"),
-        (Some("opus"), None, "opus"),
-        (None, Some("high"), "Claude Code default · high"),
-        (None, None, "Claude Code default"),
+fn a_model_whose_version_nobody_knows_reads_as_its_rule() {
+    for (rule, effort, label) in [
+        ("Latest Opus", Some("high"), "Latest Opus · High"),
+        ("Latest Opus", None, "Latest Opus"),
+        (
+            "Claude Code default",
+            Some("xhigh"),
+            "Claude Code default · Extra high",
+        ),
+        ("Claude Code default", None, "Claude Code default"),
     ] {
         let mut screen = Screen::on("tidy");
-        let mut models = screen.script.models.iter_mut();
-        let reviewer = models.find(|model| model.name == "reviewer");
+        let mut runners = screen.script.runners.iter_mut();
+        let reviewer = runners.find(|runner| runner.name.as_str() == "reviewer");
         let reviewer = reviewer.expect("the script has a reviewer");
-        reviewer.model = model.map(str::to_string);
+        reviewer.rule = rule.into();
+        reviewer.model = None;
         reviewer.effort = effort.map(str::to_string);
         screen.report(vec![], &[]);
         assert_eq!(
@@ -284,38 +340,46 @@ fn a_model_reads_without_the_parts_its_runner_does_not_name() {
     }
 }
 
+/// A review changes nothing in the project, so its steps do not make its model the main one, nor
+/// do they when they are more than the others.
 #[test]
-fn the_model_pill_counts_the_steps_whose_model_changed() {
+fn the_model_pill_names_the_model_of_most_steps_with_one_session() {
     let mut screen = Screen::changed("acme/build", |workflow| {
+        let review = workflow.steps[2].clone();
         let implement = workflow.steps[1].clone();
-        workflow.steps.push(ExecutionStep {
-            path: "document".into(),
-            ..implement
-        });
+        let step = |path: &str, like: &ExecutionStep| ExecutionStep {
+            path: path.parse().expect("a path"),
+            ..like.clone()
+        };
+        workflow.steps.extend([
+            step("review-again", &review),
+            step("review-more", &review),
+            step("document", &implement),
+        ]);
     });
     screen.report(vec![], &[]);
-    let pill = |label| state(label, PillState::Changed);
+    let label = "GPT 6.2 Sol and 2 more";
     assert_eq!(
         screen.pill(PillKind::Model),
-        state("Default models", PillState::Default)
+        state(label, PillState::Default)
     );
-    screen.pick_model(Some("plan"), Some("reviewer-alt"));
-    assert_eq!(screen.pill(PillKind::Model), pill("1 model changed"));
-    screen.pick_model(Some("implement"), Some("reviewer-alt"));
-    assert_eq!(screen.pill(PillKind::Model), pill("2 models changed"));
-    screen.pick_model(Some("document"), Some("reviewer-alt"));
-    assert_eq!(screen.pill(PillKind::Model), pill("gemini-4-neon"));
+    screen.pick_model(Some("implement, document"), "Gemini 4 Neon");
+    let label = "Gemini 4 Neon and 2 more";
+    assert_eq!(
+        screen.pill(PillKind::Model),
+        state(label, PillState::Changed)
+    );
 }
 
 #[test]
-fn a_workflow_with_no_step_to_pick_for_has_no_model_pill_and_no_picker() {
-    let mut screen = Screen::changed("tidy", |workflow| {
-        workflow.steps[0].locked = Some("This step keeps its own.".into());
-    });
+fn a_run_with_no_agent_has_no_model_pill_and_no_picker() {
+    let mut screen = Screen::on("tidy");
     assert_eq!(screen.pill(PillKind::Model), None, "no report says yet");
+    screen.act(Action::PickWorkflow("check".into()));
     screen.report(vec![], &[]);
     assert_eq!(screen.pill(PillKind::Model), None);
-    assert_eq!(screen.model.model_picker(), None);
+    screen.models(ModelsAction::Open);
+    assert_eq!(screen.model.model_picker(screen.script.now), None);
 }
 
 #[test]
@@ -528,7 +592,7 @@ fn a_provider_that_did_not_run_says_why_in_the_engines_words() {
         issue: "provider_not_signed_in".into(),
         binary: None,
     });
-    screen.report(vec![signed_out], &["reviewer"]);
+    screen.report(vec![signed_out], &["claude"]);
     let (says, ways_out) = screen.notice();
     assert_eq!(
         says,
@@ -537,7 +601,7 @@ fn a_provider_that_did_not_run_says_why_in_the_engines_words() {
             "This is wrong. Do that."
         )]
     );
-    assert_eq!(ways_out, ["Use gpt-6.2-sol · medium", "Check again"]);
+    assert_eq!(ways_out, ["Use GPT 6.2 Sol", "Check again"]);
 }
 
 /// A gateway that does not answer stops the models behind it alone, as a program that is not
@@ -545,24 +609,26 @@ fn a_provider_that_did_not_run_says_why_in_the_engines_words() {
 #[test]
 fn a_gateway_that_does_not_answer_offers_another_model_and_to_check_again() {
     let mut screen = Screen::on("tidy");
-    screen.report(vec![no_gateway()], &["reviewer"]);
+    screen.report(vec![no_gateway()], &["claude"]);
     let (says, ways_out) = screen.notice();
     assert_eq!(says, [pair("This is wrong.", "Do that.")]);
-    assert_eq!(ways_out, ["Use gpt-6.2-sol · medium", "Check again"]);
+    assert_eq!(ways_out, ["Use GPT 6.2 Sol", "Check again"]);
 }
 
+/// Nothing is offered that a pick would not settle: no provider launches, or what stops a step is
+/// a fallback of its runner.
 #[test]
-fn no_other_model_is_offered_when_none_launches_or_a_locked_step_is_stopped() {
+fn no_other_model_is_offered_when_none_starts_the_run() {
     let alone = pair(
         "Claude Code is not available here.",
         "`claude` is not on PATH. Install it.",
     );
     let mut none_launches = Screen::on("tidy");
-    let all = ["builder", "reviewer", "reviewer-alt"];
+    let all = ["claude", "codex", "antigravity"];
     none_launches.report(vec![no_claude()], &all);
-    let mut locked = Screen::on("acme/build");
-    locked.report(vec![no_claude()], &["reviewer"]);
-    for screen in [none_launches, locked] {
+    let mut by_fallback = Screen::on("acme/build");
+    by_fallback.report(vec![no_claude()], &["claude"]);
+    for screen in [none_launches, by_fallback] {
         let (says, ways_out) = screen.notice();
         assert_eq!(says, std::slice::from_ref(&alone));
         assert_eq!(ways_out, ["Check again"]);
@@ -571,22 +637,23 @@ fn no_other_model_is_offered_when_none_launches_or_a_locked_step_is_stopped() {
     }
 }
 
+/// The first runner of the project that launches gives its model. When none does, the first
+/// provider that can gives its default, or the next one the organization allows.
 #[test]
-fn the_model_offered_is_one_the_run_already_uses_and_goes_to_the_stopped_steps_alone() {
-    let mut screen = Screen::changed("acme/build", |workflow| {
-        workflow.steps[1].runners = vec!["reviewer-alt".into()];
-        workflow.steps.pop();
-    });
-    screen.report(vec![no_claude()], &["reviewer"]);
-    let ways_out = screen.model.notice().expect("a notice shows").ways_out;
-    let [WayOut::Here(remedy @ Remedy::UseModel { runner, .. }), _] = ways_out.as_slice() else {
-        panic!("another model comes first: {ways_out:?}");
-    };
-    assert_eq!(runner, "reviewer-alt");
-    screen.act(Action::Take(remedy.clone()));
-    let picked: Vec<&str> = screen.asked().runners.keys().map(String::as_str).collect();
-    assert_eq!(picked, ["plan"]);
-    assert_eq!(screen.model.notice(), None, "the words go with the fix");
+fn the_model_offered_is_the_one_of_a_runner_else_the_first_of_a_provider() {
+    for (runners, refused, offered) in [
+        (vec!["fixer", "reviewer", "builder"], "", "Use GPT 6.2 Sol"),
+        (vec!["reviewer"], "", "Use GPT 6.3 Astra"),
+        (vec!["reviewer"], "gpt-6.3-astra", "Use GPT 6.2 Sol"),
+    ] {
+        let mut screen = Screen::with("tidy", |script| {
+            let declared = |name: &RunnerName| runners.contains(&name.as_str());
+            script.runners.retain(|runner| declared(&runner.name));
+            script.lists[1].refused = vec![refused.into()];
+        });
+        screen.report(vec![no_claude()], &["claude"]);
+        assert_eq!(screen.notice().1, [offered, "Check again"]);
+    }
 }
 
 #[test]
@@ -594,7 +661,7 @@ fn choices_the_daemon_refuses_are_cleared_at_once_and_the_options_stay() {
     let mut screen = Screen::on("tidy");
     screen.report(vec![], &[]);
     screen.write(input("scope"), "docs");
-    screen.pick_model(Some("tidy"), Some("builder"));
+    screen.pick_model(None, "GPT 6.2 Sol");
     screen.act(Action::AskAtEveryGate(true));
     let rule = "unknown_gate".to_string();
     screen.report(
@@ -606,9 +673,26 @@ fn choices_the_daemon_refuses_are_cleared_at_once_and_the_options_stay() {
     assert_eq!(ways_out, ["Clear models and decisions"]);
     screen.act(Action::Take(Remedy::ClearModelsAndDecisions));
     let asked = screen.asked();
-    assert!(asked.runners.is_empty() && !asked.ask_always);
+    assert!(asked.models.is_empty() && !asked.ask_always);
     assert_eq!(asked.inputs["scope"], "docs");
     assert_eq!(screen.model.notice(), None);
+}
+
+/// Reviewers the configuration gives one model are wrong before a person picks any. What the
+/// person writes in a field stays when the models are cleared, so it gives nothing to clear.
+#[test]
+fn nothing_is_offered_to_clear_while_a_person_chose_nothing() {
+    let mut screen = Screen::on("tidy");
+    screen.write(input("scope"), "docs");
+    let rule = "reviewers_share_model".to_string();
+    screen.report(
+        vec![issue(PreflightIssueKind::OverrideInvalid { rule })],
+        &[],
+    );
+    assert_eq!(
+        screen.notice(),
+        (vec![pair("This is wrong.", "Do that.")], vec![])
+    );
 }
 
 #[test]
@@ -623,7 +707,7 @@ fn several_issues_are_all_said_in_order_with_each_way_out_once() {
         issue: "provider_binary_not_found".into(),
         binary: Some("codex".into()),
     });
-    screen.report(vec![base, missing, codex, no_claude()], &["builder"]);
+    screen.report(vec![base, missing, codex, no_claude()], &["codex"]);
     let (says, ways_out) = screen.notice();
     let leads: Vec<&str> = says.iter().map(|(lead, _)| lead.as_str()).collect();
     assert_eq!(
@@ -634,7 +718,7 @@ fn several_issues_are_all_said_in_order_with_each_way_out_once() {
             "Claude Code is not available here."
         ]
     );
-    assert_eq!(ways_out, ["Use opus · high", "Check again"]);
+    assert_eq!(ways_out, ["Use Opus 5.6", "Check again"]);
     let ticket = &screen.model.fields()[0];
     assert_eq!(ticket.words.as_deref(), Some("Fill in ticket to start."));
 }
@@ -879,23 +963,29 @@ fn the_workflow_picker_groups_what_a_search_finds() {
             .map(|at| (at.heading, at.rows.into_iter().map(line).collect()))
             .collect()
     };
-    let [build, ship, tidy, check, release] = [
+    let [build, ship, tidy, check, release, deep, twins] = [
         "acme/build: 9 steps",
         "ship: 2 steps · 2 fields",
         "tidy: 1 step, picked",
         "check: 2 steps · no request",
         "release: 2 steps · no request",
+        "deep: 4 steps · no request",
+        "twins: 2 steps · no request",
     ]
     .map(str::to_string);
     let installed = ("Installed", vec![build]);
     let yours = ("Yours", vec![check]);
     let all = [
         installed.clone(),
-        ("This project", vec![ship.clone(), tidy, release]),
+        (
+            "This project",
+            vec![ship.clone(), tidy, release, deep.clone(), twins.clone()],
+        ),
         yours.clone(),
     ];
     assert_eq!(read(""), all);
-    assert_eq!(read(" CHANGE "), [installed, ("This project", vec![ship])]);
+    let changes = vec![ship, deep, twins];
+    assert_eq!(read(" CHANGE "), [installed, ("This project", changes)]);
     assert_eq!(read("Accept it"), [yours]);
     assert_eq!(read("nothing like it"), []);
 }
@@ -946,426 +1036,240 @@ fn a_workflow_not_offered_is_not_picked() {
 }
 
 #[test]
-fn the_models_of_the_only_step_say_which_is_its_own_and_which_cannot_launch() {
-    let mut screen = Screen::on("tidy");
-    screen.report(vec![], &["reviewer-alt"]);
-    let read = |screen: &Screen| -> Vec<(String, String, Option<&str>, bool)> {
-        let picker = screen.model.model_picker().expect("a picker");
-        assert_eq!(picker.heading(), "Model");
-        let ModelPicker::Step { step, rows } = picker else {
-            panic!("tidy has one step");
-        };
-        assert_eq!(step, "tidy");
-        let read = |row: ModelRow| {
-            let note = row.note.as_ref().map(ModelNote::words);
-            (row.label, row.detail, note, row.picked)
-        };
-        rows.into_iter().map(read).collect()
-    };
-    let row = |label: &str, detail: &str, note, picked| {
-        (label.to_string(), detail.to_string(), note, picked)
-    };
-    let rows = |builder, reviewer| {
-        [
-            row("gpt-6.2-sol · medium", "builder · Codex", None, builder),
-            row(
-                "opus · high",
-                "reviewer · Claude Code",
-                Some("Default"),
-                reviewer,
-            ),
-            row(
-                "gemini-4-neon",
-                "reviewer-alt · Antigravity",
-                Some("Not installed"),
-                false,
-            ),
-        ]
-    };
-    assert_eq!(read(&screen), rows(false, true));
-    screen.pick_model(Some("tidy"), Some("reviewer-alt"));
-    assert_eq!(read(&screen), rows(false, true), "it cannot launch");
-    screen.pick_model(Some("tidy"), Some("builder"));
-    screen.report(vec![], &["reviewer-alt"]);
-    assert_eq!(read(&screen), rows(true, false));
-}
-
-#[test]
-fn a_model_that_cannot_launch_says_why_in_full() {
+fn a_step_that_cannot_start_says_why_in_a_few_words() {
     for (code, words) in [
         ("provider_binary_not_found", "Not installed"),
-        ("policy_provider_denied", "Not available"),
+        ("provider_login_missing", "Not signed in"),
+        ("policy_provider_denied", "Not allowed by your organization"),
         ("fallback_cannot_launch", "Fallback not available"),
+        ("person_loads_from_remote", "Its program is not on `PATH`."),
     ] {
-        let mut screen = Screen::on("tidy");
-        let mut verdict = verdict(vec![], &["builder"]);
+        let mut screen = Screen::on("acme/build");
+        let mut verdict = verdict(vec![], &["codex"]);
         let stops = verdict.cannot_launch.values_mut();
         let mut issues = stops.flat_map(BTreeMap::values_mut);
-        issues.next().expect("one runner").code = code.into();
+        issues.next().expect("one provider").code = code.into();
         screen.answer(verdict, |_| {});
-        let Some(ModelPicker::Step { rows, .. }) = screen.model.model_picker() else {
-            panic!("tidy has one step");
-        };
-        let why = "Its program is not on `PATH`.".to_string();
-        assert_eq!(rows[0].note, Some(ModelNote::CannotLaunch { words, why }));
+        let stopped = format!("GPT 6.2 Sol · Medium: {words}");
+        assert_eq!(screen.step_rows()[1], pair("implement", &stopped));
     }
 }
 
-/// A list that opens from a control has no room for the detail of a row, and its control shows
-/// the one in force.
+/// A picked model takes the place of the runner's and leaves its fallbacks, which the daemon
+/// still has to launch.
 #[test]
-fn in_a_short_list_a_model_says_its_mark_and_what_tells_it_from_the_rest() {
-    let mut screen = Screen::on("release");
-    let mut fixer = screen.script.models[0].clone();
-    fixer.name = "fixer".into();
-    screen.script.models.push(fixer);
-    screen.report(vec![], &[]);
-    screen.pick_model(Some("publish/announce"), Some("builder"));
-    let mut verdict = verdict(vec![], &["reviewer-alt"]);
-    verdict.ran_out = [("reviewer".to_string(), "Claude Code ran out".to_string())].into();
-    screen.answer(verdict, |_| {});
-    let Some(ModelPicker::Steps { all, steps, .. }) = screen.model.model_picker() else {
-        panic!("release has several steps");
-    };
-    let names = |rows: &[ModelRow]| -> Vec<String> {
-        rows.iter().map(|row| row.name_among(rows)).collect()
-    };
-    let in_step = |step: &StepModels| match &step.models {
-        Models::Open { rows, .. } => names(rows),
-        Models::Locked { .. } => panic!("no step of release is locked"),
-    };
-    let marked = "opus · high · Quota warning";
-    let missing = "gemini-4-neon · Not installed";
-    let missing_in_one = "gemini-4-neon · Not in every step";
-    let (builder, fixer) = (
-        "gpt-6.2-sol · medium · builder",
-        "gpt-6.2-sol · medium · fixer",
-    );
-    assert_eq!(
-        steps.iter().map(in_step).collect::<Vec<_>>(),
-        [
-            [builder, "opus · high", missing, fixer],
-            ["gpt-6.2-sol · medium", marked, "gemini-4-neon", fixer],
-        ]
-    );
-    assert_eq!(
-        names(&all),
-        ["Workflow default", builder, marked, missing_in_one, fixer]
-    );
-    let under = "gpt-6.2-sol · medium, changed: builder · Codex";
-    assert_eq!(screen.step_rows()[1], pair("publish/announce", under));
-}
-
-/// A fallback names a runner, or a provider for its own default model.
-#[test]
-fn a_model_says_what_takes_over_when_its_provider_refuses_the_account() {
-    let mut screen = Screen::on("tidy");
-    for (fallback, detail) in [
-        (vec![], "builder · Codex"),
-        (
-            vec!["reviewer"],
-            "builder · Codex. Falls back to opus · high",
-        ),
-        (
-            vec!["reviewer", "claude"],
-            "builder · Codex. Falls back to opus · high, then claude",
-        ),
-    ] {
-        screen.script.models[0].fallback = fallback.into_iter().map(str::to_string).collect();
-        screen.report(vec![], &[]);
-        let Some(ModelPicker::Step { rows, .. }) = screen.model.model_picker() else {
-            panic!("tidy has one step");
-        };
-        assert_eq!(rows[0].detail, detail);
-    }
-}
-
-#[test]
-fn a_model_whose_provider_refused_lately_says_so_and_can_be_picked() {
-    let mut screen = Screen::on("tidy");
-    let refused = |runner: &str| (runner.to_string(), format!("{runner} ran out"));
-    let mut verdict = verdict(vec![], &["reviewer-alt"]);
-    verdict.ran_out = ["builder", "reviewer", "reviewer-alt"].map(refused).into();
-    screen.answer(verdict, |_| {});
-    let Some(ModelPicker::Step { rows, .. }) = screen.model.model_picker() else {
-        panic!("tidy has one step");
-    };
-    let notes: Vec<_> = rows.iter().filter_map(|row| row.note.as_ref()).collect();
-    let [ModelNote::RanOut { why }, ModelNote::RanOut { .. }, cannot] = notes.as_slice() else {
-        panic!("one that cannot launch says that first: {notes:?}");
-    };
-    assert_eq!(why, "builder ran out");
-    assert_eq!(notes[0].words(), "Quota warning");
-    assert_eq!(cannot.words(), "Not installed");
-    assert_eq!(screen.model.warnings(), ["reviewer ran out"]);
-    screen.pick_model(Some("tidy"), Some("builder"));
-    assert_eq!(
-        screen.pill(PillKind::Model),
-        state("gpt-6.2-sol · medium", PillState::Changed)
-    );
-    assert_eq!(screen.model.warnings(), ["builder ran out"]);
-}
-
-/// The control of a step has room for its model alone. Nothing takes over from a model that
-/// cannot launch, because its start is refused.
-#[test]
-fn under_a_step_stands_what_a_person_should_know_of_its_model() {
-    let mut screen = Screen::on("release");
-    let after = "Falls back to opus · high, then gpt-6.2-sol · medium";
-    screen.report(vec![], &[]);
-    screen.pick_model(Some("notes"), Some("reviewer-alt"));
-    for (verdict, words) in [
-        (Verdict::default(), format!(": {after}")),
-        (
-            Verdict {
-                ran_out: [("reviewer-alt".to_string(), "It ran out".to_string())].into(),
-                ..Verdict::default()
-            },
-            format!(": Quota warning. {after}"),
-        ),
-        (
-            verdict(vec![], &["reviewer-alt"]),
-            ": Not installed".to_string(),
-        ),
-    ] {
-        screen.answer(verdict, |_| {});
-        let words = format!("gemini-4-neon, changed{words}");
-        assert_eq!(screen.step_rows()[0], pair("notes", &words));
-    }
-}
-
-/// Each step names the runner it lacks, and a model picked there starts the run. A step locked on
-/// one takes no pick, so nothing here starts that run.
-#[test]
-fn a_step_names_the_runner_nobody_declared_and_takes_a_model_in_its_place() {
-    let lacks = |runner: &str| Verdict {
-        issues: vec![issue(PreflightIssueKind::MissingRunners {
-            runners: vec![runner.into()],
-        })],
-        not_declared: vec![runner.into()],
-        ..Verdict::default()
-    };
-    let mut screen = Screen::on("release");
-    screen.answer(lacks("reviewer"), |_| {});
-    let lacking = "reviewer: Not declared";
-    let each = [pair("notes", lacking), pair("publish/announce", lacking)];
-    assert_eq!(screen.step_rows(), each);
-    screen.pick_model(Some("notes"), Some("reviewer"));
-    assert_eq!(screen.step_rows(), each, "it cannot be picked");
-    let Some(ModelPicker::Steps { steps, .. }) = screen.model.model_picker() else {
-        panic!("release has several steps");
-    };
-    let Models::Open { rows, .. } = &steps[0].models else {
-        panic!("a person picks the model of notes");
-    };
-    let words = "Not declared";
-    let why = "The configuration declares no runner `reviewer`.".to_string();
-    assert_eq!(rows[0].note, Some(ModelNote::CannotLaunch { words, why }));
-    screen.pick_model(Some("notes"), Some("builder"));
-    let picked = pair("notes", "gpt-6.2-sol · medium, changed");
-    assert_eq!(screen.step_rows()[0], picked);
-
-    let mut screen = Screen::on("acme/build");
-    screen.answer(lacks("reviewer-alt"), |_| {});
-    let design = "opus · high and reviewer-alt, by design of this step.";
-    let locked = format!("2 reviewers: {design} reviewer-alt: Not declared");
-    assert_eq!(screen.step_rows()[2], pair("review", &locked));
-    assert_eq!(screen.model.notice().expect("a notice").ways_out, []);
-}
-
-#[test]
-fn what_a_provider_refused_is_said_once_however_many_steps_use_it() {
-    let mut screen = Screen::on("acme/build");
-    let refused = |runner: &str| (runner.to_string(), "Claude Code ran out".to_string());
-    let verdict = Verdict {
-        ran_out: ["reviewer", "reviewer-alt"].map(refused).into(),
-        ..Verdict::default()
-    };
-    screen.answer(verdict, |_| {});
-    assert_eq!(screen.model.warnings(), ["Claude Code ran out"]);
-}
-
-/// Whether a model launches depends on whose settings the step loads. For all steps at once it is
-/// on offer while one of them can have it, and says which ones it leaves as they are.
-#[test]
-fn each_step_marks_the_models_that_cannot_launch_in_it() {
-    let mut screen = Screen::on("release");
-    let mut verdict = verdict(vec![], &["reviewer", "reviewer-alt", "builder"]);
-    for runner in ["reviewer", "reviewer-alt"] {
-        let stops = verdict.cannot_launch.get_mut(runner).expect("a verdict");
-        let issue = stops.remove(&LoadsPolicy::Run).expect("an issue");
-        stops.insert(LoadsPolicy::Person, issue.clone());
-        if runner == "reviewer-alt" {
-            stops.insert(LoadsPolicy::Run, issue);
-        }
-    }
-    screen.answer(verdict, |_| {});
-    let Some(ModelPicker::Steps { all, steps, .. }) = screen.model.model_picker() else {
-        panic!("release has several steps");
-    };
-    let blocked = |rows: &[ModelRow]| -> Vec<String> {
-        let cannot = |row: &&ModelRow| matches!(row.note, Some(ModelNote::CannotLaunch { .. }));
-        let rows = rows.iter().filter(cannot);
-        rows.filter_map(|row| row.runner.clone()).collect()
-    };
-    let in_step = |step: &StepModels| match &step.models {
-        Models::Open { rows, .. } => (step.step.clone(), blocked(rows)),
-        Models::Locked { .. } => panic!("no step of release is locked"),
-    };
-    let named = |step: &str, runners: &[&str]| {
-        let runners = runners.iter().map(ToString::to_string).collect::<Vec<_>>();
-        (step.to_string(), runners)
-    };
-    assert_eq!(
-        steps.iter().map(in_step).collect::<Vec<_>>(),
-        [
-            named("notes", &["builder", "reviewer-alt"]),
-            named("publish/announce", &["reviewer", "reviewer-alt"]),
-        ]
-    );
-    assert_eq!(blocked(&all), ["reviewer-alt"]);
-    let some = |row: &ModelRow| match &row.note {
-        Some(ModelNote::SomeSteps { why }) => Some((row.label.clone(), why.clone())),
-        _ => None,
-    };
-    let keeps = |step: &str| format!("Its program is not on `PATH`. `{step}` keeps its model.");
-    assert_eq!(
-        all.iter().filter_map(some).collect::<Vec<_>>(),
-        [
-            pair("gpt-6.2-sol · medium", &keeps("notes")),
-            pair("opus · high", &keeps("publish/announce")),
-        ]
-    );
-    screen.pick_model(None, Some("builder"));
+fn a_model_picked_for_a_step_does_not_settle_its_fallback() {
+    let mut screen = Screen::on("deep");
+    let no_codex = verdict(vec![], &["codex"]);
+    screen.answer(no_codex.clone(), |_| {});
+    screen.pick_model(Some("plan, implement"), "Sonnet 5.6");
+    screen.pick_model(Some("fix"), "Sonnet 5.6");
+    screen.answer(no_codex, |_| {});
     let rows = screen.step_rows();
-    let models = rows.iter().map(|(_, models)| models.as_str());
-    assert_eq!(
-        models.collect::<Vec<_>>(),
-        ["opus · high", "gpt-6.2-sol · medium, changed"]
-    );
+    let sonnet = "Sonnet 5.6 · Medium, changed";
+    assert_eq!(rows[0], pair("plan, implement", sonnet));
+    let stopped = format!("{sonnet}: Fallback not available");
+    assert_eq!(rows[1], pair("fix", &stopped));
 }
 
+/// A runner can be the first reviewer of one step and the second of another.
 #[test]
-fn a_model_for_all_steps_counts_the_ones_it_leaves_as_they_are() {
-    let mut screen = Screen::changed("release", |workflow| {
-        let notes = workflow.steps[0].clone();
-        workflow.steps.push(ExecutionStep {
-            path: "index".into(),
-            ..notes
-        });
+fn a_row_says_which_reviewer_it_is_in_each_step() {
+    let mut screen = Screen::changed("acme/build", |workflow| {
+        let mut again = workflow.steps[2].clone();
+        again.path = "review-again".parse().expect("a path");
+        again.seats.reverse();
+        workflow.steps.push(again);
     });
-    screen.report(vec![], &["builder"]);
-    let Some(ModelPicker::Steps { all, .. }) = screen.model.model_picker() else {
-        panic!("release has several steps");
-    };
-    let why = "Its program is not on `PATH`. 2 steps keep their models.";
-    assert_eq!(all[1].note.as_ref().and_then(ModelNote::why), Some(why));
+    screen.report(vec![], &[]);
+    let rows = screen.step_rows();
+    let labels: Vec<&str> = rows.iter().map(|(label, _)| label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "plan, review, review-again (second reviewer)",
+            "implement",
+            "review (second reviewer), review-again",
+        ]
+    );
 }
 
 #[test]
-fn the_models_of_several_steps_read_together_and_by_step() {
-    let mut screen = Screen::on("acme/build");
+fn reviewers_that_must_differ_in_provider_say_so() {
+    let mut screen = Screen::changed("deep", |workflow| {
+        workflow.steps[3].distinct = Some(Distinct::Provider);
+        let mut again = workflow.steps[3].clone();
+        again.path = "audit-again".parse().expect("a path");
+        workflow.steps.push(again);
+    });
     screen.report(vec![], &[]);
-    let all = |screen: &Screen| -> (Option<String>, bool) {
-        let picker = screen.model.model_picker().expect("a picker");
-        assert_eq!(picker.heading(), "Models");
-        let ModelPicker::Steps { all, by_step, .. } = picker else {
-            panic!("acme/build has several steps");
-        };
-        assert_eq!(all.len(), 4, "the workflow's own and three models");
-        let mut picked = all.into_iter().filter(|row| row.picked);
-        (picked.next().map(|row| row.label), by_step)
-    };
-    let review = (
-        "review".to_string(),
-        "2 reviewers: opus · high and gemini-4-neon, by design of this step. \
-         gemini-4-neon: Falls back to opus · high, then gpt-6.2-sol · medium"
-            .to_string(),
+    screen.models(ModelsAction::Open);
+    assert_eq!(
+        screen.step_models().keep.as_deref(),
+        Some(
+            "audit and audit-again keep their own models: their reviewers must not share a provider."
+        )
     );
-    assert_eq!(all(&screen), (Some("Workflow default".into()), false));
+    screen.open_row(Some("audit, audit-again, second reviewer"));
+    let sections = screen.row_models().models.sections;
+    let claude = sections[0].rows.iter();
+    let reasons: Vec<_> = claude.filter_map(|row| row.forbidden.as_deref()).collect();
+    let uses = "reviewer runs on Claude Code, and this step asks for different providers";
+    assert_eq!(reasons, [uses; 3]);
+    assert!(sections[1].rows.iter().all(|row| row.forbidden.is_none()));
+}
+
+/// A model for all steps reaches the work of a runner that also reviews beside others that must
+/// differ, so that review has a row of its own. A pick for the rest leaves it as it was.
+#[test]
+fn a_runner_that_works_and_reviews_has_a_row_for_the_review() {
+    let mut screen = Screen::changed("deep", |workflow| {
+        workflow.steps[3].seats[0].runner = "builder".parse().expect("a runner");
+        workflow.steps[3].seats[0].role = "builder".parse().expect("a role");
+    });
+    screen.report(vec![], &[]);
+    screen.pick_model(Some("All steps"), "Sonnet 5.6");
+    let sonnet = "Sonnet 5.6 · Medium, changed";
     assert_eq!(
         screen.step_rows(),
         [
-            pair("plan", "opus · high"),
-            pair("implement", "gpt-6.2-sol · medium"),
-            review.clone()
+            pair("plan, implement", sonnet),
+            pair("audit", "GPT 6.2 Sol · Medium"),
+            pair("fix", sonnet),
+            pair("audit, second reviewer", "Antigravity default"),
         ]
     );
-    screen.pick_model(Some("plan"), Some("reviewer-alt"));
-    assert_eq!(all(&screen), (None, true));
+    assert_eq!(screen.picks(), [": claude-sonnet-5-6"]);
+
+    screen.pick_model(Some("fix"), "Haiku 5.5");
+    let apart = [
+        "plan builder: claude-sonnet-5-6",
+        "implement builder: claude-sonnet-5-6",
+        "fixer: claude-haiku-5-5",
+    ];
+    assert_eq!(screen.picks(), apart);
+    screen.pick_model(Some("audit"), "Opus 5.6");
     assert_eq!(
-        screen.step_rows()[0],
-        pair(
-            "plan",
-            "gemini-4-neon, changed: Falls back to opus · high, then gpt-6.2-sol · medium"
-        )
+        screen.picks(),
+        [
+            "builder: claude-sonnet-5-6",
+            "fixer: claude-haiku-5-5",
+            "audit builder: claude-opus-5-6",
+        ]
     );
-    screen.pick_model(None, Some("reviewer-alt"));
-    assert_eq!(all(&screen), (Some("gemini-4-neon".into()), false));
-    screen.pick_model(Some("review"), Some("builder"));
-    assert_eq!(screen.step_rows()[2], review, "a locked step keeps its own");
 }
 
-/// A locked step has no list to open, so what a list would say of its models stands under it.
+/// What a person set for a workflow goes out with the first question about it, before a report
+/// says which steps it has.
 #[test]
-fn a_locked_step_says_what_a_person_should_know_of_each_of_its_models() {
+fn the_models_of_a_workflow_come_back_with_it() {
     let mut screen = Screen::on("acme/build");
-    let refused = |runner: &str| (runner.to_string(), "It ran out".to_string());
-    let after = "Falls back to opus · high, then gpt-6.2-sol · medium";
-    for (verdict, says) in [
-        (
-            Verdict {
-                ran_out: ["reviewer", "reviewer-alt"].map(refused).into(),
-                ..Verdict::default()
-            },
-            format!("opus · high: Quota warning. gemini-4-neon: Quota warning. {after}"),
-        ),
-        (
-            verdict(vec![], &["reviewer-alt"]),
-            "gemini-4-neon: Not installed".to_string(),
-        ),
-    ] {
-        screen.answer(verdict, |_| {});
-        let design = "2 reviewers: opus · high and gemini-4-neon, by design of this step.";
-        assert_eq!(
-            screen.step_rows()[2],
-            pair("review", &format!("{design} {says}"))
-        );
-    }
-}
-
-/// Two runners of one model read the same, so each says its name.
-#[test]
-fn a_locked_step_tells_two_runners_of_one_model_apart() {
-    let mut screen = Screen::on("acme/build");
-    let [_, reviewer, alt] = screen.script.models.as_mut_slice() else {
-        panic!("the script has three models");
-    };
-    (alt.model, alt.effort) = (reviewer.model.clone(), reviewer.effort.clone());
     screen.report(vec![], &[]);
-    let (one, other) = ("opus · high · reviewer", "opus · high · reviewer-alt");
-    let after = "Falls back to opus · high, then gpt-6.2-sol · medium";
-    let words = format!("2 reviewers: {one} and {other}, by design of this step. {other}: {after}");
-    assert_eq!(screen.step_rows()[2], pair("review", &words));
+    screen.pick_model(Some("plan, review"), "Sonnet 5.6");
+    let picked = ["reviewer: claude-sonnet-5-6"];
+    assert_eq!(screen.picks(), picked);
+    screen.act(Action::PickWorkflow("tidy".into()));
+    assert!(screen.picks().is_empty(), "tidy has none of its own");
+    screen.act(Action::PickWorkflow("acme/build".into()));
+    assert_eq!(screen.picks(), picked);
 }
 
+/// Each session is named by itself where a pick for the runner would reach the reviewer in
+/// another row.
 #[test]
-fn a_locked_step_with_one_model_says_its_own_reason() {
-    for (runner, words) in [
-        ("reviewer", "opus · high: This step keeps its own model."),
+fn a_pick_leaves_the_second_reviewer_of_a_step_apart_as_it_was() {
+    let mut screen = Screen::changed("twins", |workflow| {
+        let mut tidy = workflow.steps[0].clone();
+        tidy.path = "tidy".parse().expect("a path");
+        tidy.seats[0].runner = "reviewer".parse().expect("a runner");
+        tidy.seats[0].role = "reviewer".parse().expect("a role");
+        workflow.steps.push(tidy);
+    });
+    screen.report(vec![], &[]);
+    screen.pick_model(Some("review, tidy"), "Sonnet 5.6");
+    assert_eq!(
+        screen.picks(),
+        [
+            "review review-1: claude-sonnet-5-6",
+            "tidy reviewer: claude-sonnet-5-6"
+        ]
+    );
+    screen.pick_model(Some("review, second reviewer"), "Haiku 5.5");
+    assert_eq!(
+        screen.picks(),
+        [
+            "reviewer: claude-sonnet-5-6",
+            "review review-2: claude-haiku-5-5"
+        ]
+    );
+}
+
+/// The provider that takes over is the first fallback on another account that has quota.
+#[test]
+fn a_spent_quota_names_the_fallback_that_still_has_some() {
+    let mut screen = Screen::on("tidy");
+    let fallback = |names: &[&str]| -> Vec<RunnerName> {
+        let names = names.iter().map(|name| name.parse().expect("a runner"));
+        names.collect()
+    };
+    let after = |next: &str| {
+        let ran_out = "Claude Code ran out of quota just now. If it still has none,";
+        format!("{ran_out} {next}.")
+    };
+    let stops = "the run stops and asks you";
+    for (names, spent, next) in [
+        (vec![], vec!["claude"], stops),
+        (vec!["fixer"], vec!["claude"], stops),
         (
-            "reviewer-alt",
-            "gemini-4-neon: This step keeps its own model. Falls back to opus · high, \
-             then gpt-6.2-sol · medium",
+            vec!["fixer", "builder"],
+            vec!["claude"],
+            "tidy goes on with GPT 6.2 Sol",
+        ),
+        (vec!["builder"], vec!["claude", "codex"], stops),
+        (
+            vec!["builder", "reviewer-alt"],
+            vec!["claude", "codex"],
+            "tidy goes on with Antigravity default",
         ),
     ] {
-        let mut screen = Screen::changed("acme/build", |workflow| {
-            workflow.steps[2].runners = vec![runner.into()];
-            workflow.steps[2].locked = Some("This step keeps its own model.".into());
-        });
-        screen.report(vec![], &[]);
-        assert_eq!(screen.step_rows()[2], pair("review", words));
+        screen.script.runners[1].fallback = fallback(&names);
+        let ran_out_ms_ago = spent.iter().map(|id| (id.to_string(), 0)).collect();
+        let verdict = Verdict {
+            ran_out_ms_ago,
+            ..Verdict::default()
+        };
+        screen.answer(verdict, |_| {});
+        assert_eq!(screen.model.warnings(screen.script.now), [after(next)]);
     }
+}
+
+/// Coming back asks again, and until then the picker works with what the report says.
+#[test]
+fn a_question_about_the_models_that_fails_leaves_the_picker_as_it_was() {
+    let script = script();
+    let target = Target {
+        project: Some(script.project.name.clone()),
+        workspace: None,
+    };
+    let mut model = NewRun::new(target);
+    let lists = |reaction: Reaction| -> Vec<ModelRefresh> {
+        let calls = reaction.send.into_iter();
+        let asked = calls.filter_map(|call| match call {
+            Call::ListModels(params) => Some(params.refresh),
+            Call::Preflight { .. } | Call::Start(_) => None,
+        });
+        asked.collect()
+    };
+    let _ = model.workflows_listed(script.summaries());
+    assert_eq!(lists(model.act(Action::Open)), [ModelRefresh::Never]);
+    model.models_unlisted(ModelRefresh::Never);
+    let _ = model.act(Action::Leave);
+    assert_eq!(lists(model.act(Action::Open)), [ModelRefresh::Never]);
+    let listed = model.models_listed(ModelRefresh::Never, script.lists.clone());
+    assert_eq!(lists(listed), [ModelRefresh::WhenOld]);
+    model.models_unlisted(ModelRefresh::WhenOld);
+    let _ = model.act(Action::Leave);
+    assert_eq!(lists(model.act(Action::Open)), [ModelRefresh::WhenOld]);
 }
 
 #[test]
@@ -2010,10 +1914,10 @@ fn workflows_that_arrive_after_the_screen_opens_ask_the_first_question() {
     let script = script();
     let mut model = NewRun::new(Target::default());
     let opened = model.act(Action::Open);
-    assert_eq!(opened.send, None);
+    assert_eq!(opened.send, [list_models(ModelRefresh::Never)]);
     assert_eq!(opened.focus, Some(Focus::Field(Field::Text)));
     let listed = model.workflows_listed(script.summaries());
-    let Some(Call::Preflight { params, .. }) = listed.send else {
+    let [Call::Preflight { params, .. }] = listed.send.as_slice() else {
         panic!("the list is asked about: {listed:?}");
     };
     assert_eq!(params.run.workflow, "acme/build");
@@ -2034,7 +1938,10 @@ fn nothing_starts_before_the_workflows_are_listed() {
     let _ = model.workflows_listed(script().summaries());
     assert!(!model.awaits_workflows());
     let start = model.act(Action::Start);
-    assert!(matches!(start.send, Some(Call::Start(_))), "{start:?}");
+    assert!(
+        matches!(start.send.as_slice(), [Call::Start(_)]),
+        "{start:?}"
+    );
     let correction = NewRun::following(Target::default(), &stopped_run(), "key".into());
     assert!(!correction.awaits_workflows());
 }
@@ -2052,7 +1959,7 @@ fn a_list_read_again_keeps_the_workflow_on_screen() {
     script.workflows.pop();
     let gone = screen.model.workflows_listed(script.summaries());
     screen.react(gone);
-    assert_eq!(screen.asked().workflow, "release");
+    assert_eq!(screen.asked().workflow, "twins");
 }
 
 #[test]

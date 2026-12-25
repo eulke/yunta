@@ -5,13 +5,13 @@
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
       › Say in the guide when the wait stops growing
 
-      ● fix builder · opus                                                                        11 s ▴
+      ● fix builder · Opus 5.6 · High                                                             11 s ▴
         One task is enough: a sentence of the guide, with a check that looks for it.
         · Running grep -n '30 seconds' docs/webhooks.md                                   active 3 s ago
 
       Building the plan 0 of 1 done
       The guide names the longest wait.
-      ●  State the cap in the webhook guide                                               builder · opus
+      ●  State the cap in the webhook guide                                    builder · Opus 5.6 · High
          docs/webhooks.md · with a proof
 
       Choices made for you

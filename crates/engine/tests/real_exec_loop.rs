@@ -1487,6 +1487,7 @@ nodes:
         text: None,
         answers: BTreeMap::new(),
         notes: Vec::new(),
+        model: None,
         delegated_actor: None,
         expected_revision: None,
     };
@@ -1495,7 +1496,18 @@ nodes:
         .await
         .unwrap_err();
     assert_eq!(unchanged.rule.as_deref(), Some("rebind_unchanged"));
-    assert!(engine2.get_decision(&waiting.id, &decision).unwrap().open);
+    let view = engine2.get_decision(&waiting.id, &decision).unwrap();
+    assert!(view.open);
+    let listed: Vec<&str> = view
+        .menu
+        .iter()
+        .map(|entry| entry.option.as_str())
+        .collect();
+    assert_eq!(
+        listed,
+        ["retry", "stop"],
+        "nobody has anything to apply yet"
+    );
 
     // A workflow edited since the start is named among what a live run keeps.
     let wf_path = proj_for_drift.join(".yunta/workflows/handover.yaml");
@@ -1536,6 +1548,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -1837,6 +1850,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -2479,6 +2493,7 @@ nodes:
             text: None,
             answers: BTreeMap::new(),
             notes: Vec::new(),
+            model: None,
             delegated_actor: None,
             expected_revision: None,
         };
@@ -2568,6 +2583,7 @@ nodes:
                         text: None,
                         answers: BTreeMap::new(),
                         notes: Vec::new(),
+                        model: None,
                         delegated_actor: None,
                         expected_revision: Some(waiting.revision),
                     },
@@ -2586,6 +2602,7 @@ nodes:
                             run_id: waiting.id.clone(),
                             grant_tokens: None,
                             runner_override: None,
+                            model: None,
                             delegated_actor: None,
                         },
                         Actor::person("alice", Surface::Web),
@@ -2682,6 +2699,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: Some(repairing.revision),
             },
@@ -3190,6 +3208,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -3288,6 +3307,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -3781,6 +3801,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -3831,6 +3852,7 @@ nodes:
                     text: None,
                     answers: BTreeMap::new(),
                     notes: Vec::new(),
+                    model: None,
                     delegated_actor: None,
                     expected_revision: Some(at_ship.revision),
                 },
@@ -3871,6 +3893,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -4611,6 +4634,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -4639,6 +4663,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -4913,6 +4938,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -5435,6 +5461,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -5467,6 +5494,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -5972,6 +6000,7 @@ nodes:
                     text: None,
                     answers: BTreeMap::new(),
                     notes: Vec::new(),
+                    model: None,
                     delegated_actor: None,
                     expected_revision: None,
                 },
@@ -6002,6 +6031,7 @@ nodes:
                 &yunta_protocol::methods::RunResumeParams {
                     run_id: run_id.clone(),
                     runner_override: None,
+                    model: None,
                     grant_tokens: None,
                     delegated_actor: None,
                 },
@@ -6059,6 +6089,7 @@ nodes:
                     text: None,
                     answers: BTreeMap::new(),
                     notes: Vec::new(),
+                    model: None,
                     delegated_actor: None,
                     expected_revision: None,
                 },
@@ -6119,6 +6150,7 @@ nodes:
                     text: None,
                     answers: BTreeMap::new(),
                     notes: Vec::new(),
+                    model: None,
                     delegated_actor: None,
                     expected_revision: None,
                 },
@@ -7432,6 +7464,7 @@ nodes:
         text: text.map(str::to_string),
         answers: BTreeMap::new(),
         notes: Vec::new(),
+        model: None,
         delegated_actor: None,
         expected_revision: None,
     };
@@ -7578,6 +7611,7 @@ async fn a_memory_grant_typed_as_a_size_applies_its_bytes_and_none_applies_the_p
         text: text.map(str::to_string),
         answers: BTreeMap::new(),
         notes: Vec::new(),
+        model: None,
         delegated_actor: None,
         expected_revision: None,
     };
@@ -7678,6 +7712,7 @@ fn answer(
         text: text.map(str::to_string),
         answers: BTreeMap::new(),
         notes: Vec::new(),
+        model: None,
         delegated_actor: None,
         expected_revision: None,
     }
@@ -8104,16 +8139,17 @@ async fn rebind_to_a_model_the_policy_allows_repairs_a_run_whose_model_it_forbid
         .resolve_decision(&answer(&run, &decision, "rebind", None), actor)
         .await
         .unwrap();
-    let rebound: Vec<String> = engine
-        .events_for_run(&run)
-        .unwrap()
+    let events = engine.events_for_run(&run).unwrap();
+    let rebound: Vec<_> = events
         .iter()
         .filter_map(|event| match &event.body {
-            EventBody::RunnerRebound { config, .. } => Some(config.label()),
+            EventBody::RunnerRebound { config, .. } => {
+                Some((config.provider.as_str(), config.model.as_deref()))
+            }
             _ => None,
         })
         .collect();
-    assert_eq!(rebound, ["claude / opus"]);
+    assert_eq!(rebound, [("claude", Some("opus"))]);
     assert_eq!(view.status, RunStatus::Finished, "{view:?}");
     assert_eq!(
         trace.opened_providers.lock().unwrap().as_slice(),
@@ -8955,6 +8991,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -9572,6 +9609,7 @@ nodes:
                 text: Some("2000".into()),
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: Some(run2.revision),
             },
@@ -9663,6 +9701,7 @@ nodes:
                 text: Some("2000".into()),
                 answers: BTreeMap::new(),
                 notes: Vec::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: Some(pending.revision),
             },
@@ -10047,6 +10086,7 @@ nodes:
                     text: None,
                     answers: BTreeMap::new(),
                     notes: Vec::new(),
+                    model: None,
                     delegated_actor: None,
                     expected_revision: None,
                 },
@@ -10062,6 +10102,7 @@ nodes:
                 &RunResumeParams {
                     run_id: stopped.id.clone(),
                     runner_override: runner.map(|name| RunnerName::parse(name).unwrap()),
+                    model: None,
                     grant_tokens: None,
                     delegated_actor: None,
                 },
@@ -10316,6 +10357,75 @@ nodes:
             })
         }));
         trace
+    }
+
+    /// Another model for one reviewer opens one session: the review that finished stays as it
+    /// was. It counts as what its session ran, so the other reviewer is refused that version even
+    /// though the configuration only says `sonnet` and no list gives its newest one.
+    ///
+    /// Reached by: `crates/engine/src/live_models.rs`, `crates/engine/src/model_views.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/domain/src/fold.rs`
+    #[tokio::test]
+    async fn another_model_for_one_reviewer_keeps_the_finished_review() {
+        use yunta_domain::model::ModelPick;
+        use yunta_protocol::methods::DecisionResolveParams;
+        use yunta_protocol::views::Distinct;
+
+        let tmp = project(false);
+        let workflow = tmp.path().join("repo/.yunta/workflows/review.yaml");
+        let source = std::fs::read_to_string(&workflow).unwrap().replace(
+            "    permissions: read\n",
+            "    permissions: read\n    independence: model\n",
+        );
+        std::fs::write(workflow, source).unwrap();
+        let engine = open(&tmp);
+        reviewers(&engine, Some(ProviderKind::Codex));
+        let run = start(&engine).await;
+        let decision = run.decisions.iter().find(|decision| decision.open);
+        let decision = decision
+            .expect("the review waits on its failure")
+            .id
+            .clone();
+        let shown = engine.get_decision(&run.id, &decision).unwrap();
+        let stopped = shown.stopped_on.expect("a reviewer stopped");
+        assert_eq!(stopped.runner.as_str(), "compatibility");
+        let distinct = stopped.distinct.expect("its reviewers must differ");
+        assert_eq!(distinct.by, Distinct::Model);
+        let others: Vec<_> = distinct.others.iter().map(|each| &each.name).collect();
+        assert_eq!(others, ["Sonnet 4.6"]);
+
+        let trace = reviewers(&engine, None);
+        let retry_with = |model: &str| DecisionResolveParams {
+            run_id: run.id.clone(),
+            decision_id: decision.clone(),
+            option: yunta_domain::id::OptionId::parse("retry").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            notes: Vec::new(),
+            model: Some(ModelPick {
+                model: model.to_owned(),
+                ..ModelPick::default()
+            }),
+            delegated_actor: None,
+            expected_revision: None,
+        };
+        let alice = || Actor::person("alice", Surface::Cli);
+        let before = engine.events_for_run(&run.id).unwrap();
+        let refused = engine
+            .resolve_decision(&retry_with("claude/claude-sonnet-4-6"), alice())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.rule.as_deref(), Some("reviewers_share_model"));
+        assert_eq!(engine.events_for_run(&run.id).unwrap(), before);
+
+        let done = engine
+            .resolve_decision(&retry_with("claude/claude-opus-5-5"), alice())
+            .await
+            .unwrap();
+        assert_eq!(done.status, RunStatus::Finished, "{done:#?}");
+        assert_eq!(*trace.opened_providers.lock().unwrap(), ["claude"]);
+        let last = done.sessions.last().unwrap();
+        assert_eq!(last.runner, "compatibility");
+        assert_eq!(last.model_name, "Opus 5.5");
     }
 
     #[tokio::test]
@@ -10581,7 +10691,7 @@ runners:
   planner: {provider: claude, model: reference-plan}
   builder: {provider: claude, model: reference-writer}
   logic: {provider: claude, model: reference-logic}
-  compatibility: {provider: codex, model: reference-api}
+  compatibility: {provider: codex, model: gpt-6.3-astra}
 "#,
         )
         .unwrap();
@@ -10639,6 +10749,7 @@ nodes:
             notes: Vec::new(),
             delegated_actor: None,
             answers: BTreeMap::new(),
+            model: None,
         };
         let done = recovered
             .resolve_decision(&reply, Actor::person("owner", Surface::Cli))
@@ -10682,6 +10793,7 @@ nodes:
             notes: Vec::new(),
             delegated_actor: None,
             answers: BTreeMap::new(),
+            model: None,
         };
         let actor = Actor::person("owner", Surface::Cli);
         let not_an_amount = engine
@@ -10754,8 +10866,22 @@ nodes:
         std::fs::write(workflow, source).unwrap();
         let engine = open(&tmp);
         let trace = reviewers(&engine, None);
-        let run = start(&engine).await;
-        assert_eq!(run.status, RunStatus::Waiting);
+        let refusal = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "review".into(),
+                    ..Default::default()
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.rule.as_deref(), Some("reviewers_share_provider"));
+        assert_eq!(
+            refusal.fix,
+            "logic and compatibility would both run on Claude Code in review, and this step asks for different providers. Pick another model for one of them."
+        );
+        assert!(engine.list_runs().unwrap().is_empty());
         assert!(trace.opened_providers.lock().unwrap().is_empty());
     }
 

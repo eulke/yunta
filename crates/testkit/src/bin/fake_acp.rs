@@ -5,7 +5,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use serde_json::{json, Value};
-use yunta_testkit::script::{find_script_arg, invoke_bridge_tool, load_script, TurnAction};
+use yunta_testkit::models::{antigravity_models, DoubleModel};
+use yunta_testkit::script::{
+    find_script_arg, hang, invoke_bridge_tool, list_refusal, load_script, DoubleScript,
+    ModelListAnswer, TurnAction,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -21,6 +25,10 @@ fn main() -> ExitCode {
         }
     };
 
+    if args.iter().any(|arg| arg == "models") {
+        return print_models(&script);
+    }
+
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
     let mut stdout = io::stdout();
@@ -28,6 +36,7 @@ fn main() -> ExitCode {
     let mut session_id = script.session_id.clone();
     let mut bridge_cfg: Option<(PathBuf, PathBuf)> = None;
     let mut observed_effort: Option<String> = None;
+    let mut observed_model: Option<String> = None;
     let mut turn_idx = 0usize;
     let mut server_req_id = 2000u64;
     let mut cum_input = 0u64;
@@ -129,6 +138,13 @@ fn main() -> ExitCode {
                 }
             }
             "session/prompt" => {
+                if script.expect_model.is_some() && observed_model != script.expect_model {
+                    eprintln!(
+                        "fake-acp: expected session/set_model {:?}, got {observed_model:?}",
+                        script.expect_model
+                    );
+                    return ExitCode::from(5);
+                }
                 if let Some(expected) = &script.expect_effort {
                     if observed_effort.as_deref() != Some(expected.as_str()) {
                         eprintln!(
@@ -506,6 +522,8 @@ fn main() -> ExitCode {
                         TurnAction::FailTurn { message } => {
                             failed_msg = Some(message);
                         }
+                        // Refused before any turn, by `session/set_model`.
+                        TurnAction::RefuseModel => {}
                         TurnAction::ExitWithCode { code, stderr } => {
                             if !stderr.is_empty() {
                                 eprintln!("{stderr}");
@@ -545,14 +563,17 @@ fn main() -> ExitCode {
                     return ExitCode::from(5);
                 }
                 if let Some(req_id) = id {
-                    emit(
-                        &mut stdout,
-                        &json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": { "ok": true }
-                        }),
-                    );
+                    let asked = params.get("modelId").and_then(Value::as_str);
+                    observed_model = asked.map(str::to_string);
+                    let runs = |model: &DoubleModel| Some(model.id.as_str()) == asked;
+                    let runs = script.models.is_empty() || script.models.iter().any(runs);
+                    let answer = if runs {
+                        json!({ "jsonrpc": "2.0", "id": req_id, "result": { "ok": true } })
+                    } else {
+                        let error = json!({ "code": -32602, "message": "unknown model" });
+                        json!({ "jsonrpc": "2.0", "id": req_id, "error": error })
+                    };
+                    emit(&mut stdout, &answer);
                 }
             }
             "session/set_config_option" => {
@@ -591,6 +612,24 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// What `agy models` does, which speaks no protocol.
+fn print_models(script: &DoubleScript) -> ExitCode {
+    eprintln!("Fetching available models...");
+    match script.model_list {
+        ModelListAnswer::Models => {
+            print!("{}", antigravity_models(&script.models));
+            ExitCode::SUCCESS
+        }
+        ModelListAnswer::Refuses => {
+            eprintln!("Error: {}", list_refusal());
+            // It logs on while it ends, so its error is not the last line.
+            eprintln!("E0101 00:00:00.000000 1 server.go:1] Failed to shut telemetry down");
+            ExitCode::FAILURE
+        }
+        ModelListAnswer::Hangs => hang(),
+    }
+}
+
 fn wait_for_acp_permission<B: BufRead>(lines: &mut io::Lines<B>, expected_id: u64) -> bool {
     for next_line in lines.by_ref() {
         let Ok(raw) = next_line else {
@@ -626,22 +665,21 @@ fn extract_acp_bridge(params: &Value) -> Option<(PathBuf, PathBuf)> {
     Some((bin, PathBuf::from(sock)))
 }
 
-fn build_acp_config_options(script: &yunta_testkit::script::DoubleScript) -> Option<Value> {
+fn build_acp_config_options(script: &DoubleScript) -> Option<Value> {
     let mut options: Vec<Value> = Vec::new();
-    if script.resolved_model.is_some() || !script.available_models.is_empty() {
-        let current = script
-            .resolved_model
-            .clone()
-            .or_else(|| script.available_models.first().cloned())
+    if script.resolved_model.is_some() || !script.models.is_empty() {
+        let first = script.models.first();
+        let current = script.resolved_model.clone();
+        let current = current
+            .or_else(|| Some(first?.id.clone()))
             .unwrap_or_default();
-        let mut values = script.available_models.clone();
-        if !current.is_empty() && !values.iter().any(|m| m == &current) {
-            values.insert(0, current.clone());
+        let listed = script.models.iter().map(
+            |model| json!({ "value": model.id, "name": model.name.as_ref().unwrap_or(&model.id) }),
+        );
+        let mut select_opts: Vec<Value> = listed.collect();
+        if !current.is_empty() && !script.models.iter().any(|model| model.id == current) {
+            select_opts.insert(0, json!({ "value": current, "name": current }));
         }
-        let select_opts: Vec<Value> = values
-            .into_iter()
-            .map(|m| json!({ "value": m, "name": m }))
-            .collect();
         options.push(json!({
             "id": "model",
             "name": "Model",

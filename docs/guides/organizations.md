@@ -56,7 +56,7 @@ Project history follows the registered project across workspaces. Share a projec
 
 An organization policy sits above project and person configuration layers and expresses ceilings only:
 
-- `providers_allow` and `models_allow` restrict which providers and models any project can invoke.
+- `providers_allow` and `models_allow` restrict which providers and models any project can invoke ([allow models](#allow-models)).
 - `allow_personal_private_gateways` (default `true`) controls whether developers can give a provider an `access: private` gateway in personal configuration; setting it to `false` permits private gateways only on providers an organization or machine configuration layer declares.
 - `network_ceiling` (`none` < `allowlist` < `open`) and wildcard-capable `network_hosts_deny` (`*.example.com`, glob patterns, and canonical loopback aliases `localhost` / `127.0.0.1` / `[::1]`) limit egress reach at preflight, run start, `config.check`, and each launch. A run that already started meets a lowered `network_ceiling` at its next launch: the step fails with `launch_refused` and the issue's fix, and retry launches again once the policy allows it; `network_hosts_deny` is also checked when a run resumes. Under `network_ceiling: none`, only built-in provider API hosts or the gateways of providers an organization or machine layer declares (filtered by `network_hosts_deny`) are permitted; personal gateways and project-declared `providers.*.hosts`, `mcp.*.hosts`, and `commands.*.network` are rejected. Machine and organization config layers can also pin `network.upstream_proxy` and `network.ca_bundle` so lower layers cannot redirect outbound proxy traffic or replace corporate TLS roots.
 - `permissions_paths_deny`, `guards_required`, `ask_floor`, `sandbox_external_forbid`, and `packs_publishers_allow` enforce repository write denials, mandatory guard commands, unbypassable approval gates, native confinement requirements (including on `box.run` and `run.resume`), and permitted pack publishers.
@@ -67,6 +67,23 @@ An organization policy sits above project and person configuration layers and ex
 - `metrics_allowed`, `actor_attribution_ceiling` (`none`, `team`, `individual`), and `learning_allowed` toggle aggregate metrics (`GET /metrics`, `run.stats`, `metrics.*`), per-actor/per-team attribution ceilings across learning signal writes and reads, and learning independently.
 
 Lower configuration layers can tighten ceilings further but can never widen them.
+
+### Allow models
+
+Most organizations try a version before everyone uses it. List in `models_allow` the versions people may run:
+
+```json
+{ "models_allow": ["claude-opus-5-5", "claude-haiku-5-5", "codex/gpt-6.2-sol"] }
+```
+
+A version that comes out stays off until someone adds it, and stops nobody meanwhile: a runner that follows `Latest Opus` runs the newest Opus you allow. Screens show the others as not allowed, and `yunta provider models` marks them. In the web app, **Settings → Organization → Allowed models** writes this list for you.
+
+- **What an entry names:** an exact ID (`claude-opus-5-6`), a family (`opus`) or `*` for every model, after its provider when you want only that one: `claude/opus`, `codex/*`. What stands before the first slash is always the provider. The ID of a CLI there means every profile that runs that CLI, and the name of a profile means that profile alone.
+- **Providers no entry speaks of** are off, for `yunta box run --provider` too. A provider that only one project defines counts as well, so allow it by its name or by the ID of its CLI. An entry without a provider speaks of all of them.
+- **A whole family or provider:** `claude/opus` and `claude/*` also allow each version that comes out, so people run it that day. An ID with no version in it, such as `gemini-carbon`, is the name of its family too and does the same. The web app says `new versions too` next to those.
+- **What is judged:** the exact version a session would launch, whether a runner's rule or a person chose it. A provider's default is refused when the provider does not say which model it is, so give those runners a version.
+- **A run that already started** meets the list each time it launches a session. A step whose model is off fails and says so, and `retry` takes [another model](recovery.md#go-on-with-another-model) for it. The run then goes on to the next step.
+- **An empty list** allows every model.
 
 ## Signed policy bundles (zero per-step network calls)
 

@@ -11,7 +11,7 @@
 - **Windows ships clients only:** The `yunta` CLI and desktop app build and test on Windows as remote clients talking to a Unix daemon or server. Engine, store, sandbox, and worker crates target Unix.
 - **Single-source CI workflow:** All CI jobs live in one table in `xtask/src/ci.rs`, which both runs matching jobs locally (`cargo xtask ci`) and renders `.github/workflows/ci.yml`.
 - **Shared visual tokens, native platform hosts:** Every surface consumes `surco-tokens` for color, typography, spacing, and motion while choosing its native UI stack (`ratatui` over `surco-tty` for `yunta-tui`, `gpui` directly for `yunta-desktop`, React + TypeScript for `web/`, and `surco-core` documents for CLI, MCP, and bridges).
-- **Automatic provider models and confined discovery:** Starter configurations omit hardcoded versioned model strings so each installed provider CLI tracks its automatic default while concrete resolved models are recorded into the event log, `RunView`, and `Receipt`. Model discovery never bypasses OS confinement (`codex` `model/list` runs inside `yunta-sandbox`, ACP discovers models passively from live sessions, Claude reports rolling aliases, and remote non-admin callers never spawn probes), and `yunta-server` routes discovery through `yunta-engine` to preserve crate boundaries.
+- **Models come from the CLIs, never from a table in Yunta:** Each CLI lists its own models under the launch a session of it gets, and Yunta keeps the last answer. A table of models is out of date the day a provider publishes one. Starter configurations name no version, and the concrete model of each session is recorded into the event log, `RunView`, and `Receipt`.
 
 ## Explicit non-goals
 

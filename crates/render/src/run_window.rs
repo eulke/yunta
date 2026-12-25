@@ -11,6 +11,7 @@
 //! - `writing`: the one box, whom it writes to, and the text each addressee keeps.
 //! - `deciding`: what a decision shows above its options, its places, its notes and questions.
 //! - `confirming`: the one way to sign anything, a decision or an act on the run.
+//! - `going_on`: the model a run goes on with after a session of it stopped.
 //! - `listening`: what the agents say, kept rows and live frames as one conversation.
 //! - `asking`: the side chat, which reads the run and never touches it.
 //! - `saying`: the words of the thread's entries that the daemon sends as facts.
@@ -36,6 +37,7 @@
 mod asking;
 mod confirming;
 mod deciding;
+mod going_on;
 mod listening;
 mod saying;
 mod writing;
@@ -45,18 +47,22 @@ use std::fmt;
 
 use yunta_domain::document::Part;
 use yunta_domain::event::{CapKind, DecisionKind, RunOutcome, RunStatus, StopReason};
-use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId, RunnerName, SessionId, Timestamp};
+use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId, SessionId, Timestamp};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
     DecisionGetParams, DecisionMarkOpenedParams, DecisionNoteParams, DecisionResolveParams, Method,
-    Role, RunActionParams, RunDeleteParams, RunGrantParams, RunIdParams, RunResumeParams,
-    RunStartParams, RunVoiceParams, SessionMessageParams, SideChatAskParams, SideChatGetParams,
+    ModelRefresh, Role, RunActionParams, RunDeleteParams, RunGrantParams, RunIdParams,
+    RunResumeParams, RunStartParams, RunVoiceParams, SessionMessageParams, SideChatAskParams,
+    SideChatGetParams,
 };
 use yunta_protocol::thread::{Addressee, AddresseeKind, RunThread, ThreadEntry, ThreadEntryBody};
-use yunta_protocol::views::RunView;
+use yunta_protocol::views::{DecisionView, RunView};
+
+use crate::next_model::NextModel;
 
 use confirming::{Confirming, RETRY_WAITS};
 use deciding::Desk;
+use going_on::Stop;
 use listening::Listening;
 use writing::{Drafts, Outgoing};
 
@@ -65,6 +71,7 @@ pub use confirming::{Acknowledge, Confirmation, LimitForm, NoteGoing, RunAct, AR
 pub use deciding::{
     KeptNote, NoteStanding, Place, QuestionControl, QuestionRow, QuestionsCard, UNCHECKED_INPUTS,
 };
+pub use going_on::ModelAct;
 pub use listening::{LiveLine, Said, ToolGroup, ToolRow, SILENT_AFTER_MS};
 pub use saying::{
     changes_say, checks_say, decision_says, failure_says, files_say, follows_say, lines_changed,
@@ -84,6 +91,9 @@ pub const SEND_AGAIN: &str = "Send again";
 pub const TAKE_BACK: &str = "Edit";
 /// The button of the line that says a worker was lost.
 pub const RESUME_FROM_CHECKPOINT: &str = "Resume from checkpoint";
+
+/// The option of a failure that runs its step again, the one that takes a model.
+const RETRY: &str = "retry";
 
 /// Names one call until its answer comes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -137,8 +147,8 @@ pub enum Action {
     SetAmount(String),
     Press(Press),
     Pick(MenuAct),
-    /// The runner picker's answer.
-    ResumeWith(RunnerName),
+    /// The model a stopped session goes on with.
+    Model(ModelAct),
     ResumeFromCheckpoint,
     /// What `Raise a limit…` raises, while it asks.
     SetLimit {
@@ -226,6 +236,11 @@ pub enum Call {
     Ask(SideChatAskParams),
     /// `side_chat.stop`, answered by [`RunWindow::chat_read`].
     StopChat(RunIdParams),
+    /// `provider.models`, answered by [`RunWindow::models_read`]. Its error goes to
+    /// [`RunWindow::models_unread`].
+    ReadModels(ModelRefresh),
+    /// `provider.status`, answered by [`RunWindow::providers_read`]. Nothing waits for its answer.
+    ReadProviders,
 }
 
 /// What an act or an answer asks of the screen.
@@ -274,8 +289,6 @@ pub enum Focus {
 /// Something only the screen can open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Opens {
-    /// Its answer is [`Action::ResumeWith`].
-    RunnerPicker,
     /// The window of another run: the one that follows this one.
     Run(RunId),
     /// The New run screen, holding this run's follow-up: the daemon needs more than a text.
@@ -431,6 +444,8 @@ pub struct RunWindow {
     /// What the last act did, until the next one.
     done: Vec<TonedLine>,
     listening: BTreeMap<SessionId, Listening>,
+    /// The model each session that stopped goes on with, and the stop its lists were asked at.
+    next_models: Vec<(Stop, NextModel)>,
     chat: asking::SideChatPane,
     tickets: u64,
 }
@@ -462,6 +477,7 @@ impl RunWindow {
             started: 0,
             done: Vec::new(),
             listening: BTreeMap::new(),
+            next_models: Vec::new(),
             chat: asking::SideChatPane::default(),
             tickets: 0,
         }
@@ -507,12 +523,7 @@ impl RunWindow {
             Action::SetAmount(amount) => self.set_amount(amount),
             Action::Press(press) => self.press(press, now),
             Action::Pick(item) => self.pick(item, now),
-            Action::ResumeWith(runner) => self.ask_to(
-                RunAct::Resume {
-                    runner: Some(runner),
-                },
-                now,
-            ),
+            Action::Model(act) => self.model_act(act),
             Action::ResumeFromCheckpoint => self.ask_to(RunAct::ResumeFromCheckpoint, now),
             Action::SetLimit { cap, node } => self.set_limit(cap, node),
             Action::Accept(accepted) => {
@@ -555,6 +566,7 @@ impl RunWindow {
         if !self.menu().iter().any(|offered| offered.does == item) || self.link != Link::Online {
             return Reaction::default();
         }
+        self.close_the_picker();
         match item {
             MenuAct::RefreshPullRequest => Reaction::send(Call::Sync(self.this_run())),
             MenuAct::RaiseLimit => self.ask_to(RunAct::RaiseLimit, now),
@@ -629,7 +641,7 @@ impl RunWindow {
         self.messages_arrive();
         reaction
             .and(self.read_unread_decisions())
-            .and(self.mark_what_the_box_shows())
+            .and(self.the_box_shows())
     }
 
     pub fn thread_unread(&mut self, error: ProtocolError) -> Reaction {
@@ -858,7 +870,15 @@ impl RunWindow {
         for session in self.sessions_listened_to() {
             reaction = reaction.and(self.read_voice(&session));
         }
-        reaction.and(self.chat_wakes())
+        reaction
+            .and(self.ask_for_models_again())
+            .and(self.chat_wakes())
+    }
+
+    /// What follows from what the box shows now: the places of its decision count as opened, and
+    /// a session that stopped asks what it can go on with.
+    fn the_box_shows(&mut self) -> Reaction {
+        self.mark_what_the_box_shows().and(self.follow_the_stops())
     }
 
     fn read_thread(&mut self) -> Reaction {

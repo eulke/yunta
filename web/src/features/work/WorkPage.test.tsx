@@ -172,6 +172,29 @@ describe("Work decisions", () => {
   });
 });
 
+describe("the menu of a stopped run on the work page", () => {
+  const itemsOf = async (run: RunView) => {
+    renderWork(() => {
+      throw new Error("Unexpected grant");
+    }, [run]);
+    fireEvent.contextMenu(await screen.findByText(run.workflow, { selector: "li span" }));
+    await screen.findByRole("menuitem", { name: "Resume" });
+    return screen.queryByRole("menuitem", { name: "Go on with another model…" });
+  };
+
+  it("goes to the run when a session of it can go on with another model", async () => {
+    const item = await itemsOf({
+      ...STOPPED_RUN,
+      stopped_on: { step: "sort", runner: "triage", provider: "claude" },
+    });
+    expect(item?.getAttribute("href")).toBe(`/runs/${STOPPED_RUN.id}`);
+  });
+
+  it("says nothing of models when no session of the run stopped", async () => {
+    expect(await itemsOf(STOPPED_RUN)).toBeNull();
+  });
+});
+
 describe("the grant dialog on the work page", () => {
   it("offers every cap, a node of the run where a node's cap can rise, and sends the amount as text", async () => {
     const { grants } = renderWork((asked) => ({

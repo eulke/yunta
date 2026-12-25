@@ -113,7 +113,6 @@ export const queryKeys = {
       ? (["packs", { global, project }] as const)
       : (["packs", { global }] as const),
   providers: ["providers"] as const,
-  providerModels: ["providerModels"] as const,
   daemonStatus: ["daemonStatus"] as const,
   policyStatus: ["policyStatus"] as const,
   config: (scope?: string, project?: string | null) =>
@@ -751,15 +750,6 @@ export function useProviders(enabled = true) {
   });
 }
 
-export function useProviderModels(enabled = true) {
-  return useQuery({
-    queryKey: queryKeys.providerModels,
-    queryFn: () => yuntaClient.call("provider.models", {}),
-    enabled,
-    staleTime: 60_000,
-  });
-}
-
 /** Proves how one provider would launch on the daemon's machine; sends a turn only when asked. */
 export function useProviderProbeMutation() {
   return useMutation({
@@ -1309,7 +1299,6 @@ export function useSettingsMutations() {
         void qc.invalidateQueries({ queryKey: ["config"] });
         void qc.invalidateQueries({ queryKey: queryKeys.metricsSummary });
         void qc.invalidateQueries({ queryKey: queryKeys.providers });
-        void qc.invalidateQueries({ queryKey: queryKeys.providerModels });
         void qc.invalidateQueries({ queryKey: ["migrationPlan"] });
         void qc.invalidateQueries({ queryKey: ["preflight"] });
       },

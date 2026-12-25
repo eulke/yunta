@@ -48,8 +48,8 @@ use yunta_sandbox::endpoint_trust::{Exit, TlsEndpoint};
 use yunta_sandbox::host_paths::HostPaths;
 use yunta_sandbox::proxy::UpstreamProxy;
 
+use crate::binary::ResolvedProviderBinary;
 use crate::declaration::ProviderDeclaration;
-use crate::discovery::ResolvedProviderBinary;
 use crate::machine::MachineSettings;
 
 pub use derive::{derive_launch, LaunchEntry, LaunchFile, LaunchSite, ProviderLaunch, RunToken};

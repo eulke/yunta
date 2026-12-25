@@ -143,7 +143,6 @@ export function AppShell({ children }: { children: ReactNode }) {
       void queryClient.invalidateQueries({ queryKey: ["workItemDetail"] });
       void queryClient.invalidateQueries({ queryKey: queryKeys.policyStatus });
       void queryClient.invalidateQueries({ queryKey: queryKeys.providers });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.providerModels });
     }
   }, [maintenanceReason, queryClient]);
 

@@ -13,6 +13,7 @@ use crate::blocks::{
     cell_plain, cell_toned, col_left, col_right, note, prose, section, table_block, titled_doc,
 };
 use crate::plan::{append_plan_places, BesidePlan};
+use crate::views::session_model;
 use crate::voice;
 
 /// Renders what agents said and did, one section for each session, in the order they began. A
@@ -35,7 +36,7 @@ pub fn render_run_voice(messages: &[VoiceMessage], sessions: &[SessionView]) -> 
             .find(|session| session.id == *id)
             .map_or_else(
                 || format!("session {id}"),
-                |session| format!("{} · {}", session.runner, session.model),
+                |session| format!("{} · {}", session.runner, session_model(session)),
             );
         doc.with(section(
             title,

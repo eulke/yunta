@@ -74,6 +74,8 @@ function readMethod({ method, params }: Asked): string | null {
     case "run.get":
     case "run.thread":
     case "run.voice":
+    case "provider.models":
+    case "provider.status":
       return method;
     case "decision.get":
       return params.text == null && !params.notes?.length ? method : null;
@@ -120,7 +122,6 @@ export class RunDaemon {
     "run.plan": () => plan(),
     "run.changes": () => ({ base: "abc1234", head: "def5678", files: [changedFile()] }),
     "run.events": () => ({ items: [] }),
-    "provider.status": () => [],
     "workflow.list": () => ({ items: [] }),
     "workspace.list": () => ({ items: [] }),
     "decision.mark_opened": ({ place }: { place: string }) => {
@@ -209,6 +210,12 @@ export class RunDaemon {
         break;
       case "side_chat.get":
         asked.answer(this.chat);
+        break;
+      case "provider.models":
+        asked.answer(this.at.models);
+        break;
+      case "provider.status":
+        asked.answer([]);
         break;
     }
   }

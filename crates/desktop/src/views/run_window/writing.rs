@@ -27,7 +27,7 @@ use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::components::Icon;
 use crate::views::picker::focus_ring;
 use crate::views::text_input::TextInput;
-use crate::views::writing_box::{writing_box, COLUMN_WIDTH, SEND_KEYS};
+use crate::views::writing_box::{inner_corner, writing_box, COLUMN_WIDTH, SEND_KEYS};
 use crate::workspaces_model::format_operation_inputs_for_display;
 
 /// The most of the window that what stands over the text takes. Past it, it scrolls: the text and
@@ -269,8 +269,8 @@ fn id_of(press: &Press) -> SharedString {
         Press::Option(option) => format!("run-option-{option}").into(),
         Press::AskInSideChat => "run-ask-in-side-chat".into(),
         Press::StartOver => "run-start-over".into(),
-        Press::ChangeRunner => "run-change-runner".into(),
         Press::Resume => "run-resume".into(),
+        Press::Continue => "run-continue".into(),
         Press::StartFollowUp => "run-start-follow-up".into(),
         Press::SetUpFollowUp => "run-set-up-follow-up".into(),
     }
@@ -287,10 +287,14 @@ fn says_why(button: &Button, writing: &Writing) -> bool {
 }
 
 /// Why its buttons are off, each reason once and after the name of its button where another one
-/// stands beside it.
-fn reasons(writing: &Writing, buttons: &[&Button]) -> Vec<TonedLine> {
+/// stands beside it. What holds the whole window is `told_above`, under its title.
+fn reasons(writing: &Writing, buttons: &[&Button], told_above: bool) -> Vec<TonedLine> {
     if let Some(off) = &writing.off {
-        return vec![off.clone()];
+        return if told_above {
+            Vec::new()
+        } else {
+            vec![off.clone()]
+        };
     }
     let mut why: Vec<TonedLine> = Vec::new();
     for button in buttons.iter().filter(|button| says_why(button, writing)) {
@@ -528,6 +532,9 @@ impl RunWindowView {
                 .border_b_1()
                 .border_color(t.border_subtle())
                 .bg(faded(shade))
+                .when(writing.done.is_empty(), |band| {
+                    band.rounded_t(inner_corner(t))
+                })
                 .child(div().mt(t.scaled(3.)).child(icon.draw(t, 16., ink)))
                 .child(said)
                 .children(which),
@@ -619,13 +626,10 @@ impl RunWindowView {
         let narrow = self.shares.talk < NARROW_TALK;
         let (aside, mut others): (Vec<&Button>, Vec<&Button>) =
             (writing.buttons.iter()).partition(|button| button.press == Press::AskInSideChat);
-        let why = reasons(writing, &others);
+        let why = reasons(writing, &others, self.shows_its_title());
         // The daemon names first the option that goes forward, and it stands last, where Send
         // does.
-        if others
-            .iter()
-            .all(|button| matches!(button.press, Press::Option(_)))
-        {
+        if matches!(writing.to, AddresseeKind::Decision { .. }) {
             others.reverse();
         }
         let why = (!why.is_empty()).then(|| {
@@ -667,7 +671,15 @@ impl RunWindowView {
             bar = bar.child(div().flex_1());
         }
         for button in others {
-            bar = bar.child(self.box_button(button, writing, t, cx));
+            let pressed = self.box_button(button, writing, t, cx);
+            bar = bar.child(match &button.model {
+                None => pressed.into_any_element(),
+                Some(pill) => {
+                    let off = writing.off.as_ref().map(|line| line.text.as_str());
+                    let pair = self.with_its_model(pill, pressed, off, narrow, t, cx);
+                    pair.into_any_element()
+                }
+            });
         }
         div().children(why).child(bar).into_any_element()
     }
@@ -835,6 +847,7 @@ mod tests {
             main: false,
             recommended: false,
             off: off.map(str::to_string),
+            model: None,
         }
     }
 
@@ -862,7 +875,9 @@ mod tests {
 
     fn said(writing: &Writing, buttons: &[Button]) -> Vec<String> {
         let buttons: Vec<&Button> = buttons.iter().collect();
-        let said = reasons(writing, &buttons).into_iter().map(|line| line.text);
+        let said = reasons(writing, &buttons, false)
+            .into_iter()
+            .map(|line| line.text);
         said.collect()
     }
 
@@ -885,5 +900,6 @@ mod tests {
         writing.off = Some(toned(LineTone::Bad, "Offline"));
         let off = [button("Send", Press::Send, Some("Offline"))];
         assert_eq!(said(&writing, &off), ["Offline"]);
+        assert!(reasons(&writing, &[&off[0]], true).is_empty());
     }
 }

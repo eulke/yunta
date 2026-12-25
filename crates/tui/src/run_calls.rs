@@ -10,8 +10,8 @@
 
 use serde_json::{json, Value};
 use yunta_protocol::methods::{
-    DecisionGetParams, DecisionSubmission, Method, RunChangesParams, RunEventsParams, RunIdParams,
-    RunPlanParams,
+    DecisionGetParams, DecisionSubmission, Method, ProviderModelsParams, RunChangesParams,
+    RunEventsParams, RunIdParams, RunPlanParams,
 };
 use yunta_render::run_window::Call;
 
@@ -58,6 +58,8 @@ impl RunCall {
                 Call::ReadChat(_) => Method::SideChatGet,
                 Call::Ask(_) => Method::SideChatAsk,
                 Call::StopChat(_) => Method::SideChatStop,
+                Call::ReadModels(_) => Method::ProviderModels,
+                Call::ReadProviders => Method::ProviderStatus,
             },
             Self::Plan(_) => Method::RunPlan,
             Self::Changes(_) => Method::RunChanges,
@@ -70,11 +72,12 @@ impl RunCall {
 
     /// Whether a person who asks for this follows the run, so its live topics are the ones to
     /// listen to. The side chat follows nothing: it answers its person whatever run they watch.
+    /// What a provider offers is of no run.
     #[must_use]
     pub const fn follows_the_run(&self) -> bool {
         !matches!(self, Self::Window(call)
             if matches!(&**call, Call::ReadChat(_) | Call::Ask(_) | Call::StopChat(_)
-                | Call::Delete(_) | Call::Start(_)))
+                | Call::Delete(_) | Call::Start(_) | Call::ReadModels(_) | Call::ReadProviders))
     }
 
     /// The answer comes when something changes and not at once.
@@ -110,6 +113,8 @@ impl RunCall {
                 Call::Start(params) => value(params),
                 Call::ReadChat(params) => value(params),
                 Call::Ask(params) => value(params),
+                Call::ReadModels(refresh) => value(ProviderModelsParams { refresh: *refresh }),
+                Call::ReadProviders => json!({}),
             },
             Self::Plan(params) => value(params),
             Self::Changes(params) => value(params),

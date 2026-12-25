@@ -9,7 +9,7 @@ use yunta_domain::document::{
 };
 use yunta_domain::event::{
     CriterionJudgment, CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, NoteKey,
-    RunOutcome,
+    RunOutcome, SessionFailureCause,
 };
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::grant::GrantProposal;
@@ -27,6 +27,7 @@ use yunta_protocol::views::{
 };
 use yunta_store::traits::BlobStore;
 
+use crate::model_views::{models_run, out_of_quota, reviews_done, seat_views, takeovers};
 use crate::next_steps::NextSteps;
 use crate::notes::{
     compare_passage_across_rounds, derive_note_state, parse_unified_diff_lines,
@@ -224,6 +225,8 @@ pub fn project_run_view(
     let mut resumed_worker: Option<String> = None;
     let mut checkpoint_digest: Option<String> = None;
     let mut interrupted_non_repeatable = false;
+    let models_run = models_run(events);
+    let takeovers = takeovers(events);
 
     for ev in events {
         let duplicate = matches!(&ev.body, EventBody::TurnFinished { session,metrics,.. } if !state.owns_charge(session,metrics.as_ref()));
@@ -239,12 +242,15 @@ pub fn project_run_view(
                 node,
                 visit,
                 provider,
-                model,
+                cli,
                 runner_name,
                 task,
                 launch,
                 ..
             } => {
+                let Some(ran) = models_run.get(session) else {
+                    continue;
+                };
                 if let Some(id) = task {
                     session_tasks.insert(session.clone(), id.to_string());
                 }
@@ -263,7 +269,11 @@ pub fn project_run_view(
                             .map(ToString::to_string)
                             .unwrap_or_else(|| provider.to_string()),
                         provider: provider.to_string(),
-                        model: model.clone(),
+                        cli: *cli,
+                        model: ran.id.clone(),
+                        model_name: ran.name.clone(),
+                        effort: ran.effort.clone(),
+                        took_over: takeovers.get(session).cloned(),
                         active: true,
                         parked: false,
                         backend: launch.sandbox,
@@ -333,11 +343,6 @@ pub fn project_run_view(
                             a.reasoning = Some(a.reasoning.unwrap_or_default().saturating_add(n));
                         }
                     }
-                }
-            }
-            EventBody::SessionModelResolved { session, model } => {
-                if let Some(s) = sessions_map.get_mut(session) {
-                    s.model = model.clone();
                 }
             }
             EventBody::DecisionOpened {
@@ -612,45 +617,20 @@ pub fn project_run_view(
                 if let NodeKind::Agent(agent) = &node.kind {
                     if agent.runners.len() > 1 {
                         review_roles.extend(
-                            agent
-                                .review_roles()
+                            node.seats(&wf.defaults)
                                 .into_iter()
-                                .map(|role| (role.to_string(), None)),
+                                .map(|seat| (seat.role.to_string(), None)),
                         );
-                        let mut current = None;
-                        for e in events.iter().rev() {
-                            match &e.body {
-                                EventBody::NodeFinished { node, visit, .. }
-                                    if node == &path
-                                        && Some(*visit) != visit_state.map(|n| n.visits) =>
-                                {
-                                    break
-                                }
-                                EventBody::ReviewCompleted {
-                                    node,
-                                    role,
-                                    session,
-                                    candidate,
-                                    contract,
-                                    ..
-                                } if node == &path => {
-                                    if candidate != &state.head_commit
-                                        || current.is_some_and(|c| c != contract)
-                                    {
-                                        break;
-                                    }
-                                    current = Some(contract);
-                                    if let Some(slot) = review_roles.get_mut(role.as_str()) {
-                                        slot.get_or_insert_with(|| session.clone());
-                                    }
-                                }
-                                _ => {}
+                        for (role, session) in reviews_done(events, &state, &path) {
+                            if let Some(slot) = review_roles.get_mut(role.as_str()) {
+                                *slot = Some(session.clone());
                             }
                         }
                     }
                 }
                 route_nodes.push(NodeRouteView {
                     review_roles,
+                    seats: seat_views(&path, node, &wf.defaults, &state),
                     path,
                     kind: kind.to_string(),
                     in_walk: !node.common.standby,
@@ -732,6 +712,7 @@ pub fn project_run_view(
             .map(|target| target.project_id)
             .or(state.spend_project)
             .or_else(|| state.project.map(|p| p.as_str().to_string())),
+        stopped_on: None,
     }
 }
 
@@ -1090,8 +1071,9 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
     let read = |digest: &Digest| blobs.get(digest).ok();
     let mut route_rounds_by_node: BTreeMap<NodePath, u32> = BTreeMap::new();
     let mut run_finished = false;
+    let models_run = models_run(events);
 
-    for ev in events {
+    for (at, ev) in events.iter().enumerate() {
         findings.hear(&ev.body, &read);
         match &ev.body {
             EventBody::CallEntered {
@@ -1119,39 +1101,22 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                 node,
                 visit,
                 provider,
-                model,
                 task,
                 ..
             } => {
                 if let Some(id) = task {
                     session_tasks.insert(session.clone(), id);
                 }
+                let model = models_run.get(session).map(|ran| ran.name.clone());
+                let model = model.unwrap_or_default();
                 sessions_by_node_visit.insert(
                     (node.clone(), *visit),
                     (session.clone(), provider.to_string(), model.clone()),
                 );
                 sessions_by_id.insert(
                     session.clone(),
-                    (node.clone(), *visit, provider.to_string(), model.clone()),
+                    (node.clone(), *visit, provider.to_string(), model),
                 );
-            }
-            EventBody::SessionModelResolved { session, model } => {
-                if let Some((_, _, _, observed)) = sessions_by_id.get_mut(session) {
-                    *observed = model.clone();
-                }
-                for (sid, _, m) in sessions_by_node_visit.values_mut() {
-                    if sid == session {
-                        *m = model.clone();
-                    }
-                }
-                if let Some((_, _, _, m)) = sessions_by_id.get_mut(session) {
-                    *m = model.clone();
-                }
-                for deliverer in document_deliverers.values_mut() {
-                    if deliverer.session_id.as_ref() == Some(session) {
-                        deliverer.model = Some(model.clone());
-                    }
-                }
             }
             EventBody::NodeFailed {
                 node,
@@ -1335,11 +1300,15 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                                     .map(yunta_protocol::views::LaunchIssueView::from)
                                     .collect();
                             } else if let Some(cause) = session_failures.get(node) {
+                                let quota = (*cause == &SessionFailureCause::QuotaExhausted)
+                                    .then(|| out_of_quota(events.get(..at)?, node))
+                                    .flatten()
+                                    .map(|out| out.to_string());
                                 let message = cause.message();
-                                request_question = Some(match cause.fix() {
+                                request_question = quota.or(Some(match cause.fix() {
                                     Some(fix) => format!("{node} failed: {message}; {fix}"),
                                     None => format!("{node} failed: {message}"),
-                                });
+                                }));
                             } else if let [stop] = menu.as_slice() {
                                 if stop.id.as_str() == "stop" {
                                     request_question = Some(stop.label.clone());
@@ -3053,6 +3022,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             about_the_checks: red_checks.is_some(),
             launch_issues,
             config_drift: None,
+            stopped_on: None,
         },
         DecisionSlotContext {
             shown_slots,

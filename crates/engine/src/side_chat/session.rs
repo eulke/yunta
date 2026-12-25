@@ -32,7 +32,7 @@ use super::references::Answer;
 use super::scratch::{BoxNeeds, Scratch, STEP};
 use super::spending;
 use super::{Person, LOST_AFTER_MS};
-use crate::engine::Engine;
+use crate::engine::{Engine, GatewayTokenRequest};
 use crate::exec_loop::confinement::{bind_provider_network, resolve_provider_secrets};
 use crate::exec_loop::gateway::resolve_keeping_gateway_source;
 use crate::refusal::LaunchFailure;
@@ -173,14 +173,15 @@ impl Engine {
             .map_err(|_| broken("What it reads"))?;
         let token = (resolved.credential == CredentialSource::RunToken)
             .then(|| {
-                self.mint_gateway_session_token(
-                    &ask.ledger,
-                    &self.next_session_id(),
-                    project_of(&state),
-                    ask.person.name(),
-                    spending::gateway_limit(ask.reserved),
-                    LOST_AFTER_MS,
-                )
+                self.mint_gateway_session_token(&GatewayTokenRequest {
+                    run: &ask.ledger,
+                    provider: &runner.provider_id,
+                    cli: runner.declaration.builtin,
+                    project: project_of(&state),
+                    actor: ask.person.name(),
+                    max_tokens: spending::gateway_limit(ask.reserved),
+                    ttl_ms: LOST_AFTER_MS,
+                })
             })
             .flatten()
             .map(|(_, header, token)| RunToken { header, token });
@@ -654,6 +655,7 @@ fn ended_early(end: &SessionEnd, words: &Words<'_>, remote: bool) -> Failure {
             SessionFailureCause::Limit { message, .. }
             | SessionFailureCause::QuotaExhausted { message }
             | SessionFailureCause::RefusedAuthentication { message }
+            | SessionFailureCause::RefusedModel { message }
             | SessionFailureCause::ProtocolError { message } => message.clone(),
             SessionFailureCause::Died { stderr_tail, .. } => {
                 format!("it exited before it answered. {stderr_tail}")

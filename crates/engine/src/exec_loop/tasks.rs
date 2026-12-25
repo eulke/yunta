@@ -106,19 +106,15 @@ pub async fn execute_run_tasks(
 
     ensure_run_tree_leased(engine, run_id, state, &node, true)?;
     let run_tree = engine.resolve_tree_for_run(run_id);
+    let loads = crate::reach::loads(wf_node, &checked.workflow.defaults, &state.config);
     let runners = resolve_runner_chain(
         &launch_config,
+        &state.models,
         events,
         &node,
-        tasks_node
-            .runner
-            .as_ref()
-            .or(checked.workflow.defaults.runner.as_ref()),
+        loads,
+        wf_node.seats(&checked.workflow.defaults).first(),
     )?;
-    let loads = tasks_node
-        .loads
-        .or(checked.workflow.defaults.loads)
-        .unwrap_or(state.config.default_loads);
 
     let mcp_hosts: Vec<String> = tasks_node
         .mcp

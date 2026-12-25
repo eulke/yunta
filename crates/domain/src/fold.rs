@@ -196,6 +196,9 @@ pub struct RunState {
     /// Per-node or wildcard runner overrides recorded at run start.
     #[serde(default)]
     pub runner_overrides: BTreeMap<String, crate::id::RunnerName>,
+    /// The versions the run fixed and the models people picked for it.
+    #[serde(default)]
+    pub models: crate::model::RunModels,
     /// Engine-assigned merge-queue item identifier when this run is an authentic repair child.
     #[serde(default)]
     pub merge_repair_item_id: Option<String>,
@@ -255,6 +258,7 @@ impl Default for RunState {
             changed_paths: BTreeSet::new(),
             ask_always: false,
             runner_overrides: BTreeMap::new(),
+            models: crate::model::RunModels::default(),
             merge_repair_item_id: None,
             worker_interruptions: BTreeMap::new(),
             active_calls: BTreeMap::new(),
@@ -420,6 +424,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             spend_project,
             ask_always,
             runner_overrides,
+            models,
             merge_repair_item_id,
             ..
         } => {
@@ -439,6 +444,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.spend_project = spend_project.clone();
             state.ask_always = *ask_always;
             state.runner_overrides = runner_overrides.clone();
+            state.models = models.clone();
             state.merge_repair_item_id = merge_repair_item_id.clone();
             state.status = RunStatus::Running;
         }
@@ -510,9 +516,15 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             let entry = state.grants.entry(scope).or_insert(0);
             *entry = entry.saturating_add(*amount);
         }
-        EventBody::RunnerRebound { runner, config } => {
+        EventBody::RunnerRebound {
+            runner,
+            config,
+            model,
+        } => {
             state.config.runners.insert(runner.clone(), config.clone());
+            state.models.rebind(runner, model.clone());
         }
+        EventBody::ModelPicked { pick, .. } => state.models.picks.push(pick.clone()),
         EventBody::NodeStarted {
             node,
             visit,
@@ -1350,6 +1362,7 @@ mod tests {
                 body: EventBody::RunnerRebound {
                     runner: builder.clone(),
                     config: rebound.clone(),
+                    model: None,
                 },
             },
         );
@@ -1469,6 +1482,7 @@ mod tests {
                     spend_project: Some("payments".into()),
                     ask_always: false,
                     runner_overrides: BTreeMap::new(),
+                    models: Default::default(),
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,

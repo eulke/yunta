@@ -12,6 +12,7 @@ import type {
   SideChat,
   ThreadEntryBody,
 } from "../../protocol/generated";
+import { shownRows } from "../models/modelPicker";
 import {
   type Action,
   type Call,
@@ -133,6 +134,10 @@ class Screen {
       }
       case "read_chat":
         return this.react(model.chatRead(structuredClone(this.chat)));
+      case "read_models":
+        return this.react(model.modelsRead(read.refresh, structuredClone(at.models)));
+      case "read_providers":
+        return this.react(model.providersRead([]));
       default:
         throw new Error(`${read.kind} is no read`);
     }
@@ -193,8 +198,22 @@ class Screen {
         const picked = this.model.menu().find(({ label }) => label === step.item);
         return this.act({ kind: "pick", item: found(picked, step.item).does });
       }
-      case "pick_runner":
-        return this.act({ kind: "resume_with", runner: step.runner });
+      case "open_models":
+        expect(this.writing().buttons.some(({ model }) => model !== null)).toBe(true);
+        return this.act({ kind: "model", act: { kind: "open" } });
+      case "pick_model": {
+        const sections = this.model.models(this.now)?.sections ?? [];
+        const section = sections.find(({ name }) => name === step.provider);
+        const rows = shownRows(found(section, step.provider));
+        const row = rows.find(({ label }) => label === step.model);
+        const { picks } = found(row, step.model);
+        return this.act({
+          kind: "model",
+          act: { kind: "step", step: { kind: "pick", picks } },
+        });
+      }
+      case "close_models":
+        return this.act({ kind: "model", act: { kind: "close" } });
       case "resume_from_checkpoint":
         expect(this.model.header(this.now)?.offersCheckpoint).toBe(true);
         return this.act({ kind: "resume_from_checkpoint" });
@@ -324,8 +343,9 @@ class Screen {
         this.next("resolve");
         this.at = momentCalled(step.to);
         const run = structuredClone(this.at.run);
-        const granted = step.granted === undefined ? {} : { granted: step.granted };
-        return this.react(model.answered({ run, rebound: [], ...granted }, this.now));
+        const { granted, picked } = step;
+        const result = { run, rebound: [], ...(granted && { granted }), ...(picked && { picked }) };
+        return this.react(model.answered(result, this.now));
       }
       case "acted": {
         const acts = ["stop", "close", "resume", "sync"];
@@ -391,6 +411,11 @@ class Screen {
         return this.model.voiceUnread(read.params, error);
       case "read_chat":
         return this.model.chatUnread(error);
+      case "read_models":
+        return this.model.modelsUnread(read.refresh);
+      // What stops a provider stays unknown, and nothing waits for it.
+      case "read_providers":
+        return { send: [], focus: null, open: null };
       default:
         throw new Error(`${read.kind} is no read`);
     }
@@ -430,8 +455,9 @@ class Screen {
           text: params.text,
           notes: params.notes ?? [],
           answers: params.answers ?? {},
+          model: params.model,
           revision: params.expected_revision,
-        }).toEqual({ text: undefined, notes: [], answers: {}, ...answer });
+        }).toEqual({ text: undefined, notes: [], answers: {}, model: undefined, ...answer });
         return;
       }
       case "interrupt_sent": {
@@ -441,12 +467,12 @@ class Screen {
       }
       case "act_sent": {
         const call = this.sent.shift();
-        const { method, runner, force = false } = step;
+        const { method, model, force = false } = step;
         expect({
           method: `run.${call?.kind}`,
-          runner: call?.kind === "resume" ? call.params.runner_override : undefined,
+          model: call?.kind === "resume" ? call.params.model : undefined,
           force: call?.kind === "delete" && call.params.force === true,
-        }).toEqual({ method, runner, force });
+        }).toEqual({ method, model, force });
         return;
       }
       case "grant_sent": {
@@ -516,6 +542,9 @@ class Screen {
       }
       case "box_shows":
         return states(withDefaults(step), shownBox(this.writing()));
+      case "models_open":
+        expect(model.models(this.now) !== null).toBe(step.open);
+        return;
       case "no_box": {
         const box = model.writingBox(this.now);
         expect(["reading", "read_only"]).toContain(box.kind);
@@ -666,6 +695,10 @@ function readMethod(call: Call): string | null {
       return call.params.text == null && !call.params.notes?.length ? "decision.get" : null;
     case "read_chat":
       return call.params.after == null ? "side_chat.get" : null;
+    case "read_models":
+      return "provider.models";
+    case "read_providers":
+      return "provider.status";
     default:
       return null;
   }
@@ -729,7 +762,7 @@ function shownOpens(opens: Opens | null): ShownOpens | null {
 }
 
 /** What a button and a note say when a step leaves it out. */
-const BUTTON = { to: null, main: false, recommended: false, off: null };
+const BUTTON = { to: null, main: false, recommended: false, off: null, model: null };
 const NOTE = { says: "", removable: true };
 
 function withDefaults(step: StepOf<"box_shows">) {
@@ -742,7 +775,10 @@ function withDefaults(step: StepOf<"box_shows">) {
 }
 
 function shownBox(seen: Writing): Record<keyof ShownBox, unknown> {
-  const buttons = seen.buttons.map(({ press: _, ...button }) => button);
+  const buttons = seen.buttons.map(({ press: _, model, ...button }) => ({
+    ...button,
+    model: model?.label ?? null,
+  }));
   const notes = seen.notes.map(({ place, words, says, removable }) => ({
     place,
     words,

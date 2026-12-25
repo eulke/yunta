@@ -371,13 +371,35 @@ impl Paints<'_> {
         let button = |button: &Button| self.act(writing, button);
         left.extend(writing.buttons.iter().filter(aside).map(button));
         let mut right: Vec<&Button> = writing.buttons.iter().filter(|held| !aside(held)).collect();
-        if right
-            .iter()
-            .all(|held| matches!(held.press, Press::Option(_)))
-        {
+        // A decision says first what goes forward.
+        if matches!(writing.to, AddresseeKind::Decision { .. }) {
             right.reverse();
         }
-        self.sides(left, right.into_iter().map(button).collect())
+        let right = right.into_iter().flat_map(|held| self.way(writing, held));
+        self.sides(left, right.collect())
+    }
+
+    /// A button, after the pill with the model it goes on with when it has one. Both share a row
+    /// where they fit.
+    fn way(&self, writing: &Writing, button: &Button) -> Vec<RowInk> {
+        let theme = self.pen.theme;
+        let act = self.act(writing, button);
+        let Some(model) = &button.model else {
+            return vec![act];
+        };
+        let opens = format!(" {}", theme.opens_glyph());
+        let label = self.pen.narrower(display_width(&opens)).short(&model.label);
+        let style = if writing.off.is_some() {
+            theme.muted()
+        } else {
+            theme.body()
+        };
+        let pill = (self.pen.row()).stop(Stop::Model, format!("{label}{opens}"), style);
+        if pill.used + BUTTON_GAP + act.used <= self.pen.cells {
+            vec![pill.gap(BUTTON_GAP).then(act)]
+        } else {
+            vec![pill, act]
+        }
     }
 
     /// A button of the box: the digit that presses it, what it does and where the run goes then.

@@ -20,9 +20,10 @@ use yunta_desktop::workspaces_model::format_operation_inputs_for_display;
 use yunta_domain::document::Part;
 use yunta_domain::event::CapKind;
 use yunta_domain::id::{DecisionId, RunId, SessionId};
+use yunta_domain::model::ModelPick;
 use yunta_protocol::methods::{Method, PartNote};
 use yunta_protocol::thread::ThreadEntryBody;
-use yunta_render::run_window::{ANSWER, READ_AGAIN, RESUME_FROM_CHECKPOINT, SEND_AGAIN, TAKE_BACK};
+use yunta_render::run_window::{ANSWER, RESUME_FROM_CHECKPOINT, SEND_AGAIN, TAKE_BACK};
 use yunta_testkit::run_window::{
     RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, ShownBox, ShownButton,
     ShownCall, ShownChatBox, ShownChatRow, ShownConfirmation, ShownFocus, ShownGoing, ShownHeader,
@@ -85,6 +86,12 @@ fn stated<T: PartialEq + Debug>(name: &str, seen: T, stated: Option<&T>) -> Outc
     }
 }
 
+/// Lines as somebody hears them: what is between backticks is in the letters of code, and the
+/// marks are not read.
+fn heard(lines: &[String]) -> Vec<String> {
+    lines.iter().map(|line| line.replace('`', "")).collect()
+}
+
 fn labels(painted: Vec<Painted>) -> Vec<String> {
     painted.into_iter().map(|at| at.label).collect()
 }
@@ -113,6 +120,11 @@ fn inputs(given: &BTreeMap<String, String>) -> Vec<String> {
     .collect()
 }
 
+/// The model a request goes on with, when it names one.
+fn model_of(params: &Value) -> Outcome<Option<ModelPick>> {
+    serde_json::from_value(params["model"].clone()).map_err(|error| error.to_string())
+}
+
 /// The words of the select for each limit, and back.
 const CAPS: [(CapKind, &str); 7] = [
     (CapKind::Tokens, "Weighted tokens of the run"),
@@ -131,8 +143,8 @@ fn is_of_the_bar(at: &Painted) -> bool {
         "run-interrupt",
         "run-ask-in-side-chat",
         "run-start-over",
-        "run-change-runner",
         "run-resume",
+        "run-continue",
         "run-start-follow-up",
         "run-set-up-follow-up",
     ];
@@ -154,7 +166,26 @@ fn shown_button(at: &Painted) -> ShownButton {
         main: !at.shortcut.is_empty(),
         recommended,
         off: Some(at.description.clone()).filter(|off| !off.is_empty()),
+        model: None,
     }
+}
+
+/// The buttons of the bar among all that is `painted`, each with the model of the pill that
+/// stands right before it.
+fn shown_buttons(painted: &[Painted]) -> Vec<ShownButton> {
+    let mut buttons = Vec::new();
+    let mut model = None;
+    for at in painted {
+        if at.id == "run-model-reads" {
+            model = Some(at.says().to_string());
+        } else if is_of_the_bar(at) {
+            buttons.push(ShownButton {
+                model: model.take(),
+                ..shown_button(at)
+            });
+        }
+    }
+    buttons
 }
 
 /// The options stand in the order the eye reads them, which is not the order of the script.
@@ -379,6 +410,21 @@ impl<'a> Driver<'a> {
         self.desk.click(&press.id)
     }
 
+    /// Picks the row that reads `model` under the heading of `provider`.
+    fn picks_the_model(&mut self, provider: &str, model: &str) -> Outcome {
+        let mut under = String::new();
+        let mut rows = self.desk.painted().into_iter().filter(|at| {
+            if at.id.starts_with("model-provider-") {
+                under.clone_from(&at.label);
+            }
+            at.role == "RadioButton" && under == provider && at.label == model
+        });
+        let row = rows.next();
+        drop(rows);
+        let row = row.ok_or_else(|| format!("the picker has no {model} of {provider}"))?;
+        self.desk.click_in("model-list", &row.id)
+    }
+
     /// The start of the ids of the exchange that asked `question` and has `button`.
     fn presses_in_the_chat(
         &mut self,
@@ -458,10 +504,9 @@ impl<'a> Driver<'a> {
                 self.desk.click(&found.id)
             }
             Step::Pick { item } => self.desk.pick("run-menu", item),
-            Step::PickRunner { runner } => {
-                self.desk.write("run-runner-name", runner.as_str())?;
-                self.desk.click("run-runner-continue")
-            }
+            Step::OpenModels {} => self.desk.click("run-model-pill"),
+            Step::PickModel { provider, model } => self.picks_the_model(provider, model),
+            Step::CloseModels {} => self.desk.press("escape"),
             Step::ResumeFromCheckpoint {} => {
                 let id = "run-resume-from-checkpoint";
                 same(&self.desk.label(id).as_str(), &RESUME_FROM_CHECKPOINT)?;
@@ -601,10 +646,18 @@ impl<'a> Driver<'a> {
                 daemon.answer(&[Method::DecisionNote], |_| Ok(json!(kept)))?;
             }
             Step::Refuse { code, fix } => daemon.refuse(refusal(*code, fix))?,
-            Step::Answered { to, granted } => {
+            Step::Answered {
+                to,
+                granted,
+                picked,
+            } => {
                 let run = daemon.goes_to(to)?;
                 daemon.answer(&[Method::DecisionResolve], |_| {
-                    Ok(json!({ "run": run, "rebound": [], "granted": granted }))
+                    let mut answered = json!({ "run": run, "rebound": [], "granted": granted });
+                    if let Some(picked) = picked {
+                        answered["picked"] = json!(picked);
+                    }
+                    Ok(answered)
                 })?;
             }
             Step::Acted { to } => {
@@ -759,6 +812,7 @@ impl<'a> Driver<'a> {
                     text: said(&params["text"]),
                     notes: notes(&params["notes"])?,
                     answers,
+                    model: model_of(&params)?,
                     revision: params["expected_revision"].as_u64().unwrap_or_default(),
                 };
                 same(&sent, answer)
@@ -770,13 +824,13 @@ impl<'a> Driver<'a> {
             }
             Step::ActSent {
                 method,
-                runner,
+                model,
                 force,
             } => {
                 let sent = self.desk.daemon.served().sent.pop_front();
                 let sent = sent.ok_or("the window sent nothing")?;
                 same(&sent.method.name(), &method.as_str())?;
-                same(&sent.params["runner_override"], &json!(runner))?;
+                same(&model_of(&sent.params)?, model)?;
                 same(&(sent.params["force"] == true), force)
             }
             Step::GrantSent { cap, amount, node } => {
@@ -839,7 +893,6 @@ impl<'a> Driver<'a> {
 
     fn opens(&mut self, opens: &ShownOpens) -> Outcome {
         match opens {
-            ShownOpens::RunnerPicker => self.desk.at("run-runner").map(drop),
             ShownOpens::Run(run) => {
                 let active = |s: &yunta_desktop::DesktopStore| s.active_session_id.clone();
                 let shown = self.desk.store.read_with(&self.desk.cx, |s, _| active(s));
@@ -890,6 +943,7 @@ impl<'a> Driver<'a> {
                 }
                 same(&self.desk.label("run-read-only"), words)
             }
+            Step::ModelsOpen { open } => same(&self.desk.shows("model-list"), open),
             Step::ConfirmationShows(stated) => self.confirmation_shows(stated),
             Step::WaitingShows { questions } => {
                 self.uncovers()?;
@@ -999,10 +1053,14 @@ impl<'a> Driver<'a> {
             stated("recipients", listed, Some(recipients))?;
         }
         let done = labels(self.numbered("run-done-"));
-        stated("done", done, it.done.as_ref())?;
+        stated("done", done, it.done.as_deref().map(heard).as_ref())?;
         stated("heading", heading, it.heading.as_ref())?;
         let details = labels(self.numbered("run-asks-more-"));
-        stated("details", details, it.details.as_ref())?;
+        stated(
+            "details",
+            details,
+            it.details.as_deref().map(heard).as_ref(),
+        )?;
         let unchecked = labels(self.numbered("run-asks-inputs-"));
         let given = it.unchecked_inputs.as_ref().map(inputs);
         stated("unchecked inputs", unchecked, given.as_ref())?;
@@ -1019,8 +1077,7 @@ impl<'a> Driver<'a> {
         stated("placeholder", text.placeholder, it.placeholder.as_ref())?;
         let note = self.desk.label("run-from");
         stated("note", note, it.note.as_ref())?;
-        let bar = self.desk.painted().into_iter().filter(is_of_the_bar);
-        let bar: Vec<_> = bar.map(|button| shown_button(&button)).collect();
+        let bar = shown_buttons(&self.desk.painted());
         if let Some(off) = &it.off {
             self.box_is_off(off, &bar)?;
         }
@@ -1028,20 +1085,22 @@ impl<'a> Driver<'a> {
         stated("buttons", bar, it.buttons.clone().map(by_label).as_ref())
     }
 
-    /// Whether every button is off by one reason, which the box says once.
+    /// Whether every button is off by one reason, which the window says once.
     fn box_is_off(&mut self, off: &str, bar: &[ShownButton]) -> Outcome {
         let says = self.desk.label("run-why-0");
         let all = |why: &str| bar.iter().all(|button| button.off.as_deref() == Some(why));
         let is_off = match off {
             // One button that is off by itself is what the case says of that button.
             "" => bar.len() < 2 || says.is_empty() || !all(&says),
-            off => says == off && all(off),
+            off => all(off),
         };
-        if is_off {
-            Ok(())
-        } else {
-            Err(format!("off: the box says `{says}` over {bar:?}"))
+        if !is_off {
+            return Err(format!("off: the box says `{says}` over {bar:?}"));
         }
+        if off.is_empty() {
+            return Ok(());
+        }
+        same(&self.desk.times_told(off), &1)
     }
 
     fn notes(&mut self) -> Outcome<Vec<ShownNote>> {
@@ -1096,9 +1155,9 @@ impl<'a> Driver<'a> {
         let refused = self.desk.label("run-refused");
         stated("refused", refused, it.refused.as_ref())?;
         if reads_again {
-            let why = self.desk.label("run-why-not");
-            stated("confirm", READ_AGAIN.to_string(), it.confirm.as_ref())?;
-            return stated("blocked", why, it.blocked.as_ref());
+            let again = self.desk.at("run-read-again")?;
+            stated("confirm", again.label, it.confirm.as_ref())?;
+            return stated("blocked", again.description, it.blocked.as_ref());
         }
         let confirm = self.desk.at("run-confirm")?;
         stated("confirm", confirm.label, it.confirm.as_ref())?;

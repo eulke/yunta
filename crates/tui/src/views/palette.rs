@@ -296,6 +296,10 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, &'static st
                 ("Enter / x", "Edit a setting / remove the local override"),
                 ("← → / Enter", "Choose a value / keep it in this draft"),
                 ("+ / c", "Add a runner / add a command"),
+                (
+                    "← → / Enter",
+                    "On a runner: its model or fallbacks / open it",
+                ),
                 ("y / e", "Toggle Advanced YAML / open $EDITOR"),
                 ("I", "Initialize starter project config (Admin)"),
                 ("M", "Open Migrations for advisory config diffs"),
@@ -327,7 +331,7 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, &'static st
                 ("J / K / PgUp/Dn", "Scroll the provider's detail"),
                 ("p", "Probe how the provider would launch; sends no turn"),
                 ("T", "Test it with one turn, which uses tokens"),
-                ("r", "Refresh provider status and model catalogs"),
+                ("r", "Look for new models and read the status again"),
                 ("q / Esc", "Return to the list"),
             ]);
         }

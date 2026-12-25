@@ -9,7 +9,7 @@
 //! Everywhere else it is the first line of the text, where the person sees what they send.
 
 use yunta_domain::document::{Part, Passage};
-use yunta_domain::id::{Digest, RunnerName};
+use yunta_domain::id::Digest;
 use yunta_protocol::methods::RunRequest;
 use yunta_protocol::side_chat::{ReferenceTarget, RunReference};
 use yunta_protocol::thread::DecisionDeadline;
@@ -17,6 +17,7 @@ use yunta_protocol::views::DecisionMenuEntry;
 
 use super::deciding::Keeping;
 use super::*;
+use crate::next_model::{same_model_button, ModelPill};
 
 /// What a quoted line stands for when the person sends work back with no word of their own.
 const SEE_THE_PLACE: &str = "See the quoted line.";
@@ -26,6 +27,8 @@ const AN_APPROVER_ANSWERS: &str = "You can read this run. An approver answers it
 const READING_ONLY: &str = "You can read this run.";
 /// What stands for the box while a command runs, or while whom to write to next is on its way.
 const NOBODY_WORKS: &str = "No agent is working now.";
+/// The last line over the text while what can be done is on its way, for a moment.
+pub(super) const READING_OPTIONS: &str = "Reading what it offers…";
 
 /// Something of the evidence a person points at, to quote it or to ask about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -275,8 +278,10 @@ pub enum Press {
     Option(OptionId),
     AskInSideChat,
     StartOver,
-    ChangeRunner,
+    /// Goes on with the stopped run and the model it has.
     Resume,
+    /// Goes on with the model on the pill: resumes the run, or answers its failure with a retry.
+    Continue,
     StartFollowUp,
     /// Opens New run with what a start from here lacks.
     SetUpFollowUp,
@@ -294,6 +299,8 @@ pub struct Button {
     pub recommended: bool,
     /// Why it is off. A withheld option can be pressed all the same: it asks the daemon again.
     pub off: Option<String>,
+    /// The model it goes on with, on a control painted before the button, which opens the picker.
+    pub model: Option<ModelPill>,
 }
 
 /// Somebody the box can write to.
@@ -449,8 +456,17 @@ impl RunWindow {
                 if self.retry_waits(run) {
                     writing.details.push(TonedLine::plain(super::RETRY_WAITS));
                 }
+                let stopped = run.stopped_on.as_ref();
+                let was_using = stopped.and_then(|stopped| {
+                    let name = &stopped.model.as_ref()?.name;
+                    Some(format!("The {} step was using {name}.", stopped.step))
+                });
+                writing.details.extend(was_using.map(TonedLine::plain));
             }
             _ => {}
+        }
+        if self.waits_for_models() {
+            writing.details.push(TonedLine::plain(READING_OPTIONS));
         }
         if let Some(line) = off {
             for button in &mut writing.buttons {
@@ -468,7 +484,7 @@ impl RunWindow {
         run.status == RunStatus::Stopped
             && failure
                 .and_then(|decision| decision.resolved_option.as_ref())
-                .is_some_and(|option| option.as_str() == "retry")
+                .is_some_and(|option| option.as_str() == RETRY)
     }
 
     // Whom it writes to.
@@ -519,7 +535,7 @@ impl RunWindow {
         // Its address can open the window before the thread says who answers what.
         self.back_to_the_box();
         self.chosen = Some(key(&to));
-        self.mark_what_the_box_shows()
+        self.the_box_shows()
     }
 
     pub(super) fn write_to(&mut self, to: &AddresseeKind) -> Reaction {
@@ -528,7 +544,7 @@ impl RunWindow {
             return Reaction::default();
         }
         self.chosen = Some(key(to));
-        Reaction::focus(Focus::Text).and(self.mark_what_the_box_shows())
+        Reaction::focus(Focus::Text).and(self.the_box_shows())
     }
 
     fn which_decision(&self, at: &DecisionId) -> Option<(String, DecisionId)> {
@@ -672,6 +688,9 @@ impl RunWindow {
                 ..button(Press::AskInSideChat, "Ask in side chat")
             });
         }
+        if self.waits_for_models() {
+            return buttons;
+        }
         match &to.to {
             AddresseeKind::Session { session } => {
                 if self.allows(&RunAct::Interrupt {
@@ -706,12 +725,11 @@ impl RunWindow {
                     off: off_without_words("Say what should change first."),
                     ..button(Press::StartOver, "Start over")
                 });
-                if self.allows(&RunAct::Resume { runner: None }) {
-                    buttons.push(button(Press::ChangeRunner, "Change runner…"));
-                    buttons.push(Button {
+                if self.allows(&RunAct::Resume) {
+                    buttons.extend(self.ways_on(Button {
                         main: !written,
-                        ..button(Press::Resume, "Resume")
-                    });
+                        ..button(Press::Resume, self.resume_word(run))
+                    }));
                 }
             }
             AddresseeKind::NextRun { .. } => {
@@ -733,7 +751,18 @@ impl RunWindow {
         buttons
     }
 
+    /// What going on with the stopped run and the model it has is called.
+    pub(super) fn resume_word(&self, run: &RunView) -> &'static str {
+        // The box says that a retry waits for the resume, so it must have one.
+        if self.retry_waits(run) {
+            "Resume"
+        } else {
+            same_model_button(run)
+        }
+    }
+
     pub(super) fn press(&mut self, press: Press, now: Timestamp) -> Reaction {
+        self.close_the_picker();
         let WritingBox::Writing(writing) = self.writing_box(now) else {
             return Reaction::default();
         };
@@ -760,11 +789,8 @@ impl RunWindow {
             },
             Press::AskInSideChat => self.ask_aside(),
             Press::StartOver => self.ask_to(RunAct::StartOver, now),
-            Press::ChangeRunner => Reaction {
-                open: Some(Opens::RunnerPicker),
-                ..Reaction::default()
-            },
-            Press::Resume => self.ask_to(RunAct::Resume { runner: None }, now),
+            Press::Resume => self.ask_to(RunAct::Resume, now),
+            Press::Continue => self.ask_to_continue(now),
             Press::StartFollowUp => self.start_follow_up(),
             Press::SetUpFollowUp => Reaction {
                 open: Some(Opens::NewRun {
@@ -1113,7 +1139,7 @@ impl RunWindow {
     }
 }
 
-fn button(press: Press, label: &str) -> Button {
+pub(super) fn button(press: Press, label: &str) -> Button {
     Button {
         press,
         label: label.to_string(),
@@ -1121,10 +1147,6 @@ fn button(press: Press, label: &str) -> Button {
         main: false,
         recommended: false,
         off: None,
+        model: None,
     }
-}
-
-/// The runner of an act that names one, in words.
-pub(super) fn with_runner(runner: Option<&RunnerName>) -> String {
-    runner.map_or_else(String::new, |runner| format!(" with {runner}"))
 }

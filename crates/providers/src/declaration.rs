@@ -261,8 +261,8 @@ fn min_version_req(major: u64, minor: u64, patch: u64) -> VersionReq {
 mod tests {
     use super::*;
 
-    /// Runtime lookup and passive discovery consume every registered CLI.
-    /// Reached by: `crates/providers/catalog/src/lib.rs`, `crates/providers/src/discovery.rs`
+    /// Runtime lookup finds every registered CLI by its ID and by its binary.
+    /// Reached by: `crates/providers/catalog/src/lib.rs`
     #[test]
     fn registry_binds_every_profile_to_a_unique_declaration() {
         let declarations = builtin_declarations();
@@ -275,8 +275,6 @@ mod tests {
             for name in [profile.id, profile.binary] {
                 assert_eq!(declaration_for(name).as_ref(), Some(decl));
             }
-            let catalog = crate::discovery::passive_catalog(Some(cli), (None, Vec::new()));
-            assert_eq!(catalog.models, profile.families());
         }
         assert!(declaration_for("unregistered").is_none());
     }

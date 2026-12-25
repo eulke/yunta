@@ -11,11 +11,14 @@ use surco_tokens::Tone;
 use crate::geometry::{hard_wrap_tokens, truncate_to_width};
 use crate::intent::SettingsScope;
 use crate::settings::{display_value, field_choices, readable, rule_hints};
+use crate::state::settings::runners::{runner_line, RunnerLine};
 use crate::state::settings::{local_value, value_text, Edit, Selection};
 use crate::state::{InitPreview, TuiApp};
 use crate::theme::TuiTheme;
-use crate::views::{render_cockpit_header, render_status_bar};
+use crate::views::text_box::wrapped;
+use crate::views::{cell_at, render_cockpit_header, render_status_bar, runners};
 use yunta_domain::settings::{ConfigField, ConfigForm, ConfigQuantity};
+use yunta_render::runner_settings::{RunnerRow, RunnerSettings, FROM_OTHER_LAYERS};
 
 /// Renders the three-scope Settings editor screen with clamped viewport scrolling.
 pub(crate) fn render_settings(
@@ -67,6 +70,7 @@ pub(crate) fn render_settings(
     let inner_h = usize::from(body_area.height.saturating_sub(2)).max(1);
 
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut selected = None;
     let scopes = [
         SettingsScope::Person,
         SettingsScope::Project,
@@ -110,7 +114,7 @@ pub(crate) fn render_settings(
                 theme.tone(Tone::Warning),
             ));
         }
-        render_fields(&mut lines, app, inner_w, inner_h, theme);
+        selected = render_fields(&mut lines, app, inner_w, inner_h, theme);
     } else {
         if is_uninit_project {
             for chunk in hard_wrap_tokens(
@@ -297,7 +301,7 @@ pub(crate) fn render_settings(
 
     let block = Block::default()
         .title(truncate_to_width(
-            &title,
+            &theme.words(&title),
             usize::from(body_area.width.saturating_sub(2)),
             theme.ellipsis(),
         ))
@@ -325,11 +329,12 @@ pub(crate) fn render_settings(
             | Edit::Order {
                 adding: Some(_), ..
             } => "Type to filter  ↑↓ choose  Enter use  Esc back",
-            Edit::Order { .. } | Edit::Switch { .. } | Edit::Remove { .. } => {
-                "Enter confirm  Esc cancel"
-            }
+            Edit::Order { .. } | Edit::Remove { .. } => "Enter confirm  Esc cancel",
+            Edit::Name("runners") => "Enter choose its model  Esc cancel",
             _ => "Enter keep · Esc cancel · Ctrl+U clear",
         }
+    } else if structured && is_admin && cfg.fields.selected().and_then(runner_line).is_some() {
+        "Enter open  ←→ model, fallbacks  + add  x remove  w save  ? keys"
     } else if structured && is_admin {
         "Enter edit  x reset  w save  Tab scope  ? keys"
     } else if cfg.fields.form.is_some() && cfg.fields.advanced && !app.editing_settings {
@@ -351,7 +356,20 @@ pub(crate) fn render_settings(
     } else {
         "Tab scope | e $EDITOR | i line | w save CAS | j/k scroll | r reload | ? keys"
     };
-    render_status_bar(frame, status_area, mode, scope.as_str(), hints, theme);
+    let hints = with_keys(hints, theme);
+    render_status_bar(frame, status_area, mode, scope.as_str(), &hints, theme);
+    if let Some(row) = selected {
+        // The border of the list and the sign of the cursor go before a line.
+        let anchor = cell_at(body_area, 3, row + 1);
+        runners::paint_open(frame, app, anchor, area, theme);
+    }
+}
+
+/// `hints` with the names of the arrow keys that `theme` has.
+fn with_keys(hints: &str, theme: &TuiTheme) -> String {
+    hints
+        .replace("↑↓", theme.up_down_keys())
+        .replace("←→", theme.left_right_keys())
 }
 
 /// Six entries leave room for the current setting, input, help and error at 60×24.
@@ -366,7 +384,6 @@ fn reference_warning(form: &ConfigForm, field: &ConfigField) -> Option<&'static 
     form.catalog.as_ref()?;
     let value = local_value(form, &field.path)?;
     let reference = match field.path.as_slice() {
-        [g, _, k] if g == "runners" && (k == "provider" || k == "fallback") => true,
         [g, _, k] if g == "commands" && k == "environment" => true,
         _ => field.path == ["guards"],
     };
@@ -385,35 +402,47 @@ fn reference_warning(form: &ConfigForm, field: &ConfigField) -> Option<&'static 
     .then_some("Unresolved reference. Check before launch.")
 }
 
+/// Paints the fields and what it says of the selected one, and returns the line of the screen the
+/// selected one is on.
 fn render_fields(
     lines: &mut Vec<Line<'static>>,
     app: &TuiApp,
     width: usize,
     height: usize,
     theme: &TuiTheme,
-) {
+) -> Option<usize> {
     let fields = &app.config_state(app.settings_scope).fields;
     let (Some(form), Some(field)) = (&fields.form, fields.selected()) else {
-        return;
+        return None;
+    };
+    let runner_rows = fields.runners.settings.runners();
+    let columns = runners::Columns::of(&runner_rows, width);
+    let row_of = |field: &ConfigField| -> Option<&RunnerRow> {
+        let Some(RunnerLine::Runner(runner)) = runner_line(field) else {
+            return None;
+        };
+        runner_rows.iter().find(|row| row.runner == runner)
     };
     let mut bottom = vec![Line::default()];
-    let detail = field.effective.as_ref().map_or_else(
-        || field.path.join("."),
-        |v| {
-            format!(
-                "{} · Effective: {}",
-                field.path.join("."),
-                readable(field, v)
-            )
-        },
-    );
-    for line in hard_wrap_tokens(&detail, width).into_iter().take(2) {
+    let detail = match (row_of(field), &field.effective) {
+        (Some(row), _) => runners::about(row, fields.runners.part_of(&row.runner)),
+        (None, None) => field.path.join("."),
+        (None, Some(v)) => format!(
+            "{} · Effective: {}",
+            field.path.join("."),
+            readable(field, v)
+        ),
+    };
+    for line in hard_wrap_tokens(&theme.words(&detail), width)
+        .into_iter()
+        .take(2)
+    {
         bottom.push(Line::styled(line, theme.primary()));
     }
     if field.rules.is_some() {
         let hints = rule_hints(field);
         if !hints.is_empty() {
-            for line in hard_wrap_tokens(&hints.join(" · "), width)
+            for line in hard_wrap_tokens(&theme.words(&hints.join(" · ")), width)
                 .into_iter()
                 .take(3)
             {
@@ -430,8 +459,7 @@ fn render_fields(
             field,
         } = edit
         {
-            let choices =
-                field_choices(form, &field.path, &app.provider_models).unwrap_or_default();
+            let choices = field_choices(form, &field.path, &[]).unwrap_or_default();
             bottom.push(Line::styled(
                 truncate_to_width(&choices.hint, width, theme.ellipsis()),
                 accent,
@@ -464,10 +492,10 @@ fn render_fields(
                 } else {
                     format!(" · {detail}")
                 };
-                let prefix = if i == *at { "›" } else { " " };
+                let prefix = if i == *at { theme.cursor_glyph() } else { " " };
                 let row = format!("{prefix} {}  {target}{detail}", i + 1);
                 bottom.push(Line::styled(
-                    truncate_to_width(&row, width, theme.ellipsis()),
+                    truncate_to_width(&theme.words(&row), width, theme.ellipsis()),
                     if i == *at {
                         theme.selected()
                     } else {
@@ -475,38 +503,25 @@ fn render_fields(
                     },
                 ));
             }
-            bottom.push(Line::styled("↑↓ select  ←→ move  + add  x remove", accent));
-        } else if let Edit::Switch { name, .. } = edit {
-            let runner = form.values.get("runners").and_then(|r| r.get(name));
-            let current = |k: &str| {
-                runner
-                    .and_then(|r| r.get(k))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("default")
-            };
-            let review = format!(
-                "{} Review model {} and effort {}.",
-                edit.prompt(),
-                current("model"),
-                current("effort")
-            );
-            for chunk in hard_wrap_tokens(&review, width).into_iter().take(3) {
-                bottom.push(Line::styled(chunk, theme.tone(Tone::Warning)));
+            let keys = with_keys("↑↓ select  ←→ move  + add  x remove", theme);
+            bottom.push(Line::styled(keys, accent));
+        } else if let Edit::Remove { says, .. } = edit {
+            for words in hard_wrap_tokens(says.as_deref().unwrap_or_default(), width) {
+                bottom.push(Line::styled(words, theme.tone(Tone::Warning)));
             }
-            bottom.push(Line::styled(
-                "Enter keep both · x reset both · Esc cancel",
-                accent,
-            ));
-        } else if matches!(edit, Edit::Remove { .. }) {
             bottom.push(Line::styled(
                 truncate_to_width(&edit.prompt(), width, theme.ellipsis()),
                 accent,
             ));
         } else {
             let (before, after) = app.settings_edit_line.split_at_cursor();
-            let prompt = format!("{} › {before}|{after}", edit.prompt())
-                .replace('\t', "⇥")
-                .replace('\n', "↵\n");
+            let prompt = format!(
+                "{} {} {before}|{after}",
+                edit.prompt(),
+                theme.cursor_glyph()
+            )
+            .replace('\t', "⇥")
+            .replace('\n', "↵\n");
             let chunks = hard_wrap_tokens(&prompt, width);
             let cursor = chunks
                 .iter()
@@ -533,7 +548,7 @@ fn render_fields(
                 }
                 let first = window_start(at, menu.rows.len());
                 for (i, row) in menu.rows.iter().enumerate().skip(first).take(MENU_ROWS) {
-                    let prefix = if i == at { "›" } else { " " };
+                    let prefix = if i == at { theme.cursor_glyph() } else { " " };
                     let style = if i == at {
                         theme.selected()
                     } else if matches!(row.action, Selection::Blocked(_)) {
@@ -585,15 +600,29 @@ fn render_fields(
             }
         }
     } else {
-        let help = if field.description.is_empty() {
-            "Enter to edit this field."
+        if runner_line(field).is_some() {
+            if row_of(field).is_some_and(|row| row.inherited) {
+                bottom.push(Line::styled(FROM_OTHER_LAYERS, theme.muted()));
+            }
+            // A project with no name yet has nothing to say the runners are for.
+            let project = app.new_runs.opened_name().map(str::to_owned);
+            if project.is_some() || app.settings_scope == SettingsScope::Person {
+                let project = project.filter(|_| app.settings_scope == SettingsScope::Project);
+                for words in wrapped(&RunnerSettings::new(project).lead(), width) {
+                    bottom.push(Line::styled(words, theme.muted()));
+                }
+            }
         } else {
-            &field.description
-        };
-        bottom.push(Line::styled(
-            truncate_to_width(help, width, theme.ellipsis()),
-            theme.muted(),
-        ));
+            let help = if field.description.is_empty() {
+                "Enter to edit this field."
+            } else {
+                &field.description
+            };
+            bottom.push(Line::styled(
+                truncate_to_width(help, width, theme.ellipsis()),
+                theme.muted(),
+            ));
+        }
         if let Some(warning) = reference_warning(form, field) {
             bottom.push(Line::styled(warning, theme.tone(Tone::Warning)));
         }
@@ -620,18 +649,46 @@ fn render_fields(
     }
     let mut rows = Vec::new();
     let mut section = "";
-    let mut selected = 0;
+    let mut selected = 0..1;
     for (index, item) in form.fields.iter().enumerate() {
+        let is_runner = runner_line(item).is_some();
         if item.section != section {
             section = &item.section;
-            rows.push(Line::styled(
-                truncate_to_width(section, width, theme.ellipsis()),
-                theme.primary(),
-            ));
+            rows.push(if is_runner {
+                columns.heading(section, theme)
+            } else {
+                Line::styled(
+                    truncate_to_width(section, width, theme.ellipsis()),
+                    theme.primary(),
+                )
+            });
         }
         let active = index == fields.cursor;
+        if let Some(row) = row_of(item) {
+            let on = active.then(|| fields.runners.part_of(&row.runner));
+            let lines = runners::lines(row, on, &columns, theme);
+            if active {
+                selected = rows.len()..rows.len() + lines.len();
+            }
+            rows.extend(lines);
+            continue;
+        }
         if active {
-            selected = rows.len();
+            selected = rows.len()..rows.len() + 1;
+        }
+        if is_runner {
+            let words = format!(
+                "{} + {}",
+                if active { theme.cursor_glyph() } else { " " },
+                item.label
+            );
+            let style = if active {
+                theme.selected()
+            } else {
+                theme.muted()
+            };
+            rows.push(Line::styled(words, style));
+            continue;
         }
         let local = local_value(form, &item.path);
         let text = match local {
@@ -649,9 +706,7 @@ fn render_fields(
             }
             Some(value) => readable(item, &value_text(&display_value(&item.path, value))),
             None => match item.path.as_slice() {
-                [group, _, key] if group == "runners" && key == "model" => "Automatic".into(),
-                [group, _, key] if group == "runners" && key == "fallback" => "None".into(),
-                [group, _, _] if group == "runners" || group == "commands" => "Default".into(),
+                [group, _, _] if group == "commands" => "Default".into(),
                 _ => item.effective.as_ref().map_or_else(
                     || "Inherited".to_owned(),
                     |v| format!("{} · inherited", readable(item, v)),
@@ -659,14 +714,15 @@ fn render_fields(
             },
         };
         let left = (width / 2).min(31);
-        let prefix = if active { "› " } else { "  " };
+        let prefix = if active { theme.cursor_glyph() } else { " " };
         let label = truncate_to_width(
-            &format!("{prefix}{}", item.label),
+            &format!("{prefix} {}", item.label),
             left.saturating_sub(1),
             theme.ellipsis(),
         );
         let label = crate::geometry::pad_to_width(&label, left, theme.ellipsis());
-        let value = truncate_to_width(&text, width.saturating_sub(left), theme.ellipsis());
+        let value = theme.words(&text);
+        let value = truncate_to_width(&value, width.saturating_sub(left), theme.ellipsis());
         let style = if active {
             theme.selected()
         } else {
@@ -688,8 +744,12 @@ fn render_fields(
     }
     let visible = height.saturating_sub(lines.len() + bottom.len());
     let first = selected
+        .start
         .saturating_sub(visible / 2)
+        .max(selected.end.saturating_sub(visible))
         .min(rows.len().saturating_sub(visible));
+    let on_screen = lines.len() + selected.start.saturating_sub(first);
     lines.extend(rows.into_iter().skip(first).take(visible));
     lines.extend(bottom);
+    Some(on_screen)
 }

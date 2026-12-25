@@ -64,6 +64,7 @@ fn run_created_event(run: &RunId) -> Event {
             spend_project: None,
             ask_always: false,
             runner_overrides: BTreeMap::new(),
+            models: Default::default(),
             merge_repair_item_id: None,
             workflow_pack: None,
             workflow_pack_digest: None,
@@ -1717,6 +1718,9 @@ fn confined_runs_follow_the_launch_record(store: &yunta_store::backend::ControlS
             model: "sonnet".into(),
             resume_handle: None,
             requested_model: None,
+            model_name: None,
+            cli: None,
+            effort: None,
             review_role: None,
             runner_name: None,
             launch: SessionLaunch {

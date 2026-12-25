@@ -1,22 +1,34 @@
-// @vitest-environment jsdom
-// Runs the New run script on the rendered screen: each case on a fresh app, each person step as
-// the clicks and keys a person makes, each daemon step as the answer to the request the screen
-// sent, and each observation read from what the page shows and what a screen reader is told.
+// Runs the New run script on the rendered screen, for the two suites that do: each case on a fresh
+// app, each person step as the clicks and keys a person makes, each daemon step as the answer to
+// the request the screen sent, and each observation read from what the page shows and what a screen
+// reader is told.
 //
-// Each case runs twice. On a wide screen the pickers open beside their pills and the start is a
-// click on its button; on a narrow one they rise from the bottom and the start is its keys.
+// On a wide screen the pickers open beside their pills and the start is a click on its button; on
+// a narrow one they rise from the bottom and the start is its keys.
 //
-// - A step on an option, a model, a decision or a branch opens the picker that holds it, and so
-//   does reading one: the closed screen shows an option only through its pill.
+// - A step on an option, a decision or a branch opens the picker that holds it, and so does
+//   reading one: the closed screen shows an option only through its pill.
 // - On a control that takes no input, as every one does while a start is in flight, a step does
 //   what a person can: it presses it, and asserts nothing.
 //
 // Reached by: `crates/testkit/data/new_run_script.json`, `crates/protocol/src/views.rs`.
 
-import { cleanup, screen, within } from "@testing-library/react";
+import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DaemonStub, onScreenOf, renderApp, type Sent, settle } from "./newRunApp";
+import { describe, expect, it } from "vitest";
+import { onScreenOf, settle } from "../../lib/onScreen";
+import {
+  asRead,
+  atTheMoment,
+  listOnScreen,
+  openPicker,
+  runInPicker,
+  ScriptedLists,
+  wordsOf,
+} from "../models/pickerOnScreen";
+import { bare, runSteps } from "../models/pickerScript";
+import { ALL_STEPS, BACK_TO_DEFAULTS, CHOOSE_BY_STEP } from "./newRun";
+import { DaemonStub, renderApp, type Sent } from "./newRunApp";
 import {
   REQUEST_FIELD,
   refusalOf,
@@ -25,6 +37,7 @@ import {
   SCRIPT,
   type ScriptCase,
   type Step,
+  scriptLists,
   type Verdict,
 } from "./newRunScript";
 
@@ -34,20 +47,19 @@ interface Way {
   readonly startsBy: "button" | "keys";
 }
 
-const WAYS: Way[] = [
-  { name: "a wide screen, with the button", width: 1440, startsBy: "button" },
-  { name: "a narrow screen, with the keys", width: 390, startsBy: "keys" },
-];
+export const WIDE: Way = {
+  name: "a wide screen, with the button",
+  width: 1440,
+  startsBy: "button",
+};
+
+export const NARROW: Way = { name: "a narrow screen, with the keys", width: 390, startsBy: "keys" };
 
 type PillName = "Workflow" | "Model" | "Decisions" | "Options";
 
 /** Text `user.type` types as written: `{` and `[` open key names unless doubled. */
 function typed(text: string): string {
   return text.replaceAll("{", "{{").replaceAll("[", "[[");
-}
-
-function wordsOf(element: Element | null | undefined): string {
-  return (element?.textContent ?? "").replace(/\s+/g, " ").trim();
 }
 
 /** The words of an exact accessible name, whatever a pattern would read in them. */
@@ -60,8 +72,15 @@ class Driver {
   readonly daemon = new DaemonStub();
   /** The requests no `*_sent` step took yet, oldest first. */
   private taken = 0;
+  private readonly lists: ScriptedLists;
 
-  constructor(readonly way: Way) {}
+  constructor(
+    readonly way: Way,
+    { lists }: ScriptCase,
+  ) {
+    this.lists = new ScriptedLists(lists?.by_step, (changes) => scriptLists(lists, changes));
+    this.daemon.answers["provider.models"] = this.lists.call;
+  }
 
   // What is on screen.
 
@@ -84,10 +103,6 @@ class Driver {
       name: /^(Workflow|Model|Decisions|Options): /,
       hidden: true,
     });
-  }
-
-  picker(): HTMLElement | null {
-    return screen.queryByRole("dialog");
   }
 
   notice(): HTMLElement | null {
@@ -150,10 +165,60 @@ class Driver {
   // What the person does.
 
   async close() {
-    if (!this.picker()) return;
+    if (!openPicker()) return;
+    if (this.goesBack()) await this.back();
     await this.user.keyboard("{Escape}");
     await settle();
-    expect(this.picker(), "Escape closes the picker").toBeNull();
+    expect(openPicker(), "Escape closes the picker").toBeNull();
+  }
+
+  // The picker of models.
+
+  models(): HTMLElement {
+    const picker = openPicker();
+    if (!picker?.matches("[aria-label=Model], [aria-label=Models]")) {
+      throw new Error("the picker of models is closed");
+    }
+    return picker;
+  }
+
+  /** The way back from the models of a row, when there is one. */
+  private goesBack(): HTMLElement | null {
+    return screen.queryByRole("button", { name: "Back to every step" });
+  }
+
+  private async back() {
+    const left = wordsOf(this.models().querySelector(".picker-back h3"));
+    if (this.way.startsBy === "button") await this.user.keyboard("{Escape}");
+    else await this.user.click(this.goesBack() ?? this.missing("way back"));
+    expect(document.activeElement, "the focus is on the row they left").toBe(this.stepRow(left));
+  }
+
+  private async closeModels() {
+    const sheet = within(this.models()).queryByRole("button", { name: "Done" });
+    expect(sheet !== null, "a sheet says how to close it").toBe(this.way.startsBy === "keys");
+    if (sheet) await this.user.click(sheet);
+    else await this.close();
+    expect(document.activeElement, "the focus is back on the pill").toBe(this.modelPill());
+  }
+
+  private modelPill(): HTMLElement | undefined {
+    return this.pills().find((pill) => pill.ariaLabel?.startsWith("Model: "));
+  }
+
+  private stepRow(label: string): HTMLElement {
+    const rows = [...this.models().querySelectorAll<HTMLElement>(".step-row")];
+    return rows.find((row) => row.dataset.steps === label) ?? this.missing(label);
+  }
+
+  /** What each row of steps says, `ALL_STEPS` first when it is there. */
+  private stepRows() {
+    return [...this.models().querySelectorAll<HTMLElement>(".step-row")].map((row) => {
+      const [steps, model] = [row.querySelector("span"), row.querySelector("b")].map(wordsOf);
+      expect(row.ariaLabel?.startsWith(`${steps}: `), "a reader hears its steps").toBe(true);
+      const { changed } = row.dataset;
+      return { steps, model, changed: changed === "true", stop: wordsOf(row.querySelector("em")) };
+    });
   }
 
   /** Opens the picker of a pill, unless it is open or cannot be. */
@@ -165,14 +230,16 @@ class Driver {
 
   private async openFrom(find: () => HTMLElement | undefined): Promise<HTMLElement | null> {
     if (find()?.getAttribute("aria-expanded") !== "true") {
+      const asked = this.daemon.sent.length;
       await this.close();
       const opener = find();
       if (!opener) throw new Error("nothing on screen opens it");
       await this.user.click(opener);
       await settle();
+      this.passOver(asked);
     }
-    expect(this.picker() === null, "a start in flight opens nothing").toBe(this.isStarting());
-    return this.picker();
+    expect(openPicker() === null, "a start in flight opens nothing").toBe(this.isStarting());
+    return openPicker();
   }
 
   async start() {
@@ -212,20 +279,6 @@ class Driver {
   async pickWorkflow(name: string) {
     const picker = await this.open("Workflow");
     if (picker) await this.user.click(within(picker).getByRole("option", { name: named(name) }));
-  }
-
-  async pickModel(path: string | null, runner: string | null) {
-    const picker = await this.open("Model");
-    if (!picker) return;
-    const only = within(picker).queryByRole("radiogroup");
-    if (only) {
-      const model = SCRIPT.models.find((candidate) => candidate.name === runner);
-      const label = [model?.model, model?.effort].filter(Boolean).join(" · ");
-      await this.user.click(within(only).getByRole("radio", { name: named(label) }));
-      return;
-    }
-    const list = within(picker).getByRole("combobox", { name: `Model for ${path ?? "all steps"}` });
-    await this.user.selectOptions(list, runner ?? "");
   }
 
   async decide(gate: string, answer: string | null) {
@@ -278,8 +331,21 @@ class Driver {
     });
   }
 
-  untaken(): Sent[] {
-    return this.daemon.sent.slice(this.taken);
+  /**
+   * Takes the question a person asks on the way to a picker, which no step states: a screen takes
+   * them out of the field they type in, and closes the picker they pick a model in, before it opens
+   * another. There were `asked` requests before.
+   */
+  private passOver(asked: number) {
+    const onTheWay = this.daemon.sent.splice(asked);
+    expect(onTheWay.map(({ method }) => method)).toEqual(
+      onTheWay.length > 0 ? ["run.preflight"] : [],
+    );
+  }
+
+  nothingLeft() {
+    expect(this.daemon.sent.slice(this.taken)).toEqual([]);
+    this.lists.nothingLeft();
   }
 
   async run(step: Step) {
@@ -308,8 +374,23 @@ class Driver {
       case "pick_workflow":
         await this.pickWorkflow(step.workflow);
         break;
-      case "pick_model":
-        await this.pickModel(step.path ?? null, step.runner ?? null);
+      case "open_models":
+        await this.open("Model");
+        break;
+      case "close_models":
+        await this.closeModels();
+        break;
+      case "enter_models":
+        await this.user.click(this.stepRow(step.row));
+        break;
+      case "back_to_steps":
+        await this.back();
+        break;
+      case "choose_by_step":
+        await this.user.click(screen.getByRole("button", { name: CHOOSE_BY_STEP }));
+        break;
+      case "back_to_defaults":
+        await this.user.click(screen.getByRole("button", { name: BACK_TO_DEFAULTS }));
         break;
       case "decide":
         await this.decide(step.gate, step.answer ?? null);
@@ -367,8 +448,12 @@ class Driver {
       case "start_sent":
         this.take("run.start", { return_after_commit: true }, step);
         break;
+      case "models_listed":
+      case "models_asked":
+        this.lists.take(step);
+        break;
       case "nothing_sent":
-        expect(this.untaken()).toEqual([]);
+        this.nothingLeft();
         break;
       case "field_shows":
         expect(this.shows(await this.field(step.field))).toBe(step.text);
@@ -396,12 +481,59 @@ class Driver {
       case "pills_show":
         expect(
           this.pills().map((pill) => {
-            const label = wordsOf(pill);
-            const [name] = (pill.ariaLabel ?? "").split(`: ${label}`);
-            return { name, label, state: pill.dataset.pill };
+            const [name] = (pill.ariaLabel ?? "").split(": ");
+            return { name, label: wordsOf(pill), state: pill.dataset.pill };
           }),
         ).toEqual(step.pills);
         break;
+      case "model_pill_shows": {
+        const { step: _step, provider: _inTheMark, ...stated } = step;
+        const pill = this.modelPill() ?? this.missing("model pill");
+        const marks = [...pill.querySelectorAll<SVGElement>(".provider-mark")];
+        // A problem takes the place of the marks.
+        const problem = stated.state === "problem" ? { marks: [] } : {};
+        const shown = {
+          label: wordsOf(pill),
+          marks: marks.map((mark) => mark.dataset.cli).filter(Boolean),
+          spoken: pill.ariaLabel,
+          state: pill.dataset.pill,
+        };
+        expect(bare(shown)).toEqual(bare({ ...stated, ...problem }));
+        break;
+      }
+      case "models_open":
+        expect(openPicker() !== null).toBe(step.open);
+        break;
+      case "step_models_show": {
+        const { step: _step, ...stated } = step;
+        const picker = this.models();
+        const rows = this.stepRows();
+        const all = rows.find(({ steps }) => steps === ALL_STEPS);
+        const shown = {
+          all: all?.model,
+          rows: rows.filter((row) => row !== all),
+          keep: wordsOf(picker.querySelector(".step-keep")),
+          back_to_defaults:
+            within(picker).queryByRole("button", { name: BACK_TO_DEFAULTS }) !== null,
+        };
+        const read = stated.rows.map((row) => ({ ...row, stop: asRead(row.stop) }));
+        expect(bare(shown)).toEqual(bare({ ...stated, rows: read }));
+        break;
+      }
+      case "models_show": {
+        const { step: _step, ...stated } = step;
+        const picker = this.models();
+        const heading = wordsOf(picker.querySelector(".picker-back h3"));
+        const by_step = within(picker).queryByRole("button", { name: CHOOSE_BY_STEP }) !== null;
+        const shown = {
+          title: heading || picker.ariaLabel,
+          goes_back: this.goesBack() !== null,
+          by_step,
+          ...listOnScreen(picker),
+        };
+        expect(bare(shown)).toEqual(bare(stated));
+        break;
+      }
       case "summary_says":
         expect(screen.getByText(step.words)).toBeTruthy();
         break;
@@ -417,7 +549,7 @@ class Driver {
       }
       case "notice_says": {
         const says = [...(this.notice()?.querySelectorAll("p") ?? [])].map(wordsOf).join(" ");
-        expect(says || null).toBe(step.words?.replaceAll("`", "") ?? null);
+        expect(says || null).toBe(asRead(step.words) ?? null);
         break;
       }
       case "ways_out": {
@@ -442,45 +574,32 @@ class Driver {
       case "screen_open":
         expect(screen.queryByRole("main") !== null).toBe(step.open);
         break;
-      default: {
-        const unknown: never = step;
-        throw new Error(`no step ${JSON.stringify(unknown)}`);
-      }
+      default:
+        await runInPicker(this.user, step);
+        if (step.step === "enter_in_search") expect(openPicker(), "Enter is done").toBeNull();
     }
     await settle();
   }
 }
 
-beforeEach(() => vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true));
-
-afterEach(() => {
-  cleanup();
-  vi.unstubAllGlobals();
-  vi.restoreAllMocks();
-});
-
 async function run(way: Way, scriptCase: ScriptCase) {
   onScreenOf(way.width);
-  const driver = new Driver(way);
+  const driver = new Driver(way, scriptCase);
   renderApp();
   await settle();
-  for (const [index, step] of scriptCase.steps.entries()) {
-    try {
-      await driver.run(step);
-    } catch (failure) {
-      if (failure instanceof Error) {
-        failure.message = `step ${index + 1} ${JSON.stringify(step)}: ${failure.message}`;
-      }
-      throw failure;
-    }
-  }
-  expect(driver.untaken(), "the case ends with requests it does not state").toEqual([]);
+  await runSteps(scriptCase.steps, (step) => driver.run(step));
+  driver.nothingLeft();
   expect(driver.daemon.unanswered, "the screen asked what no step answers").toEqual([]);
 }
 
-describe.each(WAYS)("the New run screen runs the script on $name", (way) => {
-  it.each(SCRIPT.cases.map((scriptCase) => [scriptCase.name, scriptCase] as const))(
-    "%s",
-    (_name, scriptCase) => run(way, scriptCase),
-  );
-});
+/** Every case of the script, on a screen of this way. */
+export function runScriptOn(way: Way) {
+  atTheMoment(SCRIPT.now);
+
+  describe(`the New run screen runs the script on ${way.name}`, () => {
+    it.each(SCRIPT.cases.map((scriptCase) => [scriptCase.name, scriptCase] as const))(
+      "%s",
+      (_name, scriptCase) => run(way, scriptCase),
+    );
+  });
+}

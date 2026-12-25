@@ -6,6 +6,10 @@
 //! same table and does what it says. A key that is not in the table does nothing, or is a letter
 //! of the text being written.
 //!
+//! The picker of models is the exception. It is the same in every place that opens one, so its
+//! keys are its own, [`ModelKeys`](crate::state::model_picker::ModelKeys) does what they say, and
+//! the table has only the terminal's while it is open.
+//!
 //! To add a key, add its entry where it works. An entry that would do nothing at this time is
 //! left out, not painted off: a person who reads it can press it.
 
@@ -15,13 +19,13 @@ use surco_tty::{KeyCode, KeyEvent, KeyModifiers};
 use yunta_domain::id::DecisionId;
 use yunta_protocol::thread::AddresseeKind;
 use yunta_render::run_window::{
-    Action, ChatAct, MenuAct, Press, WritingBox, ANSWER, READ_AGAIN, RESUME_FROM_CHECKPOINT,
-    SEND_AGAIN, TAKE_BACK,
+    Action, Button, ChatAct, MenuAct, Press, WritingBox, ANSWER, READ_AGAIN,
+    RESUME_FROM_CHECKPOINT, SEND_AGAIN, TAKE_BACK,
 };
 
 use super::evidence::{About, Evidence, ItemAct, Section};
 use super::laid::{Pane, Position, Stop};
-use super::{Fold, Keyboard, RunScreen, Turn, Wants};
+use super::{as_open, Fold, Keyboard, RunScreen, Turn, Wants};
 
 /// How far an arrow goes: one row, one line, one thing.
 const ONE: isize = 1;
@@ -60,6 +64,9 @@ const fn shift(code: KeyCode) -> Chord {
 
 /// Why an Enter did nothing. A terminal does not tell a key held down from one pressed twice.
 const TOO_SOON: &str = "Enter came too soon after the last one. Press it again.";
+
+/// The option of a failure that opens the session that stopped again.
+const RETRY: &str = "retry";
 
 impl Chord {
     /// Whether `key` is this chord. Shift is part of a letter, and terminals differ on whether
@@ -114,6 +121,7 @@ pub(crate) enum Does {
     ToListItem(isize),
     TakeListItem,
     CloseList,
+    CloseModels,
     Leave,
     Inbox,
     Palette,
@@ -311,6 +319,10 @@ impl RunScreen {
             self.list_keys(&mut table);
             return table.0;
         }
+        if self.models().is_some() {
+            table.terminal(Some(Does::CloseModels));
+            return table.0;
+        }
         match (self.keyboard, self.field()) {
             (Keyboard::Chat, _) => self.chat_keys(&mut table),
             (Keyboard::Evidence, _) => self.evidence_keys(&mut table),
@@ -368,6 +380,7 @@ impl RunScreen {
             );
         }
         self.option_keys(table, true);
+        self.way_on_keys(table);
         if let Some(writing) = self.writing() {
             let messages = matches!(
                 writing.to,
@@ -446,6 +459,42 @@ impl RunScreen {
         }
     }
 
+    /// The button that goes on from where a session stopped: the main one of the two ways, else
+    /// the one that takes what the pill says.
+    fn way_on(&self) -> Option<&Button> {
+        let writing = self.writing().filter(|writing| writing.off.is_none())?;
+        let stopped = writing.buttons.iter().any(|button| button.model.is_some());
+        let goes_on = |button: &&Button| match &button.press {
+            Press::Resume | Press::Continue => true,
+            Press::Option(option) => stopped && option.as_str() == RETRY,
+            _ => false,
+        };
+        let ways = writing.buttons.iter().filter(goes_on);
+        let mut ways = ways.filter(|button| button.off.is_none());
+        let leads = ways.clone().find(|button| button.main);
+        let says = ways.clone().find(|button| button.model.is_some());
+        leads.or(says).or_else(|| ways.next())
+    }
+
+    /// `u` and `o`, while the box has a way on.
+    fn way_on_keys(&self, table: &mut Table) {
+        let Some(way_on) = self.way_on() else {
+            return;
+        };
+        let goes_on = Does::Button(way_on.press.clone());
+        table.row("u", &[letter('u')], way_on.label.clone(), goes_on);
+        if self.has_a_pill() {
+            table.row("o", &[letter('o')], "Model", Does::Press(Stop::Model));
+        }
+    }
+
+    /// Whether the box says a model that a person can change now.
+    fn has_a_pill(&self) -> bool {
+        let writing = self.writing().filter(|writing| writing.off.is_none());
+        let mut buttons = writing.iter().flat_map(|writing| &writing.buttons);
+        buttons.any(|button| button.model.is_some())
+    }
+
     /// `d`, where a decision waits and the person looks at something else.
     fn decision_key(&self, table: &mut Table) {
         let in_the_box = self.writing().and_then(|writing| match &writing.to {
@@ -485,27 +534,12 @@ impl RunScreen {
             );
         }
         let checkpoint = self.window.header(self.now);
-        if let Some(resume) = button(&Press::Resume) {
-            table.list(
-                "u",
-                &[letter('u')],
-                resume.label.clone(),
-                Does::Button(Press::Resume),
-            );
-        } else if checkpoint.is_some_and(|header| header.offers_checkpoint) {
+        if self.way_on().is_none() && checkpoint.is_some_and(|header| header.offers_checkpoint) {
             table.list(
                 "u",
                 &[letter('u')],
                 RESUME_FROM_CHECKPOINT,
                 Does::Press(Stop::Checkpoint),
-            );
-        }
-        if let Some(runner) = button(&Press::ChangeRunner) {
-            table.list(
-                "o",
-                &[letter('o')],
-                runner.label.clone(),
-                Does::Button(Press::ChangeRunner),
             );
         }
         for item in self.window.menu() {
@@ -854,6 +888,7 @@ impl RunScreen {
             Stop::Amount | Stop::LimitAmount => words("Change the amount"),
             Stop::Text => words("Write"),
             Stop::Recipient | Stop::Cap | Stop::Node => words("Choose another"),
+            Stop::Model => self.has_a_pill().then_some(Cow::from("Choose another")),
             Stop::Button(press) => {
                 let writing = self.writing()?;
                 let mut buttons = writing.buttons.iter();
@@ -933,7 +968,17 @@ impl RunScreen {
                 Turn::default()
             }
             Some(entry) => self.does(entry.does),
-            None => self.type_in(event),
+            None => match self.models() {
+                Some(_) if held => {
+                    self.says = Some(TOO_SOON.to_string());
+                    Turn::default()
+                }
+                Some(models) => {
+                    let step = self.model_keys.press(event, &as_open(&models));
+                    self.step_in_the_models(step)
+                }
+                None => self.type_in(event),
+            },
         };
         settled.and(turn)
     }
@@ -1036,6 +1081,7 @@ impl RunScreen {
             }
             Does::TakeListItem => return self.take_the_pick(),
             Does::CloseList => self.picking = None,
+            Does::CloseModels => return self.close_the_models(),
             Does::Leave => return Turn::wants(Wants::Out),
             Does::Inbox => return Turn::wants(Wants::Inbox),
             Does::Palette => return Turn::wants(Wants::Palette),
@@ -1068,7 +1114,6 @@ impl RunScreen {
             return;
         }
         self.on = None;
-        self.position = Position::Tail;
         self.follow();
     }
 

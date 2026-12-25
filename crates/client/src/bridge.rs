@@ -19,6 +19,7 @@ use url::Url;
 use yunta_domain::document::{Part, Passage};
 use yunta_domain::event::CapKind;
 use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId, RunnerName, SessionId};
+use yunta_domain::model::{ModelPick, NotAPick};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AckResult, DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, DelegatedActor,
@@ -154,11 +155,13 @@ pub enum BridgeCommand {
         interrupt: bool,
         session: Option<String>,
     },
-    /// `/yunta decide [--decision <id>] <option> [text...]`
+    /// `/yunta decide [--decision <id>] <option> [--model <pick>] [text...]`
     Decide {
         option: OptionId,
         text: Option<String>,
         decision: Option<DecisionId>,
+        /// The model a `retry` goes on with. The engine refuses it with any other option.
+        model: Option<ModelPick>,
     },
     /// `/yunta note [--decision <id>] <address> <text...>`
     Note {
@@ -169,8 +172,13 @@ pub enum BridgeCommand {
     },
     /// `/yunta stop`
     Stop,
-    /// `/yunta resume [--runner <name>]`
-    Resume { runner: Option<RunnerName> },
+    /// `/yunta resume [--runner <name>] [--model <pick>]`
+    ///
+    /// The engine refuses both at once, as it does for every other client.
+    Resume {
+        runner: Option<RunnerName>,
+        model: Option<ModelPick>,
+    },
     /// `/yunta close`
     Close,
     /// `/yunta grant <amount> [--cap <cap>] [--node <path>]`
@@ -216,6 +224,8 @@ enum RawBridgeSubcommand {
     Decide {
         #[arg(long)]
         decision: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
         option: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         text: Vec<String>,
@@ -231,6 +241,8 @@ enum RawBridgeSubcommand {
     Resume {
         #[arg(long)]
         runner: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
     },
     Close,
     Grant {
@@ -285,6 +297,11 @@ pub fn parse_bridge_command_args(args_str: &str) -> Result<BridgeCommand, Protoc
         ));
     }
     Ok(cmd)
+}
+
+fn read_model(written: Option<String>) -> Result<Option<ModelPick>, ProtocolError> {
+    let model = written.map(|text| text.parse()).transpose();
+    model.map_err(|why: NotAPick| ProtocolError::invalid("invalid_model", why.to_string()))
 }
 
 /// Parses the argument string following `/yunta` alongside an optional global `--run <ref>`
@@ -386,6 +403,7 @@ pub fn parse_bridge_command_args_with_run(
         }
         RawBridgeSubcommand::Decide {
             decision,
+            model,
             option,
             text,
         } => {
@@ -407,6 +425,7 @@ pub fn parse_bridge_command_args_with_run(
                 option: option_id,
                 text: (!trimmed_text.is_empty()).then(|| trimmed_text.to_string()),
                 decision: decision_id,
+                model: read_model(model)?,
             })
         }
         RawBridgeSubcommand::Note {
@@ -446,7 +465,7 @@ pub fn parse_bridge_command_args_with_run(
             })
         }
         RawBridgeSubcommand::Stop => Ok(BridgeCommand::Stop),
-        RawBridgeSubcommand::Resume { runner } => {
+        RawBridgeSubcommand::Resume { runner, model } => {
             let runner_name = match runner {
                 Some(raw) => Some(RunnerName::parse(&raw).map_err(|e| {
                     ProtocolError::invalid(
@@ -458,6 +477,7 @@ pub fn parse_bridge_command_args_with_run(
             };
             Ok(BridgeCommand::Resume {
                 runner: runner_name,
+                model: read_model(model)?,
             })
         }
         RawBridgeSubcommand::Close => Ok(BridgeCommand::Close),
@@ -633,6 +653,7 @@ pub async fn execute_bridge_command(
             option,
             text,
             decision,
+            model,
         } => {
             let decision_id =
                 resolve_open_decision(client, run_id, decision.or(explicit_decision_id)).await?;
@@ -646,6 +667,7 @@ pub async fn execute_bridge_command(
                         text,
                         answers: BTreeMap::new(),
                         notes: Vec::new(),
+                        model,
                         delegated_actor,
                         expected_revision: None,
                     }),
@@ -712,7 +734,7 @@ pub async fn execute_bridge_command(
                 .await?;
             Ok(BridgeCommandOutcome::RunStopped)
         }
-        BridgeCommand::Resume { runner } => {
+        BridgeCommand::Resume { runner, model } => {
             let _: RunView = client
                 .call(
                     "run.resume",
@@ -720,6 +742,7 @@ pub async fn execute_bridge_command(
                         run_id: run_id.clone(),
                         grant_tokens: None,
                         runner_override: runner,
+                        model,
                         delegated_actor,
                     },
                 )
@@ -1191,8 +1214,24 @@ mod tests {
                 option: OptionId::parse("approve").unwrap(),
                 text: Some("ship it cleanly".into()),
                 decision: Some(DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap()),
+                model: None,
             })
         );
+        for written in [
+            "/yunta decide retry --model codex/gpt-6.3-astra:high the quota is out",
+            "/yunta decide --model codex/gpt-6.3-astra:high retry the quota is out",
+        ] {
+            assert_eq!(
+                parse_bridge_command(written).unwrap(),
+                Some(BridgeCommand::Decide {
+                    option: OptionId::parse("retry").unwrap(),
+                    text: Some("the quota is out".into()),
+                    decision: None,
+                    model: Some("codex/gpt-6.3-astra:high".parse().unwrap()),
+                }),
+                "{written}"
+            );
+        }
         assert_eq!(
             parse_bridge_command("/yunta note 4-6@task:t1:src/lib.rs tighten error handling")
                 .unwrap(),
@@ -1213,9 +1252,29 @@ mod tests {
         assert_eq!(
             parse_bridge_command("/yunta resume --runner backup").unwrap(),
             Some(BridgeCommand::Resume {
-                runner: Some(RunnerName::parse("backup").unwrap())
+                runner: Some(RunnerName::parse("backup").unwrap()),
+                model: None,
             })
         );
+        assert_eq!(
+            parse_bridge_command("/yunta resume --model codex/gpt-6.3-astra:high").unwrap(),
+            Some(BridgeCommand::Resume {
+                runner: None,
+                model: Some("codex/gpt-6.3-astra:high".parse().unwrap()),
+            })
+        );
+        for written in [
+            "/yunta resume --model codex/",
+            "/yunta decide retry --model codex/",
+        ] {
+            let refused = parse_bridge_command(written).unwrap_err();
+            assert_eq!(refused.rule.as_deref(), Some("invalid_model"));
+            assert!(
+                refused.fix.contains("opus:high"),
+                "a refusal shows the form: {}",
+                refused.fix
+            );
+        }
         assert_eq!(
             parse_bridge_command("/yunta close").unwrap(),
             Some(BridgeCommand::Close)

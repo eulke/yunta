@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::models::{DoubleModel, ACCOUNT};
+
 /// Script loaded by a compiled protocol double via `--script <path>`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoubleScript {
@@ -16,21 +18,26 @@ pub struct DoubleScript {
     /// When true, the double fails if a model override flag/field/RPC is sent.
     #[serde(default)]
     pub expect_no_model: bool,
+    /// When set, the double fails unless this exact ID is asked for, on a new session and on a
+    /// resumed one.
+    #[serde(default)]
+    pub expect_model: Option<String>,
     /// When set, the double verifies that the exact effort level is forwarded by the driver.
     #[serde(default)]
     pub expect_effort: Option<String>,
     /// Concrete resolved model reported by the double in its handshake/init metadata.
     #[serde(default)]
     pub resolved_model: Option<String>,
-    /// Available models advertised by the double (Codex `model/list` or ACP `configOptions`).
+    /// The models the double offers: what it answers when it is asked for them, and what an ACP
+    /// session says it can run.
     #[serde(default)]
-    pub available_models: Vec<String>,
+    pub models: Vec<DoubleModel>,
     /// When true, `fake-codex` verifies `~/.codex/config.toml` is readable during `model/list`.
     #[serde(default)]
     pub expect_codex_config_readable: bool,
-    /// When true, `fake-codex` returns a JSON-RPC error for `model/list`.
+    /// What the double does when it is asked for its models.
     #[serde(default)]
-    pub model_list_fail: bool,
+    pub model_list: ModelListAnswer,
     /// Whether the double writes the conversation where the real CLI keeps it. A test that gives
     /// the double a home of its own turns it on.
     #[serde(default)]
@@ -103,14 +110,41 @@ impl Default for DoubleScript {
             supports_load_session: true,
             expect_resume_id: None,
             expect_no_model: false,
+            expect_model: None,
             expect_effort: None,
             resolved_model: None,
-            available_models: Vec::new(),
+            models: Vec::new(),
             expect_codex_config_readable: false,
-            model_list_fail: false,
+            model_list: ModelListAnswer::Models,
             keeps: KeepsConversation::Never,
             turns: Vec::new(),
         }
+    }
+}
+
+/// What a double does when it is asked for its models.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelListAnswer {
+    /// Offers [`DoubleScript::models`].
+    #[default]
+    Models,
+    /// Refuses, as a CLI with nobody logged in, and names the account that was.
+    Refuses,
+    /// Never answers.
+    Hangs,
+}
+
+/// What a double says when it refuses to list its models.
+#[must_use]
+pub fn list_refusal() -> String {
+    format!("Session expired for {ACCOUNT}, log in again")
+}
+
+/// Stops the double here until its process is killed.
+pub fn hang() -> ! {
+    loop {
+        std::thread::park();
     }
 }
 
@@ -204,6 +238,9 @@ pub enum TurnAction {
     FailTurn {
         message: String,
     },
+    /// Fails the turn because the provider does not run the model, named as each protocol names
+    /// it apart from its words. An ACP agent refuses it before any turn.
+    RefuseModel,
     ExitWithCode {
         code: i32,
         stderr: String,

@@ -45,7 +45,7 @@ use crate::views::palette::PaletteOverlay;
 use crate::views::run_window::{hands_to_the_run, Key, RunPane, RunWindowView};
 use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::windows::tearoff::{
-    execute_canonical_tear_off, follow_lost_focus, render_tab_body, TabViewHosts,
+    execute_canonical_tear_off, follow_lost_focus, render_tab_body, walk_controls, TabViewHosts,
 };
 use crate::workspace::{
     DesktopStore, EditorTab, FactorySection, FocusedPane, ProjectEntry, TabKind, WindowOrigin,
@@ -224,14 +224,14 @@ impl MainWindow {
         let workflow_canvas =
             cx.new(|cx| WorkflowCanvasView::new(store.clone(), connection.clone(), cx));
         let factory_view = cx.new(|cx| {
-            FactoryWorkspaceView::new(store.clone(), connection.clone(), cx)
+            FactoryWorkspaceView::new(store.clone(), connection.clone(), window, cx)
                 .with_confirmation(confirmation.clone(), WindowOrigin::Main)
         });
         let split_file_inspector = cx.new(|cx| FileInspectorView::new(store.clone(), cx));
         let split_workflow_canvas =
             cx.new(|cx| WorkflowCanvasView::new(store.clone(), connection.clone(), cx));
         let split_factory_view = cx.new(|cx| {
-            FactoryWorkspaceView::new(store.clone(), connection.clone(), cx)
+            FactoryWorkspaceView::new(store.clone(), connection.clone(), window, cx)
                 .with_confirmation(confirmation.clone(), WindowOrigin::Main)
         });
         let new_run = cx.new(|cx| NewRunView::new(store.clone(), connection.clone(), window, cx));
@@ -1274,7 +1274,11 @@ impl MainWindow {
         dock.child(nav).into_any_element()
     }
 
-    fn render_center_workspace(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_center_workspace(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let (
             theme,
             tabs,
@@ -1786,7 +1790,10 @@ impl MainWindow {
         } else {
             active_tab
                 .as_ref()
-                .map(|tab| render_tab_body(tab, &self.store, &self.connection, primary_hosts, cx))
+                .map(|tab| {
+                    let hosts = primary_hosts;
+                    render_tab_body(tab, &self.store, &self.connection, hosts, window, cx)
+                })
                 .unwrap_or_else(|| {
                     div()
                         .flex_1()
@@ -1934,6 +1941,7 @@ impl MainWindow {
                             &self.store,
                             &self.connection,
                             split_hosts,
+                            window,
                             cx,
                         )),
                 )
@@ -2495,7 +2503,7 @@ impl Render for MainWindow {
                     }),
                 )
         });
-        let center = self.render_center_workspace(cx);
+        let center = self.render_center_workspace(window, cx);
         let mask = show_left_drawer.then(|| {
             div()
                 .id("drawer-backdrop")
@@ -2550,6 +2558,9 @@ impl Render for MainWindow {
             .on_mouse_move(cx.listener(Self::handle_dock_drag_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_dock_drag_end))
             .on_key_down(cx.listener(Self::handle_workspace_key_down))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                walk_controls(&this.store, event, window, cx);
+            }))
             .on_action(
                 cx.listener(|this, _: &OpenInbox, window, cx| this.show_inbox(None, window, cx)),
             )

@@ -2,7 +2,7 @@
 
 All notable product releases of Yunta are documented here.
 
-## Unreleased
+## 0.3.0
 
 ### One window for each run
 - A run is one thread in the web app, the desktop app and the terminal UI: the request, each step with what its agents said and did, the plan, the checks, the decisions, the changes, and what was delivered. The line under the title says what the run is doing and when it needs you.
@@ -31,6 +31,7 @@ All notable product releases of Yunta are documented here.
 - Each option of a decision carries the name its workflow or the engine gives it, on every surface: `Approve plan`, `Keep on local branch`, `Retry step`. `decision.get` gave a gate's options no name, so the screens showed the option's id.
 - The steps `decision.get` lists after an option in `next_nodes` are those that start once it is recorded. Before, it listed every step after the gate, so `Keep on local branch` announced the pull request that answer rules out.
 - An option that sends work back to a step this run does not go through is not offered: a quick change that never had a plan no longer lists `Revise plan`. An option nobody can take says why in words.
+- The decision of a failed step lists `rebind` once the configuration changes the runner of that step. Before, it was there from the start, with the reason nobody could take it.
 
 ### Following an earlier run
 - `yunta run <workflow> --follows <run-id>` starts the next request after a run that finished, as well as the correction of one that stopped. A run that follows a finished one starts from the change that run delivered, unless the project's base branch has it or the request names a base, and delivers both. A run that stopped or changed nothing passes on the change it started from. A change that merged on the remote counts too: Yunta fetches the remote's branch and starts there, and the person's own branch stays where it is. MCP's `run_start` and `run_preflight` take `follows` too, and the report says where the run would start.
@@ -38,12 +39,29 @@ All notable product releases of Yunta are documented here.
 - A finished run shows what became of its pull request. Reading the run asks the forge again, at most once every `forge.poll`, and `yunta sync <run-id>` asks at once.
 - `follows` replaces `corrects` in `run.start` and in a run's view, where it is `{ run, includes }` and `includes` names the run whose change the new one delivers as well, `run_follows` replaces the event `run_correction_linked`, and `--follows` replaces `--corrects`.
 
+### Choosing models
+- Whoever starts a run picks an exact version, grouped by provider, with the effort levels that model has. New run says `Opus 5.6 · High` in the web app, the desktop app and the terminal UI, for the whole run or step by step. On the command line it is `yunta run <workflow> --model opus:high --model review=codex/gpt-6.3-astra`, and `--preflight` shows the models before anything starts. MCP and the protocol take the same picks in `models`.
+- Whoever configures writes a rule. `model: opus` follows the newest Opus, no `model:` follows the provider's default, and an ID such as `claude-opus-5-6` stays on that version. Settings shows the rule and the version it stands for. `yunta provider status`, `yunta status` and `yunta config options` say both too: `Latest Opus (Opus 5.6 · High)`.
+- A run fixes its versions when it starts, records them and keeps them. A version that comes out in the middle of a run changes nothing in it. The run and its sessions show the name people know, the effort, and which model took over when a provider refused the account. The receipt names the model each session opened with. A step with `loads: person` runs the default that person set in their CLI, so it says `Codex default` until its session opens.
+- Each CLI lists its own models, with the levels each one takes. Yunta keeps the list, asks again when it is old, and asks at once with `yunta provider models --refresh` or **Look for new models**. A CLI that fails keeps its last list and says why.
+- A run that stops because its account is out of quota or its provider refuses the model goes on with another one, from the step it reached: **Continue** in the apps, `yunta resume <run-id> --model codex/gpt-6.3-astra`, `yunta decide <run-id> retry --model <model>`, MCP, or `/yunta resume --model` from Slack, GitHub or Jira. `yunta` prints the command with a model that can start.
+- A refused model is the account's refusal, like a spent quota: the runner's `fallback` takes over, and no `on_failure` route or automatic retry takes it.
+- `models_allow` judges exact versions. An entry is a version, a family (`claude/opus`) or a whole provider (`claude/*`). While a new version is not allowed, `model: opus` runs the newest one that is. The pickers show a refused model and say why it cannot be picked.
+- Codex takes the effort level `persistent`.
+- Studio offers the runners of the project for a step, with what each one uses. The Providers page lists the models of each provider by family.
+
 ### What you change
+- **Runners:** a family such as `gpt-astra` or `gemini-neon` works for Codex and Antigravity too. It needs the provider's list, so a start that has none asks the CLI, and is refused with `models_not_listed` when the CLI gives none. An `effort` the model lacks is left out with a warning when a rule moves to that model. `yunta config set` and MCP refuse an edit that asks for one.
+- **Organization policies:** an entry of `models_allow` without a provider counts for every provider. A runner on a provider's default is refused with `policy_model_pin_required` only when the provider does not say which version its default is.
+- **Provider lists:** `provider.models` takes `refresh` (`never`, `when_old` or `now`) and returns `provider_name`, `cli`, `source` (`live`, `observed` or `unavailable`), `default_model`, `models` as objects with `id`, `name`, `family`, `latest` and `efforts`, `refused` and `checked_at`. `supports_auto` and the list of plain IDs are gone. `yunta provider models` prints a new table.
+- **Preflight reports:** `execution` holds `steps` with their `seats`, `runners` with their `rule` and `model`, and `providers`. `choices`, `replaces` and `locked` are gone.
+- **Provider status:** each entry of `runner_models` says the runner's `rule`, its `label` in words, the model it stands for in `today` and a `newer` version when there is one.
+- **Runs and events:** `run_created` holds `models`, `runner_rebound` holds `model`, and `model_picked` is new. `session_opened` holds `model_name`, `cli` and `effort`, and a lost session says its `refusal`. A run whose log lacks them shows the model as its configuration writes it.
 - **Runs from an earlier release:** a run whose log holds a `run_correction_linked` event, or a `pull_request_opened` event without its two branches, opens for inspection and is never driven. Every run of an earlier release that opened a pull request or corrected another one holds such an event. Finish or stop those runs before you upgrade.
 - **Corrections:** pass `--follows` where you passed `--corrects`, and `follows` where a client sent `corrects` to `run.start`.
-- **Protocol version:** `protocol_version` is `4`. Update the daemon and its clients together, because a client that sends an earlier one is refused at `initialize` with `incompatible`.
 - **Reading outside your home:** with `permissions.read.mode: allowlist`, a session reads no directory at the top of the file system but the ones the operating system runs from. Mounted disks and directories of your own, such as `/Volumes` or `/data`, were readable. Name one in `permissions.read.allow` of a trusted layer if a session needs it.
 - **Stored state:** a store gains the tables that hold what agents say and each person's side chat, its projections carry version 3 and are rebuilt, and an earlier release does not open it after that. Back it up before you upgrade.
+- **Protocol version:** `protocol_version` is `5`. Update the daemon and its clients together, because a client that sends an earlier one is refused at `initialize` with `incompatible`. Build a client of your own again from the published schemas or SDK.
 
 ## 0.2.0
 

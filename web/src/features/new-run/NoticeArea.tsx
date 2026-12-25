@@ -1,11 +1,11 @@
 import type { ReactNode, Ref } from "react";
 import { ErrorBanner } from "../../components/StateNotice";
+import { Words } from "../../components/Words";
 import type { RemediationAction } from "../../protocol/generated";
 import { useProjectInitMutation } from "../../protocol/queries";
 import type { Draft } from "./draft";
 import { type Notice, type WayOut, wayOutLabel } from "./newRun";
 import { ProjectSetup } from "./ProjectSetup";
-import { Words } from "./Words";
 
 /** What stops the start and the ways out of it, read out once when it comes. */
 export function NoticeArea({

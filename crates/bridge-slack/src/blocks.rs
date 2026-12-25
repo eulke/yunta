@@ -17,6 +17,7 @@ use surco_markdown::{Limits, Message};
 use url::Url;
 use yunta_domain::document::Receipt;
 use yunta_domain::id::OptionId;
+use yunta_domain::model::ModelPick;
 use yunta_protocol::views::{DecisionView, RunView};
 
 use crate::{SlackButton, SlackDecisionCard, SLACK_TEXT_LIMIT};
@@ -200,11 +201,12 @@ pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> 
 /// Builds the 2-step Slack Block Kit confirmation modal for `option`, obeying
 /// the strict 24-character title budget and disclosing consequence routing,
 /// accepted major/blocking findings, note destinations, `reviewRev`, and
-/// shared actor `openedPlaces` progress.
+/// shared actor `openedPlaces` progress. A retry with another `model` says which one.
 #[must_use]
 pub fn build_confirmation_modal(
     decision: &DecisionView,
     option: &OptionId,
+    model: Option<&ModelPick>,
     review_rev: u64,
     opened_places: &BTreeSet<String>,
     private_metadata: &str,
@@ -219,7 +221,7 @@ pub fn build_confirmation_modal(
     let total_places = all_places.len();
 
     let decision_for_slack = decision_without_operation_inputs(decision);
-    let consequences = decision_for_slack
+    let mut consequences = decision_for_slack
         .menu
         .iter()
         .enumerate()
@@ -233,6 +235,7 @@ pub fn build_confirmation_modal(
             )
         })
         .unwrap_or_else(|| vec![format!("Select option `{option}`.")]);
+    consequences.extend(model.map(|model| format!("Goes on with the model `{model}`.")));
 
     let note_count = decision.notes.len();
     let note_noun = if note_count == 1 { "note" } else { "notes" };
@@ -501,6 +504,7 @@ mod tests {
             about_the_checks: false,
             launch_issues: Vec::new(),
             config_drift: None,
+            stopped_on: None,
         };
         let places = decision_review_places(&decision);
         assert_eq!(places.first().map(String::as_str), Some("overview"));
@@ -510,6 +514,7 @@ mod tests {
         let modal = build_confirmation_modal(
             &decision,
             &OptionId::parse("approve").expect("opt"),
+            None,
             7,
             &BTreeSet::new(),
             "{}",
@@ -617,11 +622,13 @@ mod tests {
             about_the_checks: false,
             launch_issues: Vec::new(),
             config_drift: None,
+            stopped_on: None,
         };
 
         let modal = build_confirmation_modal(
             &decision,
             &OptionId::parse("approve").expect("opt"),
+            None,
             9,
             &BTreeSet::new(),
             "{}",
@@ -731,6 +738,7 @@ mod tests {
             about_the_checks: false,
             launch_issues: Vec::new(),
             config_drift: None,
+            stopped_on: None,
         };
 
         let card = build_decision_card(&decision, None);
@@ -743,6 +751,7 @@ mod tests {
         let modal = build_confirmation_modal(
             &decision,
             &OptionId::parse("approve").expect("opt"),
+            None,
             1,
             &BTreeSet::new(),
             "{}",

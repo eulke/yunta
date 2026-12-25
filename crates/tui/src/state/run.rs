@@ -32,19 +32,18 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use yunta_domain::document::Part;
 use yunta_domain::event::CapKind;
-use yunta_domain::id::{
-    DecisionId, FindingId, NodePath, RunId, RunnerName, SessionId, TaskId, Timestamp,
-};
+use yunta_domain::id::{DecisionId, FindingId, NodePath, RunId, SessionId, TaskId, Timestamp};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{Role, SideChatGetParams};
 use yunta_protocol::side_chat::{ReferenceTarget, RunReference};
 use yunta_protocol::thread::{
     AddresseeKind, PlanStanding, StepState, ThreadEntry, ThreadEntryBody, ThreadTask,
 };
-use yunta_protocol::views::{Page, RunView, VoiceMessage};
+use yunta_protocol::views::{Page, ProviderModelsView, ProviderStatusView, RunView, VoiceMessage};
+use yunta_render::model_picker::{ModelRef, ModelsView, PickerAction};
 use yunta_render::run_window::{
-    Action, Call, ChatAct, ChatRow, Confirmation, Focus, Link, MenuAct, NoteGoing, Opens, Press,
-    Quoted, Reaction, RunWindow, TonedLine, Writing, WritingBox,
+    Action, Call, ChatAct, ChatRow, Confirmation, Focus, Link, MenuAct, ModelAct, NoteGoing, Opens,
+    Press, Quoted, Reaction, RunWindow, TonedLine, Writing, WritingBox,
 };
 
 use crate::intent::TextEditBuffer;
@@ -52,6 +51,8 @@ use crate::run_calls::RunCall;
 use evidence::{About, Aim, Evidence, Item, ItemAct, Reads, Recorded, Section, Sheet};
 use laid::{Laid, Memo, PieceId, Position, Stop};
 use opened::StartsAt;
+
+use super::model_picker::{as_open, ModelKeys, Step};
 
 /// How long the entry a person was taken to stands out: long enough to find it, and gone before
 /// it reads as a state.
@@ -92,7 +93,6 @@ pub(crate) struct Picking {
 #[derive(Debug, Clone, PartialEq)]
 enum Takes {
     Recipient(Vec<AddresseeKind>),
-    Runner(Vec<RunnerName>),
     Cap(Vec<CapKind>),
     Node(Vec<Option<NodePath>>),
 }
@@ -113,8 +113,6 @@ pub(crate) enum Wants {
     NewRun {
         request: String,
     },
-    /// The runners the project has, for [`RunScreen::pick_runner`].
-    Runners,
     /// The text of the box in the person's own editor.
     EditText,
     OpenFile {
@@ -223,6 +221,8 @@ pub(crate) struct RunScreen {
     comes_to: Option<ComesTo>,
     pub(crate) texts: Texts,
     pub(crate) picking: Option<Picking>,
+    /// Where the keys are in the picker of models, while it is open.
+    pub(crate) model_keys: ModelKeys,
     pub(crate) position: Position,
     pub(crate) chat_position: Position,
     /// The first row of the box that shows, over what stays put.
@@ -283,6 +283,7 @@ impl RunScreen {
             comes_to: None,
             texts: Texts::default(),
             picking: None,
+            model_keys: ModelKeys::default(),
             position: Position::Tail,
             chat_position: Position::Tail,
             desk_top: 0,
@@ -544,6 +545,15 @@ impl RunScreen {
                 Ok(chat) => window.question_taken(chat),
                 Err(error) => window.question_refused(error),
             },
+            Call::ReadModels(refresh) => match decoded::<Vec<ProviderModelsView>>(answer) {
+                Ok(lists) => window.models_read(refresh, &lists),
+                Err(_) => window.models_unread(refresh),
+            },
+            Call::ReadProviders => match decoded::<Vec<ProviderStatusView>>(answer) {
+                Ok(providers) => window.providers_read(&providers),
+                // What stops a provider stays unknown, and every way on is still there.
+                Err(_) => Reaction::default(),
+            },
         }
     }
 
@@ -597,7 +607,6 @@ impl RunScreen {
             _ => {}
         }
         turn.wants = reaction.open.map(|open| match open {
-            Opens::RunnerPicker => Wants::Runners,
             Opens::Run(run) => Wants::Run(run),
             Opens::NewRun { request, .. } => Wants::NewRun { request },
             Opens::Runs => Wants::Runs,
@@ -728,6 +737,9 @@ impl RunScreen {
                     Some(Stop::Button(press)) => {
                         !writing.buttons.iter().any(|button| button.press == *press)
                     }
+                    Some(Stop::Model) => {
+                        writing.buttons.iter().all(|button| button.model.is_none())
+                    }
                     Some(Stop::DropQuote) => writing.quote.is_none(),
                     Some(Stop::KeepNote) => !writing.keeps_note,
                     Some(Stop::OpenNote(at) | Stop::RemoveNote(at)) => *at >= writing.notes.len(),
@@ -740,7 +752,7 @@ impl RunScreen {
                 }
             }
             WritingBox::Reading | WritingBox::ReadOnly(_) => {
-                if self.on == Some(Stop::Text) || matches!(self.on, Some(Stop::Button(_))) {
+                if matches!(self.on, Some(Stop::Text | Stop::Model | Stop::Button(_))) {
                     self.on = None;
                 }
                 self.writes = false;
@@ -1486,6 +1498,7 @@ impl RunScreen {
                 self.pick_recipient();
                 Turn::default()
             }
+            Stop::Model => self.open_the_models(),
             Stop::Button(press) => self.act(Action::Press(press)),
             Stop::ReadAgain => {
                 if let Some(signing) = &mut self.signing {
@@ -1745,23 +1758,6 @@ impl RunScreen {
         });
     }
 
-    pub(crate) fn pick_runner(&mut self, runners: &[String]) {
-        let named = runners
-            .iter()
-            .filter_map(|name| RunnerName::parse(name).ok());
-        let named: Vec<RunnerName> = named.collect();
-        if named.is_empty() {
-            self.says = Some("This project has no other runner.".to_string());
-            return;
-        }
-        self.picking = Some(Picking {
-            title: "Resume with",
-            rows: named.iter().map(ToString::to_string).collect(),
-            at: 0,
-            takes: Takes::Runner(named),
-        });
-    }
-
     fn pick_cap(&mut self) {
         let Some(limit) = self.confirmation().and_then(|open| open.limit.as_ref()) else {
             return;
@@ -1807,10 +1803,6 @@ impl RunScreen {
                 Some(to) => self.act(Action::WriteTo(to)),
                 None => Turn::default(),
             },
-            Takes::Runner(all) => match all.into_iter().nth(at) {
-                Some(runner) => self.act(Action::ResumeWith(runner)),
-                None => Turn::default(),
-            },
             Takes::Cap(all) => match all.into_iter().nth(at) {
                 Some(cap) => self.act(Action::SetLimit { cap, node: None }),
                 None => Turn::default(),
@@ -1822,6 +1814,39 @@ impl RunScreen {
                     _ => Turn::default(),
                 }
             }
+        }
+    }
+
+    // The model a stopped session goes on with.
+
+    /// The picker of models as it shows, or `None` while it is closed.
+    pub(crate) fn models(&self) -> Option<ModelsView> {
+        self.window.models(self.now)
+    }
+
+    /// Opens the picker, whose end takes the person back to the pill.
+    fn open_the_models(&mut self) -> Turn {
+        self.keyboard = Keyboard::Run;
+        self.on = Some(Stop::Model);
+        self.writes = false;
+        self.model_keys = ModelKeys::default();
+        self.act(Action::Model(ModelAct::Open))
+    }
+
+    fn close_the_models(&mut self) -> Turn {
+        self.act(Action::Model(ModelAct::Close))
+    }
+
+    fn step_in_the_models(&mut self, step: Step<ModelRef>) -> Turn {
+        match step {
+            Step::Act(action) => self.act(Action::Model(ModelAct::Step(action))),
+            Step::TakeFirstMatch => {
+                let first = ModelAct::Step(PickerAction::TakeFirstMatch);
+                self.act(Action::Model(first)).and(self.close_the_models())
+            }
+            Step::Done | Step::Back => self.close_the_models(),
+            // An exact version is picked here, so there is no family to follow.
+            Step::Nothing | Step::FollowLatest => Turn::default(),
         }
     }
 
@@ -1873,6 +1898,10 @@ impl RunScreen {
     pub(crate) fn paste(&mut self, raw: &str, now: Timestamp) -> Turn {
         self.now = now;
         self.comes_to = None;
+        if let Some(models) = self.models() {
+            let step = self.model_keys.paste(raw, &as_open(&models));
+            return self.step_in_the_models(step);
+        }
         let Some(field) = self.field() else {
             return Turn::default();
         };

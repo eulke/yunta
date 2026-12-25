@@ -216,6 +216,7 @@ nodes:
     /// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/execution.rs`, `crates/engine/src/exec_loop/session.rs`, `crates/domain/src/drift.rs`, `crates/domain/src/fold.rs`, `crates/domain/src/resolution.rs`, `crates/domain/src/scheduler.rs`, `crates/server/src/dispatch.rs`, `crates/render/src/plan.rs`, `crates/render/src/method_views/core.rs`, `crates/cli/src/commands/runs.rs`
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rebind_applies_the_configured_runner_after_an_account_refusal() {
+        use yunta_domain::config::KnownCli;
         use yunta_domain::event::{ActorKind, EventBody, RunStatus, SessionFailureCause};
         use yunta_domain::fold::{fold, RunState};
         use yunta_domain::policy::OrgPolicy;
@@ -305,12 +306,15 @@ nodes:
                 ..Default::default()
             };
             let plan = engine.preflight(&next_run).unwrap().execution;
-            let builder = plan.choices.iter().find(|r| r.name == "builder").unwrap();
+            let claude = plan
+                .providers
+                .iter()
+                .find(|it| it.id.as_str() == "claude")
+                .unwrap();
             assert_eq!(
-                builder.warning.as_deref(),
-                (cause == SessionFailureCause::QuotaExhausted).then_some(
-                    "Claude Code reported exhausted quota in this project within the last hour. Current balance is unknown."
-                )
+                claude.out_of_quota_at.is_some(),
+                cause == SessionFailureCause::QuotaExhausted,
+                "the next run knows which account ran out of quota"
             );
 
             let refusal = |out: std::process::Output| -> String {
@@ -325,10 +329,7 @@ nodes:
             );
             assert_eq!(
                 unchanged,
-                format!(
-                    "option `rebind` cannot be chosen: {}",
-                    yunta_domain::drift::NoRunnerChange::Unchanged
-                ),
+                yunta_domain::drift::NoRunnerChange::Unchanged.to_string(),
                 "an unchanged configuration is refused with what to change"
             );
 
@@ -338,15 +339,24 @@ nodes:
                 ..OrgPolicy::default()
             };
             let (_, policy_words) = policy
-                .check_provider_and_model("codex", Some("gpt-5.3-codex"))
+                .check_provider_and_model("codex", Some(KnownCli::Codex), Some("gpt-5.3-codex"))
                 .unwrap_err();
             engine.set_active_policy(Some(policy));
             let plan = engine.preflight(&next_run).unwrap().execution;
-            let builder = plan.choices.iter().find(|r| r.name == "builder").unwrap();
+            let builder = plan
+                .runners
+                .iter()
+                .find(|r| r.name.as_str() == "builder")
+                .unwrap();
             let blocked = builder.cannot_launch_in(&plan.steps[0]).unwrap();
             assert_eq!(blocked.message, policy_words);
             assert!(blocked.code.starts_with("policy"), "{blocked:?}");
-            assert!(builder.warning.is_none());
+            let codex = plan
+                .providers
+                .iter()
+                .find(|it| it.id.as_str() == "codex")
+                .unwrap();
+            assert!(codex.out_of_quota_at.is_none());
             let forbidden = refusal(
                 run_bin_async(&sock, &proj, &["--json", "decide", &run, "rebind"], &envs).await,
             );
@@ -369,7 +379,7 @@ nodes:
             let shown = String::from_utf8_lossy(&shown.stdout);
             for line in [
                 "Your .yunta/config.yaml changed since this run started:",
-                "runners.builder  claude / opus -> codex / gpt-5.3-codex",
+                "runners.builder  Latest Opus on Claude Code -> GPT 5.3 Codex",
                 "1. Retry as it was (retry)",
                 "2. Apply the new runner from here (rebind)",
                 "3. Stop run (stop)",
@@ -386,7 +396,9 @@ nodes:
             );
             let rebound = String::from_utf8_lossy(&rebound.stdout);
             assert!(
-                rebound.contains("applied runners.builder  claude / opus -> codex / gpt-5.3-codex"),
+                rebound.contains(
+                    "applied runners.builder  Latest Opus on Claude Code -> GPT 5.3 Codex"
+                ),
                 "the answer names what it applied: {rebound}"
             );
 
@@ -400,16 +412,25 @@ nodes:
             let rebound_by = events
                 .iter()
                 .find_map(|e| match &e.body {
-                    EventBody::RunnerRebound { runner, config } => {
-                        Some((runner.as_str(), config.label(), e.actor.clone()))
-                    }
+                    EventBody::RunnerRebound {
+                        runner,
+                        config,
+                        model,
+                    } => Some((runner, config, model, &e.actor)),
                     _ => None,
                 })
                 .expect("the log records the rebound runner");
-            assert_eq!(rebound_by.0, "builder");
-            assert_eq!(rebound_by.1, "codex / gpt-5.3-codex");
-            assert_eq!(rebound_by.2.kind, ActorKind::Person);
-            assert_eq!(rebound_by.2.id, "alice");
+            let (runner, config, model, actor) = rebound_by;
+            assert_eq!(runner.as_str(), "builder");
+            assert_eq!(config.provider.as_str(), "codex");
+            assert_eq!(config.model.as_deref(), Some("gpt-5.3-codex"));
+            let model = model.as_ref().expect("the version it stands for");
+            assert_eq!(
+                (&*model.id, &*model.name),
+                ("gpt-5.3-codex", "GPT 5.3 Codex")
+            );
+            assert_eq!(actor.kind, ActorKind::Person);
+            assert_eq!(actor.id, "alice");
 
             std::fs::write(proj.join(".yunta/config.yaml"), CLAUDE_BUILDER).unwrap();
             let replayed = events.iter().fold(RunState::default(), fold);
@@ -418,10 +439,8 @@ nodes:
                 replayed
                     .config
                     .runners
-                    .get(&yunta_domain::id::RunnerName::parse("builder").unwrap())
-                    .map(yunta_domain::config::RunnerConfig::label)
-                    .as_deref(),
-                Some("codex / gpt-5.3-codex"),
+                    .get(&yunta_domain::id::RunnerName::parse("builder").unwrap()),
+                Some(config),
                 "the replay takes the runner from the log, not the file"
             );
 
@@ -1336,6 +1355,7 @@ nodes:
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    models: Vec::new(),
                     idempotency_key: None,
                     project: None,
                 },
@@ -1584,6 +1604,7 @@ nodes:
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    models: Vec::new(),
                     idempotency_key: None,
                     project: None,
                 },
@@ -1722,6 +1743,7 @@ nodes:
                         base: None,
                         with_changes: false,
                         runners: Default::default(),
+                        models: Vec::new(),
                         idempotency_key: None,
                         project: None,
                     },
@@ -1781,6 +1803,7 @@ nodes:
                         base: None,
                         with_changes: false,
                         runners: Default::default(),
+                        models: Vec::new(),
                         idempotency_key: None,
                         project: None,
                     },

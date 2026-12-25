@@ -1,7 +1,7 @@
 //! Claude Code configuration and confinement profile.
 
 use crate::{
-    BaseUrlSetting, CliProfile, Discovery, LightChoice, ManagedFiles, ManagedFormat, ManagedKey,
+    BaseUrlSetting, CliProfile, LightChoice, ManagedFiles, ManagedFormat, ManagedKey,
     ManagedSettings, ModelApi, PersonalSwitch, ProviderKind, ReplaceableState, SkillDelivery,
     UnkeptConversation,
 };
@@ -15,10 +15,11 @@ pub(super) const PROFILE: CliProfile = CliProfile {
     args: &[],
     kind: ProviderKind::Claude,
     minimum_version: (2, 1, 0),
+    model_prefix: "claude-",
+    takes_families: true,
     efforts: &["low", "medium", "high", "xhigh", "max"],
-    discovery: Discovery::Families(&["sonnet", "opus", "haiku"]),
-    supports_auto: true,
     hosts: &["api.anthropic.com", "console.anthropic.com", "platform.claude.com"],
+    list_hosts: &[],
     state: &[".claude/projects", ".claude/debug", ".claude/todos", ".claude/session-env", ".claude/.credentials.json"],
     replaceable: &[ReplaceableState { target: ".claude.json", temporary: ".claude.json.tmp.*" }],
     readable: &[".claude"],

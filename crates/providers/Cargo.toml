@@ -10,6 +10,7 @@ description = "Provider declarations and persistent bidirectional protocol drive
 [dependencies]
 yunta-provider-catalog.workspace = true
 agent-client-protocol.workspace = true
+const-hex.workspace = true
 futures-util.workspace = true
 globset.workspace = true
 jsonrpsee-types.workspace = true

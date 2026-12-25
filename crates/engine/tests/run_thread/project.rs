@@ -8,9 +8,11 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
+use yunta_domain::config::{HostConfig, KnownCli};
 use yunta_domain::event::{Actor, Surface};
 use yunta_domain::fold::OpenDecision;
-use yunta_domain::id::{OptionId, RunId};
+use yunta_domain::id::{OptionId, ProviderId, RunId};
+use yunta_domain::model::{models, ListedModel, ProviderModels};
 use yunta_engine::engine::{Admission, Engine};
 use yunta_engine::thread::RunReader;
 use yunta_forge::port::{ForgePort, InMemoryForge};
@@ -144,6 +146,21 @@ impl Project {
     pub fn limits_visits(&self, visits: u32) {
         let limits = format!("limits: {{ visits: {visits} }}\n");
         self.commits("config.yaml", &(CONFIG.to_owned() + &limits));
+    }
+
+    /// `builder` goes on with the model of `reviewer-alt` when its own cannot.
+    pub fn builder_falls_back(&self) {
+        self.builder_is("{ provider: claude, model: opus, fallback: [reviewer-alt] }");
+    }
+
+    pub fn builder_runs_sonnet(&self) {
+        self.builder_is("{ provider: claude, model: sonnet }");
+    }
+
+    fn builder_is(&self, runner: &str) {
+        let had = "builder: { provider: claude, model: opus }";
+        let config = CONFIG.replacen(had, &format!("builder: {runner}"), 1);
+        self.commits("config.yaml", &config);
     }
 
     fn commits(&self, file: &str, text: &str) {
@@ -284,6 +301,7 @@ impl Project {
             text: None,
             answers: Default::default(),
             notes: Vec::<PartNote>::new(),
+            model: None,
             delegated_actor: None,
             expected_revision: None,
         };
@@ -353,9 +371,28 @@ fn open(root: &TempDir, forge: &Arc<InMemoryForge>, cast: &Cast, hands: &Hands) 
     engine.set_provider_factory(Arc::new(move |_| {
         Box::new(crate::cast::Actor(agents.clone()))
     }));
+    lists_its_models(&engine);
     let hears = cast.clone();
     engine.set_voice_sink(Arc::new(move |frame| hears.hears(&frame)));
     Arc::new(engine)
+}
+
+/// Claude Code says which versions it runs, so a run fixes one for each runner.
+fn lists_its_models(engine: &Engine) {
+    let versions = ["claude-opus-5-6", "claude-sonnet-5-6"].map(|id| ListedModel {
+        id: id.to_owned(),
+        efforts: Some(["low", "medium", "high"].map(str::to_owned).to_vec()),
+        default_effort: Some("high".to_owned()),
+        ..ListedModel::default()
+    });
+    let cli = Some(KnownCli::Claude);
+    let offered = ProviderModels {
+        cli,
+        default_model: Some("claude-opus-5-6".to_owned()),
+        models: models(cli, versions.to_vec()),
+    };
+    let claude = ProviderId::parse("claude").unwrap();
+    engine.record_models(&HostConfig::default(), &claude, offered);
 }
 
 pub fn asks(workflow: &str, request: Option<&str>) -> RunRequest {

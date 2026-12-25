@@ -30,6 +30,7 @@ use yunta_render::voice;
 use super::super::text_box::written_text;
 use super::evidence::short_commit;
 use super::pen::{after, flow, indented, pressing, rows, Pen, RowInk};
+use crate::geometry::display_width;
 use crate::state::run::laid::{How, Memo, Piece, PieceId, Roll, Row, Stop};
 use crate::state::run::{Fold, RunScreen};
 
@@ -753,16 +754,6 @@ impl Telling<'_> {
             ThreadTaskState::Done => mark("done", Tone::Success),
             ThreadTaskState::Failed => mark("failed", Tone::Danger),
         };
-        let works = task
-            .by
-            .clone()
-            .filter(|_| task.state == ThreadTaskState::Working);
-        let at = task.commit.as_deref().map(short_commit).or(works);
-        let right = match (at, &task.change) {
-            (Some(at), _) => self.pen.row().say(self.pen.clean(&at), theme.muted()),
-            (None, Some(_)) => self.pen.row().say("changed", theme.changed()),
-            (None, None) => self.pen.row(),
-        };
         let stop = Stop::Task {
             entry: entry.to_string(),
             task: task.id.clone(),
@@ -773,11 +764,26 @@ impl Telling<'_> {
             self.pen.clean(&task.title),
             theme.body(),
         );
+        let works = task.by.as_deref();
+        let works = works.filter(|_| task.state == ThreadTaskState::Working);
+        let works = works.map(|by| self.pen.clean(by));
+        // Who builds it goes under a title that it would cut.
+        let room = self.pen.cells.saturating_sub(left.used + 2);
+        let (beside, under) = match works {
+            Some(by) if display_width(&by) > room => (None, by),
+            by => (by, String::new()),
+        };
+        let at = task.commit.as_deref().map(short_commit).or(beside);
+        let right = match (at, &task.change) {
+            (Some(at), _) => self.pen.row().say(at, theme.muted()),
+            (None, Some(_)) => self.pen.row().say("changed", theme.changed()),
+            (None, None) => self.pen.row(),
+        };
         let mut painted = vec![self.pen.between(left, right)];
         // `changed` stands where the eye goes for what is new, and the rest of it reads after.
         let covers = task.change.as_ref().filter(|change| *change != "changed");
         let paths = task.paths.join(", ");
-        let facts = [&paths, &task.proof].into_iter().chain(covers);
+        let facts = [&under, &paths, &task.proof].into_iter().chain(covers);
         let facts: Vec<&str> = facts
             .map(String::as_str)
             .filter(|fact| !fact.is_empty())

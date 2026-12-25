@@ -97,6 +97,8 @@ pub(crate) enum Stop {
     KeepNote,
     Text,
     Recipient,
+    /// The pill with the model a stopped session goes on with, which opens the picker.
+    Model,
     Button(Press),
 
     // A confirmation.

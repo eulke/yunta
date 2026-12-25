@@ -44,12 +44,12 @@ use super::{
     BuiltHome, CheckedNetwork, LinkedLogin, ProviderRequest, ResolvedNetwork, ResolvedProvider,
     ResolvedProviderGateway, StateAccess,
 };
+use crate::binary::{resolve_provider_binary, ResolvedProviderBinary};
 use crate::codex_config::{
     codex_login_store, project_codex_enterprise_config, read_person_codex_config,
     PersonConfigUnread,
 };
 use crate::declaration::{ProviderDeclaration, ProviderKind};
-use crate::discovery::{resolve_provider_binary, ResolvedProviderBinary};
 use crate::machine::{machine_route_issue, read_machine_settings, MachineSettings};
 
 /// Runs every check that must pass before a host source runs and before anything launches.
@@ -315,13 +315,13 @@ fn check_network<'a>(
             });
         }
     }
-    if let Some(policy) = request.policy {
-        if policy.check_provider(provider.as_str()).is_err() {
-            issues.push(ProviderIssue::ProviderNotAllowed {
-                provider: name.clone(),
-                allowed: policy.providers_allow.clone(),
-            });
-        }
+    let judged = host.launches_as(&provider);
+    let left_out = |policy: &'a OrgPolicy| policy.leaving_out(judged.as_str(), cli);
+    if let Some(allowed) = request.policy.and_then(left_out) {
+        issues.push(ProviderIssue::ProviderNotAllowed {
+            provider: judged.to_string(),
+            allowed: allowed.to_vec(),
+        });
     }
     let undeclared: Vec<ProviderIssue> = pcfg
         .into_iter()

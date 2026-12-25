@@ -5,7 +5,7 @@
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
       › Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
 
-      ● plan builder · opus                                                                        5 s ▴
+      ● plan builder · Opus 5.6 · High                                                             5 s ▴
         Every retry goes through retry_delay_ms, so I will start there and then look at who else
         computes a wait.
         ✓ Bash cat src/retry.rs src/attempt.rs                                                     2.4 s

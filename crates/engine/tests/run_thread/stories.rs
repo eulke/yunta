@@ -252,7 +252,7 @@ fn reviews(scene: &Scene<'_>) -> Vec<Act> {
             " 4 files changed, 21 insertions(+), 3 deletions(-)",
         ),
     ];
-    if scene.model == "opus" {
+    if scene.model == "claude-opus-5-6" {
         acts.push(says("The cap and the shift are right. One small thing: the guide does not say that the wait stops growing after attempt 5."));
         acts.push(Act::Calls(
             "post_finding",
@@ -416,7 +416,7 @@ pub fn small(scene: &Scene<'_>) -> Vec<Act> {
         if is_answered {
             return vec![says("The table has what it needs.")];
         }
-        if scene.model == "opus" {
+        if scene.model == "claude-opus-5-6" {
             vec![
                 says("The table needs to know who reads it."),
                 stays_in("reader", "cat docs/webhooks.md"),

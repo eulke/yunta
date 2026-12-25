@@ -38,7 +38,7 @@ use yunta_protocol::side_chat::SideChat;
 use yunta_protocol::thread::{RunChanges, RunPlan, RunThread};
 use yunta_protocol::views::{
     DaemonStatusView, DecisionSummaryView, DecisionView, MigrationApplyResult, MigrationPlanView,
-    PackSummary, Page, PreflightReport, ProjectInitView, ProjectView, ProviderModelCatalogView,
+    PackSummary, Page, PreflightReport, ProjectInitView, ProjectView, ProviderModelsView,
     ProviderStatusView, RunView, StatsView, VerifyReport, VoiceMessage, WorkflowCheckView,
     WorkflowGraphView, WorkflowSourceView, WorkflowSummaryView,
 };
@@ -255,11 +255,9 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
                 .ok()
                 .map(|p| render_provider_list(&p))
         }
-        Method::ProviderModels => {
-            serde_json::from_value::<Vec<ProviderModelCatalogView>>(val.clone())
-                .ok()
-                .map(|m| render_provider_models(&m))
-        }
+        Method::ProviderModels => serde_json::from_value::<Vec<ProviderModelsView>>(val.clone())
+            .ok()
+            .map(|m| render_provider_models(&m)),
         Method::ProviderProbe => serde_json::from_value::<ProviderProbeResult>(val.clone())
             .ok()
             .map(|r| render_provider_probe(&r)),

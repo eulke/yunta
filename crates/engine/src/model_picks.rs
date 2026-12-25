@@ -1,0 +1,1730 @@
+//! The models of one run: what people pick, read against the sessions the run opens and the
+//! models its providers offer, and what each runner stands for.
+//!
+//! A pick is short and can cover many sessions ([`ModelPick`]). [`read`] says which sessions,
+//! which version and which effort, once, so a preflight, a start, a resume and a retry agree. It
+//! asks no CLI and says every problem it finds, each with what to write instead: a person who
+//! changes three models does not fix them one refusal at a time.
+//!
+//! The closest pick wins a session. A pick that names no runner leaves alone a step whose
+//! reviewers must differ, because one model for all of them is what that step refuses.
+//! [`Reviewers::alike`] is the one judge of that, for the checks before a run and for the launch.
+//! In a live run a reviewer whose review stays opens no session: no pick covers it, and it counts
+//! as what it ran ([`Place::reviewed`]).
+
+use std::cmp::Reverse;
+use std::collections::BTreeSet;
+
+use yunta_domain::config::{
+    provider_name, validate_runner_effort, Config, HostConfig, KnownCli, ProviderLookupError,
+    RunnerConfig,
+};
+use yunta_domain::id::{NodePath, ProviderId, RunnerName};
+use yunta_domain::model::{
+    effort_name, name_of, says_default, Candidate, ExactModel, Model, ModelPick, ModelRule,
+    PickedModel, ProviderModels, RunModels, OWN_EFFORT,
+};
+use yunta_domain::policy::OrgPolicy;
+use yunta_domain::workflow::Seat;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::views::{Distinct, PreflightIssue, PreflightIssueKind};
+
+use crate::engine::{provider_bindings, Engine, ProviderBinding, POLICY_REFUSAL_FIX};
+use crate::reach::{Place, ReachedWorkflows};
+
+/// Why a run cannot go with a model, and what to do instead. Not a launch issue, which is about
+/// this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Problem {
+    pub(crate) kind: ProblemKind,
+    pub(crate) rule: &'static str,
+    pub(crate) message: String,
+    pub(crate) fix: String,
+}
+
+/// Whose a [`Problem`] is to repair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProblemKind {
+    /// The request's: it picks something the run or a provider does not have, or leaves two
+    /// reviewers with what they must not share.
+    Request,
+    Policy,
+    /// The provider's, which has not listed what a runner's rule needs.
+    Provider(ProviderId),
+}
+
+impl Problem {
+    fn of_request(rule: &'static str, message: impl Into<String>, fix: impl Into<String>) -> Self {
+        Self {
+            kind: ProblemKind::Request,
+            rule,
+            message: message.into(),
+            fix: fix.into(),
+        }
+    }
+
+    pub(crate) fn issue(&self) -> PreflightIssue {
+        let rule = self.rule.to_owned();
+        PreflightIssue {
+            kind: match &self.kind {
+                ProblemKind::Request => PreflightIssueKind::OverrideInvalid { rule },
+                ProblemKind::Policy => PreflightIssueKind::PolicyDenied { rule },
+                ProblemKind::Provider(provider) => PreflightIssueKind::Provider {
+                    provider: provider.to_string(),
+                    issue: rule,
+                    binary: None,
+                },
+            },
+            message: self.message.clone(),
+            fix: self.fix.clone(),
+            remediation: None,
+        }
+    }
+
+    pub(crate) fn refusal(&self) -> ProtocolError {
+        let (code, text) = match self.kind {
+            // The policy's words already say who refuses, and its own fix is for a report.
+            ProblemKind::Policy => (ErrorCode::Refused, self.message.clone()),
+            ProblemKind::Request => (ErrorCode::Invalid, self.sentence()),
+            ProblemKind::Provider(_) => (ErrorCode::Refused, self.sentence()),
+        };
+        ProtocolError::new(code, Some(self.rule), text)
+    }
+
+    fn sentence(&self) -> String {
+        format!("{} {}", self.message, self.fix)
+    }
+}
+
+/// The providers a host can launch, each with the models it offers: one reading for one request.
+pub(crate) struct Providers<'a> {
+    host: &'a HostConfig,
+    all: Vec<Provider>,
+}
+
+struct Provider {
+    id: ProviderId,
+    name: String,
+    offered: ProviderModels,
+}
+
+impl Provider {
+    /// The version `text` stands for today, read as the `model:` of a runner is: an ID, a family
+    /// or the word for what the provider runs by default.
+    fn listed(&self, text: &str) -> Option<&Model> {
+        let rule = ModelRule::read(Some(text), &self.offered);
+        self.offered.today(&rule)
+    }
+
+    /// The levels of `listed`, or those its CLI knows when nobody says them.
+    fn levels_of(&self, listed: Option<&Model>) -> Vec<String> {
+        let said = listed.and_then(|model| model.efforts.clone());
+        said.unwrap_or_else(|| {
+            let known = self.offered.cli.map(|cli| cli.profile().efforts);
+            let known = known.into_iter().flatten();
+            known.map(ToString::to_string).collect()
+        })
+    }
+
+    fn lists_models(&self) -> bool {
+        !self.offered.models.is_empty()
+    }
+
+    /// Whether `text` is a family whose newest version nothing here says.
+    fn lacks_the_version_of(&self, text: &str) -> Option<String> {
+        match ModelRule::read(Some(text), &self.offered) {
+            ModelRule::Latest { family } if self.listed(text).is_none() => Some(family.name),
+            _ => None,
+        }
+    }
+}
+
+impl<'a> Providers<'a> {
+    pub(crate) fn new(
+        host: &'a HostConfig,
+        offered: impl Fn(&ProviderId) -> ProviderModels,
+    ) -> Self {
+        let bound = |binding: ProviderBinding<'_>| Provider {
+            name: provider_name(&binding.id, binding.cli),
+            offered: ProviderModels {
+                cli: binding.cli,
+                ..offered(&binding.id)
+            },
+            id: binding.id,
+        };
+        Self {
+            host,
+            all: provider_bindings(host).map(bound).collect(),
+        }
+    }
+
+    /// The provider `id` launches as. `None` for one the host does not know, and for the bare
+    /// name of a CLI several gateway profiles bind, which its launch reports.
+    fn get(&self, id: &ProviderId) -> Option<&Provider> {
+        let id = self.host.launches_as(id);
+        self.all.iter().find(|provider| provider.id == id)
+    }
+
+    /// What `runner` launches with today, when a list or the runner itself says the version.
+    pub(crate) fn exact(&self, runner: &RunnerConfig) -> Option<ExactModel> {
+        let unlisted = || ProviderModels {
+            cli: self.host.cli_of(&runner.provider),
+            ..ProviderModels::default()
+        };
+        let provider = self.get(&runner.provider);
+        let exact = match provider {
+            Some(provider) => provider.offered.exact(runner),
+            None => unlisted().exact(runner),
+        }?;
+        let listed = provider.and_then(|provider| provider.listed(&exact.id));
+        let effort = exact
+            .effort
+            .filter(|level| self.takes(&runner.provider, listed, level));
+        Some(ExactModel { effort, ..exact })
+    }
+
+    /// The lowest level a session of `provider` can ask of `model`. `None` when nobody knows one.
+    pub(crate) fn least_effort(
+        &self,
+        provider: &ProviderId,
+        model: Option<&str>,
+    ) -> Option<&'static str> {
+        let known = self.host.cli_of(provider)?.profile().efforts;
+        let listed = self.get(provider).zip(model);
+        let listed = listed.and_then(|(provider, model)| provider.listed(model));
+        let mut levels = known.iter().copied();
+        levels.find(|level| self.takes(provider, listed, level))
+    }
+
+    /// What `runner` asks for, in words: `Latest Opus`, or `Codex default`.
+    pub(crate) fn rule_of(&self, runner: &RunnerConfig) -> String {
+        let cli = self.host.cli_of(&runner.provider);
+        let unlisted = ProviderModels {
+            cli,
+            ..ProviderModels::default()
+        };
+        let provider = self.get(&runner.provider);
+        let offered = provider.map_or(&unlisted, |provider| &provider.offered);
+        let rule = ModelRule::read(runner.model.as_deref(), offered);
+        let name = provider.map(|provider| provider.name.clone());
+        rule.label(&name.unwrap_or_else(|| provider_name(&runner.provider, cli)))
+    }
+
+    /// Every runner of `config` a list resolves, and what people picked.
+    pub(crate) fn fixed(&self, config: &Config, picks: Vec<PickedModel>) -> RunModels {
+        let runners = config.run.runners.iter();
+        RunModels {
+            runners: runners
+                .filter_map(|(name, runner)| Some((name.clone(), self.exact(runner)?)))
+                .collect(),
+            picks,
+        }
+    }
+
+    /// Whether a model of `provider` takes `level`, where `listed` is what its list says of the
+    /// model. One whose levels nobody says takes any that its CLI knows.
+    fn takes(&self, provider: &ProviderId, listed: Option<&Model>, level: &str) -> bool {
+        let says = listed.and_then(|model| model.takes(level));
+        says.unwrap_or_else(|| {
+            let bound = self.host.resolve_provider_config(provider).ok().flatten();
+            let profile = bound.map(|(_, profile)| profile);
+            validate_runner_effort(provider.as_str(), profile, level).is_ok()
+        })
+    }
+
+    fn ids(&self) -> String {
+        let ids: Vec<&str> = self.all.iter().map(|each| each.id.as_str()).collect();
+        ids.join(", ")
+    }
+}
+
+impl Engine {
+    /// The providers `config` can launch, each with the models it offers now.
+    pub(crate) fn providers<'a>(&self, config: &'a Config) -> Providers<'a> {
+        let host = &config.host;
+        let offered = self.offered_models(config);
+        Providers::new(host, |id| offered.of(host, id))
+    }
+}
+
+/// What people ask for in one request, and what it is read against.
+pub(crate) struct Asked<'a> {
+    pub(crate) picks: &'a [ModelPick],
+    /// Every step the run can reach that opens sessions.
+    pub(crate) places: &'a [Place],
+    pub(crate) config: &'a Config,
+    pub(crate) providers: &'a Providers<'a>,
+    pub(crate) policy: Option<&'a OrgPolicy>,
+}
+
+/// The picks of a request as a run keeps them, or why it cannot.
+#[derive(Debug, Default)]
+pub(crate) struct ReadPicks {
+    pub(crate) picks: Vec<PickedModel>,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) problems: Vec<Problem>,
+}
+
+impl ReadPicks {
+    /// Keeps `problem` unless it is said already: a pick for every step meets the same one in
+    /// each, with the fix written for the provider of that step.
+    fn problem(&mut self, problem: Problem) {
+        let said = |known: &Problem| known.rule == problem.rule && known.message == problem.message;
+        if !self.problems.iter().any(said) {
+            self.problems.push(problem);
+        }
+    }
+
+    fn warn(&mut self, warning: String) {
+        if !self.warnings.contains(&warning) {
+            self.warnings.push(warning);
+        }
+    }
+}
+
+/// One session of the run: a seat of one of its steps. Two are the same when their seat is the
+/// same one, not one that reads alike.
+#[derive(Clone, Copy)]
+struct Session<'a> {
+    place: &'a Place,
+    seat: &'a Seat,
+}
+
+impl Session<'_> {
+    fn has_reviewed(&self) -> bool {
+        self.place.reviewed.contains_key(&self.seat.role)
+    }
+}
+
+impl PartialEq for Session<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.seat, other.seat)
+    }
+}
+
+/// Reads the picks of `asked`.
+pub(crate) fn read(asked: &Asked<'_>) -> ReadPicks {
+    let mut out = ReadPicks::default();
+    let mut read: Vec<(&ModelPick, Vec<Session<'_>>)> = Vec::new();
+    for pick in asked.picks {
+        let same =
+            |(other, _): &(&ModelPick, _)| other.step == pick.step && other.runner == pick.runner;
+        if read.iter().any(same) {
+            out.problem(Problem::of_request(
+                "model_picked_twice",
+                format!("Two models are picked for {}.", covered_by(pick)),
+                "Keep one.",
+            ));
+            continue;
+        }
+        match asked.covered(pick) {
+            Ok(sessions) => read.push((pick, sessions)),
+            Err(problem) => out.problem(problem),
+        }
+    }
+    let winner = |session: &Session<'_>| {
+        let of_session = read.iter().enumerate();
+        let naming = of_session.filter(|(_, (_, sessions))| sessions.contains(session));
+        naming.max_by_key(|(index, (pick, _))| (closeness(pick, session), Reverse(*index)))
+    };
+    let mut picks = Vec::new();
+    for (index, (pick, sessions)) in read.iter().enumerate() {
+        for place in asked.places {
+            let Some(distinct) = leaves_alone(pick, place) else {
+                continue;
+            };
+            if place.sessions().any(|session| winner(&session).is_none()) {
+                let shared = match distinct {
+                    Distinct::Model => "must not share one",
+                    Distinct::Provider => "must not share a provider",
+                };
+                let path = &place.path;
+                out.warn(format!(
+                    "{path} keeps its own models: its reviewers {shared}."
+                ));
+            }
+        }
+        for runner in runners_of(sessions) {
+            let model = match asked.model(pick, runner, &mut out) {
+                Ok(model) => model,
+                Err(problem) => {
+                    out.problem(problem);
+                    continue;
+                }
+            };
+            for (entry, covers) in asked.entries(sessions, runner, &model) {
+                let wins =
+                    |session: &Session<'_>| winner(session).is_some_and(|(of, _)| of == index);
+                if covers.iter().any(wins) {
+                    picks.push(entry);
+                }
+            }
+        }
+    }
+    picks.sort_by_key(PickedModel::closeness);
+    if let Some(policy) = asked.policy {
+        for problem in picks.iter().filter_map(|pick| asked.refused(policy, pick)) {
+            out.problem(problem);
+        }
+    }
+    out.picks = picks;
+    out
+}
+
+/// How a pick names a session of its step, the closest last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Named {
+    WithEveryRunner,
+    ByRunner,
+    /// One reviewer of the several its runner gives the step.
+    Alone,
+}
+
+/// How closely `pick` names `session`: a step deeper in the calls is closer than the call.
+fn closeness(pick: &ModelPick, session: &Session<'_>) -> (usize, Named) {
+    let depth = pick.step.as_ref().map_or(0, NodePath::depth);
+    let named = match &pick.runner {
+        None => Named::WithEveryRunner,
+        Some(name) if *name == session.seat.runner => Named::ByRunner,
+        Some(_) => Named::Alone,
+    };
+    (depth, named)
+}
+
+fn covered_by(pick: &ModelPick) -> String {
+    match (&pick.step, &pick.runner) {
+        (Some(step), Some(runner)) => format!("`{runner}` in `{step}`"),
+        (Some(step), None) => format!("`{step}`"),
+        (None, Some(runner)) => format!("`{runner}`"),
+        (None, None) => "every step".to_owned(),
+    }
+}
+
+/// What the reviewers of `place` must not share, when `pick` would give them all one model and so
+/// leaves the step alone.
+fn leaves_alone(pick: &ModelPick, place: &Place) -> Option<Distinct> {
+    let gives_them_all_one = pick.runner.is_none()
+        && place.seats.len() > 1
+        && pick.step.as_ref() != Some(&place.path)
+        && names_step(pick, place);
+    place.distinct.filter(|_| gives_them_all_one)
+}
+
+/// The runners `sessions` ask for, each once, in the order the run meets them.
+fn runners_of<'a>(sessions: &[Session<'a>]) -> Vec<&'a RunnerName> {
+    let mut seen = BTreeSet::new();
+    let runners = sessions.iter().map(|session| &session.seat.runner);
+    runners.filter(|runner| seen.insert(*runner)).collect()
+}
+
+impl Place {
+    fn sessions(&self) -> impl Iterator<Item = Session<'_>> {
+        self.seats.iter().map(|seat| Session { place: self, seat })
+    }
+}
+
+impl<'a> Asked<'a> {
+    fn sessions(&self) -> impl Iterator<Item = Session<'a>> {
+        self.places.iter().flat_map(Place::sessions)
+    }
+
+    /// The sessions `pick` names that the run still opens.
+    fn covered(&self, pick: &ModelPick) -> Result<Vec<Session<'a>>, Problem> {
+        let (over, open): (Vec<_>, Vec<_>) =
+            (self.named(pick)?.into_iter()).partition(Session::has_reviewed);
+        let Some(Session { place, seat }) = over.first().filter(|_| open.is_empty()) else {
+            return Ok(open);
+        };
+        let left = place.sessions().filter(|session| !session.has_reviewed());
+        Err(Problem::of_request(
+            "review_finished",
+            format!(
+                "`{}` finished its review in `{}`, and it stays.",
+                seat.role, place.path
+            ),
+            pick_one_of(left.map(|session| session.seat.role.as_str())),
+        ))
+    }
+
+    fn named(&self, pick: &ModelPick) -> Result<Vec<Session<'a>>, Problem> {
+        let in_step = |place: &Place| names_step(pick, place);
+        if let (Some(step), false) = (&pick.step, self.places.iter().any(in_step)) {
+            let steps = self.places.iter().map(|place| place.path.as_str());
+            return Err(Problem::of_request(
+                "unknown_node",
+                format!("No step `{step}` opens a session in this workflow."),
+                pick_one_of(steps),
+            ));
+        }
+        let sessions = || self.sessions().filter(|session| in_step(session.place));
+        let Some(name) = &pick.runner else {
+            return Ok(sessions()
+                .filter(|session| leaves_alone(pick, session.place).is_none())
+                .collect());
+        };
+        let on_runner: Vec<_> = sessions()
+            .filter(|session| session.seat.runner == *name)
+            .collect();
+        if !on_runner.is_empty() {
+            return Ok(on_runner);
+        }
+        let Some(step) = &pick.step else {
+            let runners = sessions().map(|session| session.seat.runner.as_str());
+            return Err(Problem::of_request(
+                "unknown_runner",
+                format!("No step uses the runner `{name}`."),
+                pick_one_of(runners),
+            ));
+        };
+        let one: Vec<_> = sessions()
+            .filter(|session| session.seat.role == *name)
+            .collect();
+        if one.is_empty() {
+            let names = sessions().flat_map(|Session { seat, .. }| [&seat.runner, &seat.role]);
+            return Err(Problem::of_request(
+                "unknown_runner",
+                format!("Step `{step}` has no runner `{name}`."),
+                pick_one_of(names.map(RunnerName::as_str)),
+            ));
+        }
+        Ok(one)
+    }
+
+    /// What a run keeps of a pick of `model` that covers `sessions`, for those on `runner`: one
+    /// entry when they are all the sessions the run gives it, else one for each step, or for each
+    /// reviewer when a step gives it others. Each with the sessions it covers.
+    fn entries(
+        &self,
+        sessions: &[Session<'a>],
+        runner: &RunnerName,
+        model: &ExactModel,
+    ) -> Vec<(PickedModel, Vec<Session<'a>>)> {
+        let on_runner = |session: &Session<'_>| session.seat.runner == *runner;
+        let covered: Vec<_> = sessions.iter().copied().filter(on_runner).collect();
+        let entry = |step: Option<&NodePath>, role: Option<&RunnerName>| PickedModel {
+            step: step.cloned(),
+            runner: runner.clone(),
+            role: role.cloned(),
+            model: model.clone(),
+        };
+        let mut all = self.sessions().filter(on_runner);
+        if all.all(|session| covered.contains(&session)) {
+            return vec![(entry(None, None), covered)];
+        }
+        let mut entries = Vec::new();
+        for place in self.places {
+            let in_step = |session: &Session<'_>| place.sessions().any(|its| its == *session);
+            let own: Vec<_> = covered.iter().copied().filter(in_step).collect();
+            if own.is_empty() {
+                continue;
+            }
+            if own.len() == place.sessions().filter(on_runner).count() {
+                entries.push((entry(Some(&place.path), None), own));
+                continue;
+            }
+            for session in own {
+                let role = &session.seat.role;
+                entries.push((entry(Some(&place.path), Some(role)), vec![session]));
+            }
+        }
+        entries
+    }
+
+    /// The version and the effort `pick` stands for in place of `runner`.
+    fn model(
+        &self,
+        pick: &ModelPick,
+        runner: &RunnerName,
+        out: &mut ReadPicks,
+    ) -> Result<ExactModel, Problem> {
+        let definition = self.config.run.runners.get(runner);
+        let (provider, id, listed) = self.provider_and_id(pick, runner, definition)?;
+        if let (None, true) = (listed, provider.lists_models()) {
+            out.warn(unlisted_warning(&provider.name, &id));
+        }
+        let cli = provider.offered.cli;
+        let name = listed.map_or_else(|| name_of(cli, &id), |model| model.name.clone());
+        let effort = self.effort(pick, definition, provider, &name, listed)?;
+        Ok(ExactModel {
+            provider: provider.id.clone(),
+            cli,
+            id,
+            name,
+            effort,
+        })
+    }
+
+    fn provider_and_id(
+        &self,
+        pick: &ModelPick,
+        runner: &RunnerName,
+        definition: Option<&RunnerConfig>,
+    ) -> Result<(&Provider, String, Option<&Model>), Problem> {
+        let text = pick.model.trim();
+        if text.is_empty() || text.starts_with(':') {
+            return Err(Problem::of_request(
+                "model_missing",
+                "A pick names no model.",
+                "Write the ID of one, or its family.",
+            ));
+        }
+        let own = match definition {
+            Some(definition) => Some(definition.provider.clone()),
+            None => ProviderId::parse(runner.as_str()).ok(),
+        };
+        let own = own.and_then(|own| self.providers.get(&own));
+        // What a provider runs by default is no model of another one.
+        let of_own = own.filter(|_| says_default(text)).map(|own| &own.id);
+        if let Some(asked) = pick.provider.as_ref().or(of_own) {
+            return self.model_of(asked, text);
+        }
+        let providers = self.providers.all.iter();
+        let listing: Vec<(&Provider, &Model)> = providers
+            .filter_map(|provider| Some((provider, provider.listed(text)?)))
+            .collect();
+        if let [(provider, model)] = listing[..] {
+            return Ok((provider, model.id.clone(), Some(model)));
+        }
+        let of_runner =
+            |(provider, _): &&(&Provider, &Model)| own.is_some_and(|own| own.id == provider.id);
+        if let Some((provider, model)) = listing.iter().find(of_runner) {
+            return Ok((provider, model.id.clone(), Some(model)));
+        }
+        if let [(first, _), ..] = listing[..] {
+            let names: Vec<&str> = listing.iter().map(|(each, _)| each.name.as_str()).collect();
+            let all = if names.len() == 2 { "both" } else { "all" };
+            return Err(Problem::of_request(
+                "model_of_several_providers",
+                format!("{} {all} have `{text}`.", listed_with("and", &names)),
+                format!("Write the provider: `{}/{text}`.", first.id),
+            ));
+        }
+        let written = text.split_once('/').and_then(|(provider, model)| {
+            let provider = ProviderId::parse(provider).ok()?;
+            self.is_known(&provider).then_some((provider, model))
+        });
+        if let Some((provider, model)) = written {
+            return self.model_of(&provider, model);
+        }
+        let mut own_first = own.into_iter().chain(&self.providers.all);
+        if let Some(problem) = own_first.find_map(|each| self.no_such_level(each, text)) {
+            return Err(problem);
+        }
+        if let Some(own) = own {
+            // The fix below has to be one that is taken.
+            self.model_of(&own.id, text)?;
+        }
+        let own = own.map_or(KnownCli::DEFAULT.profile().id, |own| own.id.as_str());
+        Err(Problem::of_request(
+            "unknown_model",
+            format!("No provider lists `{text}`."),
+            format!("To use it anyway, write its provider: `{own}/{text}`."),
+        ))
+    }
+
+    fn is_known(&self, provider: &ProviderId) -> bool {
+        !matches!(
+            self.providers.host.resolve_provider_config(provider),
+            Err(ProviderLookupError::UnknownProvider(_))
+        )
+    }
+
+    /// The model `text` names in `provider`, which the request names.
+    fn model_of(
+        &self,
+        provider: &ProviderId,
+        text: &str,
+    ) -> Result<(&Provider, String, Option<&Model>), Problem> {
+        let Some(found) = self.providers.get(provider) else {
+            return Err(Problem::of_request(
+                "unknown_provider",
+                format!("There is no provider `{provider}`."),
+                format!("Use one of: {}.", self.providers.ids()),
+            ));
+        };
+        if let Some(model) = found.listed(text) {
+            return Ok((found, model.id.clone(), Some(model)));
+        }
+        if let Some(problem) = self.no_such_level(found, text) {
+            return Err(problem);
+        }
+        if says_default(text) {
+            return Err(Problem::of_request(
+                "models_not_listed",
+                format!("Nothing says which model {} runs by default.", found.name),
+                "Pick a version.",
+            ));
+        }
+        let family = found.lacks_the_version_of(text);
+        if let (Some(family), false) = (family, found.lists_models()) {
+            let known = self.config.run.runners.values().find_map(|runner| {
+                let id = runner.model.as_deref()?;
+                let own = self.providers.get(&runner.provider)?;
+                let of_family = yunta_domain::model::is_of_family(found.offered.cli, id, text);
+                (own.id == found.id && id != text && of_family).then_some(id)
+            });
+            let example = known.map_or_else(String::new, |id| format!(", for example {id},"));
+            return Err(Problem::of_request(
+                "models_not_listed",
+                newest_unknown(&found.name, &family),
+                format!("Pick a version{example} or look for new models and try again."),
+            ));
+        }
+        Ok((found, text.to_owned(), None))
+    }
+
+    fn effort(
+        &self,
+        pick: &ModelPick,
+        runner: Option<&RunnerConfig>,
+        provider: &Provider,
+        name: &str,
+        listed: Option<&Model>,
+    ) -> Result<Option<String>, Problem> {
+        let takes = |level: &String| self.providers.takes(&provider.id, listed, level);
+        let own = || listed.and_then(|model| model.default_effort.clone());
+        let asked = pick.effort.as_deref().map(str::trim).map(str::to_lowercase);
+        let Some(level) = asked else {
+            let inherited = runner.and_then(|runner| runner.effort.clone());
+            return Ok(inherited.filter(takes).or_else(own));
+        };
+        if level == OWN_EFFORT {
+            return Ok(own());
+        }
+        if takes(&level) {
+            return Ok(Some(level));
+        }
+        Err(effort_not_offered(
+            name,
+            &provider.levels_of(listed),
+            &level,
+        ))
+    }
+
+    /// What is wrong with `text`, a model nobody lists, when what stands before its last `:` is a
+    /// model of `provider`: the rest was meant as its effort, and would reach the CLI as part of
+    /// an ID. An agent whose levels nobody says may well have an ID like it.
+    fn no_such_level(&self, provider: &Provider, text: &str) -> Option<Problem> {
+        let (before, level) = text.rsplit_once(':')?;
+        let level = &level.trim().to_lowercase();
+        let model = provider.listed(before)?;
+        if model.efforts.is_none() && provider.offered.cli.is_none() {
+            return None;
+        }
+        if self.providers.takes(&provider.id, Some(model), level) {
+            return Some(Problem::of_request(
+                "effort_in_the_model",
+                format!(
+                    "`{text}` is not a model: `{level}` is an effort of {}.",
+                    model.name
+                ),
+                format!("Ask for the model `{before}` with the effort `{level}`."),
+            ));
+        }
+        let levels = provider.levels_of(Some(model));
+        Some(effort_not_offered(&model.name, &levels, level))
+    }
+
+    fn refused(&self, policy: &OrgPolicy, pick: &PickedModel) -> Option<Problem> {
+        let ExactModel {
+            provider, cli, id, ..
+        } = &pick.model;
+        let refusal = policy.check_provider_and_model(provider.as_str(), *cli, Some(id));
+        let (rule, message) = refusal.err()?;
+        Some(Problem {
+            kind: ProblemKind::Policy,
+            rule,
+            message,
+            fix: POLICY_REFUSAL_FIX.to_owned(),
+        })
+    }
+}
+
+fn names_step(pick: &ModelPick, place: &Place) -> bool {
+    pick.step
+        .as_ref()
+        .is_none_or(|step| place.path == *step || place.path.strip_prefix(step).is_some())
+}
+
+/// The refusal of `level` for the model called `name`, which has `levels`. A level whose name is
+/// not what a request writes says both.
+fn effort_not_offered(name: &str, levels: &[String], level: &str) -> Problem {
+    let written = |level: &String| match effort_name(level) {
+        name if name.eq_ignore_ascii_case(level) => name,
+        name => format!("{name} (`{level}`)"),
+    };
+    let levels: Vec<String> = levels.iter().map(written).collect();
+    let levels: Vec<&str> = levels.iter().map(String::as_str).collect();
+    Problem::of_request(
+        "effort_not_offered",
+        format!("{name} has no {}.", effort_name(level)),
+        if levels.is_empty() {
+            "It takes no effort level.".to_owned()
+        } else {
+            format!("Use {}.", listed_with("or", &levels))
+        },
+    )
+}
+
+fn unlisted_warning(provider: &str, id: &str) -> String {
+    format!("{provider} does not list `{id}`. Yunta passes it as you wrote it.")
+}
+
+fn newest_unknown(provider: &str, family: &str) -> String {
+    format!("{provider} has not listed its models, so the newest {family} is not known.")
+}
+
+fn pick_one_of<'n>(names: impl Iterator<Item = &'n str>) -> String {
+    let mut seen = BTreeSet::new();
+    let names: Vec<&str> = names.filter(|name| seen.insert(*name)).collect();
+    format!("Pick one of: {}.", names.join(", "))
+}
+
+/// `Low, Medium or High`.
+fn listed_with(last: &str, words: &[&str]) -> String {
+    match words {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [first @ .., end] => format!("{} {last} {end}", first.join(", ")),
+    }
+}
+
+/// The runners the steps in `places` ask for that `config` does not define and people picked a
+/// model for in every session: the run defines each one with that model.
+pub(crate) fn runners_picks_define(
+    places: &[Place],
+    config: &Config,
+    models: &RunModels,
+) -> Vec<(RunnerName, RunnerConfig)> {
+    let sessions = || places.iter().flat_map(Place::sessions);
+    let unknown: BTreeSet<&RunnerName> = sessions()
+        .map(|session| &session.seat.runner)
+        .filter(|runner| !config.run.runners.contains_key(*runner))
+        .collect();
+    let defined = |runner: &RunnerName| {
+        let own = sessions().filter(|session| session.seat.runner == *runner);
+        let picked: Option<Vec<&ExactModel>> = own
+            .map(|Session { place, seat }| models.picked_for(&place.path, seat))
+            .collect();
+        let model = picked?.into_iter().next()?;
+        let definition = RunnerConfig {
+            provider: model.provider.clone(),
+            model: Some(model.id.clone()),
+            effort: model.effort.clone(),
+            fallback: Vec::new(),
+        };
+        Some((runner.clone(), definition))
+    };
+    unknown.into_iter().filter_map(defined).collect()
+}
+
+/// What a run of `candidates`, everything its sessions can launch with, should know and does not
+/// stop it: an effort the model lacks, a model its provider does not list.
+pub(crate) fn runner_warnings<'c>(
+    candidates: impl Iterator<Item = &'c Candidate>,
+    config: &Config,
+    providers: &Providers<'_>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut seen = BTreeSet::new();
+    for candidate in candidates.filter(|candidate| !candidate.picked) {
+        let Some(runner) = config.run.runners.get(&candidate.runner) else {
+            continue;
+        };
+        let Some(provider) = providers.get(&runner.provider) else {
+            continue;
+        };
+        if !seen.insert(&candidate.runner) || !provider.lists_models() {
+            continue;
+        }
+        let rule = ModelRule::read(runner.model.as_deref(), &provider.offered);
+        let Some(model) = provider.offered.today(&rule) else {
+            if let ModelRule::Fixed { id, .. } = &rule {
+                warnings.push(unlisted_warning(&provider.name, id));
+            }
+            continue;
+        };
+        let Some(asked) = runner.effort.as_deref() else {
+            continue;
+        };
+        let runs = model.effort_for(Some(asked));
+        if runs == Some(asked) {
+            continue;
+        }
+        let at = runs.map_or_else(|| "its own level".to_owned(), effort_name);
+        warnings.push(format!(
+            "{} asks for {}, which {} does not have. It runs at {at}.",
+            candidate.runner,
+            effort_name(asked),
+            model.name
+        ));
+    }
+    warnings
+}
+
+/// Why `candidate` cannot launch as its runner's rule is written: nothing says which version it
+/// stands for, and either its CLI takes only versions, or its provider never listed its models
+/// while `policy` allows only some. The policy has nothing to say of that last one yet, so a
+/// start is told to get the list ([`launches_judged`]).
+pub(crate) fn unknown_version(
+    candidate: &Candidate,
+    providers: &Providers<'_>,
+    policy: Option<&OrgPolicy>,
+) -> Option<Problem> {
+    if candidate.name.is_some() {
+        return None;
+    }
+    let provider = providers.get(&candidate.provider)?;
+    let cli = provider.offered.cli?;
+    let text = candidate.model.as_deref();
+    let family = text.and_then(|text| provider.lacks_the_version_of(text));
+    let limited = |policy: &OrgPolicy| {
+        let id = provider.id.as_str();
+        let of_model = policy.check_provider_and_model(id, Some(cli), text);
+        policy.leaving_out(id, Some(cli)).is_none() && of_model.is_err()
+    };
+    let takes_the_rule = family.is_none() || cli.profile().takes_families;
+    let unlisted = !provider.lists_models();
+    if takes_the_rule && !(unlisted && policy.is_some_and(limited)) {
+        return None;
+    }
+    let message = match family {
+        Some(family) if unlisted => newest_unknown(&provider.name, &family),
+        Some(family) => format!("{} does not list any {family}.", provider.name),
+        None => format!(
+            "{} has not listed its models, so its default is not known.",
+            provider.name
+        ),
+    };
+    Some(Problem {
+        kind: ProblemKind::Provider(provider.id.clone()),
+        rule: "models_not_listed",
+        message,
+        fix: "Pick a version, or look for new models and try again.".to_owned(),
+    })
+}
+
+/// What of `launches`, those of a start, the organization's `policy` can judge: not one that
+/// [`unknown_version`] stops.
+pub(crate) fn launches_judged(
+    mut launches: Vec<Candidate>,
+    providers: &Providers<'_>,
+    policy: &OrgPolicy,
+) -> Vec<Candidate> {
+    launches.retain(|launch| unknown_version(launch, providers, Some(policy)).is_none());
+    launches
+}
+
+/// The reviewers of a step that asks them to differ, each with what it starts with, or with what
+/// it ran when its review stays.
+pub(crate) struct Reviewers<'a> {
+    step: &'a NodePath,
+    distinct: Distinct,
+    starts: Vec<(&'a RunnerName, Candidate)>,
+}
+
+impl<'a> Reviewers<'a> {
+    /// Those of `place`, with what `models` gives each one. `None` when they may be alike.
+    pub(crate) fn of(place: &'a Place, config: &Config, models: &RunModels) -> Option<Self> {
+        let start = |seat: &'a Seat| {
+            let candidates = models.candidates(&config.run, place.loads, &place.path, seat);
+            let mut start = candidates.into_iter().next()?;
+            if let Some(ran) = place.reviewed.get(&seat.role) {
+                start.provider.clone_from(&ran.provider);
+                start.model = Some(ran.id.clone());
+                start.name = Some(ran.name.clone());
+            }
+            Some((&seat.role, start))
+        };
+        Some(Self {
+            step: &place.path,
+            distinct: place.distinct?,
+            starts: place.seats.iter().filter_map(start).collect(),
+        })
+    }
+
+    /// Why they cannot run beside each other: two share what the step says they must not, or
+    /// nothing says what one of them is.
+    pub(crate) fn alike(&self, host: &HostConfig) -> Option<Problem> {
+        let step = self.step;
+        let (asked, both) = match self.distinct {
+            Distinct::Provider => ("different providers", "run on"),
+            Distinct::Model => ("different models", "use"),
+        };
+        let mut seen: Vec<(&RunnerName, String)> = Vec::new();
+        for (role, candidate) in &self.starts {
+            let Some((id, name)) = self.identity(candidate, host) else {
+                return Some(Problem::of_request(
+                    "reviewer_model_unknown",
+                    format!(
+                        "Nothing says which model {role} would use in {step}, and this step asks for {asked}."
+                    ),
+                    "Pick a model for it.",
+                ));
+            };
+            if let Some((other, _)) = seen.iter().find(|(_, its)| *its == id) {
+                return Some(Problem::of_request(
+                    match self.distinct {
+                        Distinct::Provider => "reviewers_share_provider",
+                        Distinct::Model => "reviewers_share_model",
+                    },
+                    format!(
+                        "{other} and {role} would both {both} {name} in {step}, and this step asks for {asked}."
+                    ),
+                    "Pick another model for one of them.",
+                ));
+            }
+            seen.push((role, id));
+        }
+        None
+    }
+
+    /// What must differ of `candidate`, and what people call it. Two profiles of one CLI are one
+    /// provider.
+    fn identity(&self, candidate: &Candidate, host: &HostConfig) -> Option<(String, String)> {
+        let cli = host.cli_of(&candidate.provider);
+        match self.distinct {
+            Distinct::Provider => Some(match cli.map(KnownCli::profile) {
+                Some(profile) => (profile.id.to_owned(), profile.name.to_owned()),
+                None => {
+                    let id = host.launches_as(&candidate.provider).to_string();
+                    (id.clone(), id)
+                }
+            }),
+            Distinct::Model => {
+                let id = candidate.model.clone()?;
+                let name = candidate.name.clone().unwrap_or_else(|| name_of(cli, &id));
+                Some((id, name))
+            }
+        }
+    }
+}
+
+/// [`Reviewers::alike`] for every step in `places`, with what `models` gives each reviewer.
+fn steps_with_reviewers_alike(
+    places: &[Place],
+    config: &Config,
+    models: &RunModels,
+) -> Vec<Problem> {
+    let alike = |place: &Place| Reviewers::of(place, config, models)?.alike(&config.host);
+    places.iter().filter_map(alike).collect()
+}
+
+/// What the start of one request goes with.
+pub(crate) struct StartModels {
+    /// The configuration the run freezes: the one in force, and the runners only picks define.
+    pub(crate) config: Config,
+    pub(crate) models: RunModels,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) problems: Vec<Problem>,
+}
+
+/// The models of a start that asks for `asked`.
+pub(crate) fn of_a_start(asked: &Asked<'_>) -> StartModels {
+    let ReadPicks {
+        picks,
+        warnings,
+        problems,
+    } = read(asked);
+    let picked = RunModels {
+        picks,
+        ..RunModels::default()
+    };
+    let mut config = asked.config.clone();
+    let definitions = runners_picks_define(asked.places, &config, &picked);
+    config.run.runners.extend(definitions);
+    StartModels {
+        models: asked.providers.fixed(&config, picked.picks),
+        config,
+        warnings,
+        problems,
+    }
+}
+
+/// Why sessions of `reached` cannot start with `models`: a version nothing says, or reviewers
+/// that would be alike. Not why a provider cannot launch, which its launch says.
+pub(crate) fn what_stops(
+    reached: &ReachedWorkflows,
+    config: &Config,
+    models: &RunModels,
+    providers: &Providers<'_>,
+    policy: Option<&OrgPolicy>,
+) -> Vec<Problem> {
+    let sessions = reached.sessions(config, models);
+    let candidates = sessions.iter().flat_map(|session| &session.candidates);
+    let mut problems: Vec<Problem> = Vec::new();
+    let unknown = |candidate| unknown_version(candidate, providers, policy);
+    for problem in candidates.filter_map(unknown) {
+        if !problems.contains(&problem) {
+            problems.push(problem);
+        }
+    }
+    let (places, _) = reached.places(&config.run);
+    problems.extend(steps_with_reviewers_alike(&places, config, models));
+    problems
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    use yunta_domain::config::{parse_config, ConfigScope};
+    use yunta_domain::model::{models, ListedModel};
+
+    const CONFIG: &str = r#"
+version: 1
+runners:
+  builder: {provider: claude, model: opus, effort: high, fallback: [backup]}
+  backup: {provider: codex, model: gpt-6.3-astra}
+  reviewer: {provider: claude, model: opus}
+  reviewer-alt: {provider: antigravity}
+  triage: {provider: claude, model: haiku, effort: max}
+"#;
+
+    fn config(yaml: &str) -> Config {
+        parse_config(yaml, ConfigScope::Project).unwrap().config
+    }
+
+    fn listed(id: &str, efforts: &[&str], default_effort: Option<&str>) -> ListedModel {
+        ListedModel {
+            id: id.to_owned(),
+            efforts: Some(efforts.iter().map(ToString::to_string).collect()),
+            default_effort: default_effort.map(str::to_owned),
+            ..ListedModel::default()
+        }
+    }
+
+    /// Claude Code and Antigravity gave a list that shares one ID. Codex gave none.
+    fn offered(provider: &ProviderId) -> ProviderModels {
+        const FIVE: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+        const THREE: [&str; 3] = ["low", "medium", "high"];
+        let (cli, default_model, list) = match provider.as_str() {
+            "claude" => (
+                KnownCli::Claude,
+                Some("claude-opus-5-6"),
+                vec![
+                    listed("claude-opus-5-6", &FIVE, Some("high")),
+                    listed("claude-opus-5-5", &FIVE, Some("high")),
+                    listed("claude-haiku-5-5", &THREE, Some("high")),
+                    listed("claude-haiku-4-5", &[], None),
+                ],
+            ),
+            "antigravity" => (
+                KnownCli::Antigravity,
+                None,
+                vec![
+                    listed("gemini-carbon", &THREE, Some("medium")),
+                    listed("claude-opus-5-5", &THREE, None),
+                ],
+            ),
+            _ => return ProviderModels::default(),
+        };
+        ProviderModels {
+            cli: Some(cli),
+            default_model: default_model.map(str::to_owned),
+            models: models(Some(cli), list),
+        }
+    }
+
+    fn name(text: &str) -> RunnerName {
+        RunnerName::parse(text).unwrap()
+    }
+
+    fn step(path: &str) -> NodePath {
+        NodePath::parse(path).unwrap()
+    }
+
+    fn place(path: &str, runners: &[&str], distinct: Option<Distinct>) -> Place {
+        let repeated = runners.len() > 1 && runners.iter().collect::<BTreeSet<_>>().len() == 1;
+        let seat = |(at, runner): (usize, &&str)| Seat {
+            role: name(&if repeated {
+                format!("review-{}", at + 1)
+            } else {
+                (*runner).to_owned()
+            }),
+            runner: name(runner),
+        };
+        Place {
+            path: step(path),
+            loads: yunta_domain::config::LoadsPolicy::Run,
+            seats: runners.iter().enumerate().map(seat).collect(),
+            distinct,
+            reviewed: BTreeMap::new(),
+        }
+    }
+
+    /// `triage`, then `fix` (a call that builds and reviews), then two pairs of reviewers.
+    fn places() -> Vec<Place> {
+        vec![
+            place("sort", &["triage"], None),
+            place(
+                "review",
+                &["reviewer", "reviewer-alt"],
+                Some(Distinct::Model),
+            ),
+            place("second-look", &["reviewer", "reviewer"], None),
+            place("fix/implement", &["builder"], None),
+            place("fix/polish", &["builder"], None),
+        ]
+    }
+
+    fn reading(config: &Config, picks: &[&str], policy: Option<&OrgPolicy>) -> ReadPicks {
+        let picks: Vec<ModelPick> = picks.iter().map(|text| text.parse().unwrap()).collect();
+        reading_picks(config, &picks, policy)
+    }
+
+    fn reading_picks(
+        config: &Config,
+        picks: &[ModelPick],
+        policy: Option<&OrgPolicy>,
+    ) -> ReadPicks {
+        read(&Asked {
+            picks,
+            places: &places(),
+            config,
+            providers: &Providers::new(&config.host, offered),
+            policy,
+        })
+    }
+
+    /// The entries a run keeps, as `runner/role@step: provider model`.
+    fn kept(picks: &[&str]) -> Vec<String> {
+        let read = reading(&config(CONFIG), picks, None);
+        assert_eq!(read.problems, []);
+        let entry = |pick: &PickedModel| {
+            let role = pick.role.as_ref().map(|role| format!("/{role}"));
+            let step = pick.step.as_ref().map(|step| format!("@{step}"));
+            format!(
+                "{}{}{}: {} {}",
+                pick.runner,
+                role.unwrap_or_default(),
+                step.unwrap_or_default(),
+                pick.model.provider,
+                pick.model
+            )
+        };
+        read.picks.iter().map(entry).collect()
+    }
+
+    fn problem(picks: &[&str]) -> (String, String) {
+        let read = reading(&config(CONFIG), picks, None);
+        assert_eq!(read.problems.len(), 1, "{:?}", read.problems);
+        let problem = &read.problems[0];
+        assert_eq!(
+            problem.refusal().fix,
+            format!("{} {}", problem.message, problem.fix)
+        );
+        (problem.message.clone(), problem.fix.clone())
+    }
+
+    #[test]
+    fn a_pick_of_every_step_leaves_alone_reviewers_that_must_differ() {
+        let picks = ["claude/claude-opus-5-5"];
+        assert_eq!(
+            kept(&picks),
+            [
+                "triage: claude Opus 5.5 · Max",
+                "builder: claude Opus 5.5 · High",
+                "reviewer@second-look: claude Opus 5.5 · High",
+            ]
+        );
+        let read = reading(&config(CONFIG), &picks, None);
+        assert_eq!(
+            read.warnings,
+            ["review keeps its own models: its reviewers must not share one."]
+        );
+        let closer = [
+            "claude/claude-opus-5-5",
+            "review@reviewer=opus",
+            "review@reviewer-alt=gemini-carbon",
+        ];
+        assert_eq!(reading(&config(CONFIG), &closer, None).warnings, [""; 0]);
+    }
+
+    #[test]
+    fn a_pick_covers_the_sessions_it_names_and_the_closest_one_wins() {
+        let builder = "builder: claude Opus 5.6 · High";
+        assert_eq!(kept(&["@builder=opus"]), [builder]);
+        assert_eq!(kept(&["fix=opus"]), [builder], "a call covers its steps");
+        assert_eq!(
+            kept(&["fix/implement=opus"]),
+            ["builder@fix/implement: claude Opus 5.6 · High"]
+        );
+        assert_eq!(
+            kept(&["review@reviewer=opus"]),
+            ["reviewer@review: claude Opus 5.6 · High"]
+        );
+        assert_eq!(
+            kept(&["second-look@review-2=opus"]),
+            ["reviewer/review-2@second-look: claude Opus 5.6 · High"]
+        );
+        assert_eq!(
+            kept(&[
+                "fix/polish=haiku",
+                "fix=claude/claude-opus-5-5",
+                "gemini-carbon",
+                "second-look@review-1=opus",
+                "second-look=claude/claude-opus-5-5",
+            ]),
+            [
+                "builder: claude Opus 5.5 · High",
+                "triage: antigravity Gemini Carbon · Medium",
+                "builder@fix/polish: claude Haiku 5.5 · High",
+                "reviewer@second-look: claude Opus 5.5 · High",
+                "reviewer/review-1@second-look: claude Opus 5.6 · High",
+            ]
+        );
+        let mut of_the_step = ["second-look@reviewer=opus", "second-look@review-2=haiku"];
+        for _ in 0..2 {
+            assert_eq!(
+                kept(&of_the_step),
+                [
+                    "reviewer@second-look: claude Opus 5.6 · High",
+                    "reviewer/review-2@second-look: claude Haiku 5.5 · High",
+                ],
+                "{of_the_step:?}"
+            );
+            of_the_step.reverse();
+        }
+    }
+
+    #[test]
+    fn the_model_of_a_pick_is_the_one_its_provider_lists() {
+        for (asked, model) in [
+            ("claude-opus-5-6", "claude Opus 5.6 · High"),
+            ("opus", "claude Opus 5.6 · High"),
+            ("claude-opus-5-5", "claude Opus 5.5 · High"),
+            (
+                "antigravity/claude-opus-5-5",
+                "antigravity Claude Opus 5.5 · High",
+            ),
+            ("codex/gpt-6.3-astra", "codex GPT 6.3 Astra · High"),
+        ] {
+            assert_eq!(
+                kept(&[&format!("@builder={asked}")]),
+                [format!("builder: {model}")],
+                "{asked}"
+            );
+        }
+        let picks = ["@builder=claude/claude-opus-6-0"];
+        assert_eq!(kept(&picks), ["builder: claude Opus 6.0 · High"]);
+        assert_eq!(
+            reading(&config(CONFIG), &picks, None).warnings,
+            ["Claude Code does not list `claude-opus-6-0`. Yunta passes it as you wrote it."]
+        );
+    }
+
+    #[test]
+    fn the_effort_of_a_pick_is_the_one_asked_for_or_the_runner_s_or_the_model_s() {
+        for (asked, model) in [
+            ("@triage=opus", "triage: claude Opus 5.6 · Max"),
+            ("@triage=haiku", "triage: claude Haiku 5.5 · High"),
+            ("@builder=opus:default", "builder: claude Opus 5.6 · High"),
+            (
+                "@builder=opus:xhigh",
+                "builder: claude Opus 5.6 · Extra high",
+            ),
+            (
+                "@builder=opus:adaptive",
+                "builder: claude Opus 5.6 · Adaptive",
+            ),
+            ("@builder=claude-haiku-4-5", "builder: claude Haiku 4.5"),
+            (
+                "@builder=codex/gpt-6.3-astra:ultra",
+                "builder: codex GPT 6.3 Astra · Ultra",
+            ),
+            (
+                "@builder=codex/gpt-6.3-astra:default",
+                "builder: codex GPT 6.3 Astra",
+            ),
+        ] {
+            assert_eq!(kept(&[asked]), [model], "{asked}");
+        }
+        assert_eq!(
+            problem(&["@builder=gemini-carbon:max"]),
+            (
+                "Gemini Carbon has no Max.".to_owned(),
+                "Use Low, Medium or High.".to_owned()
+            )
+        );
+        assert_eq!(
+            problem(&["@builder=claude-haiku-4-5:low"]),
+            (
+                "Haiku 4.5 has no Low.".to_owned(),
+                "It takes no effort level.".to_owned()
+            )
+        );
+        assert_eq!(
+            problem(&["@builder=claude/claude-opus-7-0:ultra"]),
+            (
+                "Opus 7.0 has no Ultra.".to_owned(),
+                "Use Low, Medium, High, Extra high (`xhigh`) or Max.".to_owned()
+            )
+        );
+    }
+
+    /// A level written wrong never reaches a CLI as part of an ID, and the ID of an agent whose
+    /// levels nobody says is never taken for one.
+    #[test]
+    fn what_follows_a_listed_model_is_its_effort() {
+        for (picked, message, fix) in [
+            (
+                "opus:hgih",
+                "Opus 5.6 has no Hgih.",
+                "Use Low, Medium, High, Extra high (`xhigh`) or Max.",
+            ),
+            (
+                "claude/claude-opus-5-5:hgih",
+                "Opus 5.5 has no Hgih.",
+                "Use Low, Medium, High, Extra high (`xhigh`) or Max.",
+            ),
+            (
+                "claude-haiku-4-5:hgih",
+                "Haiku 4.5 has no Hgih.",
+                "It takes no effort level.",
+            ),
+        ] {
+            let said = problem(&[picked]);
+            assert_eq!((said.0.as_str(), said.1.as_str()), (message, fix));
+        }
+        let local = config(
+            "version: 1\nproviders: {local: {acp: [local-agent]}}\nrunners: {builder: {provider: local}}\n",
+        );
+        let of_request = |model: &str, efforts: Option<Vec<String>>| {
+            let agent = ListedModel {
+                id: "llama3".to_owned(),
+                efforts,
+                ..ListedModel::default()
+            };
+            let lists = |provider: &ProviderId| match provider.as_str() {
+                "local" => ProviderModels {
+                    models: models(None, vec![agent.clone()]),
+                    ..ProviderModels::default()
+                },
+                _ => offered(provider),
+            };
+            let pick = ModelPick {
+                runner: Some(name("builder")),
+                model: model.to_owned(),
+                ..ModelPick::default()
+            };
+            let provider = model
+                .starts_with("llama3")
+                .then(|| ProviderId::parse("local"));
+            let read = read(&Asked {
+                picks: &[ModelPick {
+                    provider: provider.transpose().unwrap(),
+                    ..pick
+                }],
+                places: &places(),
+                config: &local,
+                providers: &Providers::new(&local.host, lists),
+                policy: None,
+            });
+            let said = read.problems.iter().map(|problem| problem.refusal().fix);
+            let kept = read.picks.iter().map(|pick| pick.model.id.clone());
+            said.chain(kept).collect::<Vec<_>>()
+        };
+        assert_eq!(of_request("llama3:8b", None), ["llama3:8b"]);
+        assert_eq!(
+            of_request("llama3:8b", Some(vec!["low".to_owned()])),
+            ["llama3 has no 8b. Use Low."]
+        );
+        assert_eq!(
+            of_request("opus:High", None),
+            ["`opus:High` is not a model: `high` is an effort of Opus 5.6. Ask for the model `opus` with the effort `high`."]
+        );
+    }
+
+    #[test]
+    fn a_pick_that_names_nothing_says_what_it_can_name() {
+        for (picks, message, fix) in [
+            (
+                &["x=opus"][..],
+                "No step `x` opens a session in this workflow.",
+                "Pick one of: sort, review, second-look, fix/implement, fix/polish.",
+            ),
+            (
+                &["second-look@x=opus"],
+                "Step `second-look` has no runner `x`.",
+                "Pick one of: reviewer, review-1, review-2.",
+            ),
+            (
+                &["@x=opus"],
+                "No step uses the runner `x`.",
+                "Pick one of: triage, reviewer, reviewer-alt, builder.",
+            ),
+            (
+                &["sort=opus", "sort=haiku"],
+                "Two models are picked for `sort`.",
+                "Keep one.",
+            ),
+            (
+                &["@builder=x/opus"],
+                "There is no provider `x`.",
+                "Use one of: claude, codex, antigravity.",
+            ),
+            (
+                &["@builder=opsu"],
+                "No provider lists `opsu`.",
+                "To use it anyway, write its provider: `claude/opsu`.",
+            ),
+            (
+                &["@builder=codex/gpt-astra"],
+                "Codex has not listed its models, so the newest GPT Astra is not known.",
+                "Pick a version, for example gpt-6.3-astra, or look for new models and try again.",
+            ),
+            (
+                &["@builder=codex/gpt-nova"],
+                "Codex has not listed its models, so the newest GPT Nova is not known.",
+                "Pick a version or look for new models and try again.",
+            ),
+        ] {
+            let said = problem(picks);
+            assert_eq!((said.0.as_str(), said.1.as_str()), (message, fix));
+        }
+        let several = config(
+            "version: 1\nrunners: {triage: {provider: codex}, builder: {provider: claude}, reviewer: {provider: claude}}\n",
+        );
+        let read = reading(&several, &["claude-opus-5-5"], None);
+        let said: Vec<_> = (read.problems.iter())
+            .map(|problem| (problem.message.as_str(), problem.fix.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            [(
+                "Claude Code and Antigravity both have `claude-opus-5-5`.",
+                "Write the provider: `claude/claude-opus-5-5`."
+            )],
+            "the runners that run on one of them keep it"
+        );
+        let unlisted = reading(&several, &["@triage=gpt-nova"], None);
+        let said = unlisted.problems.iter().map(|problem| &problem.message);
+        assert_eq!(
+            said.collect::<Vec<_>>(),
+            ["Codex has not listed its models, so the newest GPT Nova is not known."],
+            "writing the provider would meet this same answer"
+        );
+    }
+
+    /// The command line cannot write such a pick, and a request can. Its rule is its own, because
+    /// a new list gets a model nobody lists and never this one.
+    #[test]
+    fn a_pick_that_names_no_model_is_refused() {
+        for (provider, model) in [
+            (None, ""),
+            (None, " "),
+            (Some("claude"), ""),
+            (Some("claude"), ":high"),
+        ] {
+            let pick = ModelPick {
+                provider: provider.map(|id| ProviderId::parse(id).unwrap()),
+                model: model.to_owned(),
+                ..ModelPick::default()
+            };
+            let read = reading_picks(&config(CONFIG), &[pick], None);
+            let rules: Vec<_> = read.problems.iter().map(|problem| problem.rule).collect();
+            assert_eq!(rules, ["model_missing"], "{provider:?} {model:?}");
+        }
+    }
+
+    #[test]
+    fn a_model_nobody_lists_is_said_once_for_steps_of_several_providers() {
+        let read = reading(&config(CONFIG), &["opsu"], None);
+        let said: Vec<_> = (read.problems.iter())
+            .map(|problem| (problem.message.as_str(), problem.fix.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            [(
+                "No provider lists `opsu`.",
+                "To use it anyway, write its provider: `claude/opsu`."
+            )]
+        );
+    }
+
+    #[test]
+    fn every_problem_of_a_request_is_said() {
+        let policy = OrgPolicy {
+            models_allow: vec!["haiku".to_owned()],
+            ..OrgPolicy::default()
+        };
+        let picks = ["x=opus", "@builder=opus", "@triage=gemini-carbon:max"];
+        let read = reading(&config(CONFIG), &picks, Some(&policy));
+        let rules: Vec<_> = (read.problems.iter())
+            .map(|problem| (problem.rule, problem.kind.clone()))
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                ("unknown_node", ProblemKind::Request),
+                ("effort_not_offered", ProblemKind::Request),
+                ("policy_model_denied", ProblemKind::Policy),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_runner_nobody_defines_gets_the_model_picked_for_all_its_sessions() {
+        let bare = config("version: 1\nrunners: {builder: {provider: claude}}\n");
+        let defined = |picks: &[&str]| -> Vec<String> {
+            let read = reading(&bare, picks, None);
+            assert_eq!(read.problems, []);
+            let providers = Providers::new(&bare.host, offered);
+            let models = providers.fixed(&bare, read.picks);
+            let definitions = runners_picks_define(&places(), &bare, &models);
+            let say = |(name, runner): &(RunnerName, RunnerConfig)| {
+                let effort = runner.effort.as_deref().unwrap_or("none");
+                format!(
+                    "{name}: {} {} {effort}",
+                    runner.provider,
+                    runner.model.as_deref().unwrap()
+                )
+            };
+            definitions.iter().map(say).collect()
+        };
+        assert_eq!(
+            defined(&["@triage=haiku", "review@reviewer=opus"]),
+            ["triage: claude claude-haiku-5-5 high"],
+            "one of the reviewer's sessions still asks for a runner nobody defines"
+        );
+        assert_eq!(
+            defined(&["@reviewer=opus:max"]),
+            ["reviewer: claude claude-opus-5-6 max"]
+        );
+    }
+
+    #[test]
+    fn a_runner_whose_model_lacks_its_effort_or_its_list_is_a_warning() {
+        let warnings = |yaml: &str, runner: &str| {
+            let config = config(yaml);
+            let providers = Providers::new(&config.host, offered);
+            let models = providers.fixed(&config, Vec::new());
+            let (run, loads) = (&config.run, config.run.default_loads);
+            let candidates = models.candidates_without_picks(run, loads, &name(runner));
+            runner_warnings(candidates.iter(), &config, &providers)
+        };
+        assert_eq!(
+            warnings(CONFIG, "triage"),
+            ["triage asks for Max, which Haiku 5.5 does not have. It runs at High."]
+        );
+        assert_eq!(warnings(CONFIG, "builder"), [""; 0]);
+        let odd = r#"
+version: 1
+runners:
+  small: {provider: claude, model: claude-haiku-4-5, effort: low, fallback: [own]}
+  own: {provider: claude, model: claude-opus-7-0, effort: low}
+"#;
+        assert_eq!(
+            warnings(odd, "small"),
+            [
+                "small asks for Low, which Haiku 4.5 does not have. It runs at its own level.",
+                "Claude Code does not list `claude-opus-7-0`. Yunta passes it as you wrote it.",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_family_nothing_lists_launches_only_on_a_cli_that_takes_families() {
+        let config = config(
+            "version: 1\nrunners:\n  a: {provider: codex, model: gpt-astra}\n  b: {provider: antigravity, model: gemini-flash}\n  c: {provider: claude, model: opus}\n",
+        );
+        let said = |runner: &str, lists: bool| {
+            let nothing = |_: &ProviderId| ProviderModels::default();
+            let providers = if lists {
+                Providers::new(&config.host, offered)
+            } else {
+                Providers::new(&config.host, nothing)
+            };
+            let models = providers.fixed(&config, Vec::new());
+            let (run, loads) = (&config.run, config.run.default_loads);
+            let candidates = models.candidates_without_picks(run, loads, &name(runner));
+            unknown_version(&candidates[0], &providers, None).map(|problem| problem.message)
+        };
+        assert_eq!(
+            said("a", false).as_deref(),
+            Some("Codex has not listed its models, so the newest GPT Astra is not known.")
+        );
+        assert_eq!(
+            said("b", true).as_deref(),
+            Some("Antigravity does not list any Gemini Flash.")
+        );
+        assert_eq!(said("c", false), None);
+        assert_eq!(said("c", true), None);
+    }
+
+    /// Where the organization allows only some versions, a rule nobody listed a version for
+    /// cannot be judged yet. An ID can be, and so can a provider the organization leaves out.
+    #[test]
+    fn a_limited_rule_waits_for_the_list_that_says_its_version() {
+        let config = config(
+            "version: 1\nrunners:\n  latest: {provider: claude, model: opus}\n  own: {provider: claude}\n  fixed: {provider: claude, model: claude-opus-5-6}\n",
+        );
+        for (allowed, runner, listed, waits) in [
+            ("claude-opus-5-5", "latest", false, true),
+            ("claude-opus-5-5", "own", false, true),
+            ("claude-opus-5-5", "latest", true, false),
+            ("claude-opus-5-5", "own", true, false),
+            ("claude-opus-5-5", "fixed", false, false),
+            ("opus", "latest", false, false),
+            ("claude/*", "own", false, false),
+            ("codex/*", "latest", false, false),
+        ] {
+            let policy = OrgPolicy {
+                models_allow: vec![allowed.to_owned()],
+                ..OrgPolicy::default()
+            };
+            let list = |provider: &ProviderId| match listed {
+                true => offered(provider),
+                false => ProviderModels::default(),
+            };
+            let providers = Providers::new(&config.host, list);
+            let models = providers.fixed(&config, Vec::new());
+            let (run, loads) = (&config.run, config.run.default_loads);
+            let candidates = models.candidates_without_picks(run, loads, &name(runner));
+            let problem = unknown_version(&candidates[0], &providers, Some(&policy));
+            let rule = problem.map(|problem| problem.rule);
+            let expected = waits.then_some("models_not_listed");
+            assert_eq!(rule, expected, "{allowed} for {runner}, listed {listed}");
+            let judged = launches_judged(candidates, &providers, &policy);
+            assert_eq!(judged.is_empty(), waits, "{allowed} for {runner}");
+        }
+    }
+
+    #[test]
+    fn reviewers_that_must_differ_are_named_with_what_they_share() {
+        let config = config(CONFIG);
+        let providers = Providers::new(&config.host, offered);
+        let shared = |distinct, picks: &[&str]| -> Vec<String> {
+            let read = reading(&config, picks, None);
+            assert_eq!(read.problems, []);
+            let mut places = places();
+            places[1].distinct = Some(distinct);
+            let models = providers.fixed(&config, read.picks);
+            let found = steps_with_reviewers_alike(&places, &config, &models);
+            assert!(found
+                .iter()
+                .all(|problem| problem.kind == ProblemKind::Request));
+            found.into_iter().map(|problem| problem.message).collect()
+        };
+        assert_eq!(
+            shared(Distinct::Model, &["review@reviewer-alt=opus"]),
+            ["reviewer and reviewer-alt would both use Opus 5.6 in review, and this step asks for different models."]
+        );
+        assert_eq!(
+            shared(Distinct::Provider, &["review@reviewer-alt=haiku"]),
+            ["reviewer and reviewer-alt would both run on Claude Code in review, and this step asks for different providers."]
+        );
+        assert_eq!(
+            shared(Distinct::Model, &[]),
+            ["Nothing says which model reviewer-alt would use in review, and this step asks for different models."]
+        );
+        assert_eq!(shared(Distinct::Provider, &[]), [""; 0]);
+        assert_eq!(
+            shared(Distinct::Model, &["review@reviewer-alt=haiku"]),
+            [""; 0]
+        );
+    }
+}

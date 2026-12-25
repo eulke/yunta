@@ -1202,6 +1202,26 @@
   min-height: 52px;
   padding: 6px 10px 10px;
 }
+/* What does not fit on the first line stands under its end. */
+.run-bar:has(> .run-spring) {
+  justify-content: flex-end;
+}
+/* A model and the button that goes on with it, which no line parts. */
+.run-goes-on {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.run-goes-on > .run-button {
+  flex: none;
+}
+.run-goes-on > .pill[aria-disabled="true"] {
+  background: none;
+  color: var(--s-ink-muted);
+  cursor: not-allowed;
+}
 .run-whom {
   display: flex;
   align-items: center;
@@ -1915,7 +1935,8 @@
     margin-right: -14px;
     padding-right: 24px;
   }
-  .run-foot .run-bar > .run-button {
+  .run-foot .run-bar > :is(.run-button, .run-goes-on),
+  .run-goes-on > .run-button {
     flex: 1 1 auto;
   }
   .run-spring {

@@ -48,7 +48,7 @@ class RecordedDaemon extends RunDaemon {
   constructor(private readonly recorded: RecordedState) {
     super("planning");
     const { run, thread, decision, plan, changes } = recorded;
-    this.at = { run, thread, decisions: decision ? [decision] : [] };
+    this.at = { run, thread, decisions: decision ? [decision] : [], models: [] };
     if (plan) this.answers["run.plan"] = () => plan;
     if (changes) this.answers["run.changes"] = () => changes;
   }
