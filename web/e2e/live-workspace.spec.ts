@@ -2,9 +2,10 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { mintLocalOpenUrl } from "./daemon";
+import { accessible, overflowOf, runWindow } from "./runWindow";
 
 const BASE_URL = process.env.YUNTA_E2E_URL ?? "http://127.0.0.1:8787";
-const LOCAL_OPEN_URL = process.env.YUNTA_E2E_LOCAL_OPEN_URL ?? "";
 const AUTH_URL = process.env.YUNTA_E2E_AUTH_URL ?? "";
 const BEARER_TOKEN = process.env.YUNTA_E2E_BEARER_TOKEN ?? "";
 const SEEDED_RUN_ID = process.env.YUNTA_E2E_RUN_ID ?? "";
@@ -184,25 +185,16 @@ test.describe("Live Yunta Web Workspace", () => {
       if (SEEDED_LINES) {
         expect(landedUrl.searchParams.get("lines")).toBe(SEEDED_LINES);
       }
-      await expect(page.getByRole("button", { name: /copy link/i })).toBeVisible();
-      // Guard against zero-height TonePill line-height regression (`leading-none` -> 0px).
-      const pillLineHeight = await page
-        .getByText("Needs you")
-        .first()
-        .evaluate((el) => Number.parseFloat(getComputedStyle(el).lineHeight));
-      expect(pillLineHeight).toBeGreaterThanOrEqual(12);
-      await expect(page.getByLabel("Review sections")).toBeVisible();
-      const actions = page.getByRole("complementary", { name: "Decision", exact: true });
-      await expect(actions).toBeInViewport();
-      if ((page.viewportSize()?.width ?? 0) >= 1024) {
-        const reading = await page.locator('[data-decision-reading="true"]').boundingBox();
-        const panel = await actions.boundingBox();
-        expect(panel?.x).toBeGreaterThanOrEqual((reading?.x ?? 0) + (reading?.width ?? 0) - 1);
-        expect(panel?.height).toBeGreaterThan(300);
+      const { box, thread, evidence, confirmation, uncover } = runWindow(page);
+      await expect(evidence.getByRole("heading", { level: 2 })).toHaveText(SEEDED_PLACE.slice(5));
+      if ((page.viewportSize()?.width ?? 0) >= 900) {
+        const [reading, beside] = [await thread.boundingBox(), await evidence.boundingBox()];
+        expect(beside?.x).toBeGreaterThanOrEqual((reading?.x ?? 0) + (reading?.width ?? 0) - 1);
+        expect(beside?.height).toBeGreaterThan(300);
       }
-      await maybeShot(page, testInfo.project.name, "decision-desk");
+      await maybeShot(page, testInfo.project.name, "run-window");
 
-      // Reload preserves authorized ?place=&lines= cleanly!
+      // A reload opens the same place and the same lines.
       await page.reload({ waitUntil: "networkidle" });
       const reloadedUrl = new URL(page.url());
       if (SEEDED_PLACE) {
@@ -211,32 +203,25 @@ test.describe("Live Yunta Web Workspace", () => {
       if (SEEDED_LINES) {
         expect(reloadedUrl.searchParams.get("lines")).toBe(SEEDED_LINES);
       }
+      await expect(evidence).toBeVisible();
+      expect(await overflowOf(page)).toBeLessThanOrEqual(1);
 
-      // Verify zero horizontal overflow on Decision Desk at 1440x900, 728x900, and 390x844.
-      const overflowDecision = await page.evaluate(
-        () => document.documentElement.scrollWidth - window.innerWidth,
-      );
-      expect(overflowDecision).toBeLessThanOrEqual(1);
+      // The question and its answers are on screen whole, with nothing to scroll to.
+      await uncover();
+      await expect(
+        box.getByRole("heading", { name: "Approve the retry delay change?" }),
+      ).toBeInViewport({ ratio: 1 });
+      const approve = box.getByRole("button", { name: "Approve" });
+      await expect(approve).toBeInViewport({ ratio: 1 });
 
-      // Verify pinned Decision Bar primary option button stays visible above the fold.
-      const firstDecisionBtn = page.getByRole("button", { name: /approve/i }).first();
-      await expect(firstDecisionBtn).toBeVisible();
-      const box = await firstDecisionBtn.boundingBox();
-      const viewport = page.viewportSize();
-      expect(box).not.toBeNull();
-      if (box && viewport) {
-        expect(box.y + box.height).toBeLessThanOrEqual(viewport.height + 2);
-      }
-
-      // Click Step 1 -> verify Step 2 locks reading column (`inert`), closes any composer, and enforces >= 400ms arm lock.
-      await firstDecisionBtn.click();
-      const signBtn = page.getByRole("button", { name: /sign approve/i });
-      await expect(signBtn).toBeVisible();
-      await expect(signBtn).toBeDisabled();
-      await expect(page.locator('[data-decision-reading="true"]')).toHaveAttribute("inert", "");
-      await expect(page.getByPlaceholder("Add a note…")).toHaveCount(0);
-      await maybeShot(page, testInfo.project.name, "decision-confirm");
-      await page.getByRole("button", { name: "Back" }).click();
+      // What the answer does comes before the signature, which nobody gives by accident.
+      await approve.click();
+      await expect(confirmation.getByRole("heading")).toHaveText("Confirm: Approve");
+      await expect(confirmation).toBeFocused();
+      await maybeShot(page, testInfo.project.name, "run-window-confirm");
+      await confirmation.getByRole("button", { name: "Back" }).click();
+      await expect(confirmation).toHaveCount(0);
+      expect(await overflowOf(page)).toBeLessThanOrEqual(1);
     }
 
     await page.goto(`${BASE_URL}/today`, { waitUntil: "networkidle" });
@@ -437,7 +422,7 @@ test.describe("Live Yunta Web Workspace", () => {
     page,
   }, testInfo) => {
     test.skip(
-      !LOCAL_OPEN_URL || !STUDIO_WORKFLOW || testInfo.project.name !== "chromium-desktop",
+      !YUNTA_E2E_SOCK || !STUDIO_WORKFLOW || testInfo.project.name !== "chromium-desktop",
       "Desktop Workflow Studio live mutation test over local yunta open loopback",
     );
 
@@ -449,7 +434,12 @@ test.describe("Live Yunta Web Workspace", () => {
     page.on("pageerror", (err) => pageErrors.push(err.message));
 
     // Redeem the real single-use `yunta open` local loopback token first (sets HttpOnly cookie).
-    await page.goto(LOCAL_OPEN_URL, { waitUntil: "networkidle" });
+    const link = mintLocalOpenUrl({
+      repoDir: YUNTA_E2E_REPO,
+      homeDir: YUNTA_E2E_HOME,
+      sockPath: YUNTA_E2E_SOCK,
+    });
+    await page.goto(link, { waitUntil: "networkidle" });
     const localOrigin = new URL(page.url()).origin;
     expect(new URL(page.url()).searchParams.has("t")).toBe(false);
 
@@ -763,7 +753,7 @@ nodes:
     expect(pageErrors).toEqual([]);
   });
 
-  test("persists inline decision note across reload and resolves decision via 2-step arm lock with live push", async ({
+  test("quotes a line of the change, keeps the note over a reload and answers with it", async ({
     page,
   }) => {
     test.skip(
@@ -778,69 +768,147 @@ nodes:
     });
     page.on("pageerror", (err) => pageErrors.push(err.message));
 
-    const started = await rpcCall<{
-      id: string;
-      decisions: Array<{ id: string; open: boolean }>;
-    }>("run.start", {
+    const started = await rpcCall<{ id: string }>("run.start", {
       workflow: SEEDED_WORKFLOW,
       request: "E2E live decision mutation",
       ask_always: true,
     });
-    const openDec = started.decisions.find((d) => d.open);
-    expect(openDec).toBeDefined();
-    if (!openDec) return;
-
-    const decisionView = await rpcCall<{
-      diff_files?: Record<string, Array<[number, string]>>;
-    }>("decision.get", { run_id: started.id, decision_id: openDec.id });
-    const firstFile = Object.keys(decisionView.diff_files ?? {})[0];
-    const firstLine = firstFile ? decisionView.diff_files?.[firstFile]?.[0]?.[0] : undefined;
-
-    const tok = await mintFreshWebToken();
-    const qs = new URLSearchParams({ t: tok });
-    if (firstFile) {
-      qs.set("place", `file:${firstFile}`);
-      if (firstLine) {
-        qs.set("lines", String(firstLine));
-      }
-    }
-
-    await page.goto(`${BASE_URL}/runs/${started.id}/decisions/${openDec.id}?${qs.toString()}`, {
+    const { box, thread, text, evidence, asks, confirmation, uncover } = runWindow(page);
+    const token = await mintFreshWebToken();
+    await page.goto(`${BASE_URL}/runs/${started.id}?t=${encodeURIComponent(token)}`, {
       waitUntil: "networkidle",
     });
 
-    expect(firstFile).toBeTruthy();
-    expect(firstLine).toBeDefined();
-    if (firstFile && firstLine !== undefined) {
-      const noteText = `Live note on ${firstFile} line ${firstLine}`;
-      const noteInput = page.getByLabel(`Add note on L${firstLine}`);
-      await expect(noteInput).toBeVisible();
-      await noteInput.fill(noteText);
-      await page.getByRole("button", { name: "Keep note" }).click();
-      await expect(page.getByText(noteText)).toBeVisible();
+    // From the card in the thread to the line, and from the line to the box.
+    await thread.getByRole("button", { name: /app\.rs/ }).click();
+    await evidence.getByRole("button", { name: "Added line 2" }).click();
+    await evidence.getByRole("button", { name: "Quote in note" }).last().click();
+    const note = "Name this limit.";
+    await expect(box.getByText("app.rs:2")).toBeVisible();
+    await text.fill(note);
+    await box.getByRole("button", { name: "Keep note" }).click();
+    await expect(box.getByText(note)).toBeVisible();
+    await expect(text).toHaveValue("");
 
-      await page.reload({ waitUntil: "networkidle" });
-      await expect(page.getByText(noteText)).toBeVisible();
-    }
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(box.getByText(note)).toBeVisible();
 
-    const approveStep1 = page.getByRole("button", { name: /approve/i }).first();
-    await approveStep1.click();
-    const signBtn = page.getByRole("button", { name: /sign approve/i });
-    await expect(signBtn).toBeVisible();
-    await expect(signBtn).toBeDisabled();
-
-    const ackCheckbox = page.getByRole("checkbox");
-    if ((await ackCheckbox.count()) > 0) {
-      await ackCheckbox.first().check();
-    }
-
-    await expect(signBtn).toBeEnabled({ timeout: 3_000 });
-    await signBtn.click();
-
-    await expect(page.getByText(/Resolved with/i)).toBeVisible({ timeout: 10_000 });
+    // What it says goes with the answer, and the confirmation says where it lands.
+    const sign = await asks("Approve");
+    await expect(confirmation.getByText(note)).toBeVisible();
+    await sign.click();
+    await uncover();
+    await expect(thread.getByText(note)).toBeVisible();
+    await expect(thread.getByText("You chose Approve")).toBeVisible();
+    await expect(box.getByRole("heading", { name: "Confirm release handoff." })).toBeVisible();
 
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
+  });
+
+  test("the first press in the box lands, straight from the text", async ({ page }, info) => {
+    test.skip(!BEARER_TOKEN || !SEEDED_WORKFLOW, "Requires a seeded daemon");
+    const { id } = await rpcCall<{ id: string }>("run.start", {
+      workflow: SEEDED_WORKFLOW,
+      request: "First press in the box",
+      ask_always: true,
+    });
+    const token = await mintFreshWebToken();
+    await page.goto(`${BASE_URL}/runs/${id}?t=${encodeURIComponent(token)}`, {
+      waitUntil: "networkidle",
+    });
+    const { box, thread, text, evidence, confirmation } = runWindow(page);
+    // Real keys and a real press, with nothing awaited between the last letter and the press.
+    const typesAndPresses = async (words: string, button: string) => {
+      await text.focus();
+      await page.keyboard.type(words.slice(0, 1));
+      const at = await box.getByRole("button", { name: button }).boundingBox();
+      if (!at) throw new Error(`${button} is not on screen`);
+      const [x, y] = [at.x + at.width / 2, at.y + at.height / 2];
+      await page.keyboard.type(words.slice(1));
+      if (info.project.use.hasTouch) await page.touchscreen.tap(x, y);
+      else await page.mouse.click(x, y);
+    };
+
+    await thread.getByRole("button", { name: /app\.rs/ }).click();
+    await evidence.getByRole("button", { name: "Added line 2" }).click();
+    await evidence.getByRole("button", { name: "Quote in note" }).last().click();
+    await typesAndPresses("Name this limit.", "Keep note");
+    await expect(box.getByText("Name this limit.")).toBeVisible();
+    await expect(text).toHaveValue("");
+
+    await typesAndPresses("Say it in seconds.", "Request adjustment with this note");
+    await expect(confirmation.getByRole("heading")).toHaveText("Confirm: Request adjustment");
+    await expect(confirmation.getByText("Say it in seconds.")).toBeVisible();
+    const run = await rpcCall<{ decisions: { open: boolean }[] }>("run.get", { run_id: id });
+    expect(run.decisions.map(({ open }) => open)).toEqual([true]);
+  });
+
+  test("can be read and used by everybody, whatever is open in it", async ({ page }) => {
+    test.skip(!BEARER_TOKEN || !SEEDED_RUN_ID, "Requires a seeded daemon");
+    const { box, thread, evidence, chat, uncover } = runWindow(page);
+    const surfaces = new Set<string>();
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme });
+      const token = await mintFreshWebToken();
+      await page.goto(`${BASE_URL}/runs/${SEEDED_RUN_ID}?t=${encodeURIComponent(token)}`, {
+        waitUntil: "networkidle",
+      });
+      await expect(box.getByRole("button", { name: "Approve" })).toBeVisible();
+      surfaces.add(await page.evaluate(() => getComputedStyle(document.body).backgroundColor));
+      await accessible(page);
+
+      await thread.getByRole("button", { name: /app\.rs/ }).click();
+      await expect(evidence.getByRole("button", { name: "Added line 2" })).toBeVisible();
+      await accessible(page);
+      await uncover();
+
+      await page.getByRole("button", { name: "Side chat" }).click();
+      await expect(chat).toBeVisible();
+      await accessible(page);
+      expect(await overflowOf(page)).toBeLessThanOrEqual(1);
+    }
+    expect(surfaces.size).toBe(2);
+  });
+
+  test("asks about the run without touching it, and takes the words to the box", async ({
+    page,
+  }, info) => {
+    test.skip(!TEST_PROVIDER || !SEEDED_WORKFLOW, "Requires --with-test-provider");
+    const { id } = await rpcCall<{ id: string }>("run.start", {
+      workflow: SEEDED_WORKFLOW,
+      request: "A question on the side",
+      ask_always: true,
+    });
+    const events = async () =>
+      (await rpcCall<{ items: unknown[] }>("run.events", { run_id: id })).items;
+    const before = await events();
+    const token = await mintFreshWebToken();
+    await page.goto(`${BASE_URL}/runs/${id}?t=${encodeURIComponent(token)}`, {
+      waitUntil: "networkidle",
+    });
+    const { box, text, chat, uncover } = runWindow(page);
+    await page.getByRole("button", { name: "Side chat" }).click();
+    const question = chat.getByRole("textbox", { name: "Question about this run" });
+    // Opened with a finger it covers nothing with a keyboard until the person touches the text.
+    if (info.project.use.hasTouch) await question.tap();
+    await expect(question).toBeFocused();
+    await page.keyboard.type("Where is it?");
+    await page.keyboard.press("Enter");
+    await expect(chat.getByText("Where is it?")).toBeVisible();
+    await expect(chat.locator(".run-prose")).toHaveText("It waits for you at review.");
+
+    // It stays there for who asked, and nothing of it is in the run.
+    await page.reload({ waitUntil: "networkidle" });
+    if (!(await chat.isVisible())) await page.getByRole("button", { name: "Side chat" }).click();
+    await expect(chat.locator(".run-prose")).toHaveText("It waits for you at review.");
+    expect(await events()).toEqual(before);
+
+    await chat.getByRole("button", { name: "Add to my note" }).click();
+    await expect(text).toHaveValue("Name the limit.");
+    await uncover();
+    await expect(box.getByRole("button", { name: /with this note/ })).toBeVisible();
+    expect(await events()).toEqual(before);
   });
 
   test("Health renders calm policy-disabled notice without charts when org policy disables metrics", async ({
@@ -1014,29 +1082,15 @@ nodes:
         }),
       );
 
-    // 3. Leave inline note + resolve `approve` in the real Chromium React 19 UI.
-    const noteInput = page.getByLabel(`Add note on L${firstLine}`);
-    await expect(noteInput).toBeVisible();
-    await noteInput.fill(noteText);
-    await page.getByRole("button", { name: "Keep note" }).click();
-    await expect(page.getByText(noteText)).toBeVisible();
-
-    await page
-      .getByRole("button", { name: /approve/i })
-      .first()
-      .click();
-    const signBtn = page.getByRole("button", { name: /sign approve/i });
-    await expect(signBtn).toBeVisible();
-    const ackCheckbox = page.getByRole("checkbox");
-    if ((await ackCheckbox.count()) > 0) {
-      await ackCheckbox.first().check();
-    }
-    await expect(signBtn).toBeEnabled({ timeout: 3_000 });
-    await signBtn.click();
-    await expect(page.getByText(/Resolved with/i)).toBeVisible({ timeout: 10_000 });
-
-    // The answer is visible before the scheduler opens the next gate.
-    await expect(page.getByRole("link", { name: /Review gate for ship/i })).toBeVisible({
+    // 3. Keep the note on the same line and approve in the window of the run.
+    const { box, text, evidence, signs } = runWindow(page);
+    await evidence.getByRole("button", { name: "Quote in note" }).last().click();
+    await text.fill(noteText);
+    await box.getByRole("button", { name: "Keep note" }).click();
+    await expect(box.getByText(noteText)).toBeVisible();
+    await signs("Approve");
+    // The next gate comes to the same box.
+    await expect(box.getByRole("heading", { name: "Confirm release handoff." })).toBeVisible({
       timeout: 10_000,
     });
 
@@ -1101,6 +1155,7 @@ nodes:
           if (typeof body[k] === "string") body[k] = scrubRun(body[k]);
         }
         if (typeof body.receipt === "string") body.receipt = mapSlot("RECEIPT", body.receipt);
+        if (body.checked_revision !== undefined) body.checked_revision = "<CHECKED>";
         for (const k of ["expires_at", "retry_at", "from", "until"]) {
           if (body[k] !== undefined && body[k] !== null) {
             body[k] = "<TS>";
@@ -1152,6 +1207,10 @@ nodes:
     expect(canonicalize(webEvents)).toBe(canonicalize(cliEvents));
     const webNoted = webEvents.find((e) => e.body.kind === "decision_noted");
     const webResolved = webEvents.find((e) => e.body.kind === "decision_resolved");
+    // Each signed over the run as it had read it: the window with the note it had kept before, the
+    // CLI, which sends both at once, without it.
+    expect(webResolved?.body.checked_revision).toBe(webNoted?.seq);
+    expect(cliResolved?.body.checked_revision).toBe((cliNoted?.seq ?? 0) - 1);
     expect(webNoted?.actor.via).toBe("web");
     expect(cliNoted?.actor.via).toBe("cli");
     expect(webNoted?.actor.id).toBe(cliNoted?.actor.id);
@@ -1220,7 +1279,6 @@ nodes:
     const decisionId = open.id;
 
     const view = await rpcCall<{
-      question: string;
       menu: Array<{ option: string; label?: string | null; grant?: { amount: string } | null }>;
     }>("decision.get", { run_id: started.id, decision_id: decisionId });
     const grant = view.menu.find((entry) => entry.option === "grant");
@@ -1234,15 +1292,14 @@ nodes:
       `${BASE_URL}/runs/${started.id}/decisions/${decisionId}?t=${encodeURIComponent(tok)}`,
       { waitUntil: "networkidle" },
     );
-    await expect(page.getByText(view.question, { exact: true }).first()).toBeVisible();
-
-    await page.getByRole("button", { name: label }).click();
-    await expect(page.getByLabel(label, { exact: true })).toHaveValue(amount);
-    const sign = page.getByRole("button", { name: `Sign ${label}` });
-    await expect(sign).toBeEnabled({ timeout: 3_000 });
-    await sign.click();
-
-    await expect(page.getByText(/^granted node sort /).first()).toBeVisible({ timeout: 10_000 });
+    const { box, signs } = runWindow(page);
+    await expect(
+      box.getByRole("heading", { name: "sort reached a limit. How should the run go on?" }),
+    ).toBeVisible();
+    await expect(box.getByText("3 node visits, at its cap of 3.")).toBeVisible();
+    await expect(box.getByRole("textbox").first()).toHaveValue(amount);
+    await signs(label);
+    await expect(box.getByText(/^granted node sort /)).toBeVisible({ timeout: 10_000 });
 
     // The granted visit runs the node again, which fails again: the run then stops.
     answered.push(decisionId);
@@ -1259,17 +1316,16 @@ nodes:
   });
 });
 
-test("recover a failed run without losing the open review", async ({ page }, info) => {
+test("recover a failed run without losing what is written for another", async ({ page }, info) => {
   test.setTimeout(75000);
   test.skip(
     !BEARER_TOKEN || !YUNTA_E2E_REPO || !SEEDED_LINES,
     "Requires the live workspace fixture",
   );
   const workflow = `recover-${info.project.name}`;
-  const check = `.yunta/workflows/${workflow}.yaml`;
   const proof = `${workflow}.txt`;
   commitToRepo(
-    check,
+    `.yunta/workflows/${workflow}.yaml`,
     `version: 1
 defaults:
   on_failure: { "*": { retry: 1 } }
@@ -1280,66 +1336,53 @@ nodes:
       test -s ${proof} || { echo 'Missing receipt' >&2; exit 7; }
 `,
   );
-  const query = new URLSearchParams({
-    t: await mintFreshWebToken(),
-    place: SEEDED_PLACE,
-    lines: SEEDED_LINES,
-  });
-  await page.goto(`${BASE_URL}/runs/${SEEDED_RUN_ID}/decisions/${SEEDED_DECISION_ID}?${query}`, {
-    waitUntil: "networkidle",
-  });
-  const before = page.url();
-  const draft = page.getByLabel(`Add note on L${SEEDED_LINES}`);
-  const text = "Keep the review in progress";
-  await draft.fill(text);
-  await draft.evaluate((el) => (el as HTMLTextAreaElement).setSelectionRange(5, 15, "backward"));
-  const assertDraft = async () => {
-    await expect(draft).toBeFocused();
-    await expect(draft).toHaveValue(text);
-    expect(
-      await draft.evaluate((element) => {
-        const el = element as HTMLTextAreaElement;
-        return [el.selectionStart, el.selectionEnd, el.selectionDirection];
-      }),
-    ).toEqual([5, 15, "backward"]);
-    expect(page.url()).toBe(before);
-  };
+  const token = await mintFreshWebToken();
+  const review = `${BASE_URL}/runs/${SEEDED_RUN_ID}/decisions/${SEEDED_DECISION_ID}`;
+  await page.goto(`${review}?t=${encodeURIComponent(token)}`, { waitUntil: "networkidle" });
+  const { thread, text, confirmation, asks, signs, picks } = runWindow(page);
+  const written = "Keep the review in progress";
+  await text.fill(written);
+  await text.evaluate((el) => (el as HTMLTextAreaElement).setSelectionRange(5, 15, "backward"));
+
+  // A run that fails meanwhile rings the bell and takes nothing from who writes.
   const failed = await rpcCall<{ id: string; failures: { exit_code: number }[] }>("run.start", {
     workflow,
     ask_always: true,
   });
   expect(failed.failures.map((f) => f.exit_code)).toEqual([7, 7]);
-  const notice = page.getByRole("button", { name: /Review failures/ });
-  await expect(notice).toBeVisible({ timeout: 10000 });
-  await assertDraft();
-  const dialog = page.getByRole("dialog");
-  for (let i = 0; i < 60 && !(await notice.evaluate((el) => el === document.activeElement)); i++) {
-    await page.keyboard.press("Shift+Tab");
-  }
-  await expect(notice).toBeFocused();
-  await page.keyboard.press("Enter");
-  await expect(dialog).toBeVisible();
-  await page.keyboard.press("Escape");
-  await expect(dialog).toBeHidden();
-  await assertDraft();
-  await notice.click();
-  await expect(dialog.getByRole("listitem").filter({ hasText: "Exit 7" })).toHaveCount(2);
+  const bell = page.getByRole("link", { name: /Review failures/ });
+  await expect(bell).toBeVisible({ timeout: 10000 });
+  await expect(text).toBeFocused();
+  await expect(text).toHaveValue(written);
+  expect(
+    await text.evaluate((element) => {
+      const el = element as HTMLTextAreaElement;
+      return [el.selectionStart, el.selectionEnd, el.selectionDirection];
+    }),
+  ).toEqual([5, 15, "backward"]);
+
+  // It leads to the window of that run, which says what broke and how to go on.
+  await bell.click();
+  await page.waitForURL(new RegExp(`/runs/${failed.id}`));
+  await expect(thread.getByText("exit 7 · attempt 1")).toBeVisible();
+  await expect(thread.getByText("Missing receipt").first()).toBeVisible();
   await maybeShot(page, info.project.name, "failure-review");
-  await dialog.getByRole("button", { name: "Stop run…" }).click();
-  await dialog.getByRole("button", { name: "Stop run", exact: true }).click();
-  await expect(dialog.getByRole("heading", { name: "Run stopped" })).toBeVisible();
+  await picks("Stop run…");
+  const stop = confirmation.getByRole("button", { name: "Stop run" });
+  await expect(stop).toBeEnabled();
+  await stop.click();
   const get = (run_id: string) =>
     rpcCall<{ status: string; follows?: { run: string } }>("run.get", { run_id });
-  expect((await get(failed.id)).status).toBe("stopped");
+  await expect.poll(async () => (await get(failed.id)).status).toBe("stopped");
+
+  // The correction starts from the same box, with the words of the person.
   commitToRepo(proof, "Receipt\n");
-  await dialog.getByRole("button", { name: "Prepare correction" }).click();
-  await expect(page.getByRole("heading", { name: /^Run a correction in/ })).toBeVisible();
-  await expect(dialog).toHaveCount(0);
-  await maybeShot(page, info.project.name, "correction");
-  await page.getByRole("button", { name: "Start run", exact: true }).click();
-  await page.waitForURL(/\/runs\/[a-z0-9]+$/i);
+  await text.fill("Read the receipt that is there");
+  await signs("Start over");
+  await page.waitForURL(
+    (url) => /\/runs\/\w+$/.test(url.pathname) && !url.href.includes(failed.id),
+  );
   const corrected = new URL(page.url()).pathname.split("/").pop() ?? "";
-  expect(corrected).not.toBe(failed.id);
   await expect
     .poll(async () => (await get(corrected)).status, { timeout: 15_000 })
     .toBe("finished");
@@ -1347,26 +1390,21 @@ nodes:
   expect((await get(failed.id)).status).toBe("stopped");
   await expect(page.getByRole("list", { name: "Steps" }).getByText("check")).toBeVisible();
   await maybeShot(page, info.project.name, "verified-correction");
+
+  // Back at the review, on a phone too, what was written is there.
   if (info.project.name === "chromium-desktop")
     await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto(`${BASE_URL}/inbox`, { waitUntil: "networkidle" });
-  await page.getByRole("link", { name: "Resume private note" }).click();
-  await assertDraft();
-  await expect(draft).toBeInViewport();
-  await page
-    .getByRole("button", { name: /approve/i })
-    .first()
-    .click();
-  const sign = page.getByRole("button", { name: /sign approve/i });
-  await expect(sign).toBeVisible();
-  await expect(page.getByText(/One private note stays in this tab/)).toBeVisible();
-  const unopened = page.getByRole("checkbox");
-  if (await unopened.count()) await unopened.first().check();
-  await expect(sign).toBeEnabled();
+  await page.goto(review, { waitUntil: "networkidle" });
+  await expect(text).toHaveValue(written);
+  await expect(text).toBeInViewport();
+
+  // Nothing is signed out of touch, nor over a run that moved meanwhile.
+  const sign = await asks("Approve");
   await page.context().setOffline(true);
   try {
-    await expect(sign).toBeDisabled();
-    await expect(page.getByText(/Signing is paused/)).toBeVisible();
+    // Nothing is left to sign with: the way on is to read the run again.
+    await expect(sign).toHaveText("Read again");
+    await expect(page.getByText(/^Disconnected/).first()).toBeVisible();
     await rpcCall("decision.note", {
       run_id: SEEDED_RUN_ID,
       decision_id: SEEDED_DECISION_ID,
@@ -1376,9 +1414,11 @@ nodes:
   } finally {
     await page.context().setOffline(false);
   }
-  await expect(page.getByText(/Cancel and inspect the updated state/i)).toBeVisible();
-  await expect(sign).toBeDisabled();
-  await page.getByRole("button", { name: "Back", exact: true }).click();
-  await expect(draft).toHaveValue(text);
-  await expect(page.getByText(/your private note is from revision/i)).toBeVisible();
+  await expect(
+    confirmation.getByText("The run moved while this was open. Read it again before you sign."),
+  ).toBeVisible();
+  await confirmation.getByRole("button", { name: "Read again" }).click();
+  await expect(confirmation.getByText("Recheck this diff before approval.")).toBeVisible();
+  await confirmation.getByRole("button", { name: "Back" }).click();
+  await expect(text).toHaveValue(written);
 });

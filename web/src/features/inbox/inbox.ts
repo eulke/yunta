@@ -8,26 +8,13 @@ export type InboxCase = {
   key: string;
 };
 
-export function failureDetail(run: RunView, node: string) {
+function failureDetail(run: RunView, node: string) {
   const failure = run.failures?.findLast((f) => f.node === node);
   if (!failure) return `${node} · Step failed · Details unavailable`;
   const label =
     failure.kind === "command" ? "Command failed" : `${failure.kind.replaceAll("_", " ")} failure`;
   const exit = failure.exit_code == null ? "" : ` · Exit ${failure.exit_code}`;
   return `${node} · ${label} · Attempt ${failure.visit}${exit}`;
-}
-
-export function recoveryEffect(option: string, stopped = false) {
-  if (stopped && option === "retry")
-    return "Retry records your choice. The run stays stopped until you resume on this commit.";
-  switch (option) {
-    case "retry":
-      return "Retry checks this run again with the same base. To include a new commit, stop and start a correction.";
-    case "stop":
-      return "Stop ends this attempt. Commit the fix and start a correction to check the new base.";
-    default:
-      return "This records your choice and continues the workflow.";
-  }
 }
 
 export function caseTitle({ run, decision }: InboxCase) {

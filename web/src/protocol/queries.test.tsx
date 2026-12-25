@@ -1,18 +1,12 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { useEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { yuntaClient } from "./client";
 import type { InitializeResult } from "./generated";
 import { PROTOCOL_VERSION } from "./generated";
-import {
-  queryKeys,
-  RealtimeProvider,
-  useRecordOpenedPlace,
-  useRunTopicSubscription,
-  useVoiceMessages,
-  voiceBufferStore,
-} from "./queries";
+import { queryKeys, RealtimeProvider, useRealtime } from "./queries";
 
 class MockWebSocket {
   static readonly CONNECTING = 0;
@@ -59,20 +53,22 @@ const INIT_OK: InitializeResult = {
   actor_id: "alice",
 };
 
-function RunTopicSubscriber({
-  runId,
-  includeVoice,
-  revision,
-}: {
-  runId: string;
-  includeVoice: boolean;
-  revision: number | undefined;
-}) {
-  useRunTopicSubscription(runId, includeVoice, revision);
+const RUN = "01JTEST000000000000000099";
+
+/** A page that shows a run at `revision`, as the run's window hears it. */
+function RunListener({ revision }: { revision: number }) {
+  const { subscribeTopic } = useRealtime();
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a later revision is no other topic
+  useEffect(() => {
+    const leaves = [subscribeTopic(`run:${RUN}`, revision), subscribeTopic(`run:${RUN}/voice`)];
+    return () => {
+      for (const leave of leaves) leave();
+    };
+  }, [subscribeTopic]);
   return null;
 }
 
-describe("RealtimeProvider & useRunTopicSubscription", () => {
+describe("RealtimeProvider", () => {
   it("subscribes per-run and voice topics mounted before initialize resolves without resubscribe churn on revision bumps", async () => {
     (globalThis as unknown as { WebSocket: typeof MockWebSocket }).WebSocket = MockWebSocket;
 
@@ -96,7 +92,7 @@ describe("RealtimeProvider & useRunTopicSubscription", () => {
             return sock as unknown as WebSocket;
           }}
         >
-          <RunTopicSubscriber runId="01JTEST000000000000000099" includeVoice revision={1} />
+          <RunListener revision={1} />
         </RealtimeProvider>
       </QueryClientProvider>,
     );
@@ -151,7 +147,7 @@ describe("RealtimeProvider & useRunTopicSubscription", () => {
               return nextSock as unknown as WebSocket;
             }}
           >
-            <RunTopicSubscriber runId="01JTEST000000000000000099" includeVoice revision={rev} />
+            <RunListener revision={rev} />
           </RealtimeProvider>
         </QueryClientProvider>,
       );
@@ -327,17 +323,8 @@ describe("RealtimeProvider & useRunTopicSubscription", () => {
     expect(keysAfterChange).toContain(JSON.stringify(["packs"]));
     expect(keysAfterChange).toContain(JSON.stringify(["config"]));
 
-    // run_deleted immediately evicts the run from cached runs lists and clears its voice buffer.
+    // run_deleted immediately evicts the run from cached runs lists.
     queryClient.setQueryData(queryKeys.runs(true), { items: [runA] });
-    voiceBufferStore.push(runA.id, {
-      run_id: runA.id,
-      session_id: "s1",
-      seq: 1,
-      at: 1,
-      text: "hello",
-      kind: "voice",
-    });
-    expect(voiceBufferStore.get(runA.id)).toHaveLength(1);
     act(() => {
       sock?.receive({
         jsonrpc: "2.0",
@@ -353,7 +340,6 @@ describe("RealtimeProvider & useRunTopicSubscription", () => {
       queryKeys.runs(true),
     );
     expect(allRunsAfterDelete?.items).toEqual([]);
-    expect(voiceBufferStore.get(runA.id)).toEqual([]);
 
     // resync_required invalidates workflowSource and preflight alongside workspace caches.
     invalidateSpy.mockClear();
@@ -373,65 +359,4 @@ describe("RealtimeProvider & useRunTopicSubscription", () => {
     expect(keysAfterResync).toContain(JSON.stringify(["packs"]));
     expect(keysAfterResync).toContain(JSON.stringify(["config"]));
   });
-
-  it("records opened places via typed decision.mark_opened JSON-RPC", async () => {
-    const callSpy = vi.spyOn(yuntaClient, "call").mockResolvedValue({ ok: true } as never);
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const { result } = renderHook(() => useRecordOpenedPlace(), {
-      wrapper: ({ children }) => (
-        <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
-      ),
-    });
-
-    await act(async () => {
-      await result.current.mutateAsync({
-        run_id: "01JTESTRUN0000000000000001",
-        decision_id: "D-42",
-        place: "task:auth",
-      });
-    });
-
-    expect(callSpy).toHaveBeenCalledWith("decision.mark_opened", {
-      run_id: "01JTESTRUN0000000000000001",
-      decision_id: "D-42",
-      place: "task:auth",
-    });
-    expect(queryClient.getQueryData(queryKeys.openedPlaces("D-42"))).toEqual(["task:auth"]);
-  });
-});
-
-it("grows one live voice row across fragments and preserves message boundaries", () => {
-  const run_id = "streamed";
-  const { result } = renderHook(() => useVoiceMessages(run_id));
-  const send = (seq: number, text: string, turn?: number, kind = "voice", session_id = "a") =>
-    act(() =>
-      voiceBufferStore.push(run_id, { run_id, session_id, seq, at: seq, text, kind, turn }),
-    );
-  send(8, "tool_result (finished)", 1, "tool");
-  send(9, "I asked yo", 1);
-  const partial = result.current;
-  send(10, "u three q", 1);
-  send(10, "u three q", 1);
-  expect(result.current[1]?.text).toBe("I asked you three q");
-  expect(partial[1]?.text).toBe("I asked yo");
-  send(11, "uestion", 1);
-  send(12, "s.\n\n- **Which laye", 1);
-  send(13, "r:** `docs/`\n- ¿Qué sigue?", 1);
-  send(14, "Next turn", 2);
-  send(15, "Bash (started)", 2, "tool");
-  send(16, "After tool", 2);
-  send(18, "After gap", 2);
-  send(19, "Other session", 2, "voice", "b");
-  send(20, "No ", undefined, "voice", "b");
-  send(21, "turn", undefined, "voice", "b");
-  expect(result.current.map(({ seq, text }) => [seq, text])).toEqual([
-    [8, "tool_result (finished)"],
-    [9, "I asked you three questions.\n\n- **Which layer:** `docs/`\n- ¿Qué sigue?"],
-    [14, "Next turn"],
-    [15, "Bash (started)"],
-    [16, "After tool"],
-    [18, "After gap"],
-    [19, "Other session"],
-    [20, "No turn"],
-  ]);
 });

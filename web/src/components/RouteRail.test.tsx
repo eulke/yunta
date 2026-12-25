@@ -37,16 +37,18 @@ it("tells where the run is and what became of each stop, with no color needed", 
   expect(document.querySelector("[aria-current=step]")?.textContent).toBe("fix, running");
 });
 
-it("marks the stop that waits for the person as the one the run is at", () => {
-  render(
-    <RouteRail
-      stops={[
-        { kind: "agent", label: "sort", mark: "done" },
-        { kind: "gate", label: "ship", mark: "waiting" },
-      ]}
-    />,
+it.each([
+  ["what waits for a person", ["waiting", "running", "failed"], "a, waits for you"],
+  ["what is at work", ["running", "failed", "ahead"], "a, running"],
+  ["what failed", ["done", "failed", "ahead"], "b, failed"],
+  ["where it stopped", ["done", "stopped", "ahead"], "b, stopped"],
+  ["nothing once it ended", ["done", "done", "done"], undefined],
+] as const)("marks as the stop the run is at %s", (_, marks, here) => {
+  const stops = marks.map(
+    (mark, at) => ({ kind: "command", label: "abc"[at] ?? "", mark }) as const,
   );
-  expect(document.querySelector("[aria-current=step]")?.textContent).toBe("ship, waits for you");
+  render(<RouteRail stops={stops} />);
+  expect(document.querySelector("[aria-current=step]")?.textContent).toBe(here);
 });
 
 it("paints nothing for a run whose route says no stops", () => {

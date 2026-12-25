@@ -38,6 +38,7 @@ import {
   type TonedLine,
   toolsSummary,
   type Writing,
+  type Written,
 } from "./runWindow";
 import {
   type Moment,
@@ -842,37 +843,68 @@ describe("the window of a run, by its script", () => {
 });
 
 describe("what a page keeps of the window over a reload", () => {
-  const opened = () => {
-    const at = momentCalled("plan_gate");
+  const openedAt = (moment: string) => {
+    const at = momentCalled(moment);
     const model = new RunWindow(at.run.id, "approver", "window");
     model.act({ kind: "open" }, SCRIPT.now);
-    model.runRead(at.run, SCRIPT.now);
-    model.threadRead(at.thread);
+    const asked = [model.runRead(at.run, SCRIPT.now), model.threadRead(at.thread)];
+    for (const call of asked.flatMap(({ send }) => send)) {
+      if (call.kind !== "read_decision") continue;
+      const view = at.decisions.find(({ id }) => id === call.params.decision_id);
+      if (view) model.decisionRead(call.ticket, view, SCRIPT.now);
+    }
     return model;
   };
-  const textOf = (model: RunWindow) => {
+  const boxOf = (model: RunWindow) => {
     const box = model.writingBox(SCRIPT.now);
-    return box.kind === "writing" ? box.text : null;
+    if (box.kind !== "writing") throw new Error(`the model has ${JSON.stringify(box)}`);
+    return box;
   };
+  const kept = (model: RunWindow): Written => JSON.parse(JSON.stringify(model.written()));
 
   it("is the words nobody sent, back in the box they were written in", () => {
-    const before = opened();
+    const before = openedAt("plan_gate");
     before.act({ kind: "write", text: "Name the constant." }, SCRIPT.now);
-    const after = opened();
-    after.restore(JSON.parse(JSON.stringify(before.written())));
-    expect(textOf(after)).toBe("Name the constant.");
+    const after = openedAt("plan_gate");
+    after.restore(kept(before));
+    expect(boxOf(after).text).toBe("Name the constant.");
   });
 
   it("does not take the place of what is written since", () => {
-    const before = opened();
+    const before = openedAt("plan_gate");
     before.act({ kind: "write", text: "Name the constant." }, SCRIPT.now);
-    const after = opened();
+    const after = openedAt("plan_gate");
     after.act({ kind: "write", text: "Keep the jitter." }, SCRIPT.now);
-    after.restore(before.written());
-    expect(textOf(after)).toBe("Keep the jitter.");
+    after.restore(kept(before));
+    expect(boxOf(after).text).toBe("Keep the jitter.");
   });
 
-  it("is nothing while the box is empty", () => {
-    expect(opened().written()).toEqual({});
+  it("is the answers to the questions of a decision nobody signed", () => {
+    const [decision] = momentCalled("questions").decisions;
+    const [question] = decision?.questions?.questions ?? [];
+    if (!decision || !question) throw new Error("the script asks nothing");
+    const said = (model: RunWindow) =>
+      model.questions(decision.id)?.rows.find(({ id }) => id === question.id)?.answer;
+    const before = openedAt("questions");
+    before.act(
+      { kind: "answer_question", decision: decision.id, question: question.id, answer: "true" },
+      SCRIPT.now,
+    );
+    const after = openedAt("questions");
+    expect(said(after)).not.toBe("true");
+    after.restore(kept(before));
+    expect(said(after)).toBe("true");
+  });
+
+  it("is the amount typed for a limit", () => {
+    const before = openedAt("capped");
+    before.act({ kind: "set_amount", amount: "45m" }, SCRIPT.now);
+    const after = openedAt("capped");
+    after.restore(kept(before));
+    expect(boxOf(after).amount?.text).toBe("45m");
+  });
+
+  it("is nothing while nobody wrote anything", () => {
+    expect(openedAt("plan_gate").written()).toBeNull();
   });
 });

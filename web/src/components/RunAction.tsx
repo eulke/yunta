@@ -1,7 +1,6 @@
 import { Link } from "@tanstack/react-router";
 import { ArrowRight } from "lucide-react";
 import { reviewLabel } from "../features/runs/runView";
-import { useDecisionDraft } from "../lib/drafts";
 import type { DecisionSummaryView, RunView } from "../protocol/generated";
 
 export const primaryAction =
@@ -12,27 +11,18 @@ export function RunAction({
   run,
   decision,
   canApprove,
-  primary,
-  actorId,
 }: {
   run: RunView;
   decision: DecisionSummaryView;
   canApprove: boolean;
-  primary?: boolean;
-  actorId?: string | undefined;
 }) {
-  const {
-    state: { anchor },
-  } = useDecisionDraft(actorId, run.id, decision.id);
-  const resume = anchor && canApprove && decision.can_resolve !== false;
   return (
     <Link
       to="/runs/$runId/decisions/$decisionId"
       params={{ runId: run.id, decisionId: decision.id }}
-      search={resume ? { place: anchor.place, lines: anchor.lines } : {}}
-      className={primary ? primaryAction : rowAction}
+      className={rowAction}
     >
-      {resume ? "Resume private note" : reviewLabel(decision, canApprove)}
+      {reviewLabel(decision, canApprove)}
       <ArrowRight aria-hidden="true" className="size-4" />
     </Link>
   );

@@ -60,19 +60,29 @@ if [ "${1:-}" = "--with-test-provider" ]; then
   cat > "$HOME_DIR/.codex/auth.json" <<'EOF'
 {"auth_mode":"chatgpt","tokens":{"id_token":"test.fixture.fake","access_token":"fixture-only","refresh_token":"fixture-only","account_id":"fixture"}}
 EOF
-  cat > "$TMP_ROOT/turn.json" <<'EOF'
-{
-  "session_id": "fixture-codex",
-  "resolved_model": "gpt-5.3-codex",
-  "available_models": ["gpt-5.3-codex"],
-  "turns": [[
-    {"action":"call_bridge_tool","tool":"submit","arg":"{\"output\":\"summary\",\"value\":\"Summary from the configured runner\"}"}
-  ]]
-}
-EOF
+  # The double writes its own script, in the one directory it may write in, because the box of a
+  # session need not let it read its neighbours. The box also refuses the temporary file a shell
+  # keeps a here-document in. A question about a run is asked in a directory named `desk`.
   cat > "$TMP_ROOT/bin/codex" <<EOF
 #!/bin/sh
-exec "$DOUBLE" --script "$TMP_ROOT/turn.json" "\$@"
+case "\$PWD" in
+  */desk) session=fixture-codex-question
+    turn='
+      {"action":"voice","text":"It waits for you at \`review\`. [[r1]] <draft>Name the limit.</draft>"},
+      {"action":"usage","input":900,"output":30,"cached":0}' ;;
+  *) session=fixture-codex
+    turn='
+      {"action":"call_bridge_tool","tool":"submit","arg":"{\\"output\\":\\"summary\\",\\"value\\":\\"Summary from the configured runner\\"}"}' ;;
+esac
+printf '{
+  "session_id": "%s",
+  "resolved_model": "gpt-5.3-codex",
+  "available_models": ["gpt-5.3-codex"],
+  "turns": [[%s
+  ]]
+}
+' "\$session" "\$turn" > "\$TMPDIR/script.json"
+exec "$DOUBLE" --script "\$TMPDIR/script.json" "\$@"
 EOF
   chmod +x "$TMP_ROOT/bin/codex"
 fi
@@ -246,19 +256,8 @@ DEC_JSON="$(
 SEEDED_PLACE="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1])["result"]; fs=list((d.get("diff_files") or {}).keys()); print("file:"+fs[0] if fs else "overview")' "$DEC_JSON")"
 SEEDED_LINES="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1])["result"]; df=d.get("diff_files") or {}; fs=list(df.keys()); print(df[fs[0]][0][0] if fs and df[fs[0]] else "")' "$DEC_JSON")"
 
-# Also spin up the on-demand LocalWeb loopback server via `yunta open` so E2E
-# exercises BOTH real local loopback (`yunta open` + disk CAS workflow.save) AND
-# remote GateLink (`--listen` + Bearer + WS push)!
-OPEN_JSON="$(
-  cd "$REPO_DIR"
-  HOME="$HOME_DIR" YUNTA_SOCKET="$SOCK_PATH" YUNTA_NO_BROWSER=1 \
-    "$YUNTA_BIN" --json open
-)"
-LOCAL_WEB_URL="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["web_url"])' "$OPEN_JSON")"
-
 # Preserve user Playwright browser cache path even when daemon used isolated HOME.
 export YUNTA_E2E_URL="$BASE_URL"
-export YUNTA_E2E_LOCAL_OPEN_URL="$LOCAL_WEB_URL"
 export YUNTA_E2E_BEARER_TOKEN="$BEARER_TOKEN"
 export YUNTA_E2E_RUN_ID="$SEEDED_RUN_ID"
 export YUNTA_E2E_DECISION_ID="$SEEDED_DECISION_ID"

@@ -1,135 +1,184 @@
 import { describe, expect, it } from "vitest";
 import type { RunView } from "../protocol/generated";
 import {
-  buildSplitDiffRows,
-  buildUnifiedDiffRows,
+  type CodeEntry,
   computeIntralineRanges,
-  foldProofFileLines,
-  looksLikeUnifiedDiff,
-  splitNumberedLines,
+  foldHelpers,
+  foldUnchanged,
+  isFold,
+  rowsOfChange,
+  rowsOfPlannedCode,
+  rowsOfText,
+  sideBySide,
 } from "./diff";
-import {
-  formatLinesParam,
-  formatRelativeExpiry,
-  groupRuns,
-  parseLinesParam,
-  shortRunId,
-} from "./format";
+import { formatRelativeExpiry, groupRuns, shortRunId } from "./format";
 
-describe("diff & proof folding utilities", () => {
-  it("computes exact offset-based intraline emphasis ranges", () => {
-    const res = computeIntralineRanges("const limit = 100;", "const limit = 250;");
-    expect(res.removedRange).toEqual({ start: 14, end: 16 });
-    expect(res.addedRange).toEqual({ start: 14, end: 16 });
+const words = (entries: readonly CodeEntry[]) =>
+  entries.map((entry) => (isFold(entry) ? entry.says : entry.text));
+const nobodyPins = () => false;
+
+describe("the lines of a plan's code", () => {
+  it("reads a patch, and tells what changed inside a line", () => {
+    const rows = rowsOfPlannedCode(
+      [
+        "@@ -10,3 +10,3 @@ fn main()",
+        " let keep = 1;",
+        "-let timeout = 30;",
+        "+let timeout = 60;",
+        " return timeout;",
+      ].join("\n"),
+    );
+    expect(rows.map(({ kind, number, text }) => [kind, number, text])).toEqual([
+      ["hunk", 1, "@@ -10,3 +10,3 @@ fn main()"],
+      ["context", 2, "let keep = 1;"],
+      ["removed", 3, "let timeout = 30;"],
+      ["added", 4, "let timeout = 60;"],
+      ["context", 5, "return timeout;"],
+    ]);
+    expect(rows[2]?.emphasis).toEqual({ start: 14, end: 15 });
+    expect(rows[3]?.emphasis).toEqual({ start: 14, end: 15 });
   });
 
-  it("parses unified diffs into unified and aligned split rows with intraline emphasis", () => {
-    const lines: Array<[number, string]> = [
-      [1, "@@ -10,3 +10,3 @@ fn main()"],
-      [2, " let keep = 1;"],
-      [3, "-let timeout = 30;"],
-      [4, "+let timeout = 60;"],
-      [5, " return timeout;"],
-    ];
-
-    const unified = buildUnifiedDiffRows(lines);
-    expect(unified).toHaveLength(5);
-    expect(unified[0]?.kind).toBe("hunk");
-    expect(unified[2]?.kind).toBe("removed");
-    expect(unified[3]?.kind).toBe("added");
-    expect(unified[2]?.emphasis).toEqual({ start: 14, end: 15 });
-    expect(unified[3]?.emphasis).toEqual({ start: 14, end: 15 });
-
-    const split = buildSplitDiffRows(unified);
-    expect(split).toHaveLength(4);
-    expect(split[2]?.left?.kind).toBe("removed");
-    expect(split[2]?.right?.kind).toBe("added");
+  it.each([
+    ["YAML", "---\ntasks:\n  - id: auth\n- id: login"],
+    ["Markdown", "# Checklist\n- first item\n+ nested item"],
+    ["SQL", "-- migration comment\nSELECT 1;"],
+    ["CSS", ":root {\n--s-accent: #123456;\n}"],
+  ])("takes no %s for a patch", (_, code) => {
+    const rows = rowsOfPlannedCode(code);
+    expect(rows.every(({ kind }) => kind === "context")).toBe(true);
+    expect(rows.map(({ text }) => text)).toEqual(code.split("\n"));
   });
 
-  it("folds non-test helper functions while preserving 1-based line numbers and auto-unfolds overlapping notes", () => {
-    const source = [
-      "fn make_fixture() -> usize {",
-      "    let a = 1;",
-      "    let b = 2;",
-      "    a + b",
-      "}",
-      "",
-      "#[test]",
-      "fn test_fixture_sum() {",
-      "    assert_eq!(make_fixture(), 3);",
-      "}",
-    ].join("\n");
-
-    const folded = foldProofFileLines(source, [], new Set());
-    expect(folded[0]?.kind).toBe("fold");
-    if (folded[0]?.kind === "fold") {
-      expect(folded[0].startLine).toBe(1);
-      expect(folded[0].endLine).toBe(5);
-      expect(folded[0].lineCount).toBe(5);
-    }
-    const testAttrLine = folded.find((e) => e.kind === "line" && e.text.includes("#[test]"));
-    expect(testAttrLine?.kind === "line" ? testAttrLine.lineNo : null).toBe(7);
-
-    // Note on line 3 overlaps helper (1..5) -> helper automatically unfolds!
-    const unfoldedByNote = foldProofFileLines(source, [{ start: 3, end: 3 }], new Set());
-    expect(unfoldedByNote.every((e) => e.kind === "line")).toBe(true);
-    expect(unfoldedByNote).toHaveLength(10);
-    expect(foldProofFileLines("", [], new Set())).toEqual([]);
+  it("knows a patch by the names of its file too", () => {
+    const [name] = rowsOfPlannedCode("--- a/src/lib.rs\n+++ b/src/lib.rs\n+pub mod cap;");
+    expect(name?.kind).toBe("hunk");
   });
+});
 
-  it("does not misclassify YAML, Markdown, SQL, or CSS files as unified diffs", () => {
-    const yamlLines: Array<[number, string]> = [
-      [1, "---"],
-      [2, "tasks:"],
-      [3, "  - id: auth"],
-      [4, "- id: login"],
-    ];
-    const mdLines: Array<[number, string]> = [
-      [1, "# Checklist"],
-      [2, "- first item"],
-      [3, "+ nested item"],
-    ];
-    const sqlLines: Array<[number, string]> = [
-      [1, "-- migration comment"],
-      [2, "SELECT 1;"],
-    ];
-    const cssLines: Array<[number, string]> = [
-      [1, ":root {"],
-      [2, "--s-accent: #123456;"],
-      [3, "}"],
-    ];
-
-    expect(looksLikeUnifiedDiff(yamlLines)).toBe(false);
-    expect(looksLikeUnifiedDiff(mdLines)).toBe(false);
-    expect(looksLikeUnifiedDiff(sqlLines)).toBe(false);
-    expect(looksLikeUnifiedDiff(cssLines)).toBe(false);
-
-    // Non-diff rows must preserve leading dashes intact.
-    const rows = buildUnifiedDiffRows(yamlLines);
-    expect(rows[3]?.kind).toBe("context");
-    expect(rows[3]?.text).toBe("- id: login");
-
-    // Genuine unified diff headers or hunk markers ARE recognized.
-    expect(
-      looksLikeUnifiedDiff([
-        [1, "--- a/src/lib.rs"],
-        [2, "+++ b/src/lib.rs"],
-      ]),
-    ).toBe(true);
-    expect(looksLikeUnifiedDiff([[1, "@@ -1,2 +1,2 @@"]])).toBe(true);
-  });
-
-  it("splits numbered lines matching Rust split_lines without phantom trailing blank line", () => {
-    expect(splitNumberedLines("")).toEqual([]);
-    expect(splitNumberedLines("alpha\nbeta\n")).toEqual([
+describe("the lines of a file", () => {
+  it("are numbered as a note names them", () => {
+    const lines = (text: string) =>
+      rowsOfText(text).map(({ number, text: line }) => [number, line]);
+    expect(lines("")).toEqual([]);
+    expect(lines("alpha\nbeta\n")).toEqual([
       [1, "alpha"],
       [2, "beta"],
     ]);
-    expect(splitNumberedLines("alpha\r\nbeta\r\n")).toEqual([
+    expect(lines("alpha\r\nbeta\r\n")).toEqual([
       [1, "alpha"],
       [2, "beta"],
     ]);
-    expect(splitNumberedLines("single")).toEqual([[1, "single"]]);
+    expect(lines("single")).toEqual([[1, "single"]]);
+  });
+
+  it("carry the numbers of both sides of a change", () => {
+    const rows = rowsOfChange([
+      { kind: "context", old: 4, new: 5, text: "{" },
+      { kind: "removed", old: 5, text: "    1_000 * factor" },
+      { kind: "added", new: 6, text: "    1_000u64" },
+    ]);
+    expect(rows.map(({ kind, number, base, old }) => [kind, number, base, old])).toEqual([
+      ["context", 5, false, 4],
+      ["removed", 5, true, 5],
+      ["added", 6, false, null],
+    ]);
+  });
+});
+
+describe("what differs inside a line", () => {
+  it("is what its start and its end do not share", () => {
+    const { removedRange, addedRange } = computeIntralineRanges(
+      "const limit = 100;",
+      "const limit = 250;",
+    );
+    expect(removedRange).toEqual({ start: 14, end: 16 });
+    expect(addedRange).toEqual({ start: 14, end: 16 });
+  });
+});
+
+describe("a change side by side", () => {
+  const change = (lines: string[]) => rowsOfPlannedCode(["@@ -1,9 +1,9 @@", ...lines].join("\n"));
+  const pairs = (lines: string[]) =>
+    sideBySide(change(lines)).map(({ left, right }) => [left?.text, right?.text]);
+
+  it("puts what took the place of a line beside it", () => {
+    expect(pairs([" keep", "-one", "-two", "+uno", " last"]).slice(1)).toEqual([
+      ["keep", "keep"],
+      ["one", "uno"],
+      ["two", undefined],
+      ["last", "last"],
+    ]);
+  });
+
+  it("leaves nothing beside a line that came or went alone", () => {
+    expect(pairs(["+first", " keep", "-gone"]).slice(1)).toEqual([
+      [undefined, "first"],
+      ["keep", "keep"],
+      ["gone", undefined],
+    ]);
+  });
+});
+
+describe("the stretches a change left alone", () => {
+  const lines = (count: number, from = 1) =>
+    Array.from({ length: count }, (_, at) => ` line ${from + at}`);
+  const change = [...lines(12), "+added", ...lines(12, 13)];
+  const rows = rowsOfPlannedCode(["@@ -1,24 +1,25 @@", ...change].join("\n")).slice(1);
+
+  it("fold, but for three lines at each side of the change", () => {
+    expect(words(foldUnchanged(rows, nobodyPins))).toEqual([
+      "9 unchanged lines",
+      "line 10",
+      "line 11",
+      "line 12",
+      "added",
+      "line 13",
+      "line 14",
+      "line 15",
+      "9 unchanged lines",
+    ]);
+  });
+
+  it("stay open where a person chose a line or left a note", () => {
+    const open = foldUnchanged(rows, ({ text }) => text === "line 4");
+    expect(words(open).slice(0, 4)).toEqual(["line 1", "line 2", "line 3", "line 4"]);
+    expect(words(open).at(-1)).toBe("9 unchanged lines");
+  });
+
+  it("stay whole in code that changes nothing", () => {
+    const plain = rowsOfText(lines(40).join("\n"));
+    expect(foldUnchanged(plain, nobodyPins)).toEqual(plain);
+  });
+});
+
+describe("the helpers of a proof", () => {
+  const proof = [
+    "fn make_fixture() -> usize {",
+    "    let a = 1;",
+    "    let b = 2;",
+    "    a + b",
+    "}",
+    "",
+    "#[test]",
+    "fn adds_the_fixture() {",
+    "    assert_eq!(make_fixture(), 3);",
+    "}",
+  ].join("\n");
+
+  it("fold under their signature, and every line keeps its number", () => {
+    const [helper, ...rest] = foldHelpers(rowsOfText(proof), nobodyPins);
+    expect(helper && isFold(helper) ? [helper.id, helper.says] : null).toEqual([
+      "1-5",
+      "fn make_fixture() -> usize · 5 lines",
+    ]);
+    expect(words(rest)).toEqual(proof.split("\n").slice(5));
+    expect(rest.map((entry) => (isFold(entry) ? null : entry.number))).toEqual([6, 7, 8, 9, 10]);
+  });
+
+  it("stay open under a note", () => {
+    const rows = rowsOfText(proof);
+    expect(foldHelpers(rows, ({ number }) => number === 3)).toEqual(rows);
   });
 });
 
@@ -142,15 +191,6 @@ describe("format & grouping utilities", () => {
   it("extracts trailing 6-char short run IDs", () => {
     expect(shortRunId("01J9ABCDEFGHJKLMNPQRSTVWXY")).toBe("STVWXY");
     expect(shortRunId("R-001")).toBe("R-001");
-  });
-
-  it("roundtrips ?lines= anchors cleanly (including numeric single-line values)", () => {
-    expect(parseLinesParam("12")).toEqual({ start: 12, end: 12 });
-    expect(parseLinesParam(1)).toEqual({ start: 1, end: 1 });
-    expect(parseLinesParam("24-12")).toEqual({ start: 12, end: 24 });
-    expect(parseLinesParam("bad")).toBeNull();
-    expect(formatLinesParam({ start: 12, end: 12 })).toBe("12");
-    expect(formatLinesParam({ start: 12, end: 24 })).toBe("12-24");
   });
 
   it("groups runs into 4 canonical groups without conflating stopped into closed", () => {

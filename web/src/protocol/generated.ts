@@ -1383,6 +1383,7 @@ export type FindingSeverity = "note" | "minor" | "major" | "blocking";
 
 export type FindingView = {
   answer?: string | null | undefined;
+  detail?: string | null | undefined;
   id: string;
   location?: string | null | undefined;
   proposed_criterion?: string | null | undefined;
@@ -2768,6 +2769,7 @@ export type PullRequestView = {
   head_branch: string;
   merge_commit?: string | null | undefined;
   number: number;
+  stale?: boolean | undefined;
   state: string;
   url: string;
 };
@@ -2913,7 +2915,7 @@ export type RouteStop = {
 
 export type RouteStopKind = "agent" | "command" | "gate" | "pull_request" | "call" | "undecided";
 
-export type RouteStopMark = "running" | "done" | "failed" | "ahead" | "asks" | "answered" | "waiting";
+export type RouteStopMark = "running" | "done" | "ahead" | "asks" | "answered" | "waiting" | "failed" | "stopped";
 
 export type RouteView = {
   nodes: Array<NodeRouteView>;
@@ -3677,12 +3679,14 @@ export type ThreadEntryBody = {
   branch?: string | null | undefined;
   decisions_by_reader: number;
   delivery?: DeliveryView | null | undefined;
-  followed_by: Array<RunId>;
   headline: string;
   kind: "outcome";
   pull_request?: PullRequestView | null | undefined;
   receipt?: Digest | null | undefined;
   took_ms: number;
+} | {
+  kind: "followed_by";
+  run: RunId;
 };
 
 export type ThreadNote = {

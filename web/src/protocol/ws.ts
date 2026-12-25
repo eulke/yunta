@@ -66,7 +66,7 @@ export class YuntaWsStream {
     return this.state;
   }
 
-  recordRunRevision(runId: string, revision: number): void {
+  private recordRunRevision(runId: string, revision: number): void {
     const prev = this.observedRunRevisions.get(runId) ?? 0;
     if (revision > prev) {
       this.observedRunRevisions.set(runId, revision);

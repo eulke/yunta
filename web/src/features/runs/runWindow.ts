@@ -113,6 +113,7 @@ const LEAST_COST_USD = 0.01;
 const SHORT_DIGEST_CHARS = 12;
 
 type ActMethod =
+  | "session.steer"
   | "run.sync"
   | "run.stop"
   | "run.resume"
@@ -121,8 +122,14 @@ type ActMethod =
   | "run.grant"
   | "side_chat.ask";
 
+/** What stands for the box while a command runs, or while whom to write to next is on its way. */
+export const NOBODY_WORKS = "No agent is working now.";
+/** Under a question until its options arrive. */
+export const READING_OPTIONS = "Reading what it offers…";
+
 /** The least role of each act, held to the protocol's own by the type. */
 const LEAST_ROLE: { readonly [M in ActMethod]: MethodMap[M]["minRole"] } = {
+  "session.steer": "runner",
   "run.sync": "runner",
   "run.stop": "runner",
   "run.resume": "runner",
@@ -593,7 +600,7 @@ export type Said =
 
 /** The line of a session at work. */
 export interface LiveLine {
-  /** `Running cargo test`. Empty until it uses a tool. */
+  /** `Running cargo test`, `Edit src/retry.rs`. Empty until it uses a tool. */
   readonly does: string;
   /** `active now`, `active 12 s ago`. */
   readonly beat: string;
@@ -650,8 +657,20 @@ export interface Draft {
   aside: { readonly place: Quoted; readonly text: string }[];
 }
 
+/** What the person answered of one decision and did not sign. */
+interface WrittenAnswer {
+  /** By question, only where the person said something. */
+  readonly answers: Readonly<Record<string, string>>;
+  /** `null` when they left the amount the engine proposes. */
+  readonly amount: string | null;
+}
+
 /** What a page keeps of a window over a reload. */
-export type Written = Readonly<Record<string, Draft>>;
+export interface Written {
+  readonly drafts: Readonly<Record<string, Draft>>;
+  /** By decision. */
+  readonly answers: Readonly<Record<string, WrittenAnswer>>;
+}
 
 // ---- What the parts share.
 
@@ -883,11 +902,14 @@ export function outcomeRows(entry: ThreadEntryBody): readonly (readonly [string,
   return rows;
 }
 
-/** Why a run stopped, as the box says it under `This run is stopped.` */
-function stopWords(reason: StopReason, now: number): string {
+/**
+ * Why a run stopped, as the box says it under `This run is stopped.` The thread says who stopped it
+ * when a person did.
+ */
+function stopWords(reason: StopReason, now: number): string | null {
   switch (reason.kind) {
     case "person":
-      return "Somebody stopped it.";
+      return null;
     case "cap":
       return `It reached its limit ${LIMIT_OF[reason.cap]}.`;
     case "provider_limit":
@@ -1087,6 +1109,16 @@ function preview(call: ToolCallView): string {
     return "";
   }
   return "";
+}
+
+/** What a call does, in a line. A command runs, and any other tool goes by its own name. */
+function doing(call: ToolCallView, status: ToolRow["status"]): string {
+  const about = preview(call);
+  const isCommand = call.command != null && about !== "";
+  const what = isCommand ? about : [call.name, about].filter(Boolean).join(" ");
+  if (status === "failed") return `Failed: ${what}`;
+  if (!isCommand) return what;
+  return status === "running" ? `Running ${what}` : `Ran ${what}`;
 }
 
 function duration(ms: number): string {
@@ -1321,14 +1353,20 @@ class Desk {
     return answered;
   }
 
-  /** `2 of 3 answered`, and the texts of the required ones that are not. */
-  answeredLines(): TonedLine[] {
-    if (this.questions.length === 0) return [];
+  /** `2 of 3 answered`. */
+  answered(): string {
     const answered = this.questions.filter((asked) => this.answer(asked)).length;
-    return [
-      plain(`${answered} of ${this.questions.length} answered`),
-      ...this.missing().map((asked) => caution(`Required: ${asked.text}`)),
-    ];
+    return `${answered} of ${this.questions.length} answered`;
+  }
+
+  /**
+   * How many of its questions are answered, and the texts of the required ones that are not. Empty
+   * for a single question: the box has it as its heading.
+   */
+  answeredLines(): TonedLine[] {
+    if (this.questions.length < 2) return [];
+    const required = this.missing().map((asked) => caution(`Required: ${asked.text}`));
+    return [plain(this.answered()), ...required];
   }
 
   /** Each answer that goes, the assumed ones marked. */
@@ -1722,8 +1760,8 @@ export class RunWindow {
    * no other window uses, so a retry cannot start two runs.
    */
   constructor(
-    private readonly id: string,
-    private readonly role: Role,
+    readonly id: string,
+    readonly role: Role,
     private readonly startsAs: string,
   ) {}
 
@@ -1933,18 +1971,28 @@ export class RunWindow {
     const lines: TonedLine[] = [];
     const link = this.linkLine();
     if (link) lines.push(link);
-    if (this.unread) lines.push(bad(`Could not read the run. ${this.unread.fix}`));
+    if (this.unread) lines.push(this.unreadLine(this.unread));
     if (waitsForAWorker(run)) {
       lines.push(caution(`Worker ${run.worker_recovery?.lost_worker} lost; checkpoint ready`));
     }
+    const standing = this.standing(run);
     return {
       title: (run.request ?? "").trim().split("\n")[0] || run.workflow,
-      standing: this.standing(run),
-      calm: this.calm(now),
+      standing,
+      calm: this.calm(standing, now),
       menu: this.menu(),
       lines,
       offersCheckpoint: this.allows({ kind: "resume_from_checkpoint" }),
     };
+  }
+
+  private unreadLine({ fix }: ProtocolError): TonedLine {
+    return bad(`Could not read the run. ${fix}`);
+  }
+
+  /** The line of the header that says why there is no thread, while there is none to show. */
+  get untold(): TonedLine | null {
+    return this.unread && this.held && !this.thread ? this.unreadLine(this.unread) : null;
   }
 
   private standing(run: RunView): Standing {
@@ -1958,14 +2006,25 @@ export class RunWindow {
       case "running":
       case "waiting":
         if (run.decisions.some(({ open, id }) => open && this.mayAnswer(id))) return "Needs you";
-        return run.status === "waiting" ? "Waiting for an approver" : "Running";
+        return run.status === "waiting" && !this.isAheadOfItsThread(run)
+          ? "Waiting for an approver"
+          : "Running";
     }
   }
 
-  private calm(now: number): string {
+  /**
+   * Whether the thread still tells an earlier `run`. The thread says who may answer, so until it
+   * comes nobody knows whether the reader is the one a decision waits for.
+   */
+  private isAheadOfItsThread(run: RunView): boolean {
+    return this.thread_ !== null && this.thread_.revision < run.revision;
+  }
+
+  private calm(standing: Standing, now: number): string {
     const outlook = this.thread_?.outlook;
     if (!outlook) return "";
-    return outlook.at == null ? outlook.text : `${outlook.text} ${due(outlook.at, now)}`;
+    if (outlook.at != null) return `${outlook.text} ${due(outlook.at, now)}`;
+    return outlook.text === standing ? "" : outlook.text;
   }
 
   /** Every act on the run the reader may take, in the order the menu shows them. */
@@ -2025,13 +2084,15 @@ export class RunWindow {
         (body.kind === "step" && body.node === summary.node) ||
         (body.kind === "checks" && body.failed > 0),
     );
-    const shown = entries.findLast(
-      ({ body }) =>
-        (body.kind === "plan" || body.kind === "changes" || body.kind === "decision") &&
-        body.decision === decision,
+    // The question comes after the card it is about, and it is the card that has to be read.
+    const card = entries.findLast(
+      ({ body }) => (body.kind === "plan" || body.kind === "changes") && body.decision === decision,
+    );
+    const question = entries.findLast(
+      ({ body }) => body.kind === "decision" && body.decision === decision,
     );
     const failure = summary.kind === "failure" || summary.kind === "cap";
-    return ((failure ? failed : undefined) ?? shown)?.id ?? null;
+    return ((failure ? failed : undefined) ?? card ?? question)?.id ?? null;
   }
 
   /** The entry a stop of the rail goes to: the last one of its step. */
@@ -2134,11 +2195,17 @@ export class RunWindow {
     if (!run || !this.thread_) return { kind: "reading" };
     const to = this.addressee();
     if (to) return this.writing(run, to, now);
-    const waits = run.decisions.some((decision) => decision.open);
-    return {
-      kind: "read_only",
-      says: waits ? "You can read this run. An approver answers it." : "You can read this run.",
-    };
+    return { kind: "read_only", says: this.nobodyListens(run) };
+  }
+
+  /** Why what the reader writes has nobody to go to. */
+  private nobodyListens(run: RunView): string {
+    const isAhead = this.isAheadOfItsThread(run);
+    if (!isAhead && run.decisions.some((decision) => decision.open)) {
+      return "You can read this run. An approver answers it.";
+    }
+    const goesOn = isAhead || run.status === "running" || run.status === "waiting";
+    return goesOn && this.may("session.steer") ? NOBODY_WORKS : "You can read this run.";
   }
 
   private writing(run: RunView, to: Addressee, now: number): Writing {
@@ -2147,6 +2214,7 @@ export class RunWindow {
     const buttons = this.buttons(run, to);
     const decision = to.to.kind === "decision" ? to.to.decision : null;
     const stopped = to.to.kind === "next_run" && run.status === "stopped";
+    const why = run.stop_reason ? stopWords(run.stop_reason, now) : null;
     const quotesAs = {
       decision: "Quote in note",
       session: "Quote in message",
@@ -2161,10 +2229,7 @@ export class RunWindow {
       details: decision
         ? this.decisionDetails(run, decision, now)
         : stopped
-          ? [
-              ...(run.stop_reason ? [plain(stopWords(run.stop_reason, now))] : []),
-              ...(retryWaits(run) ? [plain(RETRY_WAITS)] : []),
-            ]
+          ? [...(why ? [plain(why)] : []), ...(retryWaits(run) ? [plain(RETRY_WAITS)] : [])]
           : [],
       uncheckedInputs: (decision && this.desks.get(decision)?.view?.operation_inputs) || {},
       which: decision ? this.whichDecision(decision) : null,
@@ -2179,7 +2244,8 @@ export class RunWindow {
         label: listed.label,
         chosen: keyOf(listed.to) === keyOf(to.to),
       })),
-      note: to.note ?? null,
+      // Of an agent that has not started, it is why nothing can be sent, and the button has it.
+      note: to.to.kind === "next_agent" ? null : (to.note ?? null),
       buttons: off
         ? buttons.map((button) => ({ ...button, off: button.off ?? off.text }))
         : buttons,
@@ -2194,7 +2260,8 @@ export class RunWindow {
     return chosen ?? this.addressees[0] ?? null;
   }
 
-  private decisionInTheBox(): string | null {
+  /** The decision the box answers. */
+  decisionInTheBox(): string | null {
     const to = this.addressee()?.to;
     return to?.kind === "decision" ? to.decision : null;
   }
@@ -2292,7 +2359,7 @@ export class RunWindow {
     return { text: null, notes: note ? [note] : [] };
   }
 
-  private buttons(run: RunView, { to, label }: Addressee): Button[] {
+  private buttons(run: RunView, { to, note }: Addressee): Button[] {
     const draft = this.drafts.get(keyOf(to));
     const text = draft?.text.trim() ?? "";
     const written = !isEmpty(draft);
@@ -2319,7 +2386,7 @@ export class RunWindow {
         buttons.push(
           buttonOf({ kind: "send" }, "Send", {
             main: !asks,
-            off: `${nameIn(label)} has not started yet`,
+            off: note ?? "It has not started yet",
           }),
         );
         break;
@@ -2726,7 +2793,7 @@ export class RunWindow {
     } else if (desk.unread) {
       lines.push(bad(`Could not read what it offers. ${desk.unread.fix}`));
     } else {
-      lines.push(plain("Reading what it offers…"));
+      lines.push(plain(READING_OPTIONS));
     }
     if (entry?.state.kind === "open" && entry.state.deadline) {
       lines.push(deadlineSays(entry.state.deadline, now));
@@ -2769,8 +2836,7 @@ export class RunWindow {
   /** The questions of `decision` with what they are answered with, for its card in the thread. */
   questions(decision: string): QuestionsCard | null {
     const desk = this.desks.get(decision);
-    const answered = desk?.answeredLines()[0]?.text;
-    if (!desk || !answered) return null;
+    if (!desk || desk.questions.length === 0) return null;
     const controls = {
       text: () => ({ kind: "text" as const }),
       choice: (values: readonly string[]) => ({ kind: "choice" as const, values }),
@@ -2778,7 +2844,7 @@ export class RunWindow {
     };
     return {
       decision,
-      answered,
+      answered: desk.answered(),
       rows: desk.questions.map((asked) => {
         const answer = desk.answer(asked);
         const missing = !answer && asked.required !== false;
@@ -2835,6 +2901,12 @@ export class RunWindow {
   }
 
   // Notes.
+
+  /** The notes on what the decision in the box shows, for the evidence to put each on its place. */
+  notes(): readonly KeptNote[] {
+    const decision = this.decisionInTheBox();
+    return decision ? this.keptNotes(decision) : [];
+  }
 
   /**
    * The notes above the text: the kept ones, then those on their way or refused, then the private
@@ -3635,13 +3707,14 @@ export class RunWindow {
 
   /**
    * A live frame of the topic `run:<id>/voice`. One of a row that is closed is let go: the daemon
-   * keeps it.
+   * keeps it. Whoever starts to listen first gets again what was said before, so a frame is as old
+   * as it says and not as when it came.
    */
   heard(frame: VoiceMessage, now: number): Reaction {
     const listening = this.listening.get(frame.session_id);
     if (listening?.open) {
       listening.heardAt = now;
-      listening.spokeAt = now;
+      listening.spokeAt = Math.max(listening.spokeAt ?? 0, frame.at);
       listening.hear(frame);
     }
     return NOTHING;
@@ -3687,10 +3760,8 @@ export class RunWindow {
     const listening = this.listening.get(session);
     if (!listening || listening.spokeAt === null) return null;
     const frame = listening.lastCall;
-    const what = frame?.tool_call && (preview(frame.tool_call) || frame.tool_call.name);
-    const does = { running: "Running ", failed: "Failed: ", finished: "Ran ", incomplete: "Ran " };
     return {
-      does: frame && what ? `${does[statusOf(frame.kind)]}${what}` : "",
+      does: frame?.tool_call ? doing(frame.tool_call, statusOf(frame.kind)) : "",
       beat: beat(listening.spokeAt, now),
     };
   }
@@ -3961,17 +4032,31 @@ export class RunWindow {
 
   // Over a reload.
 
-  /** What the person wrote and did not send, for the page to keep. */
-  written(): Written {
-    return Object.fromEntries(
-      [...this.drafts].filter(([, draft]) => !isEmpty(draft) || draft.aside.length > 0),
+  /** What the person wrote and did not send, for the page to keep. `null` when there is nothing. */
+  written(): Written | null {
+    const drafts = [...this.drafts].filter(
+      ([, draft]) => !isEmpty(draft) || draft.aside.length > 0,
     );
+    const answers = [...this.desks].flatMap(([decision, { answers, amount }]) =>
+      answers.size > 0 || amount !== null
+        ? [[decision, { answers: Object.fromEntries(answers), amount }] as const]
+        : [],
+    );
+    if (drafts.length === 0 && answers.length === 0) return null;
+    return { drafts: Object.fromEntries(drafts), answers: Object.fromEntries(answers) };
   }
 
   /** What `written` gave before the page reloaded. What is written since stays. */
-  restore(written: Written) {
-    for (const [at, draft] of Object.entries(written)) {
+  restore({ drafts, answers }: Written) {
+    for (const [at, draft] of Object.entries(drafts)) {
       if (!this.drafts.has(at)) this.drafts.set(at, structuredClone(draft));
+    }
+    for (const [decision, written] of Object.entries(answers)) {
+      const desk = this.desk(decision);
+      for (const [question, words] of Object.entries(written.answers)) {
+        if (!desk.answers.has(question)) desk.answers.set(question, words);
+      }
+      desk.amount ??= written.amount;
     }
   }
 }

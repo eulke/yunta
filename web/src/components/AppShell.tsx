@@ -206,12 +206,12 @@ export function AppShell({ children }: { children: ReactNode }) {
   const isReadOnly = isReadOnlyRole(role);
   const mayLaunch = workspaceReady && !unavailable && canStart && hasMinimumRole(role, "runner");
 
-  const isDecisionRoute = pathname.includes("/decisions/");
-  const isStudioCanvasRoute = pathname.startsWith("/editor/");
-  const isFocusRoute = isDecisionRoute || isStudioCanvasRoute;
+  const isFocusRoute = pathname.startsWith("/editor/");
   const isNewRunRoute = pathname === "/new";
-  // These pages keep a box at the foot of the window, so they grow to fill it.
-  const fillsWindow = isNewRunRoute || /^\/runs\/[^/]+$/.test(pathname);
+  const isRunRoute = /^\/runs\/[^/]+/.test(pathname);
+  // These pages keep a box at the foot of the window, so they grow to fill it. On a phone the box
+  // takes the place of the navigation.
+  const fillsWindow = isNewRunRoute || isRunRoute;
 
   const wsTone =
     connectionState === "connected"
@@ -229,7 +229,9 @@ export function AppShell({ children }: { children: ReactNode }) {
           : "Offline";
 
   return (
-    <div className="min-h-dvh bg-surface-base text-ink-body flex flex-col">
+    <div
+      className={`bg-surface-base text-ink-body flex flex-col ${isRunRoute ? "h-dvh" : "min-h-dvh"}`}
+    >
       <header className="sticky top-0 z-30 h-[52px] lg:h-[58px] shrink-0 border-b border-border-subtle bg-surface-base px-2.5 sm:px-4 xl:px-8 flex items-center justify-between gap-1 sm:gap-2 xl:gap-3">
         <div className="flex items-center gap-2 xl:gap-4 min-w-0">
           <Link to="/inbox" className="shrink-0 hover:opacity-90">
@@ -373,7 +375,8 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
       ) : null}
 
-      {initQuery.data && connectionState === "reconnecting" ? (
+      {/* The window of a run says by itself what a person can still do without the daemon. */}
+      {initQuery.data && connectionState === "reconnecting" && !isRunRoute ? (
         <div
           role="status"
           className="border-b border-tone-warning-border bg-tone-warning-bg/50 px-4 py-1.5 text-center text-caption text-tone-warning-fg"
@@ -382,7 +385,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
       ) : null}
 
-      {role && isReadOnly && !isFocusRoute ? (
+      {role && isReadOnly && !isFocusRoute && !isRunRoute ? (
         <div className="mx-auto w-full max-w-5xl px-4 pt-3 md:px-6">
           <ReadOnlyBanner role={role} />
         </div>
@@ -411,7 +414,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       ) : null}
 
       <div
-        className={`flex-1 min-w-0 ${isFocusRoute ? "" : "pb-[calc(4.5rem+env(safe-area-inset-bottom))] lg:pb-8"} ${fillsWindow ? "flex flex-col" : ""} ${isNewRunRoute ? "max-[560px]:pb-0" : ""}`}
+        className={`flex-1 min-w-0 ${isFocusRoute ? "" : "pb-[calc(4.5rem+env(safe-area-inset-bottom))]"} ${isFocusRoute || isRunRoute ? "" : "lg:pb-8"} ${isRunRoute ? "min-h-0 lg:pb-0" : ""} ${fillsWindow ? "flex flex-col max-[560px]:pb-0" : ""}`}
       >
         <SetupReturnTarget.Provider value={setSetupTarget}>
           <ProjectChoicesContext value={projectChoices}>{children}</ProjectChoicesContext>
@@ -421,7 +424,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       {!isFocusRoute ? (
         <nav
           aria-label="Mobile navigation"
-          className={`fixed bottom-0 inset-x-0 z-30 grid grid-cols-[1fr_0.95fr_1.35fr_1.15fr_0.9fr] lg:hidden items-center border-t border-border-subtle bg-surface-base px-1 pt-1.5 pb-[max(6px,env(safe-area-inset-bottom))] ${isNewRunRoute ? "max-[560px]:hidden" : ""}`}
+          className={`print:hidden fixed bottom-0 inset-x-0 z-30 grid grid-cols-[1fr_0.95fr_1.35fr_1.15fr_0.9fr] lg:hidden items-center border-t border-border-subtle bg-surface-base px-1 pt-1.5 pb-[max(6px,env(safe-area-inset-bottom))] ${fillsWindow ? "max-[560px]:hidden" : ""}`}
         >
           <SectionLinks mobile count={waitingDecisionCount} />
           <MoreMenu mobile onShortcuts={() => setShortcutsOpen(true)} />
@@ -471,19 +474,20 @@ export function AppShell({ children }: { children: ReactNode }) {
         open={shortcutsOpen}
         onOpenChange={setShortcutsOpen}
         title="Keyboard shortcuts"
-        description="Available across the workspace and Plan Review Desk."
+        description="The ones of a letter work in the window of a run, while you are not writing."
       >
         <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-body">
           <ShortcutRow keys="⌘K / Ctrl+K" label="Open command palette" />
           <ShortcutRow keys="⌘, / Ctrl+," label="Open Settings" />
           <ShortcutRow keys="?" label="Toggle keyboard help" />
-          <ShortcutRow keys="[" label="Toggle Plan Review place rail" />
-          <ShortcutRow keys="j / k" label="Next / previous place in Plan Review" />
-          <ShortcutRow keys="n" label="Next unopened place in Plan Review" />
-          <ShortcutRow keys="p" label="Toggle proof files in active task" />
-          <ShortcutRow keys="c" label="Focus the pinned decision bar" />
-          <ShortcutRow keys="Shift+Click" label="Extend inline note line range" />
-          <ShortcutRow keys="Esc" label="Close open composer or dialog" />
+          <ShortcutRow keys="⌘Enter / Ctrl+Enter" label="Do what the main button does" />
+          <ShortcutRow keys="[" label="Open the record of the run" />
+          <ShortcutRow keys="j / k" label="Next / previous thing to read" />
+          <ShortcutRow keys="n" label="Next thing nobody opened" />
+          <ShortcutRow keys="c" label="Write in the box" />
+          <ShortcutRow keys="a" label="Ask in the side chat" />
+          <ShortcutRow keys="Shift+Click / Shift+↑↓" label="Choose several lines" />
+          <ShortcutRow keys="Esc" label="Close what is open" />
         </dl>
       </ModalDialog>
     </div>

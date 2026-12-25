@@ -23,6 +23,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import { deliveryTabs } from "../../components/Navigation";
 import { RunAction, RunTabs, rowAction } from "../../components/RunAction";
+import { RunnerField } from "../../components/RunnerField";
 import { RunTarget } from "../../components/RunTarget";
 import {
   EmptyState,
@@ -458,7 +459,6 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                           <RunListRow
                             key={run.id}
                             filters={search}
-                            actorId={initQuery.data?.actor_id}
                             run={run}
                             canRun={canRun}
                             canApprove={canApprove}
@@ -644,30 +644,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
         <div className="space-y-3">
           {runnerBlocker ? <p role="status">{runnerBlocker}</p> : null}
           {mutations.resumeRun.isError ? <ErrorBanner error={mutations.resumeRun.error} /> : null}
-          <label className="block">
-            <span className="text-label text-ink-primary">Runner / provider</span>
-            <input
-              type="text"
-              value={selectedRunner}
-              onChange={(e) => setSelectedRunner(e.target.value)}
-              placeholder="claude / codex / acp"
-              className="mt-1.5 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary focus:border-border-focus focus:outline-none"
-            />
-          </label>
-          {providersQuery.data && providersQuery.data.length > 0 ? (
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {providersQuery.data.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => setSelectedRunner(p.id)}
-                  className="rounded-full border border-border-subtle bg-surface-subtle px-2.5 py-0.5 text-caption text-ink-body hover:bg-ctrl-highlight cursor-pointer"
-                >
-                  {p.id}
-                </button>
-              ))}
-            </div>
-          ) : null}
+          <RunnerField value={selectedRunner} onChange={setSelectedRunner} />
         </div>
       </ModalDialog>
 
@@ -852,7 +829,6 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
 
 function RunListRow({
   filters,
-  actorId,
   run,
   canRun,
   canApprove,
@@ -867,7 +843,6 @@ function RunListRow({
   onDelete,
 }: {
   filters: WorkSearchParams;
-  actorId: string | undefined;
   run: RunView;
   canRun: boolean;
   canApprove: boolean;
@@ -1102,18 +1077,13 @@ function RunListRow({
 
             <div className="flex flex-wrap items-center gap-2 ml-auto">
               {openDecision ? (
-                <RunAction
-                  actorId={actorId}
-                  run={run}
-                  decision={openDecision}
-                  canApprove={canApprove}
-                />
+                <RunAction run={run} decision={openDecision} canApprove={canApprove} />
               ) : (
                 <Link
                   state={historyState}
                   to="/runs/$runId"
                   params={{ runId: run.id }}
-                  search={run.receipt ? { tab: "receipt" } : live ? { tab: "logs" } : {}}
+                  search={run.receipt ? { record: "receipt" } : {}}
                   className={rowAction}
                 >
                   {run.receipt

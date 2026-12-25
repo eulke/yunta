@@ -12,6 +12,7 @@ import { ProjectChoicesContext } from "../../components/projectChoices";
 import { ErrorBanner } from "../../components/StateNotice";
 import { useKeyboardInset } from "../../lib/keyboardInset";
 import { useActiveProject } from "../../lib/project";
+import { settleAfterPress } from "../../lib/settleAfterPress";
 import { isMotionReduced } from "../../lib/ui-helpers";
 import type { RemediationAction } from "../../protocol/generated";
 import { useInitialize, useProject, useRuns, useWorkflows } from "../../protocol/queries";
@@ -233,20 +234,6 @@ function enter(id: string): boolean {
     control.setSelectionRange(control.value.length, control.value.length);
   }
   return true;
-}
-
-/** What ends a press: its own end, or a menu or another window that takes it before. */
-const PRESS_ENDS = ["pointerup", "pointercancel", "contextmenu", "blur"];
-
-/** Holds the screen still from the press of a pointer until after its click. */
-function settleAfterPress(draft: Draft): void {
-  draft.keepAnswersBack();
-  const done = new AbortController();
-  const release = () => {
-    done.abort();
-    setTimeout(() => draft.letAnswersLand(), 0);
-  };
-  for (const end of PRESS_ENDS) window.addEventListener(end, release, { signal: done.signal });
 }
 
 /** Coming to the screen a setup was paused on ends the pause. */

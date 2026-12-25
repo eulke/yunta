@@ -776,7 +776,7 @@ function WorkItemDetailDrawer({
                       <Link
                         to="/runs/$runId"
                         params={{ runId: run.run_id }}
-                        search={{ tab: "receipt" }}
+                        search={{ record: "receipt" }}
                         onClick={onClose}
                         className="text-ink-muted hover:text-ink-primary hover:underline"
                       >
@@ -814,7 +814,7 @@ function WorkItemDetailDrawer({
                     <Link
                       to="/runs/$runId"
                       params={{ runId: fallbackRunId }}
-                      search={{ tab: "receipt" }}
+                      search={{ record: "receipt" }}
                       onClick={onClose}
                       className="text-ink-muted hover:text-ink-primary hover:underline"
                     >
@@ -873,7 +873,7 @@ function WorkItemDetailDrawer({
                           <Link
                             to="/runs/$runId"
                             params={{ runId: stage.run_id }}
-                            search={{ tab: "receipt" }}
+                            search={{ record: "receipt" }}
                             onClick={onClose}
                             className="text-ink-muted hover:text-ink-primary hover:underline"
                           >
