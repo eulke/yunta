@@ -2787,6 +2787,93 @@ async fn a_model_goes_with_a_start_an_answer_and_a_resume() {
     assert_eq!(ran, ["Opus 5.6", "Haiku 5.5", "Sonnet 5"]);
 }
 
+/// Whatever a person gives a run that is already going is read against the lists as a start
+/// reads it, and the answer says what the launch report would: the model of a retry or a resume,
+/// the runner of a resume, and the definition a `rebind` applies. An answer sent again says the
+/// same as the first.
+///
+/// Reached by: `crates/engine/src/live_models.rs`, `crates/engine/src/model_picks.rs`, `crates/engine/src/engine.rs`, `crates/domain/src/resolution.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_run_that_goes_on_says_the_warnings_of_a_start() {
+    let fx = launchable_fixture();
+    offer(&fx, "claude", &["claude-sonnet-5", "claude-opus-5-6"]);
+    let quota = ProtocolTestMode::QuotaExhaustedFirst { fail_count: 4 };
+    let factory = ProtocolTestProvider::factory(quota, TestProviderTrace::new());
+    fx.engine.set_provider_factory(factory);
+    let spare = "  spare:\n    provider: claude\n    model: claude-haiku-9-7\n";
+    write(
+        &fx,
+        PROJECT_CONFIG_PATH,
+        &format!("{PROJECT_CONFIG}{spare}"),
+    );
+    let unlisted = |id: &str| {
+        json!([format!(
+            "Claude Code does not list `{id}`. Yunta passes it as you wrote it."
+        )])
+    };
+    let request = RunRequest {
+        gates: BTreeMap::from([(
+            GateId::parse("entry").unwrap(),
+            OptionId::parse("go").unwrap(),
+        )]),
+        ..ship_with(&["claude/claude-haiku-9-9"])
+    };
+    let report = call_rpc(&fx.disp, "run.preflight", json!(request)).await;
+    let said = report["warnings"].as_array().unwrap();
+    assert!(
+        said.contains(&unlisted("claude-haiku-9-9")[0]),
+        "{report:#}"
+    );
+
+    let run = call_rpc(&fx.disp, "run.start", json!(request)).await;
+    let run_id = run["id"].clone();
+    let haiku = json!({ "provider": "claude", "model": "claude-haiku-9-9" });
+    let answer = |run: &Value, option: &str, model: &Value| {
+        let mut decisions = run["decisions"].as_array().unwrap().iter();
+        let open = decisions.find(|decision| decision["open"] == true);
+        json!({
+            "run_id": run_id,
+            "decision_id": open.expect("the run waits on its failure")["id"],
+            "option": option,
+            "model": model,
+        })
+    };
+
+    let retry = answer(&run, "retry", &haiku);
+    let retried = call_rpc(&fx.disp, "decision.resolve", retry.clone()).await;
+    let again = call_rpc(&fx.disp, "decision.resolve", retry).await;
+    for answered in [&retried, &again] {
+        assert_eq!(answered["picked"]["name"], "Haiku 9.9");
+        assert_eq!(answered["warnings"], unlisted("claude-haiku-9-9"));
+    }
+
+    let stop = answer(&retried["run"], "stop", &Value::Null);
+    let stopped = call_rpc(&fx.disp, "decision.resolve", stop).await;
+    assert!(stopped.get("warnings").is_none(), "{stopped:#}");
+    let with_a_model = json!({ "run_id": run_id, "model": haiku });
+    let resumed = call_rpc(&fx.disp, "run.resume", with_a_model).await;
+    assert_eq!(resumed["picked"]["name"], "Haiku 9.9");
+    assert_eq!(resumed["warnings"], unlisted("claude-haiku-9-9"));
+
+    let pinned = PROJECT_CONFIG.replace("model: sonnet", "model: claude-haiku-9-8");
+    write(&fx, PROJECT_CONFIG_PATH, &pinned);
+    let rebind = answer(&resumed["run"], "rebind", &Value::Null);
+    let rebound = call_rpc(&fx.disp, "decision.resolve", rebind.clone()).await;
+    let again = call_rpc(&fx.disp, "decision.resolve", rebind).await;
+    for answered in [&rebound, &again] {
+        assert_eq!(answered["rebound"][0]["runner"], "builder");
+        assert_eq!(answered["warnings"], unlisted("claude-haiku-9-8"));
+    }
+
+    let stop = answer(&rebound["run"], "stop", &Value::Null);
+    call_rpc(&fx.disp, "decision.resolve", stop).await;
+    let with_a_runner = json!({ "run_id": run_id, "runner_override": "spare" });
+    let resumed = call_rpc(&fx.disp, "run.resume", with_a_runner).await;
+    assert_eq!(resumed["run"]["status"], "finished", "{resumed:#}");
+    assert!(resumed.get("picked").is_none(), "{resumed:#}");
+    assert_eq!(resumed["warnings"], unlisted("claude-haiku-9-7"));
+}
+
 /// A run a schedule starts is judged by the version its configuration's rule stands for that
 /// day, and opens its session with that version: nobody is there to change a version the
 /// organization does not allow yet.

@@ -531,6 +531,7 @@ describe("a failed session on the decision page", () => {
   const ASTRA = "GPT 6.3 Astra · Low";
 
   it("goes on with another model, which the confirmation and the record name", async () => {
+    const warning = "review keeps its own models: its reviewers must not share one.";
     const { resolves } = renderDesk({
       reads: [stopped],
       resolve: () => ({
@@ -541,6 +542,7 @@ describe("a failed session on the decision page", () => {
           name: "GPT 6.3 Astra",
           effort: "low",
         },
+        warnings: [warning],
       }),
     });
     await settle();
@@ -559,6 +561,7 @@ describe("a failed session on the decision page", () => {
       }),
     ]);
     expectLine(`Recorded retry with ${ASTRA}`);
+    expect(screen.getByText(warning)).toBeTruthy();
   });
 
   it("retries as it was without naming a model", async () => {

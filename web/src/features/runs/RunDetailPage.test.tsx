@@ -145,6 +145,8 @@ const LOOPBACK_RUN: RunView = {
 let asked: { method: string; params: unknown }[] = [];
 const resumes = () =>
   asked.filter(({ method }) => method === "run.resume").map((ask) => ask.params);
+/** A resume the page asks for answers once it is recorded: the person sees the run go on. */
+const EARLY = { return_after_commit: true };
 
 /** Opens the page of `run`, on `tab` when the address names one. */
 function renderRun(
@@ -159,7 +161,7 @@ function renderRun(
   vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
     asked.push({ method, params });
     if (method === "daemon.status") return READY_STATUS as never;
-    if (method === "run.get") return run as never;
+    if (method === "run.get" && !answers[method]) return run as never;
     if (method === "workflow.graph" && !answers[method]) {
       return { workflow: run.workflow, nodes: [], edges: [] } as never;
     }
@@ -307,16 +309,48 @@ describe("the way on from a stopped run", () => {
     await waitFor(() => expect(resumes()).toHaveLength(1));
     expect(resumes()).toEqual([
       {
+        ...EARLY,
         run_id: OUT_OF_QUOTA.id,
         model: { runner: "triage", provider: "codex", model: "gpt-6.3-astra", effort: "low" },
       },
     ]);
   });
 
+  it("says what the run goes on with, and what to know of it, while the run goes on", async () => {
+    const warning =
+      "Claude Code does not list `claude-haiku-9-9`. Yunta passes it as you wrote it.";
+    const goesOn = { ...OUT_OF_QUOTA, status: "running", stopped_on: null, stop_reason: null };
+    let shown: RunView = OUT_OF_QUOTA;
+    renderRun(OUT_OF_QUOTA, "map", {
+      ...LISTS,
+      "run.get": () => shown,
+      "run.resume": () => {
+        shown = goesOn as RunView;
+        return {
+          run: goesOn,
+          picked: {
+            provider: "claude",
+            cli: "claude",
+            id: "claude-haiku-9-9",
+            name: "Haiku 9.9",
+            effort: "high",
+          },
+          warnings: [warning],
+        };
+      },
+    });
+    await screen.findByRole("button", { name: /^Continue with GPT 6.3 Astra/ });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(await screen.findByText("Goes on with Haiku 9.9 · High")).toBeTruthy();
+    expect(screen.getByText(warning)).toBeTruthy();
+    expect(await screen.findByRole("button", { name: /^stop$/i })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+  });
+
   it("retries on what it has without naming a model", async () => {
     renderRun(OUT_OF_QUOTA, "map", LISTS);
     fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(resumes()).toEqual([{ run_id: OUT_OF_QUOTA.id }]));
+    await waitFor(() => expect(resumes()).toEqual([{ ...EARLY, run_id: OUT_OF_QUOTA.id }]));
   });
 
   it.each([
@@ -333,7 +367,7 @@ describe("the way on from a stopped run", () => {
     renderRun(run, "map", LISTS);
     fireEvent.click(await screen.findByRole("button", { name: button }));
     expect(screen.getByText(new RegExp(`${button}, or go on with another model`))).toBeTruthy();
-    await waitFor(() => expect(resumes()).toEqual([{ run_id: run.id }]));
+    await waitFor(() => expect(resumes()).toEqual([{ ...EARLY, run_id: run.id }]));
   });
 
   it("says why the run did not go on, and keeps the model picked", async () => {

@@ -2254,6 +2254,38 @@ mod tests {
         }
     }
 
+    /// An agent that takes a run on reads the model it goes on with, what the person should know of
+    /// it, and what to do next, from a resume as from a retry.
+    /// Reached by: `crates/render/src/plan.rs`, `crates/render/src/method_views/core.rs`, `crates/protocol/src/methods.rs`
+    #[test]
+    fn a_run_that_goes_on_says_its_model_and_its_warnings_as_markdown() {
+        let run = a_running_run();
+        let answer = json!({
+            "run": run,
+            "picked": {
+                "provider": "claude", "cli": "claude", "id": "claude-haiku-9-9",
+                "name": "Haiku 9.9", "effort": "high",
+            },
+            "warnings": ["Claude Code does not list `claude-haiku-9-9`. Yunta passes it as you wrote it."],
+        });
+        for method in [Method::RunResume, Method::DecisionResolve] {
+            let page = render_result_markdown(method, &answer);
+            for said in [
+                "goes on with Haiku 9.9 · High",
+                "warning: Claude Code does not list",
+                "claude-haiku-9-9",
+                &format!("Follow `run_get` with run_id `{}`", run.id),
+                run.workflow.as_str(),
+            ] {
+                assert!(
+                    page.contains(said),
+                    "{}: {said:?} in\n{page}",
+                    method.name()
+                );
+            }
+        }
+    }
+
     /// A failed step whose session ran out of quota, waiting for an answer.
     struct FailedStep(Arc<Mutex<Vec<Value>>>);
 

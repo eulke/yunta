@@ -447,11 +447,13 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
 }
 
 /// A retry from Slack goes on with the model its command names: the dialog says which one before
-/// the person confirms, and the run gets it.
+/// the person confirms, and the run gets it. A resume from Slack answers with the model the run
+/// goes on with and what the person should know of it, and does not wait for the run: Slack gives
+/// a command three seconds.
 ///
 /// Reached by: `crates/client/src/bridge.rs`, `crates/bridge-slack/src/blocks.rs`, `crates/bridge-slack/src/lib.rs`
 #[tokio::test]
-async fn a_retry_from_slack_goes_on_with_the_model_it_names() {
+async fn a_run_goes_on_from_slack_with_the_model_a_command_names() {
     use std::sync::atomic::{AtomicI64, Ordering};
     use yunta_bridge_slack::SLACK_CONFIRM_LOCK_MS;
     use yunta_domain::config::{HostConfig, KnownCli};
@@ -461,8 +463,9 @@ async fn a_retry_from_slack_goes_on_with_the_model_it_names() {
     use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
 
     let (_tmp, disp) = setup_repo();
+    disp.attach_self(&disp);
     let engine = disp.engine();
-    let spent = ProtocolTestMode::QuotaExhaustedFirst { fail_count: 1 };
+    let spent = ProtocolTestMode::QuotaExhaustedFirst { fail_count: 2 };
     engine.set_provider_factory(ProtocolTestProvider::factory(
         spent,
         TestProviderTrace::new(),
@@ -587,6 +590,36 @@ async fn a_retry_from_slack_goes_on_with_the_model_it_names() {
         .map(|session| session.model_name.as_str())
         .collect();
     assert_eq!(ran.last(), Some(&"Haiku 5.5"), "{run:#?}");
+
+    let stop = yunta_protocol::methods::DecisionResolveParams {
+        run_id: run.id.clone(),
+        decision_id: run.decisions.last().unwrap().id.clone(),
+        option: yunta_domain::id::OptionId::parse("stop").unwrap(),
+        text: None,
+        answers: std::collections::BTreeMap::new(),
+        model: None,
+        delegated_actor: None,
+        expected_revision: None,
+    };
+    let alice = Actor::person("alice", Surface::Cli);
+    engine.resolve_decision(&stop, alice).await.unwrap();
+    let resume = format!("--run {} resume --model claude/claude-haiku-9-9", run.id);
+    let resumed = post(
+        "/slack/commands",
+        &[
+            ("text", &resume),
+            ("user_id", "U_ALICE"),
+            ("channel_id", "C_PAR"),
+            ("trigger_id", "trig-resume"),
+        ],
+    );
+    let resumed: serde_json::Value = resumed.await.unwrap().json().await.unwrap();
+    let reply = format!(
+        "Relayed command for run `{}`.\ngoes on with Haiku 9.9\nwarning: Claude Code does not \
+         list `claude-haiku-9-9`. Yunta passes it as you wrote it.",
+        run.id
+    );
+    assert_eq!(resumed["text"].as_str(), Some(reply.as_str()), "{resumed}");
 
     bridge.stop().await;
     server.stop().await;

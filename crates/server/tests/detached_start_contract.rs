@@ -130,6 +130,11 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_whose_sessions(ProtocolTestMode::AutoFulfill)
+}
+
+/// [`fixture`] whose sessions, once they open, do what `mode` says.
+fn fixture_whose_sessions(mode: ProtocolTestMode) -> Fixture {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     let person = tmp.path().join("person");
@@ -173,11 +178,7 @@ fn fixture() -> Fixture {
     engine.set_provider_factory(Arc::new(move |kind| {
         Box::new(HeldProvider {
             hold: provider_hold.clone(),
-            inner: ProtocolTestProvider::new(
-                kind,
-                ProtocolTestMode::AutoFulfill,
-                Arc::clone(&trace),
-            ),
+            inner: ProtocolTestProvider::new(kind, mode.clone(), Arc::clone(&trace)),
         })
     }));
     let disp = Arc::new(
@@ -485,4 +486,63 @@ async fn a_drive_that_fails_after_a_detached_answer_stops_the_run_with_its_fault
         ),
         "{stopped:#?}"
     );
+}
+
+/// A run a person stopped on its first session, which ran out of quota. Every session after that
+/// one works, once [`Fixture::hold`] lets it open.
+async fn stopped_on_its_first_session() -> (Fixture, RunId) {
+    let fx = fixture_whose_sessions(ProtocolTestMode::QuotaExhaustedFirst { fail_count: 1 });
+    fx.hold.release.notify_one();
+    let run = start(
+        &fx.disp,
+        json!({"workflow": "held", "request": "the release notes"}),
+    )
+    .await
+    .unwrap();
+    opened(&fx.hold).await;
+    assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
+    let stop = json!({"run_id": run.id, "decision_id": run.decisions[0].id, "option": "stop"});
+    let stopped = rpc(&fx.disp, "decision.resolve", stop).await.unwrap();
+    assert_eq!(stopped["run"]["status"], "stopped", "{stopped:#}");
+    (fx, run.id)
+}
+
+/// With `return_after_commit`, a resume whose step is held answers with the run it recorded as
+/// going on, and what it goes on with, and a subscriber is told once the run finishes after the
+/// release. Raced as [`a_detached_start_answers_with_the_running_run_before_its_first_node_ends`]
+/// is, for the same reason.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`, `crates/protocol/src/methods.rs`
+#[tokio::test]
+async fn a_detached_resume_answers_before_its_step_ends() {
+    let (fx, run) = stopped_on_its_first_session().await;
+    let mut told = fx.disp.subscribe_notifications();
+    let resume = json!({
+        "run_id": run,
+        "model": {"provider": "claude", "model": "claude-haiku-9-9"},
+        "return_after_commit": true,
+    });
+    let call = rpc(&fx.disp, "run.resume", resume);
+    tokio::pin!(call);
+    let (answered, held) = within("the resume answering", async {
+        tokio::select! {
+            biased;
+            answer = &mut call => (answer, true),
+            () = fx.hold.opening.notified() => {
+                fx.hold.release.notify_one();
+                ((&mut call).await, false)
+            }
+        }
+    })
+    .await;
+    let answered = answered.unwrap();
+    assert_eq!(answered["run"]["status"], "running", "{answered:#}");
+    assert_eq!(answered["picked"]["name"], "Haiku 9.9", "{answered:#}");
+    if held {
+        opened(&fx.hold).await;
+        fx.hold.release.notify_one();
+    }
+
+    let finished = settled(&mut told, &run).await;
+    assert_eq!(finished.status, RunStatus::Finished, "{finished:#?}");
 }
