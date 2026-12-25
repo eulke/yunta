@@ -24,7 +24,7 @@ jobs:
       with:
         persist-credentials: false
         fetch-depth: 0
-    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
       with:
         target: wasm32-unknown-unknown
         build-warnings: ""
@@ -89,7 +89,7 @@ jobs:
       with:
         persist-credentials: false
         fetch-depth: 0
-    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
       with:
         build-warnings: ""
         rustflags: ""
@@ -117,7 +117,7 @@ jobs:
       with:
         persist-credentials: false
         fetch-depth: 0
-    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
       with:
         build-warnings: ""
         rustflags: ""
@@ -143,7 +143,7 @@ jobs:
       with:
         persist-credentials: false
         fetch-depth: 0
-    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
       with:
         build-warnings: ""
         rustflags: ""
@@ -190,7 +190,7 @@ jobs:
       with:
         persist-credentials: false
         fetch-depth: 0
-    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
       with:
         build-warnings: ""
         rustflags: ""
@@ -214,13 +214,13 @@ jobs:
       with:
         persist-credentials: false
         fetch-depth: 0
-    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
       with:
         target: wasm32-unknown-unknown
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-    - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
       with:
         node-version: "24"
     - name: install bubblewrap for Linux confinement tests
@@ -251,7 +251,7 @@ jobs:
       with:
         persist-credentials: false
         fetch-depth: 0
-    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
       with:
         build-warnings: ""
         rustflags: ""
@@ -270,7 +270,7 @@ jobs:
       with:
         persist-credentials: false
         fetch-depth: 0
-    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
       with:
         build-warnings: ""
         rustflags: ""
@@ -292,7 +292,7 @@ jobs:
       with:
         persist-credentials: false
         fetch-depth: 0
-    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
       with:
         build-warnings: ""
         rustflags: ""
@@ -323,7 +323,7 @@ jobs:
       with:
         persist-credentials: false
         fetch-depth: 0
-    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
       with:
         build-warnings: ""
         rustflags: ""
@@ -342,13 +342,13 @@ jobs:
       with:
         persist-credentials: false
         fetch-depth: 0
-    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
       with:
         target: wasm32-unknown-unknown
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-    - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
       with:
         node-version: "24"
     - name: build embedded browser workspace bundle into target/web-dist
