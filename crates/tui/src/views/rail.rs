@@ -1,8 +1,10 @@
 //! The route of a run as a person follows it: its stops in one line, before the start and for as
 //! long as the run lives.
 
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use surco_tokens::Tone;
+use yunta_domain::outline::current_stop;
 use yunta_protocol::views::{RouteStop, RouteStopKind, RouteStopMark};
 
 use crate::geometry::{display_width, truncate_to_width};
@@ -17,37 +19,44 @@ pub(crate) fn rail_lines(
     lay_out(stops, width, theme).0
 }
 
-/// Paints the `rows` rows of `stops` that hold where the run is now.
+/// Where a stop is painted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Placed {
+    pub(crate) row: usize,
+    pub(crate) column: usize,
+    pub(crate) cells: usize,
+}
+
+/// Paints the `rows` rows of `stops` that hold where the run is now, with the place of each stop
+/// that shows, by its order.
 pub(crate) fn rail_around_now(
     stops: &[RouteStop],
     width: usize,
     rows: usize,
     theme: &TuiTheme,
-) -> Vec<Line<'static>> {
-    let (lines, line_of) = lay_out(stops, width, theme);
-    let is = |marks: &[RouteStopMark]| {
-        let mut at = stops.iter().enumerate();
-        at.rfind(|(_, stop)| marks.contains(&stop.mark))
-    };
-    let now = is(&[RouteStopMark::Waiting])
-        .or_else(|| is(&[RouteStopMark::Running, RouteStopMark::Failed]))
-        .or_else(|| is(&[RouteStopMark::Done]))
-        .and_then(|(at, _)| line_of.get(at).copied());
-    let top = (now.unwrap_or(0) + 1).saturating_sub(rows);
-    lines.into_iter().skip(top).take(rows).collect()
+) -> (Vec<Line<'static>>, Vec<(usize, Placed)>) {
+    let (lines, places) = lay_out(stops, width, theme);
+    let now = current_stop(stops).and_then(|at| places.get(at));
+    let top = (now.map_or(0, |place| place.row) + 1).saturating_sub(rows);
+    let shown = places.into_iter().enumerate().filter_map(|(at, place)| {
+        let row = place.row.checked_sub(top).filter(|row| *row < rows)?;
+        Some((at, Placed { row, ..place }))
+    });
+    let shown = shown.collect();
+    (lines.into_iter().skip(top).take(rows).collect(), shown)
 }
 
-/// The rows of `stops`, and the row each stop is in. A row breaks between two stops, and the link
+/// The rows of `stops`, and the place of each. A row breaks between two stops, and the link
 /// to the next one stays at its end.
 fn lay_out(
     stops: &[RouteStop],
     width: usize,
     theme: &TuiTheme,
-) -> (Vec<Line<'static>>, Vec<usize>) {
+) -> (Vec<Line<'static>>, Vec<Placed>) {
     let link = theme.route_link();
     let link_cells = display_width(link) + 1;
     let mut lines = Vec::new();
-    let mut line_of = Vec::new();
+    let mut places = Vec::new();
     let mut row: Vec<Span<'static>> = Vec::new();
     let mut used = 0;
     for (at, stop) in stops.iter().enumerate() {
@@ -67,8 +76,16 @@ fn lay_out(
             row.push(Span::raw(" "));
             used += 1;
         }
-        line_of.push(lines.len());
-        row.push(Span::styled(label, theme.tone(stop_tone(stop.mark))));
+        places.push(Placed {
+            row: lines.len(),
+            column: used,
+            cells,
+        });
+        let mut style = theme.tone(stop_tone(stop.mark));
+        if is_now(stop.mark) {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        row.push(Span::styled(label, style));
         used += cells;
         if !last {
             row.push(Span::styled(format!(" {link}"), theme.muted()));
@@ -78,7 +95,18 @@ fn lay_out(
     if !row.is_empty() {
         lines.push(Line::from(row));
     }
-    (lines, line_of)
+    (lines, places)
+}
+
+/// Whether the run is at the stop with this mark, or stands there.
+const fn is_now(mark: RouteStopMark) -> bool {
+    matches!(
+        mark,
+        RouteStopMark::Running
+            | RouteStopMark::Waiting
+            | RouteStopMark::Failed
+            | RouteStopMark::Stopped
+    )
 }
 
 /// The words of `stop`, with the sign that tells its mark apart without color.
@@ -93,13 +121,14 @@ fn stop_words(stop: &RouteStop, theme: &TuiTheme) -> String {
         RouteStopMark::Answered | RouteStopMark::Done => theme.node_glyph("done"),
         RouteStopMark::Running => theme.node_glyph("running"),
         RouteStopMark::Failed => theme.node_glyph("failed"),
+        RouteStopMark::Stopped => theme.node_glyph("stopped"),
     };
     format!("{sign} {label}")
 }
 
 const fn stop_tone(mark: RouteStopMark) -> Tone {
     match mark {
-        RouteStopMark::Ahead => Tone::Muted,
+        RouteStopMark::Ahead | RouteStopMark::Stopped => Tone::Muted,
         RouteStopMark::Asks => Tone::Strong,
         RouteStopMark::Answered | RouteStopMark::Running => Tone::Accent,
         RouteStopMark::Waiting => Tone::Warning,
@@ -168,7 +197,7 @@ mod tests {
             stops.collect::<Vec<_>>()
         };
         let shown = |now| {
-            let lines = rail_around_now(&route(now), 18, 1, &TuiTheme::plain_unicode());
+            let (lines, _) = rail_around_now(&route(now), 18, 1, &TuiTheme::plain_unicode());
             lines.iter().map(ToString::to_string).collect::<String>()
         };
         assert_eq!(shown(0), "● s0 ── s1 ──");

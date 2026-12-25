@@ -1,0 +1,34 @@
+ yunta / Runs / ECB43W                                                                                                                                Connected
+ Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow      │ docs/webhooks.md 1 of 6                                             Esc Close
+ Needs you  No pull request until you answer              r Record  a Side chat │───────────────────────────────────────────────────────────────────────────────
+ ✓ plan ── ✓ spec ── ✓ approve-plan ── ✓ implement ── ✓ review ── ✓ tests ──    │▸+1 −1
+ ◆ ship ── pr                                                                   │
+─────────────────────────────────────────────────────────────── 30 more above ──│ 1   ## Retries
+    How it works · 1 risk · 1 left out                                          │ 2
+                                                                                │ 3 - Each retry waits twice as long as the one before.
+ ✓ review · reviewer No major findings, 1 minor                          24 s ▾ │ 3 + Each retry waits twice as long as the one before, up to 30 seconds.
+ ✓ review · reviewer-alt No findings                                     24 s ▾ │
+                                                                                │
+ tests failed exit 101 · attempt 1                                              │
+ running 214 tests                                                              │
+ test store::keeps_deliveries ... FAILED                                        │
+ thread 'store::keeps_deliveries' panicked at tests/store.rs:18:                │
+ could not connect to postgres at 127.0.0.1:5432: connection refused (os error  │
+ 61)                                                                            │
+ test result: FAILED. 213 passed; 1 failed                                      │
+                                                                                │
+ ✓ Retry the checks · you chose it                                              │
+ ✓ tests · 8 checks passed                                                      │
+                                                                                │
+ Changes 6 files · +17 −3                                                       │
+ ±  docs/webhooks.md                                                      +1 −1 │
+ ±  src/attempt.rs                                                        +1 −1 │
+ ±  src/retry.rs                                                          +6 −1 │
+ ±  tests/attempt_64_stays_bounded.sh                                     +3 −0 │
+ 2 more below · G goes to the end                                               │
+┌ ◆ Ship the change as a pull request? ────────────────────────────────────────┐│
+│   1 minor finding is still open.                                             ││
+│ What should change before it ships?                                          ││
+│                       2 [Ask for changes → plan]  1 [Ship pull request → pr] ││
+└──────────────────────────────────────────────────────────────────────────────┘│
+  ↑↓ Move  ] → Next  Esc Close  ? Keys

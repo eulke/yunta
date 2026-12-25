@@ -3,7 +3,8 @@
 //! editing, and smart-case fuzzy ranking (`nucleo-matcher`).
 //!
 //! Every [`Effect`] maps 1:1 to a non-internal `yunta-protocol` [`Method`] so
-//! every TUI mutation enters exclusively through the daemon protocol.
+//! every TUI mutation enters exclusively through the daemon protocol. The calls
+//! of a run's window are one of them, [`Effect::Run`], and [`RunCall`] lists them.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -15,29 +16,26 @@ use serde_json::{json, Value};
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
 use yunta_client::core::ClientCore;
-use yunta_domain::document::{Part, Passage, Receipt};
-use yunta_domain::event::Event;
-use yunta_domain::id::{DecisionId, OptionId, RunId};
+use yunta_domain::id::RunId;
 use yunta_domain::initiative::InitiativeView;
 use yunta_domain::knowledge::KnowledgeSourceSpec;
 use yunta_domain::learning::LearningProposal;
 use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    ConfigCheckParams, ConfigSaveParams, DecisionGetParams, DecisionMarkOpenedParams,
-    DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, InitiativeIdParams,
-    InitiativeListResult, KnowledgeSearchHit, KnowledgeSearchParams, KnowledgeSearchResult,
-    KnowledgeSourcesResult, KnowledgeSyncParams, KnowledgeSyncResult, LearningDismissParams,
-    LearningProposalsResult, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusView,
-    Method, MetricsFlakyResult, PackParams, PolicyStatusView, ProjectInitParams, ProjectParams,
+    ConfigCheckParams, ConfigSaveParams, InitiativeIdParams, InitiativeListResult,
+    KnowledgeSearchHit, KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult,
+    KnowledgeSyncParams, KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult,
+    MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusView, Method,
+    MetricsFlakyResult, PackParams, PolicyStatusView, ProjectInitParams, ProjectParams,
     ProviderProbeParams, ProviderProbeResult, Role, RunDeleteParams, RunGrantParams,
     RunGrantResult, RunListParams, RunPreflightParams, RunPruneParams, RunPruneResult,
-    RunResumeParams, RunStartParams, SessionMessageParams, WorkflowCheckParams, WorkflowGetParams,
-    WorkflowGraphParams, WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult,
+    RunResumeParams, RunStartParams, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams,
+    WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
-    ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, ExpectedRevision,
+    ConfigSourceView, DaemonStatusView, DecisionSummaryView, ExpectedRevision,
     MigrationApplyParams, MigrationApplyResult, MigrationPlanParams, MigrationPlanView,
     PackSummary, Page, PreflightReport, ProjectInitView, ProjectView, ProviderModelCatalogView,
     ProviderStatusView, RunView, SubscriptionEvent, VoiceMessage, WorkflowCheckView,
@@ -46,6 +44,7 @@ use yunta_protocol::views::{
 use yunta_render::new_run::{ListedProject, Question};
 
 use crate::geometry::grapheme_cells;
+use crate::run_calls::RunCall;
 
 /// Configuration layer edited in the TUI Settings view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,27 +76,6 @@ impl SettingsScope {
     }
 }
 
-/// Exact passage-keyed anchor uniquely identifying an unsent note draft.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NoteAnchorKey {
-    pub part_key: String,
-    pub start: u32,
-    pub end: u32,
-}
-
-impl NoteAnchorKey {
-    /// Builds a canonical anchor key `<part>:<start>-<end>` (with `0-0` for part-level notes).
-    #[must_use]
-    pub fn from_part(part: &Part, passage: Option<Passage>) -> Self {
-        let (start, end) = passage.map_or((0, 0), |p| (p.start, p.end));
-        Self {
-            part_key: part.to_string(),
-            start,
-            end,
-        }
-    }
-}
-
 /// Which New run screen a call is from, so its answer goes back to it and not to the one on
 /// display by then.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -105,7 +83,7 @@ pub enum NewRunId {
     /// The draft of a project. `None` is the project the terminal was opened in, which no
     /// request of its screen names.
     Project(Option<String>),
-    /// The correction of this stopped run.
+    /// The run that follows this one: its next change, or the correction of a stopped one.
     Correction(RunId),
 }
 
@@ -136,17 +114,10 @@ pub enum Effect {
         workflow: String,
         run_id: RunId,
     },
-    GetRun {
+    /// A call of the window of `run_id`.
+    Run {
         run_id: RunId,
-    },
-    VerifyRun {
-        run_id: RunId,
-    },
-    GetRunReceipt {
-        run_id: RunId,
-    },
-    GetRunEvents {
-        run_id: RunId,
+        call: RunCall,
     },
     RunPreflight {
         screen: NewRunId,
@@ -181,7 +152,6 @@ pub enum Effect {
     },
     ResumeRun {
         run_id: RunId,
-        runner: Option<String>,
     },
     GrantRun {
         run_id: RunId,
@@ -202,40 +172,6 @@ pub enum Effect {
     },
     SyncRun {
         run_id: RunId,
-    },
-    GetDecision {
-        run_id: RunId,
-        decision_id: DecisionId,
-    },
-    MarkDecisionOpened {
-        run_id: RunId,
-        decision_id: DecisionId,
-        place: String,
-    },
-    AddNote {
-        run_id: RunId,
-        decision_id: DecisionId,
-        part: Part,
-        passage: Option<Passage>,
-        text: String,
-        submission_id: u64,
-    },
-    ResolveDecision {
-        run_id: RunId,
-        decision_id: DecisionId,
-        option: OptionId,
-        text: Option<String>,
-        answers: Option<BTreeMap<String, Value>>,
-        expected_revision: Option<u64>,
-    },
-    SteerSession {
-        run_id: RunId,
-        session_id: yunta_domain::id::SessionId,
-        text: String,
-    },
-    InterruptSession {
-        run_id: RunId,
-        session_id: yunta_domain::id::SessionId,
     },
     GetDaemonStatus,
     GetProviderStatus,
@@ -317,10 +253,7 @@ impl Effect {
             Self::ListWorkflows { .. } => Method::WorkflowList,
             Self::GetWorkflow { .. } => Method::WorkflowGet,
             Self::GetWorkflowGraph { .. } => Method::WorkflowGraph,
-            Self::GetRun { .. } => Method::RunGet,
-            Self::VerifyRun { .. } => Method::RunVerify,
-            Self::GetRunReceipt { .. } => Method::RunReceipt,
-            Self::GetRunEvents { .. } => Method::RunEvents,
+            Self::Run { call, .. } => call.method(),
             Self::RunPreflight { .. } => Method::RunPreflight,
             Self::PreviewProjectInit { .. } | Self::InitProject { .. } => Method::ProjectInit,
             Self::LoadMigrationPlan => Method::MigrationPlan,
@@ -335,12 +268,6 @@ impl Effect {
             Self::DeleteRun { .. } => Method::RunDelete,
             Self::PruneRuns { .. } => Method::RunPrune,
             Self::SyncRun { .. } => Method::RunSync,
-            Self::GetDecision { .. } => Method::DecisionGet,
-            Self::MarkDecisionOpened { .. } => Method::DecisionMarkOpened,
-            Self::AddNote { .. } => Method::DecisionNote,
-            Self::ResolveDecision { .. } => Method::DecisionResolve,
-            Self::SteerSession { .. } => Method::SessionSteer,
-            Self::InterruptSession { .. } => Method::SessionInterrupt,
             Self::GetDaemonStatus => Method::DaemonStatus,
             Self::GetProviderStatus => Method::ProviderStatus,
             Self::GetMergeQueueStatus => Method::MergeQueueStatus,
@@ -372,21 +299,12 @@ impl Effect {
     #[must_use]
     pub fn target_run_id(&self) -> Option<&RunId> {
         match self {
-            Self::GetRun { run_id }
-            | Self::VerifyRun { run_id }
-            | Self::GetRunReceipt { run_id }
-            | Self::GetRunEvents { run_id }
-            | Self::StopRun { run_id }
-            | Self::ResumeRun { run_id, .. }
+            Self::Run { run_id, call } => call.follows_the_run().then_some(run_id),
+            Self::StopRun { run_id }
+            | Self::ResumeRun { run_id }
             | Self::GrantRun { run_id, .. }
             | Self::CloseRun { run_id }
             | Self::SyncRun { run_id }
-            | Self::GetDecision { run_id, .. }
-            | Self::MarkDecisionOpened { run_id, .. }
-            | Self::AddNote { run_id, .. }
-            | Self::ResolveDecision { run_id, .. }
-            | Self::SteerSession { run_id, .. }
-            | Self::InterruptSession { run_id, .. }
             | Self::GetWorkflowGraph { run_id, .. } => Some(run_id),
             _ => None,
         }
@@ -424,19 +342,10 @@ impl Effect {
                 run_id: Some(run_id.clone()),
                 project: None,
             }),
-            Self::GetRun { run_id }
-            | Self::VerifyRun { run_id }
-            | Self::GetRunReceipt { run_id }
-            | Self::GetRunEvents { run_id }
-            | Self::StopRun { run_id }
-            | Self::CloseRun { run_id }
-            | Self::SyncRun { run_id } => json!({ "run_id": run_id.as_str() }),
-            Self::InterruptSession { run_id, session_id } => to_json(SessionMessageParams {
-                run_id: run_id.clone(),
-                session_id: Some(session_id.clone()),
-                message: None,
-                delegated_actor: None,
-            }),
+            Self::Run { call, .. } => call.params(),
+            Self::StopRun { run_id } | Self::CloseRun { run_id } | Self::SyncRun { run_id } => {
+                json!({ "run_id": run_id.as_str() })
+            }
             Self::RunPreflight { params, .. } => to_json(params),
             Self::PreviewProjectInit { project } => to_json(ProjectInitParams {
                 force: false,
@@ -466,12 +375,10 @@ impl Effect {
                 turn: *turn,
             }),
             Self::StartRun { params, .. } => to_json(params),
-            Self::ResumeRun { run_id, runner } => to_json(RunResumeParams {
+            Self::ResumeRun { run_id } => to_json(RunResumeParams {
                 run_id: run_id.clone(),
                 grant_tokens: None,
-                runner_override: runner
-                    .as_deref()
-                    .and_then(|s| yunta_domain::id::RunnerName::parse(s).ok()),
+                runner_override: None,
                 delegated_actor: None,
             }),
             Self::GrantRun {
@@ -495,71 +402,6 @@ impl Effect {
             } => to_json(RunPruneParams {
                 include_finished: *include_finished,
                 dry_run: *dry_run,
-            }),
-            Self::GetDecision {
-                run_id,
-                decision_id,
-            } => to_json(DecisionGetParams {
-                run_id: run_id.clone(),
-                decision_id: decision_id.clone(),
-                text: None,
-                notes: Vec::new(),
-            }),
-            Self::MarkDecisionOpened {
-                run_id,
-                decision_id,
-                place,
-            } => to_json(DecisionMarkOpenedParams {
-                run_id: run_id.clone(),
-                decision_id: decision_id.clone(),
-                place: place.clone(),
-                delegated_actor: None,
-            }),
-            Self::AddNote {
-                run_id,
-                decision_id,
-                part,
-                passage,
-                text,
-                ..
-            } => to_json(DecisionNoteParams {
-                run_id: run_id.clone(),
-                decision_id: decision_id.clone(),
-                part: part.clone(),
-                passage: *passage,
-                text: text.clone(),
-                delegated_actor: None,
-            }),
-            Self::ResolveDecision {
-                run_id,
-                decision_id,
-                option,
-                text,
-                answers,
-                expected_revision,
-            } => to_json(yunta_protocol::methods::DecisionSubmission {
-                return_after_commit: true,
-                supports_criterion_scopes: true,
-                answer: DecisionResolveParams {
-                    run_id: run_id.clone(),
-                    decision_id: decision_id.clone(),
-                    option: option.clone(),
-                    text: text.clone(),
-                    answers: answers.clone().unwrap_or_default(),
-                    notes: Vec::new(),
-                    delegated_actor: None,
-                    expected_revision: *expected_revision,
-                },
-            }),
-            Self::SteerSession {
-                run_id,
-                session_id,
-                text,
-            } => to_json(SessionMessageParams {
-                run_id: run_id.clone(),
-                session_id: Some(session_id.clone()),
-                message: Some(text.clone()),
-                delegated_actor: None,
             }),
             Self::ListProjects
             | Self::GetDaemonStatus
@@ -692,22 +534,11 @@ impl Effect {
                     revision: None,
                 })
             }
-            Self::GetRun { .. } => decode_or_err::<RunView>(val, News::RunLoaded),
-            Self::VerifyRun { .. } => decode_or_err(val, News::RunVerified),
-            Self::GetRunReceipt { run_id } => {
-                let rid = run_id.clone();
-                decode_or_err::<Receipt>(val, |receipt| News::RunReceiptLoaded {
-                    run_id: rid,
-                    receipt,
-                })
-            }
-            Self::GetRunEvents { run_id } => {
-                let rid = run_id.clone();
-                decode_or_err::<Page<Event>>(val, |page| News::RunEventsLoaded {
-                    run_id: rid,
-                    events: page.items,
-                })
-            }
+            Self::Run { run_id, call } => News::RunAnswered {
+                run_id: run_id.clone(),
+                call: call.clone(),
+                answer: Ok(val),
+            },
             Self::RunPreflight {
                 screen, question, ..
             } => {
@@ -798,29 +629,6 @@ impl Effect {
             Self::GrantRun { .. } => decode_or_err::<RunGrantResult>(val, News::RunGranted),
             Self::DeleteRun { run_id, .. } => News::RunDeleted(run_id.clone()),
             Self::PruneRuns { .. } => decode_or_err::<RunPruneResult>(val, News::PruneCompleted),
-            Self::GetDecision { .. } => {
-                decode_or_err::<DecisionView>(val, |decision| News::DecisionLoaded {
-                    decision,
-                    revision: None,
-                })
-            }
-            Self::MarkDecisionOpened { .. } => News::DecisionPlaceMarked,
-            Self::AddNote { submission_id, .. } => {
-                let sub_id = *submission_id;
-                decode_or_err::<DecisionView>(val, |decision| News::NoteSaved {
-                    decision,
-                    revision: None,
-                    submission_id: sub_id,
-                })
-            }
-            Self::ResolveDecision { decision_id, .. } => {
-                decode_or_err::<DecisionResolveResult>(val, |resolved| News::DecisionResolved {
-                    decision_id: decision_id.clone(),
-                    resolved,
-                })
-            }
-            Self::SteerSession { run_id, .. } => News::SessionSteered(run_id.clone()),
-            Self::InterruptSession { run_id, .. } => News::SessionInterrupted(run_id.clone()),
             Self::GetDaemonStatus => decode_or_err::<DaemonStatusView>(val, News::DaemonStatus),
             Self::GetProviderStatus => {
                 decode_or_err::<Vec<ProviderStatusView>>(val, News::ProvidersLoaded)
@@ -1073,64 +881,30 @@ pub enum News {
         screen: NewRunId,
         run: RunView,
     },
-    RunLoaded(RunView),
+    /// The daemon answered a call of the window of `run_id`, or refused it.
+    RunAnswered {
+        run_id: RunId,
+        call: RunCall,
+        answer: Result<Value, ProtocolError>,
+    },
     RunUpdated(RunView),
     /// A grant recorded, with the engine's sentence for what it raised.
     RunGranted(RunGrantResult),
     RunDeleted(RunId),
     PruneCompleted(RunPruneResult),
-    RunVerified(yunta_protocol::views::VerifyReport),
-    RunReceiptLoaded {
-        run_id: RunId,
-        receipt: Receipt,
-    },
-    RunEventsLoaded {
-        run_id: RunId,
-        events: Vec<Event>,
-    },
-    DecisionLoaded {
-        decision: DecisionView,
-        revision: Option<u64>,
-    },
-    NoteSaved {
-        decision: DecisionView,
-        revision: Option<u64>,
-        submission_id: u64,
-    },
     EditorSaveFailed {
         label: String,
         scope: Option<SettingsScope>,
         error: ProtocolError,
     },
-    /// The engine recorded the answer to `decision_id`: the run after it, and what it applied.
-    DecisionResolved {
-        decision_id: DecisionId,
-        resolved: DecisionResolveResult,
-    },
-    /// The engine refused a resolution of `decision_id` of `run_id`; the decision stays open.
-    DecisionResolveFailed {
-        run_id: RunId,
-        decision_id: DecisionId,
-        error: ProtocolError,
-    },
-    /// A read of `decision_id` failed; what it was asked for is not answered.
-    DecisionReadFailed {
-        decision_id: DecisionId,
-        error: ProtocolError,
-    },
-    DecisionPlaceMarked,
     DecisionRequested {
         run_id: RunId,
         revision: u64,
         decisions: Vec<DecisionSummaryView>,
     },
     VoiceReceived(VoiceMessage),
-    /// The live session of the run took the steering message.
-    SessionSteered(RunId),
-    /// The live session of the run took the interrupt.
-    SessionInterrupted(RunId),
-    /// The engine refused a command a person gave about the run (stop, resume, grant, close,
-    /// sync, delete, steer, interrupt).
+    /// The engine refused a command a person gave about a listed run (stop, resume, grant, close,
+    /// sync, delete).
     RunRefused {
         run_id: RunId,
         error: ProtocolError,
@@ -1826,11 +1600,11 @@ mod tests {
         asked.expect("New run asks as it opens")
     }
 
+    /// The calls of a run's window need its model to make them: the driver of its script checks
+    /// each one it sends.
     #[test]
     fn every_tui_effect_maps_to_a_non_internal_protocol_method() {
         let run_id = RunId::example();
-        let dec_id = DecisionId::example();
-        let opt_id = OptionId::parse("approve").expect("valid option");
         let all_effects = vec![
             Effect::ListRuns { all: false },
             Effect::ListProjectRuns {
@@ -1842,18 +1616,6 @@ mod tests {
             Effect::GetWorkflow { name: "w".into() },
             Effect::GetWorkflowGraph {
                 workflow: "w".into(),
-                run_id: run_id.clone(),
-            },
-            Effect::GetRun {
-                run_id: run_id.clone(),
-            },
-            Effect::VerifyRun {
-                run_id: RunId::example(),
-            },
-            Effect::GetRunReceipt {
-                run_id: run_id.clone(),
-            },
-            Effect::GetRunEvents {
                 run_id: run_id.clone(),
             },
             opening_question(),
@@ -1879,7 +1641,6 @@ mod tests {
             },
             Effect::ResumeRun {
                 run_id: run_id.clone(),
-                runner: None,
             },
             Effect::GrantRun {
                 run_id: run_id.clone(),
@@ -1899,35 +1660,6 @@ mod tests {
             },
             Effect::SyncRun {
                 run_id: run_id.clone(),
-            },
-            Effect::GetDecision {
-                run_id: run_id.clone(),
-                decision_id: dec_id.clone(),
-            },
-            Effect::AddNote {
-                run_id: run_id.clone(),
-                decision_id: dec_id.clone(),
-                part: Part::Plan,
-                passage: None,
-                text: "note".into(),
-                submission_id: 1,
-            },
-            Effect::ResolveDecision {
-                run_id: run_id.clone(),
-                decision_id: dec_id,
-                option: opt_id,
-                text: None,
-                answers: None,
-                expected_revision: Some(1),
-            },
-            Effect::SteerSession {
-                run_id: run_id.clone(),
-                text: "steer".into(),
-                session_id: yunta_domain::id::SessionId::example(),
-            },
-            Effect::InterruptSession {
-                run_id,
-                session_id: yunta_domain::id::SessionId::example(),
             },
             Effect::GetDaemonStatus,
             Effect::GetProviderStatus,
@@ -1986,11 +1718,6 @@ mod tests {
                 proposal_id: "p1".into(),
             },
             Effect::ListPacks { global: false },
-            Effect::MarkDecisionOpened {
-                run_id: RunId::example(),
-                decision_id: DecisionId::example(),
-                place: "overview".into(),
-            },
         ];
 
         for effect in &all_effects {

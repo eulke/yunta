@@ -1,0 +1,24 @@
+ yunta / Runs / ECB43W                            Connected
+ Cap webhook retry backoff at 30 seconds and cover the att…
+ Needs you  Nothing is written until you answer
+ ✓ plan ── ✓ spec ── ◆ approve-plan ── implement ──
+──────────────────────────────────────────── 6 more above ──
+ Plan 3 tasks · 2 choices
+ Every wait goes through one capped function, and attempt
+ 64 stops overflowing.
+ 1  Cap the delay at 30 seconds
+    src/retry.rs · with a proof
+ 2  Stop attempt 64 from overflowing
+    src/attempt.rs · with a proof
+ 3  State the cap in the webhook guide
+    docs/webhooks.md · with a proof
+
+ 7 more below · G goes to the end
+┌──────────────────────────────────────────────────────────┐
+│ ◆ Approve the plan and its proofs before anyone writes   │
+│   code?                                                  │
+│   3 tasks, and 2 choices it made for you.                │
+│ What should change in the plan?                          │
+│ 2 [Ask for changes → plan]  1 [Approve plan → implement] │
+└──────────────────────────────────────────────────────────┘
+  1 2 Answer  m Write  Tab Next  Esc Back  ? Keys

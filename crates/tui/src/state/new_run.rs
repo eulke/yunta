@@ -15,9 +15,7 @@
 use std::collections::BTreeMap;
 
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers};
-use yunta_domain::event::RunStatus;
 use yunta_domain::id::RunId;
-use yunta_domain::outline::RouteStopMark;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::{
@@ -30,7 +28,7 @@ use yunta_render::new_run::{
     Said, Target, WayOut, CHOSEN_BY_STEP, DECIDE_EARLY, INCLUDE_UNCOMMITTED,
 };
 
-use super::{InitPreview, RunWords, ScreenId, TuiApp, UpdateOutcome};
+use super::{InitPreview, ScreenId, StartsAt, TuiApp, UpdateOutcome};
 use crate::intent::{Effect, NewRunId, SettingsScope, TextEditBuffer};
 
 /// The widest the screen gets: past this a person loses the line they are reading.
@@ -189,6 +187,9 @@ pub(crate) struct NewRunScreen {
     pub(crate) editor: TextEditBuffer,
     pub(crate) picker: Option<Picker>,
     pub(crate) details: bool,
+    /// The words the person brought from the window of the run it follows. Coming back with the
+    /// same ones leaves what they wrote here since.
+    brought: String,
 }
 
 /// The list open over the screen.
@@ -316,6 +317,7 @@ impl NewRunScreen {
             editor: TextEditBuffer::new(),
             picker: None,
             details: false,
+            brought: String::new(),
         };
         screen.stand(screen.home());
         screen
@@ -963,12 +965,9 @@ impl TuiApp {
         self.show_new_run(NewRunId::Project(self.new_runs.chosen.clone()))
     }
 
-    /// Opens the correction of the stopped `run`, as it was left when one is under way.
-    pub(super) fn correct_run(&mut self, run: &RunView) -> UpdateOutcome {
-        if run.status != RunStatus::Stopped {
-            self.notice = Some("Select a stopped run to correct it.".into());
-            return UpdateOutcome::handled(Vec::new());
-        }
+    /// Opens the run that follows `run`, as it was left when one is under way, asking for
+    /// `request` when those are words the person did not bring before.
+    pub(super) fn follow_in_new_run(&mut self, run: &RunView, request: &str) -> UpdateOutcome {
         let id = NewRunId::Correction(run.id.clone());
         if self.new_runs.get(&id).is_none() {
             let target = Target {
@@ -979,7 +978,20 @@ impl TuiApp {
             let screen = NewRunScreen::of(model, run.project.clone());
             self.new_runs.others.insert(id.clone(), screen);
         }
-        self.show_new_run(id)
+        let mut effects = Vec::new();
+        let screen = self.new_runs.get_mut(&id);
+        if let Some(screen) = screen.filter(|screen| screen.brought != request) {
+            screen.brought = request.to_string();
+            let reaction = screen.run.act(Action::Type {
+                field: Field::Text,
+                text: request.to_string(),
+            });
+            screen.load_editor();
+            effects = self.react(&id, reaction);
+        }
+        let mut shown = self.show_new_run(id);
+        effects.append(&mut shown.effects);
+        UpdateOutcome { effects, ..shown }
     }
 
     /// Goes back to New run as it was left, from the place that settles what stopped a start.
@@ -1066,10 +1078,10 @@ impl TuiApp {
     fn leave_new_run(&mut self) -> UpdateOutcome {
         self.pending_workflow_edit = None;
         self.pending_config_edit = None;
-        self.screen = match self.new_runs.current {
-            NewRunId::Correction(_) => ScreenId::RunMap,
-            NewRunId::Project(_) => self.detail_origin,
-        };
+        if let NewRunId::Correction(run) = self.new_runs.current.clone() {
+            return self.open_run(&run, StartsAt::Reading);
+        }
+        self.screen = self.detail_origin;
         UpdateOutcome::handled(Vec::new())
     }
 
@@ -1702,7 +1714,7 @@ impl TuiApp {
         if let (false, NewRunId::Correction(run), Some(notice)) =
             (self.shows_new_run(id), id, notice)
         {
-            self.say_about_run(run, RunWords::said(notice.words()));
+            self.tell_about_run(run, notice.words());
         }
         if let Err(error) = &answer {
             effects.extend(self.learn_of_maintenance(error));
@@ -1721,7 +1733,7 @@ impl TuiApp {
             match id {
                 // Leaving a correction goes back to the run it corrects.
                 NewRunId::Correction(run) => {
-                    self.say_about_run(run, RunWords::Refused(error.clone()));
+                    self.tell_about_run(run, format!("Nothing started. {}", error.fix));
                 }
                 NewRunId::Project(_) => self.last_error = Some(error.clone()),
             }
@@ -1734,7 +1746,7 @@ impl TuiApp {
     }
 
     /// The daemon says it needs migrations before the terminal heard of its Maintenance Mode.
-    fn learn_of_maintenance(&self, error: &ProtocolError) -> Vec<Effect> {
+    pub(super) fn learn_of_maintenance(&self, error: &ProtocolError) -> Vec<Effect> {
         if error.rule.as_deref() == Some("migration_required") && !self.is_in_maintenance() {
             vec![Effect::GetDaemonStatus, Effect::LoadMigrationPlan]
         } else {
@@ -1759,41 +1771,11 @@ impl TuiApp {
         }
         self.upsert_run(run.clone());
         self.list_opened_runs();
-        if stayed {
-            self.open_started_run(run)
-        } else {
-            Vec::new()
-        }
-    }
-
-    /// Opens the run where the person goes on: talking to its first agent, or on the decision it
-    /// waits for when that comes before any agent works.
-    fn open_started_run(&mut self, run: &RunView) -> Vec<Effect> {
-        let origin = self.detail_origin;
-        self.selected_run_id = Some(run.id.clone());
-        let mut effects = self.open_run_map(run).effects;
-        self.detail_origin = origin;
-        let agent = run.route.next_agent();
-        let mut before = run.route.stops.iter().take_while(|at| Some(*at) != agent);
-        let asks = before.any(|at| matches!(at.mark, RouteStopMark::Asks | RouteStopMark::Waiting));
-        match agent.filter(|_| !asks) {
-            Some(first) => self.open_first_message(&run.id, first),
-            None => {
-                self.awaited_decision = Some(run.id.clone());
-                effects.extend(self.open_awaited_decision(run));
-            }
-        }
-        effects
-    }
-
-    /// Opens the decision the person waits for on the map of `run`, once it is there.
-    pub(super) fn open_awaited_decision(&mut self, run: &RunView) -> Vec<Effect> {
-        let waits = run.decisions.iter().any(|decision| decision.open);
-        if !waits || self.awaited_decision.as_ref() != Some(&run.id) {
+        if !stayed {
             return Vec::new();
         }
-        self.awaited_decision = None;
-        self.open_decision_for_run(run).effects
+        self.selected_run_id = Some(run.id.clone());
+        self.open_run(&run.id, StartsAt::Writing).effects
     }
 
     // The project config a person can start from the screen.

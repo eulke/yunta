@@ -1,0 +1,24 @@
+ yunta / Runs / ECB43W                            Connected
+ Cap webhook retry backoff at 30 seconds and cover the att…
+ Running  Nothing for you until ship  r Record  a Side chat
+ ✓ plan ── ✓ spec ── ✓ approve-plan ── ● implement ──
+─────────────────────────────────────────── 30 more above ──
+    It keeps waiting 30 seconds                           ▾
+
+    How it works · 1 risk · 1 left out
+
+ ● overflow builder · opus                            5 s ▴
+   A shift by 64 has no result in 64 bits. checked_shl says
+   so, and the largest number stands in for it.
+   · Running sh tests/attempt_64_stays_bounded…  active now
+
+ ● docs builder · opus                                5 s ▴
+   The guide promises a wait that doubles for ever. I am
+   naming the limit.
+   · Running sh tests/guide_names_the_cap.sh     active now
+
+┌──────────────────────────────────────────────────────────┐
+│ Message builder…                                         │
+│ To docs · builder ▾            [Interrupt turn…]  [Send] │
+└──────────────────────────────────────────────────────────┘
+  m Message  Tab Next  a Side chat  Esc Back  ? Keys

@@ -24,6 +24,10 @@ use crate::views::{
 /// At 80 cells both a two-line case and a complete run identifier fit side by side.
 const SIDE_SPLIT_MIN_COLS: u16 = 80;
 
+/// The cells of a decision's id where there is no room for all of it: its last ones tell the
+/// decisions of a run apart.
+const SHORT_DECISION_CELLS: usize = 6;
+
 pub(crate) fn render_inbox(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
     if app.practice_prompt {
         render_practice(frame, area, app, theme);
@@ -412,6 +416,12 @@ Ask a project operator to start a run."
     frame.render_widget(Paragraph::new(keys).style(theme.subtle()), footer);
 }
 
+fn short_decision_id(id: &yunta_domain::id::DecisionId) -> &str {
+    let raw = id.as_str();
+    raw.get(raw.len().saturating_sub(SHORT_DECISION_CELLS)..)
+        .unwrap_or(raw)
+}
+
 fn row_actions(row: &Row<'_>, app: &TuiApp, inbox: bool) -> Vec<(&'static str, &'static str)> {
     let run = row.run;
     let mut actions = if inbox && row.decision.is_some() {
@@ -425,13 +435,11 @@ fn row_actions(row: &Row<'_>, app: &TuiApp, inbox: bool) -> Vec<(&'static str, &
         } else {
             "Review decision"
         };
-        vec![("Enter", action), ("m", "Map")]
+        vec![("Enter", action)]
     } else if inbox && row.section == Section::Receipt {
         vec![("Enter", "Receipt"), ("v", "Verify")]
-    } else if inbox && row.has_session() {
-        vec![("Enter", "Session"), ("m", "Map")]
     } else {
-        let mut actions = vec![("Enter", "Run map")];
+        let mut actions = vec![("Enter", "Open")];
         if row.decision.is_some() {
             actions.push(("d", "Review"));
         } else if run.status == RunStatus::Stopped && app.can(Method::RunResume) {
@@ -652,7 +660,7 @@ fn render_inspector(
             add("Complete", step.path.to_string(), Tone::Success);
         }
         let decision = if w < 10 + d.id.as_str().len() {
-            super::plan_review::short_decision_id(&d.id)
+            short_decision_id(&d.id)
         } else {
             d.id.as_str()
         };

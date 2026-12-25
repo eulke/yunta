@@ -1,0 +1,34 @@
+ yunta / Runs / ECB43W                                                                              Connected
+      Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
+      Delivered  Pull request #1 is open                                           r Record  a Side chat
+      ✓ plan ── ✓ spec ── ✓ approve-plan ── ✓ implement ── ✓ review ── ✓ tests ── ✓ ship ── ✓ pr
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+      Record 4 of 5                                                                            Esc Close
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+     ▸The run's own record, in order. The thread is drawn from it. Side chat questions never enter it.
+
+      Events  Receipt  Usage  [Steps]  Details
+
+      Reading the map of the workflow…
+
+      plan
+      finished · 2 visits
+      Visit 1 at event 91 · Visit 2 at event 95
+      spec
+      finished · 2 visits
+      Visit 1 at event 92 · Visit 2 at event 96
+      approve-plan
+      finished · 2 visits
+      Decided: adjust
+      Decided: approve
+      implement
+      finished
+      review
+      finished
+      Visit 1 at event 99 · Visit 1 at event 100
+      tests
+      Optional · checked at delivery
+      ship
+      finished
+      12 more below
+  ↑↓ Move  ] → Next  Esc Close  ? Keys

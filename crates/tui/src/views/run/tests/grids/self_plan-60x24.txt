@@ -1,0 +1,24 @@
+ yunta / Runs / 1BWWW0                            Connected
+ Say in the guide when the wait stops growing
+ Running  Nothing for you unless something fails
+ ● fix
+──────────────────────────────────────────── 4 more above ──
+   check that looks for it.
+   · Running grep -n '30 seconds' docs/web…  active 3 s ago
+
+ Building the plan 0 of 1 done
+ The guide names the longest wait.
+ ●  State the cap in the webhook guide       builder · opus
+    docs/webhooks.md · with a proof
+
+ Choices made for you
+    Where does it say it?
+    In the sentence that explains the retries             ▾
+
+    How it works
+
+┌──────────────────────────────────────────────────────────┐
+│ Message builder…                                         │
+│ To fix · builder               [Interrupt turn…]  [Send] │
+└──────────────────────────────────────────────────────────┘
+  m Message  Tab Next  a Side chat  Esc Back  ? Keys

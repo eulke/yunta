@@ -10,6 +10,8 @@ use ratatui::Frame;
 use surco_tokens::Tone;
 
 use crate::geometry::{pad_to_width, truncate_to_width};
+use crate::state::run::keys::Key;
+use crate::state::run::RunScreen;
 use crate::state::{ScreenId, TuiApp};
 use crate::theme::TuiTheme;
 use crate::views::runs::compute_cursor_span;
@@ -23,8 +25,9 @@ const PALETTE_MAX_HEIGHT: u16 = 16;
 /// Maximum width in cells for the centered contextual `?` keymap overlay.
 const HELP_MAX_WIDTH: u16 = 68;
 
-/// Maximum height in rows for the centered contextual `?` keymap overlay.
-const HELP_MAX_HEIGHT: u16 = 18;
+/// The rows of the `?` keymap overlay on a terminal too short for its list: its frame and enough
+/// of the list to see that it scrolls.
+const HELP_MIN_HEIGHT: u16 = 8;
 
 /// Renders the `:` / `Ctrl+K` `nucleo-matcher` fuzzy command palette centered inside `area`.
 pub(crate) fn render_command_palette(
@@ -107,11 +110,16 @@ pub(crate) fn render_command_palette(
 
 /// Returns the maximum valid scroll offset for the contextual `?` keymap overlay.
 #[must_use]
-pub(crate) fn keymap_max_scroll(screen: ScreenId, viewport_rows: u16) -> usize {
-    let entries = contextual_keymap_entries(screen);
-    let modal_h = HELP_MAX_HEIGHT.min(viewport_rows.saturating_sub(2)).max(8);
-    let inner_h = usize::from(modal_h.saturating_sub(2)).max(1);
-    entries.len().saturating_sub(inner_h)
+pub(crate) fn keymap_max_scroll(app: &TuiApp, viewport_rows: u16) -> usize {
+    let entries = keymap_entries(app).len();
+    let inner_h = usize::from(keymap_height(entries, viewport_rows).saturating_sub(2)).max(1);
+    entries.saturating_sub(inner_h)
+}
+
+/// As tall as the list, where the terminal has the rows.
+fn keymap_height(entries: usize, rows: u16) -> u16 {
+    let whole = u16::try_from(entries.saturating_add(2)).unwrap_or(u16::MAX);
+    whole.min(rows.saturating_sub(2)).max(HELP_MIN_HEIGHT)
 }
 
 /// Renders the contextual `?` keymap cheat-sheet overlay centered inside `area`.
@@ -121,16 +129,16 @@ pub(crate) fn render_keymap_overlay(
     app: &mut TuiApp,
     theme: &TuiTheme,
 ) {
-    let entries = contextual_keymap_entries(app.screen);
+    let entries = keymap_entries(app);
     let modal_w = HELP_MAX_WIDTH.min(area.width.saturating_sub(2)).max(28);
-    let modal_h = HELP_MAX_HEIGHT.min(area.height.saturating_sub(2)).max(8);
+    let modal_h = keymap_height(entries.len(), area.height);
     let x = area.x + (area.width.saturating_sub(modal_w)) / 2;
     let y = area.y + (area.height.saturating_sub(modal_h)) / 2;
     let rect = Rect::new(x, y, modal_w, modal_h);
 
     frame.render_widget(Clear, rect);
     let title = format!(" Keymap {} {} ", theme.sep(), screen_label(app.screen));
-    let block = Block::default()
+    let mut block = Block::default()
         .title(title)
         .borders(Borders::ALL)
         .border_set(theme.border_set())
@@ -143,11 +151,17 @@ pub(crate) fn render_keymap_overlay(
     let max_scroll = entries.len().saturating_sub(h);
     let offset = app.help_scroll.min(max_scroll);
     app.help_scroll = offset;
+    let below = max_scroll - offset;
+    if below > 0 {
+        let more = Line::from(format!(" {below} more below ")).right_aligned();
+        block = block.title_bottom(more);
+    }
     let lines: Vec<Line<'static>> = entries
         .into_iter()
         .skip(offset)
         .take(h)
         .map(|(keys, desc)| {
+            let (keys, desc) = (theme.words(&keys), theme.words(&desc));
             if keys.is_empty() {
                 Line::from(Span::styled(
                     truncate_to_width(&desc, w, theme.ellipsis()),
@@ -170,9 +184,7 @@ fn screen_label(screen: ScreenId) -> &'static str {
         ScreenId::Inbox => "Inbox",
         ScreenId::Runs => "Runs",
         ScreenId::NewRun => "New run",
-        ScreenId::RunMap => "Run Map",
-        ScreenId::LiveSession => "Live Voice",
-        ScreenId::PlanReview => "Plan Review",
+        ScreenId::Run => "Run",
         ScreenId::Health => "Health",
         ScreenId::Knowledge => "Knowledge",
         ScreenId::Packs => "Packs",
@@ -184,7 +196,21 @@ fn screen_label(screen: ScreenId) -> &'static str {
     }
 }
 
-fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static, str>)> {
+/// Each key and what it does. The window of a run has its own table, which is the one that
+/// dispatches its keys, so its list says nothing else.
+fn keymap_entries(app: &TuiApp) -> Vec<(Cow<'static, str>, Cow<'static, str>)> {
+    if app.screen != ScreenId::Run {
+        let rows = contextual_keymap_entries(app.screen).into_iter();
+        return rows
+            .map(|(keys, does)| (keys.into(), does.into()))
+            .collect();
+    }
+    let keys = app.run_screens.shown().map(RunScreen::keys);
+    let listed = keys.into_iter().flatten().filter(Key::in_list);
+    listed.map(|key| (key.keys, key.word)).collect()
+}
+
+fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, &'static str)> {
     let mut rows: Vec<(&'static str, &'static str)> = vec![
         ("", "Global"),
         (": / Ctrl+K", "Open fuzzy command palette"),
@@ -205,8 +231,7 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static
         ScreenId::Inbox => {
             rows.extend([
                 ("/", "Filter by project, run, decision, or step"),
-                ("Enter / d", "Inspect the selected case"),
-                ("m / l", "Open the run map / live session"),
+                ("Enter / d", "Open the run at the selected case"),
                 ("x / u", "Stop / Resume the highlighted run"),
                 ("g", "Preview a local practice run when available"),
                 ("Esc", "Undo an edit or clear an applied filter"),
@@ -218,43 +243,15 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static
             rows.extend([
                 ("/", "Live fuzzy filter runs"),
                 ("a", "Toggle Active / All runs"),
-                ("Enter", "Open selected run map"),
-                ("d", "Open Plan Review on waiting run"),
+                ("Enter", "Open the selected run"),
+                ("d", "Open it at the decision that waits"),
                 ("s", "New run"),
                 ("x / u / y", "Stop / Resume / Sync run"),
                 ("c / D", "Close / Delete run (2-step confirm)"),
-                ("Space / .", "Contextual command chord (m/v/p/g/P)"),
+                ("Space / .", "Contextual command chord (g/P)"),
             ]);
         }
-        ScreenId::RunMap | ScreenId::LiveSession => {
-            rows.extend([
-                ("Tab", "Cycle DAG / Voice / Receipt / Events"),
-                ("d", "Open Plan Review on waiting decision"),
-                ("v / m / !", "Live voice / Steer session / Interrupt"),
-                ("e", "Edit workflow YAML in $EDITOR"),
-                ("o / u", "Cycle runner / Resume"),
-                ("y / x / c / D", "Sync / Stop / Close / Delete run"),
-                ("C", "Start a correction for a stopped run"),
-                ("v on Receipt", "Verify the run receipt"),
-                ("q / Esc", "Return to the list"),
-            ]);
-        }
-        ScreenId::PlanReview => {
-            rows.extend([
-                ("[ / ] / Tab", "Previous / Next review place"),
-                ("b / f", "Jump to The Change / Findings"),
-                ("p / w", "Switch changes and proof / Next file"),
-                ("Q", "Jump to questions"),
-                ("a / x", "Arm approve or accept / adjust when offered"),
-                ("i", "Return to Inbox"),
-                ("h / l / 0", "Pan long code lines left / right / reset"),
-                ("v / n", "Visual passage range / Compose note"),
-                ("Ctrl+E", "Edit the active note in $EDITOR"),
-                ("y / n / 1-9", "Answer questions or arm decision option"),
-                ("d", "Toggle digits between choices and decisions"),
-                ("Enter / Esc", "Commit armed CONFIRM / Disarm or back"),
-            ]);
-        }
+        ScreenId::Run => {}
         ScreenId::NewRun => {
             rows.extend([
                 (
@@ -331,8 +328,6 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static
                 ("p", "Probe how the provider would launch; sends no turn"),
                 ("T", "Test it with one turn, which uses tokens"),
                 ("r", "Refresh provider status and model catalogs"),
-                ("C", "Start a correction for a stopped run"),
-                ("v on Receipt", "Verify the run receipt"),
                 ("q / Esc", "Return to the list"),
             ]);
         }
@@ -341,26 +336,9 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, Cow<'static
                 ("j / k", "Select entry"),
                 ("M", "Open Migrations view"),
                 ("r", "Refresh from daemon"),
-                ("C", "Start a correction for a stopped run"),
-                ("v on Receipt", "Verify the run receipt"),
                 ("q / Esc", "Return to the list"),
             ]);
         }
-    }
-    let mut rows: Vec<(&'static str, Cow<'static, str>)> = rows
-        .into_iter()
-        .map(|(keys, desc)| (keys, Cow::Borrowed(desc)))
-        .collect();
-    // `g` grants on the run map; on the live session it jumps to the top of the stream.
-    if screen == ScreenId::RunMap {
-        let after_resume = rows
-            .iter()
-            .position(|(keys, _)| *keys == "o / u")
-            .map_or(rows.len(), |at| at + 1);
-        rows.insert(
-            after_resume,
-            ("g", Cow::Owned(crate::state::quick_grant_hint())),
-        );
     }
     rows
 }

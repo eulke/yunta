@@ -1,0 +1,34 @@
+ yunta / Runs / ECB43W                                                                              Connected
+      Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
+      Delivered  Pull request #1 is open                                           r Record  a Side chat
+      ✓ plan ── ✓ spec ── ✓ approve-plan ── ✓ implement ── ✓ review ── ✓ tests ── ✓ ship ── ✓ pr
+───────────────────────────────────────────────────────────────────────────────────────────── 38 more above ──
+      thread 'store::keeps_deliveries' panicked at tests/store.rs:18:
+      could not connect to postgres at 127.0.0.1:5432: connection refused (os error 61)
+      test result: FAILED. 213 passed; 1 failed
+
+      ✓ Retry the checks · you chose it
+      ✓ tests · 8 checks passed
+      ✓ Ship pull request · you signed
+      ✓ tests · 8 checks passed
+      ✓ pr Opened pull request #1                                                                  0 s ▾
+
+      Changes 6 files · +17 −3
+      ±  docs/webhooks.md                                                                          +1 −1
+      ±  src/attempt.rs                                                                            +1 −1
+      ±  src/retry.rs                                                                              +6 −1
+      ±  tests/attempt_64_stays_bounded.sh                                                         +3 −0
+      ±  tests/caps_at_thirty_seconds.sh                                                           +3 −0
+      ±  tests/guide_names_the_cap.sh                                                              +3 −0
+
+      Delivered pull request #1                                                                  Receipt
+      Pull request  #1 · https://example.invalid/org/repo/pull/1
+      Commit        60d4c8b
+      Checks        8 passed on this commit
+      Took          6 m 12 s, 4 decisions by you
+
+     ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
+     │ What should change next?                                                                         │
+     │ From this run's branch                                                         [Start follow-up] │
+     └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+  m Write  Tab Next  a Side chat  r Record  Esc Back  ? Keys

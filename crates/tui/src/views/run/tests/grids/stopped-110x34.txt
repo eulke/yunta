@@ -1,0 +1,34 @@
+ yunta / Runs / H0XNN0                                                                              Connected
+      Say in the guide when the wait stops growing
+      Stopped  It goes on when you resume it                                       r Record  a Side chat
+      ‖ change
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+      › Say in the guide when the wait stops growing
+
+      ‖ change builder · opus                                                                          ▾
+      · You stopped the run
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+     ┌ ‖ This run is stopped. ──────────────────────────────────────────────────────────────────────────┐
+     │ What should change?                                                                              │
+     │ From a fresh base                                       [Start over]  [Change runner…]  [Resume] │
+     └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+  m Write  Tab Next  a Side chat  r Record  Esc Back  ? Keys

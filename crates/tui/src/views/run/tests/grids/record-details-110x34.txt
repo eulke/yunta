@@ -1,0 +1,34 @@
+ yunta / Runs / ECB43W                                                                              Connected
+      Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
+      Delivered  Pull request #1 is open                                           r Record  a Side chat
+      ✓ plan ── ✓ spec ── ✓ approve-plan ── ✓ implement ── ✓ review ── ✓ tests ── ✓ ship ── ✓ pr
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+      Record 5 of 5                                                                            Esc Close
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+     ▸The run's own record, in order. The thread is drawn from it. Side chat questions never enter it.
+
+      Events  Receipt  Usage  Steps  [Details]
+
+      Project          payments-api
+      Repository       sha256:e5c7990e38adf52e1f932c333f130278326106a58f4bb0b88c698d80d0c9aa87
+      Workflow         webhooks
+      Branch           00000020
+      Base             e600c0cb4a6ef7d2b2a43e69159ced5b64118839
+      Commit           60d4c8be6577327bf7d8ce5b05266abda2804edd
+      Run              01KZDTMM80HZSMF1BSKSECB43W
+      Revision         109
+      Control          You can control this run
+      Decisions        An approver of the project signs them
+      Reads            The repository (private home)
+      Writes           Chosen as it runs
+
+      Copy run id
+
+      Protected paths
+      · .git
+      · .yunta
+      · AGENTS.md
+      · CLAUDE.md
+
+      13 more below
+  ↑↓ Move  Esc Close  ? Keys

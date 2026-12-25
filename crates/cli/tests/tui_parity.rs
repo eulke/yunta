@@ -1,20 +1,17 @@
-//! End-to-end CLI vs TUI (`TuiApp` + `yunta-tui`) `Parity` test over real
-//! `LocalDaemon` Unix domain sockets.
-//!
-//! Drives the exact same workflow lifecycle through `yunta` CLI commands
-//! (`Surface::Cli`) and through `TuiApp` keyboard inputs (`Surface::Tui`)
-//! over `LocalDaemon`, asserting identical event logs except `actor.via` and
-//! verifying that `RunMap` node states match `yunta status --json` at start,
-//! open decision, and completion.
+//! One lifecycle by the commands of the CLI and by the keys of the terminal, each over a real
+//! daemon: the two leave the same log but for the surface each act came by.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+#[cfg(unix)]
+mod at_a_terminal;
 
 #[cfg(unix)]
 mod unix_tui_parity {
     use std::sync::Arc;
 
     use serde_json::Value;
-    use surco_tty::{KeyCode, KeyEvent};
+    use surco_tty::KeyCode;
     use tempfile::TempDir;
     use yunta::commands::run_cli_with_transport;
     use yunta::SocketRpcTransport;
@@ -22,11 +19,12 @@ mod unix_tui_parity {
     use yunta_domain::id::Timestamp;
     use yunta_engine::engine::{Clock, Engine};
     use yunta_forge::port::{InMemoryForge, PullRequestState};
-    use yunta_protocol::views::{ExpectedRevision, RunView, WorkflowPlace};
+    use yunta_protocol::views::{ExpectedRevision, WorkflowPlace};
     use yunta_server::dispatch::Dispatcher;
     use yunta_server::socket::LocalDaemon;
-    use yunta_tui::views::render_app_to_text;
-    use yunta_tui::{execute_effect, Effect, ScreenId, TuiApp, TuiTheme};
+    use yunta_tui::InitialView;
+
+    use crate::at_a_terminal::Person;
 
     fn fixed_clock() -> Clock {
         Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
@@ -139,52 +137,6 @@ nodes:
         items.iter().map(|s| (*s).to_string()).collect()
     }
 
-    async fn pump_effects(app: &mut TuiApp, tx: &SocketRpcTransport, mut effects: Vec<Effect>) {
-        while !effects.is_empty() {
-            let batch = std::mem::take(&mut effects);
-            for eff in batch {
-                let news = execute_effect(tx, eff).await;
-                let follow = app.apply_news(news);
-                effects.extend(follow);
-            }
-        }
-    }
-
-    async fn send_key(app: &mut TuiApp, tx: &SocketRpcTransport, code: KeyCode) {
-        let step = app.handle_key(KeyEvent::plain(code), false);
-        assert!(step.handled, "key {code:?} was ignored on {:?}", app.screen);
-        pump_effects(app, tx, step.effects).await;
-    }
-
-    fn render_screen_text(app: &mut TuiApp) -> String {
-        render_app_to_text(app, 120, 35, &TuiTheme::plain_unicode())
-    }
-
-    /// Reads the TUI's open run again, as a live TUI does on each push, until `settled` holds of
-    /// it. The TUI's start, like a decision's answer, answers before the daemon drives the run on.
-    async fn refresh_run_until(
-        app: &mut TuiApp,
-        tx: &SocketRpcTransport,
-        what: &str,
-        settled: impl Fn(&RunView) -> bool,
-    ) {
-        let run_id = app.active_run.as_ref().expect("an open run").id.clone();
-        let refreshed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while app.active_run.as_ref().is_none_or(|run| !settled(run)) {
-                pump_effects(
-                    app,
-                    tx,
-                    vec![Effect::GetRun {
-                        run_id: run_id.clone(),
-                    }],
-                )
-                .await;
-            }
-        })
-        .await;
-        assert!(refreshed.is_ok(), "timed out waiting for {what}");
-    }
-
     #[tokio::test]
     async fn cli_and_tui_produce_identical_event_logs_except_actor_via() {
         let tmp = TempDir::new().unwrap();
@@ -239,111 +191,36 @@ nodes:
             run_cli_with_transport(&argv(&["--json", "sync", &cli_run_id]), &cli_tx).await;
         assert_eq!(cli_sync.exit_code, 0);
 
-        // 2. Drive the exact same script via `TuiApp` keyboard inputs (`Surface::Tui`).
-        let tui_tx =
-            SocketRpcTransport::new(tui_daemon.socket_path().to_path_buf(), Surface::Tui, false);
-        let mut app = TuiApp::new();
-        let boot = app.bootstrap();
-        pump_effects(&mut app, &tui_tx, boot).await;
+        // 2. Drive the exact same script by keys (`Surface::Tui`).
+        let mut person = Person::opens(tui_daemon.socket_path(), InitialView::Inbox);
 
-        // Open New run (`s`), read where the run stops for a person, and start it with a note for
-        // its agents, which the workflow offers and does not ask for: right before the workflow,
-        // which has the focus.
-        send_key(&mut app, &tui_tx, KeyCode::Char('s')).await;
-        assert_eq!(app.screen, ScreenId::NewRun);
-        let offered = render_screen_text(&mut app);
-        assert!(offered.contains("+ Add a note for the agents"), "{offered}");
-        assert!(offered.contains("plan ── ◆ approve"), "{offered}");
-        send_key(&mut app, &tui_tx, KeyCode::BackTab).await;
-        send_key(&mut app, &tui_tx, KeyCode::Enter).await;
-        for ch in "Ship parity".chars() {
-            send_key(&mut app, &tui_tx, KeyCode::Char(ch)).await;
-        }
-        send_key(&mut app, &tui_tx, KeyCode::Enter).await;
+        // New run says where the run stops for a person, and offers a note for its agents that the
+        // workflow does not ask for: right before the workflow, which has the focus.
+        person.presses(KeyCode::Char('s'));
+        person
+            .reads(&["plan ── ◆ approve", "+ Add a note for the agents"])
+            .await;
+        person.presses(KeyCode::BackTab);
+        person.presses(KeyCode::Enter);
+        person.types("Ship parity");
+        person.presses(KeyCode::Enter);
 
-        // The run opens on its conversation, ready to write to the agent, and the map is an `Esc`
-        // and a `1` away.
-        assert_eq!(app.screen, ScreenId::RunMap);
-        assert!(render_screen_text(&mut app).contains("To plan · builder"));
-        send_key(&mut app, &tui_tx, KeyCode::Esc).await;
-        send_key(&mut app, &tui_tx, KeyCode::Char('1')).await;
+        // The run opens in its window, and there it asks what the CLI showed.
+        person
+            .reads(&["Ship parity", "Needs you", "Apply requested change"])
+            .await;
+        person.approves_with_a_note("Looks sharp", "Ship it").await;
 
-        // Moment 1: open decision on RunMap matches `yunta status --json`!
-        let tui_run_id = app.active_run.as_ref().unwrap().id.clone();
-        refresh_run_until(&mut app, &tui_tx, "the plan gate to open", |run| {
-            run.decisions.iter().any(|decision| decision.open)
-        })
-        .await;
-        let map_mid = render_screen_text(&mut app);
-        assert!(map_mid.contains("approve"));
-        assert!(map_mid.contains("waiting"));
-
-        // Open Plan Review (`d`), leave note (`n` -> type `"Looks sharp"` -> `Enter`),
-        // then pick option `1` (`go`), type `"Ship it"`, confirm (`Enter`)!
-        send_key(&mut app, &tui_tx, KeyCode::Char('d')).await;
-        assert_eq!(app.screen, ScreenId::PlanReview);
-        send_key(&mut app, &tui_tx, KeyCode::Char('n')).await;
-        for ch in "Looks sharp".chars() {
-            send_key(&mut app, &tui_tx, KeyCode::Char(ch)).await;
-        }
-        send_key(&mut app, &tui_tx, KeyCode::Enter).await;
-        assert!(
-            app.plan_review
-                .as_ref()
-                .unwrap()
-                .decision
-                .notes
-                .iter()
-                .any(|n| n.text == "Looks sharp"),
-            "saved note must appear on hydrated decision"
-        );
-
-        send_key(&mut app, &tui_tx, KeyCode::Char('1')).await;
-        while app
-            .plan_review
-            .as_ref()
-            .and_then(|p| p.confirm.as_ref())
-            .is_some_and(|c| !c.read_all)
-        {
-            send_key(&mut app, &tui_tx, KeyCode::Down).await;
-        }
-        for ch in "Ship it".chars() {
-            send_key(&mut app, &tui_tx, KeyCode::Char(ch)).await;
-        }
-        send_key(&mut app, &tui_tx, KeyCode::Enter).await;
-
-        // The reply acknowledges the decision before the driver opens a PR.
-        refresh_run_until(
-            &mut app,
-            &tui_tx,
-            "delivery after decision acknowledgement",
-            |run| run.pull_request.is_some(),
-        )
-        .await;
-        // Approve PR on forge and sync via TUI effect.
-        let tui_pr_num = app
-            .active_run
-            .as_ref()
-            .unwrap()
-            .pull_request
-            .as_ref()
-            .unwrap()
-            .number;
+        // The answer is taken before the daemon opens the pull request.
+        person.reads(&["Opened pull request #"]).await;
+        let tui_run = tui_engine.list_runs().unwrap().remove(0);
+        let tui_run_id = tui_run.id.clone();
+        let opened = tui_run.pull_request.expect("the run opened a pull request");
         tui_forge
-            .set_state(tui_pr_num, PullRequestState::Approved)
+            .set_state(opened.number, PullRequestState::Approved)
             .unwrap();
-        pump_effects(
-            &mut app,
-            &tui_tx,
-            vec![Effect::SyncRun {
-                run_id: tui_run_id.clone(),
-            }],
-        )
-        .await;
-
-        // Moment 2: finished RunMap matches `status --json`.
-        let map_end = render_screen_text(&mut app);
-        assert!(map_end.contains("finished"));
+        person.presses(KeyCode::Char('y'));
+        person.reads(&["Delivered"]).await;
 
         // 3. Compare event logs event-by-event: identical except `actor.via` (`cli` vs `tui`)!
         let cli_events: Vec<Event> = cli_engine

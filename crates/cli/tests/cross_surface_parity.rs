@@ -17,6 +17,9 @@
 )]
 
 #[cfg(unix)]
+mod at_a_terminal;
+
+#[cfg(unix)]
 mod unix_cross_surface_parity {
     use std::net::SocketAddr;
     use std::os::unix::fs::PermissionsExt;
@@ -24,7 +27,7 @@ mod unix_cross_surface_parity {
     use std::sync::Arc;
 
     use serde_json::{json, Value};
-    use surco_tty::{KeyCode, KeyEvent};
+    use surco_tty::KeyCode;
     use tempfile::TempDir;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpStream;
@@ -32,7 +35,7 @@ mod unix_cross_surface_parity {
     use yunta::SocketRpcTransport;
     use yunta_client::socket::{connect_local_daemon_with_handoff, LocalDaemonConnectOptions};
     use yunta_domain::document::Part;
-    use yunta_domain::event::{Event, EventBody, RunStatus, Surface};
+    use yunta_domain::event::{Event, EventBody, Surface};
     use yunta_domain::id::{DecisionId, OptionId, RunId, Timestamp};
     use yunta_engine::engine::{Clock, Engine};
     use yunta_forge::port::{InMemoryForge, PullRequestState};
@@ -49,8 +52,9 @@ mod unix_cross_surface_parity {
     use yunta_server::http::RemoteServer;
     use yunta_server::socket::LocalDaemon;
     use yunta_testkit::parity::{assert_canonical_event_logs_match, CanonicalizeOptions};
-    use yunta_tui::views::render_app_to_text;
-    use yunta_tui::{execute_effect, Effect, News, ScreenId, TuiApp, TuiTheme};
+    use yunta_tui::InitialView;
+
+    use crate::at_a_terminal::Person;
 
     fn fixed_clock() -> Clock {
         Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
@@ -172,61 +176,15 @@ nodes:
         items.iter().map(|s| (*s).to_string()).collect()
     }
 
-    async fn pump_tui_effects(app: &mut TuiApp, tx: &SocketRpcTransport, mut effects: Vec<Effect>) {
-        while !effects.is_empty() {
-            let batch = std::mem::take(&mut effects);
-            for eff in batch {
-                let news = execute_effect(tx, eff).await;
-                let follow = app.apply_news(news);
-                effects.extend(follow);
-            }
-        }
-    }
-
-    async fn send_tui_key(app: &mut TuiApp, tx: &SocketRpcTransport, code: KeyCode) {
-        let step = app.handle_key(KeyEvent::plain(code), false);
-        assert!(step.handled, "key {code:?} ignored on {:?}", app.screen);
-        pump_tui_effects(app, tx, step.effects).await;
-    }
-
     /// Starts the workflow on New run, which asks for nothing, with `note` for its agents: from
-    /// the workflow back to what offers the note. The run opens ready to write to its agent, and
-    /// `Esc` closes that box.
-    async fn start_tui_run_with_a_note(app: &mut TuiApp, tx: &SocketRpcTransport, note: &str) {
-        send_tui_key(app, tx, KeyCode::BackTab).await;
-        send_tui_key(app, tx, KeyCode::Enter).await;
-        for ch in note.chars() {
-            send_tui_key(app, tx, KeyCode::Char(ch)).await;
-        }
-        send_tui_key(app, tx, KeyCode::Enter).await;
-        assert_eq!(app.screen, ScreenId::RunMap);
-        send_tui_key(app, tx, KeyCode::Esc).await;
-        assert_eq!(app.screen, ScreenId::RunMap);
-    }
-
-    /// Reads the TUI's open run again, as a live TUI does on each push, until `settled` holds of
-    /// it. The TUI's start, like a decision's answer, answers before the daemon drives the run on.
-    async fn refresh_tui_run_until(
-        app: &mut TuiApp,
-        tx: &SocketRpcTransport,
-        what: &str,
-        settled: impl Fn(&RunView) -> bool,
-    ) {
-        let run_id = app.active_run.as_ref().expect("an open run").id.clone();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while app.active_run.as_ref().is_none_or(|run| !settled(run)) {
-                pump_tui_effects(
-                    app,
-                    tx,
-                    vec![Effect::GetRun {
-                        run_id: run_id.clone(),
-                    }],
-                )
-                .await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    /// the workflow back to what offers the note. The run opens in its window.
+    async fn starts_with_a_note(person: &mut Person, note: &str) {
+        person.reads(&["+ Add a note for the agents"]).await;
+        person.presses(KeyCode::BackTab);
+        person.presses(KeyCode::Enter);
+        person.types(note);
+        person.presses(KeyCode::Enter);
+        person.reads(&[note, "Side chat"]).await;
     }
 
     async fn send_http(addr: SocketAddr, raw_req: &str) -> (u16, String, Vec<u8>) {
@@ -549,67 +507,22 @@ nodes:
     }
 
     async fn drive_tui(fix: &DaemonFixture) -> Vec<Event> {
-        let tx =
-            SocketRpcTransport::new(fix.daemon.socket_path().to_path_buf(), Surface::Tui, false);
-        let mut app = TuiApp::new();
-        let boot = app.bootstrap();
-        pump_tui_effects(&mut app, &tx, boot).await;
+        let mut person = Person::opens(fix.daemon.socket_path(), InitialView::Inbox);
+        person.presses(KeyCode::Char('s'));
+        starts_with_a_note(&mut person, "Ship parity").await;
+        person.reads(&["Needs you", "Apply requested change"]).await;
+        person.approves_with_a_note("Looks sharp", "Ship it").await;
 
-        send_tui_key(&mut app, &tx, KeyCode::Char('s')).await;
-        assert_eq!(app.screen, ScreenId::NewRun);
-        start_tui_run_with_a_note(&mut app, &tx, "Ship parity").await;
-        let run_id = app.active_run.as_ref().unwrap().id.clone();
-        refresh_tui_run_until(&mut app, &tx, "the plan gate to open", |run| {
-            run.decisions.iter().any(|decision| decision.open)
-        })
-        .await;
-
-        send_tui_key(&mut app, &tx, KeyCode::Char('d')).await;
-        assert_eq!(app.screen, ScreenId::PlanReview);
-        send_tui_key(&mut app, &tx, KeyCode::Char('n')).await;
-        for ch in "Looks sharp".chars() {
-            send_tui_key(&mut app, &tx, KeyCode::Char(ch)).await;
-        }
-        send_tui_key(&mut app, &tx, KeyCode::Enter).await;
-
-        send_tui_key(&mut app, &tx, KeyCode::Char('1')).await;
-        while app
-            .plan_review
-            .as_ref()
-            .and_then(|p| p.confirm.as_ref())
-            .is_some_and(|c| !c.read_all)
-        {
-            send_tui_key(&mut app, &tx, KeyCode::Down).await;
-        }
-        for ch in "Ship it".chars() {
-            send_tui_key(&mut app, &tx, KeyCode::Char(ch)).await;
-        }
-        send_tui_key(&mut app, &tx, KeyCode::Enter).await;
-
-        // The decision response acknowledges the durable answer. Delivery
-        // follows on the driver, observed through the same refresh as a live TUI.
-        refresh_tui_run_until(
-            &mut app,
-            &tx,
-            "delivery after decision acknowledgement",
-            |run| run.pull_request.is_some(),
-        )
-        .await;
-        let pr_num = app
-            .active_run
-            .as_ref()
-            .unwrap()
-            .pull_request
-            .as_ref()
-            .unwrap()
-            .number;
+        // The decision response acknowledges the durable answer. Delivery follows on the driver.
+        person.reads(&["Opened pull request #"]).await;
+        let run = fix.engine.list_runs().unwrap().remove(0);
+        let opened = run.pull_request.expect("the run opened a pull request");
         fix.forge
-            .set_state(pr_num, PullRequestState::Approved)
+            .set_state(opened.number, PullRequestState::Approved)
             .unwrap();
-        assert_eq!(app.screen, ScreenId::RunMap);
-        send_tui_key(&mut app, &tx, KeyCode::Char('y')).await;
-
-        fix.engine.events_for_run(&run_id).unwrap()
+        person.presses(KeyCode::Char('y'));
+        person.reads(&["Delivered"]).await;
+        fix.engine.events_for_run(&run.id).unwrap()
     }
 
     async fn drive_web(fix: &DaemonFixture) -> Vec<Event> {
@@ -1129,45 +1042,29 @@ nodes:
 
         // 3. TUI: New run says the project is not set up -> its way out + `Enter` init -> start.
         let tui_events = {
-            let tx = SocketRpcTransport::new(
-                tui_fix.daemon.socket_path().to_path_buf(),
-                Surface::Tui,
-                false,
-            );
-            let mut app = TuiApp::new();
-            app.on_focus(true);
-            let _ = app.apply_news(News::ConnectedRole(Some(Role::Admin)));
-            let boot = app.bootstrap();
-            pump_tui_effects(&mut app, &tx, boot).await;
-            send_tui_key(&mut app, &tx, KeyCode::Char('s')).await;
-            assert_eq!(app.screen, ScreenId::NewRun);
             const WAY_OUT: &str = "[ Initialize project config ]";
-            let shown =
-                |app: &mut TuiApp| render_app_to_text(app, 120, 35, &TuiTheme::plain_unicode());
-            let not_set_up = shown(&mut app);
-            assert!(
-                not_set_up.contains("Repository is not initialized")
-                    && not_set_up.contains(WAY_OUT),
-                "{not_set_up}"
-            );
+            let mut person = Person::opens(tui_fix.daemon.socket_path(), InitialView::Inbox);
+            person.presses(KeyCode::Char('s'));
+            person
+                .reads(&["Repository is not initialized", WAY_OUT])
+                .await;
 
-            // The way out is right before the workflow, which has the focus.
-            send_tui_key(&mut app, &tx, KeyCode::BackTab).await;
-            send_tui_key(&mut app, &tx, KeyCode::Enter).await;
-            assert!(app.lifecycle_confirm.is_some());
-            send_tui_key(&mut app, &tx, KeyCode::Enter).await;
-            let set_up = shown(&mut app);
-            assert!(
-                !set_up.contains("not initialized") && !set_up.contains(WAY_OUT),
-                "nothing stops a start once the project is set up:\n{set_up}"
-            );
+            // The way out is right before the workflow, which has the focus. It shows what it
+            // writes, and then writes it.
+            person.presses(KeyCode::BackTab);
+            person.presses(KeyCode::Enter);
+            person.reads(&["Enter confirm"]).await;
+            person.presses(KeyCode::Enter);
+            let set_up = |grid: &str| !grid.contains("not initialized") && !grid.contains(WAY_OUT);
+            person
+                .reads_until("that nothing stops a start", set_up)
+                .await;
 
-            start_tui_run_with_a_note(&mut app, &tx, "Onboard parity").await;
-            let run_id = app.active_run.as_ref().unwrap().id.clone();
-            refresh_tui_run_until(&mut app, &tx, "the run to settle", |run| {
-                run.status != RunStatus::Running
-            })
-            .await;
+            starts_with_a_note(&mut person, "Onboard parity").await;
+            person
+                .reads_until("the run to settle", |grid| !grid.contains("Running"))
+                .await;
+            let run_id = tui_fix.engine.list_runs().unwrap().remove(0).id;
             let events = tui_fix.engine.events_for_run(&run_id).unwrap();
             assert_auto_model_run_artifacts("tui", &tui_fix, &run_id, &events);
             events
