@@ -223,6 +223,10 @@ jobs:
     - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
       with:
         node-version: "24"
+    - name: install bubblewrap for Linux confinement tests
+      run: >-
+        sudo apt-get update && sudo apt-get install -y bubblewrap && (sudo sysctl -w
+        kernel.apparmor_restrict_unprivileged_userns=0 || true)
     - name: test yunta-domain-wasm bindings
       run: cargo test -p yunta-domain-wasm --locked --no-fail-fast
     - name: build domain-wasm and web SPA enforcing gzip budgets

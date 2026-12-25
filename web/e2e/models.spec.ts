@@ -10,6 +10,7 @@ import {
   initGitRepo,
   makeShortTmpDir,
   mintLocalOpenUrl,
+  providerModels,
   startLocalDaemon,
   stopLocalDaemon,
   WEB_DIST,
@@ -51,10 +52,10 @@ interface Yunta {
 }
 
 const test = base.extend<{ yunta: Yunta }>({
-  yunta: async ({ page }, use) => {
+  yunta: async ({ page }, use, testInfo) => {
     const root = makeShortTmpDir("yunta-models-");
-    const [repoDir, homeDir, binDir] = ["repo", "home", "bin"].map((dir) => path.join(root, dir));
-    if (!repoDir || !homeDir || !binDir) throw new Error("no directory for the test");
+    const repoDir = path.join(root, "repo");
+    const homeDir = path.join(root, "home");
     const yunta = path.join(repoDir, ".yunta");
     let daemon: DaemonHandle | null = null;
     const errors: string[] = [];
@@ -73,13 +74,12 @@ const test = base.extend<{ yunta: Yunta }>({
       execFileSync("git", ["commit", "-qm", "Set up Yunta"], { cwd: repoDir });
       await use({
         async start(clis) {
-          plantClis(binDir, homeDir, clis);
           const started = await startLocalDaemon({
             repoDir,
             homeDir,
             sockPath: path.join(root, "s.sock"),
             logPath: path.join(root, "daemon.log"),
-            extraPathDir: binDir,
+            extraPathDir: plantClis(homeDir, clis),
           });
           daemon = started.handle;
           await page.goto(mintLocalOpenUrl(daemon), { waitUntil: "networkidle" });
@@ -90,6 +90,10 @@ const test = base.extend<{ yunta: Yunta }>({
       });
       expect(errors).toEqual([]);
     } finally {
+      if (daemon && testInfo.status !== testInfo.expectedStatus) {
+        // A page without lists looks the same whatever the reason. The daemon has it.
+        await testInfo.attach("models", { body: providerModels(daemon) });
+      }
       await stopLocalDaemon(daemon);
       fs.rmSync(root, { recursive: true, force: true });
     }

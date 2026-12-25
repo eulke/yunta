@@ -83,6 +83,14 @@ pub(crate) struct Job {
     pub(crate) steps: &'static [Step],
 }
 
+/// What a job on Linux needs before a daemon of its tests can start a provider's CLI.
+const INSTALL_BUBBLEWRAP: Step = Step::Shell {
+    name: "install bubblewrap for Linux confinement tests",
+    run: "sudo apt-get update && sudo apt-get install -y bubblewrap && (sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true)",
+    env: &[],
+    portable: false,
+};
+
 /// Single source of truth for all CI jobs (excluding the synthetic `ok` gate).
 pub(crate) const JOBS: &[Job] = &[
     Job {
@@ -194,12 +202,7 @@ pub(crate) const JOBS: &[Job] = &[
         timeout_minutes: 35,
         extra_targets: "",
         steps: &[
-            Step::Shell {
-                name: "install bubblewrap for Linux confinement tests",
-                run: "sudo apt-get update && sudo apt-get install -y bubblewrap && (sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true)",
-                env: &[],
-                portable: false,
-            },
+            INSTALL_BUBBLEWRAP,
             Step::Shell {
                 name: "build yunta helper binary",
                 run: "cargo build --bin yunta --locked",
@@ -310,6 +313,7 @@ pub(crate) const JOBS: &[Job] = &[
                 with: &[("node-version", "24")],
                 local_cmd: None,
             },
+            INSTALL_BUBBLEWRAP,
             Step::Shell {
                 name: "test yunta-domain-wasm bindings",
                 run: "cargo test -p yunta-domain-wasm --locked --no-fail-fast",

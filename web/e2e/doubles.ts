@@ -74,13 +74,19 @@ export interface Clis {
   codexAlone?: boolean;
 }
 
-/** Writes in `dir` a `claude` and a `codex` signed in to an invented account. */
-export function plantClis(dir: string, homeDir: string, { spent, codexAlone }: Clis = {}): void {
+/**
+ * Installs in `homeDir` a `claude` and a `codex` signed in to an invented account, and returns the
+ * directory that holds them. A launch opens that one whole in its box. On Linux the box covers
+ * `/tmp`, so anywhere else there a double would not find the script it reads.
+ */
+export function plantClis(homeDir: string, { spent, codexAlone }: Clis = {}): string {
+  const dir = path.join(homeDir, ".local/bin");
   fs.mkdirSync(dir, { recursive: true });
   // As in `plant`: a page would wait for the first start of each.
   for (const double of DOUBLES) spawnSync(double);
   if (!codexAlone) plantClaude(dir, spent);
   plantCodex(dir, homeDir);
+  return dir;
 }
 
 function plantClaude(dir: string, spent: string | undefined): void {
@@ -129,6 +135,13 @@ exec '${BIN_DIR}/fake-codex' --script '${dir}/codex.json' "$@"`,
         account_id: "fixture",
       },
     }),
+  );
+  // As a person on Linux has to: a session with a home of its own cannot use that login there.
+  const yuntaHome = path.join(homeDir, ".yunta");
+  fs.mkdirSync(yuntaHome, { recursive: true });
+  fs.writeFileSync(
+    path.join(yuntaHome, "config.yaml"),
+    "providers: { codex: { cli: codex, loads: person } }\n",
   );
 }
 
