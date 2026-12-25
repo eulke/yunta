@@ -9,4 +9,4 @@ runners:
   fixer: { provider: claude, model: sonnet, effort: medium }
   builder: { provider: claude, model: opus, effort: high }
   reviewer: { provider: claude, model: sonnet, effort: high }
-  reviewer-alt: { provider: google, model: gemini-pro, effort: high }
+  reviewer-alt: { provider: google, model: gemini-3.1-pro, effort: high }

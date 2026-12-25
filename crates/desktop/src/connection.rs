@@ -10,6 +10,7 @@
 //! - Every pushed notification is tagged with its transport `generation` (`u64`) so
 //!   runtime daemon switches discard stale in-flight RPCs and buffered push frames.
 
+mod models;
 mod new_run;
 mod workspaces_rpc;
 
@@ -29,6 +30,7 @@ use yunta_client::ws::WssClient;
 use yunta_domain::event::{RunStatus, Surface};
 use yunta_domain::id::{DecisionId, OptionId, RunId};
 use yunta_domain::metrics::MetricsSummaryView;
+use yunta_domain::model::ModelPick;
 use yunta_domain::workspaces::WorkspaceListResult;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -46,9 +48,8 @@ use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
     ConfigGetResult, ConfigSourceView, DaemonStatusView, DecisionView, ExpectedRevision,
     MigrationApplyParams, MigrationApplyResult, MigrationPlanParams, MigrationPlanView,
-    PackSummary, Page, ProjectInitView, ProviderModelCatalogView, ProviderStatusView, RunView,
-    RunViewSurface, SubscriptionEvent, WorkflowCheckView, WorkflowPlace, WorkflowSourceView,
-    WorkflowSummaryView,
+    PackSummary, Page, ProjectInitView, ProviderStatusView, RunView, RunViewSurface,
+    SubscriptionEvent, WorkflowCheckView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
 use yunta_render::plan::{applied_lines, option_label};
 
@@ -1956,7 +1957,7 @@ impl DaemonConnection {
                         FactorySection::Providers => {
                             s.maintenance_reason.is_none()
                                 && s.providers.is_empty()
-                                && s.provider_models.is_empty()
+                                && s.provider_models.providers().is_empty()
                         }
                     };
                     missing.then_some(*section)
@@ -1969,33 +1970,26 @@ impl DaemonConnection {
         }
     }
 
-    fn sync_active_session_inner(&self, hydrate_factory: bool, cx: &mut Context<Self>) {
-        if self.store.read(cx).active_daemon.is_preview {
-            return;
+    /// The section the active tab shows, when it shows one.
+    fn shown_section(&self, cx: &Context<Self>) -> Option<FactorySection> {
+        let store = self.store.read(cx);
+        let tab = store.active_session()?.active_tab()?;
+        match tab.kind {
+            TabKind::FactoryView { section } => Some(section),
+            _ => None,
         }
-        let in_maintenance = self.store.read(cx).maintenance_reason.is_some();
-        if in_maintenance {
-            if hydrate_factory {
-                let is_migrations = self
-                    .store
-                    .read(cx)
-                    .active_session()
-                    .and_then(crate::workspace::SessionContinuity::active_tab)
-                    .is_some_and(|t| {
-                        matches!(
-                            t.kind,
-                            TabKind::FactoryView {
-                                section: FactorySection::Migrations
-                            }
-                        )
-                    });
-                if is_migrations {
-                    self.load_migration_plan(cx);
-                }
+    }
+
+    fn sync_active_session_inner(&self, hydrate_factory: bool, cx: &mut Context<Self>) {
+        let shown_section = self.shown_section(cx).filter(|_| hydrate_factory);
+        let store = self.store.read(cx);
+        if store.active_daemon.is_preview || store.maintenance_reason.is_some() {
+            if let Some(section) = shown_section {
+                self.hydrate_factory_section(section, cx);
             }
             return;
         }
-        let (decisions_to_load, missing_workflow, factory_section) = {
+        let (decisions_to_load, missing_workflow) = {
             let s = self.store.read(cx);
             let tab_kind = s
                 .active_session()
@@ -2052,15 +2046,7 @@ impl DaemonConnection {
                 }
                 _ => None,
             };
-            let factory = if hydrate_factory {
-                match tab_kind {
-                    Some(TabKind::FactoryView { section }) => Some(*section),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            (decs, missing_wf, factory)
+            (decs, missing_wf)
         };
         self.watch_shown_runs(cx);
         for (run_id, decision_id) in decisions_to_load {
@@ -2069,7 +2055,7 @@ impl DaemonConnection {
         if let Some(wf_name) = missing_workflow {
             self.load_workflow_source(wf_name, cx);
         }
-        if let Some(section) = factory_section {
+        if let Some(section) = shown_section {
             self.hydrate_factory_section(section, cx);
         }
         if hydrate_factory {
@@ -2675,6 +2661,26 @@ impl DaemonConnection {
 
     /// Invokes a run lifecycle mutation (`run.stop`, `run.resume`, `run.close`, `run.delete`).
     pub fn run_lifecycle_action(&self, method: Method, run_id: RunId, cx: &mut Context<Self>) {
+        self.change_run(method, run_id, None, cx);
+    }
+
+    /// Resumes a stopped run with `model` from the step it stopped at on, or with the one it has.
+    pub(crate) fn resume_run(
+        &self,
+        run_id: RunId,
+        model: Option<ModelPick>,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_run(Method::RunResume, run_id, model, cx);
+    }
+
+    fn change_run(
+        &self,
+        method: Method,
+        run_id: RunId,
+        model: Option<ModelPick>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.allow_run_action(method, &run_id, cx) {
             return;
         }
@@ -2719,6 +2725,7 @@ impl DaemonConnection {
                 run_id,
                 grant_tokens: None,
                 runner_override: None,
+                model,
                 delegated_actor: None,
             }),
             Method::RunDelete => json!(RunDeleteParams {
@@ -2830,6 +2837,7 @@ impl DaemonConnection {
         option: OptionId,
         text: Option<String>,
         answers: BTreeMap<String, Value>,
+        model: Option<ModelPick>,
         expected_revision: Option<u64>,
         cx: &mut Context<Self>,
     ) {
@@ -2904,6 +2912,7 @@ impl DaemonConnection {
                                     option,
                                     text,
                                     answers,
+                                    model,
                                     delegated_actor: None,
                                     expected_revision,
                                 }
@@ -5011,6 +5020,7 @@ impl DaemonConnection {
                     // best-effort: refresh the advisory config migration plan.
                     let _ = entity.update(cx, |conn, cx| {
                         conn.load_migration_plan(cx);
+                        conn.read_project_runners(cx);
                         if conn.store.read(cx).config_target(scope) == saved_project {
                             conn.preview_settings(scope, cx);
                         }
@@ -5024,6 +5034,10 @@ impl DaemonConnection {
     /// Loads the data an on-demand view needs beyond the shared live snapshot.
     pub fn hydrate_factory_section(&self, section: FactorySection, cx: &mut Context<Self>) {
         if self.store.read(cx).active_daemon.is_preview {
+            // The sample has all the rest from the start.
+            if section == FactorySection::Providers {
+                self.read_provider_models(false, cx);
+            }
             return;
         }
         let in_maintenance = self.store.read(cx).maintenance_reason.is_some();
@@ -5774,9 +5788,18 @@ impl DaemonConnection {
         .detach();
     }
 
-    /// Loads configured provider CLI statuses (`provider.status`) and truthful model catalogs
-    /// (`provider.models`).
+    /// Loads what the Providers page shows: what `provider.status` says of each one, and its
+    /// models.
     pub fn load_providers(&self, cx: &mut Context<Self>) {
+        self.read_provider_models(false, cx);
+        self.load_provider_statuses(cx);
+    }
+
+    /// Asks `provider.status`, which says what stops a session of each provider.
+    pub(crate) fn load_provider_statuses(&self, cx: &mut Context<Self>) {
+        if self.store.read(cx).active_daemon.is_preview {
+            return;
+        }
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
@@ -5785,33 +5808,10 @@ impl DaemonConnection {
         cx.spawn(async move |_entity, cx| {
             let res = runtime
                 .spawn(async move {
-                    let status_res = transport
-                        .invoke(Method::ProviderStatus, json!({}))
-                        .await
-                        .and_then(|val| {
-                            serde_json::from_value::<Vec<ProviderStatusView>>(val).map_err(|e| {
-                                ProtocolError::new(
-                                    ErrorCode::Internal,
-                                    Some("decode"),
-                                    e.to_string(),
-                                )
-                            })
-                        });
-                    let models_res = transport
-                        .invoke(Method::ProviderModels, json!({}))
-                        .await
-                        .and_then(|val| {
-                            serde_json::from_value::<Vec<ProviderModelCatalogView>>(val).map_err(
-                                |e| {
-                                    ProtocolError::new(
-                                        ErrorCode::Internal,
-                                        Some("decode"),
-                                        e.to_string(),
-                                    )
-                                },
-                            )
-                        });
-                    (status_res, models_res)
+                    let val = transport.invoke(Method::ProviderStatus, json!({})).await?;
+                    serde_json::from_value::<Vec<ProviderStatusView>>(val).map_err(|e| {
+                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
+                    })
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
@@ -5819,25 +5819,15 @@ impl DaemonConnection {
             }
             cx.update(|cx: &mut App| {
                 store.update(cx, |s, cx| {
-                    if let Ok((status_res, models_res)) = res {
-                        match status_res {
-                            Ok(list) => s.providers = list,
-                            Err(err) => {
-                                s.status_notice = Some(StatusNotice {
-                                    message: err.to_string(),
-                                    is_error: true,
-                                });
-                            }
+                    match res {
+                        Ok(Ok(list)) => s.providers_read(list),
+                        Ok(Err(err)) => {
+                            s.status_notice = Some(StatusNotice {
+                                message: err.to_string(),
+                                is_error: true,
+                            });
                         }
-                        match models_res {
-                            Ok(catalogs) => s.provider_models = catalogs,
-                            Err(err) => {
-                                s.status_notice = Some(StatusNotice {
-                                    message: err.to_string(),
-                                    is_error: true,
-                                });
-                            }
-                        }
+                        Err(_) => {}
                     }
                     cx.notify();
                 });

@@ -100,6 +100,7 @@ export type WorkflowEditOp =
   | { op: "rename_node"; from: string; to: string }
   | { op: "set_key"; node: string | null; key: string; value: string }
   | { op: "remove_key"; node: string | null; key: string }
+  | { op: "set_default_runner"; runner: string | null }
   | { op: "connect"; from: string; to: string }
   | { op: "disconnect"; from: string; to: string }
   | {

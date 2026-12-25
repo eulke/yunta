@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{RunConfig, RunnerConfig};
+use crate::config::{KnownCli, RunConfig, RunnerConfig};
 use crate::document::{
     DocumentKind, FindingLocation, FindingSeverity, PackManifest, PacksLock, Part, Passage,
     Receipt, RejudgmentReceipt, SpecDocument, TasksDocument, TokenTotals,
@@ -20,6 +20,7 @@ use crate::id::{
     OutputName, ProjectId, ProviderId, RunId, RunnerName, Seq, SessionId, SourceId, StepId, TaskId,
     Timestamp, WorkerId, WorkflowName,
 };
+use crate::model::{ExactModel, ModelPick, PickedModel, RunModels};
 
 /// Lifecycle state of a run derived by folding the event log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -551,10 +552,10 @@ impl Failure {
     }
 
     /// Whether a workflow's `on_failure` may take this failure, under its own key or `*`. A
-    /// session the provider account refused, its quota exhausted or its credential refused,
-    /// once every runner of the chain was tried, never takes a route or an automatic retry: the
-    /// cause is the account's, not the step's, and a retry meets the same refusal. Its failure
-    /// decision opens, where a person can apply another runner.
+    /// session the provider account refused, its quota exhausted, or its credential or model
+    /// refused, once every runner of the chain was tried, never takes a route or an automatic
+    /// retry: the cause is the account's, not the step's, and a retry meets the same refusal. Its
+    /// failure decision opens, where a person can pick another model or apply another runner.
     ///
     /// A refused launch does take a route, because a workflow may send it to another node. An
     /// automatic retry of one is bounded by the route's count. When the refusal came before the
@@ -568,6 +569,7 @@ impl Failure {
             Self::Session {
                 cause: SessionFailureCause::QuotaExhausted
                     | SessionFailureCause::RefusedAuthentication
+                    | SessionFailureCause::RefusedModel
             }
         )
     }
@@ -873,6 +875,10 @@ pub enum EventBody {
         /// Per-node (`node_id -> runner`) or default (`*`) runner overrides applied at start.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         runner_overrides: BTreeMap<String, RunnerName>,
+        /// The version each runner's model stood for when the run started, and the models the
+        /// person picked. `config` keeps the rules as they were written.
+        #[serde(default, skip_serializing_if = "RunModels::is_empty")]
+        models: RunModels,
         /// Engine-assigned merge-queue item identifier when spawned as an internal repair child run.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         merge_repair_item_id: Option<String>,
@@ -922,6 +928,17 @@ pub enum EventBody {
     RunnerRebound {
         runner: RunnerName,
         config: RunnerConfig,
+        /// The version `config` stood for. Absent when no list said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<ExactModel>,
+    },
+    /// A person picked a model for the sessions a started run has yet to open. Not a rebind: the
+    /// runner keeps its definition and its fallbacks.
+    ModelPicked {
+        pick: PickedModel,
+        /// What the person asked for, as the request wrote it: `opus`, where `pick` has the
+        /// version it stood for. An answer sent again is the same one when it asks for the same.
+        asked: ModelPick,
     },
     NodeStarted {
         node: NodePath,
@@ -991,9 +1008,18 @@ pub enum EventBody {
         model: String,
         #[serde(default)]
         resume_handle: Option<String>,
-        /// Original model selector declared on the runner (`None` when automatic).
+        /// The model the CLI was asked for (`None` when it chose).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         requested_model: Option<String>,
+        /// What people call the model, when the run fixed its version.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_name: Option<String>,
+        /// The CLI it launched. Absent for an agent Yunta knows nothing about.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cli: Option<KnownCli>,
+        /// The effort the CLI was asked for (`None` when it chose).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
         /// A review seat owns instructions even before the first turn starts.
         /// Its fallback runner can differ from this role.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1050,6 +1076,10 @@ pub enum EventBody {
     SessionLost {
         session: SessionId,
         cause: String,
+        /// Why the provider's account refused the session, when that is what handed its work to
+        /// the next runner.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refusal: Option<SessionFailureCause>,
     },
     CapabilityDegraded {
         session: SessionId,
@@ -1396,6 +1426,7 @@ impl EventBody {
             Self::RunClosed => "run_closed",
             Self::GrantRecorded { .. } => "grant_recorded",
             Self::RunnerRebound { .. } => "runner_rebound",
+            Self::ModelPicked { .. } => "model_picked",
             Self::NodeStarted { .. } => "node_started",
             Self::NodeFinished { .. } => "node_finished",
             Self::NodeFailed { .. } => "node_failed",
@@ -1762,6 +1793,7 @@ mod tests {
             spend_project: None,
             ask_always: false,
             runner_overrides: BTreeMap::new(),
+            models: Default::default(),
             merge_repair_item_id: None,
             workflow_pack: None,
             workflow_pack_digest: None,
@@ -1796,6 +1828,7 @@ mod tests {
             spend_project: None,
             ask_always: false,
             runner_overrides: BTreeMap::new(),
+            models: Default::default(),
             merge_repair_item_id: None,
             workflow_pack: None,
             workflow_pack_digest: None,

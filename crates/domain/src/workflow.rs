@@ -263,12 +263,12 @@ impl Node {
         matches!(self.kind, NodeKind::Agent(_) | NodeKind::Tasks(_))
     }
 
-    /// The runners this node's sessions start from, before their fallbacks: each review seat's
-    /// runner, else the node's runner, else the workflow's default. Empty for a node that runs
-    /// no session or names no runner, which then takes the run's first runner.
-    pub fn session_runners(&self, defaults: &WorkflowDefaults) -> Vec<RunnerName> {
+    /// The sessions a visit of this node opens, by the runner the workflow asks each for: one for
+    /// each reviewer, or one. Empty for a node that runs no session or names no runner, which the
+    /// check of a workflow refuses.
+    pub fn seats(&self, defaults: &WorkflowDefaults) -> Vec<Seat> {
         let named = match &self.kind {
-            NodeKind::Agent(agent) if agent.runners.len() > 1 => return agent.runners.clone(),
+            NodeKind::Agent(agent) if agent.runners.len() > 1 => return agent.review_seats(),
             NodeKind::Agent(agent) => agent.runner.as_ref().or(agent.runners.first()),
             NodeKind::Tasks(tasks) => tasks.runner.as_ref(),
             NodeKind::Command(_)
@@ -276,11 +276,8 @@ impl Node {
             | NodeKind::Call(_)
             | NodeKind::PullRequest(_) => return Vec::new(),
         };
-        named
-            .or(defaults.runner.as_ref())
-            .into_iter()
-            .cloned()
-            .collect()
+        let runner = named.or(defaults.runner.as_ref());
+        runner.cloned().map(Seat::alone).into_iter().collect()
     }
 
     /// Returns whether this node is an invariant (`command` with `invariant: true`).
@@ -313,6 +310,27 @@ impl Node {
                 m
             }
             NodeKind::Gate(_) | NodeKind::Call(_) => IndexMap::new(),
+        }
+    }
+}
+
+/// The place of one session in a step: the step's only one, or that of one of its reviewers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seat {
+    /// What its evidence is filed under: its runner's name, or `review-2` for the second reviewer
+    /// of a step that names one runner twice.
+    pub role: RunnerName,
+    /// The runner the workflow asks for.
+    pub runner: RunnerName,
+}
+
+impl Seat {
+    /// The only one of a step.
+    #[must_use]
+    pub fn alone(runner: RunnerName) -> Self {
+        Self {
+            role: runner.clone(),
+            runner,
         }
     }
 }
@@ -354,19 +372,21 @@ pub struct AgentNode {
 impl AgentNode {
     /// Distinct names are stable roles. Repeated profiles require positional
     /// seats so both sessions have independent evidence after replay.
-    pub fn review_roles(&self) -> Vec<RunnerName> {
-        if self
-            .runners
-            .iter()
-            .collect::<std::collections::BTreeSet<_>>()
-            .len()
-            == self.runners.len()
-        {
-            return self.runners.clone();
-        }
-        (1..=self.runners.len())
-            .filter_map(|n| RunnerName::parse(format!("review-{n}")).ok())
-            .collect()
+    fn review_seats(&self) -> Vec<Seat> {
+        let names: std::collections::BTreeSet<_> = self.runners.iter().collect();
+        let repeats = names.len() < self.runners.len();
+        let role = |(at, runner): (usize, &RunnerName)| {
+            let role = if repeats {
+                RunnerName::parse(format!("review-{}", at + 1)).ok()?
+            } else {
+                runner.clone()
+            };
+            Some(Seat {
+                role,
+                runner: runner.clone(),
+            })
+        };
+        self.runners.iter().enumerate().filter_map(role).collect()
     }
 }
 

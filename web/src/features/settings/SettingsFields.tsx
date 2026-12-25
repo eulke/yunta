@@ -3,15 +3,25 @@ import { Search } from "lucide-react";
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "../../components/ui";
 import type { Config, ConfigField, ConfigForm } from "../../protocol/generated";
-import { ExecutionSettings, type Group, groups } from "./ExecutionSettings";
+import { IF_IT_CANNOT_RUN } from "../models/runnerSettings";
+import { type Group as ExecutionGroup, ExecutionSettings, groups } from "./ExecutionSettings";
+import { isFoundBy, Runners } from "./Runners";
 import { ExtraValues, inputStyle, SettingValue } from "./SettingsValues";
 import { displayValue } from "./settingsChoices";
+import type { RunnersOfLayer } from "./useRunnerSettings";
 import { at, type Change, record, samePath } from "./useSettingsForm";
 
-const named = Object.keys(groups) as Group[];
+/** What the configuration names one by one, each in a section of its own. */
+type Group = "runners" | ExecutionGroup;
+
+const named: Group[] = ["runners", ...(Object.keys(groups) as ExecutionGroup[])];
+
+function titleOf(group: Group) {
+  return group === "runners" ? "Runners" : groups[group].title;
+}
 
 const nestedLabels: Record<Group, string[]> = {
-  runners: ["Provider", "Model", "Reasoning effort", "Fallback runners"],
+  runners: ["Provider", "Model", "Reasoning effort", "Fallback runners", IF_IT_CANNOT_RUN],
   providers: [
     "Launch with",
     "CLI",
@@ -32,22 +42,13 @@ const nestedLabels: Record<Group, string[]> = {
   ],
 };
 
-function executionTerms(group: Group, values: unknown, catalog: ConfigForm["catalog"]) {
+function executionTerms(group: ExecutionGroup, values: unknown) {
   const terms = [...nestedLabels[group]];
   for (const [name, spec] of Object.entries(record(at(values, [group])))) {
     terms.push(name);
     const data = record(spec);
-    const keys =
-      group === "runners"
-        ? ["provider", "model", "effort"]
-        : group === "commands"
-          ? ["environment", "report"]
-          : ["cli", "loads"];
+    const keys = group === "commands" ? ["environment", "report"] : ["cli", "loads"];
     for (const key of keys) if (typeof data[key] === "string") terms.push(data[key]);
-  }
-  if (group === "runners") {
-    for (const runner of catalog?.runners ?? [])
-      terms.push(runner.name, runner.provider, runner.model ?? "", runner.effort ?? "");
   }
   return terms;
 }
@@ -98,6 +99,7 @@ export function SettingsFields({
   form,
   focusPath,
   values,
+  runners,
   effective,
   personal,
   canEdit,
@@ -107,6 +109,7 @@ export function SettingsFields({
   form: ConfigForm;
   focusPath: string[] | undefined;
   values: unknown;
+  runners: RunnersOfLayer;
   effective: Config | null;
   personal: boolean;
   canEdit: boolean;
@@ -122,7 +125,7 @@ export function SettingsFields({
   const sections = Array.from(
     new Set([
       ...fields.slice(0, 1).map((f) => f.section),
-      ...named.map((group) => groups[group].title),
+      ...named.map(titleOf),
       ...fields.map((f) => f.section),
       ...(Object.keys(extra).length ? ["Other settings"] : []),
     ]),
@@ -144,6 +147,11 @@ export function SettingsFields({
     return () => cancelAnimationFrame(frame);
   }, [hash]);
   const query = filter.trim().toLowerCase();
+  const searching = query !== "";
+  // A search finds a runner by what it runs today, which the lists say.
+  useEffect(() => {
+    if (searching) runners.settings.ask((model) => model.shown());
+  }, [searching, runners.settings]);
   const selected = chosen && sections.includes(chosen) ? chosen : sections[0];
   const pick = (section: string) => {
     choose(section);
@@ -159,15 +167,19 @@ export function SettingsFields({
     const group = named.find((key) => key === focusPath[0]);
     const field = fields.find((item) => samePath(focusPath, item.path));
     pendingFocus.current = focusPath;
-    choose(group ? groups[group].title : (field?.section ?? "Other settings"));
+    choose(group ? titleOf(group) : (field?.section ?? "Other settings"));
     setFilter(group ? (focusPath[1] ?? "") : "");
   }, [focusPath, fields]);
   useLayoutEffect(() => {
     const path = pendingFocus.current;
     if (!path) return;
-    const row = Array.from(
+    const rows = Array.from(
       sectionRef.current?.querySelectorAll<HTMLElement>("[data-setting-path]") ?? [],
-    ).find((el) => el.dataset.settingPath === JSON.stringify(path));
+    );
+    const rowOf = (length: number) =>
+      rows.find((el) => el.dataset.settingPath === JSON.stringify(path.slice(0, length)));
+    // One control writes the provider, the model and the effort of a runner.
+    const row = rowOf(path.length) ?? (path[0] === "runners" ? rowOf(2) : undefined);
     const control =
       row?.querySelector<HTMLElement>("input:not(:disabled),select,textarea") ??
       row?.querySelector<HTMLElement>("button");
@@ -191,11 +203,15 @@ export function SettingsFields({
     ),
   );
   const nested = (group: Group) =>
-    Boolean(query) && matches(...executionTerms(group, values, form.catalog));
+    Boolean(query) &&
+    (group === "runners"
+      ? matches(...nestedLabels.runners) || runners.settings.model.runners().some(isFoundBy(query))
+      : matches(...executionTerms(group, values)));
   const results = sections.filter((section) => {
     if (!query) return section === selected;
-    const group = named.find((key) => groups[key].title === section);
-    if (group && (matches(section, groups[group].intro) || nested(group))) return true;
+    const group = named.find((key) => titleOf(key) === section);
+    const intro = group === undefined || group === "runners" ? "" : groups[group].intro;
+    if (group && (matches(section, intro) || nested(group))) return true;
     return section === "Other settings"
       ? matches(section, ...Object.keys(extra))
       : visible.some((f) => f.section === section);
@@ -294,24 +310,33 @@ export function SettingsFields({
           </div>
         ) : null}
         {results.map((section) => {
-          const group = named.find((key) => groups[key].title === section);
+          const group = named.find((key) => titleOf(key) === section);
           const sectionFields = visible.filter((field) => field.section === section);
           return (
             <section key={section} aria-label={`${section} settings`} className="min-w-0">
               <fieldset className="min-w-0" disabled={!canEdit && !group}>
                 {group ? (
                   <>
-                    <ExecutionSettings
-                      group={group}
-                      onCreate={() => pick(section)}
-                      catalog={form.catalog}
-                      query={nested(group) ? query : undefined}
-                      values={values}
-                      effective={effective}
-                      personal={personal}
-                      change={change}
-                      canEdit={canEdit}
-                    />
+                    {group === "runners" ? (
+                      <Runners
+                        runners={runners}
+                        search={query}
+                        canEdit={canEdit}
+                        onAdd={() => pick(section)}
+                      />
+                    ) : (
+                      <ExecutionSettings
+                        group={group}
+                        onCreate={() => pick(section)}
+                        catalog={form.catalog}
+                        query={nested(group) ? query : undefined}
+                        values={values}
+                        effective={effective}
+                        personal={personal}
+                        change={change}
+                        canEdit={canEdit}
+                      />
+                    )}
                     {sectionFields.length ? (
                       <fieldset
                         disabled={!canEdit}

@@ -22,6 +22,7 @@ use yunta_domain::initiative::InitiativeView;
 use yunta_domain::knowledge::KnowledgeSourceSpec;
 use yunta_domain::learning::LearningProposal;
 use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
+use yunta_domain::model::ModelPick;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     ConfigCheckParams, ConfigSaveParams, DecisionGetParams, DecisionMarkOpenedParams,
@@ -29,17 +30,18 @@ use yunta_protocol::methods::{
     InitiativeListResult, KnowledgeSearchHit, KnowledgeSearchParams, KnowledgeSearchResult,
     KnowledgeSourcesResult, KnowledgeSyncParams, KnowledgeSyncResult, LearningDismissParams,
     LearningProposalsResult, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusView,
-    Method, MetricsFlakyResult, PackParams, PolicyStatusView, ProjectInitParams, ProjectParams,
-    ProviderProbeParams, ProviderProbeResult, Role, RunDeleteParams, RunGrantParams,
-    RunGrantResult, RunListParams, RunPreflightParams, RunPruneParams, RunPruneResult,
-    RunResumeParams, RunStartParams, SessionMessageParams, WorkflowCheckParams, WorkflowGetParams,
-    WorkflowGraphParams, WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult,
+    Method, MetricsFlakyResult, ModelRefresh, PackParams, PolicyStatusView, ProjectInitParams,
+    ProjectParams, ProviderModelsParams, ProviderProbeParams, ProviderProbeResult, Role,
+    RunDeleteParams, RunGrantParams, RunGrantResult, RunListParams, RunPreflightParams,
+    RunPruneParams, RunPruneResult, RunResumeParams, RunStartParams, SessionMessageParams,
+    WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams, WorkflowListParams,
+    WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
     ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, ExpectedRevision,
     MigrationApplyParams, MigrationApplyResult, MigrationPlanParams, MigrationPlanView,
-    PackSummary, Page, PreflightReport, ProjectInitView, ProjectView, ProviderModelCatalogView,
+    PackSummary, Page, PreflightReport, ProjectInitView, ProjectView, ProviderModelsView,
     ProviderStatusView, RunView, SubscriptionEvent, VoiceMessage, WorkflowCheckView,
     WorkflowGraphView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
@@ -165,7 +167,10 @@ pub enum Effect {
         include_advisory: bool,
         expected_revisions: BTreeMap<String, String>,
     },
-    GetProviderModels,
+    /// Reads the models of every provider.
+    GetProviderModels {
+        refresh: ModelRefresh,
+    },
     /// Proves how one provider would launch on the daemon's machine. With `turn` its CLI also
     /// takes one, which spends tokens.
     ProbeProvider {
@@ -181,7 +186,8 @@ pub enum Effect {
     },
     ResumeRun {
         run_id: RunId,
-        runner: Option<String>,
+        /// What the stopped step goes on with, when a person picked another model for it.
+        model: Option<ModelPick>,
     },
     GrantRun {
         run_id: RunId,
@@ -226,6 +232,8 @@ pub enum Effect {
         option: OptionId,
         text: Option<String>,
         answers: Option<BTreeMap<String, Value>>,
+        /// What the stopped step goes on with, when a person picked another model for it.
+        model: Option<ModelPick>,
         expected_revision: Option<u64>,
     },
     SteerSession {
@@ -325,7 +333,7 @@ impl Effect {
             Self::PreviewProjectInit { .. } | Self::InitProject { .. } => Method::ProjectInit,
             Self::LoadMigrationPlan => Method::MigrationPlan,
             Self::ApplyMigrations { .. } => Method::MigrationApply,
-            Self::GetProviderModels => Method::ProviderModels,
+            Self::GetProviderModels { .. } => Method::ProviderModels,
             Self::ProbeProvider { .. } => Method::ProviderProbe,
             Self::StartRun { .. } => Method::RunStart,
             Self::StopRun { .. } => Method::RunStop,
@@ -458,7 +466,9 @@ impl Effect {
                 include_advisory: *include_advisory,
                 expected_revisions: expected_revisions.clone(),
             }),
-            Self::GetProviderModels => json!({}),
+            Self::GetProviderModels { refresh } => {
+                to_json(ProviderModelsParams { refresh: *refresh })
+            }
             Self::ProbeProvider { provider, turn } => to_json(ProviderProbeParams {
                 provider: provider.clone(),
                 project: None,
@@ -466,12 +476,11 @@ impl Effect {
                 turn: *turn,
             }),
             Self::StartRun { params, .. } => to_json(params),
-            Self::ResumeRun { run_id, runner } => to_json(RunResumeParams {
+            Self::ResumeRun { run_id, model } => to_json(RunResumeParams {
                 run_id: run_id.clone(),
                 grant_tokens: None,
-                runner_override: runner
-                    .as_deref()
-                    .and_then(|s| yunta_domain::id::RunnerName::parse(s).ok()),
+                runner_override: None,
+                model: model.clone(),
                 delegated_actor: None,
             }),
             Self::GrantRun {
@@ -534,6 +543,7 @@ impl Effect {
                 option,
                 text,
                 answers,
+                model,
                 expected_revision,
             } => to_json(yunta_protocol::methods::DecisionSubmission {
                 return_after_commit: true,
@@ -544,6 +554,7 @@ impl Effect {
                     option: option.clone(),
                     text: text.clone(),
                     answers: answers.clone().unwrap_or_default(),
+                    model: model.clone(),
                     delegated_actor: None,
                     expected_revision: *expected_revision,
                 },
@@ -757,10 +768,16 @@ impl Effect {
                 News::MigrationsApplied,
                 News::MigrationFailed,
             ),
-            Self::GetProviderModels => decode_or_map::<Vec<ProviderModelCatalogView>>(
+            Self::GetProviderModels { refresh } => decode_or_map::<Vec<ProviderModelsView>>(
                 val,
-                News::ProviderModelsLoaded,
-                News::ProviderModelsFailed,
+                |lists| News::ProviderModelsLoaded {
+                    refresh: *refresh,
+                    lists,
+                },
+                |error| News::ProviderModelsFailed {
+                    refresh: *refresh,
+                    error,
+                },
             ),
             Self::ProbeProvider { provider, .. } => {
                 let provider = provider.clone();
@@ -1035,8 +1052,15 @@ pub enum News {
     MigrationPlanLoaded(MigrationPlanView),
     MigrationsApplied(MigrationApplyResult),
     MigrationFailed(ProtocolError),
-    ProviderModelsLoaded(Vec<ProviderModelCatalogView>),
-    ProviderModelsFailed(ProtocolError),
+    /// The answer to the [`Effect::GetProviderModels`] with the same `refresh`.
+    ProviderModelsLoaded {
+        refresh: ModelRefresh,
+        lists: Vec<ProviderModelsView>,
+    },
+    ProviderModelsFailed {
+        refresh: ModelRefresh,
+        error: ProtocolError,
+    },
     ProviderProbed {
         provider: String,
         result: Box<ProviderProbeResult>,
@@ -1862,7 +1886,9 @@ mod tests {
                 include_advisory: false,
                 expected_revisions: BTreeMap::new(),
             },
-            Effect::GetProviderModels,
+            Effect::GetProviderModels {
+                refresh: ModelRefresh::Now,
+            },
             Effect::ProbeProvider {
                 provider: "codex".into(),
                 turn: true,
@@ -1876,7 +1902,7 @@ mod tests {
             },
             Effect::ResumeRun {
                 run_id: run_id.clone(),
-                runner: None,
+                model: None,
             },
             Effect::GrantRun {
                 run_id: run_id.clone(),
@@ -1915,6 +1941,7 @@ mod tests {
                 option: opt_id,
                 text: None,
                 answers: None,
+                model: None,
                 expected_revision: Some(1),
             },
             Effect::SteerSession {

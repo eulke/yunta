@@ -23,7 +23,12 @@ The `idempotency` map starts empty with each daemon, so a key retried after a re
 ### Quota, credential and rate-limit causes come from the CLI's text
 Paths: `crates/providers/src/port.rs`, `crates/domain/src/event.rs`
 
-`classify_provider_error` reads those causes from the words of the CLI's error, and `SessionFailureCause::RefusedModel` and `ContextExhausted` have no producer. Each cause comes from the CLI's structured protocol once its driver reads one; the variants no driver produces are deleted.
+`classify_provider_error` reads those causes from the words of the CLI's error, and `SessionFailureCause::ContextExhausted` has no producer. A refused model comes from each CLI's own protocol, with the words as a fallback. The other causes follow once their driver reads one; the variant no driver produces is deleted.
+
+### A model Codex swaps on its own goes unseen
+Paths: `crates/providers/src/codex.rs`, `crates/domain/src/event.rs`
+
+Codex says with a `model/rerouted` notice that a turn runs on another model than the one asked for, and its driver drops the notice, so the run, its receipt and its cost name the model the thread opened with. The driver reads the notice, and the session records the model that ran.
 
 ### `ProxyConfig::private_hosts` is always empty
 Paths: `crates/sandbox/src/proxy.rs`, `crates/engine/src/exec_loop/confinement.rs`
@@ -46,7 +51,7 @@ Paths: `crates/cli/src/main.rs`, `crates/engine/src/engine.rs`
 `forge.token` is read from the machine and person layers only (`load_trusted_machine_person_config`), so an organization that sets it is ignored. It reads every trusted layer as the daemon does.
 
 ### A fallback whose name sorts first takes the default seat
-Paths: `crates/domain/src/drift.rs`, `crates/engine/src/launch_check.rs`
+Paths: `crates/domain/src/drift.rs`, `crates/engine/src/reach.rs`
 
 The runner of a node that names none is the first runner by name. A fallback that `rebind` adds under a name that sorts first becomes that runner. The default runner is a declared choice, frozen with the run.
 
@@ -55,10 +60,15 @@ Paths: `crates/tui/src/state.rs`, `crates/bridge-slack/src/lib.rs`, `web/src/fea
 
 A grant outside a decision takes any cap in the CLI and the web app, only the token budget in the terminal UI, and nothing in the desktop app. A bridge's answer to a decision does not say what `rebind` or `grant` applied. Every screen offers the same answers and reports what the engine applied.
 
-### The New run script skips Windows
-Paths: `crates/tui/src/views/new_run.rs`, `crates/desktop/tests/desktop_contract.rs`, `crates/testkit/Cargo.toml`
+### The shared scripts skip Windows
+Paths: `crates/tui/src/views/new_run.rs`, `crates/tui/src/views/model_picker.rs`, `crates/desktop/tests/desktop_contract.rs`, `crates/testkit/Cargo.toml`
 
-The terminal UI and the desktop app run the New run script on Unix only, because `yunta-testkit`, which reads it, depends on crates that build there alone. Both run it on every target they ship for.
+The terminal UI and the desktop app run the scripts of New run and of the model picker on Unix only, because `yunta-testkit`, which reads them, depends on crates that build there alone. Both run them on every target they ship for.
+
+### No second layer of the organization's policy exists
+Paths: `crates/server/src/policy.rs`, `crates/domain/src/policy.rs`
+
+Nothing calls `set_ceiling_policy`, so a policy has one layer and `OrgPolicy::clamp_lower` runs in tests alone. The method, its field and the clamp are deleted, unless a trusted layer of the configuration comes to hold a ceiling.
 
 ### A crashed daemon leaves its processes and a panicked drive tells no one
 Paths: `crates/sandbox/src/process.rs`, `crates/server/src/dispatch.rs`

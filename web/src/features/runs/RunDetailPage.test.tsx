@@ -7,8 +7,8 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider } from "../../lib/theme";
 import { YuntaRpcError, yuntaClient } from "../../protocol/client";
 import type {
@@ -18,7 +18,10 @@ import type {
   RunView,
 } from "../../protocol/generated";
 import { PROTOCOL_VERSION } from "../../protocol/generated";
+import * as queries from "../../protocol/queries";
 import { RealtimeProvider } from "../../protocol/queries";
+import { LISTS_OUT_OF_QUOTA, STOPPED_ON } from "../decision/stoppedFailure";
+import { statusesOf } from "../models/pickerScript";
 import { RunDetailPage, type RunDetailTab } from "./RunDetailPage";
 
 class IdleMockWebSocket {
@@ -93,7 +96,10 @@ const LOOPBACK_RUN: RunView = {
     {
       id: "session",
       node: "draft",
-      model: "small",
+      model: "claude-opus-5-6",
+      model_name: "Opus 5.6",
+      effort: "high",
+      cli: "claude",
       runner: "writer",
       provider: "test",
       visit: 1,
@@ -135,11 +141,23 @@ const LOOPBACK_RUN: RunView = {
   },
 };
 
+/** What a run asks the daemon to do, in order. */
+let asked: { method: string; params: unknown }[] = [];
+const resumes = () =>
+  asked.filter(({ method }) => method === "run.resume").map((ask) => ask.params);
+
 /** Opens the page of `run`, on `tab` when the address names one. */
-function renderRun(run: RunView, tab?: RunDetailTab, answers: Record<string, () => unknown> = {}) {
+function renderRun(
+  run: RunView,
+  tab?: RunDetailTab,
+  answers: Record<string, () => unknown> = {},
+  person: InitializeResult = ADMIN_INIT,
+) {
+  asked = [];
   (globalThis as unknown as { WebSocket: typeof IdleMockWebSocket }).WebSocket = IdleMockWebSocket;
-  vi.spyOn(yuntaClient, "initialize").mockResolvedValue(ADMIN_INIT);
-  vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+  vi.spyOn(yuntaClient, "initialize").mockResolvedValue(person);
+  vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+    asked.push({ method, params });
     if (method === "daemon.status") return READY_STATUS as never;
     if (method === "run.get") return run as never;
     if (method === "workflow.graph" && !answers[method]) {
@@ -236,6 +254,7 @@ describe("RunDetailPage", () => {
     expect(screen.getByText("abstract")).toBeTruthy();
     expect(screen.getByText("53")).toBeTruthy();
     expect(screen.getByText("2 / 1")).toBeTruthy();
+    expect(screen.getByRole("cell", { name: "Opus 5.6 · High" })).toBeTruthy();
 
     // Triggering a failing Stop surfaces ErrorBanner cleanly instead of swallowing the error.
     fireEvent.click(screen.getByRole("button", { name: /^stop$/i }));
@@ -256,5 +275,153 @@ describe("RunDetailPage", () => {
     await waitFor(() => {
       expect(router.state.location.pathname).toBe(`/runs/${LOOPBACK_RUN.id}/decisions/DEC-ROUND-2`);
     });
+  });
+});
+
+/** The run stopped because the account of the model of `sort` ran out of quota. */
+const OUT_OF_QUOTA: RunView = {
+  ...LOOPBACK_RUN,
+  status: "stopped",
+  stop_reason: { kind: "provider_limit", come_back_at: Date.parse("2026-03-04T15:20:00Z") },
+  decisions: [],
+  sessions: [],
+  stopped_on: STOPPED_ON,
+};
+const LISTS = {
+  "provider.models": () => LISTS_OUT_OF_QUOTA,
+  "provider.status": () => statusesOf(),
+};
+
+describe("the way on from a stopped run", () => {
+  beforeEach(() => {
+    vi.spyOn(queries, "useOptionalRealtimeConnectionState").mockReturnValue("connected");
+  });
+
+  it("goes on with another model in one press", async () => {
+    renderRun(OUT_OF_QUOTA, "map", LISTS);
+    await screen.findByRole("button", {
+      name: "Continue with GPT 6.3 Astra, Low effort, Codex",
+    });
+    expect(screen.getByText(/The sort step was using Haiku 5.5/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() => expect(resumes()).toHaveLength(1));
+    expect(resumes()).toEqual([
+      {
+        run_id: OUT_OF_QUOTA.id,
+        model: { runner: "triage", provider: "codex", model: "gpt-6.3-astra", effort: "low" },
+      },
+    ]);
+  });
+
+  it("retries on what it has without naming a model", async () => {
+    renderRun(OUT_OF_QUOTA, "map", LISTS);
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(resumes()).toEqual([{ run_id: OUT_OF_QUOTA.id }]));
+  });
+
+  it.each([
+    ["resumes a second try that a person stopped", [1], "Resume"],
+    ["retries a second try that failed", [1, 2], "Retry"],
+  ])("%s", async (_, failed, button) => {
+    const sort = { path: "sort", kind: "agent", visits: 2, in_walk: true, status: "running" };
+    const run: RunView = {
+      ...OUT_OF_QUOTA,
+      stop_reason: { kind: "person" },
+      route: { ...OUT_OF_QUOTA.route, nodes: [sort] },
+      failures: failed.map((visit) => ({ node: "sort", visit, at: 0, kind: "session" })),
+    };
+    renderRun(run, "map", LISTS);
+    fireEvent.click(await screen.findByRole("button", { name: button }));
+    expect(screen.getByText(new RegExp(`${button}, or go on with another model`))).toBeTruthy();
+    await waitFor(() => expect(resumes()).toEqual([{ run_id: run.id }]));
+  });
+
+  it("says why the run did not go on, and keeps the model picked", async () => {
+    const fix = "This step asks for different models. Pick one no other reviewer uses.";
+    renderRun(OUT_OF_QUOTA, "map", {
+      ...LISTS,
+      "run.resume": () => {
+        throw new YuntaRpcError({ code: "invalid", fix });
+      },
+    });
+    await screen.findByRole("button", { name: /^Continue with GPT 6.3 Astra/ });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(await screen.findByText(fix)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^Continue with GPT 6.3 Astra/ })).toBeTruthy();
+  });
+
+  it("waits for the connection, and says so", async () => {
+    vi.spyOn(queries, "useOptionalRealtimeConnectionState").mockReturnValue("reconnecting");
+    renderRun(OUT_OF_QUOTA, "map", LISTS);
+    expect(await screen.findByText("Reconnect before going on.")).toBeTruthy();
+    for (const name of ["Retry", "Continue"]) {
+      expect(screen.getByRole<HTMLButtonElement>("button", { name }).disabled).toBe(true);
+    }
+  });
+
+  it("shows no model to a person who may not resume", async () => {
+    renderRun(OUT_OF_QUOTA, "map", LISTS, { ...ADMIN_INIT, role: "viewer" });
+    await screen.findByText(/The sort step was using Haiku 5.5/);
+    expect(screen.queryByRole("button", { name: /Continue|Retry/ })).toBeNull();
+  });
+
+  it("asks before it resumes a run that stopped on no session", async () => {
+    const { stopped_on: _none, ...run } = OUT_OF_QUOTA;
+    renderRun(run, "map", LISTS);
+    fireEvent.click(await screen.findByRole("button", { name: "Resume" }));
+    expect(screen.getByRole("dialog", { name: "Resume on this commit?" })).toBeTruthy();
+    expect(resumes()).toEqual([]);
+  });
+});
+
+describe("the model of a step", () => {
+  const step = { kind: "agent", visits: 0, in_walk: true };
+  const seat = { runner: "builder", picked: false };
+
+  it("is the one it starts with, and then the one of its session", async () => {
+    const [ran] = LOOPBACK_RUN.sessions;
+    if (!ran) throw new Error("the run has a session");
+    renderRun(
+      {
+        ...LOOPBACK_RUN,
+        status: "running",
+        decisions: [],
+        route: {
+          nodes: [
+            {
+              ...step,
+              path: "draft",
+              status: "running",
+              visits: 1,
+              seats: [{ ...seat, role: "builder", cli: "claude", model: "Haiku 5.5 · Medium" }],
+            },
+            {
+              ...step,
+              path: "review",
+              status: "pending",
+              seats: [
+                { ...seat, role: "reviewer", cli: "claude", model: "Opus 5.6 · High" },
+                { ...seat, role: "reviewer-2", cli: null, model: "Antigravity default" },
+              ],
+            },
+          ],
+        },
+        sessions: [
+          {
+            ...ran,
+            cli: "codex",
+            model_name: "GPT 6.2 Sol",
+            effort: "medium",
+            took_over: { from: "Haiku 5.5", because: "ran out of quota" },
+          },
+        ],
+      },
+      "map",
+    );
+    const steps = within(await screen.findByRole("region", { name: "Steps" }));
+    const [draft, review] = steps.getAllByRole("listitem").map((item) => item.textContent);
+    expect(draft).toContain("GPT 6.2 Sol · Medium, because Haiku 5.5 ran out of quota");
+    expect(review).toContain("reviewer Opus 5.6 · High");
+    expect(review).toContain("reviewer-2 Antigravity default");
   });
 });

@@ -66,6 +66,9 @@ use crate::exec_loop::{
     collect_approved_judge_paths, compute_run_changed_paths, effective_inline_limit,
     next_temp_nonce, short_run_id, LiveSessionHandle, MAX_STORED_OUTPUT_BYTES,
 };
+use crate::model_picks::Reviewers;
+use crate::model_views::reviewers_that_ran;
+use crate::reach::Place;
 use crate::refusal::LaunchFailure;
 use crate::tools::session_handler::{
     CarriedNoteInfo, CommandEvalTarget, SessionRunToolHandler, SessionToolRuntime, SessionToolState,
@@ -463,10 +466,7 @@ pub async fn execute_run_agent(
     )
     .await;
     let skills = load_node_skills(engine, state, checked, &agent_node.skills, None);
-    let loads = agent_node
-        .loads
-        .or(checked.workflow.defaults.loads)
-        .unwrap_or(state.config.default_loads);
+    let loads = crate::reach::loads(wf_node, &checked.workflow.defaults, &state.config);
     let mcp_hosts: Vec<String> = agent_node
         .mcp
         .iter()
@@ -544,52 +544,34 @@ pub async fn execute_run_agent(
         if !ensure_candidate()? {
             return Ok(false);
         }
-        let mut identities = BTreeSet::new();
-        let mut pending = Vec::new();
-        let seats = agent_node.review_roles();
+        let seats = wf_node.seats(&checked.workflow.defaults);
         if seats.len() != agent_node.runners.len() {
             return Err(ProtocolError::invalid(
                 "review_role",
                 "Cannot assign all review roles",
             ));
         }
-        for (role, profile) in seats.iter().zip(&agent_node.runners) {
+        let distinct = crate::reach::distinct(&wf_node.kind);
+        let mut pending = Vec::new();
+        for seat in &seats {
             // A single resume override cannot represent several independent roles.
-            let mut chain = resolve_runner_chain(&launch_config, &[], &node, Some(profile))?;
-            if agent_node.independence != Independence::Session {
-                let identity = chain.first().and_then(|r| match agent_node.independence {
-                    Independence::Provider => {
-                        r.declaration.builtin.map(|cli| cli.profile().id.to_owned())
-                    }
-                    Independence::Model => r.model.clone().filter(|m| !m.is_empty() && m != "auto"),
-                    Independence::Session => None,
-                });
-                if !identity.is_some_and(|id| identities.insert(id)) {
-                    engine.append_next_event(
-                        run_id,
-                        Actor::engine(),
-                        EventBody::NodeFailed {
-                            node,
-                            visit,
-                            failure: Failure::Guards {
-                                red: vec!["Review roles require distinct, known identities".into()],
-                            },
-                            retry_at: None,
-                        },
-                    )?;
-                    return Ok(false);
-                }
+            let models = &state.models;
+            let mut chain =
+                resolve_runner_chain(&launch_config, models, &[], &node, loads, Some(seat))?;
+            if distinct.is_some() {
                 // A fallback may share another role's identity.
                 chain.truncate(1);
             }
-            pending.push((role, chain));
+            pending.push((&seat.role, chain));
         }
+        let mut reviewed = reviewers_that_ran(events, state, &node);
+        let to_launch = (pending.iter()).filter(|(role, _)| !reviewed.contains_key(*role));
         let knowledge = match SessionKnowledge::prepare(
             engine,
             run_id,
             state,
             &node_attributes,
-            pending.iter().filter_map(|(_, chain)| chain.first()),
+            to_launch.filter_map(|(_, chain)| chain.first()),
         ) {
             Ok(knowledge) => knowledge,
             Err(failure) => {
@@ -655,6 +637,28 @@ pub async fn execute_run_agent(
             }
         }
         pending.retain(|(role, _)| !reports.contains_key(*role));
+        // A review made on other inputs is made again, with the model its reviewer has now.
+        reviewed.retain(|role, _| reports.contains_key(role));
+        let place = crate::reach::place(node.clone(), wf_node, &checked.workflow, &state.config);
+        let alike = place.and_then(|place| {
+            let place = Place { reviewed, ..place };
+            Reviewers::of(&place, &launch_config, &state.models)?.alike(&launch_config.host)
+        });
+        if let Some(problem) = alike {
+            engine.append_next_event(
+                run_id,
+                Actor::engine(),
+                EventBody::NodeFailed {
+                    node,
+                    visit,
+                    failure: Failure::Guards {
+                        red: vec![problem.message],
+                    },
+                    retry_at: None,
+                },
+            )?;
+            return Ok(false);
+        }
         let mut pending = pending.as_slice();
         while !pending.is_empty() {
             let snapshot = engine.fold_run_state(run_id)?;
@@ -807,7 +811,7 @@ pub async fn execute_run_agent(
             }
             let distinct = seats
                 .iter()
-                .filter_map(|role| actual.get(roles.get(role)?))
+                .filter_map(|seat| actual.get(roles.get(&seat.role)?))
                 .collect::<BTreeSet<_>>();
             if distinct.len() != agent_node.runners.len() {
                 engine.append_next_event(
@@ -826,8 +830,8 @@ pub async fn execute_run_agent(
             }
         }
         let mut merged_outputs = BTreeMap::new();
-        for role in &seats {
-            if let Some(outputs) = reports.remove(role) {
+        for seat in &seats {
+            if let Some(outputs) = reports.remove(&seat.role) {
                 merged_outputs.extend(outputs);
             }
         }
@@ -851,13 +855,11 @@ pub async fn execute_run_agent(
 
     let runners = resolve_runner_chain(
         &launch_config,
+        &state.models,
         events,
         &node,
-        agent_node
-            .runner
-            .as_ref()
-            .or_else(|| agent_node.runners.first())
-            .or(checked.workflow.defaults.runner.as_ref()),
+        loads,
+        wf_node.seats(&checked.workflow.defaults).first(),
     )?;
 
     let outcome = Box::pin(run_confined_session(
@@ -1051,7 +1053,8 @@ pub(crate) struct OpenTaskSession {
     session_id: SessionId,
     runner_name: String,
     provider_id: yunta_domain::id::ProviderId,
-    is_auto_model: bool,
+    /// Whether the model it says is the one its provider runs by default in this run.
+    runs_the_default: bool,
     recorded_model: String,
     model_resolved_logged: bool,
     writes_tree: bool,
@@ -1455,7 +1458,7 @@ impl OpenTaskSession {
                                 &self.inv.launch_config.host,
                                 &self.provider_id,
                                 Some(trimmed),
-                                self.is_auto_model,
+                                self.runs_the_default,
                                 &[],
                             );
                             if !self.model_resolved_logged || self.recorded_model != trimmed {
@@ -1561,26 +1564,22 @@ impl OpenTaskSession {
                 (Some(SessionFailureCause::QuotaExhausted { .. }), _) => {
                     engine.quota_notices.exhausted(
                         engine.project_root(),
+                        &self.inv.launch_config.host,
                         &self.provider_id,
                         engine.now(),
                     );
                 }
                 (None, Some(ProviderStopReason::EndTurn)) => {
-                    engine
-                        .quota_notices
-                        .succeeded(engine.project_root(), &self.provider_id);
+                    engine.quota_notices.succeeded(
+                        engine.project_root(),
+                        &self.inv.launch_config.host,
+                        &self.provider_id,
+                    );
                 }
                 _ => {}
             }
 
-            let refused = matches!(
-                terminal_fail,
-                Some(
-                    SessionFailureCause::QuotaExhausted { .. }
-                        | SessionFailureCause::Limit { .. }
-                        | SessionFailureCause::RefusedAuthentication { .. }
-                )
-            );
+            let refused = (terminal_fail.as_ref()).is_some_and(SessionFailureCause::is_refusal);
             // A clean end settles the observed counters even when their breakdown
             // is uncertain. An interruption needs an authoritative total.
             let confirmed = received_total
@@ -1674,6 +1673,12 @@ impl OpenTaskSession {
                         return Ok(SessionExit::Handover {
                             cause: DomainSessionFailureCause::RefusedAuthentication,
                             detail: format!("authentication: {message}"),
+                        });
+                    }
+                    SessionFailureCause::RefusedModel { message } => {
+                        return Ok(SessionExit::Handover {
+                            cause: DomainSessionFailureCause::RefusedModel,
+                            detail: format!("refused_model: {message}"),
                         });
                     }
                     SessionFailureCause::Limit { come_back_at, .. } => {
@@ -1931,6 +1936,7 @@ impl OpenTaskSession {
         mut self,
         engine: &Engine,
         cause_label: String,
+        refusal: Option<DomainSessionFailureCause>,
     ) -> Result<ProcessEnd, ProtocolError> {
         engine.unregister_live_session(&self.session_id);
         // best-effort: close provider session process during fallback handover.
@@ -1951,6 +1957,7 @@ impl OpenTaskSession {
             EventBody::SessionLost {
                 session: self.session_id,
                 cause: cause_label,
+                refusal,
             },
         ) {
             // The checks ran: the error must not carry a replaced login away unrecorded.
@@ -2490,7 +2497,11 @@ impl SessionKnowledge {
         if let Some(policy) = engine.active_policy() {
             for runner in primary_runners {
                 policy
-                    .check_provider_and_model(runner.provider_id.as_str(), runner.model.as_deref())
+                    .check_provider_and_model(
+                        runner.provider_id.as_str(),
+                        runner.declaration.builtin,
+                        runner.model.as_deref(),
+                    )
                     .map_err(|(rule, msg)| Failure::Session {
                         cause: DomainSessionFailureCause::RefusedFinal {
                             detail: format!("[{rule}] {msg}"),
@@ -2750,9 +2761,11 @@ async fn run_assigned_session(
         // Authoritative fail-closed organization policy enforcement right before opening
         // every provider session (primary, fallback hops, and `run.resume --runner` overrides).
         if let Some(pol) = active_policy.as_ref() {
-            if let Err((rule, msg)) =
-                pol.check_provider_and_model(runner.provider_id.as_str(), runner.model.as_deref())
-            {
+            if let Err((rule, msg)) = pol.check_provider_and_model(
+                runner.provider_id.as_str(),
+                runner.declaration.builtin,
+                runner.model.as_deref(),
+            ) {
                 return Ok(VisitOutcome::Failed(Failure::Session {
                     cause: DomainSessionFailureCause::RefusedFinal {
                         detail: format!("[{rule}] {msg}"),
@@ -3581,14 +3594,15 @@ async fn run_assigned_session(
                     .unwrap_or(DEFAULT_GATEWAY_TTL_MS)
                     .max(DEFAULT_GATEWAY_TTL_MS);
                 engine
-                    .mint_gateway_session_token(
-                        &inv.run_id,
-                        &session_id,
-                        &knowledge.project_id,
-                        &run_starter_actor,
-                        effective_gateway_cap,
-                        session_ttl_ms,
-                    )
+                    .mint_gateway_session_token(&crate::engine::GatewayTokenRequest {
+                        run: &inv.run_id,
+                        provider: &runner.provider_id,
+                        cli: runner.declaration.builtin,
+                        project: &knowledge.project_id,
+                        actor: &run_starter_actor,
+                        max_tokens: effective_gateway_cap,
+                        ttl_ms: session_ttl_ms,
+                    })
                     .map(|(_, header, token)| RunToken { header, token })
             } else {
                 None
@@ -3887,11 +3901,13 @@ async fn run_assigned_session(
                 .map(|m| m.trim().to_string())
                 .filter(|m| !m.is_empty());
             let observed_available_models = session.control.observed_available_models();
+            let runs_the_default =
+                runner.model.is_none() && inv.loads == inv.state.config.default_loads;
             engine.record_observed_provider_models(
                 &inv.launch_config.host,
                 &runner.provider_id,
                 initial_resolved_model.as_deref(),
-                runner.model.is_none(),
+                runs_the_default,
                 &observed_available_models,
             );
             let opened_model = initial_resolved_model
@@ -3909,6 +3925,13 @@ async fn run_assigned_session(
                     provider: runner.provider_id.clone(),
                     model: opened_model.clone(),
                     requested_model: runner.model.clone(),
+                    model_name: engine.name_of_opened_model(
+                        &inv.launch_config,
+                        runner,
+                        &opened_model,
+                    ),
+                    cli: runner.declaration.builtin,
+                    effort: requested_effort.clone(),
                     runner_name: yunta_domain::id::RunnerName::parse(&runner.name).ok(),
                     resume_handle: opened_handle,
                     launch: session_launch,
@@ -4015,7 +4038,7 @@ async fn run_assigned_session(
                 session_id,
                 runner_name: runner.name.clone(),
                 provider_id: runner.provider_id.clone(),
-                is_auto_model: runner.model.is_none(),
+                runs_the_default,
                 recorded_model: opened_model,
                 model_resolved_logged: initial_resolved_model.is_some(),
                 writes_tree,
@@ -4093,7 +4116,7 @@ async fn run_assigned_session(
                     (VisitOutcome::Failed(Failure::Session { cause }), true)
                 }
                 SessionExit::Handover { cause, detail } => {
-                    last_refusal = Some(cause);
+                    last_refusal = Some(cause.clone());
                     handover = Some(build_handover_digest(
                         engine,
                         &open.inv,
@@ -4103,7 +4126,10 @@ async fn run_assigned_session(
                         &open.last_red_criteria,
                         &open.last_response_text,
                     ));
-                    if let Some(change) = open.close_lost(engine, detail).await?.into_login_change()
+                    if let Some(change) = open
+                        .close_lost(engine, detail, Some(cause))
+                        .await?
+                        .into_login_change()
                     {
                         return Ok(VisitOutcome::Failed(change.into_failure()));
                     }
@@ -4144,7 +4170,7 @@ async fn run_assigned_session(
                     ),
                 );
                 let end = open
-                    .close_lost(engine, format!("native_resume_failed: {err_detail}"))
+                    .close_lost(engine, format!("native_resume_failed: {err_detail}"), None)
                     .await?;
                 if let Some(change) = end.into_login_change() {
                     return Ok(VisitOutcome::Failed(change.into_failure()));
@@ -4282,6 +4308,9 @@ mod tests {
                     model: "auto".into(),
                     resume_handle: handle.map(str::to_string),
                     requested_model: None,
+                    model_name: None,
+                    cli: None,
+                    effort: None,
                     review_role: None,
                     runner_name: None,
                     launch: yunta_domain::launch::SessionLaunch::example(),
@@ -4463,6 +4492,9 @@ mod tests {
                 model: "test".into(),
                 resume_handle: None,
                 requested_model: None,
+                model_name: None,
+                cli: None,
+                effort: None,
                 review_role: Some(owner.clone()),
                 runner_name: Some(owner.clone()),
                 launch: yunta_domain::launch::SessionLaunch::example(),

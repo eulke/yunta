@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use http::header::{HeaderName, HeaderValue};
 use serde_json::{json, Value};
+use yunta_domain::config::KnownCli;
 use yunta_domain::ingestion::{WorkItemEnvelope, WorkItemPriority};
 use yunta_domain::policy::NetworkCeiling;
 use yunta_domain::routing::{
@@ -791,7 +792,7 @@ impl Dispatcher {
         }
         if let Some(policy) = self.policy.active_policy() {
             if policy
-                .check_provider_and_model(provider, Some(&model))
+                .check_provider_and_model(provider, KnownCli::from_id(provider), Some(&model))
                 .is_err()
             {
                 return DiagnosisAttempt::NotAttempted;

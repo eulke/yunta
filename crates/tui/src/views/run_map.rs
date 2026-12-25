@@ -6,14 +6,17 @@
 //! (or the engine's refusal) reads where the person is. The line paints only a message about the
 //! run on display; a notice about no run keeps its place in the cockpit header.
 
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use surco_tokens::Tone;
-use yunta_protocol::views::RunView;
-use yunta_render::views::{node_status_tone, run_status_label, run_status_tone, run_target_label};
+use yunta_protocol::views::{NodeRouteView, RunView, SessionView};
+use yunta_render::views::{
+    node_status_tone, run_status_label, run_status_tone, run_target_label, session_model,
+};
 
+use super::next_model::{goes_on_line, paint_picker};
 use super::rail::rail_around_now;
 use super::text_box::{written_text, WrittenText};
 use super::{cell_at, error_line, render_canonical_dag_lines, render_key_bar, render_status_bar};
@@ -67,10 +70,10 @@ fn message_rows(app: &TuiApp, area: Rect) -> (Vec<String>, Tone) {
 }
 
 /// The rows over the body: what the run is about and where it is, the tabs, and the message about
-/// it.
-fn header_lines(app: &TuiApp, area: Rect, theme: &TuiTheme) -> Vec<Line<'static>> {
+/// it. Under what stopped it, the model it goes on with, which is where its picker opens.
+fn header_lines(app: &TuiApp, area: Rect, theme: &TuiTheme) -> Header {
     let Some(run) = &app.active_run else {
-        return Vec::new();
+        return Header::default();
     };
     let w = usize::from(area.width);
     let mut lines = vec![
@@ -89,11 +92,28 @@ fn header_lines(app: &TuiApp, area: Rect, theme: &TuiTheme) -> Vec<Line<'static>
     }
     let rail_rows = usize::from(area.height / ROUTE_SHARE_OF_SCREEN).max(1);
     lines.extend(rail_around_now(&run.route.rail(), w, rail_rows, theme));
+    let picks_at = lines.len();
+    lines.extend(goes_on_line(app, w, theme));
     lines.push(tab_line(app, theme));
     let (words, tone) = message_rows(app, area);
     let words = words.into_iter();
     lines.extend(words.map(|row| Line::from(Span::styled(row, theme.tone(tone)))));
-    lines
+    Header { lines, picks_at }
+}
+
+#[derive(Default)]
+struct Header {
+    lines: Vec<Line<'static>>,
+    /// The row the picker of the next model opens from.
+    picks_at: usize,
+}
+
+impl Header {
+    /// Paints the header, and returns where the picker of the next model opens.
+    fn paint(self, frame: &mut Frame<'_>, area: Rect, theme: &TuiTheme) -> Position {
+        frame.render_widget(Paragraph::new(self.lines).style(theme.canvas()), area);
+        cell_at(area, 0, self.picks_at)
+    }
 }
 
 /// What the run is about: the first line of its request, or its workflow when it has none.
@@ -135,7 +155,7 @@ pub(crate) fn render_run_map(
     theme: &TuiTheme,
 ) {
     let header = header_lines(app, area, theme);
-    let rows = run_rows(area, header.len());
+    let rows = run_rows(area, header.lines.len());
     let Some(run) = app.active_run.clone() else {
         let block = Block::default()
             .title(" Run Detail ")
@@ -146,7 +166,7 @@ pub(crate) fn render_run_map(
         render_status_bar(frame, rows.keys, "NORMAL", "Run", "Esc back", theme);
         return;
     };
-    frame.render_widget(Paragraph::new(header).style(theme.canvas()), rows.header);
+    let picks_at = header.paint(frame, rows.header, theme);
 
     match app.run_detail_tab {
         RunDetailTab::Dag => render_dag_tab(frame, rows.body, &run, app, theme),
@@ -159,10 +179,17 @@ pub(crate) fn render_run_map(
         render_message_keys(frame, rows.keys, theme);
         return;
     }
+    let goes_on = app.go_on_word(&run).to_lowercase();
+    let stopped;
     let hints = if run.status == yunta_domain::event::RunStatus::Stopped
         && app.can(yunta_protocol::methods::Method::RunStart)
     {
-        "C correct in a new run  u resume  Esc back"
+        stopped = if app.going_on().is_some() {
+            format!("u {goes_on}  o model  C correct in a new run  Esc back")
+        } else {
+            format!("C correct in a new run  u {goes_on}  Esc back")
+        };
+        stopped.as_str()
     } else if app.run_detail_tab == RunDetailTab::Receipt
         && run.receipt.is_some()
         && app.can(yunta_protocol::methods::Method::RunVerify)
@@ -176,6 +203,7 @@ pub(crate) fn render_run_map(
         "v live  4 events  ? keys  Esc back  i Inbox"
     };
     render_status_bar(frame, rows.keys, "NORMAL", "RunMap", hints, theme);
+    paint_picker(frame, app, picks_at, area, theme);
 }
 
 /// Renders the fullscreen `LiveSession` voice stream view.
@@ -186,14 +214,15 @@ pub(crate) fn render_live_session(
     theme: &TuiTheme,
 ) {
     let header = header_lines(app, area, theme);
-    let rows = run_rows(area, header.len());
-    frame.render_widget(Paragraph::new(header).style(theme.canvas()), rows.header);
+    let rows = run_rows(area, header.lines.len());
+    let picks_at = header.paint(frame, rows.header, theme);
     render_voice_pane(frame, rows.body, app, theme);
 
     if app.message_box.open {
         render_message_keys(frame, rows.keys, theme);
         return;
     }
+    let stopped;
     let hints = if app.session_control(yunta_protocol::methods::Method::SessionSteer)
         && app
             .active_run
@@ -201,17 +230,25 @@ pub(crate) fn render_live_session(
             .is_some_and(|run| app.run_row(run).has_session())
     {
         "m steer  ! interrupt  x stop  Esc back"
-    } else if app
+    } else if let Some(run) = app
         .active_run
         .as_ref()
-        .is_some_and(|run| run.status == yunta_domain::event::RunStatus::Stopped)
-        && app.session_control(yunta_protocol::methods::Method::RunResume)
+        .filter(|run| run.status == yunta_domain::event::RunStatus::Stopped)
+        .filter(|_| app.session_control(yunta_protocol::methods::Method::RunResume))
     {
-        "u resume  Esc back  i Inbox"
+        let model = if app.going_on().is_some() {
+            "  o model"
+        } else {
+            ""
+        };
+        let goes_on = app.go_on_word(run).to_lowercase();
+        stopped = format!("u {goes_on}{model}  Esc back  i Inbox");
+        stopped.as_str()
     } else {
         "j/k scroll  End tail  Esc back  i Inbox"
     };
     render_status_bar(frame, rows.keys, "VOICE", "LiveSession", hints, theme);
+    paint_picker(frame, app, picks_at, area, theme);
 }
 
 fn render_message_keys(frame: &mut Frame<'_>, area: Rect, theme: &TuiTheme) {
@@ -266,13 +303,6 @@ fn tab_line(app: &TuiApp, theme: &TuiTheme) -> Line<'static> {
         tab_span("2", "Voice", app.run_detail_tab == RunDetailTab::Voice),
         tab_span("3", "Receipt", app.run_detail_tab == RunDetailTab::Receipt),
         tab_span("4", "Events", app.run_detail_tab == RunDetailTab::Events),
-        Span::styled(
-            app.runner_override
-                .as_deref()
-                .map(|r| format!("runner:{r}"))
-                .unwrap_or_default(),
-            theme.tone(Tone::Accent),
-        ),
     ])
 }
 
@@ -463,6 +493,14 @@ fn render_dag_tab(
             pad_to_width(&row, node_inner_w, theme.ellipsis()),
             style,
         )));
+        let models = models_of(run, n).into_iter();
+        node_lines.extend(models.map(|words| {
+            let words = theme.words(&format!("    {words}"));
+            Line::styled(
+                truncate_to_width(&words, node_inner_w, theme.ellipsis()),
+                theme.muted(),
+            )
+        }));
     }
     if node_lines.len() > node_inner_h {
         let sel = selected_node_line.unwrap_or(0);
@@ -493,6 +531,28 @@ fn render_dag_tab(
         .border_style(theme.border(true))
         .style(theme.surface());
     frame.render_widget(Paragraph::new(node_lines).block(nodes_block), nodes_area);
+}
+
+/// The model of each session of a step: the one that runs it, once it is open, else the one it
+/// starts with. A step with several reviewers says whose each is.
+fn models_of(run: &RunView, node: &NodeRouteView) -> Vec<String> {
+    let last = run.sessions.iter().rev().filter(|session| {
+        session.node == node.path && session.visit == node.visits && !session.model_name.is_empty()
+    });
+    let opened: Vec<&SessionView> = last.collect();
+    if let [seat] = node.seats.as_slice() {
+        let words = opened.first().map(|session| session_model(session));
+        return vec![words.unwrap_or_else(|| seat.model.clone())];
+    }
+    let seats = node.seats.iter();
+    seats
+        .map(|seat| {
+            let mut own = opened.iter();
+            let own = own.find(|session| session.runner == seat.role.as_str());
+            let words = own.map(|session| session_model(session));
+            format!("{}: {}", seat.role, words.as_ref().unwrap_or(&seat.model))
+        })
+        .collect()
 }
 
 fn render_voice_pane(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme: &TuiTheme) {
@@ -608,8 +668,9 @@ fn render_message_box(
     if let Some(to) = app.recipient() {
         title.push(Span::styled(format!(" To {} ", to.step), theme.primary()));
         let runner = to.runner.map(|runner| format!("· {runner} "));
+        let model = to.model.map(|model| format!("· {model} "));
         let visit = (to.visit > 1).then(|| format!("· visit {} ", to.visit));
-        let more = runner.into_iter().chain(visit).collect::<String>();
+        let more: String = runner.into_iter().chain(model).chain(visit).collect();
         title.push(Span::styled(theme.words(&more), theme.body()));
     } else {
         let (ended, tone) = if app.message_box.text.is_empty() {

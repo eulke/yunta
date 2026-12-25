@@ -10,14 +10,19 @@
 //! the tab to its originating pane and disarming any confirmation armed from
 //! this tear-off window.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, point, prelude::*, px, size, App, Bounds, Context, Entity, FocusHandle, Focusable, Render,
-    SharedString, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
+    div, point, prelude::*, px, size, App, Bounds, Context, Entity, FocusHandle, Focusable,
+    KeyDownEvent, Render, SharedString, TitlebarOptions, Window, WindowBounds, WindowHandle,
+    WindowOptions,
 };
 
 use surco_tokens::{RadiusStep, Space, TypeRole};
+use yunta_domain::config::KnownCli;
+use yunta_protocol::views::{NodeRouteView, RunView};
+use yunta_render::views::session_model;
 
 use crate::actions::{
     ArmAdjust, ArmApprove, CloseTab, CycleTheme, DismissOverlay, FocusComposer, NewSession,
@@ -26,12 +31,14 @@ use crate::actions::{
 };
 use crate::connection::DaemonConnection;
 use crate::new_run::is_new_run;
+use crate::next_model::StoppedPlace;
 use crate::theme::{mono_font_family, ui_font_family, DesktopTheme, ZOOM_STEP};
 use crate::views::arrival::{is_arriving, way_gone, KeptParts};
 use crate::views::canvas::WorkflowCanvasView;
 use crate::views::confirmation::ConfirmationSheet;
 use crate::views::diff_and_plan::{FileInspectorView, PlanReviewView};
 use crate::views::factory_views::FactoryWorkspaceView;
+use crate::views::going_on::GoingOnView;
 use crate::views::new_run::NewRunView;
 use crate::views::palette::PaletteOverlay;
 use crate::views::talk::{last_said, MessageBoxView};
@@ -57,6 +64,7 @@ pub struct TabViewHosts<'a> {
     pub factory_view: &'a Entity<FactoryWorkspaceView>,
     pub new_run: &'a Entity<NewRunView>,
     pub message_box: &'a Entity<MessageBoxView>,
+    pub going_on: &'a Entity<GoingOnView>,
 }
 
 /// Native GPUI window hosting one torn-off workstation tab without docks.
@@ -74,6 +82,7 @@ pub struct TearOffWindow {
     factory_view: Entity<FactoryWorkspaceView>,
     new_run: Entity<NewRunView>,
     message_box: Entity<MessageBoxView>,
+    going_on: Entity<GoingOnView>,
     focus: FocusHandle,
     _bounds_persist_task: Option<gpui::Task<()>>,
 }
@@ -124,11 +133,22 @@ impl TearOffWindow {
         let workflow_canvas =
             cx.new(|cx| WorkflowCanvasView::new(store.clone(), connection.clone(), cx));
         let factory_view = cx.new(|cx| {
-            FactoryWorkspaceView::new(store.clone(), connection.clone(), cx)
+            FactoryWorkspaceView::new(store.clone(), connection.clone(), window, cx)
                 .with_confirmation(confirmation.clone(), origin)
         });
         let new_run = cx.new(|cx| NewRunView::new(store.clone(), connection.clone(), window, cx));
         let message_box = cx.new(|cx| MessageBoxView::new(store.clone(), connection.clone(), cx));
+        let going_on = cx.new(|cx| {
+            let confirmation = Some(confirmation.clone());
+            GoingOnView::new(
+                store.clone(),
+                connection.clone(),
+                confirmation,
+                origin,
+                window,
+                cx,
+            )
+        });
 
         cx.on_focus_lost(window, |this, window, cx| {
             let pane = [(this.tab.clone(), this.message_box.clone())];
@@ -200,6 +220,7 @@ impl TearOffWindow {
             factory_view,
             new_run,
             message_box,
+            going_on,
             focus: cx.focus_handle(),
             _bounds_persist_task: None,
         }
@@ -352,6 +373,7 @@ impl Render for TearOffWindow {
             factory_view: &self.factory_view,
             new_run: &self.new_run,
             message_box: &self.message_box,
+            going_on: &self.going_on,
         };
         let body = render_tab_body(&self.tab, &self.store, &self.connection, hosts, cx);
         let maintenance_banner = maintenance_reason.map(|reason| {
@@ -402,6 +424,9 @@ impl Render for TearOffWindow {
             .id("tearoff-window-root")
             .key_context("Workspace")
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                walk_controls(&this.store, event, window, cx);
+            }))
             .relative()
             .flex()
             .flex_col()
@@ -670,6 +695,30 @@ pub fn execute_canonical_tear_off(
     }
 }
 
+/// Tab moves over the controls of the window in the order they are read, wherever nothing inside
+/// takes the key. What covers the window keeps the focus to itself.
+pub(crate) fn walk_controls(
+    store: &Entity<DesktopStore>,
+    event: &KeyDownEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let stroke = &event.keystroke;
+    let s = store.read(cx);
+    let covered = s.palette_open
+        || s.armed_confirmation.is_some()
+        || s.armed_migration_confirmation.is_some();
+    if covered || stroke.key != "tab" || stroke.modifiers.control || stroke.modifiers.alt {
+        return;
+    }
+    if stroke.modifiers.shift {
+        window.focus_prev(cx);
+    } else {
+        window.focus_next(cx);
+    }
+    cx.stop_propagation();
+}
+
 /// Sends the keys somewhere when what had the focus leaves the window, which hears none
 /// otherwise. Someone who waited on the New run screen goes on in the box of the run that took
 /// its place, and someone who wrote in the box of the `dock` goes on in the one of the page that
@@ -798,6 +847,9 @@ pub fn render_tab_body(
             hosts
                 .message_box
                 .update(cx, |view, _| view.bind(run_id.clone()));
+            hosts.going_on.update(cx, |view, cx| {
+                view.show(StoppedPlace::Run(run_id.clone()), cx)
+            });
             render_session_pane(run_id, store, connection, &hosts, &theme, cx)
         }
         TabKind::File { path, line } => {
@@ -889,6 +941,22 @@ fn render_state_panel(
     panel.into_any_element()
 }
 
+/// The models the agents of `node` run, each with the CLI of its mark: those of its last visit, or
+/// those it starts with when nothing ran yet.
+fn step_models(run: &RunView, node: &NodeRouteView) -> Vec<(Option<KnownCli>, String)> {
+    let ran = run.sessions.iter().filter(|a| a.node == node.path);
+    let last = ran.clone().map(|a| a.visit).max();
+    let ran = ran.filter(|a| Some(a.visit) == last);
+    let mut models: Vec<_> = ran.map(|a| (a.cli, session_model(a))).collect();
+    if models.is_empty() {
+        let seats = node.seats.iter();
+        models = seats.map(|seat| (seat.cli, seat.model.clone())).collect();
+    }
+    let mut shown = BTreeSet::new();
+    models.retain(|(_, model)| shown.insert(model.clone()));
+    models
+}
+
 fn render_session_pane(
     run_id: &yunta_domain::id::RunId,
     store: &Entity<DesktopStore>,
@@ -897,7 +965,7 @@ fn render_session_pane(
     theme: &DesktopTheme,
     cx: &App,
 ) -> gpui::AnyElement {
-    use crate::views::components::{badge, heading, plural, run_identity, Icon};
+    use crate::views::components::{agent_mark, badge, heading, plural, run_identity, Icon};
     use crate::views::route_rail::route_rail;
     use crate::workspace::{format_run_progress, format_run_status, short_decision_id};
     use yunta_domain::event::RunStatus;
@@ -1021,15 +1089,19 @@ fn render_session_pane(
         col = col.child(block().child(crate::views::inbox::receipt(run, s, store, connection)));
     }
     if run.status == RunStatus::Stopped {
-        col = col.child(
-            div()
-                .text_color(theme.tone_warning_fg())
-                .child(crate::inbox::stop_summary(run.stop_reason.as_ref())),
-        );
-        if s.can_control_run(&run.id) && s.online() {
-            col = col.child(crate::views::factory_views::resume_controls(
-                run, store, connection, cx,
-            ));
+        if hosts.going_on.read(cx).offers(cx) {
+            col = col.child(hosts.going_on.clone());
+        } else {
+            col = col.child(
+                div()
+                    .text_color(theme.tone_warning_fg())
+                    .child(crate::inbox::stop_summary(run.stop_reason.as_ref())),
+            );
+            if s.can_control_run(&run.id) && s.online() {
+                col = col.child(crate::views::factory_views::resume_controls(
+                    run, store, connection, cx,
+                ));
+            }
         }
         if s.online() && s.can_prepare_correction(run) {
             let conn = connection.clone();
@@ -1093,7 +1165,7 @@ fn render_session_pane(
         );
     }
     let mut route = block().child(heading("Run map", 16., theme));
-    let mut linked_tasks = std::collections::BTreeSet::new();
+    let mut linked_tasks = BTreeSet::new();
     let mut nodes: Vec<_> = run.route.nodes.iter().collect();
     nodes.sort_by_key(|n| {
         !(n.parked_by.is_some() || matches!(n.status.as_str(), "failed" | "running" | "waiting"))
@@ -1165,6 +1237,22 @@ fn render_session_pane(
                         .flex_1()
                         .min_w_0()
                         .child(heading(node.path.to_string(), 13., theme))
+                        .children(step_models(run, node).into_iter().enumerate().map(
+                            |(at, (cli, model))| {
+                                let id = format!("run-model-{}-{at}", node.path);
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(theme.scaled(6.))
+                                    .text_size(theme.scaled(12.))
+                                    .text_color(theme.ink_muted())
+                                    .child(agent_mark(cli, theme, 14., theme.ink_muted()))
+                                    .child(gpui::Text::new(
+                                        SharedString::from(id).into(),
+                                        model.into(),
+                                    ))
+                            },
+                        ))
                         .children(details.into_iter().map(|text| {
                             div()
                                 .text_size(theme.scaled(12.))

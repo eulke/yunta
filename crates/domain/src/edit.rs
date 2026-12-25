@@ -49,6 +49,9 @@ pub enum WorkflowEdit {
     },
     /// Removes one key from the workflow root (`node: None`) or from a node (`node: Some(id)`).
     RemoveKey { node: Option<String>, key: String },
+    /// Makes `runner` the one of every step that names none, or leaves the workflow without one.
+    /// The rest of its `defaults:` stays as it is written.
+    SetDefaultRunner { runner: Option<String> },
     /// Connects `from` -> `to` by adding `from` to `to`'s `after` list.
     Connect { from: String, to: String },
     /// Disconnects `from` -> `to` by removing `from` from `to`'s `after` list.
@@ -174,8 +177,8 @@ pub fn detect_prior_starter_pinned_models(source: &str) -> Vec<(String, String)>
     matches
 }
 
-/// Switches matching starter pins to automatic selection, keeping an explicit
-/// `auto` scalar when a comment belongs to the entry. Uses
+/// Takes the version an earlier starter wrote out of `runner_names`, so each follows the default
+/// of its provider. An entry a comment belongs to keeps its line, as `model: auto`. Uses
 /// lossless `yaml-edit` CST mutation, preserving comments, blank lines, quote style,
 /// `effort`, `fallback`, `commands`, `permissions`, and key order.
 pub fn migrate_config_remove_pinned_models(
@@ -301,6 +304,25 @@ pub fn apply_edit(source: &str, edit: &WorkflowEdit) -> Result<String, EditError
                 return Err(EditError::KeyNotFound { key: key.clone() });
             }
             target.remove(key.as_str());
+            Ok(yaml_file.to_string())
+        }
+        WorkflowEdit::SetDefaultRunner { runner } => {
+            let defaults = root_map.get_mapping("defaults");
+            match (defaults, runner) {
+                (Some(defaults), Some(runner)) => map_set(&defaults, &"runner", &runner.as_str()),
+                (None, Some(runner)) => {
+                    let defaults = Mapping::new();
+                    map_set(&defaults, &"runner", &runner.as_str());
+                    map_set(&root_map, &"defaults", &defaults);
+                }
+                (Some(defaults), None) => {
+                    defaults.remove("runner");
+                    if defaults.is_empty() {
+                        root_map.remove("defaults");
+                    }
+                }
+                (None, None) => {}
+            }
             Ok(yaml_file.to_string())
         }
         WorkflowEdit::Connect { from, to } => {
@@ -1347,6 +1369,33 @@ nodes: { plan: { kind: agent, prompt: "hi", outputs: { tasks: tasks } }, gate: {
         assert!(parsed_flow
             .nodes
             .contains_key(&crate::id::NodeId::parse("step-one").unwrap()));
+    }
+
+    /// Reached by: `crates/desktop/src/views/canvas/runners.rs`
+    #[test]
+    fn the_default_runner_changes_alone() {
+        let runner = |source: &str, runner: Option<&str>| {
+            let runner = runner.map(str::to_owned);
+            apply_edits(source, &[WorkflowEdit::SetDefaultRunner { runner }]).unwrap()
+        };
+        let node = "nodes:\n  plan:\n    kind: agent\n    prompt: Plan it\n";
+        let has_more = format!(
+            "version: 1\ndefaults:\n  # Every step.\n  runner: builder\n  loads: run\n{node}"
+        );
+        let changed = runner(&has_more, Some("fixer"));
+        assert_eq!(changed, has_more.replace("builder", "fixer"));
+        let gone = runner(&has_more, None);
+        assert!(gone.contains("loads: run"), "{gone}");
+        assert!(parse_workflow(&gone).unwrap().defaults.runner.is_none());
+
+        let alone = format!("version: 1\ndefaults: {{ runner: builder }}\n{node}");
+        assert!(!runner(&alone, None).contains("defaults"));
+
+        let without = format!("version: 1\n{node}");
+        let named = parse_workflow(&runner(&without, Some("builder"))).unwrap();
+        let named = named.defaults.runner.map(|runner| runner.to_string());
+        assert_eq!(named.as_deref(), Some("builder"));
+        assert_eq!(runner(&without, None), without);
     }
 
     #[test]

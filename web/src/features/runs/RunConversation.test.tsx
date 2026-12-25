@@ -33,6 +33,10 @@ const sessions = ["one", "two"].map((id, index) => ({
   visit: 1,
   node: `step-${index}`,
   runner: "tester",
+  model: "claude-opus-5-6",
+  model_name: "Opus 5.6",
+  effort: "high",
+  cli: "claude",
 }));
 function panel(active = true) {
   const run = {
@@ -62,7 +66,13 @@ function starting(came = false, canRun = true) {
     status: "running",
     sessions: came ? [sessions[0]] : [],
     route: {
-      nodes: [],
+      nodes: [
+        {
+          path: "sort",
+          visits: 0,
+          seats: [{ role: "tester", runner: "tester", cli: "claude", model: "Opus 5.6 · High" }],
+        },
+      ],
       stops: [
         { kind: "command", label: "check", mark: "running" },
         { kind: "agent", label: "sort", mark: "ahead", runners: ["tester"] },
@@ -99,6 +109,14 @@ describe("before the first session", () => {
     });
     expect(draft().value).toBe("");
     expect(await screen.findByText(/You · Accepted by Yunta/)).toBeTruthy();
+  });
+
+  it("says the exact model before the agent comes and while it works", () => {
+    voices.heard = false;
+    const view = render(starting());
+    expect(screen.getByText("Opus 5.6 · High")).toBeTruthy();
+    view.rerender(starting(true));
+    expect(screen.getByText("Opus 5.6 · High")).toBeTruthy();
   });
 
   it("gives no box to a person who may only read", () => {

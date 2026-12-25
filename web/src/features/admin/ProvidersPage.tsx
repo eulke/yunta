@@ -1,5 +1,5 @@
-import { Cpu } from "lucide-react";
-import { useState } from "react";
+import { RefreshCw } from "lucide-react";
+import { useEffect, useId, useState, useSyncExternalStore } from "react";
 import {
   EmptyState,
   ErrorBanner,
@@ -7,22 +7,26 @@ import {
   MaintenanceNotice,
 } from "../../components/StateNotice";
 import { Button, type SemanticTone, TonePill } from "../../components/ui";
+import { useNow } from "../../lib/useNow";
 import { hasMinimumRole } from "../../protocol/client";
 import type {
   GatewayStatusState,
   LaunchIssueView,
-  ModelDiscoverySource,
   ProbeStepState,
   ProviderGatewayStatusView,
-  ProviderModelCatalogView,
+  ProviderModelsView,
   ProviderProbeResult,
 } from "../../protocol/generated";
 import {
   useMaintenanceState,
-  useProviderModels,
   useProviderProbeMutation,
   useProviders,
 } from "../../protocol/queries";
+import { Connected } from "../models/connected";
+import { knownCli, providerName } from "../models/model";
+import { CHECKING, LOOK_FOR_NEW_MODELS } from "../models/modelPicker";
+import { ProviderMark } from "../models/ProviderMark";
+import { type ProviderList, ProviderLists } from "../models/providerLists";
 
 const GATEWAY_STATE_META: Record<GatewayStatusState, { label: string; tone: SemanticTone }> = {
   configured: { label: "Configured", tone: "success" },
@@ -218,54 +222,50 @@ function ProviderProbeBlock({ providerId }: { providerId: string }) {
   );
 }
 
-const DISCOVERY_SOURCE_META: Record<ModelDiscoverySource, { label: string; tone: SemanticTone }> = {
-  live: { label: "Live", tone: "success" },
-  observed: { label: "Observed", tone: "info" },
-  rolling_aliases: { label: "Rolling aliases", tone: "accent" },
-  unavailable: { label: "Unavailable", tone: "warning" },
-};
-
-function ProviderModelCatalogBlock({ catalog }: { catalog: ProviderModelCatalogView }) {
-  const sourceMeta = DISCOVERY_SOURCE_META[catalog.source];
-  const providerModels = catalog.models ?? [];
-
+/** What a provider offers, and how much a person can count on it. */
+function ProviderModelsBlock({
+  list: { byDefault, families, checked, why, ranOut },
+}: {
+  list: ProviderList;
+}) {
   return (
-    <div className="space-y-2 border-t border-border-subtle pt-2.5 min-w-0">
-      <div className="flex flex-wrap items-center gap-1.5">
-        <span className="text-caption font-medium text-ink-muted mr-1">Models</span>
-        {catalog.supports_auto ? <TonePill tone="info">Auto (provider default)</TonePill> : null}
-        <TonePill tone={sourceMeta.tone}>{sourceMeta.label}</TonePill>
+    <div className="space-y-2 border-t border-border-subtle pt-2.5 min-w-0 text-caption">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+        <h3 className="font-medium text-ink-primary">Models</h3>
+        <span className="text-ink-muted">{checked}</span>
       </div>
-
-      {catalog.default_model ? (
-        <p className="text-caption text-ink-muted break-words">
-          Default model:{" "}
-          <span className="font-mono text-ink-primary break-all">{catalog.default_model}</span>
-        </p>
-      ) : null}
-
-      {providerModels.length > 0 ? (
-        <div className="flex flex-wrap gap-1.5">
-          {providerModels.map((m) => (
-            <span
-              key={m}
-              className={`rounded-xs border px-2 py-0.5 font-mono text-caption break-all ${
-                m === catalog.default_model
-                  ? "border-tone-accent-border bg-tone-accent-bg/40 text-tone-accent-fg"
-                  : "border-border-subtle bg-surface-subtle text-ink-body"
-              }`}
-            >
-              {m}
-            </span>
+      {ranOut ? <p className="text-tone-warning-fg">{ranOut}</p> : null}
+      {byDefault ? <p className="text-ink-body">{byDefault}</p> : null}
+      {families.length > 0 ? (
+        <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
+          {families.map(({ name, versions }) => (
+            <div key={name} className="contents">
+              <dt className="text-ink-muted">{name}</dt>
+              <dd className="min-w-0 text-ink-primary break-words">{versions}</dd>
+            </div>
           ))}
-        </div>
-      ) : !catalog.note ? (
-        <p className="text-caption text-ink-muted">No discovered model IDs yet.</p>
+        </dl>
       ) : null}
+      {why ? <p className="text-ink-muted break-words">{why}</p> : null}
+    </div>
+  );
+}
 
-      {catalog.note ? (
-        <p className="text-caption text-ink-muted break-words">{catalog.note}</p>
-      ) : null}
+function ProviderHeading({
+  id,
+  name,
+  cli,
+}: {
+  id: string;
+  name: string;
+  cli: ProviderModelsView["cli"];
+}) {
+  return (
+    <div className="flex items-center gap-2 min-w-0 text-ink-primary">
+      <ProviderMark cli={cli ?? null} />
+      <h2 id={id} className="text-title3 truncate">
+        {name}
+      </h2>
     </div>
   );
 }
@@ -273,24 +273,49 @@ function ProviderModelCatalogBlock({ catalog }: { catalog: ProviderModelCatalogV
 export function ProvidersPage() {
   const { maintenanceReason, workspaceReady, initQuery } = useMaintenanceState();
   const providersQuery = useProviders(workspaceReady);
-  const modelsQuery = useProviderModels(workspaceReady);
+  const [lists] = useState(() => new Connected(new ProviderLists()));
+  useSyncExternalStore(lists.subscribe, lists.version);
+  useEffect(() => {
+    if (workspaceReady) lists.ask((model) => model.shown());
+  }, [lists, workspaceReady]);
+  const now = useNow();
+  const headingOf = useId();
 
+  const { model } = lists;
   const providers = providersQuery.data ?? [];
-  const modelCatalogs = modelsQuery.data ?? [];
-  const providerIds = new Set(providers.map((p) => p.id));
-  const standaloneCatalogs = modelCatalogs.filter((c) => !providerIds.has(c.provider));
-  const hasAnyEntries = providers.length > 0 || standaloneCatalogs.length > 0;
+  const listed = model.providers();
+  const isListing = listed.length === 0 && model.isChecking();
+  const others = listed.filter(({ provider }) => providers.every(({ id }) => id !== provider));
+  const hasAnyEntries = listed.length > 0 || providers.length > 0;
 
   return (
     <main className="mx-auto w-full max-w-4xl px-4 py-7 md:px-9 md:py-9 space-y-5">
-      <div>
-        <p className="text-caption font-medium uppercase tracking-wider text-ink-muted">
-          Operations
-        </p>
-        <h1 className="mt-1 text-title1 text-ink-primary">Providers</h1>
-        <p className="mt-1 text-body text-ink-muted">
-          Agent CLI drivers, availability, egress hosts, and discovered models.
-        </p>
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <p className="text-caption font-medium uppercase tracking-wider text-ink-muted">
+            Operations
+          </p>
+          <h1 className="mt-1 text-title1 text-ink-primary">Providers</h1>
+          <p className="mt-1 text-body text-ink-muted">
+            The agents Yunta can run here, the models each one offers and what it can reach.
+          </p>
+        </div>
+        <div className="flex items-center gap-3">
+          <span role="status" className="text-caption text-ink-muted empty:absolute">
+            {model.isChecking() ? CHECKING : null}
+          </span>
+          <Button
+            size="sm"
+            disabled={!workspaceReady}
+            onClick={() => lists.ask((each) => each.lookForNew())}
+          >
+            <RefreshCw
+              aria-hidden
+              className={`size-3.5 ${model.isChecking() ? "motion-safe:animate-spin" : ""}`}
+            />
+            {LOOK_FOR_NEW_MODELS}
+          </Button>
+        </div>
       </div>
 
       {maintenanceReason ? (
@@ -304,11 +329,13 @@ export function ProvidersPage() {
             />
           ) : null}
 
-          {modelsQuery.isError ? (
-            <ErrorBanner error={modelsQuery.error} onRetry={() => void modelsQuery.refetch()} />
+          {model.hasFailed() ? (
+            <p role="alert" className="text-body text-tone-danger-fg">
+              Yunta could not read the models of the providers.
+            </p>
           ) : null}
 
-          {!workspaceReady || providersQuery.isLoading || modelsQuery.isLoading ? (
+          {!workspaceReady || providersQuery.isLoading || isListing ? (
             <LoadingSkeleton rows={3} label="Loading providers" />
           ) : !hasAnyEntries ? (
             <EmptyState
@@ -318,17 +345,21 @@ export function ProvidersPage() {
           ) : (
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               {providers.map((provider) => {
-                const catalog = modelCatalogs.find((c) => c.provider === provider.id);
+                const view = listed.find((list) => list.provider === provider.id);
+                const cli = view ? view.cli : knownCli(provider.id);
+                const list = model.of(provider.id, now);
                 return (
                   <section
                     key={provider.id}
+                    aria-labelledby={`${headingOf}-${provider.id}`}
                     className="min-w-0 rounded-md border border-border-subtle bg-surface-base p-4 space-y-3"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <Cpu className="h-4 w-4 text-ink-muted shrink-0" />
-                        <h2 className="text-title3 text-ink-primary truncate">{provider.id}</h2>
-                      </div>
+                      <ProviderHeading
+                        id={`${headingOf}-${provider.id}`}
+                        name={view?.provider_name ?? providerName(provider.id, cli ?? null)}
+                        cli={cli}
+                      />
                       <TonePill tone={provider.available ? "success" : "danger"}>
                         {provider.available ? "available" : "unavailable"}
                       </TonePill>
@@ -357,25 +388,28 @@ export function ProvidersPage() {
                       <ProviderProbeBlock providerId={provider.id} />
                     ) : null}
 
-                    {catalog ? <ProviderModelCatalogBlock catalog={catalog} /> : null}
+                    {list ? <ProviderModelsBlock list={list} /> : null}
                   </section>
                 );
               })}
 
-              {standaloneCatalogs.map((catalog) => (
-                <section
-                  key={catalog.provider}
-                  className="min-w-0 rounded-md border border-border-subtle bg-surface-base p-4 space-y-3"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <Cpu className="h-4 w-4 text-ink-muted shrink-0" />
-                      <h2 className="text-title3 text-ink-primary truncate">{catalog.provider}</h2>
-                    </div>
-                  </div>
-                  <ProviderModelCatalogBlock catalog={catalog} />
-                </section>
-              ))}
+              {others.map(({ provider, provider_name, cli }) => {
+                const list = model.of(provider, now);
+                return (
+                  <section
+                    key={provider}
+                    aria-labelledby={`${headingOf}-${provider}`}
+                    className="min-w-0 rounded-md border border-border-subtle bg-surface-base p-4 space-y-3"
+                  >
+                    <ProviderHeading
+                      id={`${headingOf}-${provider}`}
+                      name={provider_name}
+                      cli={cli}
+                    />
+                    {list ? <ProviderModelsBlock list={list} /> : null}
+                  </section>
+                );
+              })}
             </div>
           )}
         </>

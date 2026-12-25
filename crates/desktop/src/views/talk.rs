@@ -10,12 +10,11 @@ use gpui::{
 };
 use yunta_domain::id::RunId;
 use yunta_protocol::views::RunView;
+use yunta_render::views::session_model;
 
-use super::components::Icon;
+use super::components::agent_mark;
 use super::text_input::{TextInput, TextInputEvent};
-use super::writing_box::{
-    send_button, walk_controls, writing_box, SendFace, LETTER, LINE, MOST_HEIGHT,
-};
+use super::writing_box::{send_button, writing_box, SendFace, LETTER, LINE, MOST_HEIGHT};
 use crate::actions::SendMessage;
 use crate::connection::DaemonConnection;
 use crate::theme::DesktopTheme;
@@ -186,7 +185,6 @@ impl Render for MessageBoxView {
         let writing = self.text.focus_handle(cx).is_focused(window);
         let message_box = writing_box("message-box", "Message", writing, &t)
             .key_context("MessageBox")
-            .on_key_down(walk_controls)
             .on_action(cx.listener(|view, _: &SendMessage, _, cx| view.send(cx)))
             .child(
                 div()
@@ -234,7 +232,10 @@ pub(crate) fn last_said(
     t: &DesktopTheme,
 ) -> Option<AnyElement> {
     let (who, agent) = match store.recipient(run) {
-        Recipient::Live(agent) => (format!("{} · {}", agent.runner, agent.model), Some(agent)),
+        Recipient::Live(agent) => (
+            format!("{} · {}", agent.runner, session_model(agent)),
+            Some(agent),
+        ),
         Recipient::Coming(stop) => {
             let runner = stop.only_runner().map(ToString::to_string);
             (runner.unwrap_or_else(|| stop.label.clone()), None)
@@ -283,7 +284,12 @@ pub(crate) fn last_said(
                     .text_size(t.scaled(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.ink_primary())
-                    .child(Icon::Agent.draw(t, 16., t.ink_primary()))
+                    .child(agent_mark(
+                        agent.and_then(|a| a.cli),
+                        t,
+                        16.,
+                        t.ink_primary(),
+                    ))
                     .child(gpui::Text::new("run-talk-who".into(), who.into())),
             )
             .when(!heard, |talk| {

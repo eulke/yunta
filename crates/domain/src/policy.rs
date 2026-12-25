@@ -5,6 +5,9 @@
 //! ceilings can only tighten (never widen) when descending from organization to
 //! project layers, and signed bundles are verified in memory without per-step
 //! network calls.
+//!
+//! An empty allowlist sets no limit, so two layers that share nothing cannot meet in an empty
+//! list. They meet in one entry that no name matches.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,9 +17,20 @@ use ed25519_compact::{KeyPair, PublicKey, Seed, Signature};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use yunta_provider_catalog::KnownCli;
 
+use crate::config::provider_name;
+use crate::id::ProviderId;
 use crate::ingestion::{UntrustedMode, MAX_ADOPTION_LEVEL};
 use crate::metrics::ActorAttributionCeiling;
+use crate::model::{is_of_family, says_default, Model};
+
+/// The one entry of an allowlist that allows nothing. No provider, model, publisher or registry
+/// has a name with a parenthesis.
+const NOTHING: &str = "(nothing)";
+
+/// The model of a [`ModelEntry`] that allows every one.
+const ANY_MODEL: &str = "*";
 
 /// Default maximum retention window in days for organization metrics (`90` days).
 pub const DEFAULT_METRICS_RETENTION_DAYS: u32 = 90;
@@ -54,7 +68,10 @@ pub struct OrgPolicy {
     /// Allowed provider ids (empty means all providers permitted).
     #[serde(default)]
     pub providers_allow: Vec<String>,
-    /// Allowed model ids (empty means all models permitted).
+    /// Allowed models, each `[provider/]<family | exact ID | *>` (empty means all models
+    /// permitted). The provider is the ID of a CLI, for every profile that runs it, or the name of
+    /// one profile. What stands before the first slash is always the provider, so an ID with a
+    /// slash goes after its own: `agent/lab/one`.
     #[serde(default)]
     pub models_allow: Vec<String>,
     /// Allowed pack publishers (empty means any publisher permitted).
@@ -306,53 +323,88 @@ impl OrgPolicy {
         }
     }
 
-    /// Checks whether `provider` is permitted by `providers_allow` without requiring a model pin.
-    ///
-    /// Used by provider-only entrypoints such as `box.run --provider` and `provider.models`
-    /// catalog discovery that do not run a model turn.
-    pub fn check_provider(&self, provider: &str) -> Result<(), (&'static str, String)> {
-        if !self.providers_allow.is_empty() && !self.providers_allow.iter().any(|p| p == provider) {
+    /// The list that leaves `provider`, which runs `cli`, out of every project: the names, when
+    /// its own is not among them, or the entries for models, when none speaks of it. `None` when
+    /// some session of it may start. What launches a provider and runs no model asks this alone.
+    #[must_use]
+    pub fn leaving_out(&self, provider: &str, cli: Option<KnownCli>) -> Option<&[String]> {
+        let (names, entries) = (&self.providers_allow, &self.models_allow);
+        if !names.is_empty() && !names.iter().any(|name| name == provider) {
+            return Some(names);
+        }
+        let speaks = |text: &String| ModelEntry::read(text).speaks_of(provider, cli);
+        (!entries.is_empty() && !entries.iter().any(speaks)).then_some(entries)
+    }
+
+    /// Checks whether a session of `provider`, which runs `cli`, may run `model`: the ID of a
+    /// version, the name of a family whose newest version nobody knows, or `None` when the
+    /// provider decides and does not say which one it runs. That last one is refused under any
+    /// limit but `*`, because nothing says it is inside.
+    pub fn check_provider_and_model(
+        &self,
+        provider: &str,
+        cli: Option<KnownCli>,
+        model: Option<&str>,
+    ) -> Result<(), (&'static str, String)> {
+        if let Some(allowed) = self.leaving_out(provider, cli) {
             return Err((
                 "policy_provider_denied",
                 format!(
                     "provider `{provider}` is not allowed by organization policy (allowed: {})",
-                    self.providers_allow.join(", ")
+                    allowed.join(", ")
                 ),
             ));
         }
-        Ok(())
+        let model = model.map(str::trim).filter(|model| !says_default(model));
+        if self.allows_model(provider, cli, model) {
+            return Ok(());
+        }
+        let Some(model) = model else {
+            let name = provider_called(provider, cli);
+            return Err((
+                "policy_model_pin_required",
+                format!("The organization allows only some models and {name} does not say which one its default is. Pick a version."),
+            ));
+        };
+        Err((
+            "policy_model_denied",
+            format!(
+                "model `{model}` is not allowed by organization policy (allowed: {})",
+                self.models_allow.join(", ")
+            ),
+        ))
     }
 
-    /// Checks whether `provider` and optional `model` pin are permitted by `providers_allow`
-    /// and `models_allow`. When `models_allow` is non-empty, `model: None` (automatic) is refused
-    /// fail-closed with `policy_model_pin_required`.
-    pub fn check_provider_and_model(
-        &self,
-        provider: &str,
-        model: Option<&str>,
-    ) -> Result<(), (&'static str, String)> {
-        self.check_provider(provider)?;
-        if !self.models_allow.is_empty() {
-            let Some(pinned) = model.map(str::trim).filter(|m| !m.is_empty()) else {
-                return Err((
-                    "policy_model_pin_required",
-                    format!(
-                        "organization policy restricts allowed models ({}); pin an explicit `model:` on this runner",
-                        self.models_allow.join(", ")
-                    ),
-                ));
-            };
-            if !self.models_allow.iter().any(|m| m == pinned) {
-                return Err((
-                    "policy_model_denied",
-                    format!(
-                        "model `{pinned}` is not allowed by organization policy (allowed: {})",
-                        self.models_allow.join(", ")
-                    ),
-                ));
-            }
+    /// Whether the organization keeps `model` of `provider`, which runs `cli`, from every
+    /// session, so a person cannot pick it.
+    #[must_use]
+    pub fn refuses(&self, provider: &str, cli: Option<KnownCli>, model: &Model) -> bool {
+        self.check_provider_and_model(provider, cli, Some(&model.id))
+            .is_err()
+    }
+
+    /// The entries of `models_allow` that speak of `provider`, which runs `cli`, without the
+    /// provider: what a token for one of its sessions carries. Empty when nothing limits them.
+    #[must_use]
+    pub fn models_allowed_on(&self, provider: &str, cli: Option<KnownCli>) -> Vec<String> {
+        if self.allows_model(provider, cli, None) {
+            return Vec::new();
         }
-        Ok(())
+        let entries = self.models_allow.iter().map(|text| ModelEntry::read(text));
+        let of_provider = entries.filter(|entry| entry.speaks_of(provider, cli));
+        let mut models: Vec<String> = of_provider.map(|entry| entry.model.to_owned()).collect();
+        if models.is_empty() {
+            models.push(NOTHING.to_owned());
+        }
+        models
+    }
+
+    fn allows_model(&self, provider: &str, cli: Option<KnownCli>, model: Option<&str>) -> bool {
+        let allows = |text: &String| {
+            let entry = ModelEntry::read(text);
+            entry.speaks_of(provider, cli) && entry.names(cli, model)
+        };
+        self.models_allow.is_empty() || self.models_allow.iter().any(allows)
     }
 
     /// Returns `true` when `host` matches any exact or wildcard entry in `network_hosts_deny`.
@@ -362,6 +414,65 @@ impl OrgPolicy {
             .iter()
             .any(|pattern| host_matches_deny_pattern(host, pattern))
     }
+}
+
+/// One entry of `models_allow`, taken apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ModelEntry<'a> {
+    /// Absent when the entry speaks of every provider.
+    provider: Option<&'a str>,
+    /// A family, an exact ID or [`ANY_MODEL`].
+    model: &'a str,
+}
+
+impl<'a> ModelEntry<'a> {
+    fn read(text: &'a str) -> Self {
+        let (provider, model) = match text.split_once('/') {
+            Some((provider, model)) => (Some(provider.trim()), model),
+            None => (None, text),
+        };
+        Self {
+            provider,
+            model: model.trim(),
+        }
+    }
+
+    /// The ID of a CLI speaks of who runs it and never of an agent that only has its name.
+    fn speaks_of(&self, provider: &str, cli: Option<KnownCli>) -> bool {
+        self.provider
+            .is_none_or(|name| match KnownCli::from_id(name) {
+                Some(named) => cli == Some(named),
+                None => name == provider,
+            })
+    }
+
+    /// Whether `model` of a provider that runs `cli` is one the entry names. `None` is a model
+    /// nobody knows, which only an entry for every one names.
+    fn names(&self, cli: Option<KnownCli>, model: Option<&str>) -> bool {
+        let is_named = |id| id == self.model || is_of_family(cli, id, self.model);
+        self.model == ANY_MODEL || model.is_some_and(is_named)
+    }
+}
+
+/// Whether `allowed`, the models a token of a session on `cli` carries, holds `model`. An empty
+/// list holds every one.
+#[must_use]
+pub fn token_allows_model(allowed: &[String], cli: Option<KnownCli>, model: &str) -> bool {
+    let names = |entry: &String| {
+        let whole = ModelEntry {
+            provider: None,
+            model: entry,
+        };
+        whole.names(cli, Some(model))
+    };
+    allowed.is_empty() || allowed.iter().any(names)
+}
+
+fn provider_called(provider: &str, cli: Option<KnownCli>) -> String {
+    ProviderId::parse(provider).map_or_else(
+        |_| provider.to_owned(),
+        |provider| provider_name(&provider, cli),
+    )
 }
 
 /// Returns `true` when `host` matches a policy deny `pattern` (exact match, `*`, `*.suffix`,
@@ -716,6 +827,7 @@ fn canonical_bundle_payload_with_empty_learning_allow(
     serde_json_canonicalizer::to_vec(&env).ok()
 }
 
+/// The entries both lists write, word for word, which allow no more than either of them.
 fn intersect_allowlist(upper: &[String], lower: &[String]) -> Vec<String> {
     if upper.is_empty() {
         return lower.to_vec();
@@ -724,11 +836,15 @@ fn intersect_allowlist(upper: &[String], lower: &[String]) -> Vec<String> {
         return upper.to_vec();
     }
     let lower_set: BTreeSet<&str> = lower.iter().map(String::as_str).collect();
-    upper
+    let mut shared: Vec<String> = upper
         .iter()
         .filter(|item| lower_set.contains(item.as_str()))
         .cloned()
-        .collect()
+        .collect();
+    if shared.is_empty() {
+        shared.push(NOTHING.to_owned());
+    }
+    shared
 }
 
 fn union_lists(a: &[String], b: &[String]) -> Vec<String> {
@@ -962,30 +1078,151 @@ mod tests {
         );
     }
 
-    #[test]
-    fn org_policy_check_provider_and_model_enforces_pin_when_models_allow_non_empty() {
-        let open_policy = OrgPolicy::default();
-        assert!(open_policy.check_provider_and_model("claude", None).is_ok());
-
-        let pinned_policy = OrgPolicy {
-            providers_allow: vec!["claude".into()],
-            models_allow: vec!["claude-sonnet-5-5".into()],
+    fn allowing(models: &[&str]) -> OrgPolicy {
+        OrgPolicy {
+            models_allow: models.iter().map(ToString::to_string).collect(),
             ..OrgPolicy::default()
-        };
-        let (rule, msg) = pinned_policy
-            .check_provider_and_model("claude", None)
+        }
+    }
+
+    const CLAUDE: Option<KnownCli> = Some(KnownCli::Claude);
+    const CODEX: Option<KnownCli> = Some(KnownCli::Codex);
+    const ANTIGRAVITY: Option<KnownCli> = Some(KnownCli::Antigravity);
+
+    #[test]
+    fn an_entry_names_a_family_an_id_or_everything_of_a_provider() {
+        let opus = Some("claude-opus-5-6");
+        for (entry, provider, cli, model, allowed) in [
+            ("claude-opus-5-6", "claude", CLAUDE, opus, true),
+            ("claude-opus-5-5", "claude", CLAUDE, opus, false),
+            ("opus", "claude", CLAUDE, opus, true),
+            ("opus", "claude", CLAUDE, Some("opus"), true),
+            ("claude-opus-5-6", "claude", CLAUDE, Some("opus"), false),
+            ("sonnet", "claude", CLAUDE, opus, false),
+            ("claude/opus", "claude", CLAUDE, opus, true),
+            ("claude/opus", "team", CLAUDE, opus, true),
+            ("team/opus", "team", CLAUDE, opus, true),
+            ("team/opus", "claude", CLAUDE, opus, false),
+            ("claude/opus", "antigravity", ANTIGRAVITY, opus, false),
+            ("claude-opus", "antigravity", ANTIGRAVITY, opus, true),
+            ("claude/*", "claude", CLAUDE, opus, true),
+            ("claude/*", "claude", CLAUDE, None, true),
+            ("*", "antigravity", ANTIGRAVITY, None, true),
+            ("claude/*", "antigravity", ANTIGRAVITY, None, false),
+            ("opus", "claude", CLAUDE, None, false),
+            ("lab/one", "lab", None, Some("one"), true),
+            ("lab/one", "agent", None, Some("lab/one"), false),
+            ("agent/lab/one", "agent", None, Some("lab/one"), true),
+            ("claude/opus", "codex", CODEX, Some("claude/opus"), false),
+            ("claude/*", "codex", CODEX, Some("claude/*"), false),
+            ("claude/*", "claude", CODEX, Some("gpt-6.3-astra"), false),
+            ("claude/*", "claude", None, Some("opus"), false),
+        ] {
+            let checked = allowing(&[entry]).check_provider_and_model(provider, cli, model);
+            assert_eq!(checked.is_ok(), allowed, "{entry} for {provider} {model:?}");
+        }
+    }
+
+    #[test]
+    fn a_default_nobody_knows_is_refused_with_what_to_do() {
+        let (rule, message) = allowing(&["opus"])
+            .check_provider_and_model("antigravity", ANTIGRAVITY, Some("auto"))
             .unwrap_err();
         assert_eq!(rule, "policy_model_pin_required");
-        assert!(msg.contains("claude-sonnet-5-5"));
-
-        let (rule_denied, _) = pinned_policy
-            .check_provider_and_model("claude", Some("other-model"))
+        assert_eq!(message, "The organization allows only some models and Antigravity does not say which one its default is. Pick a version.");
+        let (rule, message) = allowing(&["opus", "gpt-6.3-astra"])
+            .check_provider_and_model("claude", CLAUDE, Some("claude-haiku-5-5"))
             .unwrap_err();
-        assert_eq!(rule_denied, "policy_model_denied");
-
-        assert!(pinned_policy
-            .check_provider_and_model("claude", Some("claude-sonnet-5-5"))
+        assert_eq!(rule, "policy_model_denied");
+        assert!(message.contains("`claude-haiku-5-5`") && message.contains("opus, gpt-6.3-astra"));
+        let open = OrgPolicy::default();
+        assert!(open
+            .check_provider_and_model("claude", CLAUDE, None)
             .is_ok());
+    }
+
+    #[test]
+    fn two_layers_keep_the_entries_both_write_and_allow_nothing_when_they_share_none() {
+        let met = |upper: &[&str], lower: &[&str]| allowing(upper).clamp_lower(&allowing(lower));
+        for (upper, lower, kept) in [
+            (
+                &["opus", "codex/*"][..],
+                &["codex/*", "haiku"][..],
+                "codex/*",
+            ),
+            (&["opus"], &[], "opus"),
+            (&[], &["opus"], "opus"),
+            (&["opus"], &["haiku"], NOTHING),
+        ] {
+            assert_eq!(
+                met(upper, lower).models_allow,
+                [kept],
+                "{upper:?} and {lower:?}"
+            );
+        }
+        let nothing = met(&["opus"], &["haiku"]);
+        for model in [None, Some("opus"), Some("haiku"), Some("claude-opus-5-6")] {
+            assert!(nothing
+                .check_provider_and_model("claude", CLAUDE, model)
+                .is_err());
+        }
+        let below = nothing.clamp_lower(&allowing(&["opus"]));
+        assert_eq!(below.models_allow, [NOTHING]);
+
+        let only = |provider: &str| OrgPolicy {
+            providers_allow: vec![provider.into()],
+            ..OrgPolicy::default()
+        };
+        let neither = only("claude").clamp_lower(&only("codex"));
+        assert!(neither.leaving_out("claude", CLAUDE).is_some());
+        assert!(neither.leaving_out("codex", CODEX).is_some());
+    }
+
+    #[test]
+    fn a_provider_is_left_out_by_the_names_or_when_no_entry_speaks_of_it() {
+        let policy = |names: &[&str], models: &[&str]| OrgPolicy {
+            providers_allow: names.iter().map(ToString::to_string).collect(),
+            ..allowing(models)
+        };
+        for (names, models, provider, cli, allowed) in [
+            (&[][..], &[][..], "codex", CODEX, None),
+            (&["claude"], &[], "codex", CODEX, Some("claude")),
+            (&["claude"], &[], "team", CLAUDE, Some("claude")),
+            (&[], &["claude/opus"], "codex", CODEX, Some("claude/opus")),
+            (&[], &["claude/opus"], "team", CLAUDE, None),
+            (&[], &["opus"], "codex", CODEX, None),
+            (&["codex"], &["claude/*"], "codex", CODEX, Some("claude/*")),
+        ] {
+            let policy = policy(names, models);
+            let left_out = policy.leaving_out(provider, cli);
+            let words = left_out.map(|allowed| allowed.join(", "));
+            assert_eq!(words.as_deref(), allowed, "{names:?} {models:?} {provider}");
+            if let Some(allowed) = allowed {
+                let (rule, message) = policy
+                    .check_provider_and_model(provider, cli, None)
+                    .unwrap_err();
+                assert_eq!(rule, "policy_provider_denied");
+                assert!(
+                    message.contains(&format!("(allowed: {allowed})")),
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_token_carries_the_models_of_its_provider_alone() {
+        let policy = allowing(&["claude/opus", "sonnet", "codex/*"]);
+        assert_eq!(policy.models_allowed_on("team", CLAUDE), ["opus", "sonnet"]);
+        assert!(policy.models_allowed_on("codex", CODEX).is_empty());
+        let only_codex = allowing(&["codex/gpt-astra"]);
+        let none = only_codex.models_allowed_on("claude", CLAUDE);
+        assert!(!token_allows_model(&none, CLAUDE, "claude-opus-5-6"));
+
+        let carried = policy.models_allowed_on("claude", CLAUDE);
+        assert!(token_allows_model(&carried, CLAUDE, "claude-opus-5-6"));
+        assert!(!token_allows_model(&carried, CLAUDE, "claude-haiku-5-5"));
+        assert!(token_allows_model(&[], CLAUDE, "claude-haiku-5-5"));
     }
 
     #[test]

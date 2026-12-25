@@ -68,6 +68,8 @@ nodes:
       - { id: revise, label: Revise change, to: fix, max: 2 }
 ```
 
+`runner: builder` names who does the work and never a model. Each project says in its settings what `builder` runs, so the workflow serves teams with other providers, and a new version changes no workflow. The person who starts a run can still [pick another model](cli.md#choose-the-models-of-one-run) for it.
+
 ## 3. Understand how each node executes
 
 ![Yunta confines fix to src/**, evaluates tests outside the agent, and opens review only on pass while routing failure to recovery.](../assets/flow.svg)

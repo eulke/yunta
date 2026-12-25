@@ -70,57 +70,6 @@ fn values(app: &TuiApp) -> &Value {
     &app.project_config.fields.form.as_ref().unwrap().values
 }
 
-/// Removed names stay visible and move with the selected row. No intermediate write occurs.
-/// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/views/settings.rs`
-#[test]
-fn settings_fallback_search_reorders_preserves_and_cancels() {
-    let mut app = fixture();
-    find(&mut app, "fallback");
-    key(&mut app, KeyCode::Enter);
-    let text = screen(&mut app);
-    assert!(
-        text.contains("stale") && text.contains("Unresolved") && text.contains("test-pin"),
-        "{text}"
-    );
-    key(&mut app, KeyCode::Right);
-    type_text(&mut app, "+oth");
-    key(&mut app, KeyCode::Enter);
-    assert!(!app.project_config.dirty);
-    key(&mut app, KeyCode::Left);
-    key(&mut app, KeyCode::Enter);
-    assert_eq!(
-        values(&app)["runners"]["build"]["fallback"],
-        json!(["rescue", "other", "stale"])
-    );
-    key(&mut app, KeyCode::Enter);
-    type_text(&mut app, "x");
-    key(&mut app, KeyCode::Esc);
-    assert_eq!(
-        values(&app)["runners"]["build"]["fallback"],
-        json!(["rescue", "other", "stale"])
-    );
-}
-
-#[test]
-fn settings_effort_uses_cli_and_model_keeps_custom_ids() {
-    let mut app = fixture();
-    find(&mut app, "reasoning effort");
-    key(&mut app, KeyCode::Enter);
-    let text = screen(&mut app);
-    assert!(
-        text.contains("adaptive") && !text.contains("ultra"),
-        "{text}"
-    );
-    key(&mut app, KeyCode::Right);
-    key(&mut app, KeyCode::Enter);
-    assert_eq!(values(&app)["runners"]["build"]["effort"], "adaptive");
-    find(&mut app, "sonnet");
-    key(&mut app, KeyCode::Enter);
-    type_text(&mut app, "manual-model");
-    key(&mut app, KeyCode::Enter);
-    assert_eq!(values(&app)["runners"]["build"]["model"], "manual-model");
-}
-
 #[test]
 fn settings_policy_and_invalid_limits_keep_the_original_override() {
     let mut app = fixture();
@@ -158,35 +107,6 @@ fn settings_command_paste_keeps_line_breaks_and_whitespace() {
         values(&app)["commands"]["test"]["cmd"],
         "echo  one\n\n\techo two\n"
     );
-}
-
-#[test]
-fn settings_provider_review_is_atomic_and_keeps_other_runner_keys() {
-    let mut app = fixture();
-    find(&mut app, "runners.build.provider");
-    key(&mut app, KeyCode::Enter);
-    type_text(&mut app, "codex");
-    key(&mut app, KeyCode::Enter);
-    let review = screen(&mut app);
-    assert!(
-        review.contains("sonnet") && review.contains("reset both"),
-        "{review}"
-    );
-    key(&mut app, KeyCode::Esc);
-    assert!(!app.project_config.dirty);
-    key(&mut app, KeyCode::Enter);
-    type_text(&mut app, "codex");
-    key(&mut app, KeyCode::Enter);
-    let effects = key(&mut app, KeyCode::Char('x'));
-    assert!(
-        matches!(effects.as_slice(), [Effect::PreviewSettings { .. }]),
-        "{effects:?}"
-    );
-    assert_eq!(
-        values(&app)["runners"]["build"],
-        json!({"provider":"codex","fallback":["stale","rescue"]})
-    );
-    assert!(app.project_config.source.contains("# layer"));
 }
 
 #[test]
@@ -244,27 +164,6 @@ fn settings_manual_secret_names_and_environment_discovery_preserve_command_short
 }
 
 #[test]
-fn settings_exact_provider_id_wins_over_runner_detail_and_duplicates_stay_out() {
-    let mut app = fixture();
-    find(&mut app, "fallback");
-    key(&mut app, KeyCode::Enter);
-    for invalid in ["build", "rescue"] {
-        type_text(&mut app, "+");
-        type_text(&mut app, invalid);
-        key(&mut app, KeyCode::Enter);
-        assert!(app.editing_settings && !app.project_config.dirty);
-        key(&mut app, KeyCode::Esc);
-    }
-    type_text(&mut app, "+team");
-    key(&mut app, KeyCode::Enter);
-    key(&mut app, KeyCode::Enter);
-    assert_eq!(
-        values(&app)["runners"]["build"]["fallback"],
-        json!(["stale", "rescue", "team"])
-    );
-}
-
-#[test]
 fn settings_empty_list_and_blocked_dotted_entry_do_not_create_overrides() {
     let mut app = fixture();
     find(&mut app, "commands.lint.secrets");
@@ -317,24 +216,4 @@ fn settings_adoption_and_guard_selections_write_typed_values() {
     key(&mut app, KeyCode::Enter);
     let rendered = screen(&mut app);
     assert_eq!(values(&app)["guards"], json!(["lint"]), "{rendered}");
-}
-
-#[test]
-fn settings_model_suggestions_use_the_effective_cli() {
-    use yunta_protocol::views::{ModelDiscoverySource, ProviderModelCatalogView};
-    let mut app = fixture();
-    app.apply_news(News::ProviderModelsLoaded(vec![ProviderModelCatalogView {
-        provider: "claude".into(),
-        source: ModelDiscoverySource::RollingAliases,
-        supports_auto: true,
-        default_model: None,
-        models: vec!["sonnet".into(), "opus".into()],
-        note: None,
-    }]));
-    find(&mut app, "runners.build.model");
-    key(&mut app, KeyCode::Enter);
-    assert!(screen(&mut app).contains("opus"));
-    type_text(&mut app, "opu");
-    key(&mut app, KeyCode::Enter);
-    assert_eq!(values(&app)["runners"]["build"]["model"], "opus");
 }

@@ -10,6 +10,7 @@ import { Button, TonePill } from "../../components/ui";
 import { formatStopReason, formatTokens, shortRunId } from "../../lib/format";
 import { runStatusTone } from "../../lib/ui-helpers";
 import { hasMinimumRole } from "../../protocol/client";
+import type { RunResumeParams } from "../../protocol/generated";
 import {
   useMaintenanceState,
   useOptionalRealtimeConnectionState,
@@ -25,6 +26,9 @@ import {
 } from "../../protocol/queries";
 import { formatDurationMs } from "../health/healthData";
 import { baselineCents } from "../health/healthHistory";
+import { ContinueWith } from "../models/ContinueWith";
+import { ModelInUse, sessionInUse } from "../models/ModelInUse";
+import { sameModelButton } from "../models/nextModel";
 import { RunActivity } from "./RunActivity";
 import { RunConversation } from "./RunConversation";
 import { CopyValue, RunReceipt } from "./RunReceipt";
@@ -178,6 +182,11 @@ export function RunDetailPage({
   const reserved = measured.reduce((sum, s) => sum + (s.totals.reserved_weighted ?? 0), 0);
   const remaining = Math.max(0, run.usage.cap - run.usage.weighted_tokens - live - reserved);
   const stopReasonText = formatStopReason(run.stop_reason);
+  const stoppedOn = run.stopped_on;
+  const withTheSameModel = sameModelButton(run);
+  const goOn = (model: Pick<RunResumeParams, "model"> = {}) =>
+    mutations.resumeRun.mutate({ run_id: run.id, ...model });
+  const prepareCorrection = () => void navigate({ to: "/new", search: { corrects: run.id } });
   return (
     <main className="mx-auto flex w-full min-w-0 max-w-5xl flex-1 flex-col px-4 py-4 md:px-9 md:py-7 text-ink-primary [overflow-wrap:anywhere]">
       <div className="flex items-center gap-x-2 flex-wrap text-label text-ink-muted">
@@ -301,14 +310,38 @@ export function RunDetailPage({
                 {resolution === "retry"
                   ? "Retry recorded. No new attempt starts until you resume. "
                   : ""}
-                Resume keeps this run’s base. To test a new commit, prepare a correction.
+                {stoppedOn?.model
+                  ? `The ${stoppedOn.step} step was using ${stoppedOn.model.name}. `
+                  : ""}
+                {stoppedOn
+                  ? `${withTheSameModel}, or go on with another model. Both keep this run’s base.`
+                  : "Resume keeps this run’s base."}{" "}
+                To test a new commit, prepare a correction.
               </p>
-              {canRun ? (
-                <div className="flex flex-wrap gap-2">
+              {canRun && stoppedOn && !connected ? (
+                <p role="status" className="text-label">
+                  Reconnect before going on.
+                </p>
+              ) : null}
+              {canRun && stoppedOn ? (
+                <ContinueWith
+                  stoppedOn={stoppedOn}
+                  disabled={!connected || mutations.resumeRun.isPending}
+                  onContinue={({ pick }) => goOn(pick ? { model: pick } : {})}
+                >
                   <Button
-                    variant={failure ? "primary" : "secondary"}
-                    onClick={() => void navigate({ to: "/new", search: { corrects: run.id } })}
+                    disabled={!connected || mutations.resumeRun.isPending}
+                    onClick={() => goOn()}
                   >
+                    {withTheSameModel}
+                  </Button>
+                  <Button variant="ghost" onClick={prepareCorrection}>
+                    Prepare correction
+                  </Button>
+                </ContinueWith>
+              ) : canRun ? (
+                <div className="flex flex-wrap gap-2">
+                  <Button variant={failure ? "primary" : "secondary"} onClick={prepareCorrection}>
                     Prepare correction
                   </Button>
                   <Button
@@ -607,8 +640,7 @@ export function RunDetailPage({
                               {a.uncertain ? " · uncertain" : ""}
                             </th>
                             <td className="px-2">
-                              {s.model}
-                              {a.requested_effort ? ` · ${a.requested_effort}` : ""}
+                              <ModelInUse of={sessionInUse(s)} />
                             </td>
                             {Object.entries({
                               visit: s.visit,

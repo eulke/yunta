@@ -21,6 +21,8 @@ use governor::nanos::Nanos;
 use governor::state::keyed::DefaultKeyedStateStore;
 use governor::{Quota, RateLimiter};
 use yunta_domain::config::{Config, PricingConfig};
+use yunta_domain::id::ProviderId;
+use yunta_domain::model::Candidate;
 use yunta_domain::policy::{
     verify_policy_bundle, ExecutionMode, OrgPolicy, PolicyKeyPair, PolicyVerifyError,
     SignedPolicyBundle,
@@ -873,19 +875,19 @@ impl PolicyManager {
         is_remote: bool,
         now_ms: i64,
     ) -> Result<(), ProtocolError> {
-        self.check_run_start_for_project_with_runners(project_id, config, None, is_remote, now_ms)
+        self.check_run_start_for_project_with_launches(project_id, config, None, is_remote, now_ms)
     }
 
     /// Evaluates active organization policy ceilings for `project_id` before starting or resuming a run.
     ///
-    /// When `runner_names` is `Some(names)`, only the runners actually selected for the run
-    /// are validated against `providers_allow` and `models_allow` (preventing unrelated
-    /// configured runners from blocking valid runs).
-    pub fn check_run_start_for_project_with_runners(
+    /// `launches` are the models the run's sessions can launch with, a person's picks and the
+    /// runners' fallbacks among them, so a runner no session takes never blocks a run. With
+    /// `None`, when nobody knows them, every configured runner is judged as it is written.
+    pub fn check_run_start_for_project_with_launches(
         &self,
         project_id: &str,
         config: &Config,
-        runner_names: Option<&[String]>,
+        launches: Option<&[Candidate]>,
         is_remote: bool,
         now_ms: i64,
     ) -> Result<(), ProtocolError> {
@@ -911,70 +913,18 @@ impl PolicyManager {
             ));
         }
 
-        match runner_names {
-            Some(names) => {
-                // Expand `RunnerConfig.fallback` chains transitively with cycle guard so
-                // disallowed fallback providers or unpinned fallback models cannot slip past policy.
-                let mut queue: std::collections::VecDeque<String> = names.iter().cloned().collect();
-                let mut seen: std::collections::BTreeSet<String> =
-                    std::collections::BTreeSet::new();
-                while let Some(name) = queue.pop_front() {
-                    if !seen.insert(name.clone()) {
-                        continue;
-                    }
-                    if let Some((_, runner)) =
-                        config.run.runners.iter().find(|(k, _)| k.as_str() == name)
-                    {
-                        for fb in &runner.fallback {
-                            queue.push_back(fb.as_str().to_string());
-                        }
-                        let effective_provider = config
-                            .host
-                            .resolve_provider_config(&runner.provider)
-                            .ok()
-                            .flatten()
-                            .map(|(cid, _)| cid.as_str())
-                            .unwrap_or(runner.provider.as_str());
-                        if let Err((rule, msg)) = policy
-                            .check_provider_and_model(effective_provider, runner.model.as_deref())
-                        {
-                            return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
-                        }
-                    } else if !policy.providers_allow.is_empty() || !policy.models_allow.is_empty()
-                    {
-                        // Fail closed on bare-provider runner names (e.g. `run.resume --runner codex`)
-                        // or unknown runner names instead of silently skipping policy checks.
-                        let effective_provider = yunta_domain::id::ProviderId::parse(&name)
-                            .ok()
-                            .and_then(|pid| {
-                                config.host.resolve_provider_config(&pid).ok().flatten()
-                            })
-                            .map(|(cid, _)| cid.as_str())
-                            .unwrap_or(name.as_str());
-                        if let Err((rule, msg)) =
-                            policy.check_provider_and_model(effective_provider, None)
-                        {
-                            return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
-                        }
-                    }
-                }
-            }
-            None => {
-                for runner in config.run.runners.values() {
-                    let effective_provider = config
-                        .host
-                        .resolve_provider_config(&runner.provider)
-                        .ok()
-                        .flatten()
-                        .map(|(cid, _)| cid.as_str())
-                        .unwrap_or(runner.provider.as_str());
-                    if let Err((rule, msg)) =
-                        policy.check_provider_and_model(effective_provider, runner.model.as_deref())
-                    {
-                        return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
-                    }
-                }
-            }
+        let host = &config.host;
+        let judge = |provider: &ProviderId, model: Option<&str>| {
+            let id = host.launches_as(provider);
+            policy
+                .check_provider_and_model(id.as_str(), host.cli_of(provider), model)
+                .map_err(|(rule, message)| ProtocolError::refused(rule, message))
+        };
+        match launches {
+            Some(launches) => (launches.iter())
+                .try_for_each(|each| judge(&each.provider, each.model.as_deref()))?,
+            None => (config.run.runners.values())
+                .try_for_each(|runner| judge(&runner.provider, runner.model.as_deref()))?,
         }
 
         let (daily_spend, monthly_spend) =
@@ -1349,6 +1299,8 @@ fn parse_signing_seed_file(raw: &[u8]) -> Option<[u8; SIGNING_SEED_BYTES]> {
 
 #[cfg(test)]
 mod tests {
+    use yunta_domain::config::{parse_config, resolve_layers, ConfigScope};
+
     use super::*;
 
     #[test]
@@ -1415,6 +1367,34 @@ mod tests {
                 .as_deref(),
             Some("rate_limited")
         );
+    }
+
+    /// A runner can write the name of the CLI a profile binds, or that of the CLI's program. The
+    /// policy has each provider by the name it is listed by.
+    /// Reached by: `crates/domain/src/config.rs`
+    #[test]
+    fn a_start_is_judged_by_the_name_its_provider_is_listed_by() {
+        let mgr = PolicyManager::new("kid-names", [4u8; 32]);
+        let policy = OrgPolicy {
+            providers_allow: vec!["antigravity".into(), "claude-corp".into()],
+            ..Default::default()
+        };
+        let bundle = mgr.keypair().sign_bundle(policy, 1_000, 10_000_000);
+        mgr.install_verified_bundle(bundle, &mgr.keypair().public_key_bytes(), 2_000)
+            .unwrap();
+        for (provider, refused) in [
+            ("agy", None),
+            ("claude", None),
+            ("codex", Some("policy_provider_denied")),
+        ] {
+            let yaml = format!(
+                "version: 1\nproviders: {{claude-corp: {{cli: claude, gateway: 'https://gateway.example.test'}}}}\nrunners: {{build: {{provider: {provider}}}}}\n"
+            );
+            let layer = parse_config(&yaml, ConfigScope::Machine).unwrap();
+            let checked = mgr.check_run_start(&resolve_layers(&[layer]), false, 3_000);
+            let rule = checked.err().and_then(|refusal| refusal.rule);
+            assert_eq!(rule.as_deref(), refused, "{provider}");
+        }
     }
 
     #[test]

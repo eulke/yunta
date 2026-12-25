@@ -23,6 +23,7 @@ open.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+shlex.workspace = true
 surco-cli = { workspace = true, features = ["clap"] }
 surco-core.workspace = true
 surco-term.workspace = true
@@ -59,7 +60,6 @@ yunta-workspace.workspace = true
 vergen-gitcl.workspace = true
 
 [dev-dependencies]
-shlex.workspace = true
 surco-markdown.workspace = true
 surco-test.workspace = true
 walkdir.workspace = true

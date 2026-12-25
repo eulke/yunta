@@ -1,11 +1,13 @@
 //! What stays on the page: the title, the box, what the run does and the recent runs.
 
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{
     div, prelude::*, AnyElement, Context, Div, Focusable, FontWeight, HighlightStyle, Hsla,
     MouseButton, Role, SharedString, Stateful, StyledText, Text, Window,
 };
+use yunta_domain::id::Timestamp;
 use yunta_protocol::views::{RemediationAction, RunOutline, RunTargetView};
 use yunta_render::new_run::{
     Action, BoxText, Control, Field, FieldView, NewRun, Notice, Pill, PillKind, PillState, WayOut,
@@ -16,8 +18,8 @@ use super::pickers::{Choosing, Value};
 use super::{control_of, way_out_id, NewRunView, Picker};
 use crate::new_run::StartAccess;
 use crate::theme::{mono_font_family, DesktopTheme};
-use crate::views::components::Icon;
-use crate::views::picker::{focus_ring, Select};
+use crate::views::components::{agent_mark, Icon};
+use crate::views::picker::{focus_ring, pill_outline, text_link, Select};
 use crate::views::project_setup;
 use crate::views::route_rail::route_rail;
 use crate::views::writing_box::{
@@ -81,7 +83,7 @@ impl NewRunView {
         let column = column
             .child(self.title(store, run, t, cx))
             .child(self.writing(store, run, &access, t, window, cx))
-            .children(self.outline(run, t, cx))
+            .children(self.outline(run, store.clock.now(), t, cx))
             .children(self.recent_runs(run, t, cx));
         div()
             .w_full()
@@ -175,7 +177,7 @@ impl NewRunView {
         let id = SharedString::from("new-run-leave-correction");
         let handle = self.handle(&id, cx);
         let still = run.is_starting();
-        link(id, "Back to new run", t)
+        text_link(id, "Back to new run", t)
             .track_focus(&handle)
             .when(!still, |link| {
                 link.on_click(cx.listener(|view, _, _, cx| {
@@ -645,43 +647,44 @@ impl NewRunView {
             ),
         };
         let icon = match (pill.state, pill.kind) {
-            (PillState::Problem, _) => Icon::Warning,
-            (_, PillKind::Workflow) => Icon::Workflow,
-            (_, PillKind::Model) => Icon::Agent,
-            (_, PillKind::Decisions) => Icon::Waiting,
-            (_, PillKind::Options) => Icon::Options,
+            (PillState::Problem, _) => Some(Icon::Warning),
+            (_, PillKind::Workflow) => Some(Icon::Workflow),
+            (_, PillKind::Model) => pill.marks.is_empty().then_some(Icon::Agent),
+            (_, PillKind::Decisions) => Some(Icon::Waiting),
+            (_, PillKind::Options) => Some(Icon::Options),
         };
         let plain = pill.state == PillState::Default;
-        let control = div()
-            .id(id.clone())
-            .aria_label(format!("{}: {}", pill.kind.name(), pill.label))
-            .when(pill.state != PillState::Default, |control| {
+        let mark = if plain { t.ink_primary() } else { sign };
+        let marks = pill.marks.iter().map(|cli| {
+            div()
+                .debug_selector(move || format!("new-run-mark-{}", cli.profile().id))
+                .child(agent_mark(Some(*cli), t, 16., mark))
+        });
+        let reads = SharedString::from(format!("{id}-reads"));
+        let control = pill_outline(picker.control(), t)
+            .aria_label(pill.spoken.clone())
+            .when(!plain, |control| {
                 control.aria_description(match pill.state {
                     PillState::Problem => "Needs attention",
                     _ => "Changed",
                 })
             })
-            .debug_selector(move || picker.control().to_string())
-            .max_w_full()
-            .flex()
-            .items_center()
-            .gap(t.scaled(6.))
-            .h(t.scaled(34.))
-            .pl(t.scaled(9.))
-            .pr(t.scaled(8.))
-            .rounded(t.scaled(8.))
-            .border_1()
             .border_color(border)
             .bg(fill)
-            .text_size(t.scaled(13.))
-            .font_weight(FontWeight::MEDIUM)
             .text_color(ink)
-            .child(icon.draw(t, 16., sign))
+            .children(icon.map(|icon| icon.draw(t, 16., sign)))
+            .children((!pill.marks.is_empty()).then(|| {
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .gap(t.scaled(5.))
+                    .children(marks)
+            }))
             .child(
                 div()
                     .min_w_0()
                     .truncate()
-                    .child(SharedString::from(pill.label.clone())),
+                    .child(Text::new(reads.into(), pill.label.clone().into())),
             );
         if !pill.opens {
             return control.role(Role::Label).into_any_element();
@@ -720,20 +723,33 @@ impl NewRunView {
             SendFace::Keys(label)
         };
         let off = *access != StartAccess::Granted || run.awaits_workflows();
-        send_button("new-run-start", face, off, t)
+        let button = send_button("new-run-start", face, off, t)
             .track_focus(&handle)
             .when(!off, |button| {
                 button.on_click(cx.listener(|view, _, _, cx| view.start(cx)))
+            });
+        let place = Rc::clone(&self.start_place);
+        div()
+            .flex_shrink_0()
+            .on_children_prepainted(move |bounds, _, _| {
+                place.set(bounds.first().copied().unwrap_or_default());
             })
+            .child(button)
             .into_any_element()
     }
 
     // Under the box.
 
     /// What the run does, and what to know before it starts.
-    fn outline(&mut self, run: &NewRun, t: &DesktopTheme, cx: &Context<Self>) -> Option<Div> {
+    fn outline(
+        &mut self,
+        run: &NewRun,
+        now: Timestamp,
+        t: &DesktopTheme,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
         let does = (run.outline()).map(|outline| self.what_it_does(run, outline, t, cx));
-        let warnings = run.warnings();
+        let warnings = run.warnings(now);
         if does.is_none() && warnings.is_empty() {
             return None;
         }
@@ -746,7 +762,7 @@ impl NewRunView {
                 .text_color(t.ink_body())
                 .child(div().flex_shrink_0().mt(t.scaled(2.)).child(sign))
                 .child(
-                    words(format!("new-run-warning-{at}"), "", warning)
+                    words(format!("new-run-warning-{at}"), "", &warning)
                         .flex_1()
                         .min_w_0(),
                 )
@@ -776,7 +792,7 @@ impl NewRunView {
         let toggle = target.map(|_| {
             let id = SharedString::from("new-run-details");
             let handle = self.handle(&id, cx);
-            link(id, if detailed { HIDE_DETAILS } else { DETAILS }, t)
+            text_link(id, if detailed { HIDE_DETAILS } else { DETAILS }, t)
                 .aria_expanded(detailed)
                 .track_focus(&handle)
                 .on_click(cx.listener(|view, _, _, cx| {
@@ -877,25 +893,6 @@ impl NewRunView {
                 .children(rows),
         )
     }
-}
-
-/// A control that reads as a part of the line it stands in.
-fn link(id: SharedString, label: &'static str, t: &DesktopTheme) -> Stateful<Div> {
-    let selector = id.to_string();
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        .debug_selector(move || selector.clone())
-        .flex_shrink_0()
-        .rounded(t.scaled(4.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_decoration_1()
-        .text_color(t.ink_body())
-        .cursor_pointer()
-        .hover(|link| link.text_color(t.ink_primary()))
-        .focus_visible(|link| link.shadow(focus_ring(t)))
-        .child(label)
 }
 
 fn first_line(text: &str) -> String {

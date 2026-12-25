@@ -1,7 +1,6 @@
 //! What the terminal's screen does that the script has no step for: its keys, its lists, who may
 //! start, and where a person comes from and goes to.
 
-use yunta_domain::config::LoadsPolicy;
 use yunta_domain::event::DecisionKind;
 use yunta_domain::id::{DecisionId, NodePath, SessionId};
 use yunta_domain::launch::SandboxBackend;
@@ -9,8 +8,8 @@ use yunta_domain::outline::{RouteStop, RouteStopMark};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::Role;
 use yunta_protocol::views::{
-    DaemonStatusView, DecisionSummaryView, LaunchIssueView, PreflightIssue, PreflightIssueKind,
-    ProjectInitView, RemediationAction, RunTargetView, SessionView, WorkflowInputView,
+    DaemonStatusView, DecisionSummaryView, PreflightIssue, PreflightIssueKind, ProjectInitView,
+    RemediationAction, RunTargetView, SessionView, WorkflowInputView,
 };
 
 use super::*;
@@ -170,7 +169,11 @@ fn agent_at(step: &str, visit: u32) -> SessionView {
         visit,
         runner: "builder".into(),
         provider: "codex".into(),
+        cli: None,
         model: "gpt-6.2-sol".into(),
+        model_name: "GPT 6.2 Sol".into(),
+        effort: None,
+        took_over: None,
         active: true,
         parked: false,
         backend: SandboxBackend::External,
@@ -294,7 +297,7 @@ fn an_empty_message_box_turns_to_the_next_agent_and_a_written_one_stays_with_its
         driver.tell(News::RunUpdated(run.clone()));
     };
     next(&mut driver, 2, "implement");
-    assert!(driver.shows("To implement · builder · visit 2"));
+    assert!(driver.shows("To implement · builder · GPT 6.2 Sol · visit 2"));
     driver.press(KeyCode::Char('x'));
     next(&mut driver, 3, "review");
     assert!(driver.shows("Visit ended · draft kept"));
@@ -983,81 +986,6 @@ fn the_workflow_list_finds_by_name_and_says_when_nothing_matches() {
     assert_eq!(driver.text(), "src/lib.rs");
 }
 
-#[test]
-fn a_model_that_cannot_launch_is_read_and_never_picked() {
-    let (script, theme) = (load(), TuiTheme::plain_unicode());
-    let mut driver = on_screen(&script, &theme, WIDE, "ship");
-    let issue = LaunchIssueView {
-        code: "binary_missing".into(),
-        message: "its program is not on PATH".into(),
-        fix: "Install it.".into(),
-    };
-    driver.does(Step::Report(Verdict {
-        cannot_launch: [("reviewer".to_string(), [(LoadsPolicy::Run, issue)].into())].into(),
-        ..Verdict::default()
-    }));
-    driver
-        .open_pill(PillKind::Model)
-        .expect("the model is a pill");
-    let blocked = driver.model_words("reviewer").expect("the script has it");
-    let list = driver.paint().list.expect("the list is open");
-    let row = list.rows.iter().find(|row| row.label == blocked);
-    assert_eq!(row.map(|row| row.takes), Some(false), "{:?}", list.rows);
-    assert!(driver.shows("Its program is not on PATH."));
-    let mut reached = Vec::new();
-    for _ in 0..list.rows.len() {
-        driver.press(KeyCode::Down);
-        let list = driver.paint().list.expect("the list stays open");
-        reached.extend(list.row_on().map(|row| row.label.clone()));
-    }
-    assert!(
-        reached.len() > 1 && !reached.contains(&blocked),
-        "{reached:?}"
-    );
-}
-
-#[test]
-fn a_step_says_what_takes_over_from_its_model() {
-    let (script, theme) = (load(), TuiTheme::plain_unicode());
-    let mut driver = on_screen(&script, &theme, WIDE, "release");
-    driver.does(Step::Report(Verdict::default()));
-    driver.does(Step::PickModel {
-        path: Some("notes".into()),
-        runner: Some("reviewer-alt".into()),
-    });
-    driver.close_lists();
-    driver
-        .open_pill(PillKind::Model)
-        .expect("the model is a pill");
-    let list = driver.paint().list.expect("the list is open");
-    let mut rows = list.rows.iter().skip_while(|row| row.label != "notes");
-    let after = rows.nth(1).map(|row| row.label.as_str());
-    let words = "Falls back to opus · high, then gpt-6.2-sol · medium";
-    assert_eq!(after, Some(words), "{:?}", list.rows);
-}
-
-/// The word at the end of the row does not say it all, and no provider's answer stops a pick.
-#[test]
-fn a_model_whose_provider_ran_out_says_why_in_the_list() {
-    let (script, theme) = (load(), TuiTheme::plain_unicode());
-    let mut driver = on_screen(&script, &theme, WIDE, "tidy");
-    driver.does(Step::Report(Verdict {
-        ran_out: [("builder".to_string(), "Codex ran out of quota.".to_string())].into(),
-        ..Verdict::default()
-    }));
-    driver
-        .open_pill(PillKind::Model)
-        .expect("the model is a pill");
-    let model = driver.model_words("builder").expect("the script has it");
-    let list = driver.paint().list.expect("the list is open");
-    let mut rows = list.rows.iter().skip_while(|row| row.label != model);
-    let row = rows.next().map(|row| (row.value.as_str(), row.takes));
-    assert_eq!(row, Some(("Quota warning", true)), "{:?}", list.rows);
-    let under = rows.take_while(|row| !row.takes).filter(|row| row.warns);
-    let under: Vec<&str> = under.map(|row| row.label.as_str()).collect();
-    assert_eq!(under, ["Codex ran out of quota."], "{:?}", list.rows);
-}
-
 // The smallest terminal.
 
 /// Its keys say the first things a person needs, each one whole.
@@ -1091,18 +1019,14 @@ fn a_warning_shows_under_a_full_box_on_the_smallest_terminal() {
     let lines: Vec<String> = (1..=TEXT_ROWS).map(|at| format!("line {at}")).collect();
     driver.app.handle_paste(&lines.join("\n"));
     driver.does(Step::Report(Verdict {
-        ran_out: [(
-            "reviewer".to_string(),
-            "Claude Code ran out of quota.".into(),
-        )]
-        .into(),
+        ran_out_ms_ago: [("claude".to_string(), 20 * 60 * 1000)].into(),
         ..Verdict::default()
     }));
     let seen = driver.paint();
-    println!("{}", seen.rows.join("\n"));
-    assert_eq!(
-        seen.warnings,
-        ["Claude Code ran out of quota."],
+    let warns = "Claude Code ran out of quota 20 min ago.";
+    let warning = seen.warnings.first();
+    assert!(
+        warning.is_some_and(|said| said.starts_with(warns)),
         "{}",
         seen.rows.join("\n")
     );

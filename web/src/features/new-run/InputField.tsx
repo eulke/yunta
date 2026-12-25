@@ -1,7 +1,7 @@
+import { SelectOf } from "../../components/Picker";
 import { GrowingText } from "../../components/WritingBox";
 import type { Draft } from "./draft";
 import type { Field, FieldView } from "./newRun";
-import { SelectOf } from "./Picker";
 
 /** The id of the control that holds `field`, on the box or in a picker. */
 export function fieldId(field: Field): string {

@@ -12,7 +12,15 @@ import {
   useRunVerify,
   useWorkspaceAccess,
 } from "../../protocol/queries";
-import { caseTitle, failureDetail, type InboxCase, recoveryEffect } from "./inbox";
+import { ContinueWith, type NextPick } from "../models/ContinueWith";
+import {
+  caseTitle,
+  continueEffect,
+  failureDetail,
+  failureWords,
+  type InboxCase,
+  recoveryEffect,
+} from "./inbox";
 
 export function CaseDialog({
   item,
@@ -42,9 +50,13 @@ function Incident({
 }: Parameters<typeof CaseDialog>[0]) {
   const navigate = useNavigate();
   const [verify, setVerify] = useState(false);
-  const [pending, setPending] = useState<{ option: string; revision: number; id: string } | null>(
-    null,
-  );
+  const [pending, setPending] = useState<{
+    option: string;
+    revision: number;
+    id: string;
+    /** The model a retry goes on with. */
+    next?: NextPick;
+  } | null>(null);
   const { id } = item.run;
   const current = useRun(id);
   const run = current.data ?? item.run;
@@ -70,6 +82,8 @@ function Incident({
     !busy;
   const latestFailure = run.failures?.findLast((f) => f.node === open?.node);
   const menu = decision.data?.menu.filter((m) => m.offered) ?? [];
+  const stoppedOn = eligible ? decision.data?.stopped_on : undefined;
+  const failed = decision.data ? failureWords(decision.data.question) : null;
   const action = (option: string) =>
     option === "retry" ? "Retry step" : option === "stop" ? "Stop run" : option;
   const submit = () => {
@@ -81,6 +95,7 @@ function Incident({
         option: pending.option,
         expected_revision: pending.revision,
         text: null,
+        ...(pending.next?.pick ? { model: pending.next.pick } : {}),
       },
       {
         onSuccess: () => setPending(null),
@@ -91,6 +106,20 @@ function Incident({
       },
     );
   };
+  const ask = (option: string, next?: NextPick) => {
+    if (open) setPending({ id: open.id, revision: run.revision, option, ...(next && { next }) });
+  };
+  const goesOn = !!stoppedOn && menu.some((m) => m.option === "retry");
+  const options = menu.map((entry) => (
+    <Button
+      key={entry.option}
+      variant={goesOn || entry.option === "stop" ? "secondary" : "primary"}
+      disabled={!allowed}
+      onClick={() => ask(entry.option)}
+    >
+      {action(entry.option)}…
+    </Button>
+  ));
   const details = (
     <Link
       to="/runs/$runId"
@@ -168,11 +197,20 @@ function Incident({
             {!eligible ? (
               <p role="status">An eligible approver must decide. You can still inspect the run.</p>
             ) : null}
-            {decision.data ? <p>{decision.data.question}</p> : null}
+            {failed ? <p className="font-semibold">{failed.heading}</p> : null}
+            {failed?.text ? <p className="whitespace-pre-line">{failed.text}</p> : null}
             {stale ? <p role="alert">The decision changed. Review the current options.</p> : null}
             {pending && !stale ? (
               <div className="space-y-3">
-                <p role="status">{recoveryEffect(pending.option, run.status === "stopped")}</p>
+                <p role="status">
+                  {pending.next
+                    ? continueEffect(
+                        stoppedOn?.step ?? open.node,
+                        pending.next.words,
+                        run.status === "stopped",
+                      )
+                    : recoveryEffect(pending.option, run.status === "stopped")}
+                </p>
                 {!latestFailure ? (
                   <p role="alert">The diagnostic is unavailable. Check the run before deciding.</p>
                 ) : null}
@@ -192,25 +230,22 @@ function Incident({
                   >
                     {busy
                       ? "Submitting…"
-                      : action(pending.option) + (!latestFailure ? " without diagnostic" : "")}
+                      : (pending.next ? "Continue" : action(pending.option)) +
+                        (!latestFailure ? " without diagnostic" : "")}
                   </Button>
                 </div>
               </div>
+            ) : goesOn && stoppedOn ? (
+              <ContinueWith
+                stoppedOn={stoppedOn}
+                disabled={!allowed}
+                verb="Continue…"
+                onContinue={(next) => ask("retry", next)}
+              >
+                {options}
+              </ContinueWith>
             ) : (
-              <div className="flex flex-wrap gap-2">
-                {menu.map((entry) => (
-                  <Button
-                    key={entry.option}
-                    variant={entry.option === "stop" ? "secondary" : "primary"}
-                    disabled={!allowed}
-                    onClick={() =>
-                      setPending({ id: open.id, revision: run.revision, option: entry.option })
-                    }
-                  >
-                    {action(entry.option)}…
-                  </Button>
-                ))}
-              </div>
+              <div className="flex flex-wrap gap-2">{options}</div>
             )}
             {resolveDecision.isError ? <ErrorBanner error={resolveDecision.error} /> : null}
           </div>

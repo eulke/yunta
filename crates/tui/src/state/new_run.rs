@@ -11,25 +11,35 @@
 //! project, or for a correction, loses nothing. A picker is a [`Menu`] and its [`Row`]s are read
 //! from the model each time, so a row never shows what the model no longer holds: to add a picker,
 //! add its menu and say its rows in [`NewRunScreen::rows_of`].
+//!
+//! The model picker lives in the model from the pill to its close. The rows of a run with several
+//! are a menu like any other, [`Menu::Models`]; the models of one of them are
+//! [`super::model_picker`]'s, so [`NewRunScreen::open_models`] says which of the two is on
+//! display.
 
 use std::collections::BTreeMap;
 
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers};
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::RunId;
+use yunta_domain::id::Timestamp;
 use yunta_domain::outline::RouteStopMark;
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::Method;
+use yunta_protocol::methods::{Method, ModelRefresh};
 use yunta_protocol::views::{
-    PreflightReport, ProjectView, RemediationAction, RunView, WorkflowSummaryView,
+    PreflightReport, ProjectView, ProviderModelsView, RemediationAction, RunView,
+    WorkflowSummaryView,
 };
+use yunta_render::model_picker::PickerAction;
 pub(crate) use yunta_render::new_run::Field;
 use yunta_render::new_run::{
-    projects_to_pick, Action, BoxText, Call, Control, FieldView, Focus, ListedProject, ModelNote,
-    ModelPicker, ModelRow, Models, NewRun, Notice, PillKind, PillState, Question, Reaction, Remedy,
-    Said, Target, WayOut, CHOSEN_BY_STEP, DECIDE_EARLY, INCLUDE_UNCOMMITTED,
+    projects_to_pick, Action, BoxText, Call, Control, FieldView, Focus, ListedProject, ModelPicker,
+    ModelsAction, NewRun, Notice, PillKind, PillState, Question, Reaction, Remedy, RowModels, Said,
+    StepModels, Target, WayOut, DECIDE_EARLY, INCLUDE_UNCOMMITTED,
 };
 
+use super::model_lists::ask;
+use super::model_picker::{as_open, ModelKeys, Step};
 use super::{InitPreview, RunWords, ScreenId, TuiApp, UpdateOutcome};
 use crate::intent::{Effect, NewRunId, SettingsScope, TextEditBuffer};
 
@@ -115,6 +125,13 @@ impl NewRuns {
         rows.any(|row| row.sign != RowSign::Choice(true))
     }
 
+    fn ids(&self) -> Vec<NewRunId> {
+        let others = self.others.keys().cloned();
+        std::iter::once(NewRunId::Project(None))
+            .chain(others)
+            .collect()
+    }
+
     /// The screens whose lists come from `project`.
     fn of_project(&self, project: Option<&str>) -> Vec<NewRunId> {
         std::iter::once((&NewRunId::Project(None), &self.opened))
@@ -145,7 +162,8 @@ impl NewRuns {
             .collect()
     }
 
-    fn opened_name(&self) -> Option<&str> {
+    /// The name of the project the terminal was opened in.
+    pub(crate) fn opened_name(&self) -> Option<&str> {
         let opened = self.opened_project.as_ref();
         opened.map(|project| project.name.as_str())
     }
@@ -200,6 +218,8 @@ pub(crate) struct Picker {
     pub(crate) cursor: usize,
     /// What the workflows are filtered by.
     pub(crate) search: TextEditBuffer,
+    /// Where the keys are in the models of a row.
+    pub(crate) models: ModelKeys,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,9 +227,8 @@ pub(crate) enum Menu {
     Projects,
     StartFrom,
     Workflows,
+    /// The rows of the run with their model, or the models of the row the person went into.
     Models,
-    /// The models of one step, or of every step a request may pick for.
-    ModelsOf(Option<String>),
     Decisions,
     /// The answers of one gate.
     Answers(String),
@@ -242,6 +261,8 @@ pub(crate) struct Row {
 pub(crate) enum Above {
     Nothing,
     Gap,
+    /// A line across the list.
+    Line,
     Heading(&'static str),
 }
 
@@ -268,6 +289,8 @@ pub(crate) enum After {
     Stay,
     /// In the list this one was opened from, or at what opened it.
     Back,
+    /// In the models of the row, which take the place of the list.
+    Models,
     /// Writing.
     Text,
 }
@@ -298,6 +321,7 @@ impl Picker {
             back,
             cursor,
             search: TextEditBuffer::new(),
+            models: ModelKeys::default(),
         }
     }
 
@@ -421,6 +445,8 @@ impl NewRunScreen {
             let rows = self.rows_of(&picker.menu, picker.search.as_str())?;
             Some(match picker.menu {
                 Menu::Projects => picker.cursor,
+                // The rows wait for the person to come back to the one they went into.
+                Menu::Models if self.open_models().is_some() => picker.cursor,
                 _ => stop_from(&rows, picker.cursor).unwrap_or(0),
             })
         });
@@ -540,13 +566,7 @@ impl NewRunScreen {
             Menu::Projects => "Project".to_string(),
             Menu::StartFrom => "Start from".to_string(),
             Menu::Workflows => "Choose a workflow".to_string(),
-            Menu::Models => self
-                .run
-                .model_picker()
-                .map_or("Models", |picker| picker.heading())
-                .to_string(),
-            Menu::ModelsOf(None) => "Model for all steps".to_string(),
-            Menu::ModelsOf(Some(step)) => format!("Model for {step}"),
+            Menu::Models => "Models".to_string(),
             Menu::Decisions => "Decisions".to_string(),
             Menu::Answers(gate) => {
                 let mut early = self.run.decision_picker().early.into_iter();
@@ -568,16 +588,52 @@ impl NewRunScreen {
             Menu::Projects | Menu::Text(_) => Some(Vec::new()),
             Menu::StartFrom => self.branch_rows(),
             Menu::Workflows => Some(self.workflow_rows(search)),
-            Menu::Models => self.step_rows(),
-            Menu::ModelsOf(step) => self.rows_of_step(step.as_deref()),
+            Menu::Models => match self.run.model_picker(Timestamp(0))? {
+                ModelPicker::Steps(steps) => Some(step_rows(*steps)),
+                ModelPicker::Models(_) => Some(Vec::new()),
+            },
             Menu::Decisions => Some(self.decision_rows()),
             Menu::Answers(gate) => self.answer_rows(gate),
             Menu::Options => Some(self.option_rows()),
             Menu::Values(name) => self.value_rows(name),
         }
         .filter(|rows| {
-            !rows.is_empty() || matches!(menu, Menu::Projects | Menu::Text(_) | Menu::Workflows)
+            let may_be_empty = matches!(
+                menu,
+                Menu::Projects | Menu::Text(_) | Menu::Workflows | Menu::Models
+            );
+            may_be_empty || !rows.is_empty()
         })
+    }
+
+    /// The models of the row the person went into, while they are on display. They say when their
+    /// lists came, against `now`.
+    pub(crate) fn models_at(&self, now: Timestamp) -> Option<Box<RowModels>> {
+        match self.model_picker(now)? {
+            ModelPicker::Models(models) => Some(models),
+            ModelPicker::Steps(_) => None,
+        }
+    }
+
+    /// The same, for what does not read the time: the keys, and what is on display.
+    fn open_models(&self) -> Option<Box<RowModels>> {
+        self.models_at(Timestamp(0))
+    }
+
+    /// The rows of the run with their model, while they are on display.
+    pub(crate) fn steps_at(&self, now: Timestamp) -> Option<Box<StepModels>> {
+        match self.model_picker(now)? {
+            ModelPicker::Steps(steps) => Some(steps),
+            ModelPicker::Models(_) => None,
+        }
+    }
+
+    fn model_picker(&self, now: Timestamp) -> Option<ModelPicker> {
+        let picker = self.picker.as_ref()?;
+        if picker.menu != Menu::Models {
+            return None;
+        }
+        self.run.model_picker(now)
     }
 
     fn branch_rows(&self) -> Option<Vec<Row>> {
@@ -630,91 +686,6 @@ impl NewRunScreen {
             }
         }
         rows
-    }
-
-    fn step_rows(&self) -> Option<Vec<Row>> {
-        let (all, by_step, steps) = match self.run.model_picker()? {
-            ModelPicker::Step { step, rows } => {
-                let pick = |runner| Action::PickModel {
-                    step: Some(step.clone()),
-                    runner,
-                };
-                return Some(model_rows(rows, After::Text, pick));
-            }
-            ModelPicker::Steps {
-                all,
-                by_step,
-                steps,
-            } => (all, by_step, steps),
-        };
-        let (value, _) = models_in_force(&all);
-        let changed = by_step || all.iter().any(|row| row.picked && row.runner.is_some());
-        let mut rows = vec![Row {
-            value: if by_step {
-                CHOSEN_BY_STEP.to_string()
-            } else {
-                value
-            },
-            state: if changed {
-                PillState::Changed
-            } else {
-                PillState::Default
-            },
-            takes: Some(Take::Open(Menu::ModelsOf(None))),
-            ..Row::of("All steps")
-        }];
-        for (at, step) in steps.into_iter().enumerate() {
-            let above = if at == 0 { Above::Gap } else { Above::Nothing };
-            rows.push(match step.models {
-                Models::Open {
-                    rows,
-                    changed,
-                    words,
-                } => {
-                    let (value, blocked) = models_in_force(&rows);
-                    Row {
-                        above,
-                        value,
-                        detail: words,
-                        state: match (blocked, changed) {
-                            (true, _) => PillState::Problem,
-                            (false, true) => PillState::Changed,
-                            (false, false) => PillState::Default,
-                        },
-                        takes: Some(Take::Open(Menu::ModelsOf(Some(step.step.clone())))),
-                        ..Row::of(&step.step)
-                    }
-                }
-                Models::Locked { label, words } => Row {
-                    above,
-                    value: label,
-                    detail: words,
-                    ..Row::of(&step.step)
-                },
-            });
-        }
-        Some(rows)
-    }
-
-    fn rows_of_step(&self, step: Option<&str>) -> Option<Vec<Row>> {
-        let ModelPicker::Steps { all, steps, .. } = self.run.model_picker()? else {
-            return None;
-        };
-        let rows = match step {
-            None => all,
-            Some(step) => {
-                let models = steps.into_iter().find(|at| at.step == step)?.models;
-                match models {
-                    Models::Open { rows, .. } => rows,
-                    Models::Locked { .. } => return None,
-                }
-            }
-        };
-        let pick = |runner| Action::PickModel {
-            step: step.map(str::to_string),
-            runner,
-        };
-        Some(model_rows(rows, After::Back, pick))
     }
 
     fn decision_rows(&self) -> Vec<Row> {
@@ -883,36 +854,36 @@ pub(crate) fn picker_cells(cols: usize) -> usize {
     )
 }
 
-/// The models in force in `rows`, by name, and whether one of them cannot launch.
-fn models_in_force(rows: &[ModelRow]) -> (String, bool) {
-    let picked = || rows.iter().filter(|row| row.picked);
-    let names: Vec<&str> = picked().map(|row| row.label.as_str()).collect();
-    let blocked = picked().any(|row| !row.launches());
-    (names.join(", "), blocked)
-}
-
-fn model_rows(
-    rows: Vec<ModelRow>,
-    after: After,
-    pick: impl Fn(Option<String>) -> Action,
-) -> Vec<Row> {
-    let rows = rows.into_iter().map(|model| {
-        let why = model.note.as_ref().and_then(ModelNote::why);
-        Row {
-            sign: RowSign::Choice(model.picked),
-            value: model.note.as_ref().map_or("", ModelNote::words).to_string(),
-            state: if why.is_some() {
-                PillState::Problem
-            } else {
-                PillState::Default
-            },
-            words: why.map(str::to_string),
-            takes: (model.launches()).then(|| Take::Act(pick(model.runner), after)),
-            detail: model.detail,
-            ..Row::of(&model.label)
-        }
-    });
-    rows.collect()
+/// The rows of a run with their model, and over them the one for all of them.
+fn step_rows(steps: StepModels) -> Vec<Row> {
+    let own = usize::from(steps.all.is_some());
+    let mut keep = steps.keep;
+    let rows = steps.all.into_iter().chain(steps.rows).enumerate();
+    rows.map(|(at, step)| Row {
+        above: if own > 0 && at == own {
+            Above::Line
+        } else {
+            Above::Nothing
+        },
+        value: step.reads,
+        state: match (&step.stop, step.changed) {
+            (Some(_), _) => PillState::Problem,
+            (None, true) => PillState::Changed,
+            (None, false) => PillState::Default,
+        },
+        detail: if at < own {
+            keep.take().unwrap_or_default()
+        } else {
+            String::new()
+        },
+        words: step.stop,
+        takes: Some(Take::Act(
+            Action::Models(ModelsAction::Enter(step.sessions)),
+            After::Models,
+        )),
+        ..Row::of(&step.label)
+    })
+    .collect()
 }
 
 /// The row a list opens on: the one in force, else the first a person can take.
@@ -1075,11 +1046,14 @@ impl TuiApp {
 
     /// Ctrl+C on the screen: closes the open list, else leaves.
     pub(super) fn step_out_of_new_run(&mut self) -> UpdateOutcome {
-        if self.new_runs.current().picker.is_none() {
+        let Some(picker) = self.new_runs.current_mut().picker.take() else {
             return self.leave_new_run();
-        }
-        self.new_runs.current_mut().picker = None;
-        UpdateOutcome::handled(self.act_on_new_run(Action::LeaveField))
+        };
+        let close = match picker.menu {
+            Menu::Models => Action::Models(ModelsAction::Close),
+            _ => Action::LeaveField,
+        };
+        UpdateOutcome::handled(self.act_on_new_run(close))
     }
 
     /// Whether the New run on display takes the printable keys.
@@ -1179,6 +1153,7 @@ impl TuiApp {
     fn react(&mut self, id: &NewRunId, reaction: Reaction) -> Vec<Effect> {
         let mut effects: Vec<Effect> = reaction
             .send
+            .into_iter()
             .map(|call| match call {
                 Call::Preflight { question, params } => Effect::RunPreflight {
                     screen: id.clone(),
@@ -1189,8 +1164,8 @@ impl TuiApp {
                     screen: id.clone(),
                     params,
                 },
+                Call::ListModels(params) => ask(params.refresh),
             })
-            .into_iter()
             .collect();
         let beside = self.new_runs.get(id).map(|screen| self.beside(screen));
         let beside = beside.unwrap_or_default();
@@ -1274,6 +1249,17 @@ impl TuiApp {
                 self.search_changed();
                 return UpdateOutcome::handled(Vec::new());
             }
+        }
+        if let Some(models) = screen.open_models() {
+            let picker = screen.picker.as_mut();
+            let step = picker.map(|picker| picker.models.paste(raw, &as_open(&models.models)));
+            return match step {
+                Some(Step::Act(action)) => {
+                    let search = Action::Models(ModelsAction::Picker(action));
+                    UpdateOutcome::handled(self.act_on_new_run(search))
+                }
+                _ => UpdateOutcome::handled(Vec::new()),
+            };
         }
         let paste = |editor: &mut TextEditBuffer, wrap: Option<usize>| {
             if wrap.is_some() {
@@ -1390,7 +1376,12 @@ impl TuiApp {
             }
             Place::WayOut(way_out) => return self.take_way_out(way_out),
             Place::Pill(PillKind::Workflow) => Menu::Workflows,
-            Place::Pill(PillKind::Model) => Menu::Models,
+            Place::Pill(PillKind::Model) => {
+                // The model says what the picker opens on.
+                screen.picker = Some(Picker::new(Menu::Models, None, 0));
+                let open = Action::Models(ModelsAction::Open);
+                return UpdateOutcome::handled(self.act_on_new_run(open));
+            }
             Place::Pill(PillKind::Decisions) => Menu::Decisions,
             Place::Pill(PillKind::Options) => Menu::Options,
             Place::Details => {
@@ -1506,6 +1497,15 @@ impl TuiApp {
                 }
             };
         }
+        if picker.menu == Menu::Models {
+            if let Some(outcome) = self.handle_models_key(key) {
+                return outcome;
+            }
+        }
+        let screen = self.new_runs.current_mut();
+        let Some(picker) = &mut screen.picker else {
+            return UpdateOutcome::handled(Vec::new());
+        };
         let searches = picker.menu == Menu::Workflows;
         match key.code {
             KeyCode::Esc => screen.close_picker(),
@@ -1533,6 +1533,52 @@ impl TuiApp {
             _ => {}
         }
         UpdateOutcome::handled(Vec::new())
+    }
+
+    /// The keys of the model picker. `None` for one the rows of a run take as any list does.
+    fn handle_models_key(&mut self, key: KeyEvent) -> Option<UpdateOutcome> {
+        let screen = self.new_runs.current_mut();
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let action = if let Some(models) = screen.open_models() {
+            let open = as_open(&models.models);
+            let picker = screen.picker.as_mut()?;
+            let writes = picker.models.writes(&open);
+            let by_step = key.code == KeyCode::Char('c') && models.by_step;
+            if by_step && !writes && !control {
+                ModelsAction::ChooseByStep
+            } else {
+                match picker.models.press(key, &open) {
+                    Step::Act(action) => ModelsAction::Picker(action),
+                    Step::TakeFirstMatch => {
+                        let first = ModelsAction::Picker(PickerAction::TakeFirstMatch);
+                        let mut effects = self.act_on_new_run(Action::Models(first));
+                        effects.extend(self.act_on_new_run(Action::Models(ModelsAction::Close)));
+                        return Some(UpdateOutcome::handled(effects));
+                    }
+                    Step::Back if models.goes_back => ModelsAction::Back,
+                    Step::Back | Step::Done => ModelsAction::Close,
+                    Step::Nothing | Step::FollowLatest => {
+                        return Some(UpdateOutcome::handled(Vec::new()));
+                    }
+                }
+            }
+        } else {
+            let steps = screen.steps_at(Timestamp(0))?;
+            match key.code {
+                _ if control => return None,
+                KeyCode::Esc => ModelsAction::Close,
+                KeyCode::Char('d') if steps.back_to_defaults => ModelsAction::BackToDefaults,
+                _ => return None,
+            }
+        };
+        if matches!(action, ModelsAction::Back | ModelsAction::ChooseByStep) {
+            if let Some(picker) = &mut self.new_runs.current_mut().picker {
+                picker.models = ModelKeys::default();
+            }
+        }
+        Some(UpdateOutcome::handled(
+            self.act_on_new_run(Action::Models(action)),
+        ))
     }
 
     /// Another search leaves other rows, so the cursor goes to the first of them.
@@ -1586,6 +1632,11 @@ impl TuiApp {
                     After::Stay => {}
                     After::Back => screen.close_picker(),
                     After::Text => screen.picker = None,
+                    After::Models => {
+                        if let Some(picker) = &mut screen.picker {
+                            picker.models = ModelKeys::default();
+                        }
+                    }
                 }
                 let id = self.new_runs.current.clone();
                 let reaction = self.new_runs.current_mut().run.act(action);
@@ -1671,6 +1722,30 @@ impl TuiApp {
         };
         let runs: Vec<RunView> = self.runs.iter().filter(here).cloned().collect();
         self.new_runs.opened.run.runs_listed(&runs);
+    }
+
+    /// Gives the lists that answer `refresh` to every screen, each of which knows whether it
+    /// waited for them.
+    pub(super) fn models_in_new_runs(
+        &mut self,
+        refresh: ModelRefresh,
+        lists: Option<&[ProviderModelsView]>,
+    ) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        for id in self.new_runs.ids() {
+            let Some(screen) = self.new_runs.get_mut(&id) else {
+                continue;
+            };
+            let reaction = match lists {
+                Some(lists) => screen.run.models_listed(refresh, lists.to_vec()),
+                None => {
+                    screen.run.models_unlisted(refresh);
+                    Reaction::default()
+                }
+            };
+            effects.extend(self.react(&id, reaction));
+        }
+        effects
     }
 
     pub(super) fn take_project_runs(&mut self, project: &str, runs: &[RunView]) {

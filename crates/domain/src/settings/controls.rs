@@ -11,7 +11,6 @@ use crate::config::{
     effort_choices, AskPolicy, Config, ConfigLayer, ConfigScope, KnownCli, ReadMode,
     ScopeRequestMode,
 };
-use crate::id::ProviderId;
 use crate::ingestion::MAX_ADOPTION_LEVEL;
 
 pub(super) fn explain_limit(
@@ -39,21 +38,19 @@ pub(super) fn explain_limit(
 }
 
 impl ConfigCatalog {
+    /// The provider a runner that writes `name` runs on: the one of that ID, or the CLI whose
+    /// program has that name.
+    #[must_use]
+    pub fn provider(&self, name: &str) -> Option<&ConfigProviderChoice> {
+        let by_id = |id: &str| self.providers.iter().find(|provider| provider.id == id);
+        by_id(name).or_else(|| by_id(KnownCli::lookup(name)?.profile().id))
+    }
+
     pub(super) fn resolved(config: &Config) -> Self {
         let host = &config.host;
         let run = &config.run;
         let mut ids: BTreeSet<_> = host.providers.keys().cloned().collect();
-        for cli in KnownCli::ALL {
-            let profile = cli.profile();
-            let names = [profile.id, profile.binary];
-            if let Some(id) = names
-                .into_iter()
-                .filter_map(|name| ProviderId::parse(name).ok())
-                .find(|id| !host.providers.contains_key(id))
-            {
-                ids.insert(id);
-            }
-        }
+        ids.extend(KnownCli::ALL.iter().filter_map(|cli| host.builtin_id(*cli)));
         let providers = ids
             .into_iter()
             .filter_map(|id| {

@@ -32,7 +32,9 @@ import type {
 import { PROTOCOL_VERSION } from "../../protocol/generated";
 import * as queries from "../../protocol/queries";
 import { RealtimeProvider, watchWindowFocus } from "../../protocol/queries";
+import { statusesOf } from "../models/pickerScript";
 import { DecisionDeskPage } from "./DecisionDeskPage";
+import { LISTS_OUT_OF_QUOTA, outOfQuota } from "./stoppedFailure";
 
 /** The decisions every screen paints, and the lines a person must be able to read on each. */
 interface LiveChangeFixture {
@@ -49,6 +51,8 @@ const expectLine = (line: string) =>
 interface Daemon {
   /** Successive `decision.get` answers; the last one repeats. */
   reads: DecisionView[];
+  /** Changes what `run.get` answers. `null` is a run that does not load. */
+  run?: Partial<RunView> | null;
   /** Answers `decision.resolve`, or throws the engine's refusal. */
   resolve?: (params: DecisionResolveParams) => Omit<DecisionResolveResult, "run">;
 }
@@ -89,14 +93,14 @@ function runOf(view: DecisionView, open: boolean, option?: string): RunView {
 }
 
 /** Renders the decision page against a daemon double and records every call it receives. */
-function renderDesk(daemon: Daemon) {
+function renderDesk(daemon: Daemon, role: InitializeResult["role"] = "approver") {
   const first = daemon.reads[0];
   if (!first) throw new Error("a daemon double reads at least one decision");
   const init: InitializeResult = {
     protocol_version: PROTOCOL_VERSION,
     server_version: "0.1.0",
     capabilities: ["web"],
-    role: "approver",
+    role,
     // Drafts live per actor, so each render reads as a person who typed nothing yet.
     actor_id: `alice-${++actorSeq}`,
   };
@@ -116,7 +120,10 @@ function renderDesk(daemon: Daemon) {
   vi.spyOn(yuntaClient, "getOpenedPlaces").mockResolvedValue([]);
   vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
     if (method === "daemon.status") return status as never;
-    if (method === "run.get") return runOf(first, resolved === undefined, resolved) as never;
+    if (method === "run.get") {
+      if (daemon.run === null) throw new YuntaRpcError({ code: "internal", fix: "zq no run" });
+      return { ...runOf(first, resolved === undefined, resolved), ...daemon.run } as never;
+    }
     if (method === "decision.get") {
       const view = daemon.reads[Math.min(reads.length, daemon.reads.length - 1)] ?? first;
       reads.push(view);
@@ -130,6 +137,8 @@ function renderDesk(daemon: Daemon) {
       return { run: runOf(first, false, submitted.option), ...applied } as never;
     }
     if (method === "decision.mark_opened") return { ok: true } as never;
+    if (method === "provider.status") return statusesOf() as never;
+    if (method === "provider.models") return LISTS_OUT_OF_QUOTA as never;
     return {} as never;
   });
 
@@ -227,6 +236,31 @@ describe("failure and cap decisions on the decision page", () => {
       }
       unmount();
     }
+  });
+
+  it.each([
+    ["which is the title of the page", {}],
+    ["under what the run was asked for", { run: { request: "Fix the totals" } }],
+    ["when the run does not load", { run: null }],
+  ] satisfies [string, Partial<Daemon>][])("says once why a step failed, %s", async (_, daemon) => {
+    renderDesk({ reads: [failure], ...daemon });
+    await settle();
+    const page = document.body.textContent ?? "";
+    for (const line of [...failure.question.split("\n"), failure.config_drift?.heading ?? ""]) {
+      expect(page.split(line).length - 1, line).toBe(1);
+    }
+    expect(screen.queryByText("Recovery question")).toBeNull();
+  });
+
+  it("says why a step failed when that is one line", async () => {
+    const question = "sort could not launch";
+    renderDesk({
+      reads: [{ ...failure, question, config_drift: null }],
+      run: { request: "Fix the totals" },
+    });
+    await settle();
+    expect(screen.getByRole("heading", { name: question })).toBeTruthy();
+    expect(screen.getAllByText(question)).toHaveLength(1);
   });
 
   it("paints a label, a heading and rows it has never seen as the view gives them", async () => {
@@ -344,12 +378,12 @@ describe("failure and cap decisions on the decision page", () => {
     }
     unmount();
 
-    const applied = { runner: "builder", from: "claude / opus", to: "zq / zq-model" };
+    const applied = { runner: "builder", from: "Latest Opus on Claude Code", to: "zq-model on zq" };
     renderDesk({ reads: [failure], resolve: () => ({ rebound: [applied] }) });
     await settle();
     await choose(REBIND);
     await sign(REBIND);
-    expectLine("applied runners.builder  claude / opus -> zq / zq-model");
+    expectLine("applied runners.builder  Latest Opus on Claude Code -> zq-model on zq");
     for (const line of FIXTURE.failure.after_rebind) {
       expect(screen.queryAllByText(line, AS_WRITTEN)).toHaveLength(0);
     }
@@ -420,11 +454,12 @@ describe("failure and cap decisions on the decision page", () => {
       ...failure,
       config_drift: {
         heading: failure.config_drift?.heading ?? "",
-        runners: [{ runner: "builder", from: "claude / opus", to: "zq / zq-2" }],
+        runners: [{ runner: "builder", from: "Latest Opus on Claude Code", to: "zq-2 on zq" }],
       },
     };
     const { reads, resolves } = renderDesk({ reads: [failure, failure, moved] });
     await settle();
+    expect(screen.getByText(/Gemini Neon on Antigravity/)).toBeTruthy();
     await choose(REBIND);
     fireEvent.change(noteField(), { target: { value: "zq try the new runner" } });
 
@@ -437,8 +472,8 @@ describe("failure and cap decisions on the decision page", () => {
     await settle();
     expect(reads).toHaveLength(3);
     expect(screen.queryByRole("button", { name: `Sign ${REBIND}` })).toBeNull();
-    expectLine("runners.builder  claude / opus -> zq / zq-2");
-    expect(screen.queryAllByText(FIXTURE.failure.lines[2] ?? "", AS_WRITTEN)).toHaveLength(0);
+    expectLine("runners.builder  Latest Opus on Claude Code -> zq-2 on zq");
+    expect(screen.queryByText(/Gemini Neon on Antigravity/)).toBeNull();
 
     await choose(REBIND);
     expect(noteField().value).toBe("zq try the new runner");
@@ -488,5 +523,61 @@ describe("failure and cap decisions on the decision page", () => {
       expect(screen.getByText(new RegExp(`^Recorded ${named} for failure`))).toBeTruthy();
       unmount();
     }
+  });
+});
+
+describe("a failed session on the decision page", () => {
+  const stopped = outOfQuota(failure);
+  const ASTRA = "GPT 6.3 Astra · Low";
+
+  it("goes on with another model, which the confirmation and the record name", async () => {
+    const { resolves } = renderDesk({
+      reads: [stopped],
+      resolve: () => ({
+        picked: {
+          provider: "codex",
+          cli: "codex",
+          id: "gpt-6.3-astra",
+          name: "GPT 6.3 Astra",
+          effort: "low",
+        },
+      }),
+    });
+    await settle();
+    expect(screen.getByRole("heading", { name: "Claude Code ran out of quota" })).toBeTruthy();
+    expect(screen.getByText(/^The sort step was using Haiku 5.5, and triage/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Continue…" }));
+    await settle(CONFIRM_ARM_DELAY_MS + 50);
+    const confirm = within(confirmation(`Continue with ${ASTRA}`));
+    expect(confirm.getByText(/again with GPT 6.3 Astra · Low/)).toBeTruthy();
+    await sign("Continue");
+    expect(resolves).toEqual([
+      expect.objectContaining({
+        option: "retry",
+        model: { runner: "triage", provider: "codex", model: "gpt-6.3-astra", effort: "low" },
+      }),
+    ]);
+    expectLine(`Recorded retry with ${ASTRA}`);
+  });
+
+  it("retries as it was without naming a model", async () => {
+    const { resolves } = renderDesk({ reads: [stopped] });
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: /^1\s*Retry/ }));
+    await settle(CONFIRM_ARM_DELAY_MS + 50);
+    await sign("Retry");
+    expect(resolves).toHaveLength(1);
+    expect(resolves[0]).not.toHaveProperty("model");
+  });
+
+  it("offers no model to a person who may not answer, nor about a step that ran none", async () => {
+    renderDesk({ reads: [stopped] }, "viewer");
+    await settle();
+    expect(screen.queryByRole("button", { name: /^Continue/ })).toBeNull();
+    unmount();
+    renderDesk({ reads: [{ ...failure, stopped_on: null }] });
+    await settle();
+    expect(screen.queryByRole("button", { name: /^Continue/ })).toBeNull();
   });
 });

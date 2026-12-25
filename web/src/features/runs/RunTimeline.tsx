@@ -4,7 +4,8 @@ import { Circle, CircleAlert, CircleCheck, CircleDot, Diamond } from "lucide-rea
 import { useEffect, useMemo, useRef, useState } from "react";
 import { rowAction } from "../../components/RunAction";
 import type { Event, RunView, WorkflowGraphView } from "../../protocol/generated";
-import { focusStep, stepState } from "./runView";
+import { ModelInUse } from "../models/ModelInUse";
+import { agentsOf, focusStep, stepState } from "./runView";
 
 function Diagram({
   graph,
@@ -266,6 +267,12 @@ export function RunTimeline({
                     {n.visits > 0 ? ` · Visit ${n.visits}` : ""}
                     {n.excluded_reason ? ` · ${n.excluded_reason}` : ""}
                   </p>
+                  {agentsOf(run, n).map(({ role, model }) => (
+                    <p key={role} className="mt-0.5 text-caption text-ink-muted">
+                      {role ? <span className="mr-1.5 text-ink-body">{role} </span> : null}
+                      <ModelInUse of={model} />
+                    </p>
+                  ))}
                 </div>
                 {decision && run.decisions.some((d) => d.open && d.id !== decision.id) ? (
                   <Link

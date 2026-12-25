@@ -30,6 +30,19 @@ export function recoveryEffect(option: string, stopped = false) {
   }
 }
 
+/** What a retry of `step` with the model called `words` does. */
+export function continueEffect(step: string, words: string, stopped = false) {
+  return stopped
+    ? `Records your choice of ${words}. The run stays stopped until you resume on this commit.`
+    : `Runs the ${step} step again with ${words}, on the same base. This run uses it from this step on.`;
+}
+
+/** The first line of a failure's question, which says what happened, and the text under it. */
+export function failureWords(question: string): { heading: string; text: string } {
+  const [heading = "", ...text] = question.split("\n");
+  return { heading, text: text.join("\n") };
+}
+
 export function caseTitle({ run, decision }: InboxCase) {
   if (!decision) return formatStopReason(run.stop_reason) ?? "Run stopped";
   if (decision.kind === "failure") return failureDetail(run, decision.node);

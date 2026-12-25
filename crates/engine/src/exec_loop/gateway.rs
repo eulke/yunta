@@ -9,12 +9,11 @@
 use std::time::Duration;
 
 use yunta_domain::config::{
-    ConfigScope, GatewayAccess, ParsedGatewayUrl, ProviderConfig, ProviderGateway, SecretSource,
+    ConfigScope, GatewayAccess, ParsedGatewayUrl, ProviderGateway, SecretSource,
 };
-use yunta_domain::id::Digest;
 use yunta_domain::policy::{NetworkCeiling, OrgPolicy};
 use yunta_protocol::error::ProtocolError;
-use yunta_providers::launch::{BuiltinGateway, ProviderIssue, ProviderRequest};
+use yunta_providers::launch::{ProviderIssue, ProviderRequest};
 use yunta_sandbox::host_paths::HostPaths;
 
 /// Five-second timeout bounds a host command, file, or variable resolving a dynamic gateway URL.
@@ -143,29 +142,4 @@ pub fn evaluate_gateway_policy(
         }
     }
     Ok(())
-}
-
-/// A purely static key that changes whenever the gateway a model discovery would use may change:
-/// the built-in gateway (its URL and the API it serves, which decide whether it serves the CLI)
-/// and the provider's declared gateway.
-#[must_use]
-pub fn static_gateway_cache_key(
-    pcfg: Option<&ProviderConfig>,
-    builtin_gateway: Option<&BuiltinGateway>,
-) -> String {
-    let builtin = builtin_gateway.map_or_else(
-        || "none".to_string(),
-        |gateway| format!("{}:{}", gateway.url, gateway.api.endpoint()),
-    );
-    let Some(pcfg) = pcfg.filter(|p| p.gateway.is_some()) else {
-        return format!("builtin:{builtin}\0direct");
-    };
-    let payload = serde_json::json!({
-        "gateway": pcfg.gateway,
-        "secrets": pcfg.secrets,
-        "hosts": pcfg.hosts,
-    });
-    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-    let digest = Digest::of_bytes(&bytes);
-    format!("builtin:{builtin}\0ext:{}", digest.as_str())
 }

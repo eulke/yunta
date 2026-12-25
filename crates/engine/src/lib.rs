@@ -14,7 +14,13 @@
 //! - `cluster`: Active-Passive leader election and Kubernetes ephemeral environment controller.
 //! - `environments`: Per-run ephemeral environment lifecycle, confined `seed_command`, and virgin delivery environments.
 //! - `tools`: Per-session Unix-socket MCP run-tool server (`session-bridge` endpoint).
-//! - `execution`: Per-step provider choices and recent quota warnings for a launch preview.
+//! - `execution`: What each session of a request runs with, for a person to change before it starts, and recent quota refusals.
+//! - `model_lists`: What the providers of a project offer, as this engine last heard it.
+//! - `model_picks`: What people pick for a run, read against its sessions and those lists, and what stops a run from going with it.
+//! - `model_views`: What a run's screens say about its models: what each session ran, what took over from it and why, and the session a run stopped on.
+//! - `live_models`: Another model for a run that already started, on a retry or a resume.
+//! - `launches`: What a run's sessions launch with, for a server's own policy, and the providers a start asks for their models first.
+//! - `reach`: The workflows a run reaches through its calls, the sessions their steps open and what each can launch with.
 //! - `exec_loop`: Real run execution loop (confinement, proxy, workspace leasing, 4-phase delivery judgment, live provider sessions, fallback handover, and parallel task integration).
 //! - `projection`: Pure event-log folding into [`yunta_protocol::views::RunView`], [`yunta_protocol::views::DecisionView`], stats, and receipt verification.
 //! - `target`: Repository identity and write scope shared by preflight, launch and ingestion.
@@ -32,13 +38,19 @@ pub mod exec_loop;
 mod execution;
 pub mod knowledge;
 pub mod launch_check;
+mod launches;
 pub mod learning;
+mod live_models;
 pub mod merge_queue;
+mod model_lists;
+mod model_picks;
+mod model_views;
 pub mod notes;
 pub mod packs;
 pub mod projection;
 pub mod provider_probe;
 pub mod rag;
+mod reach;
 pub mod refusal;
 mod target;
 pub mod tools;

@@ -173,6 +173,7 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
             spend_project: None,
             ask_always: false,
             runner_overrides: BTreeMap::new(),
+            models: Default::default(),
             merge_repair_item_id: None,
             workflow_pack: None,
             workflow_pack_digest: None,
@@ -197,6 +198,9 @@ fn seed_waiting_turn(dispatcher: &Dispatcher, kind: yunta_domain::event::Decisio
             model: "test".into(),
             resume_handle: None,
             requested_model: None,
+            model_name: None,
+            cli: None,
+            effort: None,
             runner_name: None,
             launch: yunta_domain::launch::SessionLaunch::example(),
         },
@@ -439,7 +443,7 @@ async fn rebind_answers_the_runner_the_configuration_gives_when_the_answer_is_re
     let config = tmp.path().join("project/.yunta/config.yaml");
     let row = |to: &str| RunnerChangeView {
         runner: yunta_domain::id::RunnerName::parse("builder").unwrap(),
-        from: Some("claude / opus".into()),
+        from: Some("Latest Opus on Claude Code".into()),
         to: to.into(),
     };
 
@@ -458,7 +462,7 @@ async fn rebind_answers_the_runner_the_configuration_gives_when_the_answer_is_re
             .config_drift
             .expect("the decision shows the change")
             .runners,
-        [row("codex / gpt-5.3-codex")]
+        [row("GPT 5.3 Codex")]
     );
 
     std::fs::write(&config, builder_config("codex", "gpt-5.4")).unwrap();
@@ -467,20 +471,20 @@ async fn rebind_answers_the_runner_the_configuration_gives_when_the_answer_is_re
         let resolved: DecisionResolveResult =
             serde_json::from_value(rpc_ok(&dispatcher, "decision.resolve", answer.clone()).await)
                 .unwrap();
-        assert_eq!(resolved.rebound, [row("codex / gpt-5.4")]);
+        assert_eq!(resolved.rebound, [row("GPT 5.4 on Codex")]);
         assert_eq!(resolved.granted, None);
     }
-    let recorded: Vec<String> = dispatcher
-        .engine()
-        .events_for_run(&run.id)
-        .unwrap()
+    let events = dispatcher.engine().events_for_run(&run.id).unwrap();
+    let recorded: Vec<_> = events
         .iter()
         .filter_map(|event| match &event.body {
-            EventBody::RunnerRebound { config, .. } => Some(config.label()),
+            EventBody::RunnerRebound { config, .. } => {
+                Some((config.provider.as_str(), config.model.as_deref()))
+            }
             _ => None,
         })
         .collect();
-    assert_eq!(recorded, ["codex / gpt-5.4"]);
+    assert_eq!(recorded, [("codex", Some("gpt-5.4"))]);
 }
 
 /// A cap decision answered `grant` says what the engine raised in the sentence `run.grant`
@@ -763,6 +767,7 @@ async fn transport_contract_matches_unix_socket_and_http() {
                 base: None,
                 with_changes: false,
                 runners: BTreeMap::new(),
+                models: Vec::new(),
                 idempotency_key: Some("transport-1".into()),
                 project: None,
             },
@@ -1003,6 +1008,7 @@ async fn webhooks_sign_hmac_retry_dead_letter_and_surface_in_healthz() {
                 base: None,
                 with_changes: false,
                 runners: BTreeMap::new(),
+                models: Vec::new(),
                 idempotency_key: Some("wh-1".into()),
                 project: None,
             },
@@ -1909,6 +1915,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                 spend_project: None,
                 ask_always: false,
                 runner_overrides: std::collections::BTreeMap::new(),
+                models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,

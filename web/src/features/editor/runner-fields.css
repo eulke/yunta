@@ -1,0 +1,111 @@
+/* The runners a step or a workflow names, each with what it runs today in the project. */
+.step-runners {
+  display: grid;
+  gap: 6px;
+}
+.step-runners > h3 {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--s-ink-primary);
+}
+.step-runners > p {
+  margin-top: 1px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--s-ink-muted);
+  text-wrap: pretty;
+}
+.studio-inspector .runner-control {
+  height: 36px;
+  padding: 0 9px 0 11px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.step-runners .runner-control > span {
+  flex: 1 1 auto;
+  font-weight: 600;
+}
+.step-runners .runner-control > span[data-empty="true"] {
+  font-weight: 400;
+  color: var(--s-ink-muted);
+}
+.step-runners .runner-control > small {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.step-runners .runner-control > small[data-state="missing"] {
+  color: var(--s-tone-warning-fg);
+}
+.step-reviewer {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.studio-inspector .step-reviewer > .runner-control {
+  flex: 1;
+}
+.studio-inspector .step-runner-remove {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 6px;
+  color: var(--s-ink-muted);
+  cursor: pointer;
+}
+.step-runner-remove:hover {
+  background: var(--s-ctrl-highlight);
+  color: var(--s-ink-primary);
+}
+.step-runner-remove:focus-visible {
+  outline: 2px solid var(--s-border-focus);
+  outline-offset: 1px;
+}
+.step-runner-remove > svg,
+.step-runner-add > svg {
+  width: 14px;
+  height: 14px;
+}
+.step-runner-add {
+  justify-self: start;
+  gap: 5px;
+}
+.picker .runner-choice {
+  min-height: 36px;
+}
+.picker .runner-choice > :is(b, small) {
+  font-size: 13px;
+  line-height: 20px;
+}
+.picker .runner-choice > small {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.picker .runner-choice > svg {
+  width: 16px;
+  height: 16px;
+}
+
+@media (width < 685px) {
+  .studio-inspector .runner-control {
+    height: 44px;
+  }
+  .studio-inspector .step-runner-remove {
+    width: 40px;
+    min-height: 44px;
+  }
+}
+@media (width < 560px) {
+  .picker-sheet .runner-choice {
+    min-height: 46px;
+  }
+}

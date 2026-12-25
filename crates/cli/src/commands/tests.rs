@@ -73,6 +73,7 @@ fn sample_run_view(status: RunStatus) -> RunView {
         revision: 2,
         workflow: "yunta/fix".into(),
         project: None,
+        stopped_on: None,
         status,
         stop_reason: None,
         outcome: None,
@@ -85,6 +86,7 @@ fn sample_run_view(status: RunStatus) -> RunView {
             nodes: vec![
                 NodeRouteView {
                     review_roles: Default::default(),
+                    seats: Vec::new(),
                     path: NodePath::parse("plan").unwrap(),
                     kind: "agent".into(),
                     in_walk: true,
@@ -95,6 +97,7 @@ fn sample_run_view(status: RunStatus) -> RunView {
                 },
                 NodeRouteView {
                     review_roles: Default::default(),
+                    seats: Vec::new(),
                     path: NodePath::parse("verify").unwrap(),
                     kind: "command".into(),
                     in_walk: true,
@@ -2285,9 +2288,11 @@ async fn provider_list_and_status_tsv_format_bare_array_uniformly() {
     let mut runner_models = std::collections::BTreeMap::new();
     runner_models.insert(
         "worker".to_string(),
-        yunta_domain::config::ModelSelection::FamilyAlias {
-            model: "sonnet".to_string(),
-        },
+        serde_json::from_value(json!({
+            "rule": { "kind": "latest", "family": { "id": "sonnet", "name": "Sonnet" } },
+            "label": "Latest Sonnet",
+        }))
+        .unwrap(),
     );
     let payload = serde_json::to_value(vec![
         yunta_protocol::views::ProviderStatusView {
@@ -3029,6 +3034,7 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
             operation_inputs: op_inputs,
             launch_issues: Vec::new(),
             config_drift: None,
+            stopped_on: None,
         })
         .unwrap()
     };
@@ -4084,12 +4090,15 @@ async fn config_get_reads_personal_overrides_and_refuses_a_project_mismatch() {
 async fn run_preview_shows_one_run_bindings_and_no_balance_promise() {
     let report = json!({
         "ok":true,"mode":"launch","workflow":"ticket","base_sha":"abcd","warnings":[],"issues":[],"inputs":[],"project_initialized":true,
-        "execution":{"steps":[{"path":"fix/work","runners":["cheap"],"loads":"run"},
-            {"path":"review","runners":["dual"],"locked":"Fixed review","loads":"person"}],
-        "choices":[{"name":"cheap","provider":"codex","provider_name":"Codex","model":"fast","effort":"medium","fallback":["spare"],"warning":"quota failure",
+        "execution":{"steps":[{"path":"fix/work","loads":"run","seats":[{"role":"cheap","runner":"cheap"}]},
+            {"path":"review","loads":"person","seats":[{"role":"dual","runner":"dual"}]}],
+        "runners":[{"name":"cheap","provider":"codex","rule":"Latest GPT Sol","fallback":["spare"],
+             "model":{"provider":"codex","id":"gpt-6.2-sol","name":"GPT 6.2 Sol","effort":"medium"},
              "blocked":{"person":{"code":"person_loads_from_remote","message":"not there","fix":"Load the run's settings."}}},
-            {"name":"dual","provider":"claude","provider_name":"Claude Code","fallback":[],
-             "blocked":{"person":{"code":"policy_provider_denied","message":"policy","fix":"Pick another provider."}}}],"truncated":false}
+            {"name":"dual","provider":"claude","rule":"Latest Opus","fallback":[],
+             "blocked":{"person":{"code":"policy_provider_denied","message":"policy","fix":"Pick another provider."}}}],
+        "providers":[{"id":"codex","name":"Codex","cli":"codex","out_of_quota_at":1_700_000_000_000_i64},
+            {"id":"claude","name":"Claude Code","cli":"claude"}],"truncated":false}
     });
     let tx = RecordingTransport::new(report);
     let args = argv(&[
@@ -4110,13 +4119,13 @@ async fn run_preview_shows_one_run_bindings_and_no_balance_promise() {
         .join(" ");
     for text in [
         "fix/work",
-        "codex",
-        "fast",
-        "spare",
-        "quota failure",
-        "Fixed review",
+        "Latest GPT Sol on Codex (GPT 6.2 Sol · Medium)",
+        "if it can't run: spare",
+        "Codex ran out of quota lately",
         "blocked: policy",
         "credits are unknown",
+        "--model",
+        "yunta provider models",
         "--runner",
     ] {
         assert!(said.contains(text), "{text} missing from {said}");
@@ -4181,7 +4190,9 @@ async fn config_options_use_the_draft_catalog_and_preserve_pipe_output() {
                 "Project requires isolation."
             );
         }
-        assert_eq!(tx.recorded().len(), 2);
+        // The levels are the ones of the model the runner stands for, which its list says.
+        let asks_for_models = key == "runners.build.effort";
+        assert_eq!(tx.recorded().len(), 2 + usize::from(asks_for_models));
         assert_eq!(tx.recorded()[1].1["edits"], json!([]));
     }
     let tx = RecordingTransport::with_responses(vec![Ok(read), Ok(preview)]);
@@ -4192,6 +4203,31 @@ async fn config_options_use_the_draft_catalog_and_preserve_pipe_output() {
     )
     .await;
     assert_eq!(output.stdout, "run\n");
+}
+
+#[tokio::test]
+async fn config_options_reads_as_prose_on_a_terminal() {
+    let read = json!({"scope":"project","source":"version: 1\n","revision":"rev"});
+    let preview = json!({
+        "source":read["source"], "values":{}, "fields":[],
+        "catalog":{
+            "providers":[{"id":"claude","cli":"claude","efforts":["low"]}],
+            "runners":[{"name":"build","provider":"claude","model":"opus","effort":null,"fallback":[]}],
+            "environments":[],"commands":[],"secrets":[]
+        }
+    });
+    let tx = RecordingTransport::with_responses(vec![Ok(read), Ok(preview), Ok(listed_models())]);
+    let output = run_cli_with_context(
+        &argv(&["config", "options", "runners.build.model"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(output.exit_code, 0, "{output:?}");
+    assert!(
+        output.stdout.contains("the provider's default."),
+        "{output:?}"
+    );
 }
 
 /// An accepted YAML edit can still select a value blocked by the resolved policy.
@@ -4253,7 +4289,10 @@ async fn config_set_checks_runner_overrides_before_sending_a_save() {
         )
         .await;
         assert_ne!(output.exit_code, 0);
-        assert_eq!(tx.recorded().len(), 2);
+        let calls = tx.recorded();
+        assert!(calls
+            .iter()
+            .all(|(called, _)| *called != Method::ConfigSave));
         let printed = format!("{}{}", output.stdout, output.stderr);
         assert!(
             printed.contains(message) && !printed.contains("private-comment"),
@@ -4291,4 +4330,410 @@ async fn config_queries_and_previews_do_not_repeat_nested_credentials() {
             assert_eq!(value["value"]["team"]["cli"], "codex");
         }
     }
+}
+
+/// Two providers that list their models: the account of the first is out of quota.
+fn listed_models() -> Value {
+    let model = |id: &str, name: &str, family: [&str; 2], efforts: &[&str]| {
+        let version = name.split(' ').nth(1);
+        json!({
+            "id": id, "name": name, "family": { "id": family[0], "name": family[1] },
+            "version": version, "latest": true,
+            "efforts": efforts, "default_effort": efforts.first(),
+        })
+    };
+    let opus = model(
+        "claude-opus-5-6",
+        "Opus 5.6",
+        ["opus", "Opus"],
+        &["low", "medium", "high", "max"],
+    );
+    let haiku = model("claude-haiku-5-5", "Haiku 5.5", ["haiku", "Haiku"], &[]);
+    let astra = model(
+        "gpt-6.3-astra",
+        "GPT 6.3 Astra",
+        ["gpt-astra", "GPT Astra"],
+        &["low", "high"],
+    );
+    json!([
+        {
+            "provider": "claude", "provider_name": "Claude Code", "cli": "claude",
+            "source": "live", "default_model": "claude-opus-5-6", "models": [opus, haiku],
+            "checked_at": 1_700_000_000_000_i64, "out_of_quota_at": 1_700_000_000_000_i64,
+        },
+        {
+            "provider": "codex", "provider_name": "Codex", "cli": "codex",
+            "source": "live", "default_model": "gpt-6.3-astra", "models": [astra],
+            "checked_at": 1_700_000_000_000_i64,
+        },
+    ])
+}
+
+/// A session of `builder` whose account ran out of quota.
+fn stopped_on() -> Value {
+    json!({
+        "step": "fix", "runner": "builder", "provider": "claude",
+        "model": {
+            "provider": "claude", "cli": "claude", "id": "claude-opus-5-6",
+            "name": "Opus 5.6", "effort": "high",
+        },
+    })
+}
+
+/// Every command that starts a run or takes one on sends the model a person picks, and leaves
+/// out the one nobody picked.
+/// Reached by: `crates/cli/src/cli/runs.rs`, `crates/cli/src/commands/runs.rs`, `crates/domain/src/model.rs`
+#[tokio::test]
+async fn each_command_sends_the_model_a_person_picks() {
+    let id = RunId::example();
+    let run = id.as_str();
+    let astra = json!({ "provider": "codex", "model": "gpt-6.3-astra", "effort": "high" });
+    for (args, method, key, sent) in [
+        (
+            vec![
+                "run",
+                "yunta/fix",
+                "--detach",
+                "--model",
+                "opus",
+                "--model",
+                "review@reviewer=codex/gpt-6.3-astra:high",
+            ],
+            Method::RunStart,
+            "models",
+            json!([
+                { "model": "opus" },
+                {
+                    "step": "review", "runner": "reviewer", "provider": "codex",
+                    "model": "gpt-6.3-astra", "effort": "high",
+                },
+            ]),
+        ),
+        (
+            vec!["resume", run, "--model", "codex/gpt-6.3-astra:high"],
+            Method::RunResume,
+            "model",
+            astra,
+        ),
+        (vec!["resume", run], Method::RunResume, "model", Value::Null),
+    ] {
+        let tx = RecordingTransport::new(json!(sample_run_view(RunStatus::Running)));
+        let args = argv(&[&["--json"][..], &args].concat());
+        let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        assert_eq!(out.exit_code, 0, "{args:?}: {}", out.stderr);
+        let calls = tx.recorded();
+        let (_, params) = calls.iter().find(|(called, _)| *called == method).unwrap();
+        assert_eq!(params[key], sent, "{args:?}");
+        assert_eq!(
+            params.get(key).is_some(),
+            !sent.is_null(),
+            "nothing is sent for a model nobody picked: {params}"
+        );
+    }
+}
+
+/// The answer to a failure decision carries the model the step goes on with.
+#[tokio::test]
+async fn a_retry_sends_the_model_it_goes_on_with() {
+    let id = RunId::example();
+    let run = id.as_str();
+    let decision = yunta_domain::id::DecisionId::from_parts(100, 10);
+    let asked = json!({
+        "id": decision, "run": run, "kind": "failure", "node": "fix", "open": true,
+        "question": "fix failed: quota exhausted", "stopped_on": stopped_on(),
+        "menu": [{
+            "option": "retry", "offered": true, "next_nodes": [], "settles_findings": {},
+            "note_routing": [], "recommended": false,
+        }],
+    });
+    let answer = [
+        "--json",
+        "decide",
+        run,
+        "--decision",
+        decision.as_str(),
+        "retry",
+    ];
+    for (model, sent) in [
+        (
+            &["--model", "codex/gpt-6.3-astra"][..],
+            json!({ "provider": "codex", "model": "gpt-6.3-astra" }),
+        ),
+        (&[], Value::Null),
+    ] {
+        let tx = RecordingTransport::with_responses(vec![Ok(asked.clone())]);
+        let args = argv(&[&answer[..], model].concat());
+        let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        let calls = tx.recorded();
+        let (_, params) = calls
+            .iter()
+            .find(|(called, _)| *called == Method::DecisionResolve)
+            .unwrap();
+        assert_eq!(params["option"], "retry");
+        assert_eq!(params["model"], sent);
+        assert_eq!(params.get("model").is_some(), !sent.is_null(), "{params}");
+    }
+}
+
+/// A text that is no pick is refused with the form and an example, before a daemon hears of it.
+#[tokio::test]
+async fn a_text_that_is_no_pick_never_reaches_the_daemon() {
+    let id = RunId::example();
+    for args in [
+        vec!["run", "yunta/fix", "--model", "claude/"],
+        vec!["resume", id.as_str(), "--model", "fix="],
+        vec!["decide", id.as_str(), "retry", "--model", ":high"],
+    ] {
+        let tx = RecordingTransport::new(json!({}));
+        let out = run_cli_with_context(&argv(&args), &tx, StreamContext::non_tty()).await;
+        assert_eq!(out.exit_code, 2, "{args:?}: {out:?}");
+        for said in [
+            "it names no model",
+            "[<where>=][<provider>/]<model>[:<effort>]",
+            "opus:high",
+        ] {
+            assert!(
+                out.stderr.contains(said),
+                "{args:?}: {said} in {}",
+                out.stderr
+            );
+        }
+        assert!(tx.recorded().is_empty());
+    }
+}
+
+/// A runner and a model beside a grant: the daemon answers which one to leave out, and nothing
+/// was granted by then.
+/// Reached by: `crates/cli/src/commands/runs.rs`
+#[tokio::test]
+async fn a_resume_that_is_refused_grants_nothing() {
+    let refusal = ProtocolError::invalid("model_and_runner", "Pick a model or a runner, not both.");
+    let tx = RecordingTransport::with_responses(vec![Err(refusal)]);
+    let args = argv(&[
+        "resume",
+        RunId::example().as_str(),
+        "--grant",
+        "20000",
+        "--runner",
+        "backup",
+        "--model",
+        "opus",
+    ]);
+    let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    assert_ne!(out.exit_code, 0);
+    assert!(out.stderr.contains("not both"), "{}", out.stderr);
+    let methods: Vec<_> = tx
+        .recorded()
+        .into_iter()
+        .map(|(method, _)| method)
+        .collect();
+    assert_eq!(methods, [Method::RunResume]);
+}
+
+/// A grant is recorded before the run goes on, so one whose resume is refused says that it
+/// stands: the same command again would grant twice.
+/// Reached by: `crates/cli/src/commands/runs.rs`
+#[tokio::test]
+async fn a_grant_whose_resume_is_refused_says_that_it_stands() {
+    let run = RunId::example();
+    let granted = json!({
+        "run": sample_run_view(RunStatus::Stopped),
+        "granted": "granted the run 5 more node visits",
+    });
+    let refusal = ProtocolError::invalid("unknown_model", "Claude Code has no Opus 9.");
+    for json in [false, true] {
+        let tx =
+            RecordingTransport::with_responses(vec![Ok(granted.clone()), Err(refusal.clone())]);
+        let mut args = vec!["resume", run.as_str(), "--grant", "5", "--model", "opus-9"];
+        args.extend(json.then_some("--json"));
+        let out = run_cli_with_context(&argv(&args), &tx, StreamContext::non_tty()).await;
+        assert_eq!(out.exit_code, 2);
+        let words = out.stderr.split_whitespace().filter(|word| *word != "┃");
+        let said = words.collect::<Vec<_>>().join(" ");
+        assert!(
+            said.contains(
+                "Claude Code has no Opus 9. This command granted the run 5 more node visits, \
+                 and that stands: try again without --grant."
+            ),
+            "{said}"
+        );
+    }
+}
+
+/// A run that stopped on a session says the command that takes it on with a model that can run,
+/// and asks no CLI to find it. One that waits on a decision, or one this person cannot resume,
+/// says nothing.
+/// Reached by: `crates/cli/src/commands/mod.rs`, `crates/cli/src/commands/models.rs`, `crates/render/src/next_model.rs`
+#[tokio::test]
+async fn a_stopped_run_says_how_to_go_on_with_another_model() {
+    let mut run = json!(sample_run_view(RunStatus::Stopped));
+    run["stopped_on"] = stopped_on();
+    run["decisions"] = json!([]);
+    let command = format!("yunta resume {} --model", RunId::example());
+    let none_can_run = json!([]);
+    for (lists, said) in [
+        (listed_models(), format!("{command} codex/gpt-6.3-astra\n")),
+        (
+            none_can_run,
+            format!("{command} <provider>/<model>. List them with yunta provider models\n"),
+        ),
+    ] {
+        let tx =
+            RecordingTransport::with_responses(vec![Ok(run.clone()), Ok(lists), Ok(json!([]))]);
+        let args = argv(&["status", RunId::example().as_str()]);
+        let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        assert!(
+            out.stdout
+                .ends_with(&format!("Go on with another model with {said}")),
+            "{}",
+            out.stdout
+        );
+        assert_eq!(
+            tx.recorded()[1],
+            (Method::ProviderModels, json!({ "refresh": "never" }))
+        );
+    }
+
+    let mut finished = run.clone();
+    finished["stopped_on"] = Value::Null;
+    for (run, args) in [
+        (finished, vec!["status", RunId::example().as_str()]),
+        (run, vec!["--json", "status", RunId::example().as_str()]),
+    ] {
+        let tx = RecordingTransport::with_responses(vec![Ok(run)]);
+        let out = run_cli_with_context(&argv(&args), &tx, StreamContext::non_tty()).await;
+        assert!(!out.stdout.contains("another model"), "{}", out.stdout);
+        assert_eq!(tx.recorded().len(), 1, "{args:?}");
+    }
+}
+
+/// `yunta provider models` reads the lists, and `--refresh` is a person looking for new models.
+#[tokio::test]
+async fn provider_models_asks_every_cli_only_when_told_to() {
+    for (args, refresh) in [
+        (vec!["provider", "models"], "when_old"),
+        (vec!["provider", "models", "--refresh"], "now"),
+    ] {
+        let tx = RecordingTransport::new(listed_models());
+        let out = run_cli_with_context(&argv(&args), &tx, StreamContext::non_tty()).await;
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        for said in ["Opus 5.6", "claude-opus-5-6", "GPT 6.3 Astra", "--model"] {
+            assert!(out.stdout.contains(said), "{said} in {}", out.stdout);
+        }
+        assert_eq!(
+            tx.recorded(),
+            [(Method::ProviderModels, json!({ "refresh": refresh }))]
+        );
+    }
+}
+
+/// A runner can write the name of its CLI's program, or that of the CLI a profile binds. What it
+/// can choose is what its provider has all the same, and a model the organization refuses says so.
+/// Reached by: `crates/tui/src/settings.rs`, `crates/domain/src/settings/controls.rs`, `crates/cli/src/commands/config.rs`
+#[tokio::test]
+async fn a_runner_chooses_among_what_its_provider_has() {
+    let runner = |name: &str, provider: &str, model: &str| json!({"name":name,"provider":provider,"model":model,"effort":null,"fallback":[]});
+    let preview = json!({
+        "source":"version: 1\n", "values":{}, "fields":[],
+        "catalog":{
+            "providers":[
+                {"id":"antigravity","cli":"antigravity","efforts":["low","high"]},
+                {"id":"claude","cli":"claude","efforts":["low","high"]},
+                {"id":"claude-corp","cli":"claude","efforts":["low","high"]},
+            ],
+            "runners":[runner("build", "claude", "haiku"), runner("scout", "agy", "gemini-neon")],
+            "environments":[],"commands":[],"secrets":[]
+        }
+    });
+    let mut lists = listed_models();
+    lists[0]["provider"] = json!("claude-corp");
+    lists[0]["aliases"] = json!(["claude"]);
+    lists[0]["refused"] = json!(["claude-haiku-5-5"]);
+    for (key, said) in [
+        (
+            "runners.build.model",
+            vec![
+                "  opus · Latest Opus (Opus 5.6 · Low)",
+                "  haiku · Latest Haiku (Haiku 5.5) (not allowed)",
+                "  claude-opus-5-6 · Opus 5.6",
+                "  claude-haiku-5-5 · Haiku 5.5 (not allowed)",
+            ],
+        ),
+        (
+            "runners.build.effort",
+            vec!["Latest Haiku (Haiku 5.5) has no effort levels."],
+        ),
+        ("runners.scout.effort", vec!["  low", "  high"]),
+        (
+            "runners.build.fallback",
+            vec!["  scout · Latest Gemini Neon"],
+        ),
+    ] {
+        let read = json!({"scope":"project","source":"version: 1\n","revision":"rev"});
+        let answers = vec![Ok(read), Ok(preview.clone()), Ok(lists.clone())];
+        let tx = RecordingTransport::with_responses(answers);
+        let args = argv(&["config", "options", key]);
+        let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        let lines: Vec<&str> = out.stdout.lines().collect();
+        for line in said {
+            assert!(lines.contains(&line), "{key}: {line} in {out:?}");
+        }
+    }
+}
+
+/// A runner's effort is judged against the levels of the model its rule stands for: `options`
+/// lists those, and `set` refuses one the model lacks.
+/// Reached by: `crates/cli/src/commands/config.rs`, `crates/mcp/src/config.rs`
+#[tokio::test]
+async fn an_effort_is_judged_against_the_model_its_runner_stands_for() {
+    let read = json!({"scope":"project","source":"version: 1\n","revision":"rev"});
+    let preview = |source: &str, model: &str, effort: Option<&str>| {
+        json!({
+            "source":source, "fields":[],
+            "values":{"runners":{"build":{"provider":"claude","model":model,"effort":effort}}},
+            "catalog":{
+                "providers":[{"id":"claude","cli":"claude","efforts":["low","medium","high","xhigh","max","adaptive"]}],
+                "runners":[{"name":"build","provider":"claude","model":model,"effort":effort,"fallback":[]}],
+                "environments":[],"commands":[],"secrets":[]
+            }
+        })
+    };
+    for (model, levels) in [
+        ("opus", json!(["low", "medium", "high", "max", "adaptive"])),
+        ("haiku", json!([])),
+        (
+            "claude-opus-9",
+            json!(["low", "medium", "high", "xhigh", "max", "adaptive"]),
+        ),
+    ] {
+        let tx = RecordingTransport::with_responses(vec![
+            Ok(read.clone()),
+            Ok(preview("version: 1\n", model, None)),
+            Ok(listed_models()),
+        ]);
+        let args = argv(&["--json", "config", "options", "runners.build.effort"]);
+        let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+        assert_eq!(out.exit_code, 0, "{out:?}");
+        let said: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(said["options"], levels, "{model}: {said}");
+    }
+
+    let tx = RecordingTransport::with_responses(vec![
+        Ok(read),
+        Ok(preview("version: 1\nrunners: {}\n", "opus", Some("xhigh"))),
+        Ok(listed_models()),
+    ]);
+    let args = argv(&["--json", "config", "set", "runners.build.effort", "xhigh"]);
+    let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    assert_ne!(out.exit_code, 0);
+    let printed = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        printed.contains("Opus 5.6 does not have that effort. Choose low, medium, high, max"),
+        "{printed}"
+    );
+    assert!(tx
+        .recorded()
+        .iter()
+        .all(|(method, _)| *method != Method::ConfigSave));
 }

@@ -1,108 +1,39 @@
 //! Choices come from the preview of this draft. A missing catalog permits
 //! manual references and local suggestions. A resolved empty catalog stays empty.
 
+use std::collections::BTreeSet;
+
 use super::*;
-use yunta_domain::id::{ByteSize, CommandName, DurationSpec, RunnerName, SecretName};
-use yunta_domain::settings::{ConfigProviderChoice, ConfigQuantity};
-
-pub(super) fn provider<'a>(form: &'a ConfigForm, id: &str) -> Option<&'a ConfigProviderChoice> {
-    form.catalog.as_ref()?.providers.iter().find(|p| p.id == id)
-}
-
-pub(super) fn providers(form: &ConfigForm) -> Vec<String> {
-    if let Some(catalog) = &form.catalog {
-        return catalog.providers.iter().map(|p| p.id.clone()).collect();
-    }
-    let mut ids: BTreeSet<_> = KnownCli::ALL
-        .iter()
-        .map(|cli| cli.profile().id.to_owned())
-        .collect();
-    if let Some(profiles) = form.values.get("providers").and_then(Value::as_object) {
-        ids.extend(profiles.keys().cloned());
-    }
-    ids.into_iter().collect()
-}
+use yunta_domain::id::{ByteSize, CommandName, DurationSpec, SecretName};
+use yunta_domain::settings::ConfigQuantity;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reference {
-    Fallback,
     Guard,
     Secret,
 }
 
 impl Reference {
-    pub(super) fn choices(self, form: &ConfigForm) -> BTreeMap<String, String> {
-        let mut choices = BTreeMap::new();
-        match self {
-            Self::Fallback => {
-                for id in providers(form) {
-                    choices.insert(id, "Provider · Automatic".into());
-                }
-                if let Some(catalog) = &form.catalog {
-                    for r in &catalog.runners {
-                        choices.insert(
-                            r.name.clone(),
-                            format!(
-                                "{} · {}",
-                                r.provider,
-                                r.model.as_deref().unwrap_or("Automatic")
-                            ),
-                        );
-                    }
-                } else if let Some(runners) = form.values.get("runners").and_then(Value::as_object)
-                {
-                    for (name, r) in runners {
-                        choices.insert(
-                            name.clone(),
-                            format!(
-                                "{} · {}",
-                                r["provider"].as_str().unwrap_or_default(),
-                                r["model"].as_str().unwrap_or("Automatic")
-                            ),
-                        );
-                    }
-                }
+    pub(super) fn choices(self, form: &ConfigForm) -> BTreeSet<String> {
+        match (self, &form.catalog) {
+            (Self::Guard, Some(catalog)) => catalog.commands.iter().cloned().collect(),
+            (Self::Guard, None) => {
+                let commands = form.values.get("commands").and_then(Value::as_object);
+                commands
+                    .into_iter()
+                    .flat_map(|all| all.keys().cloned())
+                    .collect()
             }
-            Self::Guard => {
-                if let Some(catalog) = &form.catalog {
-                    for command in &catalog.commands {
-                        choices.insert(command.clone(), String::new());
-                    }
-                } else if let Some(commands) =
-                    form.values.get("commands").and_then(Value::as_object)
-                {
-                    for name in commands.keys() {
-                        choices.insert(name.clone(), String::new());
-                    }
-                }
-            }
-            Self::Secret => {
-                if let Some(catalog) = &form.catalog {
-                    for name in &catalog.secrets {
-                        choices.insert(name.clone(), String::new());
-                    }
-                }
-            }
+            (Self::Secret, Some(catalog)) => catalog.secrets.iter().cloned().collect(),
+            (Self::Secret, None) => BTreeSet::new(),
         }
-        choices
     }
 
-    pub(super) fn validate(
-        self,
-        name: &str,
-        owner: &str,
-        preceding: &[String],
-    ) -> Result<(), &'static str> {
-        if self == Self::Fallback && name == owner {
-            return Err("A runner cannot fall back to itself.");
-        }
+    pub(super) fn validate(self, name: &str, preceding: &[String]) -> Result<(), &'static str> {
         if preceding.iter().any(|item| item == name) {
             return Err("This name is already in the list.");
         }
         match self {
-            Self::Fallback => RunnerName::parse(name)
-                .map(|_| ())
-                .map_err(|_| "Enter a runner or provider name such as review-agent."),
             Self::Guard => CommandName::parse(name)
                 .map(|_| ())
                 .map_err(|_| "Enter a command name such as check-tests."),

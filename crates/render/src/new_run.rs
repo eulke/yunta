@@ -2,7 +2,7 @@
 //! paint, with no I/O, no clock, no painting and no key names.
 //!
 //! One [`NewRun`] is one project's screen. What a person does goes in through [`NewRun::act`],
-//! what the daemon answers through one method per answer, and a [`Reaction`] comes out: the call
+//! what the daemon answers through one method per answer, and a [`Reaction`] comes out: the calls
 //! to send and where the focus goes. Everything a screen paints is read from the other methods,
 //! already in words.
 //!
@@ -14,6 +14,12 @@
 //! A correction is the exception. The daemon starts one from any commit, the one that failed
 //! included, so its start asks first and goes out on the answer. The press is kept meanwhile.
 //!
+//! The models of a run are picked by runner, one row for all the steps that share it, in a picker
+//! that lives here from [`ModelsAction::Open`] to [`ModelsAction::Close`] ([`crate::model_picker`] has
+//! its rules). Moving in it changes what is held and painted at once and asks nothing: the check
+//! goes out when it closes. A row is a runner and not a step because that is how a workflow says
+//! which steps think alike; the person splits one when they want otherwise.
+//!
 //! A pick is held only where it differs from what the workflow or the project says, so no request
 //! carries a default and applying the default stays the daemon's. What is painted is derived from
 //! what is held and from the last report. An issue of that report is painted while the part of
@@ -23,18 +29,33 @@
 //! The web holds the same rules in its own code. `yunta_testkit::new_run` is the script every
 //! screen runs, this model included: a rule all of them share is a case there.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
-use yunta_domain::id::{GateId, OptionId, ProjectId, RunId, RunnerName};
-use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::{PreflightMode, RunPreflightParams, RunRequest, RunStartParams};
-use yunta_protocol::views::{
-    EarlyAnswer, EarlyDecision, ExecutionPlan, ExecutionRunner, ExecutionStep, LaunchIssueView,
-    PreflightIssue, PreflightIssueKind, PreflightReport, ProjectView, RemediationAction,
-    RunOutline, RunView, WorkflowInputKind, WorkflowInputView, WorkflowPlace, WorkflowSummaryView,
+use yunta_domain::config::KnownCli;
+use yunta_domain::id::{
+    GateId, NodePath, OptionId, ProjectId, ProviderId, RunId, RunnerName, Timestamp,
 };
+use yunta_domain::model::{Model, ModelPick, ModelRule};
+use yunta_protocol::error::ProtocolError;
+use yunta_protocol::methods::{
+    ModelRefresh, PreflightMode, ProviderModelsParams, RunPreflightParams, RunRequest,
+    RunStartParams,
+};
+use yunta_protocol::views::{
+    Distinct, EarlyAnswer, EarlyDecision, ExecutionPlan, ExecutionProvider, ExecutionRunner,
+    ExecutionSeat, ExecutionStep, PreflightIssue, PreflightIssueKind, PreflightReport, ProjectView,
+    ProviderModelsView, RemediationAction, RunOutline, RunView, WorkflowInputKind,
+    WorkflowInputView, WorkflowPlace, WorkflowSummaryView,
+};
+
+use crate::model_picker::{
+    words_of_stop, Footer, ModelChoice, ModelLists, ModelRef, ModelsView, Offer, OpenPicker,
+    OtherReviewer, PickerAction, Provider, Starts, Taken, CHOOSE_A_MODEL, FALLBACK_CANNOT_LAUNCH,
+    NOT_ALLOWED, NOT_IN_EVERY_STEP,
+};
+use crate::words::{capital, counted, listed, sentence, time_ago};
 
 /// The label that opens what the summary leaves out, and the one that closes it.
 pub const DETAILS: &str = "Details";
@@ -43,10 +64,16 @@ pub const HIDE_DETAILS: &str = "Hide details";
 pub const RECENT_RUNS: &str = "Start from a recent run";
 /// What the workflow picker says when the search leaves no row.
 pub const NO_WORKFLOW_MATCHES: &str = "No workflow matches.";
-/// The last line of the model picker.
-pub const MODELS_SCOPE: &str = "Applies to this run only.";
-/// What [`ModelPicker::Steps`] shows for all steps while their models differ.
-pub const CHOSEN_BY_STEP: &str = "Chosen by step";
+/// How far the models picked here reach: the first half of the picker's [`Footer`].
+const MODELS_SCOPE: &str = "Applies to this run only.";
+/// The row over the others of [`ModelPicker::Steps`], for all of them at once.
+const ALL_STEPS: &str = "All steps";
+/// What [`ALL_STEPS`] reads while its steps differ.
+const CHOOSE_ONE_FOR_ALL: &str = "Choose one for all";
+/// The action that splits a row into its steps: [`ModelsAction::ChooseByStep`].
+pub const CHOOSE_BY_STEP: &str = "Choose by step";
+/// The action that drops every model picked: [`ModelsAction::BackToDefaults`].
+pub const BACK_TO_DEFAULTS: &str = "Back to the defaults";
 /// The heading over the gates a person can answer before the start.
 pub const DECIDE_EARLY: &str = "Decide now, if you already know";
 pub const INCLUDE_UNCOMMITTED: &str = "Include uncommitted changes";
@@ -54,8 +81,10 @@ pub const INCLUDE_UNCOMMITTED: &str = "Include uncommitted changes";
 const ASK_ME: &str = "Ask me";
 
 /// What the screen says of a run with more steps than a report lists.
-const STEPS_LEFT_OUT: &str =
-    "This run has more steps than the model picker lists. The rest keep their own models.";
+const STEPS_LEFT_OUT: &str = "This run has more steps than the model picker lists. A step it leaves out runs with the model of its runner.";
+
+/// The tag of the model a row has while nobody picks another.
+const WORKFLOW_DEFAULT: &str = "Workflow default";
 
 /// What the daemon calls the directory it was started in.
 const DAEMON_PROJECT: &str = "default";
@@ -106,12 +135,8 @@ pub enum Action {
     },
     PickWorkflow(String),
     PickRecent(RecentRun),
-    /// Picks `runner` for `step`, or for every step a request may pick for when it names none.
-    /// `None` is the workflow's own runner.
-    PickModel {
-        step: Option<String>,
-        runner: Option<String>,
-    },
+    /// Something in the model picker.
+    Models(ModelsAction),
     /// Answers `gate` before the run reaches it, or takes the answer back.
     Decide {
         gate: String,
@@ -135,11 +160,47 @@ impl Action {
     }
 }
 
+/// What a person does in the model picker. Any other [`Action`] closes it, but typing in a field
+/// or leaving one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelsAction {
+    /// Opens it: on the rows, or on the models at once when the run has one row.
+    Open,
+    /// Goes into the models of a row of [`ModelPicker::Steps`].
+    Enter(Sessions),
+    /// Goes back from the models to the rows.
+    Back,
+    /// Splits the row on screen into one for each of its steps, and goes back to the rows.
+    ChooseByStep,
+    /// Gives every step back the model of its runner.
+    BackToDefaults,
+    /// Something in the models of the row on screen. Enter in the search is
+    /// [`PickerAction::TakeFirstMatch`], then [`Self::Close`].
+    Picker(PickerAction),
+    /// Closes it, which checks what was picked.
+    Close,
+}
+
+/// Which sessions of a run a row of the model picker is for.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Sessions {
+    /// Those of every step, but the steps whose reviewers must differ.
+    All,
+    /// Those the workflow gives to a runner and no other row has.
+    OfRunner(RunnerName),
+    /// Those of one step on a runner, once the person chose by step, or when the step's reviewers
+    /// must differ and its runner works in others too.
+    OfStep { step: NodePath, runner: RunnerName },
+    /// The one of a reviewer after the first a step takes from the same runner.
+    OfReviewer { step: NodePath, role: RunnerName },
+}
+
 /// What a step asks of the screen that made it.
 #[derive(Debug, Clone, Default, PartialEq)]
-#[must_use = "the screen sends the call and moves the focus"]
+#[must_use = "the screen sends the calls and moves the focus"]
 pub struct Reaction {
-    pub send: Option<Call>,
+    /// In this order.
+    pub send: Vec<Call>,
     pub focus: Option<Focus>,
 }
 
@@ -154,6 +215,9 @@ pub enum Call {
     },
     /// Its answer goes to [`NewRun::started`] or [`NewRun::start_failed`].
     Start(Box<RunStartParams>),
+    /// `provider.models`. Its answer goes back with its `refresh` to [`NewRun::models_listed`], or
+    /// its error to [`NewRun::models_unlisted`].
+    ListModels(ProviderModelsParams),
 }
 
 /// Which `run.preflight` of a [`NewRun`] an answer is for. Not the request that call carries: a
@@ -184,8 +248,8 @@ pub enum WayOut {
 pub enum Remedy {
     /// Sends the start the daemon answered with an error once more.
     TryAgain,
-    /// Gives `runner` to every step whose own cannot launch. `model` is what people call it.
-    UseModel { runner: String, model: String },
+    /// Gives a model to every step whose own cannot launch.
+    UseModel(ModelChoice),
     /// Asks the same question once more, for what changed outside the screen.
     CheckAgain,
     /// Starts a correction from the commit the stopped run started from.
@@ -198,7 +262,7 @@ impl fmt::Display for WayOut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Here(Remedy::TryAgain) => f.write_str("Try again"),
-            Self::Here(Remedy::UseModel { model, .. }) => write!(f, "Use {model}"),
+            Self::Here(Remedy::UseModel(model)) => write!(f, "Use {}", model.name),
             Self::Here(Remedy::CheckAgain) => f.write_str("Check again"),
             Self::Here(Remedy::RepeatCommit) => f.write_str("Repeat on the same commit"),
             Self::Here(Remedy::ClearModelsAndDecisions) => {
@@ -245,6 +309,9 @@ pub struct NewRun {
     typing: Option<(Field, String)>,
     /// Whether the person took the offer to write a text nothing asks for.
     text_open: bool,
+    lists: ModelLists,
+    /// While the model picker is open.
+    picking: Option<Picking>,
 
     open: bool,
     questions: u64,
@@ -279,11 +346,36 @@ struct Correction {
 struct Setup {
     /// Only what [`WorkflowInputView::held`] returns.
     inputs: BTreeMap<String, String>,
-    /// By the step's path.
-    runners: BTreeMap<String, RunnerName>,
+    /// The models picked, by the row they were picked in. A row at its default is not here.
+    picked: BTreeMap<Sessions, ModelChoice>,
+    /// The runners whose steps have a row each.
+    by_step: BTreeSet<RunnerName>,
+    /// `picked` as a request says it. Kept because only a report says which rows there are, and a
+    /// request goes out before the report of its workflow comes back.
+    models: Vec<ModelPick>,
     answers: BTreeMap<GateId, OptionId>,
     /// Asking at every gate hides the answers and sends none, and keeps them for when it is off.
     asks_at_every_gate: bool,
+}
+
+impl Setup {
+    /// Whether a request carries something [`Remedy::ClearModelsAndDecisions`] drops.
+    fn chooses(&self) -> bool {
+        !self.models.is_empty() || !self.answers.is_empty() || self.asks_at_every_gate
+    }
+}
+
+/// The model picker while it is open.
+#[derive(Debug, Clone, Default)]
+struct Picking {
+    /// The row whose models are on screen, or `None` for the rows.
+    at: Option<Sessions>,
+    picker: OpenPicker,
+    /// The effort each row had when the models came on screen. A model keeps it, and never the one
+    /// that came with a model the person passed over.
+    efforts: BTreeMap<Sessions, String>,
+    /// The model last taken here.
+    taken: Option<ModelRef>,
 }
 
 /// The last question sent.
@@ -357,6 +449,8 @@ impl NewRun {
             setups: BTreeMap::new(),
             typing: None,
             text_open: false,
+            lists: ModelLists::default(),
+            picking: None,
             open: false,
             questions: 0,
             asked: None,
@@ -381,6 +475,17 @@ impl NewRun {
         if !matches!(action, Action::Type { .. }) {
             self.hold_typed();
         }
+        let in_picker = matches!(
+            action,
+            Action::Models(_) | Action::Type { .. } | Action::LeaveField
+        );
+        if !in_picker {
+            self.picking = None;
+        }
+        let listing = match action {
+            Action::Open => self.lists.opened(),
+            _ => None,
+        };
         let focus = match action {
             Action::Type { field, text } => {
                 self.type_text(field, text);
@@ -388,6 +493,16 @@ impl NewRun {
             }
             Action::Start => return self.send_start(),
             Action::Take(remedy) => return self.take(remedy),
+            Action::Models(ModelsAction::Close) => {
+                self.picking = None;
+                None
+            }
+            Action::Models(action) => {
+                return Reaction {
+                    send: self.pick(action).map(list_models).into_iter().collect(),
+                    focus: None,
+                }
+            }
             Action::Open => self.first_to_write(),
             // Nobody waits for the last answer, and coming back asks again: what stopped the
             // start may be repaired in the place the person went to.
@@ -408,10 +523,6 @@ impl NewRun {
             Action::PickRecent(run) => {
                 self.text = run.request;
                 self.pick_workflow(run.workflow)
-            }
-            Action::PickModel { step, runner } => {
-                self.pick_model(step.as_deref(), runner.as_deref());
-                None
             }
             Action::Decide { gate, answer } => {
                 self.decide(&gate, answer.as_deref());
@@ -434,7 +545,7 @@ impl NewRun {
             }
         };
         Reaction {
-            send: self.ask(),
+            send: self.ask().chain(listing.map(list_models)).collect(),
             focus,
         }
     }
@@ -486,50 +597,332 @@ impl NewRun {
         self.first_to_write()
     }
 
-    fn pick_model(&mut self, step: Option<&str>, runner: Option<&str>) {
-        let paths: Vec<String> = self
-            .plan()
-            .into_iter()
-            .flat_map(|plan| &plan.steps)
-            .filter(|at| step.is_none_or(|path| path == at.path))
-            .map(|at| at.path.clone())
-            .collect();
-        self.give_runner(&paths, runner);
+    /// Takes a step inside the model picker. Returns the question about the lists to send.
+    fn pick(&mut self, action: ModelsAction) -> Option<ModelRefresh> {
+        match action {
+            ModelsAction::Open => {
+                if !self.rows().is_empty() {
+                    self.go_to(None);
+                }
+            }
+            ModelsAction::Enter(sessions) => {
+                if self.picking.is_some() {
+                    self.go_to(Some(sessions));
+                }
+            }
+            ModelsAction::Back => {
+                if self.picking.is_some() {
+                    self.go_to(None);
+                }
+            }
+            ModelsAction::ChooseByStep => self.choose_by_step(),
+            ModelsAction::BackToDefaults => {
+                if self.picking.is_some() {
+                    if let Some(setup) = self.setup_mut() {
+                        setup.picked.clear();
+                        setup.by_step.clear();
+                        setup.models.clear();
+                    }
+                    self.go_to(None);
+                }
+            }
+            ModelsAction::Close => self.picking = None,
+            ModelsAction::Picker(action) => return self.pick_in_list(action),
+        }
+        None
     }
 
-    /// Gives `runner` to each step at `paths` a request may pick for, or its own back when it is
-    /// `None`. A step the runner cannot launch in keeps what it has.
-    fn give_runner(&mut self, paths: &[String], runner: Option<&str>) {
-        let choice = runner.and_then(|name| self.choice(name));
-        if choice.is_none() && runner.is_some() {
+    /// Shows the models of `sessions`, or the rows when it is `None`. A run with one row has no
+    /// list of them.
+    fn go_to(&mut self, sessions: Option<Sessions>) {
+        self.picking = Some(Picking {
+            at: sessions,
+            picker: OpenPicker::default(),
+            efforts: self.efforts(),
+            taken: None,
+        });
+        let effort = self.at().and_then(|at| {
+            let rows = self.covered(&at);
+            let asked = rows.first().and_then(|row| self.asked_effort(row.runner));
+            let asked = asked.filter(|_| at != Sessions::All).map(str::to_string);
+            self.shared(&rows).and_then(|model| model.effort).or(asked)
+        });
+        if let Some(picking) = &mut self.picking {
+            picking.picker.wanted = effort;
+        }
+    }
+
+    /// The row whose models are on screen: the one the person went into, while a report has it, or
+    /// the only one there is.
+    fn at(&self) -> Option<Sessions> {
+        let picking = self.picking.as_ref()?;
+        let rows = self.rows();
+        if let [only] = rows.as_slice() {
+            return Some(only.sessions.clone());
+        }
+        let is_there =
+            |at: &&Sessions| **at == Sessions::All || rows.iter().any(|row| row.sessions == **at);
+        picking.at.as_ref().filter(is_there).cloned()
+    }
+
+    fn efforts(&self) -> BTreeMap<Sessions, String> {
+        let rows = self.rows();
+        let efforts = rows.iter().filter_map(|row| {
+            let effort = self.model_of(row)?.effort?;
+            Some((row.sessions.clone(), effort))
+        });
+        efforts.collect()
+    }
+
+    fn choose_by_step(&mut self) {
+        let Some(Sessions::OfRunner(runner)) = self.at() else {
+            return;
+        };
+        let steps = self.step_rows(&runner);
+        if steps.len() < 2 {
             return;
         }
-        let given = choice.and_then(|choice| RunnerName::parse(&choice.name).ok());
-        let launches = |step: &&ExecutionStep| {
-            choice.is_none_or(|choice| choice.cannot_launch_in(step).is_none())
+        self.split(&runner, steps);
+        self.go_to(None);
+    }
+
+    /// Gives each of `steps` a row of its own, with the model their row had.
+    fn split(&mut self, runner: &RunnerName, steps: Vec<Sessions>) {
+        if let Some(setup) = self.setup_mut() {
+            setup.by_step.insert(runner.clone());
+            let shared = setup.picked.remove(&Sessions::OfRunner(runner.clone()));
+            for step in steps {
+                if let Some(model) = shared.clone() {
+                    setup.picked.insert(step, model);
+                }
+            }
+        }
+        self.write_models();
+    }
+
+    /// The rows the one of `runner` splits into. Empty when it has no row of its own.
+    fn step_rows(&self, runner: &RunnerName) -> Vec<Sessions> {
+        let own = Sessions::OfRunner(runner.clone());
+        let rows = self.rows();
+        let row = rows.iter().find(|row| row.sessions == own);
+        row.into_iter()
+            .flat_map(|row| &row.seats)
+            .map(|seated| Sessions::OfStep {
+                step: seated.step.path.clone(),
+                runner: runner.clone(),
+            })
+            .collect()
+    }
+
+    fn pick_in_list(&mut self, action: PickerAction) -> Option<ModelRefresh> {
+        let at = self.at()?;
+        match action {
+            PickerAction::Search(text) => self.picking.as_mut()?.picker.search(text),
+            PickerAction::FoldOlder(provider) => {
+                self.picking.as_mut()?.picker.fold_older(&provider);
+            }
+            PickerAction::LookForNew => return self.lists.look_for_new(),
+            action => {
+                // Where a step lands does not depend on how long ago a list came.
+                let offer = self.offer(&at, Timestamp(0));
+                match self.picking.as_ref()?.picker.taken(action, &offer)? {
+                    Taken::Model(model) => self.take_model(&at, &model),
+                    Taken::Effort(effort) => self.take_effort(&at, &effort),
+                }
+            }
+        }
+        None
+    }
+
+    /// Gives `model` to the rows `at` covers where it can launch, each at the effort the person
+    /// wants, or at its own when they asked for none. Picking the default of a row again brings
+    /// back its effort too.
+    fn take_model(&mut self, at: &Sessions, model: &ModelRef) {
+        let Some(picking) = &self.picking else {
+            return;
         };
-        let picks: Vec<(String, Option<RunnerName>)> = self
-            .open_steps()
-            .into_iter()
-            .filter(|step| paths.contains(&step.path))
-            .filter(launches)
-            .map(|step| {
-                let own = |runner: &RunnerName| own_runners(step) == [runner.as_str()];
-                (
-                    step.path.clone(),
-                    given.clone().filter(|runner| !own(runner)),
-                )
+        let mut wanted = picking.picker.wanted.clone();
+        let mut note = None;
+        let mut held = Vec::new();
+        for row in self.covered(at) {
+            let own = self.own_model(row.runner);
+            let own = own.filter(|own| own.model == *model && *at != Sessions::All);
+            if let Some(own) = own {
+                if self.model_of(&row).is_none_or(|now| now.model != *model) {
+                    wanted = (own.effort.clone())
+                        .or_else(|| self.asked_effort(row.runner).map(str::to_string));
+                    held.push((row.sessions.clone(), own));
+                }
+                continue;
+            }
+            if *at == Sessions::All && !self.launches_all(&row, model) {
+                continue;
+            }
+            let effort = wanted
+                .as_deref()
+                .or_else(|| picking.efforts.get(&row.sessions).map(String::as_str))
+                .or_else(|| self.asked_effort(row.runner));
+            if let Some(fit) = self.lists.fit(model, effort) {
+                note = note.or(fit.note);
+                held.push((row.sessions.clone(), fit.choice));
+            }
+        }
+        self.hold_models(held);
+        if let Some(picking) = &mut self.picking {
+            picking.picker.wanted = wanted;
+            picking.picker.note = note;
+            picking.taken = Some(model.clone());
+        }
+    }
+
+    /// Gives `effort` to the rows `at` covers that have the picked model.
+    fn take_effort(&mut self, at: &Sessions, effort: &str) {
+        let rows = self.covered(at);
+        let picked = self.picked_in(at).map(|choice| choice.model);
+        let mut held = Vec::new();
+        for row in rows {
+            let model = self.model_of(&row);
+            let Some(model) = model.filter(|model| Some(&model.model) == picked.as_ref()) else {
+                continue;
+            };
+            let levels = self.lists.levels(&model.model);
+            if levels.is_some_and(|levels| levels.all.iter().any(|level| level == effort)) {
+                let effort = Some(effort.to_string());
+                held.push((row.sessions.clone(), ModelChoice { effort, ..model }));
+            }
+        }
+        self.hold_models(held);
+        if let Some(picking) = &mut self.picking {
+            picking.picker.wanted = Some(effort.to_string());
+            picking.picker.note = None;
+        }
+    }
+
+    /// Holds the model of each row, and forgets the ones that are its default.
+    fn hold_models(&mut self, models: Vec<(Sessions, ModelChoice)>) {
+        let rows = self.rows();
+        let own: Vec<bool> = models
+            .iter()
+            .map(|(sessions, model)| {
+                let row = rows.iter().find(|row| row.sessions == *sessions);
+                row.and_then(|row| self.own_model(row.runner)).as_ref() == Some(model)
             })
             .collect();
-        let Some(setup) = self.setup_mut() else {
-            return;
-        };
-        for (path, pick) in picks {
-            match pick {
-                Some(runner) => setup.runners.insert(path, runner),
-                None => setup.runners.remove(&path),
-            };
+        if let Some(setup) = self.setup_mut() {
+            for ((sessions, model), own) in models.into_iter().zip(own) {
+                if own {
+                    setup.picked.remove(&sessions);
+                } else {
+                    setup.picked.insert(sessions, model);
+                }
+            }
         }
+        self.write_models();
+    }
+
+    fn write_models(&mut self) {
+        let models = self.request_models();
+        if let Some(setup) = self.setup_mut() {
+            setup.models = models;
+        }
+    }
+
+    /// The models held as a request says them: one pick for each row whose model is not its
+    /// default, or one for every step when they all have the same.
+    fn request_models(&self) -> Vec<ModelPick> {
+        let rows = self.rows();
+        let (apart, together): (Vec<&Row<'_>>, Vec<&Row<'_>>) =
+            rows.iter().partition(|row| row.keeps_apart());
+        let mut picks: Vec<ModelPick> = Vec::new();
+        match self.one_for_all(&together) {
+            Some(pick) => picks.push(pick),
+            None => picks.extend(together.iter().flat_map(|row| self.picks_of(row, &rows))),
+        }
+        picks.extend(apart.iter().flat_map(|row| self.picks_of(row, &rows)));
+        picks
+    }
+
+    /// The pick that names neither step nor runner, when it says what `together` have: every row
+    /// but those of steps whose reviewers must differ, which that pick leaves alone.
+    fn one_for_all(&self, together: &[&Row<'_>]) -> Option<ModelPick> {
+        let models: Option<Vec<ModelChoice>> =
+            together.iter().map(|row| self.model_of(row)).collect();
+        let models = models.filter(|models| models.len() > 1)?;
+        let (first, rest) = models.split_first()?;
+        let same = rest.iter().all(|model| model.model == first.model);
+        let changed = together.iter().any(|row| self.picked(row).is_some());
+        if !same || !changed {
+            return None;
+        }
+        let mut efforts = together
+            .iter()
+            .zip(&models)
+            .map(|(row, model)| self.effort_to_ask(row.runner, model));
+        let effort = if efforts.all(|effort| effort.is_none()) {
+            None
+        } else if rest.iter().all(|model| model.effort == first.effort) {
+            first.effort.clone()
+        } else {
+            return None;
+        };
+        Self::pick_for(None, None, first, effort)
+    }
+
+    /// The picks that say the model of `row`, or none when it is the default. A pick for a runner
+    /// reaches every session the workflow gives it, so while another row of the runner keeps its
+    /// default the pick names each session of this one.
+    fn picks_of(&self, row: &Row<'_>, rows: &[Row<'_>]) -> Vec<ModelPick> {
+        let Some(model) = self.picked(row) else {
+            return Vec::new();
+        };
+        let effort = self.effort_to_ask(row.runner, model);
+        let pick = |step: Option<&NodePath>, runner: &RunnerName| {
+            Self::pick_for(step.cloned(), Some(runner.clone()), model, effort.clone())
+        };
+        let steps: BTreeSet<&NodePath> = row.seats.iter().map(|at| &at.step.path).collect();
+        let reaches_another = rows.iter().any(|other| {
+            other.sessions != row.sessions
+                && other.runner == row.runner
+                && self.picked(other).is_none()
+                && (matches!(row.sessions, Sessions::OfRunner(_))
+                    || other.seats.iter().any(|at| steps.contains(&at.step.path)))
+        });
+        let picks: Vec<Option<ModelPick>> = match &row.sessions {
+            Sessions::OfRunner(runner) if !reaches_another => vec![pick(None, runner)],
+            Sessions::OfStep { step, runner } if !reaches_another => {
+                vec![pick(Some(step), runner)]
+            }
+            _ => row
+                .seats
+                .iter()
+                .map(|at| pick(Some(&at.step.path), &at.seat.role))
+                .collect(),
+        };
+        picks.into_iter().flatten().collect()
+    }
+
+    fn pick_for(
+        step: Option<NodePath>,
+        runner: Option<RunnerName>,
+        choice: &ModelChoice,
+        effort: Option<String>,
+    ) -> Option<ModelPick> {
+        Some(ModelPick {
+            step,
+            runner,
+            provider: Some(choice.model.provider.clone()),
+            model: choice.model.id.clone()?,
+            effort,
+        })
+    }
+
+    /// The effort of `choice` when a pick has to say it: when the daemon would choose another by
+    /// itself, which is the level `runner` asks for if the model has it, else the model's own.
+    fn effort_to_ask(&self, runner: &RunnerName, choice: &ModelChoice) -> Option<String> {
+        let listed = self.lists.model(&choice.model);
+        let by_itself = listed.map(|model| model.effort_for(self.asked_effort(runner)));
+        let same = by_itself.is_some_and(|effort| effort == choice.effort.as_deref());
+        choice.effort.clone().filter(|_| !same)
     }
 
     fn decide(&mut self, gate: &str, answer: Option<&str>) {
@@ -558,19 +951,16 @@ impl NewRun {
                 if matches!(self.start, Start::Failed { .. }) {
                     self.start = Start::Ready;
                 }
+                let run = self.request();
                 return Reaction {
-                    send: self.request().map(|run| self.question(run, true)),
+                    send: run
+                        .map(|run| self.question(run, true))
+                        .into_iter()
+                        .collect(),
                     focus: None,
                 };
             }
-            Remedy::UseModel { runner, .. } => {
-                let blocked: Vec<String> = self
-                    .blocked_steps()
-                    .iter()
-                    .map(|step| step.path.clone())
-                    .collect();
-                self.give_runner(&blocked, Some(&runner));
-            }
+            Remedy::UseModel(model) => self.use_model(&model),
             Remedy::RepeatCommit => {
                 if let Subject::Correction(correction) = &self.subject {
                     self.starts_from = Some(correction.base_sha.clone());
@@ -587,9 +977,44 @@ impl NewRun {
             }
         }
         Reaction {
-            send: self.ask(),
+            send: self.ask().collect(),
             focus: self.first_to_write(),
         }
+    }
+
+    /// Gives `model` to every step whose own cannot launch, and to no other: a row stopped in some
+    /// of its steps alone is split first.
+    fn use_model(&mut self, model: &ModelChoice) {
+        let split: Vec<(RunnerName, Vec<Sessions>)> = self
+            .rows()
+            .iter()
+            .filter(|row| {
+                let stopped = row
+                    .seats
+                    .iter()
+                    .filter(|at| self.stop_at(row, at).is_some());
+                (1..row.seats.len()).contains(&stopped.count())
+            })
+            .map(|row| (row.runner.clone(), self.step_rows(row.runner)))
+            .collect();
+        for (runner, steps) in split {
+            self.split(&runner, steps);
+        }
+        let held = self
+            .rows()
+            .iter()
+            .filter(|row| self.stop_of(row).is_some())
+            .map(|row| {
+                let asked = self.asked_effort(row.runner);
+                let fit = self
+                    .lists
+                    .model(&model.model)
+                    .and(self.lists.fit(&model.model, asked));
+                let fit = fit.map_or_else(|| model.clone(), |fit| fit.choice);
+                (row.sessions.clone(), fit)
+            })
+            .collect();
+        self.hold_models(held);
     }
 
     /// Sends the start, or says why there is nothing to send yet. A correction asks first: only
@@ -597,14 +1022,14 @@ impl NewRun {
     fn send_start(&mut self) -> Reaction {
         let Some(run) = self.request() else {
             return Reaction {
-                send: None,
+                send: Vec::new(),
                 focus: self.first_way_out(),
             };
         };
         if self.first_unfilled().is_none() && self.stopped_commit().is_some() {
             self.start = Start::Asking(run.clone());
             return Reaction {
-                send: Some(self.question(run, false)),
+                send: vec![self.question(run, false)],
                 focus: None,
             };
         }
@@ -629,7 +1054,7 @@ impl NewRun {
         };
         if stop.is_some() || self.starts_from_no_commit() {
             return Reaction {
-                send: self.ask(),
+                send: self.ask().collect(),
                 focus: stop,
             };
         }
@@ -648,7 +1073,7 @@ impl NewRun {
         };
         self.start = Start::InFlight(run.clone());
         Reaction {
-            send: Some(Call::Start(Box::new(RunStartParams {
+            send: vec![Call::Start(Box::new(RunStartParams {
                 corrects,
                 run: RunRequest {
                     base,
@@ -656,7 +1081,7 @@ impl NewRun {
                     ..run
                 },
                 return_after_commit: true,
-            }))),
+            }))],
             focus: None,
         }
     }
@@ -687,9 +1112,44 @@ impl NewRun {
         }
         let moved = self.open && self.workflow() != on_screen.as_deref();
         Reaction {
-            send: self.ask(),
+            send: self.ask().collect(),
             focus: moved.then(|| self.first_to_write()).flatten(),
         }
+    }
+
+    /// The lists of models that answer the [`Call::ListModels`] sent with `refresh`. The daemon
+    /// may now know the version of a runner of this run that the last report did not, so it is
+    /// asked again.
+    pub fn models_listed(
+        &mut self,
+        refresh: ModelRefresh,
+        lists: Vec<ProviderModelsView>,
+    ) -> Reaction {
+        let next = self.lists.listed(refresh, lists).map(list_models);
+        let ask = self.open && !self.is_starting() && self.report_is_behind();
+        let run = self.request().filter(|_| ask);
+        let again = run.map(|run| self.question(run, false));
+        Reaction {
+            send: again.into_iter().chain(next).collect(),
+            focus: None,
+        }
+    }
+
+    /// The [`Call::ListModels`] sent with `refresh` got an error. The picker keeps what it has.
+    pub fn models_unlisted(&mut self, refresh: ModelRefresh) {
+        self.lists.unanswered(refresh);
+    }
+
+    /// Whether the lists say another version than the last report for a runner this run uses.
+    fn report_is_behind(&self) -> bool {
+        let rows = self.rows();
+        let mut used = rows.iter().filter_map(|row| self.declared(row.runner));
+        used.any(|runner| {
+            let today = (self.lists.of(&runner.provider))
+                .and_then(|list| stands_for_today(&runner.rule, list));
+            let reported = runner.model.as_ref().map(|model| model.id.as_str());
+            today.is_some_and(|today| reported != Some(today.id.as_str()))
+        })
     }
 
     /// The project's runs, from `run.list`, in any order.
@@ -748,7 +1208,7 @@ impl NewRun {
             error,
         };
         Reaction {
-            send: None,
+            send: Vec::new(),
             focus: self.first_way_out(),
         }
     }
@@ -781,7 +1241,7 @@ impl NewRun {
         let Some(report) = PreflightReport::of_refusal(&error) else {
             self.start = Start::Failed { run, error };
             return Reaction {
-                send: None,
+                send: Vec::new(),
                 focus: self.first_way_out(),
             };
         };
@@ -800,7 +1260,7 @@ impl NewRun {
         });
         let named = self.issues().into_iter().find_map(|i| self.field_named(i));
         Reaction {
-            send: None,
+            send: Vec::new(),
             focus: named.map(Focus::Field).or_else(|| self.first_way_out()),
         }
     }
@@ -869,17 +1329,18 @@ impl NewRun {
             ask_always: setup.asks_at_every_gate,
             base: self.starts_from.clone(),
             with_changes: self.uncommitted,
-            runners: setup.runners,
+            runners: BTreeMap::new(),
+            models: setup.models,
             work_item: None,
             idempotency_key: None,
         })
     }
 
     /// The question about what is held, unless nobody is on the screen or it is the last asked.
-    fn ask(&mut self) -> Option<Call> {
-        let run = self.request().filter(|_| self.open)?;
-        let asked = self.asked.as_ref().is_some_and(|asked| asked.run == run);
-        (!asked).then(|| self.question(run, false))
+    fn ask(&mut self) -> std::option::IntoIter<Call> {
+        let run = self.request().filter(|_| self.open);
+        let run = run.filter(|run| self.asked.as_ref().is_none_or(|asked| asked.run != *run));
+        run.map(|run| self.question(run, false)).into_iter()
     }
 
     fn question(&mut self, run: RunRequest, again: bool) -> Call {
@@ -1011,15 +1472,15 @@ impl NewRun {
                 None => true,
             },
             PreflightIssueKind::Provider { .. }
+            | PreflightIssueKind::MissingRunners { .. }
             | PreflightIssueKind::PolicyDenied { .. }
-            | PreflightIssueKind::GatewayUnavailable { .. } => judged.runners == run.runners,
+            | PreflightIssueKind::GatewayUnavailable { .. } => judged.models == run.models,
             PreflightIssueKind::OverrideInvalid { .. } => {
-                judged.runners == run.runners && judged.gates == run.gates
+                judged.models == run.models && judged.gates == run.gates
             }
             PreflightIssueKind::BaseRefInvalid => judged.base == run.base,
             PreflightIssueKind::ProjectNotInitialized
             | PreflightIssueKind::ConfigInvalid { .. }
-            | PreflightIssueKind::MissingRunners { .. }
             | PreflightIssueKind::MissingCommands { .. }
             | PreflightIssueKind::WorkflowNotFound { .. }
             | PreflightIssueKind::WorkflowInvalid { .. }
@@ -1091,83 +1552,300 @@ impl NewRun {
         self.report().map(|report| &report.execution)
     }
 
-    fn picked_runner(&self, step: &ExecutionStep) -> Option<&str> {
-        let picked = self.setup()?.runners.get(&step.path)?;
-        step.locked.is_none().then_some(picked.as_str())
+    /// The runner `name` of the project, or `None` when its configuration declares none.
+    fn declared(&self, name: &RunnerName) -> Option<&ExecutionRunner> {
+        self.plan()?
+            .runners
+            .iter()
+            .find(|runner| runner.name == *name)
     }
 
-    /// The runners `step` starts on with what is picked.
-    fn runners_of<'a>(&'a self, step: &'a ExecutionStep) -> Vec<&'a str> {
-        match self.picked_runner(step) {
-            Some(picked) => vec![picked],
-            None => own_runners(step).iter().map(String::as_str).collect(),
+    fn provider(&self, id: &ProviderId) -> Option<&ExecutionProvider> {
+        self.plan()?
+            .providers
+            .iter()
+            .find(|provider| provider.id == *id)
+    }
+
+    fn cli_of(&self, provider: &ProviderId) -> Option<KnownCli> {
+        let listed = self.lists.of(provider).map(|list| list.cli);
+        listed.or_else(|| self.provider(provider).map(|known| known.cli))?
+    }
+
+    /// The model `runner` has while nobody picks another, or `None` when nobody declares it.
+    fn own_model(&self, runner: &RunnerName) -> Option<ModelChoice> {
+        let runner = self.declared(runner)?;
+        Some(match &runner.model {
+            Some(exact) => ModelChoice::from(exact),
+            None => ModelChoice {
+                model: ModelRef {
+                    provider: runner.provider.clone(),
+                    id: None,
+                },
+                cli: self.cli_of(&runner.provider),
+                name: runner.rule.clone(),
+                effort: runner.effort.clone(),
+            },
+        })
+    }
+
+    fn asked_effort(&self, runner: &RunnerName) -> Option<&str> {
+        self.declared(runner)?.effort.as_deref()
+    }
+
+    /// The model a person picked for `row`.
+    fn picked(&self, row: &Row<'_>) -> Option<&ModelChoice> {
+        self.setup()?.picked.get(&row.sessions)
+    }
+
+    /// The model `row` runs with. `None` when its runner is not declared and nobody picked one.
+    fn model_of(&self, row: &Row<'_>) -> Option<ModelChoice> {
+        let picked = self.picked(row).cloned();
+        picked.or_else(|| self.own_model(row.runner))
+    }
+
+    /// The sessions of the run as a person picks models for them: a row for each runner, in the
+    /// order the steps first use them, for all the steps that ask for it. The steps of a runner the
+    /// person split have a row each, in its place, and so has a step whose reviewers must differ
+    /// when its runner works in others too, since a model for all steps reaches only those. A step
+    /// that takes several reviewers from one runner gives each one after the first a row of its
+    /// own, after the runner's.
+    fn rows(&self) -> Vec<Row<'_>> {
+        let mut runners: Vec<(&RunnerName, Vec<Seated<'_>>)> = Vec::new();
+        let steps = self.plan().into_iter().flat_map(|plan| &plan.steps);
+        for step in steps {
+            for (at, seat) in step.seats.iter().enumerate() {
+                let seated = Seated { step, seat, at };
+                let same = |(runner, _): &&mut (&RunnerName, _)| **runner == seat.runner;
+                match runners.iter_mut().find(same) {
+                    Some((_, seats)) => seats.push(seated),
+                    None => runners.push((&seat.runner, vec![seated])),
+                }
+            }
         }
-    }
-
-    /// The steps whose runner a request may pick.
-    fn open_steps(&self) -> Vec<&ExecutionStep> {
-        self.plan()
-            .into_iter()
-            .flat_map(|plan| &plan.steps)
-            .filter(|step| step.locked.is_none())
+        let rows = runners.into_iter();
+        rows.flat_map(|(runner, seats)| self.rows_of(runner, seats))
             .collect()
     }
 
-    fn choice(&self, runner: &str) -> Option<&ExecutionRunner> {
-        self.plan()?.choices.iter().find(|c| c.name == runner)
+    fn rows_of<'a>(&self, runner: &'a RunnerName, seats: Vec<Seated<'a>>) -> Vec<Row<'a>> {
+        let split = |setup: &Setup| setup.by_step.contains(runner);
+        let by_step = self.setup().is_some_and(split);
+        let (own, others): (Vec<_>, Vec<_>) =
+            seats.into_iter().partition(Seated::is_first_of_its_runner);
+        let works = own.iter().any(|at| !at.must_differ());
+        let mut rows: Vec<Row<'a>> = Vec::new();
+        for at in own {
+            let sessions = if by_step || works && at.must_differ() {
+                Sessions::OfStep {
+                    step: at.step.path.clone(),
+                    runner: runner.clone(),
+                }
+            } else {
+                Sessions::OfRunner(runner.clone())
+            };
+            match rows.iter_mut().find(|row| row.sessions == sessions) {
+                Some(shared) => shared.seats.push(at),
+                None => rows.push(Row::of(sessions, runner, at)),
+            }
+        }
+        rows.extend(others.into_iter().map(|at| {
+            let step = at.step.path.clone();
+            let role = at.seat.role.clone();
+            Row::of(Sessions::OfReviewer { step, role }, runner, at)
+        }));
+        rows
     }
 
-    fn model_called(&self, runner: &str) -> String {
-        self.choice(runner).map_or(runner.to_string(), model_label)
+    /// The rows a pick in `sessions` changes.
+    fn covered(&self, sessions: &Sessions) -> Vec<Row<'_>> {
+        let mut rows = self.rows();
+        rows.retain(|row| match sessions {
+            Sessions::All => !row.keeps_apart(),
+            one => row.sessions == *one,
+        });
+        rows
     }
 
-    /// The models `step` starts on with what is picked.
-    fn choices_of<'a>(&'a self, step: &'a ExecutionStep) -> Vec<&'a ExecutionRunner> {
-        let runners = self.runners_of(step).into_iter();
-        runners.filter_map(|runner| self.choice(runner)).collect()
+    /// The model all of `rows` have, at the effort they share.
+    fn shared(&self, rows: &[Row<'_>]) -> Option<ModelChoice> {
+        let models: Option<Vec<ModelChoice>> = rows.iter().map(|row| self.model_of(row)).collect();
+        let models = models?;
+        let (first, rest) = models.split_first()?;
+        if rest.iter().any(|model| model.model != first.model) {
+            return None;
+        }
+        let same = rest.iter().all(|model| model.effort == first.effort);
+        Some(ModelChoice {
+            effort: first.effort.clone().filter(|_| same),
+            ..first.clone()
+        })
     }
 
-    /// The steps that start on a model that cannot launch in them, or on a runner the
-    /// configuration does not declare.
-    fn blocked_steps(&self) -> Vec<&ExecutionStep> {
-        let launches = |step: &ExecutionStep, runner: &str| {
-            let model = self.choice(runner);
-            model.is_some_and(|model| model.cannot_launch_in(step).is_none())
+    /// The model picked in `at`: the one all its rows have, or the one last taken here while every
+    /// row it launches in has it, since the others keep their own.
+    fn picked_in(&self, at: &Sessions) -> Option<ModelChoice> {
+        let mut rows = self.covered(at);
+        self.shared(&rows).or_else(|| {
+            let taken = self.picking.as_ref()?.taken.as_ref()?;
+            rows.retain(|row| self.launches_all(row, taken));
+            self.shared(&rows).filter(|shared| shared.model == *taken)
+        })
+    }
+
+    /// Why the session `at` of `row` cannot start, in a few words. A picked model takes the place
+    /// of the runner's and not of its fallbacks, which still have to launch.
+    fn stop_at(&self, row: &Row<'_>, at: &Seated<'_>) -> Option<String> {
+        let own = self
+            .declared(row.runner)
+            .and_then(|runner| runner.cannot_launch_in(at.step));
+        let Some(picked) = self.picked(row) else {
+            return match self.declared(row.runner) {
+                Some(_) => own.map(words_of_stop),
+                None => Some("Not declared".to_string()),
+            };
         };
-        self.plan()
-            .into_iter()
-            .flat_map(|plan| &plan.steps)
-            .filter(|step| {
-                let mut runners = self.runners_of(step).into_iter();
-                !runners.all(|runner| launches(step, runner))
+        let of_fallback = own.filter(|issue| issue.code == FALLBACK_CANNOT_LAUNCH);
+        let provider = self.provider(&picked.model.provider);
+        let of_provider = provider.and_then(|provider| provider.blocked.get(&at.step.loads));
+        let stop = of_provider.or(of_fallback).map(words_of_stop);
+        stop.or_else(|| (self.lists.refuses(&picked.model)).then(|| NOT_ALLOWED.to_string()))
+    }
+
+    /// Why a session of `row` cannot start.
+    fn stop_of(&self, row: &Row<'_>) -> Option<String> {
+        row.seats.iter().find_map(|at| self.stop_at(row, at))
+    }
+
+    /// Whether every session of `row` starts on `model`.
+    fn launches_all(&self, row: &Row<'_>, model: &ModelRef) -> bool {
+        let provider = self.provider(&model.provider);
+        let stops = |at: &Seated<'_>| {
+            provider.is_some_and(|provider| provider.blocked.contains_key(&at.step.loads))
+        };
+        !row.seats.iter().any(stops) && !self.lists.refuses(model)
+    }
+
+    /// The other reviewers of the steps of `row` whose models limit the ones it can take.
+    fn others(&self, row: &Row<'_>) -> Vec<OtherReviewer> {
+        let rows = self.rows();
+        let mut others = Vec::new();
+        for at in &row.seats {
+            let Some(must_differ_in) = at.step.distinct else {
+                continue;
+            };
+            let beside = rows.iter().filter(|other| other.sessions != row.sessions);
+            for other in beside {
+                let role = other
+                    .seats
+                    .iter()
+                    .find(|seated| seated.step.path == at.step.path);
+                if let (Some(seated), Some(model)) = (role, self.model_of(other)) {
+                    others.push(OtherReviewer {
+                        role: Some(seated.seat.role.clone()),
+                        model,
+                        must_differ_in,
+                    });
+                }
+            }
+        }
+        others
+    }
+
+    /// Every provider of the run, and whether the sessions of `rows` start on it.
+    fn providers_for(&self, rows: &[Row<'_>]) -> Vec<Provider> {
+        let known = self.plan().into_iter().flat_map(|plan| &plan.providers);
+        known
+            .map(|provider| {
+                let stop = |at: &Seated<'_>| provider.blocked.get(&at.step.loads);
+                let first = rows.iter().flat_map(|row| &row.seats).find_map(stop);
+                let starts_in = |row: &&Row<'_>| !row.seats.iter().any(|at| stop(at).is_some());
+                let some = match rows {
+                    [one] => one.seats.iter().any(|at| stop(at).is_none()),
+                    several => several.iter().any(|row| starts_in(&row)),
+                };
+                Provider {
+                    id: provider.id.clone(),
+                    name: provider.name.clone(),
+                    cli: provider.cli,
+                    starts: match first {
+                        None => Starts::Yes,
+                        Some(_) if some && rows.len() > 1 => Starts::InSomeSteps,
+                        Some(_) if some => Starts::No(NOT_IN_EVERY_STEP.to_string()),
+                        Some(issue) => Starts::No(words_of_stop(issue)),
+                    },
+                    out_of_quota_at: provider.out_of_quota_at,
+                }
             })
             .collect()
     }
 
-    /// A model that can take the place of the ones that cannot launch in every step they stop:
-    /// one another step of the run uses, else the first. `None` when no pick is sure to start the
-    /// run: a step that keeps its own reviewers is stopped too, or the report leaves out steps
-    /// that may be.
+    /// What the models of `at` are picked among.
+    fn offer(&self, at: &Sessions, now: Timestamp) -> Offer<'_> {
+        let rows = self.covered(at);
+        let row = rows.first().filter(|_| *at != Sessions::All);
+        let own = row.and_then(|row| self.own_model(row.runner));
+        Offer {
+            lists: &self.lists,
+            providers: self.providers_for(&rows),
+            others: row.map(|row| self.others(row)).unwrap_or_default(),
+            picked: self.picked_in(at),
+            tagged: own.map(|own| (own, WORKFLOW_DEFAULT)),
+            now,
+        }
+    }
+
+    /// A model that can take the place of the ones that cannot launch in every step they stop: the
+    /// one of the first runner of the project that can, else the first a provider offers. `None`
+    /// when no pick is sure to start the run: what stops it is a fallback, which a pick leaves as
+    /// it is, or the report leaves out steps that may be stopped too.
     fn way_around(&self) -> Option<Remedy> {
         let plan = self.plan().filter(|plan| !plan.truncated)?;
-        let blocked = self.blocked_steps();
-        if blocked.is_empty() || blocked.iter().any(|step| step.locked.is_some()) {
+        let rows = self.rows();
+        let mut stopped: Vec<(&Row<'_>, &Seated<'_>)> = Vec::new();
+        for row in &rows {
+            let seats = row
+                .seats
+                .iter()
+                .filter(|at| self.stop_at(row, at).is_some());
+            stopped.extend(seats.map(|at| (row, at)));
+        }
+        let by_fallback = |(row, at): &(&Row<'_>, &Seated<'_>)| {
+            let own = self
+                .declared(row.runner)
+                .and_then(|runner| runner.cannot_launch_in(at.step));
+            own.is_some_and(|issue| issue.code == FALLBACK_CANNOT_LAUNCH)
+        };
+        if stopped.is_empty() || stopped.iter().any(by_fallback) {
             return None;
         }
-        let used = |choice: &&ExecutionRunner| {
-            let mut runners = plan.steps.iter().flat_map(|step| self.runners_of(step));
-            runners.any(|runner| runner == choice.name)
+        let others: Vec<OtherReviewer> = stopped
+            .iter()
+            .flat_map(|(row, _)| self.others(row))
+            .collect();
+        let offer = Offer {
+            others,
+            ..self.offer(&Sessions::All, Timestamp(0))
         };
-        let launches = |choice: &&ExecutionRunner| {
-            let mut stops = blocked.iter().map(|step| choice.cannot_launch_in(step));
-            stops.all(|stop| stop.is_none())
+        let launches = |model: &ModelChoice| {
+            let provider = self.provider(&model.model.provider);
+            let blocked = |loads| provider.is_none_or(|known| known.blocked.contains_key(loads));
+            !stopped.iter().any(|(_, at)| blocked(&at.step.loads))
+                && offer.forbids(&model.model, model.cli).is_none()
         };
-        let mut launch = plan.choices.iter().filter(launches);
-        let choice = launch.clone().find(used).or_else(|| launch.next())?;
-        Some(Remedy::UseModel {
-            runner: choice.name.clone(),
-            model: model_label(choice),
-        })
+        let of_runners = plan.runners.iter().filter(|runner| {
+            let mut steps = stopped.iter().map(|(_, at)| at.step);
+            steps.all(|step| runner.cannot_launch_in(step).is_none())
+        });
+        let of_runners = of_runners.filter_map(|runner| runner.model.as_ref());
+        let of_runners = of_runners.map(ModelChoice::from).find(&launches);
+        let of_providers = || {
+            let providers = plan.providers.iter();
+            let models = providers.flat_map(|known| self.lists.models_to_try(&known.id));
+            let fitted = models.filter_map(|model| Some(self.lists.fit(&model, None)?.choice));
+            fitted.into_iter().find(&launches)
+        };
+        of_runners.or_else(of_providers).map(Remedy::UseModel)
     }
 
     fn decisions(&self) -> &[EarlyDecision] {
@@ -1180,7 +1858,7 @@ impl NewRun {
     /// them unless the run asks at every gate. The stops of the route do not say it: they fold a
     /// call with the other steps that wait on the same one.
     fn calls_agents(&self) -> bool {
-        let called = |step: &ExecutionStep| step.path.contains('/');
+        let called = |step: &ExecutionStep| step.path.as_str().contains('/');
         self.plan()
             .is_some_and(|plan| plan.truncated || plan.steps.iter().any(called))
     }
@@ -1351,10 +2029,8 @@ impl NewRun {
     #[must_use]
     pub fn pills(&self) -> Vec<Pill> {
         let workflow = self.workflow().map(|name| Pill {
-            kind: PillKind::Workflow,
-            label: name.to_string(),
-            state: PillState::Default,
             opens: matches!(self.subject, Subject::Draft { .. }),
+            ..Pill::of(PillKind::Workflow, name.to_string(), false, false)
         });
         [
             workflow,
@@ -1368,28 +2044,72 @@ impl NewRun {
     }
 
     fn model_pill(&self) -> Option<Pill> {
-        let steps = self.open_steps();
-        if steps.is_empty() {
+        let rows = self.rows();
+        if rows.is_empty() {
             return None;
         }
-        let mut models: Vec<String> = steps
-            .iter()
-            .flat_map(|step| self.runners_of(step))
-            .map(|runner| self.model_called(runner))
-            .collect();
-        models.sort_unstable();
-        models.dedup();
-        let changed = steps
-            .iter()
-            .filter(|step| self.picked_runner(step).is_some())
-            .count();
-        let label = match (models.as_slice(), changed) {
-            ([one], _) => one.clone(),
-            (_, 0) => "Default models".to_string(),
-            _ => counted(changed, "model changed", "models changed"),
+        // The model a person thinks of as the run's: the one of the row with most steps that have
+        // one session. A step with several is a review, which changes nothing.
+        let works = |row: &&Row<'_>| {
+            let alone = |at: &&Seated<'_>| at.step.seats.len() == 1;
+            row.seats.iter().filter(alone).count()
         };
-        let stopped = !self.blocked_steps().is_empty();
-        Some(Pill::of(PillKind::Model, label, changed > 0, stopped))
+        let most = rows.iter().map(|row| works(&row)).max();
+        let main = rows.iter().find(|row| Some(works(row)) == most);
+        let main = main.and_then(|row| self.model_of(row));
+        let used: Vec<ModelChoice> = rows.iter().filter_map(|row| self.model_of(row)).collect();
+        let main = main.or_else(|| used.first().cloned());
+        let changed = rows.iter().any(|row| self.picked(row).is_some());
+        let stopped = rows.iter().any(|row| self.stop_of(row).is_some());
+        let Some(main) = main else {
+            return Some(Pill::of(
+                PillKind::Model,
+                CHOOSE_A_MODEL.to_string(),
+                changed,
+                stopped,
+            ));
+        };
+        let models: BTreeSet<(&ModelRef, &str)> = used
+            .iter()
+            .map(|used| (&used.model, used.name.as_str()))
+            .collect();
+        let several = models.len() > 1;
+        let one_effort = used.iter().all(|used| used.effort == main.effort);
+        let shown = ModelChoice {
+            effort: main.effort.clone().filter(|_| one_effort),
+            ..main.clone()
+        };
+        let label = if several {
+            format!("{} and {} more", main.name, models.len() - 1)
+        } else {
+            shown.to_string()
+        };
+        let provider = self.provider_name(&main);
+        let mut marks: Vec<KnownCli> = Vec::new();
+        for cli in std::iter::once(&main)
+            .chain(&used)
+            .filter_map(|used| used.cli)
+        {
+            if !marks.contains(&cli) {
+                marks.push(cli);
+            }
+        }
+        let pill = Pill::of(PillKind::Model, label, changed, stopped);
+        Some(Pill {
+            marks,
+            spoken: if several {
+                pill.spoken
+            } else {
+                format!("{}: {}", PillKind::Model.name(), shown.spoken(&provider))
+            },
+            provider: (!several).then_some(provider),
+            ..pill
+        })
+    }
+
+    fn provider_name(&self, model: &ModelChoice) -> String {
+        self.offer(&Sessions::All, Timestamp(0))
+            .provider_name(model)
     }
 
     fn decisions_pill(&self) -> Option<Pill> {
@@ -1529,18 +2249,19 @@ impl NewRun {
         for action in issues.iter().filter_map(|issue| elsewhere(issue)) {
             notice.offer(WayOut::Elsewhere(action.clone()));
         }
-        if has(|kind| matches!(kind, PreflightIssueKind::OverrideInvalid { .. })) {
+        let wrong = has(|kind| matches!(kind, PreflightIssueKind::OverrideInvalid { .. }));
+        if wrong && self.setup().is_some_and(Setup::chooses) {
             notice.offer(WayOut::Here(Remedy::ClearModelsAndDecisions));
         }
         (!notice.says.is_empty()).then_some(notice)
     }
 
-    /// The name people know `provider` by, when a runner of it is on offer.
+    /// The name people know `provider` by, when this run can use it.
     fn provider_called<'a>(&'a self, provider: &'a str) -> &'a str {
-        let mut choices = self.plan().into_iter().flat_map(|plan| &plan.choices);
-        choices
-            .find(|choice| choice.provider == provider)
-            .map_or(provider, |choice| choice.provider_name.as_str())
+        let mut known = self.plan().into_iter().flat_map(|plan| &plan.providers);
+        known
+            .find(|known| known.id.as_str() == provider)
+            .map_or(provider, |known| known.name.as_str())
     }
 
     fn words_for_binary(&self, issue: &PreflightIssue, binary: &str, another: bool) -> String {
@@ -1560,28 +2281,87 @@ impl NewRun {
     }
 
     /// What a person should know before the start and does not stop it, under what the run does:
-    /// that the provider of a model in use ran out of quota lately, that no pick reaches some of
-    /// the steps, and what the report warns of.
+    /// that the provider of a model in use ran out of quota lately and what takes over if it still
+    /// has none, that the picker leaves out some of the steps, and what the report warns of.
     #[must_use]
-    pub fn warnings(&self) -> Vec<&str> {
+    pub fn warnings(&self, now: Timestamp) -> Vec<String> {
         let (Some(plan), Some(report)) = (self.plan(), self.report()) else {
             return Vec::new();
         };
-        let ran_out = plan.steps.iter().flat_map(|step| {
-            let launches = |model: &&ExecutionRunner| model.cannot_launch_in(step).is_none();
-            let models = self.choices_of(step).into_iter().filter(launches);
-            models.filter_map(|model| model.warning.as_deref())
+        let ran_out = plan.providers.iter().filter_map(|provider| {
+            let at = provider.out_of_quota_at?;
+            let next = self.after_quota(&provider.id)?;
+            let ago = time_ago(at, now);
+            Some(format!(
+                "{} ran out of quota {ago}. If it still has none, {next}.",
+                provider.name
+            ))
         });
-        let mut warnings: Vec<&str> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
         for warning in ran_out
-            .chain(plan.truncated.then_some(STEPS_LEFT_OUT))
-            .chain(report.warnings.iter().map(String::as_str))
+            .chain(plan.truncated.then(|| STEPS_LEFT_OUT.to_string()))
+            .chain(report.warnings.iter().cloned())
         {
             if !warnings.contains(&warning) {
                 warnings.push(warning);
             }
         }
         warnings
+    }
+
+    /// What the steps on `provider` do when it has no quota: `sort goes on with GPT 6.2 Sol`.
+    /// `None` when no step can start on it.
+    fn after_quota(&self, provider: &ProviderId) -> Option<String> {
+        let rows = self.rows();
+        let on_it = |row: &&Row<'_>| {
+            let model = self.model_of(row);
+            model.is_some_and(|model| model.model.provider == *provider)
+                && self.stop_of(row).is_none()
+        };
+        let mut next: Vec<(Option<String>, Vec<String>)> = Vec::new();
+        for row in rows.iter().filter(on_it) {
+            let takes_over = self.takes_over(row);
+            let steps = row.steps();
+            match next.iter_mut().find(|(model, _)| *model == takes_over) {
+                Some((_, all)) => all.extend(steps),
+                None => next.push((takes_over, steps)),
+            }
+        }
+        let several = next.len() > 1;
+        let words: Vec<String> = next
+            .iter()
+            .map(|(model, steps)| {
+                let one = steps.len() == 1;
+                let steps = listed(steps);
+                match model {
+                    Some(model) if one => format!("{steps} goes on with {model}"),
+                    Some(model) => format!("{steps} go on with {model}"),
+                    None if several => format!("the run stops at {steps} and asks you"),
+                    None => "the run stops and asks you".to_string(),
+                }
+            })
+            .collect();
+        (!words.is_empty()).then(|| words.join("; "))
+    }
+
+    /// The name of the model that takes over from the one of `row` when its account has no quota:
+    /// that of the first fallback of its runner whose own account has. Reviewers that must differ
+    /// have none.
+    fn takes_over(&self, row: &Row<'_>) -> Option<String> {
+        if row.keeps_apart() {
+            return None;
+        }
+        let used = self.model_of(row)?.model.provider;
+        let has_quota = |runner: &&ExecutionRunner| {
+            let provider = self.provider(&runner.provider);
+            runner.provider != used
+                && provider.is_none_or(|provider| provider.out_of_quota_at.is_none())
+        };
+        let fallback = self.declared(row.runner)?.fallback.iter();
+        let next = fallback
+            .filter_map(|name| self.declared(name))
+            .find(has_quota)?;
+        Some(self.own_model(&next.name)?.name)
     }
 
     /// The runs to start again from, newest first, while the person has written nothing.
@@ -1645,178 +2425,85 @@ impl NewRun {
         groups
     }
 
-    /// The models to pick from, or `None` when there is no [`PillKind::Model`] to open it from.
+    /// The model picker, or `None` while it is closed.
     #[must_use]
-    pub fn model_picker(&self) -> Option<ModelPicker> {
-        let plan = self.plan()?;
-        let open = self.open_steps();
-        if open.is_empty() {
+    pub fn model_picker(&self, now: Timestamp) -> Option<ModelPicker> {
+        let picking = self.picking.as_ref()?;
+        let rows = self.rows();
+        if rows.is_empty() {
             return None;
         }
-        if let [step] = plan.steps.as_slice() {
-            return Some(ModelPicker::Step {
-                step: step.path.clone(),
-                rows: self.model_rows(plan, step),
-            });
-        }
-        let changed = open.iter().any(|step| self.picked_runner(step).is_some());
-        let mut used: Vec<&str> = open.iter().flat_map(|s| self.runners_of(s)).collect();
-        used.sort_unstable();
-        used.dedup();
-        let same = match used.as_slice() {
-            [one] if changed => Some(*one),
-            _ => None,
+        let Some(at) = self.at() else {
+            return Some(ModelPicker::Steps(Box::new(self.steps_view(&rows, now))));
         };
-        let mut rows = vec![ModelRow {
-            runner: None,
-            label: "Workflow default".to_string(),
-            detail: String::new(),
-            note: None,
-            picked: !changed,
-        }];
-        rows.extend(plan.choices.iter().map(|choice| {
-            let row = self.model_row(choice, choice.cannot_launch_in_any(open.iter().copied()));
-            ModelRow {
-                note: leaves_some(choice, &open).or(row.note),
-                picked: same == Some(choice.name.as_str()),
-                ..row
+        let offer = self.offer(&at, now);
+        let picker = &picking.picker;
+        let sections = picker.sections(&offer);
+        let row = rows.iter().find(|row| row.sessions == at);
+        let undeclared = row.filter(|row| self.declared(row.runner).is_none());
+        let nothing_picked = match undeclared {
+            Some(row) => format!(
+                "The configuration declares no runner {}. Pick a model for this run.",
+                row.runner
+            ),
+            None => "Pick a model to use it in every step.".to_string(),
+        };
+        let several = rows.len() > 1;
+        Some(ModelPicker::Models(Box::new(RowModels {
+            title: match row {
+                None => ALL_STEPS.to_string(),
+                Some(row) if several => row.label(),
+                Some(_) => PillKind::Model.name().to_string(),
+            },
+            goes_back: several,
+            by_step: matches!(at, Sessions::OfRunner(_))
+                && row.is_some_and(|row| row.seats.len() > 1),
+            models: ModelsView {
+                search: picker.searched().to_string(),
+                no_match: picker.no_match(&sections),
+                sections,
+                dock: picker.dock(&offer, &nothing_picked),
+                footer: self.lists.footer(MODELS_SCOPE, now),
+            },
+        })))
+    }
+
+    fn steps_view(&self, rows: &[Row<'_>], now: Timestamp) -> StepModels {
+        let changed = rows.iter().any(|row| self.picked(row).is_some());
+        let together = self.covered(&Sessions::All);
+        let all = (together.len() > 1).then(|| {
+            let model = self.shared(&together);
+            StepRow {
+                sessions: Sessions::All,
+                label: ALL_STEPS.to_string(),
+                reads: (model.as_ref())
+                    .map_or_else(|| CHOOSE_ONE_FOR_ALL.to_string(), ToString::to_string),
+                changed: changed && model.is_some(),
+                model,
+                stop: None,
             }
-        }));
-        Some(ModelPicker::Steps {
-            all: rows,
-            by_step: changed && same.is_none(),
-            steps: plan
-                .steps
+        });
+        StepModels {
+            keep: all.is_some().then(|| keep_their_own(rows)).flatten(),
+            all,
+            rows: rows
                 .iter()
-                .map(|step| StepModels {
-                    step: step.path.clone(),
-                    models: self.step_models(plan, step),
+                .map(|row| {
+                    let model = self.model_of(row);
+                    StepRow {
+                        sessions: row.sessions.clone(),
+                        label: row.label(),
+                        reads: (model.as_ref())
+                            .map_or_else(|| CHOOSE_A_MODEL.to_string(), ToString::to_string),
+                        changed: self.picked(row).is_some(),
+                        model,
+                        stop: self.stop_of(row),
+                    }
                 })
                 .collect(),
-        })
-    }
-
-    fn step_models(&self, plan: &ExecutionPlan, step: &ExecutionStep) -> Models {
-        let in_force = self.runners_of(step);
-        let Some(reason) = &step.locked else {
-            let words = in_force.first().map(|runner| {
-                let label = self.model_called(runner);
-                let reads = |each: &&ExecutionRunner| model_label(each) == label;
-                let same = plan.choices.iter().filter(reads).count() > 1;
-                let own = self.choice(runner).filter(|_| same).map(runner_label);
-                let words = own.into_iter().chain(self.words_under(runner, step));
-                words.collect::<Vec<_>>().join(". ")
-            });
-            return Models::Open {
-                rows: self.model_rows(plan, step),
-                changed: self.picked_runner(step).is_some(),
-                words: words.unwrap_or_default(),
-            };
-        };
-        let called: Vec<String> = in_force.iter().map(|r| self.model_called(r)).collect();
-        let told_apart = |(runner, model): (&&str, &String)| {
-            let alike = called.iter().filter(|each| *each == model).count() > 1;
-            if alike {
-                format!("{model} · {runner}")
-            } else {
-                model.clone()
-            }
-        };
-        let models: Vec<String> = in_force.iter().zip(&called).map(told_apart).collect();
-        let (label, why) = match models.as_slice() {
-            [first @ .., last] if !first.is_empty() => (
-                format!("{} reviewers", models.len()),
-                format!("{} and {last}, by design of this step.", first.join(", ")),
-            ),
-            _ => (models.concat(), reason.clone()),
-        };
-        let said = in_force.iter().zip(&models).filter_map(|(runner, model)| {
-            let words = self.words_under(runner, step)?;
-            Some(match models.len() {
-                1 => words,
-                _ => format!("{model}: {words}"),
-            })
-        });
-        let said = said.collect::<Vec<_>>().join(". ");
-        Models::Locked {
-            label,
-            words: format!("{why} {said}").trim_end().to_string(),
-        }
-    }
-
-    /// What a person should know of the model of `runner` in `step`: its mark, and what takes over
-    /// from it.
-    fn words_under(&self, runner: &str, step: &ExecutionStep) -> Option<String> {
-        let (note, after) = match self.choice(runner) {
-            Some(model) => self.said_of(model, model.cannot_launch_in(step)),
-            None => (Some(not_declared(runner)), None),
-        };
-        let note = note.map(|note| note.words().to_string());
-        let words: Vec<String> = note.into_iter().chain(after).collect();
-        (!words.is_empty()).then(|| words.join(". "))
-    }
-
-    /// The choices of `step`, after the runner it starts on when the configuration does not declare
-    /// it: a list with no row in force would read as if another were.
-    fn model_rows(&self, plan: &ExecutionPlan, step: &ExecutionStep) -> Vec<ModelRow> {
-        let in_force = self.runners_of(step);
-        let undeclared = in_force
-            .iter()
-            .filter(|runner| self.choice(runner).is_none());
-        let undeclared = undeclared.map(|runner| ModelRow {
-            runner: Some((*runner).to_string()),
-            label: (*runner).to_string(),
-            detail: String::new(),
-            note: Some(not_declared(runner)),
-            picked: true,
-        });
-        let declared = plan.choices.iter().map(|choice| {
-            let row = self.model_row(choice, choice.cannot_launch_in(step));
-            let own = own_runners(step).contains(&choice.name);
-            ModelRow {
-                note: row.note.or(own.then_some(ModelNote::Default)),
-                picked: in_force.contains(&choice.name.as_str()),
-                ..row
-            }
-        });
-        undeclared.chain(declared).collect()
-    }
-
-    /// What is wrong with `choice`, which `stop` keeps from launching, and what takes over from
-    /// it, in order, when its provider refuses the account. Nothing does from one that cannot
-    /// launch.
-    fn said_of(
-        &self,
-        choice: &ExecutionRunner,
-        stop: Option<&LaunchIssueView>,
-    ) -> (Option<ModelNote>, Option<String>) {
-        if let Some(issue) = stop {
-            let words = match issue.code.as_str() {
-                "provider_binary_not_found" => "Not installed",
-                "fallback_cannot_launch" => "Fallback not available",
-                _ => "Not available",
-            };
-            let why = sentence(&issue.message);
-            return (Some(ModelNote::CannotLaunch { words, why }), None);
-        }
-        let ran_out = choice.warning.clone();
-        let ran_out = ran_out.map(|why| ModelNote::RanOut { why });
-        let after = choice.fallback.iter();
-        let after: Vec<String> = after.map(|runner| self.model_called(runner)).collect();
-        let after = (!after.is_empty()).then(|| format!("Falls back to {}", after.join(", then ")));
-        (ran_out, after)
-    }
-
-    /// The row of `choice`, which `stop` keeps from launching.
-    fn model_row(&self, choice: &ExecutionRunner, stop: Option<&LaunchIssueView>) -> ModelRow {
-        let (note, after) = self.said_of(choice, stop);
-        let detail = std::iter::once(runner_label(choice)).chain(after);
-        ModelRow {
-            runner: Some(choice.name.clone()),
-            label: model_label(choice),
-            detail: detail.collect::<Vec<_>>().join(". "),
-            note,
-            picked: false,
+            back_to_defaults: changed
+                || self.setup().is_some_and(|setup| !setup.by_step.is_empty()),
+            footer: self.lists.footer(MODELS_SCOPE, now),
         }
     }
 
@@ -2000,6 +2687,14 @@ impl Choice {
 pub struct Pill {
     pub kind: PillKind,
     pub label: String,
+    /// The provider of the one model of the run, to read after the label where a screen draws no
+    /// mark.
+    pub provider: Option<String>,
+    /// The CLIs of the providers in use, for their marks before the label: the one of the main
+    /// model first. Empty on every pill but the model's.
+    pub marks: Vec<KnownCli>,
+    /// What a reader who sees no mark is told: `Model: Opus 5.6, High effort, Claude Code`.
+    pub spoken: String,
     pub state: PillState,
     /// Whether it opens a picker. The workflow of a correction does not change.
     pub opens: bool,
@@ -2014,6 +2709,9 @@ impl Pill {
         };
         Self {
             kind,
+            provider: None,
+            marks: Vec::new(),
+            spoken: format!("{}: {label}", kind.name()),
             label,
             state,
             opens: true,
@@ -2106,122 +2804,160 @@ pub struct WorkflowRow {
     pub picked: bool,
 }
 
+/// The model picker while it is open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelPicker {
-    /// The workflow has one step, whose models are the whole picker.
-    Step { step: String, rows: Vec<ModelRow> },
-    Steps {
-        /// Picks for every step a request may pick for.
-        all: Vec<ModelRow>,
-        /// The steps differ, so no row of `all` is picked and it reads [`CHOSEN_BY_STEP`].
-        by_step: bool,
-        steps: Vec<StepModels>,
-    },
+    /// Every row of the run with its model, for a run with more than one.
+    Steps(Box<StepModels>),
+    /// The models of the row the person went into.
+    Models(Box<RowModels>),
 }
 
-impl ModelPicker {
-    #[must_use]
-    pub const fn heading(&self) -> &'static str {
-        match self {
-            Self::Step { .. } => "Model",
-            Self::Steps { .. } => "Models",
-        }
-    }
-}
-
+/// The rows of a run and the model of each.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepModels {
-    pub step: String,
-    pub models: Models,
+    /// `All steps`, over the others. Absent when it would be for one row.
+    pub all: Option<StepRow>,
+    pub rows: Vec<StepRow>,
+    /// Which steps [`Self::all`] leaves as they are, and why.
+    pub keep: Option<String>,
+    /// Whether [`BACK_TO_DEFAULTS`] has something to undo. It takes the place of
+    /// [`Footer::checked`].
+    pub back_to_defaults: bool,
+    pub footer: Footer,
 }
 
-/// The models of a step, with the `words` that stand under them.
+/// Some sessions of a run and their model.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Models {
-    Open {
-        rows: Vec<ModelRow>,
-        changed: bool,
-        /// The mark of the one in force, and what takes over from it.
-        words: String,
-    },
-    /// The step keeps its own.
-    Locked { label: String, words: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelRow {
-    /// What [`Action::PickModel`] takes: `None` gives each step its own back.
-    pub runner: Option<String>,
+pub struct StepRow {
+    /// What [`ModelsAction::Enter`] takes.
+    pub sessions: Sessions,
+    /// Their steps: `plan, implement`, `review, second reviewer`.
     pub label: String,
-    /// The runner, what people call its provider, and the models that take over from it.
-    pub detail: String,
-    pub note: Option<ModelNote>,
-    pub picked: bool,
+    /// `None` when the steps differ, or nobody chose one.
+    pub model: Option<ModelChoice>,
+    /// The model as it reads: `Opus 5.6 · High`, `Choose one for all` or [`CHOOSE_A_MODEL`].
+    pub reads: String,
+    pub changed: bool,
+    /// Why it cannot start, in a few words: `Not installed`.
+    pub stop: Option<String>,
 }
 
-impl ModelRow {
-    /// Whether it can be picked.
-    #[must_use]
-    pub const fn launches(&self) -> bool {
-        !matches!(self.note, Some(ModelNote::CannotLaunch { .. }))
-    }
-
-    /// What it reads in a list of `rows` that has no room for details: its model, its runner
-    /// while another row has the same model, and its mark. The one in force reads its model alone,
-    /// because the closed list shows it and its mark stands under the step.
-    #[must_use]
-    pub fn name_among(&self, rows: &[Self]) -> String {
-        if self.picked {
-            return self.label.clone();
-        }
-        let same = rows.iter().filter(|row| row.label == self.label).count() > 1;
-        let runner = self.runner.as_deref().filter(|_| same);
-        let note = self.note.as_ref().filter(|note| note.why().is_some());
-        let parts = std::iter::once(self.label.as_str()).chain(runner);
-        let parts = parts.chain(note.map(ModelNote::words));
-        parts.collect::<Vec<_>>().join(" · ")
-    }
-}
-
+/// The models one row can take.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ModelNote {
-    /// The step's own.
-    Default,
-    CannotLaunch {
-        words: &'static str,
-        why: String,
-    },
-    /// Some of the steps cannot have it. A pick for all of them leaves those as they are.
-    SomeSteps {
-        why: String,
-    },
-    /// Its provider ran out of quota lately. It can be picked all the same.
-    RanOut {
-        why: String,
-    },
+pub struct RowModels {
+    /// `Model` for a run with one row, else the row's label.
+    pub title: String,
+    /// Whether there are rows to go back to.
+    pub goes_back: bool,
+    /// Whether [`CHOOSE_BY_STEP`] is offered.
+    pub by_step: bool,
+    pub models: ModelsView,
 }
 
-impl ModelNote {
-    /// The word or two at the end of the row.
-    #[must_use]
-    pub const fn words(&self) -> &'static str {
-        match self {
-            Self::Default => "Default",
-            Self::CannotLaunch { words, .. } => words,
-            Self::SomeSteps { .. } => "Not in every step",
-            Self::RanOut { .. } => "Quota warning",
+/// One session of a step.
+#[derive(Debug, Clone, Copy)]
+struct Seated<'a> {
+    step: &'a ExecutionStep,
+    seat: &'a ExecutionSeat,
+    /// Its place among the sessions of the step.
+    at: usize,
+}
+
+impl Seated<'_> {
+    /// Whether it reviews beside others that must not share its model or its provider.
+    const fn must_differ(&self) -> bool {
+        self.step.distinct.is_some()
+    }
+
+    fn is_first_of_its_runner(&self) -> bool {
+        let mut before = self.step.seats.iter().take(self.at);
+        !before.any(|seat| seat.runner == self.seat.runner)
+    }
+}
+
+/// The sessions one model is picked for, all on one runner.
+#[derive(Debug, Clone)]
+struct Row<'a> {
+    sessions: Sessions,
+    runner: &'a RunnerName,
+    seats: Vec<Seated<'a>>,
+}
+
+impl<'a> Row<'a> {
+    fn of(sessions: Sessions, runner: &'a RunnerName, first: Seated<'a>) -> Self {
+        Self {
+            sessions,
+            runner,
+            seats: vec![first],
         }
     }
 
-    /// The same in full, for under the row.
-    #[must_use]
-    pub fn why(&self) -> Option<&str> {
-        match self {
-            Self::Default => None,
-            Self::CannotLaunch { why, .. } | Self::SomeSteps { why } | Self::RanOut { why } => {
-                Some(why)
-            }
+    /// Whether a model for all steps leaves it as it is: the reviewers of its steps must differ.
+    fn keeps_apart(&self) -> bool {
+        self.seats.iter().any(Seated::must_differ)
+    }
+
+    fn steps(&self) -> Vec<String> {
+        let paths = self.seats.iter().map(|at| at.step.path.to_string());
+        paths.collect()
+    }
+
+    /// Its steps, and which reviewer it is when it is not the first of them all.
+    fn label(&self) -> String {
+        let steps = self.steps();
+        let place = |at: &Seated<'_>| (at.at > 0).then(|| reviewer_called(at.at));
+        let first = self.seats.first().and_then(place);
+        if self.seats.iter().all(|at| place(at) == first) {
+            let words = steps.into_iter().chain(first);
+            return words.collect::<Vec<_>>().join(", ");
         }
+        let words = self
+            .seats
+            .iter()
+            .zip(steps)
+            .map(|(at, step)| match place(at) {
+                Some(place) => format!("{step} ({place})"),
+                None => step,
+            });
+        words.collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// `second reviewer` for the one at 1.
+fn reviewer_called(at: usize) -> String {
+    match at {
+        1 => "second reviewer".to_string(),
+        2 => "third reviewer".to_string(),
+        at => format!("reviewer {}", at + 1),
+    }
+}
+
+/// What a model for all steps leaves as it is, and why: `review keeps its own models: its
+/// reviewers must not share one.`
+fn keep_their_own(rows: &[Row<'_>]) -> Option<String> {
+    let mut steps: Vec<&ExecutionStep> = Vec::new();
+    let seats = rows.iter().flat_map(|row| &row.seats);
+    for at in seats.filter(|at| at.must_differ()) {
+        if !steps.iter().any(|step| step.path == at.step.path) {
+            steps.push(at.step);
+        }
+    }
+    let by_provider = steps
+        .iter()
+        .any(|step| step.distinct == Some(Distinct::Provider));
+    let shared = if by_provider { "a provider" } else { "one" };
+    let paths: Vec<String> = steps.iter().map(|step| step.path.to_string()).collect();
+    match paths.len() {
+        0 => None,
+        1 => Some(format!(
+            "{} keeps its own models: its reviewers must not share {shared}.",
+            listed(&paths)
+        )),
+        _ => Some(format!(
+            "{} keep their own models: their reviewers must not share {shared}.",
+            listed(&paths)
+        )),
     }
 }
 
@@ -2328,13 +3064,21 @@ pub fn projects_to_pick(mut listed: Vec<ListedProject>, in_use: &str) -> Vec<Lis
     listed
 }
 
-/// The runners the workflow gives `step`, whatever the request the report answers picked.
-fn own_runners(step: &ExecutionStep) -> &[String] {
-    if step.replaces.is_empty() {
-        &step.runners
-    } else {
-        &step.replaces
+/// The model `rule`, a runner's rule in words, stands for in `list` when it follows what the
+/// provider says. `None` for a fixed version, which no list changes.
+fn stands_for_today<'a>(rule: &str, list: &'a ProviderModelsView) -> Option<&'a Model> {
+    if rule == ModelRule::ProviderDefault.label(&list.provider_name) {
+        let id = list.default_model.as_ref()?;
+        return list.models.iter().find(|model| model.id == *id);
     }
+    list.models.iter().find(|model| {
+        let family = model.family.clone();
+        model.latest && ModelRule::Latest { family }.label(&list.provider_name) == rule
+    })
+}
+
+fn list_models(refresh: ModelRefresh) -> Call {
+    Call::ListModels(ProviderModelsParams { refresh })
 }
 
 fn field_of(input: &WorkflowInputView) -> Field {
@@ -2358,42 +3102,6 @@ fn control(input: &WorkflowInputView) -> Control {
 fn choice(input: &WorkflowInputView, values: impl IntoIterator<Item = Choice>) -> Control {
     let none = input.default.is_none().then(|| Choice::of("", "Select…"));
     Control::Choice(none.into_iter().chain(values).collect())
-}
-
-/// What people call the model a runner starts.
-fn model_label(runner: &ExecutionRunner) -> String {
-    let model = (runner.model.clone()).unwrap_or(format!("{} default", runner.provider_name));
-    match &runner.effort {
-        Some(effort) => format!("{model} · {effort}"),
-        None => model,
-    }
-}
-
-/// The mark of a `runner` the configuration does not declare.
-fn not_declared(runner: &str) -> ModelNote {
-    ModelNote::CannotLaunch {
-        words: "Not declared",
-        why: format!("The configuration declares no runner `{runner}`."),
-    }
-}
-
-/// What tells a runner from another with the same model.
-fn runner_label(runner: &ExecutionRunner) -> String {
-    format!("{} · {}", runner.name, runner.provider_name)
-}
-
-/// Which of `steps` a pick of `model` for all of them leaves as they are, when it is not all.
-fn leaves_some(model: &ExecutionRunner, steps: &[&ExecutionStep]) -> Option<ModelNote> {
-    let stop = |step: &&ExecutionStep| Some((step.path.clone(), model.cannot_launch_in(step)?));
-    let left: Vec<(String, &LaunchIssueView)> = steps.iter().filter_map(stop).collect();
-    let (first, issue) = left.first().filter(|_| left.len() < steps.len())?;
-    let keep = match left.len() {
-        1 => format!("`{first}` keeps its model."),
-        several => format!("{several} steps keep their models."),
-    };
-    Some(ModelNote::SomeSteps {
-        why: format!("{} {keep}", sentence(&issue.message)),
-    })
 }
 
 /// How far `workflow` is from `search`, in lower case: its name, then its name without where it
@@ -2437,38 +3145,6 @@ fn elsewhere(issue: &PreflightIssue) -> Option<&RemediationAction> {
         RemediationAction::EditConfig { scope } => matches!(scope.as_str(), "project" | "person"),
         _ => true,
     })
-}
-
-fn counted(count: usize, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
-}
-
-/// `text` with a capital first. One that opens with a name of the code keeps its case, which is
-/// part of the name.
-fn capital(text: &str) -> String {
-    let first = text.split_whitespace().next().unwrap_or_default();
-    if first
-        .trim_end_matches([':', '.'])
-        .contains(['_', '.', '/', ':'])
-    {
-        return text.to_string();
-    }
-    let mut chars = text.chars();
-    let first = chars.next();
-    first
-        .into_iter()
-        .flat_map(char::to_uppercase)
-        .chain(chars)
-        .collect()
-}
-
-/// The engine's words as a sentence: a capital to open it and a period to close it.
-fn sentence(words: &str) -> String {
-    let mut sentence = capital(words.trim());
-    if !sentence.is_empty() && !sentence.ends_with(['.', '!', '?']) {
-        sentence.push('.');
-    }
-    sentence
 }
 
 // The script's crate builds on Unix alone.

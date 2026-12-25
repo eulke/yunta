@@ -15,20 +15,24 @@
 mod page;
 mod pickers;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, Context, Entity, FocusHandle, Focusable, Render, ScrollHandle, SharedString,
-    Subscription, Window,
+    div, prelude::*, Bounds, Context, Entity, FocusHandle, Focusable, Pixels, Point, Render,
+    ScrollHandle, SharedString, Subscription, Window,
 };
 use yunta_protocol::views::RemediationAction;
+use yunta_render::model_picker::ModelRef;
 use yunta_render::new_run::{
-    Action, BoxText, Control, Field, FieldView, Focus, NewRun, PillKind, WayOut,
+    Action, BoxText, Control, Field, FieldView, Focus, ModelsAction, NewRun, PillKind, WayOut,
 };
 
 use super::arrival::KeptParts;
+use super::model_picker::{Does, HoldsModelPicker, ModelPanel};
 use super::text_input::{TextInput, TextInputEvent};
-use super::writing_box::{walk_controls, LETTER, LINE, MOST_HEIGHT};
+use super::writing_box::{LETTER, LINE, MOST_HEIGHT};
 use crate::actions::StartRun;
 use crate::connection::DaemonConnection;
 use crate::new_run::NewRunPlace;
@@ -53,6 +57,7 @@ pub struct NewRunView {
     handles: BTreeMap<SharedString, FocusHandle>,
     picker: Option<OpenPicker>,
     list: Option<OpenList>,
+    models: ModelPanel,
     /// Whether the person opened the details under the summary.
     detailed: bool,
     /// The count of the last focus this pane moved.
@@ -63,6 +68,8 @@ pub struct NewRunView {
     /// Whether the person was off the screen since this pane last painted it.
     comes: bool,
     kept: KeptParts,
+    /// Where the start control was last painted.
+    start_place: Rc<Cell<Bounds<Pixels>>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -104,6 +111,8 @@ struct OpenPicker {
     scroll: ScrollHandle,
     /// The row the arrows are on in the list of workflows, once they moved.
     walked: Option<usize>,
+    /// The row of the list of steps whose models the person went into.
+    entered: Option<SharedString>,
     /// Where the focus starts, until the first paint puts it there.
     starts_at: Option<StartsAt>,
     /// What Tab and the arrows walk, in the order it is painted.
@@ -244,11 +253,13 @@ impl NewRunView {
             handles: BTreeMap::new(),
             picker: None,
             list: None,
+            models: ModelPanel::new(theme, window, cx),
             detailed: false,
             focused: None,
             focus: cx.focus_handle(),
             comes: true,
             kept: KeptParts::default(),
+            start_place: Rc::default(),
         }
     }
 
@@ -410,33 +421,23 @@ impl NewRunView {
         window.defer(cx, move |window, cx| handle.focus(window, cx));
     }
 
-    /// Puts the person back in the first thing the box asks them to write.
-    fn focus_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let options: Vec<Field> = (self.store.read(cx).new_run())
-            .map(|run| run.options())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|option| Field::Input(option.input))
-            .collect();
-        let first = self
-            .texts
-            .iter()
-            .find(|text| !options.contains(&text.field))
-            .map(|text| text.input.focus_handle(cx));
-        if let Some(first) = first {
-            first.focus(window, cx);
-        }
-    }
-
     fn open_at(&mut self, picker: Picker, starts_at: StartsAt) {
         self.list = None;
         self.picker = Some(OpenPicker {
             picker,
             scroll: ScrollHandle::new(),
             walked: None,
+            entered: None,
             starts_at: Some(starts_at),
             stops: Vec::new(),
         });
+    }
+
+    /// Puts the focus of the open picker at `starts_at` once it is painted again.
+    fn land_at(&mut self, starts_at: StartsAt) {
+        if let Some(open) = &mut self.picker {
+            open.starts_at = Some(starts_at);
+        }
     }
 
     /// Opens `picker`, or closes it when it is the one open.
@@ -450,6 +451,10 @@ impl NewRunView {
         }
         self.search.update(cx, TextInput::clear);
         self.open_at(picker, StartsAt::Usual);
+        if picker == Picker::Pill(PillKind::Model) {
+            self.models.open();
+            self.act(Action::Models(ModelsAction::Open), cx);
+        }
         cx.notify();
     }
 
@@ -463,6 +468,9 @@ impl NewRunView {
     fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.list = None;
         if let Some(open) = self.picker.take() {
+            if open.picker == Picker::Pill(PillKind::Model) {
+                self.act(Action::Models(ModelsAction::Close), cx);
+            }
             let control = self.handle(&open.picker.control().into(), cx);
             control.focus(window, cx);
         }
@@ -511,6 +519,44 @@ impl NewRunView {
     }
 }
 
+impl HoldsModelPicker for NewRunView {
+    type Pick = ModelRef;
+
+    fn model_panel(&mut self) -> &mut ModelPanel {
+        &mut self.models
+    }
+
+    /// The start sends the model on screen, so a check of it on the way out would be one too many.
+    fn stays_for(&self, place: Point<Pixels>) -> bool {
+        self.start_place.get().contains(&place)
+    }
+
+    fn take(&mut self, does: Does<ModelRef>, window: &mut Window, cx: &mut Context<Self>) {
+        let entered = self.picker.as_ref().and_then(|open| open.entered.clone());
+        let (action, lands_at) = match (does, entered) {
+            (Does::Picks(action), _) => {
+                self.act(Action::Models(ModelsAction::Picker(action)), cx);
+                return;
+            }
+            (Does::GoesBack | Does::Escapes, Some(row)) => {
+                (ModelsAction::Back, StartsAt::Control(row))
+            }
+            (Does::ChoosesByStep, _) => (ModelsAction::ChooseByStep, StartsAt::Usual),
+            (Does::Finishes | Does::Escapes, _) => {
+                self.close_picker(window, cx);
+                return;
+            }
+            (Does::GoesBack | Does::ShowsTab(_) | Does::FollowsLatest, _) => return,
+        };
+        self.act(Action::Models(action), cx);
+        if let Some(open) = &mut self.picker {
+            open.entered = None;
+        }
+        self.land_at(lands_at);
+        cx.notify();
+    }
+}
+
 impl Render for NewRunView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.clone();
@@ -527,7 +573,6 @@ impl Render for NewRunView {
             .key_context("NewRun")
             .track_focus(&self.focus)
             .tab_group()
-            .on_key_down(walk_controls)
             .on_action(cx.listener(|view, _: &StartRun, _, cx| view.start(cx)))
             .size_full()
             .overflow_y_scroll()

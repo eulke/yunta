@@ -1182,6 +1182,7 @@ fn operation_inputs_work_item_detail_and_initiative_operation_lifecycle_hold(
         worker_recovery: None,
         work_item_fingerprint: None,
         project: Some("shop".into()),
+        stopped_on: None,
     };
 
     struct EnterpriseFlowTransport {
@@ -2884,6 +2885,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                     worker_recovery: None,
                     work_item_fingerprint: None,
                     project: Some("vault".into()),
+                    stopped_on: None,
                 };
 
                 match method {
@@ -3016,6 +3018,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                                 operation_inputs: op_inputs,
                                 launch_issues: Vec::new(),
                                 config_drift: None,
+                                stopped_on: None,
                             })
                             .unwrap())
                         }
@@ -3031,6 +3034,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                                 run: resolved_run,
                                 rebound: Vec::new(),
                                 granted: None,
+                                picked: None,
                             })
                             .unwrap(),
                         )
@@ -3366,6 +3370,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
             OptionId::parse("approve").unwrap(),
             None,
             BTreeMap::new(),
+            None,
             Some(4),
             cx,
         );

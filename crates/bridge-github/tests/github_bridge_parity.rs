@@ -174,6 +174,7 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
         base: None,
         with_changes: false,
         runners: BTreeMap::new(),
+        models: Vec::new(),
         idempotency_key: Some("gh-parity-1".into()),
         project: None,
     };
@@ -658,6 +659,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
                 option: yunta_domain::id::OptionId::parse("approve").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                model: None,
                 delegated_actor: None,
                 expected_revision: None,
             },
@@ -1445,6 +1447,7 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
         base: None,
         with_changes: false,
         runners: BTreeMap::new(),
+        models: Vec::new(),
         idempotency_key: Some("gh-full-canonical-1".into()),
         project: None,
     };
@@ -1484,6 +1487,7 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
                 option: yunta_domain::id::OptionId::parse("approve").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                model: None,
                 expected_revision: None,
                 delegated_actor: None,
             },

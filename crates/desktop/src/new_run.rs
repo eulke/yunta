@@ -20,9 +20,10 @@ use yunta_domain::event::RunStatus;
 use yunta_domain::id::RunId;
 use yunta_domain::workspaces::Access;
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::Method;
+use yunta_protocol::methods::{Method, ModelRefresh};
 use yunta_protocol::views::{
-    PreflightReport, ProjectView, RemediationAction, RunView, WorkflowSummaryView,
+    PreflightReport, ProjectView, ProviderModelsView, RemediationAction, RunView,
+    WorkflowSummaryView,
 };
 use yunta_render::new_run::{
     Action, Call, Focus, NewRun, Notice, Question, Reaction, Remedy, Said, Target, WayOut,
@@ -471,6 +472,26 @@ impl DesktopStore {
         reaction
     }
 
+    /// The daemon answered the `provider.models` a screen sent with `refresh`: with `lists`, or
+    /// with none it could give.
+    pub(crate) fn new_run_models_listed(
+        &mut self,
+        place: &NewRunPlace,
+        refresh: ModelRefresh,
+        lists: Option<Vec<ProviderModelsView>>,
+    ) -> Reaction {
+        let Some(screen) = self.new_runs.screens.get_mut(place) else {
+            return Reaction::default();
+        };
+        match lists {
+            Some(lists) => screen.run.models_listed(refresh, lists),
+            None => {
+                screen.run.models_unlisted(refresh);
+                Reaction::default()
+            }
+        }
+    }
+
     pub(crate) fn new_run_project_read(&mut self, place: &NewRunPlace, project: ProjectView) {
         if let Some(screen) = self.new_runs.screens.get_mut(place) {
             screen.project = Some(project.name.clone());
@@ -499,8 +520,12 @@ impl DesktopStore {
             }
             screen.reads_project = true;
             let again = screen.run.act(Action::Take(Remedy::CheckAgain));
-            if let Some(Call::Preflight { question, .. }) = again.send {
-                screen.withhold(question);
+            for call in again.send {
+                match call {
+                    Call::Preflight { question, .. } => screen.withhold(question),
+                    Call::ListModels(params) => screen.run.models_unlisted(params.refresh),
+                    Call::Start(_) => {}
+                }
             }
         }
     }

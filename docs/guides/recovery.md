@@ -79,7 +79,7 @@ yunta resume <run-id>
 - **Amounts:** The amount takes the notation your configuration takes for the same limit: a whole number of weighted tokens, visits, or processes (`20000`), a duration of wall time (`10m`, `1h 30m`), or a size of memory or disk (`512MiB`, `2GiB`, or a bare number of bytes). `yunta grant <run-id> 10m --cap wall_time --node sort` prints `granted node sort 10m more of wall time`; `600000` for wall time is refused, because a duration needs its unit. Quote an amount that holds a space, such as `'1h 30m'`, so the shell passes it as one argument.
 - **Only existing limits:** A grant adds to a limit the run has and never sets one. A cap the run does not limit, such as a token budget of `0` or wall time at a node with no `timeout` and no session wall limit, is refused, because there is nothing to raise.
 
-Pass `--runner <alternate-runner>` to `yunta resume` to continue an interrupted visit on another configured runner over the intact worktree with a deterministic Handover Digest, preserving all completed tasks and worktree changes.
+`yunta resume <run-id>` goes on as the run was. Add `--model codex/gpt-6.3-astra` to [go on with another model](#go-on-with-another-model), or `--runner <name>` to continue the interrupted visit on another runner of your configuration, with its fallbacks. Use one or the other. Either way the worktree stays as it is, the tasks that are done stay done, and the new session reads a Handover Digest of what happened.
 
 ### Multiple open decisions and binary Git conflicts
 
@@ -88,7 +88,7 @@ Pass `--runner <alternate-runner>` to `yunta resume` to continue an interrupted 
 
 ### Native session resume vs. Handover Digest
 
-When a parked agent session resumes after a decision, Yunta resumes the provider natively through its `resume_handle` and delivers a concise turn with the resolved answer. If native resume is unavailable or fails on the first turn (or when switching runners via `--runner`), Yunta records `capability_degraded` (`capability: "resume"`), opens a fresh confined session over the intact worktree, and injects a deterministic Handover Digest containing all resolved answers and accepted outputs.
+When a parked agent session resumes after a decision, Yunta resumes the provider natively through its `resume_handle` and delivers a concise turn with the resolved answer. If native resume is unavailable or fails on the first turn (or when another model or runner takes over), Yunta records `capability_degraded` (`capability: "resume"`), opens a fresh confined session over the intact worktree, and injects a deterministic Handover Digest containing all resolved answers and accepted outputs.
 
 ### Ending and reclaiming runs
 
@@ -110,14 +110,32 @@ yunta gc
 
 A run keeps the configuration it started with. When a node stops on a cap, or its runner's account stops answering, the run waits on a decision that carries the adjustment, and the log records each adjustment with the person who decided it.
 
+### Go on with another model
+
+A step whose session fails waits on a decision that names the model the session was using. `retry` runs it again as it was, or with another model a person picks: an exact version, with the effort levels that version has. A stopped run resumes with another model the same way, and so does a run you stopped in the middle of a session.
+
+```sh
+yunta decide <run-id> retry --model codex/gpt-6.3-astra
+yunta resume <run-id> --model opus:high
+```
+
+`yunta status <run-id>` prints the command with a model that can run, and `yunta provider models` lists the others. A model is written as [`[<provider>/]<model>[:<effort>]`](../reference/cli-and-config.md#pick-the-models-of-one-run). The web app, the desktop app and the terminal UI offer the same list beside **Retry** and **Resume**.
+
+- **What it covers:** A pick is for the runner of the session that stopped, in the sessions the run has yet to open. When the step asks its reviewers to differ, it is for that one reviewer in this run. A review that finished stays as it was.
+- **What Yunta proposes:** The same model while it can still run, or the first one that can. It never proposes a model its provider refused in this run, nor a provider that ran out of quota within the last hour. You can still pick those.
+- **While the question is open:** Stopping the run does not answer it. A resume goes back to the question, so the model of that step goes with `retry`. One for a runner (`--model @builder=opus`) goes with either.
+- **Checks:** The pick passes the checks a start makes: the provider can launch, the organization allows the model, and reviewers that must not share a model or a provider still differ from the ones that finished. A refusal changes nothing in the run and says what to pick instead.
+- **What stays:** The configuration and the runner's fallbacks stay as the run started with them. A later pick for the same session wins over an earlier one, and `rebind` drops the picks of the runners it changes.
+
 ### Rebind a runner after an account failure
 
-A runner whose account runs out of quota or refuses its credential, with no fallback runner left, fails its node. The failure decision offers `retry`, `rebind`, and `stop`; no `on_failure` route or automatic retry takes the failure, because a retry meets the same account. When you change the runner in your configuration after the failure, the decision shows what changed:
+A runner whose account runs out of quota, or refuses its credential or its model, with no fallback runner left, fails its node. The failure decision offers `retry`, `rebind`, and `stop`; no `on_failure` route or automatic retry takes the failure, because a retry meets the same account. When you change the runner in your configuration after the failure, the decision shows what changed:
 
 ```text
-builder failed: the provider account's quota is exhausted
+Claude Code ran out of quota
+The builder step was using Opus 5.6, and builder has no fallback. Wait and retry, or go on with another model.
   Your .yunta/config.yaml changed since this run started:
-    runners.builder  claude / opus -> codex / gpt-5.3-codex
+    runners.builder  Latest Opus on Claude Code -> GPT 6.3 Astra on Codex
   1. retry as it was (retry)
   2. apply the new runner from here (rebind)
   3. stop

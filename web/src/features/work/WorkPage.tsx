@@ -55,7 +55,6 @@ import {
   useMaintenanceState,
   useOptionalRealtimeConnectionState,
   usePolicyStatus,
-  useProviders,
   useRunMutations,
   useRuns,
   useWorkspaceAccess,
@@ -94,7 +93,6 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
   const { activeProject, activeWorkspace } = useActiveProject();
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const policyQuery = usePolicyStatus(workspaceReady);
-  const providersQuery = useProviders(workspaceReady);
   const runsQuery = useRuns(
     statusFilter === "all" || statusFilter === "finished",
     workspaceReady,
@@ -118,8 +116,6 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
   } | null>(null);
   const [closeTarget, setCloseTarget] = useState<RunView | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<RunView | null>(null);
-  const [runnerTarget, setRunnerTarget] = useState<RunView | null>(null);
-  const [selectedRunner, setSelectedRunner] = useState("");
   const [grantTarget, setGrantTarget] = useState<RunView | null>(null);
   const [grantCap, setGrantCap] = useState<CapKind>(CAP_KINDS[0]);
   const [grantNode, setGrantNode] = useState("");
@@ -227,8 +223,6 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
   const closeBlocker = actionBlocker(closeTarget);
   const deleteBlocker = actionBlocker(deleteTarget);
   const grantBlocker = actionBlocker(grantTarget);
-  const runnerBlocker = actionBlocker(runnerTarget);
-  const runnerReady = canRun && !runnerBlocker && !!selectedRunner.trim();
   const grantUnit =
     grantCap === "tokens"
       ? "weighted tokens"
@@ -403,7 +397,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
             {!pendingAction && mutations.stopRun.isError ? (
               <ErrorBanner error={mutations.stopRun.error} />
             ) : null}
-            {!pendingAction && !runnerTarget && mutations.resumeRun.isError ? (
+            {!pendingAction && mutations.resumeRun.isError ? (
               <ErrorBanner error={mutations.resumeRun.error} />
             ) : null}
             {mutations.syncRun.isError ? <ErrorBanner error={mutations.syncRun.error} /> : null}
@@ -471,11 +465,6 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                             onResume={() => {
                               mutations.resumeRun.reset();
                               setPendingAction({ run, action: "resume" });
-                            }}
-                            onSwitchRunner={() => {
-                              mutations.resumeRun.reset();
-                              setRunnerTarget(run);
-                              setSelectedRunner(providersQuery.data?.[0]?.id ?? "");
                             }}
                             onGrant={() => {
                               mutations.grantRun.reset();
@@ -602,74 +591,6 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
           </div>
         ) : null}
       </ConfirmModal>
-
-      <ModalDialog
-        open={Boolean(runnerTarget)}
-        dismissDisabled={mutations.resumeRun.isPending}
-        onOpenChange={(open) => {
-          if (!open && !mutations.resumeRun.isPending) {
-            setRunnerTarget(null);
-            mutations.resumeRun.reset();
-          }
-        }}
-        title={runnerTarget ? `Switch runner for ${shortRunId(runnerTarget.id)}` : "Switch runner"}
-        footer={
-          <>
-            <Button
-              variant="secondary"
-              disabled={mutations.resumeRun.isPending}
-              onClick={() => {
-                setRunnerTarget(null);
-                mutations.resumeRun.reset();
-              }}
-            >
-              Cancel
-            </Button>
-            <Button
-              variant="primary"
-              disabled={!runnerTarget || !runnerReady || mutations.resumeRun.isPending}
-              onClick={() => {
-                if (!runnerTarget || !runnerReady) return;
-                mutations.resumeRun.mutate(
-                  { run_id: runnerTarget.id, runner_override: selectedRunner.trim() },
-                  { onSuccess: () => setRunnerTarget(null) },
-                );
-              }}
-            >
-              Resume with runner
-            </Button>
-          </>
-        }
-      >
-        <div className="space-y-3">
-          {runnerBlocker ? <p role="status">{runnerBlocker}</p> : null}
-          {mutations.resumeRun.isError ? <ErrorBanner error={mutations.resumeRun.error} /> : null}
-          <label className="block">
-            <span className="text-label text-ink-primary">Runner / provider</span>
-            <input
-              type="text"
-              value={selectedRunner}
-              onChange={(e) => setSelectedRunner(e.target.value)}
-              placeholder="claude / codex / acp"
-              className="mt-1.5 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary focus:border-border-focus focus:outline-none"
-            />
-          </label>
-          {providersQuery.data && providersQuery.data.length > 0 ? (
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {providersQuery.data.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => setSelectedRunner(p.id)}
-                  className="rounded-full border border-border-subtle bg-surface-subtle px-2.5 py-0.5 text-caption text-ink-body hover:bg-ctrl-highlight cursor-pointer"
-                >
-                  {p.id}
-                </button>
-              ))}
-            </div>
-          ) : null}
-        </div>
-      </ModalDialog>
 
       <ModalDialog
         open={Boolean(grantTarget)}
@@ -860,7 +781,6 @@ function RunListRow({
   immutableRetention,
   onStop,
   onResume,
-  onSwitchRunner,
   onGrant,
   onSync,
   onClose,
@@ -875,7 +795,6 @@ function RunListRow({
   immutableRetention: boolean;
   onStop: () => void;
   onResume: () => void;
-  onSwitchRunner: () => void;
   onGrant: () => void;
   onSync: () => void;
   onClose: () => void;
@@ -947,13 +866,18 @@ function RunListRow({
             <Play className="h-3.5 w-3.5 text-tone-accent-fg" />
             Resume
           </ItemComp>
-          <ItemComp
-            onSelect={onSwitchRunner}
-            className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-ink-primary outline-none hover:bg-ctrl-highlight cursor-pointer"
-          >
-            <Zap className="h-3.5 w-3.5 text-ink-muted" />
-            Switch runner…
-          </ItemComp>
+          {run.stopped_on ? (
+            <ItemComp asChild>
+              <Link
+                to="/runs/$runId"
+                params={{ runId: run.id }}
+                className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-ink-primary outline-none hover:bg-ctrl-highlight"
+              >
+                <Zap className="h-3.5 w-3.5 text-ink-muted" />
+                Go on with another model…
+              </Link>
+            </ItemComp>
+          ) : null}
         </>
       ) : null}
 

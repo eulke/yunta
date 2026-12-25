@@ -702,6 +702,7 @@ mod tests {
                 option: yunta_domain::id::OptionId::parse("approve").unwrap(),
                 text: Some("ship it".into()),
                 decision: None,
+                model: None,
             })
         );
     }

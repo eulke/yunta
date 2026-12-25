@@ -10,6 +10,7 @@ import type {
   WasmGraphEdge,
   WasmGraphNode,
 } from "../../lib/domainWasm";
+import { DefaultRunner, hasRunner, type RunnersHere, StepRunners } from "./RunnerFields";
 import {
   type ApplyEdit,
   type PropertyDraft,
@@ -46,6 +47,8 @@ export interface NodeInspectorProps {
   allNodeIds: readonly string[];
   edges: readonly WasmGraphEdge[];
   rootProperties: [string, string | null][];
+  /** The runners of the project the workflow is checked in. */
+  runners: RunnersHere;
   faults: readonly WasmDiagnostic[];
   readOnly: boolean;
   draft: InspectorDraft;
@@ -412,6 +415,7 @@ export function NodeInspector({
   allNodeIds,
   edges,
   rootProperties,
+  runners,
   faults,
   readOnly,
   draft,
@@ -428,6 +432,26 @@ export function NodeInspector({
   const blocked = !!pendingName(draft);
   const properties = (
     <StudioProperties
+      runners={
+        node ? (
+          hasRunner(node) && (
+            <StepRunners
+              node={node}
+              workflow={rootProperties}
+              runners={runners}
+              disabled={readOnly || blocked}
+              apply={apply}
+            />
+          )
+        ) : rootProperties.length > 0 ? (
+          <DefaultRunner
+            workflow={rootProperties}
+            runners={runners}
+            disabled={readOnly || blocked}
+            apply={apply}
+          />
+        ) : null
+      }
       connections={
         node && (
           <Connections

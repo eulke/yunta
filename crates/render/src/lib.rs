@@ -7,20 +7,30 @@
 //!
 //! Its map:
 //! - `blocks`: Ergonomic `surco-core` [`surco_core::Document`] and [`surco_core::Block`] helper builders.
+//! - `model_picker`: What every model picker shows and does: lists by provider, effort, search, and when the lists are asked for.
 //! - `new_run`: State machine of the New run screen: what it holds, sends and says, for the terminal and the desktop to paint.
+//! - `next_model`: The model a stopped run goes on with: what it starts on, and the pick a resume or a retry sends.
 //! - `plan`: Plan review `Document` builder, proof-file helper folding, exact task finding matching, and confirmation prose formatters.
+//! - `project_runners`: The runners a project has, for who writes a workflow: the rule of each and what it runs here.
+//! - `runner_settings`: The runners in Settings: the rule and the fallbacks of each, and the edits a person's changes make.
 //! - `voice`: Shared live activity labels, grouped outcomes and tool disclosures for native clients.
 //! - `views`: Human prose glossary, canonical `WorkflowGraphView` to `GraphSpec` topology converter, and `Document` builders for core protocol views and errors.
 //! - `method_views`: Protocol-wide `Document` dispatch covering every non-internal RPC method.
+//! - `words`: Counts, lists, sentences and how long ago something was, written one way.
 //! - `stories`: Named `Stories` catalog exercising rendered pages in terminal cells and Markdown.
 
 pub(crate) mod blocks;
 pub mod method_views;
+pub mod model_picker;
 pub mod new_run;
+pub mod next_model;
 pub mod plan;
+pub mod project_runners;
+pub mod runner_settings;
 pub mod stories;
 pub mod views;
 pub mod voice;
+pub mod words;
 
 #[cfg(test)]
 mod tests {
@@ -161,6 +171,13 @@ mod tests {
             (
                 serde_json::json!({ "run": run, "granted": after_grant[0] }),
                 &after_grant,
+            ),
+            (
+                serde_json::json!({ "run": run, "picked": {
+                    "provider": "codex", "cli": "codex", "id": "gpt-6.3-astra",
+                    "name": "GPT 6.3 Astra", "effort": "low",
+                } }),
+                &vec!["goes on with GPT 6.3 Astra · Low".to_owned()],
             ),
         ] {
             let resolved = serde_json::from_value(result.clone()).unwrap();

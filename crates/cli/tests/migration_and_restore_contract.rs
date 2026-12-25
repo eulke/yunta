@@ -1112,11 +1112,11 @@ commands:
         .iter()
         .find(|p| p["id"] == "claude")
         .unwrap()["runner_models"];
-    assert_eq!(models["automatic"]["mode"], "auto");
-    assert_eq!(models["family"]["mode"], "family_alias");
-    assert_eq!(models["specialist"]["mode"], "explicit_pin");
-    assert_eq!(models["specialist"]["starter_inherited_pin"], false);
-    assert_eq!(models["builder"]["starter_inherited_pin"], true);
+    assert_eq!(models["automatic"]["rule"]["kind"], "provider_default");
+    assert_eq!(models["family"]["rule"]["kind"], "latest");
+    assert_eq!(models["specialist"]["rule"]["kind"], "fixed");
+    assert_eq!(models["specialist"]["from_starter"], Value::Null);
+    assert_eq!(models["builder"]["from_starter"], true);
     let doctor = command(&["doctor"]);
     let doctor_text = format!(
         "{}{}",
@@ -1197,7 +1197,8 @@ commands:
         .iter()
         .find(|p| p["id"] == "claude")
         .unwrap();
-    assert_eq!(claude["runner_models"]["builder"]["mode"], "auto");
+    let builder = &claude["runner_models"]["builder"];
+    assert_eq!(builder["rule"]["kind"], "provider_default");
 
     // Subsequent `yunta run smoke` commits `events` + `runs` + `run_starters` atomically with zero orphans!
     let run_out = Command::new(yunta_bin())

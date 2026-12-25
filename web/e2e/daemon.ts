@@ -1,4 +1,4 @@
-import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -37,15 +37,14 @@ export function buildIsolatedEnv(opts: {
       cleanEnv[key] = value;
     }
   }
-  const pathVal = opts.extraPathDir
-    ? `${opts.extraPathDir}${path.delimiter}${cleanEnv.PATH ?? ""}`
-    : cleanEnv.PATH;
+  // Without the machine's own `PATH`: the daemon asks each CLI it finds there for its models.
+  const dirs = [opts.extraPathDir, "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
   return {
     ...cleanEnv,
     HOME: opts.homeDir,
     YUNTA_SOCKET: opts.sockPath,
     YUNTA_WEB_DIST: WEB_DIST,
-    ...(pathVal ? { PATH: pathVal } : {}),
+    PATH: dirs.filter(Boolean).join(path.delimiter),
     ...(opts.noBrowser ? { YUNTA_NO_BROWSER: "1" } : {}),
   };
 }
@@ -169,6 +168,16 @@ export async function stopLocalDaemon(handle: DaemonHandle | null): Promise<void
       }
     }
   }
+}
+
+/** The models of each provider as the CLI prints them, or why a provider has none. */
+export function providerModels(handle: DaemonHandle): string {
+  const { stdout, stderr } = spawnSync(
+    YUNTA_BIN,
+    ["--socket", handle.sockPath, "provider", "models"],
+    { cwd: handle.repoDir, env: buildIsolatedEnv(handle), encoding: "utf8" },
+  );
+  return stdout + stderr;
 }
 
 export function mintLocalOpenUrl(handle: DaemonHandle): string {

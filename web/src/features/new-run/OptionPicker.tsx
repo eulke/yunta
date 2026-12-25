@@ -1,7 +1,7 @@
+import { PickerList } from "../../components/Picker";
 import type { Draft } from "./draft";
 import { fieldId, InputField, wordsId } from "./InputField";
 import type { Field, FieldView } from "./newRun";
-import { PickerList } from "./Picker";
 
 /** Every input the workflow can do without. */
 export function OptionPicker({ draft }: { draft: Draft }) {

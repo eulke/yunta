@@ -13,6 +13,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use surco_cli::ColorWhen;
 use yunta_domain::event::CapKind;
+use yunta_domain::model::ModelPick;
 
 pub use self::args::{
     parse_key_value, AskArg, CapParser, CheckProfileArg, ColorArg, CompletionShell, ConfigScopeArg,
@@ -247,9 +248,13 @@ pub enum Command {
         /// The cap `--grant` raises for the whole run.
         #[arg(long, default_value = "tokens", value_parser = CapParser, requires = "grant")]
         cap: CapKind,
-        /// Override runner name on resume.
+        /// Go on with another configured runner.
         #[arg(long, value_name = "RUNNER")]
         runner: Option<String>,
+        /// Go on with another model, from the step that stopped: `codex/gpt-6.3-astra` or
+        /// `opus:high`. What is done stays.
+        #[arg(long, value_name = "[WHERE=][PROVIDER/]MODEL[:EFFORT]")]
+        model: Option<ModelPick>,
     },
 
     /// Raise a cap on a live or stopped run.

@@ -1,16 +1,20 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { YuntaRpcError, yuntaClient } from "../../protocol/client";
 import type {
   DaemonStatusView,
   InitializeResult,
-  ProviderModelCatalogView,
+  Model,
+  ModelRefresh,
+  ProviderModelsParams,
+  ProviderModelsView,
   ProviderProbeResult,
   ProviderStatusView,
 } from "../../protocol/generated";
 import { PROTOCOL_VERSION } from "../../protocol/generated";
+import { PICKER_SCRIPT } from "../models/pickerScript";
 import { ProvidersPage } from "./ProvidersPage";
 
 afterEach(() => {
@@ -37,128 +41,148 @@ const READY_STATUS: DaemonStatusView = {
 
 const PROVIDERS: ProviderStatusView[] = [
   { id: "codex", available: true, binary: "/usr/bin/codex", loopback_ipc: true, hosts: [] },
-  { id: "acp", available: true, binary: "/usr/bin/acp", loopback_ipc: false, hosts: [] },
   { id: "claude", available: true, binary: "/usr/bin/claude", loopback_ipc: false, hosts: [] },
   { id: "offline", available: false, binary: "offline-cli", loopback_ipc: false, hosts: [] },
 ];
 
-const CATALOGS: ProviderModelCatalogView[] = [
+const NOW = Date.now();
+const [CLAUDE, CODEX, ANTIGRAVITY] = PICKER_SCRIPT.lists as [
+  ProviderModelsView,
+  ProviderModelsView,
+  ProviderModelsView,
+];
+const LISTS: ProviderModelsView[] = [
+  { ...CLAUDE, checked_at: NOW - 2 * 60_000, refused: ["claude-haiku-5-5"] },
   {
-    provider: "codex",
-    supports_auto: true,
-    source: "live",
-    default_model: "gpt-codex-default",
-    models: ["gpt-codex-default", "gpt-codex-mini"],
-    note: "Queried inside read-only sandbox.",
+    ...CODEX,
+    checked_at: NOW - 3 * 3_600_000,
+    note: "Codex did not answer. This is its last list.",
+    out_of_quota_at: NOW - 20 * 60_000,
   },
   {
-    provider: "acp",
-    supports_auto: true,
-    source: "observed",
-    models: ["gemini-observed"],
-    note: "Observed from prior confined sessions.",
-  },
-  {
-    provider: "claude",
-    supports_auto: true,
-    source: "rolling_aliases",
-    default_model: "sonnet",
-    models: ["sonnet", "opus", "haiku"],
-  },
-  {
+    ...ANTIGRAVITY,
     provider: "offline",
-    supports_auto: false,
+    provider_name: "offline",
+    cli: null,
     source: "unavailable",
     models: [],
-    note: "Binary not found on PATH.",
+    checked_at: null,
+    note: "offline-cli is not installed.",
   },
-  {
-    provider: "custom-acp",
-    supports_auto: true,
-    source: "observed",
-    models: ["custom-model-x"],
-    note: "Catalog without matching provider.status entry.",
-  },
+  { ...ANTIGRAVITY, checked_at: null, source: "observed" },
 ];
 
+/** The page over a daemon that answers each `provider.models` with `models`. */
+function open(
+  models: (
+    refresh: ModelRefresh | undefined,
+  ) => ProviderModelsView[] | Promise<ProviderModelsView[]>,
+  status: () => ProviderStatusView[] | Promise<ProviderStatusView[]> = () => PROVIDERS,
+) {
+  vi.spyOn(yuntaClient, "initialize").mockResolvedValue(INIT_OK);
+  vi.spyOn(yuntaClient, "call").mockImplementation((async (method: string, params: unknown) => {
+    if (method === "daemon.status") return READY_STATUS;
+    if (method === "provider.status") return status();
+    if (method === "provider.models") return models((params as ProviderModelsParams).refresh);
+    return {};
+  }) as typeof yuntaClient.call);
+  render(
+    <QueryClientProvider
+      client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+    >
+      <ProvidersPage />
+    </QueryClientProvider>,
+  );
+}
+
+const card = async (name: string) => within(await screen.findByRole("region", { name }));
+
 describe("ProvidersPage", () => {
-  it("renders supports_auto badge, discovery source pills, default_model, chips, standalone catalogs, and notes truthfully", async () => {
-    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(INIT_OK);
-    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
-      if (method === "daemon.status") return READY_STATUS as never;
-      if (method === "provider.status") return PROVIDERS as never;
-      if (method === "provider.models") return CATALOGS as never;
-      return {} as never;
-    });
-
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    render(
-      <QueryClientProvider client={queryClient}>
-        <ProvidersPage />
-      </QueryClientProvider>,
-    );
-
-    await waitFor(() => {
-      expect(screen.getByText("codex")).toBeTruthy();
-    });
-
+  it("lists the models of each provider by family, with its default and when it was checked", async () => {
+    open(() => LISTS);
+    const claude = await card("Claude Code");
+    expect(claude.getByText("Runs Opus 5.6 by default.")).toBeTruthy();
+    expect(claude.getByText("Checked 2 min ago")).toBeTruthy();
+    const families = claude
+      .getAllByRole("term")
+      .map((term) => [term.textContent, term.nextElementSibling?.textContent])
+      .filter(([family]) => ["Opus", "Sonnet", "Haiku"].includes(family ?? ""));
+    expect(families).toEqual([
+      ["Opus", "5.6, 5.5"],
+      ["Sonnet", "5.6"],
+      ["Haiku", "5.5 (not allowed), 4.5"],
+    ]);
+    expect(screen.queryByText(/claude-opus-5-6|\bauto\b|Automatic/i)).toBeNull();
     expect(screen.queryByRole("button", { name: "Probe" })).toBeNull();
-
-    // Auto pill rendered for the 4 providers with supports_auto === true, not for offline.
-    expect(screen.getAllByText("Auto (provider default)")).toHaveLength(4);
-
-    // All 4 discovery source pills rendered truthfully.
-    expect(screen.getByText("Live")).toBeTruthy();
-    expect(screen.getAllByText("Observed")).toHaveLength(2);
-    expect(screen.getByText("Rolling aliases")).toBeTruthy();
-    expect(screen.getByText("Unavailable")).toBeTruthy();
-
-    // Default model, chips, standalone catalog, and notes rendered.
-    expect(screen.getAllByText("gpt-codex-default").length).toBeGreaterThanOrEqual(2);
-    expect(screen.getByText("gpt-codex-mini")).toBeTruthy();
-    expect(screen.getByText("gemini-observed")).toBeTruthy();
-    expect(screen.getByText("custom-acp")).toBeTruthy();
-    expect(screen.getByText("custom-model-x")).toBeTruthy();
-    expect(screen.getByText("Queried inside read-only sandbox.")).toBeTruthy();
-    expect(screen.getByText("Observed from prior confined sessions.")).toBeTruthy();
-    expect(screen.getByText("Binary not found on PATH.")).toBeTruthy();
   });
 
-  it("keeps loading skeleton while one of providersQuery or modelsQuery is still pending to avoid flicker", async () => {
-    let resolveProviders!: (val: ProviderStatusView[]) => void;
-    const providersPromise = new Promise<ProviderStatusView[]>((resolve) => {
-      resolveProviders = resolve;
-    });
-    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(INIT_OK);
-    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
-      if (method === "daemon.status") return READY_STATUS as never;
-      if (method === "provider.status") return (await providersPromise) as never;
-      if (method === "provider.models") return CATALOGS as never;
-      return {} as never;
-    });
+  it("says why a list is not new, and why there is none", async () => {
+    open(() => LISTS);
+    const codex = await card("Codex");
+    expect(codex.getByText("Codex did not answer. This is its last list.")).toBeTruthy();
+    expect(codex.getByText("Checked 3 hours ago")).toBeTruthy();
+    expect(codex.getByText("Ran out of quota 20 min ago")).toBeTruthy();
+    const offline = await card("offline");
+    expect(offline.getByText("offline-cli is not installed.")).toBeTruthy();
+    expect(offline.getByText("Not checked yet")).toBeTruthy();
+    expect(offline.queryByText(/default/)).toBeNull();
+    // One that `provider.status` does not have is here too.
+    const antigravity = await card("Antigravity");
+    expect(antigravity.getByText("Doesn't say its default.")).toBeTruthy();
+    expect(antigravity.getAllByText(/one version/)).toBeTruthy();
+    expect(
+      antigravity.getByText("Its CLI gives no list. These are the ones its sessions ran."),
+    ).toBeTruthy();
+  });
 
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
+  it("looks for new models when a person asks, and keeps the list meanwhile", async () => {
+    const asked: (ModelRefresh | undefined)[] = [];
+    let answer: (lists: ProviderModelsView[]) => void = () => {};
+    open((refresh) => {
+      asked.push(refresh);
+      if (refresh !== "now") return LISTS;
+      return new Promise((resolve) => {
+        answer = resolve;
+      });
     });
-    render(
-      <QueryClientProvider client={queryClient}>
-        <ProvidersPage />
-      </QueryClientProvider>,
+    await card("Claude Code");
+    await waitFor(() => expect(asked).toEqual(["never", "when_old"]));
+    fireEvent.click(await screen.findByRole("button", { name: "Look for new models" }));
+    expect(asked).toEqual(["never", "when_old", "now"]);
+    expect(await screen.findByText("Checking…")).toBeTruthy();
+    expect(screen.getByText("Runs Opus 5.6 by default.")).toBeTruthy();
+    const opus = CLAUDE.models[0] as Model;
+    const next = { ...opus, id: "claude-opus-5-7", name: "Opus 5.7", version: "5.7" };
+    answer([
+      { ...CLAUDE, checked_at: Date.now(), default_model: next.id, models: [next, opus] },
+      ...LISTS.slice(1),
+    ]);
+    expect(await screen.findByText("Runs Opus 5.7 by default.")).toBeTruthy();
+    expect(screen.getByText("Checked just now")).toBeTruthy();
+  });
+
+  it("says it could not read the models when the daemon does not give them", async () => {
+    open(() => Promise.reject(new Error("no answer")));
+    expect(
+      await screen.findByText("Yunta could not read the models of the providers."),
+    ).toBeTruthy();
+    expect((await card("Codex")).getByText("/usr/bin/codex")).toBeTruthy();
+  });
+
+  it("waits for both answers before it says which providers there are", async () => {
+    let resolve: (providers: ProviderStatusView[]) => void = () => {};
+    const waiting = new Promise<ProviderStatusView[]>((done) => {
+      resolve = done;
+    });
+    open(
+      () => LISTS,
+      () => waiting,
     );
-
-    await waitFor(() => {
-      expect(screen.getByLabelText("Loading providers")).toBeTruthy();
-    });
-    // Must not transiently render standalone regroup or empty state while provider.status is pending.
+    expect(await screen.findByLabelText("Loading providers")).toBeTruthy();
     expect(screen.queryByText("No providers registered")).toBeNull();
-    expect(screen.queryByText("codex")).toBeNull();
-
-    resolveProviders(PROVIDERS);
-    await waitFor(() => {
-      expect(screen.getByText("codex")).toBeTruthy();
-    });
+    expect(screen.queryByText("Codex")).toBeNull();
+    resolve(PROVIDERS);
+    expect(await screen.findByText("Codex")).toBeTruthy();
   });
 
   it("renders provider gateway origin, access class, status pills, and launch issues", async () => {
@@ -307,7 +331,7 @@ describe("ProvidersPage", () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByRole("heading", { name: "claude" })).toBeTruthy();
+      expect(screen.getByRole("heading", { name: "Claude Code" })).toBeTruthy();
     });
     expect(screen.getByText(/is not declared/)).toBeTruthy();
     expect(screen.getByText(`fix: ${routeIssue.fix}`)).toBeTruthy();

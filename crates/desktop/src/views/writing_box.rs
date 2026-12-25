@@ -6,8 +6,7 @@ use std::time::Duration;
 
 use gpui::{
     div, percentage, prelude::*, px, Animation, AnimationExt, AnyElement, BoxShadow, Div,
-    FontWeight, Hsla, KeyDownEvent, MouseButton, Role, SharedString, Stateful, Transformation,
-    Window,
+    FontWeight, Hsla, MouseButton, Role, SharedString, Stateful, Transformation, Window,
 };
 
 use super::components::Icon;
@@ -61,20 +60,6 @@ pub(crate) fn writing_box(
         })
         .rounded(t.scaled(12.))
         .shadow(soft_shadow(t))
-}
-
-/// Tab moves over the controls of the window in the order they are read.
-pub(crate) fn walk_controls(event: &KeyDownEvent, window: &mut Window, cx: &mut gpui::App) {
-    let stroke = &event.keystroke;
-    if stroke.key != "tab" || stroke.modifiers.control || stroke.modifiers.alt {
-        return;
-    }
-    if stroke.modifiers.shift {
-        window.focus_prev(cx);
-    } else {
-        window.focus_next(cx);
-    }
-    cx.stop_propagation();
 }
 
 /// Lifts the box off the page without the weight of a panel that floats over it.
@@ -165,16 +150,17 @@ pub(crate) fn send_button(
                     .child(SEND_KEYS),
             ),
             SendFace::Arrow(words) => button.child(words).child(Icon::Up.draw(t, 16., ink)),
-            SendFace::Busy(words) => button.child(spinner(ink, t)).child(words),
+            SendFace::Busy(words) => button
+                .child(turning(Icon::Spinner, 16., ink, t))
+                .child(words),
         })
 }
 
-/// Turns while something is on its way.
-fn spinner(ink: Hsla, t: &DesktopTheme) -> AnyElement {
+/// `icon`, turning while something is on its way.
+pub(crate) fn turning(icon: Icon, size: f32, ink: Hsla, t: &DesktopTheme) -> AnyElement {
     let turn = Animation::new(SPIN).repeat();
-    Icon::Spinner
-        .draw(t, 16., ink)
-        .with_animation("spinner", turn, |icon, turned| {
+    icon.draw(t, size, ink)
+        .with_animation("turning", turn, |icon, turned| {
             icon.with_transformation(Transformation::rotate(percentage(turned)))
         })
         .into_any_element()

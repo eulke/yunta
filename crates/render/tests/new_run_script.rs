@@ -7,18 +7,26 @@
 // The script's crate builds on Unix alone.
 #![cfg(unix)]
 
-use std::collections::VecDeque;
-use std::fmt::Debug;
+use std::collections::{BTreeMap, VecDeque};
 
-use yunta_protocol::methods::{PreflightMode, RunRequest};
+use yunta_protocol::methods::{ModelRefresh, PreflightMode, RunRequest};
+use yunta_render::model_picker::PickerAction;
 use yunta_render::new_run::{
-    Action, BoxText, Call, Control, Field, FieldView, Focus, ModelNote, ModelPicker, ModelRow,
-    Models, NewRun, PillState, Question, Reaction, Target, TextBox, WayOut,
+    Action, BoxText, Call, Control, Field, FieldView, Focus, ModelPicker, ModelsAction, NewRun,
+    Pill, PillKind, PillState, Question, Reaction, RowModels, StepModels, StepRow, Target, TextBox,
+    WayOut,
 };
+use yunta_testkit::model_picker::{CaseLists, ListChange};
 use yunta_testkit::new_run::{
-    NewRunScript, ScriptCase, Sent, ShownPill, ShownPillState, ShownRun, Step, Verdict,
-    REQUEST_FIELD,
+    NewRunScript, ScriptCase, Sent, ShownModelPill, ShownModels, ShownPill, ShownPillState,
+    ShownRun, ShownStepModels, ShownStepRow, Step, Verdict, REQUEST_FIELD,
 };
+
+use shown::{
+    level_called, picked_rows, row_called, same, section_called, shown_dock, shown_section, Outcome,
+};
+
+mod shown;
 
 #[test]
 fn the_model_runs_the_whole_script() {
@@ -37,11 +45,8 @@ fn the_model_runs_the_whole_script() {
     );
 }
 
-/// What keeps a step from holding.
-type Outcome = Result<(), String>;
-
 fn run(script: &NewRunScript, case: &ScriptCase) -> Outcome {
-    let mut screen = Screen::new(script);
+    let mut screen = Screen::new(script, &case.lists);
     for (at, step) in case.steps.iter().enumerate() {
         screen
             .take(step)
@@ -52,37 +57,37 @@ fn run(script: &NewRunScript, case: &ScriptCase) -> Outcome {
         .map_err(|why| format!("at the end: {why}"))
 }
 
-fn same<T: PartialEq + Debug>(seen: &T, stated: &T) -> Outcome {
-    if seen == stated {
-        Ok(())
-    } else {
-        Err(format!("the model has {seen:?}"))
-    }
-}
-
 /// The model with the calls it asked for and the focus it gave, as a screen keeps them.
 struct Screen<'a> {
     script: &'a NewRunScript,
+    lists: &'a CaseLists,
     model: NewRun,
     /// Not yet taken by a `*_sent` step, oldest first.
     sent: VecDeque<Call>,
     /// Every `run.preflight`, oldest first.
     asked: Vec<(Question, RunRequest)>,
+    /// The `provider.models` no `models_asked` step took yet, oldest first.
+    models_asked: VecDeque<ModelRefresh>,
+    /// The newest `provider.models`, until it is answered.
+    listing: Option<ModelRefresh>,
     starting: Option<RunRequest>,
     focus: Option<Focus>,
 }
 
 impl<'a> Screen<'a> {
-    fn new(script: &'a NewRunScript) -> Self {
+    fn new(script: &'a NewRunScript, lists: &'a CaseLists) -> Self {
         let target = Target {
             project: Some(script.project.name.clone()),
             workspace: None,
         };
         let mut screen = Self {
             script,
+            lists,
             model: NewRun::new(target),
             sent: VecDeque::new(),
             asked: Vec::new(),
+            models_asked: VecDeque::new(),
+            listing: None,
             starting: None,
             focus: None,
         };
@@ -99,15 +104,38 @@ impl<'a> Screen<'a> {
     }
 
     fn react(&mut self, reaction: Reaction) {
-        match &reaction.send {
-            Some(Call::Preflight { question, params }) => {
-                self.asked.push((*question, params.run.clone()));
-            }
-            Some(Call::Start(params)) => self.starting = Some(params.run.clone()),
-            None => {}
-        }
-        self.sent.extend(reaction.send);
         self.focus = reaction.focus.or(self.focus.take());
+        for call in reaction.send {
+            match &call {
+                Call::Preflight { question, params } => {
+                    self.asked.push((*question, params.run.clone()));
+                }
+                Call::Start(params) => self.starting = Some(params.run.clone()),
+                Call::ListModels(params) => {
+                    self.listing = Some(params.refresh);
+                    if self.lists.by_step {
+                        self.models_asked.push_back(params.refresh);
+                    } else {
+                        self.list_models(&BTreeMap::new());
+                    }
+                    continue;
+                }
+            }
+            self.sent.push_back(call);
+        }
+    }
+
+    /// Answers the newest `provider.models`.
+    fn list_models(&mut self, changes: &BTreeMap<String, ListChange>) {
+        if let Some(refresh) = self.listing.take() {
+            let lists = self.script.listed(self.lists, changes);
+            let reaction = self.model.models_listed(refresh, lists);
+            self.react(reaction);
+        }
+    }
+
+    fn act_on_models(&mut self, action: ModelsAction) {
+        self.act(Action::Models(action));
     }
 
     fn take(&mut self, step: &Step) -> Outcome {
@@ -127,7 +155,44 @@ impl<'a> Screen<'a> {
                     .ok_or("the picker does not offer it")?;
                 self.act(Action::PickWorkflow(workflow.clone()));
             }
-            Step::PickModel { path, runner } => self.pick_model(path.as_deref(), runner)?,
+            Step::OpenModels {} => self.act_on_models(ModelsAction::Open),
+            Step::CloseModels {} => self.act_on_models(ModelsAction::Close),
+            Step::EnterModels { row } => {
+                let steps = self.steps()?;
+                let mut rows = steps.all.iter().chain(&steps.rows);
+                let row = rows.find(|each| each.label == *row);
+                let sessions = row.ok_or("no such row")?.sessions.clone();
+                self.act_on_models(ModelsAction::Enter(sessions));
+            }
+            Step::BackToSteps {} => {
+                same(&self.row()?.goes_back, &true)?;
+                self.act_on_models(ModelsAction::Back);
+            }
+            Step::ChooseByStep {} => {
+                same(&self.row()?.by_step, &true)?;
+                self.act_on_models(ModelsAction::ChooseByStep);
+            }
+            Step::BackToDefaults {} => {
+                same(&self.steps()?.back_to_defaults, &true)?;
+                self.act_on_models(ModelsAction::BackToDefaults);
+            }
+            Step::PickModel { .. }
+            | Step::NextModel {}
+            | Step::PreviousModel {}
+            | Step::SearchModels { .. }
+            | Step::EnterInSearch {}
+            | Step::FoldOlder { .. }
+            | Step::TakeEffort { .. }
+            | Step::RaiseEffort {}
+            | Step::LowerEffort {}
+            | Step::TakeOwnEffort {}
+            | Step::LookForModels {} => {
+                let action = self.in_picker(step)?;
+                self.act_on_models(ModelsAction::Picker(action));
+                if matches!(step, Step::EnterInSearch {}) {
+                    self.act_on_models(ModelsAction::Close);
+                }
+            }
             Step::Decide { gate, answer } => {
                 let picker = self.model.decision_picker();
                 let mut rows = picker.early.iter().filter(|row| !row.off);
@@ -185,6 +250,10 @@ impl<'a> Screen<'a> {
                 self.starting.take().ok_or("no start is in flight")?;
                 self.model.started();
             }
+            Step::ModelsListed { changes } => {
+                self.listing.ok_or("no provider.models to answer")?;
+                self.list_models(changes);
+            }
             observed => return self.observe(observed),
         }
         Ok(())
@@ -209,6 +278,7 @@ impl<'a> Screen<'a> {
                 }
                 other => Err(format!("the model sent {other:?}")),
             },
+            Step::ModelsAsked { refresh } => same(&self.models_asked.pop_front(), &Some(*refresh)),
             Step::NothingSent {} => self.nothing_sent(),
             Step::FieldShows { field, text } => same(&self.at(field)?.0, text),
             Step::FieldSays { field, words } => same(&self.at(field)?.1, words),
@@ -239,15 +309,62 @@ impl<'a> Screen<'a> {
                 let shown: Vec<ShownPill> = (self.model.pills().into_iter())
                     .map(|pill| ShownPill {
                         name: pill.kind.name().to_string(),
+                        state: shown_state(&pill),
                         label: pill.label,
-                        state: match pill.state {
-                            PillState::Default => ShownPillState::Default,
-                            PillState::Changed => ShownPillState::Changed,
-                            PillState::Problem => ShownPillState::Problem,
-                        },
                     })
                     .collect();
                 same(&shown, pills)
+            }
+            Step::ModelPillShows(stated) => {
+                let mut pills = self.model.pills().into_iter();
+                let pill = pills.find(|pill| pill.kind == PillKind::Model);
+                let pill = pill.ok_or("no model pill")?;
+                let shown = ShownModelPill {
+                    state: shown_state(&pill),
+                    label: pill.label,
+                    provider: pill.provider,
+                    marks: pill.marks,
+                    spoken: pill.spoken,
+                };
+                same(&shown, stated)
+            }
+            Step::ModelsOpen { open } => {
+                let picker = self.model.model_picker(self.script.now);
+                same(&picker.is_some(), open)
+            }
+            Step::StepModelsShow(stated) => {
+                let steps = self.steps()?;
+                let shown = ShownStepModels {
+                    all: steps.all.map(|all| all.reads),
+                    rows: steps.rows.into_iter().map(shown_step).collect(),
+                    keep: steps.keep,
+                    back_to_defaults: steps.back_to_defaults,
+                };
+                same(&shown, stated)
+            }
+            Step::ModelsShow(stated) => {
+                let row = self.row()?;
+                let shown = ShownModels {
+                    title: row.title,
+                    goes_back: row.goes_back,
+                    by_step: row.by_step,
+                    sections: row.models.sections.iter().map(shown_section).collect(),
+                    no_match: row.models.no_match,
+                };
+                same(&shown, stated)
+            }
+            Step::PickedModelIs { provider, model } => {
+                let picked = picked_rows(&self.row()?.models.sections);
+                same(&picked, &vec![(provider.clone(), model.clone())])
+            }
+            Step::DockShows(stated) => same(&shown_dock(&self.row()?.models.dock), stated),
+            Step::ModelsFooterSays { scope, checked } => {
+                let footer = match self.picker()? {
+                    ModelPicker::Steps(steps) => steps.footer,
+                    ModelPicker::Models(row) => row.models.footer,
+                };
+                let says = (footer.scope.to_string(), footer.checked);
+                same(&says, &(scope.clone(), checked.clone()))
             }
             Step::SummarySays { words } => {
                 let outline = self.model.outline().ok_or("no outline shows")?;
@@ -258,10 +375,7 @@ impl<'a> Screen<'a> {
                 let labels = outline.stops.iter().map(|stop| stop.label.clone());
                 same(&labels.collect(), stops)
             }
-            Step::WarningsShow { words } => {
-                let shown = self.model.warnings().into_iter().map(str::to_string);
-                same(&shown.collect(), words)
-            }
+            Step::WarningsShow { words } => same(&self.model.warnings(self.script.now), words),
             Step::NoticeSays { words } => {
                 let said = self.model.notice().map(|notice| {
                     let parts = notice
@@ -318,33 +432,53 @@ impl<'a> Screen<'a> {
         Ok(())
     }
 
-    fn pick_model(&mut self, path: Option<&str>, runner: &Option<String>) -> Outcome {
-        let offers = |rows: &[ModelRow]| {
-            let cannot = |row: &ModelRow| matches!(row.note, Some(ModelNote::CannotLaunch { .. }));
-            rows.iter().any(|row| row.runner == *runner && !cannot(row))
-        };
-        let offered = match self
-            .model
-            .model_picker()
-            .ok_or("no report says the models")?
-        {
-            ModelPicker::Step { step, rows } => {
-                path.is_none_or(|path| path == step) && offers(&rows)
+    /// What `step`, one a person takes in the list of models, is for the model.
+    fn in_picker(&self, step: &Step) -> Result<PickerAction, String> {
+        let models = self.row()?.models;
+        Ok(match step {
+            Step::PickModel { provider, model } => {
+                PickerAction::Pick(row_called(&models.sections, provider, model)?)
             }
-            ModelPicker::Steps { all, steps, .. } => match path {
-                None => offers(&all),
-                Some(path) => steps.iter().any(|step| match &step.models {
-                    Models::Open { rows, .. } => step.step == path && offers(rows),
-                    Models::Locked { .. } => false,
-                }),
-            },
-        };
-        same(&offered, &true)?;
-        self.act(Action::PickModel {
-            step: path.map(str::to_string),
-            runner: runner.clone(),
-        });
-        Ok(())
+            Step::FoldOlder { provider } => {
+                let section = section_called(&models.sections, provider)?;
+                section.older.as_ref().ok_or("it has no older versions")?;
+                PickerAction::FoldOlder(section.provider.clone())
+            }
+            Step::TakeEffort { level } => {
+                PickerAction::TakeEffort(level_called(&models.dock, level)?)
+            }
+            Step::TakeOwnEffort {} => {
+                shown_dock(&models.dock).action.ok_or("nothing offers it")?;
+                PickerAction::TakeOwnEffort
+            }
+            Step::SearchModels { text } => PickerAction::Search(text.clone()),
+            Step::NextModel {} => PickerAction::PickNext,
+            Step::PreviousModel {} => PickerAction::PickPrevious,
+            Step::EnterInSearch {} => PickerAction::TakeFirstMatch,
+            Step::RaiseEffort {} => PickerAction::RaiseEffort,
+            Step::LowerEffort {} => PickerAction::LowerEffort,
+            Step::LookForModels {} => PickerAction::LookForNew,
+            other => return Err(format!("no person takes {other:?} in the picker")),
+        })
+    }
+
+    fn picker(&self) -> Result<ModelPicker, String> {
+        let picker = self.model.model_picker(self.script.now);
+        picker.ok_or_else(|| "the model picker is closed".to_string())
+    }
+
+    fn steps(&self) -> Result<StepModels, String> {
+        match self.picker()? {
+            ModelPicker::Steps(steps) => Ok(*steps),
+            ModelPicker::Models(row) => Err(format!("the picker is on `{}`", row.title)),
+        }
+    }
+
+    fn row(&self) -> Result<RowModels, String> {
+        match self.picker()? {
+            ModelPicker::Steps(_) => Err("the picker is on the steps".into()),
+            ModelPicker::Models(row) => Ok(*row),
+        }
     }
 
     fn answer(&mut self, asked: Option<usize>, verdict: &Verdict) -> Outcome {
@@ -361,7 +495,8 @@ impl<'a> Screen<'a> {
     }
 
     fn nothing_sent(&self) -> Outcome {
-        same(&self.sent, &VecDeque::new())
+        same(&self.sent, &VecDeque::new())?;
+        same(&self.models_asked, &VecDeque::new())
     }
 
     fn ways_out(&self) -> Vec<WayOut> {
@@ -392,6 +527,23 @@ impl<'a> Screen<'a> {
         }
         let field = self.input(field)?;
         Ok((field.text, field.words))
+    }
+}
+
+fn shown_state(pill: &Pill) -> ShownPillState {
+    match pill.state {
+        PillState::Default => ShownPillState::Default,
+        PillState::Changed => ShownPillState::Changed,
+        PillState::Problem => ShownPillState::Problem,
+    }
+}
+
+fn shown_step(row: StepRow) -> ShownStepRow {
+    ShownStepRow {
+        steps: row.label,
+        model: row.reads,
+        changed: row.changed,
+        stop: row.stop,
     }
 }
 

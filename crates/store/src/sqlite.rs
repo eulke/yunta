@@ -4913,6 +4913,7 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
         | EventBody::RunClosed
         | EventBody::GrantRecorded { .. }
         | EventBody::RunnerRebound { .. }
+        | EventBody::ModelPicked { .. }
         | EventBody::NodeFinished { .. }
         | EventBody::NodeRouted { .. }
         | EventBody::SessionOpened { .. }
@@ -5102,6 +5103,7 @@ mod tests {
                     spend_project: None,
                     ask_always: false,
                     runner_overrides: BTreeMap::new(),
+                    models: Default::default(),
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
@@ -5277,6 +5279,7 @@ mod tests {
                 spend_project: None,
                 ask_always: false,
                 runner_overrides: BTreeMap::new(),
+                models: Default::default(),
                 merge_repair_item_id: None,
                 workflow_pack: None,
                 workflow_pack_digest: None,
@@ -5408,6 +5411,7 @@ mod tests {
                     spend_project: None,
                     ask_always: false,
                     runner_overrides: BTreeMap::new(),
+                    models: Default::default(),
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
@@ -5478,6 +5482,7 @@ mod tests {
                     spend_project: None,
                     ask_always: false,
                     runner_overrides: BTreeMap::new(),
+                    models: Default::default(),
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
@@ -5591,6 +5596,7 @@ mod tests {
                     spend_project: Some("alpha-spend".to_string()),
                     ask_always: false,
                     runner_overrides: BTreeMap::new(),
+                    models: Default::default(),
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
@@ -5623,6 +5629,7 @@ mod tests {
                     spend_project: None,
                     ask_always: false,
                     runner_overrides: BTreeMap::new(),
+                    models: Default::default(),
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
@@ -5756,6 +5763,7 @@ mod tests {
                     spend_project: None,
                     ask_always: false,
                     runner_overrides: BTreeMap::new(),
+                    models: Default::default(),
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,
@@ -5843,6 +5851,7 @@ mod tests {
                     spend_project: None,
                     ask_always: false,
                     runner_overrides: BTreeMap::new(),
+                    models: Default::default(),
                     merge_repair_item_id: None,
                     workflow_pack: None,
                     workflow_pack_digest: None,

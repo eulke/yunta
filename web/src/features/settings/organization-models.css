@@ -1,0 +1,139 @@
+/* The models an organization allows: a line for each provider, and under it what is chosen. */
+.allowed-models {
+  container: allowed / inline-size;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--s-ink-muted);
+}
+.allowed-models > h3 {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.allowed-models > h3 + p {
+  max-width: 66ch;
+  margin: 4px 0 18px;
+  text-wrap: pretty;
+}
+.allowed-models > fieldset,
+.allowed-none {
+  min-width: 0;
+  padding: 10px 0;
+  border-top: 1px solid var(--s-border-subtle);
+}
+.allowed-models > :is(fieldset, .allowed-none):not(:has(~ fieldset)) {
+  border-bottom: 1px solid var(--s-border-subtle);
+}
+.allowed-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 32px;
+  color: var(--s-ink-primary);
+}
+.allowed-head > b {
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.allowed-choice {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  margin-left: auto;
+  padding: 2px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--s-border-strong) 14%, transparent);
+}
+.allowed-choice > label {
+  position: relative;
+  cursor: pointer;
+}
+.allowed-choice input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  cursor: inherit;
+}
+.allowed-choice span {
+  display: grid;
+  place-items: center;
+  min-width: 52px;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 6px;
+  font-weight: 500;
+  color: var(--s-ink-muted);
+}
+.allowed-choice input:hover + span {
+  color: var(--s-ink-primary);
+}
+.allowed-choice input:disabled + span {
+  opacity: 0.5;
+}
+.allowed-choice input:checked + span {
+  /* It rises from its track: white in the light theme, a step up from the page in the dark one. */
+  background: light-dark(
+    var(--s-surface-overlay),
+    color-mix(in srgb, var(--s-border-strong) 34%, var(--s-surface-overlay))
+  );
+  box-shadow: var(--s-shadow-sm);
+  font-weight: 600;
+  color: var(--s-ink-primary);
+}
+.allowed-choice input:focus-visible + span {
+  outline: 2px solid var(--s-border-focus);
+  outline-offset: 1px;
+}
+.allowed-about {
+  padding: 0 0 4px 26px;
+  text-wrap: pretty;
+}
+.allowed-rows {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0 18px;
+  padding: 6px 0 2px 26px;
+}
+.allowed-rows > label {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  min-height: 32px;
+  overflow-wrap: anywhere;
+  color: var(--s-ink-primary);
+  cursor: pointer;
+}
+.allowed-rows input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--s-ctrl-primary-bg);
+}
+.allowed-rows input:focus-visible {
+  outline: 2px solid var(--s-border-focus);
+  outline-offset: 2px;
+}
+.allowed-rows small {
+  font-size: 12px;
+  color: var(--s-ink-muted);
+}
+.allowed-problem {
+  padding-top: 10px;
+  color: var(--s-tone-warning-fg);
+}
+
+@container allowed (width < 480px) {
+  .allowed-choice span {
+    min-width: 46px;
+    height: 38px;
+  }
+  .allowed-rows {
+    grid-template-columns: 1fr;
+  }
+  .allowed-rows > label {
+    min-height: 44px;
+  }
+}

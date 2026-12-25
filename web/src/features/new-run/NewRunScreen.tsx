@@ -20,9 +20,9 @@ import { type PausedSetup, setupKey } from "../work/SetupReturn";
 import type { Draft } from "./draft";
 import { fieldId } from "./InputField";
 import { NoticeArea } from "./NoticeArea";
-import { type Focus, TEXT, wayOutLabel } from "./newRun";
+import { type Focus, wayOutLabel } from "./newRun";
 import { Outline } from "./Outline";
-import type { OpenPicker } from "./Picker";
+import type { OpenPicker } from "./openPicker";
 import { RecentRuns } from "./RecentRuns";
 import { RunBox } from "./RunBox";
 import { ScreenTitle } from "./ScreenTitle";
@@ -109,13 +109,10 @@ export function NewRunScreen({
 
   // Where a step of the person takes them. It waits for the picker they picked in to close, since
   // an open one holds the focus, and for the step to be on screen, with the control it goes to.
-  const writes = useRef(false);
   useEffect(() => {
     if (painted !== draft.version()) return;
     const focus = draft.takeFocus();
     if (focus) moveTo(focus);
-    else if (writes.current) write();
-    writes.current = false;
   });
   const moveTo = (focus: Focus) => {
     if (focus.kind === "way_out") {
@@ -129,10 +126,6 @@ export function NewRunScreen({
     if (!enter(fieldId(field)) && field.kind === "input") {
       setPicker({ name: "options", startAt: fieldId(field) });
     }
-  };
-  const write = () => {
-    const [first] = model.fields();
-    if (!enter(fieldId(TEXT)) && first) enter(fieldId({ kind: "input", name: first.input }));
   };
 
   const start = () => {
@@ -182,9 +175,6 @@ export function NewRunScreen({
         listing={workflows.isLoading}
         picker={picker}
         onPicker={setPicker}
-        onWrite={() => {
-          writes.current = true;
-        }}
         onStart={start}
         onPress={() => settleAfterPress(draft)}
         notice={

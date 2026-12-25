@@ -5,15 +5,21 @@
 mod choices;
 mod controls;
 mod editor;
+mod runners;
 
 use super::*;
 use crate::workspace::ConfigScopeEditorState;
 use choices::*;
+use runners::Place;
+pub(in crate::views::factory_views) use runners::{RunnerEdits, RunnersView};
 use serde_json::Value;
 use yunta_domain::config::KnownCli;
 use yunta_domain::settings::{ConfigEdit, ConfigField, ConfigForm};
 
 type Layer = (ConfigScope, Option<String>);
+
+/// The section of the table of runners.
+const RUNNERS: &str = "Runners";
 
 fn layer(s: &DesktopStore) -> Layer {
     let scope = s.active_settings_scope;
@@ -50,6 +56,11 @@ impl Panel {
             pending: BTreeMap::new(),
             error: None,
         }
+    }
+
+    /// The words of the search, which look in every section.
+    fn query(&self, cx: &App) -> String {
+        self.search.read(cx).text().trim().to_lowercase()
     }
 
     pub(super) fn editing(&self, s: &DesktopStore) -> bool {
@@ -153,7 +164,6 @@ impl Kind {
 
 #[derive(Clone, Copy)]
 enum Record {
-    Runner,
     Command,
     Provider,
     Mcp,
@@ -162,7 +172,6 @@ enum Record {
 impl Record {
     fn id(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Self::Runner => ("Runners", "runners", "runner"),
             Self::Command => ("Commands", "commands", "command"),
             Self::Provider => ("Providers", "providers", "provider"),
             Self::Mcp => ("MCP", "mcp", "MCP server"),
@@ -171,16 +180,6 @@ impl Record {
 
     fn fields(self) -> &'static [(&'static str, &'static str, Kind)] {
         match self {
-            Self::Runner => &[
-                ("provider", "Provider", Kind::Text),
-                ("model", "Model", Kind::Text),
-                ("effort", "Reasoning effort", Kind::Text),
-                (
-                    "fallback",
-                    "Fallback order",
-                    Kind::Reference(Reference::Fallback),
-                ),
-            ],
             Self::Command => &[
                 ("cmd", "Command", Kind::Script),
                 ("environment", "Environment", Kind::Text),
@@ -217,12 +216,7 @@ impl Record {
     }
 }
 
-const RECORDS: [Record; 4] = [
-    Record::Runner,
-    Record::Provider,
-    Record::Command,
-    Record::Mcp,
-];
+const RECORDS: [Record; 3] = [Record::Provider, Record::Command, Record::Mcp];
 
 #[derive(Clone)]
 enum Editing {
@@ -245,7 +239,6 @@ struct Editor {
     source: String,
     editing: Editing,
     fields: Vec<Field>,
-    model_provider: String,
 }
 
 fn row(t: &DesktopTheme) -> gpui::Div {
@@ -323,6 +316,61 @@ impl FactoryWorkspaceView {
             }),
         )
         .debug_selector(|| "settings-mode".into())
+    }
+
+    /// Whether the runners of the layer are on the page: their section, or a search over all.
+    fn shows_runners(&self, store: &DesktopStore, cx: &App) -> bool {
+        self.active_section == FactorySection::Settings
+            && store.active_settings_scope != ConfigScope::Organization
+            && !self.settings.advanced
+            && !self.settings.editing(store)
+            && (self.settings.section == RUNNERS || !self.settings.query(cx).is_empty())
+    }
+
+    /// Tells the table of runners where it is before the page paints.
+    pub(super) fn place_runners(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let is_open = self.active_section == FactorySection::Settings;
+        if is_open && self.store.read(cx).settings_at_runners {
+            self.store.update(cx, |s, _| s.settings_at_runners = false);
+            self.settings.section = RUNNERS.into();
+            self.settings.advanced = false;
+            self.settings
+                .search
+                .update(cx, |search, cx| search.clear(cx));
+        }
+        let store = self.store.read(cx);
+        let place = Place {
+            shows: self.shows_runners(store, cx),
+            width: super::super::components::pane_width(store, self.origin, window),
+            query: self.settings.query(cx),
+        };
+        self.runners
+            .update(cx, |runners, cx| runners.paints_at(place, cx));
+    }
+
+    pub(super) fn edit_runners(&mut self, edits: &RunnerEdits, cx: &mut Context<Self>) {
+        self.patch_settings(edits.0.clone(), cx);
+        if self.settings.error.is_some() {
+            self.runners
+                .update(cx, |runners, cx| runners.read_again(cx));
+        }
+    }
+
+    /// The draft of `scope` with the runner being added in it. `None` when the draft refuses it.
+    pub(super) fn draft_to_save(
+        &mut self,
+        scope: ConfigScope,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let edits = self.runners.update(cx, |runners, cx| runners.finish(cx));
+        if !edits.is_empty() {
+            self.patch_settings(edits, cx);
+        }
+        if self.settings.error.is_some() {
+            return None;
+        }
+        let editor = self.store.read(cx).config_editors.get(&scope)?;
+        Some(editor.draft_source.clone())
     }
 
     fn begin_edit(&mut self, editing: Editing, window: &mut Window, cx: &mut Context<Self>) {
@@ -420,11 +468,6 @@ impl FactoryWorkspaceView {
                 arguments,
             });
         }
-        let model_provider = fields
-            .iter()
-            .find(|field| field.key == "provider")
-            .map(|f| f.text(cx).to_string())
-            .unwrap_or_default();
         if let Some(first) = fields.iter().find(|f| {
             !matches!(f.kind, Kind::Choice | Kind::Toggle)
                 && (f.key != "acp" || f.original.is_some())
@@ -439,7 +482,6 @@ impl FactoryWorkspaceView {
                 source,
                 editing,
                 fields,
-                model_provider,
             },
         );
         self.settings.error = None;
@@ -756,13 +798,7 @@ impl FactoryWorkspaceView {
         }
         body = body.child(top);
         for (name, value) in values[group].as_object().into_iter().flatten() {
-            let get = |k: &str| value[k].as_str().unwrap_or_default();
             let summary = match record {
-                Record::Runner => format!(
-                    "{} · {}",
-                    get("provider"),
-                    value["model"].as_str().unwrap_or("Automatic")
-                ),
                 Record::Command => value["environment"]
                     .as_str()
                     .map(|name| format!("Environment · {name}"))
@@ -775,16 +811,7 @@ impl FactoryWorkspaceView {
                 }
                 .into(),
             };
-            let details = if matches!(record, Record::Runner) {
-                format!("{} {}", get("effort"), as_text(&value["fallback"]))
-            } else {
-                String::new()
-            };
-            if !show_group
-                && !format!("{name} {summary} {details}")
-                    .to_lowercase()
-                    .contains(query)
-            {
+            if !show_group && !format!("{name} {summary}").to_lowercase().contains(query) {
                 continue;
             }
             shown = true;
@@ -829,11 +856,7 @@ impl FactoryWorkspaceView {
             );
         }
         if !shown && show_group {
-            let message = if matches!(record, Record::Runner) {
-                "No runners in this layer. A runner pairs a provider with a model. Leave the model blank for automatic selection.".into()
-            } else {
-                format!("No {} in this layer.", section.to_lowercase())
-            };
+            let message = format!("No {} in this layer.", section.to_lowercase());
             body = body.child(hint(message, t));
         }
         (shown || show_group).then_some(body)
@@ -851,7 +874,7 @@ impl FactoryWorkspaceView {
         let key = layer(store);
         let active = self.settings.pending.get(&key);
         let editable = store.can_edit_config(scope) && !ed.read_only && !ed.saving;
-        let query = self.settings.search.read(cx).text().trim().to_lowercase();
+        let query = self.settings.query(cx);
         let id = format!(
             "settings-body-{}-{}-{}-{}",
             scope.api_scope(),
@@ -866,6 +889,10 @@ impl FactoryWorkspaceView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .debug_selector(|| "settings-body".into())
+            .when(self.shows_runners(store, cx), |page| {
+                page.track_scroll(self.runners.read(cx).page())
+            })
             .child(notices);
         let mut body = col(t).p(t.space(Space::Lg));
         let mut head = row(t);
@@ -936,6 +963,7 @@ impl FactoryWorkspaceView {
                 .iter()
                 .take(1)
                 .map(|field| field.section.as_str())
+                .chain([RUNNERS])
                 .chain(RECORDS.iter().map(|record| record.id().0))
                 .chain(
                     form.fields
@@ -953,9 +981,15 @@ impl FactoryWorkspaceView {
                 let id = format!("settings-section-{section}");
                 let current = query.is_empty() && self.settings.section == section;
                 let name = section.to_string();
+                let is_unfinished = section == RUNNERS && self.runners.read(cx).is_unfinished(cx);
+                let label = if is_unfinished {
+                    format!("{section} · unfinished")
+                } else {
+                    section.to_string()
+                };
                 let tab = small_btn(
                     &id,
-                    section,
+                    &label,
                     true,
                     t,
                     cx.listener(move |this, _, _, cx| {
@@ -1036,6 +1070,10 @@ impl FactoryWorkspaceView {
             body = body.child(self.field_row(field, value, editable, t, cx));
             results += 1;
         }
+        if self.shows_runners(store, cx) && self.runners.read(cx).is_found(cx) {
+            body = body.child(self.runners.clone());
+            results += 1;
+        }
         if !is_policy {
             for record in RECORDS {
                 if query.is_empty() && self.settings.section != record.id().0 {
@@ -1069,7 +1107,12 @@ fn other_fields(form: &ConfigForm) -> Vec<ConfigField> {
         if form.fields.iter().any(|f| &f.path == path) {
             return;
         }
-        if matches!(path.as_slice(), [key] if key == "version") {
+        let is_in_table = |group: &str, key: &str| {
+            group == "runners" && ["provider", "model", "effort", "fallback"].contains(&key)
+        };
+        if matches!(path.as_slice(), [key] if key == "version")
+            || matches!(path.as_slice(), [group, _, key] if is_in_table(group, key))
+        {
             return;
         }
         if let [group, _, tail @ ..] = path.as_slice() {

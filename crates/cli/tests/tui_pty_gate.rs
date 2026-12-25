@@ -439,6 +439,7 @@ nodes:
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    models: Vec::new(),
                     idempotency_key: None,
                     project: None,
                 },
@@ -459,6 +460,7 @@ nodes:
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    models: Vec::new(),
                     idempotency_key: None,
                     project: None,
                 },
@@ -801,7 +803,7 @@ printf '%s' "$TEXT" >> "$1"
     }
 
     /// The ordered list keeps the selected entry while it moves. Only a checked save writes it.
-    /// Reached by: `crates/tui/src/state/settings.rs`, `crates/tui/src/views/settings.rs`, `crates/server/src/dispatch.rs`
+    /// Reached by: `crates/tui/src/state/settings.rs`, `crates/tui/src/state/settings/runners.rs`, `crates/tui/src/views/settings.rs`, `crates/tui/src/views/runners.rs`, `crates/server/src/dispatch.rs`
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pty_settings_reorders_fallbacks_and_saves_the_selected_layer() {
         let tmp = TempDir::new().unwrap();
@@ -817,21 +819,22 @@ printf '%s' "$TEXT" >> "$1"
             pty.wait_for("Inbox", |s| s.contents().contains("Inbox"));
             pty.send(b"S");
             pty.wait_for("project fields", |s| s.contents().contains("Base branch"));
-            pty.send(b"/runners.builder.fallback\r");
-            pty.wait_for("selected chain", |s| {
-                s.contents().contains("runners.builder.fallback")
+            pty.send(b"/runners.builder\r");
+            pty.wait_for("selected runner", |s| {
+                s.contents().contains("runners.builder")
             });
-            pty.send(b"\r");
-            pty.wait_for("ordered targets", |s| s.contents().contains("1  review"));
+            // Right goes from the runner's model to its fallbacks, and Enter opens them.
+            pty.send(b"\x1b[C\r");
+            pty.wait_for("ordered fallbacks", |s| s.contents().contains("1 review"));
             pty.send(b"\x1b[C");
-            pty.wait_for("review moves down", |s| s.contents().contains("2  review"));
+            pty.wait_for("review moves down", |s| s.contents().contains("2 review"));
             pty.send(b"\r");
             pty.wait_for("unsaved draft", |s| s.contents().contains("[modified]"));
             assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
             pty.send(b"w");
             pty.wait_for("checked save", |s| {
                 let text = s.contents();
-                text.contains("runners.builder.fallback")
+                text.contains("runners.builder")
                     && !text.contains("[modified]")
                     && !text.contains("[saving]")
             });
@@ -1286,6 +1289,7 @@ fi
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    models: Vec::new(),
                     idempotency_key: None,
                     project: None,
                 },
@@ -1467,6 +1471,7 @@ fi
                         base: None,
                         with_changes: false,
                         runners: Default::default(),
+                        models: Vec::new(),
                         idempotency_key: None,
                         project: None,
                     },
@@ -2107,7 +2112,7 @@ nodes:
     const CLAUDE_BUILDER: &str =
         "version: 1\nproject:\n  base: main\nrunners:\n  builder:\n    provider: claude\n    model: opus\n";
 
-    const CODEX_BUILDER: &str = "version: 1\nproject:\n  base: main\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n";
+    const CODEX_BUILDER: &str = "version: 1\nproject:\n  base: main\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.4\n";
 
     const NO_BUILDER: &str =
         "version: 1\nproject:\n  base: main\nrunners:\n  spare:\n    provider: claude\n    model: opus\n";
@@ -2200,6 +2205,7 @@ nodes:
                     base: None,
                     with_changes: false,
                     runners: Default::default(),
+                    models: Vec::new(),
                     idempotency_key: None,
                     project: None,
                 },
@@ -2224,7 +2230,8 @@ nodes:
                 LivePtyHarness::spawn(&sock, &proj, 140, 40, &["decide", run_c.as_str()], &[]);
             pty.wait_for("the failure decision with rebind withheld", |scr| {
                 let txt = scr.contents();
-                txt.contains("draft failed: the provider account's quota is exhausted")
+                txt.contains("Claude Code ran out of quota")
+                    && txt.contains("The draft step was using")
                     && txt.contains("1. retry")
                     && txt.contains("2. apply the new runner from here [unavailable")
             });
@@ -2245,7 +2252,8 @@ nodes:
             pty.wait_for("the drift read again on focus", |scr| {
                 let txt = scr.contents();
                 txt.contains("Your .yunta/config.yaml changed since this run started:")
-                    && txt.contains("runners.builder  claude / opus -> codex / gpt-5.3-codex")
+                    && txt
+                        .contains("runners.builder  Latest Opus on Claude Code -> GPT 5.4 on Codex")
                     && txt.contains("1. retry as it was")
                     && !txt.contains("[unavailable")
             });
@@ -2267,8 +2275,9 @@ nodes:
             });
             pty.send(b"\r");
             pty.wait_for("the run screen says what rebind applied", |scr| {
-                scr.contents()
-                    .contains("applied runners.builder  claude / opus -> codex / gpt-5.3-codex")
+                scr.contents().contains(
+                    "applied runners.builder  Latest Opus on Claude Code -> GPT 5.4 on Codex",
+                )
             });
             pty.wait_for("the run finishes on the new runner", |_| {
                 engine_c.get_run(&run_c).unwrap().status == RunStatus::Finished
@@ -2292,14 +2301,15 @@ nodes:
             .unwrap()
             .iter()
             .find_map(|e| match &e.body {
-                EventBody::RunnerRebound { runner, config } => {
-                    Some((runner.as_str().to_string(), config.label(), e.actor.clone()))
+                EventBody::RunnerRebound { runner, config, .. } => {
+                    Some((runner.clone(), config.clone(), e.actor.clone()))
                 }
                 _ => None,
             })
             .expect("the log records the rebound runner");
-        assert_eq!(rebound_by.0, "builder");
-        assert_eq!(rebound_by.1, "codex / gpt-5.3-codex");
+        assert_eq!(rebound_by.0.as_str(), "builder");
+        assert_eq!(rebound_by.1.provider.as_str(), "codex");
+        assert_eq!(rebound_by.1.model.as_deref(), Some("gpt-5.4"));
         assert_eq!(rebound_by.2.kind, ActorKind::Person);
         daemon.stop().await;
     }

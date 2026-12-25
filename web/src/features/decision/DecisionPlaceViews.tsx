@@ -186,21 +186,21 @@ export function OverviewPlace({
         </section>
       )}
 
-      <section className="space-y-2">
-        <h2 className="text-title2 text-ink-primary">
-          {decision.kind === "failure" ? "Recovery question" : "The change"}
-        </h2>
-        <p className="text-body text-ink-body whitespace-pre-wrap">
-          {plan?.description || plan?.summary || decision.question}
-        </p>
-        {decision.config_drift ? <ConfigDriftBlock drift={decision.config_drift} /> : null}
-        {plan?.design ? (
-          <div className="rounded-md border border-border-subtle bg-surface-base p-4">
-            <h3 className="text-label font-medium text-ink-muted">How it works</h3>
-            <p className="mt-1.5 text-body text-ink-body whitespace-pre-wrap">{plan.design}</p>
-          </div>
-        ) : null}
-      </section>
+      {decision.kind === "failure" ? null : (
+        <section className="space-y-2">
+          <h2 className="text-title2 text-ink-primary">The change</h2>
+          <p className="text-body text-ink-body whitespace-pre-wrap">
+            {plan?.description || plan?.summary || decision.question}
+          </p>
+          {plan?.design ? (
+            <div className="rounded-md border border-border-subtle bg-surface-base p-4">
+              <h3 className="text-label font-medium text-ink-muted">How it works</h3>
+              <p className="mt-1.5 text-body text-ink-body whitespace-pre-wrap">{plan.design}</p>
+            </div>
+          ) : null}
+        </section>
+      )}
+      {decision.config_drift ? <ConfigDriftBlock drift={decision.config_drift} /> : null}
 
       {openMajor.length > 0 || unprovenTasks.length > 0 || (plan?.choices?.length ?? 0) > 0 ? (
         <section className="rounded-md border border-tone-warning-border bg-surface-base p-4 space-y-2.5">

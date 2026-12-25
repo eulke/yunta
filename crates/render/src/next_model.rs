@@ -1,0 +1,495 @@
+//! The model a stopped run goes on with: what the screen of a run, or of a decision about a
+//! failed session, holds while a person picks one. No I/O, no clock and no painting.
+//!
+//! It is the way out of a run that cannot go on with the model it has. The run keeps what is
+//! done, and the pick reaches every session its runner has yet to open. The screen says so with
+//! `From this step on, in this run.` Only a reviewer that must differ from others of its runner
+//! is picked for alone.
+//!
+//! A screen makes one [`NextModel`] when a run or a decision says `stopped_on`, and calls it in
+//! this order:
+//!
+//! 1. [`NextModel::shown`] when the way on comes on screen, and sends the `provider.models` it
+//!    gives. The answers go to [`NextModel::models_listed`] and [`NextModel::models_unlisted`],
+//!    and what `provider.status` said, when the screen has it, to [`NextModel::providers_read`].
+//!    [`NextModel::goes_on_with`] is the model to show on the control that opens the picker.
+//! 2. [`NextModel::open`] when the person opens the picker, [`NextModel::view`] to paint it,
+//!    [`NextModel::act`] for each thing they do and [`NextModel::close`] when they are done.
+//! 3. [`NextModel::pick`] is what `run.resume` or a `retry` of `decision.resolve` carries.
+//!
+//! It starts on a model that can run, so a person whose account ran out goes on with one press:
+//! the one that stopped while nothing says it cannot, else the first one a provider offers that
+//! no provider refused in this run.
+//! `yunta_testkit::model_picker` is the script every screen runs.
+
+use std::collections::BTreeMap;
+
+use yunta_domain::config::{provider_name, KnownCli};
+use yunta_domain::event::StopReason;
+use yunta_domain::id::{ProviderId, Timestamp};
+use yunta_domain::model::ModelPick;
+use yunta_protocol::methods::ModelRefresh;
+use yunta_protocol::views::{ProviderModelsView, ProviderStatusView, RunView, StoppedSessionView};
+
+use crate::model_picker::{
+    words_of_stops, ModelChoice, ModelLists, ModelRef, ModelsView, Offer, OpenPicker,
+    OtherReviewer, PickerAction, Provider, Starts, Taken,
+};
+
+/// How far the pick reaches.
+const FROM_HERE_ON: &str = "From this step on, in this run.";
+/// The same, when the pick is for one of the reviewers its runner gives the step.
+const FOR_THIS_REVIEWER: &str = "For this reviewer, in this run.";
+/// The tag of the model the session stopped with.
+const WAS_IN_USE: &str = "Was in use";
+const PICK_ONE: &str = "Pick a model to go on with.";
+
+/// What the button says that goes on from a stopped run with the model it had: `Retry` where its
+/// step failed or its provider reached a limit, and `Resume` where the stop cut the work.
+#[must_use]
+pub fn same_model_button(run: &RunView) -> &'static str {
+    let step = run.stopped_on.as_ref().map(|stopped| &stopped.step);
+    let mut nodes = run.route.nodes.iter();
+    let visit = nodes.find(|node| Some(&node.path) == step);
+    let visit = visit.map(|node| node.visits);
+    let failed = run.failures.iter().any(|failure| {
+        Some(&failure.node) == step && visit.is_none_or(|visit| visit == failure.visit)
+    });
+    let limited = matches!(run.stop_reason, Some(StopReason::ProviderLimit { .. }));
+    if failed || limited {
+        "Retry"
+    } else {
+        "Resume"
+    }
+}
+
+/// The model picker of one stopped session.
+#[derive(Debug, Clone)]
+pub struct NextModel {
+    stopped: StoppedSessionView,
+    lists: ModelLists,
+    /// Why no session starts on a provider, in a few words.
+    stops: BTreeMap<ProviderId, String>,
+    /// The model the person settled on.
+    picked: Option<ModelChoice>,
+    /// While the picker is open.
+    picker: Option<OpenPicker>,
+}
+
+impl NextModel {
+    #[must_use]
+    pub fn new(stopped: StoppedSessionView) -> Self {
+        Self {
+            stopped,
+            lists: ModelLists::default(),
+            stops: BTreeMap::new(),
+            picked: None,
+            picker: None,
+        }
+    }
+
+    /// The session it is about, to tell whether the run has stopped on another since.
+    #[must_use]
+    pub const fn stopped_on(&self) -> &StoppedSessionView {
+        &self.stopped
+    }
+
+    /// The way on comes on screen, which has to know who ran out of quota to say a model that can
+    /// run. Gives the `provider.models` to send.
+    #[must_use]
+    pub fn shown(&mut self) -> Option<ModelRefresh> {
+        self.lists.opened()
+    }
+
+    /// Opens the picker. Gives the `provider.models` to send.
+    #[must_use]
+    pub fn open(&mut self) -> Option<ModelRefresh> {
+        // The effort of a proposal is its model's, which nobody asked for.
+        let settled = self.picked.as_ref().and_then(|own| own.effort.clone());
+        self.picker = Some(OpenPicker::at(settled.or_else(|| self.effort_in_use())));
+        self.lists.opened()
+    }
+
+    /// Takes a step inside the picker, which does nothing while it is closed. Gives the
+    /// `provider.models` to send.
+    #[must_use]
+    pub fn act(&mut self, action: PickerAction) -> Option<ModelRefresh> {
+        match action {
+            PickerAction::Search(text) => self.picker.as_mut()?.search(text),
+            PickerAction::FoldOlder(provider) => self.picker.as_mut()?.fold_older(&provider),
+            PickerAction::LookForNew => {
+                self.picker.as_ref()?;
+                return self.lists.look_for_new();
+            }
+            action => {
+                // Where a step lands does not depend on how long ago a list came.
+                let taken = self
+                    .picker
+                    .as_ref()?
+                    .taken(action, &self.offer(Timestamp(0)))?;
+                self.take(&taken);
+            }
+        }
+        None
+    }
+
+    /// Closes the picker, which settles on the model it shows.
+    pub fn close(&mut self) {
+        if self.picker.take().is_some() {
+            self.picked = self.goes_on_with();
+        }
+    }
+
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        self.picker.is_some()
+    }
+
+    /// The lists that answer the `provider.models` sent with `refresh`. Gives the next one to
+    /// send.
+    #[must_use]
+    pub fn models_listed(
+        &mut self,
+        refresh: ModelRefresh,
+        lists: Vec<ProviderModelsView>,
+    ) -> Option<ModelRefresh> {
+        self.lists.listed(refresh, lists)
+    }
+
+    /// The `provider.models` sent with `refresh` got an error. The picker keeps what it has.
+    pub fn models_unlisted(&mut self, refresh: ModelRefresh) {
+        self.lists.unanswered(refresh);
+    }
+
+    /// What `provider.status` says of the providers of this machine.
+    pub fn providers_read(&mut self, providers: &[ProviderStatusView]) {
+        self.stops = words_of_stops(providers);
+    }
+
+    /// The model the run goes on with: the one the person settled on, or the one it starts on.
+    /// `None` when nothing says any that can run.
+    #[must_use]
+    pub fn goes_on_with(&self) -> Option<ModelChoice> {
+        self.picked.clone().or_else(|| self.first_that_can_run())
+    }
+
+    /// Whether the person settled on a model. Until then [`Self::goes_on_with`] is a proposal,
+    /// and moves when the lists arrive.
+    #[must_use]
+    pub const fn is_settled(&self) -> bool {
+        self.picked.is_some()
+    }
+
+    /// Whether the run goes on with the model and the effort it stopped with, for which
+    /// [`same_model_button`] has the word.
+    #[must_use]
+    pub fn keeps_its_model(&self) -> bool {
+        let was = self.stopped.model.as_ref().map(ModelChoice::from);
+        let same = |choice: &ModelChoice| {
+            let was = was.as_ref();
+            was.is_some_and(|was| (&was.model, &was.effort) == (&choice.model, &choice.effort))
+        };
+        self.goes_on_with().is_none_or(|choice| same(&choice))
+    }
+
+    /// What the request to go on carries. `None` when no version is known to ask for: the run
+    /// then goes on with what it has.
+    #[must_use]
+    pub fn pick(&self) -> Option<ModelPick> {
+        let choice = self.goes_on_with()?;
+        // A role is told from the others of its step, and a runner from here on is every step's.
+        let step = self
+            .stopped
+            .role
+            .as_ref()
+            .map(|_| self.stopped.step.clone());
+        let runner = self.stopped.role.as_ref().unwrap_or(&self.stopped.runner);
+        Some(ModelPick {
+            step,
+            runner: Some(runner.clone()),
+            provider: Some(choice.model.provider),
+            model: choice.model.id?,
+            effort: choice.effort,
+        })
+    }
+
+    /// The name of the provider of `choice`, to say apart from the model.
+    #[must_use]
+    pub fn provider_name(&self, choice: &ModelChoice) -> String {
+        self.nothing_picked(Timestamp(0)).provider_name(choice)
+    }
+
+    /// The picker, or `None` while it is closed.
+    #[must_use]
+    pub fn view(&self, now: Timestamp) -> Option<ModelsView> {
+        let picker = self.picker.as_ref()?;
+        let offer = self.offer(now);
+        let sections = picker.sections(&offer);
+        let reach = match self.stopped.role {
+            Some(_) => FOR_THIS_REVIEWER,
+            None => FROM_HERE_ON,
+        };
+        Some(ModelsView {
+            search: picker.searched().to_owned(),
+            no_match: picker.no_match(&sections),
+            sections,
+            dock: picker.dock(&offer, PICK_ONE),
+            footer: self.lists.footer(reach, now),
+        })
+    }
+
+    fn take(&mut self, taken: &Taken) {
+        let in_force = self.goes_on_with();
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        picker.note = None;
+        match taken {
+            Taken::Effort(level) => {
+                let levels = |choice: &ModelChoice| self.lists.levels(&choice.model);
+                let Some(choice) = in_force.filter(|choice| {
+                    levels(choice).is_some_and(|levels| levels.all.contains(level))
+                }) else {
+                    return;
+                };
+                picker.wanted = Some(level.clone());
+                self.picked = Some(ModelChoice {
+                    effort: Some(level.clone()),
+                    ..choice
+                });
+            }
+            Taken::Model(model) => {
+                let was = self.stopped.model.as_ref().map(ModelChoice::from);
+                let was = was.filter(|was| was.model == *model);
+                let came_back = in_force.as_ref().is_none_or(|now| now.model != *model);
+                if let Some(was) = was.filter(|_| came_back) {
+                    picker.wanted.clone_from(&was.effort);
+                    self.picked = Some(was);
+                    return;
+                }
+                if let Some(fit) = self.lists.fit(model, picker.wanted.as_deref()) {
+                    picker.note = fit.note;
+                    self.picked = Some(fit.choice);
+                }
+            }
+        }
+    }
+
+    fn effort_in_use(&self) -> Option<String> {
+        self.stopped.model.as_ref()?.effort.clone()
+    }
+
+    /// The model it stopped with while it can run, else the first model a provider offers that
+    /// can, at the effort that was in use.
+    fn first_that_can_run(&self) -> Option<ModelChoice> {
+        let offer = self.nothing_picked(Timestamp(0));
+        let runs = |provider: &ProviderId| {
+            let ran_out = |list: &ProviderModelsView| list.out_of_quota_at.is_some();
+            !self.stops.contains_key(provider) && !self.lists.of(provider).is_some_and(ran_out)
+        };
+        let was = self.stopped.model.as_ref().map(ModelChoice::from);
+        let refused = self.stopped.refused.iter().map(ModelChoice::from);
+        let refused: Vec<ModelRef> = refused.map(|choice| choice.model).collect();
+        let can = |choice: &ModelChoice| {
+            runs(&choice.model.provider)
+                && !refused.contains(&choice.model)
+                && offer.forbids(&choice.model, choice.cli).is_none()
+        };
+        let another = || {
+            let providers = self.lists.providers().iter().map(|list| &list.provider);
+            let models = providers.flat_map(|provider| self.lists.models_to_try(provider));
+            let effort = self.effort_in_use();
+            let fitted = models.filter_map(|model| self.lists.fit(&model, effort.as_deref()));
+            fitted.map(|fit| fit.choice).find(can)
+        };
+        was.filter(can).or_else(another)
+    }
+
+    /// What the model is picked among.
+    fn offer(&self, now: Timestamp) -> Offer<'_> {
+        Offer {
+            picked: self.goes_on_with(),
+            ..self.nothing_picked(now)
+        }
+    }
+
+    fn nothing_picked(&self, now: Timestamp) -> Offer<'_> {
+        let known = |id: &ProviderId, cli: Option<KnownCli>| Provider {
+            id: id.clone(),
+            name: provider_name(id, cli),
+            cli,
+            starts: match self.stops.get(id) {
+                Some(why) => Starts::No(why.clone()),
+                None => Starts::Yes,
+            },
+            out_of_quota_at: None,
+        };
+        let was = self.stopped.model.as_ref();
+        let cli_of = |id: &ProviderId| {
+            let ran = was.filter(|was| was.provider == *id);
+            ran.map_or_else(|| KnownCli::lookup(id.as_str()), |ran| ran.cli)
+        };
+        let mut ids = vec![&self.stopped.provider];
+        ids.extend(self.stops.keys().filter(|id| **id != self.stopped.provider));
+        let others = self.stopped.distinct.iter().flat_map(|distinct| {
+            distinct.others.iter().map(|other| OtherReviewer {
+                role: None,
+                model: ModelChoice::from(other),
+                must_differ_in: distinct.by,
+            })
+        });
+        Offer {
+            lists: &self.lists,
+            providers: ids.into_iter().map(|id| known(id, cli_of(id))).collect(),
+            others: others.collect(),
+            picked: None,
+            tagged: was.map(|was| (ModelChoice::from(was), WAS_IN_USE)),
+            now,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use yunta_domain::event::FailureKind;
+    use yunta_domain::model::ExactModel;
+    use yunta_protocol::views::{LaunchIssueView, NodeFailureView};
+
+    use super::*;
+
+    fn stopped() -> NextModel {
+        NextModel::new(StoppedSessionView {
+            step: "sort".parse().expect("a step"),
+            runner: "triage".parse().expect("a runner"),
+            role: None,
+            provider: "claude".parse().expect("a provider"),
+            model: Some(ExactModel {
+                provider: "claude".parse().expect("a provider"),
+                cli: Some(KnownCli::Claude),
+                id: "claude-haiku-5-5".into(),
+                name: "Haiku 5.5".into(),
+                effort: Some("low".into()),
+            }),
+            refused: Vec::new(),
+            distinct: None,
+        })
+    }
+
+    fn status(id: &str, code: Option<&str>) -> ProviderStatusView {
+        let issue = code.map(|code| LaunchIssueView {
+            code: code.into(),
+            message: "nothing starts".into(),
+            fix: "fix it".into(),
+        });
+        ProviderStatusView {
+            id: id.into(),
+            binary: id.into(),
+            available: issue.is_none(),
+            hosts: Vec::new(),
+            loopback_ipc: false,
+            runner_models: BTreeMap::new(),
+            gateway: None,
+            issues: issue.into_iter().collect(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_step_is_tried_again_and_one_that_was_cut_goes_on() {
+        let script = yunta_testkit::new_run::NewRunScript::load().expect("the script parses");
+        let mut run = script.recent_runs.into_iter().next().expect("a run");
+        let node = serde_json::json!({
+            "path": "sort", "kind": "agent", "in_walk": true, "status": "running", "visits": 2,
+        });
+        run.route.nodes = vec![serde_json::from_value(node).expect("a step")];
+        run.stopped_on = Some(stopped().stopped);
+        run.stop_reason = Some(StopReason::Person);
+        let failed = |visit: u32| NodeFailureView {
+            node: "sort".parse().expect("a step"),
+            visit,
+            at: Timestamp::example(),
+            kind: FailureKind::Session,
+            exit_code: None,
+            retry_at: None,
+        };
+        run.failures = vec![failed(1)];
+        assert_eq!(
+            same_model_button(&run),
+            "Resume",
+            "its second try was going on"
+        );
+        run.failures.push(failed(2));
+        assert_eq!(same_model_button(&run), "Retry");
+        run.failures.clear();
+        run.stop_reason = Some(StopReason::ProviderLimit {
+            come_back_at: Timestamp::example(),
+        });
+        assert_eq!(same_model_button(&run), "Retry");
+    }
+
+    #[test]
+    fn another_model_or_another_effort_is_not_what_it_had() {
+        let mut model = stopped();
+        assert!(model.keeps_its_model());
+        let other = StoppedSessionView {
+            model: None,
+            ..model.stopped.clone()
+        };
+        assert!(NextModel::new(other).keeps_its_model(), "nobody says which");
+        let had = model.goes_on_with().expect("the model it had");
+        model.picked = Some(ModelChoice {
+            effort: Some("high".into()),
+            ..had.clone()
+        });
+        assert!(!model.keeps_its_model());
+        model.picked = Some(ModelChoice {
+            model: ModelRef {
+                id: Some("claude-opus-5-6".into()),
+                ..had.model.clone()
+            },
+            ..had.clone()
+        });
+        assert!(!model.keeps_its_model());
+        model.picked = Some(had);
+        assert!(model.keeps_its_model());
+    }
+
+    #[test]
+    fn a_closed_picker_takes_nothing() {
+        let mut model = stopped();
+        assert_eq!(model.act(PickerAction::LookForNew), None);
+        assert_eq!(model.act(PickerAction::PickNext), None);
+        model.close();
+        assert!(!model.is_settled(), "closing it settles only what was open");
+        assert_eq!(model.view(Timestamp::example()), None);
+    }
+
+    #[test]
+    fn closing_settles_on_the_model_on_screen() {
+        let mut model = stopped();
+        let _ = model.open();
+        model.close();
+        assert!(model.is_settled());
+        model.providers_read(&[status("claude", Some("provider_login_missing"))]);
+        let goes_on = model.goes_on_with().map(|choice| choice.to_string());
+        assert_eq!(goes_on.as_deref(), Some("Haiku 5.5 · Low"));
+    }
+
+    #[test]
+    fn a_provider_that_starts_again_is_no_longer_passed_over() {
+        let mut model = stopped();
+        model.providers_read(&[status("claude", Some("provider_login_missing"))]);
+        assert_eq!(model.goes_on_with(), None);
+        model.providers_read(&[status("claude", None)]);
+        assert!(model.goes_on_with().is_some());
+    }
+
+    #[test]
+    fn a_question_with_no_answer_is_asked_again() {
+        let mut model = stopped();
+        assert_eq!(model.shown(), Some(ModelRefresh::Never));
+        assert_eq!(model.open(), None, "it is on its way");
+        model.models_unlisted(ModelRefresh::Never);
+        assert_eq!(model.open(), Some(ModelRefresh::Never));
+    }
+}
