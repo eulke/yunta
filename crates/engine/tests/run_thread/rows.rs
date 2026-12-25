@@ -71,7 +71,7 @@ const NODES: &[(&str, &str)] = &[
     ask: always
     message: Build it like this?
     shows: [nodes.plan.tasks, findings]
-    options: [{ id: go, label: Build it }, { id: adjust, label: Ask for changes, to: plan }]
+    options: [{ id: go, label: Build it }, { id: adjust, label: Ask for changes, to: plan, max: 1 }]
 ",
     ),
     (
@@ -82,7 +82,7 @@ const NODES: &[(&str, &str)] = &[
     message: Which text goes in the guide?
     expires: 1h
     on_expiry: short
-    options: [{ id: short, label: Short }, { id: full, label: Full }]
+    options: [{ id: short, label: use the short text }, { id: full, label: Full }]
 ",
     ),
     (
@@ -101,6 +101,17 @@ const NODES: &[(&str, &str)] = &[
         "send",
         "  change: { kind: command, permissions: edit, scope: tree, script: \"echo 'Up to 30 seconds.' >> docs/webhooks.md\" }
   pr: { kind: pull_request, after: [change], title: Name the longest wait }
+",
+    ),
+    (
+        "send-and-tell",
+        "  change: { kind: command, permissions: edit, scope: tree, script: \"echo 'Up to 30 seconds.' >> docs/webhooks.md\" }
+  pr: { kind: pull_request, after: [change], title: Name the longest wait }
+  tell:
+    kind: gate
+    after: [pr]
+    message: Tell the customers?
+    options: [{ id: tell, label: Tell them }, { id: keep, label: Keep it quiet }]
 ",
     ),
     (
@@ -533,7 +544,7 @@ async fn a_failed_check_opens_a_question_and_says_what_failed() {
         told[told.len() - 2..],
         [
             "tests failed, try 1: 6 passed, 1 failed; tests",
-            "tests failed. How should the run go on? | Retry runs the same step again on the same commit. | open",
+            "tests failed. How should the run go on? | Retry runs the checks again on the same commit. | open",
         ]
     );
     assert_eq!(failed.moment, "tests failed");
@@ -545,6 +556,7 @@ async fn a_failed_check_opens_a_question_and_says_what_failed() {
     };
     let read_alone = at.engine.get_decision(&run, decision).unwrap();
     assert_eq!(read_alone.question, *question);
+    assert!(read_alone.about_the_checks);
     let output = failed
         .entries
         .iter()
@@ -563,7 +575,7 @@ async fn a_failed_check_opens_a_question_and_says_what_failed() {
     assert_eq!(
         passed[from..from + 2],
         [
-            "tests failed. How should the run go on? | Retry runs the same step again on the same commit. | Retry the checks, you chose it",
+            "tests failed. How should the run go on? |  | Retry the checks, you chose it",
             "tests passed, try 2: 7 passed, 0 failed",
         ]
     );
@@ -627,7 +639,9 @@ async fn a_step_that_fails_again_and_again_counts_its_tries_until_it_reaches_its
     let failed = |visit: u32, state: &str| {
         [
             format!("report failed: exit 3 · attempt {visit}"),
-            format!("report failed. How should the run go on? | Exit 3 · attempt {visit}. Retry runs the same step again on the same commit. | {state}"),
+            format!(
+                "report failed. How should the run go on? | Exit 3 · attempt {visit}. | {state}"
+            ),
         ]
     };
     let expected = [
@@ -755,15 +769,17 @@ async fn an_answer_nobody_gave_says_where_it_came_from() {
     );
 
     let run = at.runs("expires", Some(SMALL_REQUEST)).await;
+    let waits = at.thread(&run);
     assert_eq!(
-        lines(&at.thread(&run))[1],
-        "Which text goes in the guide? |  | open, then Short"
+        lines(&waits)[1],
+        "Which text goes in the guide? |  | open, then Use the short text"
     );
+    assert_eq!(waits.outlook.text, "Answers itself with Use the short text");
     at.hands.pass(2 * 60 * 60);
     at.engine.tick_expired_decisions().await.unwrap();
     assert_eq!(
         lines(&at.thread(&run))[1],
-        "Which text goes in the guide? |  | Short, nobody answered in time"
+        "Which text goes in the guide? |  | Use the short text, nobody answered in time"
     );
 
     let run = at.runs("ship", Some(SMALL_REQUEST)).await;
@@ -923,6 +939,7 @@ async fn a_run_that_stops_and_goes_on_says_who_did_it() {
             "neutral: You stopped the run"
         ]
     );
+    assert_eq!(at.view(&run).route.nodes[0].status, "stopped");
     assert_eq!(
         takes(&stopped),
         ["Start over: What should change? (From a fresh base)"]
@@ -975,6 +992,23 @@ async fn a_plan_follows_a_note_its_agent_answers_after_handing_it_in() {
     assert!(
         gate.contains("Round 2. One task changed with your note."),
         "{told:#?}"
+    );
+}
+
+#[tokio::test]
+async fn the_box_asks_for_changes_only_while_an_answer_takes_them() {
+    let mut at = project();
+    let run = at.runs("weigh", Some(SMALL_REQUEST)).await;
+    assert_eq!(
+        takes(&at.thread(&run)),
+        ["Answer go: What should change in the plan?"]
+    );
+    at.answers(&run, "adjust").await;
+    at.settles().await;
+    assert_eq!(
+        takes(&at.thread(&run)),
+        ["Answer go: Add a note to your answer…"],
+        "the plan went back as often as it may"
     );
 }
 
@@ -1268,6 +1302,23 @@ async fn the_pull_request_of_a_run_that_ended_goes_on_in_its_thread() {
             )]
         );
     }
+}
+
+#[tokio::test]
+async fn a_run_closed_with_its_pull_request_open_says_so() {
+    let mut at = project();
+    let run = at.runs("send-and-tell", Some(SMALL_REQUEST)).await;
+    let number = at.view(&run).pull_request.unwrap().number;
+    at.engine.close_run(&run, ana()).await.unwrap();
+    let closed = at.thread(&run);
+    assert_eq!(
+        lines(&closed).last().unwrap(),
+        &format!("Closed, 0 answers of the reader, pull request #{number} open")
+    );
+    assert_eq!(
+        closed.outlook.text,
+        format!("Pull request #{number} is open")
+    );
 }
 
 #[tokio::test]

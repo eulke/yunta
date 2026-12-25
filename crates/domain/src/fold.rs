@@ -27,11 +27,15 @@ pub struct DeliveryEvidence {
     pub includes_enclosing_invariants: bool,
 }
 
-/// The invariants that the last judgment of the run's delivery found red, on the commit it judged.
+/// What the last judgment of the run's delivery found red, on the commit it judged.
 /// Not [`DeliveryEvidence`], which a judgment leaves only when all of it passed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedChecks {
     pub commit: String,
+    /// The step the delivery was judged for, or [`NodePath::delivery`] at the end of the run. The
+    /// question about the checks is asked there.
+    pub at: NodePath,
+    /// Empty when what failed is a proof of the plan or a guard, which are no steps.
     pub invariants: BTreeSet<NodeId>,
 }
 
@@ -52,6 +56,8 @@ pub struct NodeVisitState {
     pub last_finished_seq: Option<u64>,
     pub last_finished_visit: Option<u32>,
     pub last_failed: Option<Failure>,
+    /// Whether a person stopped the run over what failed here, and it has not resumed.
+    pub stopped: bool,
     #[serde(default)]
     pub consecutive_failures: u32,
     pub owed_by_route: bool,
@@ -271,6 +277,18 @@ impl RunState {
             frame.delivery_judgments.clear();
         }
     }
+
+    /// Whether a decision is about the red checks and not about the step it is asked at, which
+    /// has not started.
+    #[must_use]
+    pub fn asks_about_the_checks(&self, open: &OpenDecision) -> bool {
+        let red = self.red_checks.as_ref();
+        let visit = self.nodes.get(&open.node);
+        open.kind == DecisionKind::Failure
+            && red.is_some_and(|red| red.at == open.node)
+            && !visit.is_some_and(|visit| visit.last_failed.is_some())
+    }
+
     /// Whether any commit has advanced `head_commit` beyond `base_sha`.
     pub fn has_changes(&self) -> bool {
         !self.head_commit.is_empty() && self.head_commit != self.base_sha
@@ -441,8 +459,13 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             // A restart owns no previous processes. Outstanding charges and
             // parked questions have their own lifetimes across the restart.
             state.active_sessions.clear();
+            let mut asked = state.open_decisions.values();
+            if !asked.any(|open| state.asks_about_the_checks(open)) {
+                state.red_checks = None;
+            }
             for (path, ns) in &mut state.nodes {
                 ns.in_flight = state.active_calls.contains_key(path);
+                ns.stopped = false;
             }
             state.status = if state.open_decisions.is_empty() {
                 RunStatus::Running
@@ -709,6 +732,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                 let invariant = |name: &&str| NodeId::parse(name.strip_prefix("invariant:")?).ok();
                 state.red_checks = (!red.is_empty()).then(|| RedChecks {
                     commit: commit.clone(),
+                    at: NodePath::parse(delivery_point).unwrap_or_else(|_| NodePath::delivery()),
                     invariants: red.iter().filter_map(invariant).collect(),
                 });
             }
@@ -844,6 +868,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             decision, option, ..
         } => {
             if let Some(closed) = state.open_decisions.remove(decision) {
+                let about_the_checks = state.asks_about_the_checks(&closed);
                 state.deadlines.remove(&closed.opened_at_seq);
                 let had_parked = closed.parked_session.is_some();
                 if let Some(sess) = closed.parked_session {
@@ -912,11 +937,15 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                         }
                     }
                     DecisionKind::Failure => {
-                        state.red_checks = None;
+                        let stopped = option.as_str() == "stop";
+                        if about_the_checks && !stopped {
+                            state.red_checks = None;
+                        }
                         let is_active_call = state.active_calls.contains_key(&closed.node);
                         let node_state = state.nodes.entry(closed.node.clone()).or_default();
                         node_state.in_flight = is_active_call;
                         node_state.last_failed = None;
+                        node_state.stopped = stopped;
                         node_state.consecutive_failures = 0;
                         // `rebind` swaps the runner's definition, then continues as `retry`.
                         if !is_active_call

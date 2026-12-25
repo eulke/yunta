@@ -5751,17 +5751,26 @@ mod tests {
         }
     }
 
-    /// A store written when a run's snapshot keyed grants by cap name (projection version 1)
-    /// rebuilds its snapshots when it opens, so a run loads from its snapshot again instead of
-    /// replaying its whole log on every read.
+    /// A store of an earlier release rebuilds its snapshots when it opens, so a run loads from its
+    /// snapshot again instead of replaying its whole log on every read.
     #[test]
-    fn a_store_whose_snapshots_keyed_grants_by_cap_rebuilds_them_when_it_opens() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("grants.db");
-        let run = RunId::from_parts(1_760_000_000_001, 9);
-        {
+    fn a_store_of_an_earlier_release_rebuilds_its_snapshots_when_it_opens() {
+        /// What the release that wrote a projection version kept in another way.
+        type WroteIt = fn(&mut serde_json::Value);
+        let earlier: [(u32, WroteIt); 2] = [
+            (1, |state| {
+                state["grants"] = serde_json::json!({ "session_tokens": 5 });
+            }),
+            (2, |state| {
+                let step = state["nodes"]["check"].as_object_mut().unwrap();
+                step.remove("stopped").unwrap();
+            }),
+        ];
+        for (version, wrote_it) in earlier {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("earlier.db");
+            let run = RunId::from_parts(1_760_000_000_001, 9);
             let store = SqliteStore::open(&db_path).unwrap();
-            let at = Timestamp::from_millis(1_760_000_000_000);
             for (seq, body) in [
                 EventBody::RunCreated {
                     target: None,
@@ -5788,6 +5797,14 @@ mod tests {
                     amount: 5,
                     node: None,
                 },
+                EventBody::NodeStarted {
+                    node: NodePath::parse("check").unwrap(),
+                    visit: 1,
+                    base_commit: "abc".to_string(),
+                    reads: Vec::new(),
+                    owed_by_route: None,
+                    run_changed_digest: None,
+                },
             ]
             .into_iter()
             .enumerate()
@@ -5796,42 +5813,36 @@ mod tests {
                     .append(&Event {
                         run: run.clone(),
                         seq: Seq::new(u64::try_from(seq).unwrap() + 1).unwrap(),
-                        at,
+                        at: Timestamp::from_millis(1_760_000_000_000),
                         actor: Actor::engine(),
                         body,
                     })
                     .unwrap();
             }
-            let state = store
-                .events_for_run(&run)
-                .unwrap()
-                .iter()
-                .fold(RunState::default(), fold);
-            let mut old = serde_json::to_value(&state).unwrap();
-            old["grants"] = serde_json::json!({ "session_tokens": 5 });
+            let log = store.events_for_run(&run).unwrap();
+            let state = log.iter().fold(RunState::default(), fold);
+            drop(store);
+
+            let mut kept = serde_json::to_value(&state).unwrap();
+            wrote_it(&mut kept);
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute(
                 "INSERT INTO run_snapshots (run_id, seq, state_json, snapshot_version)
-                 VALUES (?1, 2, ?2, 1)
+                 VALUES (?1, 3, ?2, ?3)
                  ON CONFLICT(run_id) DO UPDATE SET
                    seq = excluded.seq,
                    state_json = excluded.state_json,
                    snapshot_version = excluded.snapshot_version",
-                params![run.as_str(), old.to_string()],
+                params![run.as_str(), kept.to_string(), version],
             )
             .unwrap();
-            write_projection_version(&conn, 1).unwrap();
-        }
+            write_projection_version(&conn, version).unwrap();
+            drop(conn);
 
-        let reopened = SqliteStore::open(&db_path).unwrap();
-        let loaded = reopened
-            .load_run_snapshot(&run)
-            .unwrap()
-            .expect("the snapshot is rebuilt when the store opens");
-        assert_eq!(
-            loaded.granted(yunta_domain::event::CapKind::SessionTokens, None),
-            5
-        );
+            let reopened = SqliteStore::open(&db_path).unwrap();
+            let loaded = reopened.load_run_snapshot(&run).unwrap();
+            assert_eq!(loaded, Some(state), "written at version {version}");
+        }
     }
 
     #[test]

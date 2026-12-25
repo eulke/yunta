@@ -198,6 +198,19 @@
         "state": { "kind": "answered", "answer": "Retry", "by": "you signed", "notes": [] }
       }
     },
+    "failure_of_the_checks": {
+      "id": "decision:failure",
+      "at": 1766570100000,
+      "body": {
+        "kind": "decision",
+        "decision": "01J0000000000000000000FA1R",
+        "decision_kind": "failure",
+        "node": "ship-gate",
+        "question": "tests failed. How should the run go on?",
+        "detail": "Retry runs the checks again on the same commit.",
+        "state": { "kind": "open" }
+      }
+    },
     "scope": {
       "id": "decision:scope",
       "at": 1766570100010,
@@ -869,6 +882,19 @@
         "heading": "Your .yunta/config.yaml changed since this run started:",
         "runners": [{ "runner": "builder", "from": "claude / opus", "to": "antigravity / gemini-4-neon" }]
       }
+    },
+    "failure_of_the_checks": {
+      "id": "01J0000000000000000000FA1R",
+      "run": "01J00000000000000000RETRY1",
+      "kind": "failure",
+      "node": "ship-gate",
+      "open": true,
+      "question": "tests failed. How should the run go on?",
+      "about_the_checks": true,
+      "menu": [
+        { "option": "retry", "offered": true, "recommended": false, "label": "Retry the checks" },
+        { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
+      ]
     },
     "scope": {
       "id": "01J000000000000000000SC0PE",
@@ -1576,6 +1602,35 @@
       "entries": ["request", "planned", "plan_approved", "checks_failed", "failure"],
       "addressees": ["failure"],
       "decisions": ["failure"]
+    },
+    "checks_failed": {
+      "run": {
+        "revision": 30,
+        "status": "waiting",
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          },
+          {
+            "id": "01J0000000000000000000FA1R",
+            "kind": "failure",
+            "node": "ship-gate",
+            "open": true,
+            "note_count": 0,
+            "can_resolve": true
+          }
+        ]
+      },
+      "outlook": { "text": "The change is safe on the run's branch" },
+      "says": "tests failed",
+      "entries": ["request", "planned", "plan_approved", "checks_failed", "failure_of_the_checks"],
+      "addressees": ["failure"],
+      "decisions": ["failure_of_the_checks"]
     },
     "failed_and_drifted": {
       "run": {
@@ -3197,6 +3252,25 @@
       ]
     },
     {
+      "name": "a_retry_of_the_checks_repeats_the_checks",
+      "rule": "The step they come before has not started, so nothing says that it repeats.",
+      "at": "checks_failed",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "box_shows",
+          "details": ["Retry runs the checks again on the same commit."],
+          "buttons": [{ "label": "Retry the checks", "main": true }, { "label": "Stop run" }]
+        },
+        { "step": "press", "button": "Retry the checks" },
+        {
+          "step": "confirmation_shows",
+          "lines": ["Repeats the checks on the same commit. They can fail again."]
+        },
+        { "step": "nothing_sent" }
+      ]
+    },
+    {
       "name": "a_retry_on_a_stopped_run_waits",
       "rule": "The daemon records it, and the box of the stopped run says that nothing starts by itself.",
       "at": "failed",
@@ -3732,7 +3806,9 @@
           "to": "building",
           "granted": "granted node build 15m more of wall time"
         },
-        { "step": "box_shows", "done": ["granted node build 15m more of wall time"] }
+        { "step": "box_shows", "done": ["granted node build 15m more of wall time"] },
+        { "step": "run_moves", "to": "delivered" },
+        { "step": "box_shows", "done": [] }
       ]
     },
     {

@@ -582,6 +582,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         resolved_option: None,
         resolved_text: None,
         operation_inputs: BTreeMap::new(),
+        about_the_checks: false,
         launch_issues: Vec::new(),
         config_drift: None,
     };

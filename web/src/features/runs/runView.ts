@@ -32,6 +32,6 @@ export function stepState(run: RunView, path: string) {
   if (failed && step?.status !== "finished") return "Last attempt failed";
   if (!step?.in_walk && !step?.visits) return "Optional";
   if (!step.visits && (run.status === "finished" || run.status === "closed")) return "Not visited";
-  if (run.status === "stopped" && step.status === "running") return "Stopped";
+  if (step.status === "stopped") return "Stopped";
   return step.status;
 }

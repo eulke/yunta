@@ -1362,10 +1362,12 @@ impl<'a> Teller<'a> {
                     .judged
                     .last()
                     .filter(|judged| of_its_visit.is_none() && judged.point == node.as_str());
-                About::Failure {
-                    what: checks.map_or(step, |judged| words::checks_label(&judged.results)),
-                    cause: of_its_visit.map(|last| last.failure.clone()),
-                    attempt: of_its_visit.map_or(1, |last| last.attempt),
+                match checks {
+                    Some(judged) => About::RedChecks(words::checks_label(&judged.results)),
+                    None => About::Failure {
+                        cause: of_its_visit.map(|last| last.failure.clone()),
+                        attempt: of_its_visit.map_or(1, |last| last.attempt),
+                    },
                 }
             }
         };
@@ -1947,7 +1949,14 @@ impl<'a> Teller<'a> {
                 .chain(plan.into_iter().flat_map(Written::people));
             let id = format!("decision:{}", asked.decision);
             rows.push(Row::new((asked.place, id, asked.at), people, |reads| {
-                asked.entry(&self.state, plan, &notes, takes, self.from, reads)
+                asked.entry(
+                    &self.state,
+                    plan,
+                    &notes,
+                    takes.as_deref(),
+                    self.from,
+                    reads,
+                )
             }));
         }
         rows.extend(self.checks());
@@ -1960,9 +1969,7 @@ impl<'a> Teller<'a> {
             .iter()
             .filter(open)
             .find_map(|asked| match &asked.about {
-                About::Failure {
-                    what, cause: None, ..
-                } => Some(what.clone()),
+                About::RedChecks(checks) => Some(checks.clone()),
                 _ => None,
             });
         let open = self

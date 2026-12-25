@@ -1,17 +1,26 @@
 //! What an answer can point at, and the reading of an answer that points at it.
 //!
-//! The brief hands out a marker beside each fact, `[[r3]]`, and keeps what it stands for. The
+//! The brief hands out a marker beside each fact, `[[kvtrm3]]`, and keeps what it stands for. The
 //! model cites a fact by repeating its marker. Reading its words back turns each marker into the
-//! thing it was handed out for and drops the rest, so nothing an agent wrote and nothing a model
-//! made up becomes a link, and no marker ever reaches a screen.
+//! thing it was handed out for, so nothing a model made up becomes a link and no marker ever
+//! reaches a screen.
 //!
-//! An answer is read whole every time it grows. Whatever at its end could still turn out to be a
-//! marker, or the start of a draft, waits for the words that decide it. Rejected: a reader that
-//! edits the words as they arrive, which shows half a marker when one is cut in two.
+//! What the run wrote stands on the same page, in the same files and in the code the CLI reads,
+//! and any of it may hold a name in brackets. So the markers of a question start with a
+//! [`MarkerKey`] drawn for that question alone: a request or a line of a file can neither hand out
+//! a marker nor pass for one, and `regs[r1]` stays the code it is. Rejected: taking the brackets
+//! out of what the page quotes, because nobody quotes the code to the CLI.
+//!
+//! An answer is read from its start every time it grows. Whatever at its end could still turn out
+//! to be a marker, or the start of a draft, waits for the words that decide it. Rejected: a
+//! reader that edits the words as they arrive, which shows half a marker when one is cut in two.
 
 use serde::{Deserialize, Serialize};
 use yunta_domain::id::TaskId;
+use yunta_protocol::error::ProtocolError;
 use yunta_protocol::side_chat::{ReferenceTarget, RunReference};
+
+use crate::engine::random_bytes;
 
 const DRAFT_OPENS: &str = "<draft>";
 const DRAFT_CLOSES: &str = "</draft>";
@@ -20,29 +29,68 @@ const DRAFT_CLOSES: &str = "</draft>";
 /// one.
 const LONGEST_MARKER: usize = 60;
 
-#[derive(Debug, Clone, Default)]
-pub(super) struct References(Vec<RunReference>);
+/// What ends a sentence or a part of it, and takes no comma before it.
+const STOPS: [char; 7] = ['.', ',', ';', ':', ')', '!', '?'];
+
+/// What the markers of one question start with. Not a secret: it only has to be something nobody
+/// wrote before the question was asked.
+#[derive(Debug, Clone)]
+pub(super) struct MarkerKey(String);
+
+impl MarkerKey {
+    pub(super) fn drawn() -> Result<Self, ProtocolError> {
+        /// 5 letters: one chance in three million that a name in the run starts with them.
+        const LETTERS: usize = 5;
+        /// Without a vowel, so that no word is a key.
+        const CONSONANTS: &str = "bcdfghjklmnpqrstvwxz";
+        let letters = random_bytes::<LETTERS>()?
+            .into_iter()
+            .filter_map(|byte| CONSONANTS.chars().cycle().nth(usize::from(byte)));
+        Ok(Self(letters.collect()))
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct References {
+    key: MarkerKey,
+    handed_out: Vec<RunReference>,
+}
 
 impl References {
+    pub(super) fn new(key: MarkerKey) -> Self {
+        Self {
+            key,
+            handed_out: Vec::new(),
+        }
+    }
+
     /// The same thing always gets the same marker.
     pub(super) fn mark(&mut self, label: impl Into<String>, to: ReferenceTarget) -> String {
         self.marker_of(&to).unwrap_or_else(|| {
-            self.0.push(RunReference {
+            self.handed_out.push(RunReference {
                 label: label.into(),
                 to,
             });
-            marker(self.0.len() - 1)
+            self.marker(self.handed_out.len())
         })
     }
 
     pub(super) fn marker_of(&self, to: &ReferenceTarget) -> Option<String> {
-        let place = self.0.iter().position(|known| known.to == *to)?;
-        Some(marker(place))
+        let place = self.handed_out.iter().position(|known| known.to == *to)?;
+        Some(self.marker(place + 1))
+    }
+
+    fn marker(&self, number: usize) -> String {
+        format!("[[{}{number}]]", self.key.as_str())
     }
 
     fn cited(&self, name: &str) -> Option<&RunReference> {
-        let place: usize = name.strip_prefix('r')?.parse().ok()?;
-        self.0.get(place.checked_sub(1)?)
+        let number: usize = name.strip_prefix(self.key.as_str())?.parse().ok()?;
+        self.handed_out.get(number.checked_sub(1)?)
     }
 }
 
@@ -61,216 +109,300 @@ impl Answer {
         self.text.is_empty() && self.draft.is_none()
     }
 
-    pub(super) fn growing(raw: &str, references: &References) -> Self {
-        Reading::new(raw, references, false).answer()
+    /// What an answer that is not over says, whether more of it comes or it was cut there.
+    pub(super) fn so_far(raw: &str, references: &References) -> Self {
+        Self::read(raw, references, false)
     }
 
+    /// What an answer that ended by itself says.
     pub(super) fn whole(raw: &str, references: &References) -> Self {
-        Reading::new(raw, references, true).answer()
+        Self::read(raw, references, true)
+    }
+
+    fn read(raw: &str, references: &References, over: bool) -> Self {
+        // A terminal obeys control characters, so none of them passes.
+        let raw: String = raw
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            .collect();
+        let (words, draft) = words_and_draft(&raw, over);
+        let (text, cites) = Reading::new(&words, references, over).read();
+        let (draft, _) = Reading::new(&draft, references, over).read();
+        Self {
+            text,
+            cites,
+            draft: (!draft.is_empty()).then_some(draft),
+        }
     }
 }
 
-enum Bracket<'a> {
-    /// Names between brackets, of what was handed out or of nothing.
+/// The words of an answer and its draft, apart from each other and without the tags. Taking them
+/// apart comes before anything is read in them, or a tag inside a marker would hide it. A tag in
+/// code is code.
+fn words_and_draft(raw: &str, over: bool) -> (String, String) {
+    let (mut words, mut draft) = (String::new(), String::new());
+    let mut in_draft = false;
+    let mut in_code = None;
+    let mut rest = raw;
+    while let Some(next) = rest.chars().next() {
+        if next == '<' && in_code.is_none() {
+            if let Some(after) = rest.strip_prefix(DRAFT_OPENS) {
+                if !draft.is_empty() {
+                    draft.push('\n');
+                }
+                (in_draft, rest) = (true, after);
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix(DRAFT_CLOSES) {
+                (in_draft, rest) = (false, after);
+                continue;
+            }
+            if !over && (DRAFT_OPENS.starts_with(rest) || DRAFT_CLOSES.starts_with(rest)) {
+                break;
+            }
+        }
+        let ticks = backticks(rest);
+        if ticks > 0 {
+            in_code = match in_code {
+                None => Some(ticks),
+                Some(open) if open == ticks => None,
+                open => open,
+            };
+        }
+        let (taken, after) = rest.split_at(ticks.max(next.len_utf8()));
+        let part = if in_draft { &mut draft } else { &mut words };
+        part.push_str(taken);
+        rest = after;
+    }
+    (words, draft)
+}
+
+fn backticks(text: &str) -> usize {
+    text.len() - text.trim_start_matches('`').len()
+}
+
+/// What stands at a place of an answer.
+enum Found<'a> {
+    /// The names of a marker. `len` holds the brackets around them too.
     Marker {
         names: Vec<&'a str>,
         len: usize,
     },
-    /// Everything there is could be a marker that is not over.
+    /// Everything from there on could be a marker that is not over.
     Unfinished,
-    Text,
+    Words,
 }
 
+/// Code the reading is in.
+struct Code {
+    /// How many backticks opened it.
+    ticks: usize,
+    /// Where in the text they are.
+    from: usize,
+    /// Whether a marker was taken out of it.
+    marked: bool,
+}
+
+/// The reading of the words of an answer, or of its draft, without their markers.
 struct Reading<'a> {
     rest: &'a str,
     references: &'a References,
-    whole: bool,
+    over: bool,
     text: String,
-    draft: Option<String>,
-    in_draft: bool,
     cites: Vec<RunReference>,
-    /// How many backticks opened the code the reading is in.
-    code: Option<usize>,
+    code: Option<Code>,
 }
 
 impl<'a> Reading<'a> {
-    fn new(raw: &'a str, references: &'a References, whole: bool) -> Self {
+    fn new(part: &'a str, references: &'a References, over: bool) -> Self {
         Self {
-            rest: raw,
+            rest: part,
             references,
-            whole,
+            over,
             text: String::new(),
-            draft: None,
-            in_draft: false,
             cites: Vec::new(),
             code: None,
         }
     }
 
-    fn answer(mut self) -> Answer {
+    fn read(mut self) -> (String, Vec<RunReference>) {
         while let Some(next) = self.rest.chars().next() {
-            let held = match next {
-                '`' => {
-                    self.backticks();
-                    false
+            let waits = match self.found_at(self.rest) {
+                Found::Marker { names, len } => {
+                    self.cites_what_was_handed_out(&names);
+                    self.rest = &self.rest[len..];
+                    if let Some(code) = &mut self.code {
+                        code.marked = true;
+                    }
+                    self.closes_the_gap()
                 }
-                '[' => self.bracket(),
-                '<' if self.code.is_none() => self.tag(),
-                _ => {
-                    self.take(next);
+                Found::Unfinished => true,
+                Found::Words if next == '`' => self.takes_backticks(),
+                Found::Words => {
+                    self.text.push(next);
+                    self.rest = &self.rest[next.len_utf8()..];
                     false
                 }
             };
-            if held {
+            if waits {
                 break;
             }
         }
-        let draft = self.draft.map(|draft| draft.trim().to_string());
-        Answer {
-            text: self.text.trim().to_string(),
-            cites: self.cites,
-            draft: draft.filter(|draft| !draft.is_empty()),
+        if !self.over {
+            self.holds_what_a_marker_would_take();
         }
+        (self.text.trim().to_string(), self.cites)
     }
 
-    fn out(&mut self) -> &mut String {
-        if self.in_draft {
-            self.draft.get_or_insert_default()
-        } else {
-            &mut self.text
-        }
-    }
-
-    /// A terminal obeys control characters, so none of them passes.
-    fn take(&mut self, next: char) {
-        self.rest = &self.rest[next.len_utf8()..];
-        if !next.is_control() || matches!(next, '\n' | '\t') {
-            self.out().push(next);
-        }
-    }
-
-    fn backticks(&mut self) {
-        let ticks = self.rest.len() - self.rest.trim_start_matches('`').len();
-        let (run, rest) = self.rest.split_at(ticks);
-        self.rest = rest;
-        self.out().push_str(run);
-        self.code = match self.code {
-            None => Some(ticks),
-            Some(open) if open == ticks => None,
-            open => open,
-        };
-    }
-
-    /// Returns whether the reading waits for the rest of a tag.
-    fn tag(&mut self) -> bool {
-        for (tag, opens) in [(DRAFT_OPENS, true), (DRAFT_CLOSES, false)] {
-            if let Some(rest) = self.rest.strip_prefix(tag) {
-                self.rest = rest;
-                self.in_draft = opens;
-                return false;
-            }
-            if tag.starts_with(self.rest) && !self.whole {
-                return true;
+    fn cites_what_was_handed_out(&mut self, names: &[&str]) {
+        for cited in names.iter().filter_map(|name| self.references.cited(name)) {
+            if self.cites.iter().all(|known| known.to != cited.to) {
+                self.cites.push(cited.clone());
             }
         }
-        self.take('<');
-        false
-    }
-
-    /// Returns whether the reading waits for the rest of what the `[` starts.
-    fn bracket(&mut self) -> bool {
-        let (names, len) = match self.bracket_at(self.rest) {
-            Bracket::Text => {
-                self.take('[');
-                return false;
-            }
-            // Half a marker at the end of everything is nobody's word.
-            Bracket::Unfinished => return true,
-            Bracket::Marker { names, len } => (names, len),
-        };
-        let cited: Vec<RunReference> = names
-            .iter()
-            .filter_map(|name| self.references.cited(name))
-            .filter(|_| !self.in_draft)
-            .cloned()
-            .collect();
-        for reference in cited {
-            if self.cites.iter().all(|known| known.to != reference.to) {
-                self.cites.push(reference);
-            }
-        }
-        self.rest = &self.rest[len..];
-        self.close_the_gap()
     }
 
     /// Leaves the words around a marker as if it had never been there: one that follows it with
-    /// its comma, the parentheses that held it, the space before it.
-    fn close_the_gap(&mut self) -> bool {
+    /// its comma, the parentheses that held it, the space and the comma that led to it. Returns
+    /// whether that waits for what comes next.
+    fn closes_the_gap(&mut self) -> bool {
         let after = self.rest.trim_start_matches([' ', ',', ';']);
-        if after.is_empty() && !self.whole {
-            return true;
+        match self.found_at(after) {
+            Found::Marker { .. } => {
+                self.rest = after;
+                return false;
+            }
+            Found::Unfinished => return true,
+            Found::Words => {}
         }
-        if after.starts_with('[') && !matches!(self.bracket_at(after), Bracket::Text) {
-            self.rest = after;
-            return false;
-        }
-        let inside_parentheses = self.rest.starts_with(')') && self.out().ends_with('(');
-        if inside_parentheses {
-            self.out().pop();
+        if self.rest.starts_with(')') && self.text.ends_with('(') {
+            self.text.pop();
             self.rest = &self.rest[1..];
         }
-        if self.out().is_empty() || self.out().ends_with('\n') {
+        if self.text.is_empty() || self.text.ends_with('\n') {
             self.rest = self.rest.trim_start_matches(' ');
         } else if !self.rest.starts_with(char::is_alphanumeric) {
-            let kept = self.out().trim_end_matches(' ').len();
-            self.out().truncate(kept);
+            let stops = self.rest.is_empty() || self.rest.starts_with(STOPS);
+            let led_to_it: &[char] = if stops { &[' ', ',', ';'] } else { &[' '] };
+            self.text
+                .truncate(self.text.trim_end_matches(led_to_it).len());
         }
         false
     }
 
-    /// What the `[` that starts `at` opens. Inside code only a marker that was handed out is one:
-    /// `[[bin]]` is a line of a file there. One that was handed out stays one with a bracket
-    /// short; a name a model made up is one only between both pairs, and is words otherwise.
-    fn bracket_at(&self, at: &'a str) -> Bracket<'a> {
-        let (inner, double) = match at.strip_prefix("[[") {
-            Some(inner) => (inner, true),
-            None => (&at[1..], false),
-        };
-        let (inside, after) = match inner.split_once(']') {
-            Some((inside, after)) => (inside, Some(after)),
-            None => (inner, None),
-        };
-        let handed_out = |name: &&str| {
-            name.strip_prefix('r').is_some_and(|number| {
-                !number.is_empty() && number.chars().all(|digit| digit.is_ascii_digit())
-            })
-        };
-        let begun = |name: &&str| after.is_none() && (name.is_empty() || *name == "r");
-        let made_up =
-            |name: &&str| double && self.code.is_none() && name.starts_with(char::is_alphabetic);
-        let names: Vec<&str> = split_names(inside).collect();
-        if inside.chars().count() > LONGEST_MARKER || inside.contains('\n') {
-            return Bracket::Text;
+    /// Code that held nothing but a marker goes with it. Returns whether that waits for what
+    /// comes next, which may be the backticks that end the code.
+    fn takes_backticks(&mut self) -> bool {
+        let ticks = backticks(self.rest);
+        let (run, rest) = self.rest.split_at(ticks);
+        self.rest = rest;
+        match self.code.take() {
+            None => {
+                self.code = Some(Code {
+                    ticks,
+                    from: self.text.len(),
+                    marked: false,
+                });
+            }
+            Some(code) if code.ticks != ticks => {
+                let may_close_it = !self.over && self.rest.is_empty() && ticks < code.ticks;
+                self.code = Some(code);
+                if may_close_it {
+                    return true;
+                }
+            }
+            Some(code) if code.marked && self.text[code.from + ticks..].trim().is_empty() => {
+                self.text.truncate(code.from);
+                return self.closes_the_gap();
+            }
+            Some(_) => {}
         }
-        let closed_twice = double && after.is_some_and(|after| after.starts_with(']'));
-        let more_may_come = after.is_none_or(|after| double && after.is_empty()) && !self.whole;
-        let is_one = names.iter().all(|name| {
-            handed_out(name) || begun(name) || (made_up(name) && (closed_twice || more_may_come))
-        });
-        let only_a_bracket = self.whole && !double && inner.is_empty();
-        match after {
-            _ if !is_one || only_a_bracket => Bracket::Text,
-            Some(_) if !more_may_come => Bracket::Marker {
-                names,
-                len: at.len() - inner.len() + inside.len() + 1 + usize::from(closed_twice),
-            },
-            _ => Bracket::Unfinished,
+        self.text.push_str(run);
+        false
+    }
+
+    /// A space, a comma, a parenthesis or the start of a code at the end of what is shown would go
+    /// with a marker that came next.
+    fn holds_what_a_marker_would_take(&mut self) {
+        let hold = |text: &mut String| {
+            text.truncate(text.trim_end_matches([' ', ',', ';', '(']).len());
+        };
+        hold(&mut self.text);
+        if let Some(code) = &self.code {
+            if self.text[code.from + code.ticks..].trim().is_empty() {
+                self.text.truncate(code.from);
+                hold(&mut self.text);
+            }
         }
     }
-}
 
-fn marker(place: usize) -> String {
-    format!("[[r{}]]", place + 1)
+    fn found_at(&self, at: &'a str) -> Found<'a> {
+        match self.between_brackets(at) {
+            Found::Words => self.with_the_key(at),
+            found => found,
+        }
+    }
+
+    /// `[[the plan]]`: names between the brackets of a marker, whoever made them up. In code they
+    /// are a line of a file, `[[bin]]`, and stay.
+    fn between_brackets(&self, at: &'a str) -> Found<'a> {
+        let Some(inner) = at.strip_prefix("[[").filter(|_| self.code.is_none()) else {
+            return Found::Words;
+        };
+        let (inside, closed) = match inner.split_once("]]") {
+            Some((inside, _)) => (inside, true),
+            None => (inner.strip_suffix(']').unwrap_or(inner), false),
+        };
+        let fits =
+            inside.chars().count() <= LONGEST_MARKER && !inside.contains(['[', ']', '`', '\n']);
+        let starts_a_name = inside.trim_start().chars().next().map(char::is_alphabetic);
+        match (starts_a_name, closed) {
+            _ if !fits => Found::Words,
+            (Some(true), true) => Found::Marker {
+                names: names_in(inside).collect(),
+                len: "[[".len() + inside.len() + "]]".len(),
+            },
+            (Some(true) | None, false) if !self.over => Found::Unfinished,
+            _ => Found::Words,
+        }
+    }
+
+    /// Names with the key, whatever the model left of the brackets around them: both pairs, one,
+    /// a bracket short or none, in code too.
+    fn with_the_key(&self, at: &'a str) -> Found<'a> {
+        let key = self.references.key.as_str();
+        let inner = at.trim_start_matches('[');
+        let in_brackets = inner.len() < at.len();
+        let mut rest = if in_brackets {
+            inner.trim_start_matches(' ')
+        } else {
+            inner
+        };
+        if key.starts_with(rest) && !self.over {
+            return Found::Unfinished;
+        }
+        let mut names = Vec::new();
+        while let Some(after) = rest.strip_prefix(key) {
+            let after = after.trim_start_matches(|c: char| c.is_ascii_digit());
+            names.push(&rest[..rest.len() - after.len()]);
+            let next = after.trim_start_matches([' ', ',', ';']);
+            rest = if next.starts_with(key) { next } else { after };
+        }
+        if names.is_empty() {
+            return Found::Words;
+        }
+        if rest.is_empty() && !self.over {
+            return Found::Unfinished;
+        }
+        let closing = rest.trim_start_matches(' ');
+        if in_brackets && closing.starts_with(']') {
+            rest = closing.trim_start_matches(']');
+        }
+        Found::Marker {
+            names,
+            len: at.len() - rest.len(),
+        }
+    }
 }
 
 pub(super) fn task_label(task: &TaskId) -> String {
@@ -285,16 +417,22 @@ pub(super) fn line_label(path: &str, line: usize) -> String {
     format!("{path}:{line}")
 }
 
-fn split_names(inside: &str) -> impl Iterator<Item = &str> {
-    inside.split([',', ';']).map(str::trim)
+fn names_in(inside: &str) -> impl Iterator<Item = &str> {
+    inside
+        .split([',', ';', ' '])
+        .filter(|name| !name.is_empty())
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
+    const KEY: &str = "kvtrm";
+
     fn handed_out() -> References {
-        let mut references = References::default();
+        let mut references = References::new(MarkerKey(KEY.to_string()));
         for path in ["src/a.rs", "src/b.rs", "src/c.rs"] {
             references.mark(
                 path,
@@ -320,45 +458,82 @@ mod tests {
         let file = ReferenceTarget::File {
             path: "src/b.rs".to_string(),
         };
-        assert_eq!(references.mark("again", file.clone()), "[[r2]]");
-        assert_eq!(references.mark("record", ReferenceTarget::Record), "[[r4]]");
-        assert_eq!(references.marker_of(&file).as_deref(), Some("[[r2]]"));
-        let answer = Answer::whole("[[r2]]", &references);
+        assert_eq!(references.mark("again", file.clone()), "[[kvtrm2]]");
+        assert_eq!(
+            references.mark("record", ReferenceTarget::Record),
+            "[[kvtrm4]]"
+        );
+        assert_eq!(references.marker_of(&file).as_deref(), Some("[[kvtrm2]]"));
+        let answer = Answer::whole("[[kvtrm2]]", &references);
         assert_eq!(cited(&answer), ["src/b.rs"]);
+    }
+
+    /// What the run wrote was there before the question, so it cannot start like its markers.
+    #[test]
+    fn every_question_draws_its_own_key() {
+        let keys: std::collections::BTreeSet<String> = (0..20)
+            .map(|_| MarkerKey::drawn().unwrap().as_str().to_string())
+            .collect();
+        assert!(keys.len() > 15, "{keys:?}");
+        for key in keys {
+            assert!(key.len() == KEY.len(), "{key}");
+            assert!(!key.contains(['a', 'e', 'i', 'o', 'u', 'y']), "{key}");
+        }
     }
 
     #[test]
     fn markers_become_cites_and_leave_the_words_whole() {
         for (raw, text, cites) in [
             (
-                "It caps the wait [[r1]].",
+                "It caps the wait [[kvtrm1]].",
                 "It caps the wait.",
                 vec!["src/a.rs"],
             ),
             (
-                "Two files [[r2]], [[r1]]; done",
+                "Two files [[kvtrm2]], [[kvtrm1]]; done",
                 "Two files; done",
                 vec!["src/b.rs", "src/a.rs"],
             ),
             (
-                "Two files [[r2, r1]] changed",
+                "Two files [[kvtrm2, kvtrm1]] changed",
                 "Two files changed",
                 vec!["src/b.rs", "src/a.rs"],
             ),
             (
-                "Both ([[r1]]) say so [[r1]]",
+                "Both ([[kvtrm1]]) say so [[kvtrm1]]",
                 "Both say so",
                 vec!["src/a.rs"],
             ),
             (
-                "[[r3]] The wait.\n[[r1]] Next.",
+                "[[kvtrm3]] The wait.\n[[kvtrm1]] Next.",
                 "The wait.\nNext.",
                 vec!["src/c.rs", "src/a.rs"],
             ),
-            ("One [r2] bracket", "One bracket", vec!["src/b.rs"]),
-            ("The cap [[r1] holds", "The cap holds", vec!["src/a.rs"]),
-            ("The cap holds [[r1]", "The cap holds", vec!["src/a.rs"]),
-            ("Glued[[r1]]words", "Gluedwords", vec!["src/a.rs"]),
+            ("Glued[[kvtrm1]]words", "Gluedwords", vec!["src/a.rs"]),
+            // The model kept the name and lost a bracket.
+            ("One [kvtrm2] bracket", "One bracket", vec!["src/b.rs"]),
+            ("The cap [[kvtrm1] holds", "The cap holds", vec!["src/a.rs"]),
+            ("The cap [kvtrm1]] holds", "The cap holds", vec!["src/a.rs"]),
+            ("The cap holds [[kvtrm1]", "The cap holds", vec!["src/a.rs"]),
+            ("The cap holds [[kvtrm1", "The cap holds", vec!["src/a.rs"]),
+            ("The cap holds, kvtrm1.", "The cap holds.", vec!["src/a.rs"]),
+            (
+                "The cap, [[kvtrm1]], holds",
+                "The cap, holds",
+                vec!["src/a.rs"],
+            ),
+            // In code a marker is still one, and code that was all marker goes.
+            ("In `x [[kvtrm1]]` too", "In `x` too", vec!["src/a.rs"]),
+            (
+                "The cap `[[kvtrm1]]` holds",
+                "The cap holds",
+                vec!["src/a.rs"],
+            ),
+            (
+                "The cap (`kvtrm1`) holds",
+                "The cap holds",
+                vec!["src/a.rs"],
+            ),
         ] {
             let answer = Answer::whole(raw, &handed_out());
             assert_eq!(answer.text, text, "{raw}");
@@ -369,75 +544,147 @@ mod tests {
     #[test]
     fn an_unknown_marker_never_shows_and_cites_nothing() {
         for raw in [
-            "It holds [[r9]].",
-            "It holds [[r0]].",
-            "It holds [[r99999999999999999999999]].",
+            "It holds [[kvtrm9]].",
+            "It holds [[kvtrm0]].",
+            "It holds [[kvtrm99999999999999999999999]].",
+            "It holds [[kvtrm]].",
+            "It holds [kvtrm77].",
+            "It holds kvtrm9.",
+            "It holds [[r1]].",
             "It holds [[the plan]].",
             "It holds [[src/a.rs:8]].",
-            "It holds [r77].",
-            "It holds [[r9",
-            "It holds [[",
+            "It holds [[record, kvtrm9]].",
         ] {
             let answer = Answer::whole(raw, &handed_out());
-            assert_eq!(answer.text.trim_end_matches('.'), "It holds", "{raw}");
+            assert_eq!(answer.text, "It holds.", "{raw}");
             assert!(answer.cites.is_empty(), "{raw}");
         }
     }
 
+    /// Neither the code nor the words of a run become a source because they look like one.
     #[test]
     fn code_and_plain_brackets_stay_as_written() {
         for raw in [
             "It adds `[[bin]]` to the manifest.",
             "It runs `[[ -f x ]] && y`.",
+            "It loads `ldr r0, [r1]` and stores `str r2, [r977]`.",
+            "It reads `mem[r1]`, `regs[[r2]]` and mem[r3].",
             "The test `a[0]` and [1] stay.",
+            "The pairs [[1, 2], [3, 4]] stay.",
             "Pick one of [a, b].",
             "a < b and `<draft>` too",
             "It opens [[the plan and never closes it",
             "It closes [[the plan] once",
         ] {
-            assert_eq!(Answer::whole(raw, &handed_out()).text, raw);
+            let answer = Answer::whole(raw, &handed_out());
+            assert_eq!(answer.text, raw);
+            assert!(answer.cites.is_empty(), "{raw}");
         }
-        let answer = Answer::whole("In code `x [[r1]]` too", &handed_out());
-        assert_eq!(answer.text, "In code `x` too");
-        assert_eq!(cited(&answer), ["src/a.rs"]);
     }
 
     #[test]
-    fn a_marker_or_a_draft_cut_anywhere_never_flashes() {
-        let raw = "The cap [[r1]], [[r9]] holds ([[r2, r3]]). <draft>Add [[r1]] a test.</draft>";
-        let whole = Answer::whole(raw, &handed_out());
-        assert_eq!(whole.text, "The cap holds.");
-        assert_eq!(whole.draft.as_deref(), Some("Add a test."));
-        for end in 0..=raw.len() {
-            let grown = Answer::growing(&raw[..end], &handed_out());
-            let shown = format!("{}|{}", grown.text, grown.draft.unwrap_or_default());
-            for piece in ["[", "]", "<", ">", "r1", "r2", "r9", "draft"] {
-                assert!(!shown.contains(piece), "{end}: {shown}");
-            }
-            assert!(
-                whole
-                    .text
-                    .starts_with(grown.text.trim_end_matches(['(', '.', ' '])),
-                "{end}: {}",
-                grown.text
-            );
+    fn an_answer_that_was_cut_ends_before_what_is_not_over() {
+        for raw in [
+            "It holds [",
+            "It holds [[",
+            "It holds [[kv",
+            "It holds [[kvtrm1",
+            "It holds [[the pl",
+            "It holds ([[kvtrm",
+            "It holds kvtrm1",
+            "It holds `",
+            "It holds <dra",
+        ] {
+            let answer = Answer::so_far(raw, &handed_out());
+            assert_eq!(answer.text, "It holds", "{raw}");
+            assert!(answer.cites.is_empty(), "{raw}");
         }
     }
 
     #[test]
     fn an_order_becomes_a_sentence_and_a_draft() {
         let answer = Answer::whole(
-            "I only answer here, so nothing was sent.\n<draft>Add a test for attempt 0.",
+            "I only answer here, so nothing was sent.\n<draft>Add a test for attempt 0 [[kvtrm1]].",
             &handed_out(),
         );
         assert_eq!(answer.text, "I only answer here, so nothing was sent.");
         assert_eq!(answer.draft.as_deref(), Some("Add a test for attempt 0."));
+        assert!(answer.cites.is_empty(), "a draft cites nothing");
+        let twice = "<draft>One.</draft> Or: <draft>Two.</draft>";
+        let answer = Answer::whole(twice, &handed_out());
+        assert_eq!(answer.draft.as_deref(), Some("One.\nTwo."));
         assert!(Answer::whole(" <draft> </draft> ", &handed_out()).is_empty());
     }
 
     #[test]
     fn a_terminal_gets_no_control_character_from_an_answer() {
-        let answer = Answer::whole("red \u{1b}[31mtext\u{7}\r\n\tnext", &handed_out());
+        let raw = "red \u{1b}[31mtext\u{7}\r\n\tnext [[kv\u{7}trm1]]";
+        let answer = Answer::whole(raw, &handed_out());
         assert_eq!(answer.text, "red [31mtext\n\tnext");
+        assert_eq!(cited(&answer), ["src/a.rs"]);
+    }
+
+    /// Whatever the pieces an answer is made of and wherever it is cut, nobody reads the key of a
+    /// marker or a tag, and nothing somebody read is taken back.
+    #[test]
+    fn an_answer_only_grows() {
+        /// 4,000 answers take a third of a second and meet every pair of pieces many times.
+        const ANSWERS: usize = 4_000;
+        const PIECES: &[&str] = &[
+            "[[kvtrm1]]",
+            "[[kvtrm2",
+            "kvtrm3",
+            "kv",
+            "[[",
+            "[",
+            "]]",
+            "]",
+            "[[the plan]]",
+            "[[r1]]",
+            "<draft>",
+            "</draft>",
+            "<",
+            "`",
+            "``",
+            "(",
+            ")",
+            ", ",
+            "; ",
+            ". ",
+            " ",
+            "\n",
+            "cap",
+            "é",
+            "k",
+            "1",
+        ];
+        let references = handed_out();
+        let mut drawn: u64 = 7;
+        let mut draw = |below: usize| {
+            // The numbers of a linear congruential generator: the same answers every time.
+            drawn = drawn
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(drawn >> 33).unwrap() % below
+        };
+        for _ in 0..ANSWERS {
+            let raw: String = (0..=draw(9)).map(|_| PIECES[draw(PIECES.len())]).collect();
+            let grown = raw
+                .char_indices()
+                .map(|(end, _)| Answer::so_far(&raw[..end], &references))
+                .chain([
+                    Answer::so_far(&raw, &references),
+                    Answer::whole(&raw, &references),
+                ]);
+            let mut read = [String::new(), String::new()];
+            for part in grown {
+                let shown = [part.text, part.draft.unwrap_or_default()];
+                for (now, before) in shown.iter().zip(&read) {
+                    assert!(now.starts_with(before), "{raw:?} took back {before:?}");
+                    assert!(!now.contains(KEY), "{raw:?} shows {now:?}");
+                }
+                read = shown;
+            }
+        }
     }
 }

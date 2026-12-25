@@ -1571,6 +1571,13 @@ function offerOf(view: DecisionView | null | undefined, option: string): string 
   return JSON.stringify([{ ...entry, note_routing: null }, view.config_drift ?? null]);
 }
 
+/** What `retry` does: the step again, or the checks that failed before it started. */
+function whatARetryRepeats(view: DecisionView): string {
+  return view.about_the_checks
+    ? "Repeats the checks on the same commit. They can fail again."
+    : `Repeats ${view.node} on the same commit. It can fail again.`;
+}
+
 /** What an option does to the run. */
 function whatFollows(
   view: DecisionView,
@@ -1585,7 +1592,7 @@ function whatFollows(
       plain(
         run.status === "stopped"
           ? "Retry records your choice. The run stays stopped until you resume on this commit."
-          : `Repeats ${view.node} on the same commit. It can fail again.`,
+          : whatARetryRepeats(view),
       ),
     );
   } else if ((failure || view.kind === "cap") && entry.option === "stop") {
@@ -1902,6 +1909,8 @@ export class RunWindow {
     const before = this.held;
     if (before && run.revision < before.revision) return again;
     const same = before !== null && JSON.stringify(before) === JSON.stringify(run);
+    // It says what the run went on with, and the run is over.
+    if (before && !isFinal(before) && isFinal(run)) this.done = [];
     this.held = run;
     this.unread = null;
     if (same) return again;

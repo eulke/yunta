@@ -2092,6 +2092,19 @@ pub fn note_destination_lines(dest: &NoteDestination) -> Vec<String> {
     lines
 }
 
+/// What answering a failure with `retry` does: the step again, or the checks that failed before it
+/// started.
+pub(crate) fn what_a_retry_repeats(view: &DecisionView) -> String {
+    if view.about_the_checks {
+        "Repeats the checks on the same commit. They can fail again.".to_owned()
+    } else {
+        format!(
+            "Repeats {} on the same commit. It can fail again.",
+            view.node
+        )
+    }
+}
+
 /// Builds the full list of consequence disclosure lines shown in a Plan Review
 /// 2-step confirmation footer so routing, proof restrictions, accepted major
 /// findings, and unopened places stay owned by `yunta-render`.
@@ -2126,10 +2139,7 @@ pub fn format_confirm_consequences_with_answers(
     let mut lines = vec![format_menu_entry(ordinal, entry, view, chosen_by)];
     if view.kind == yunta_domain::event::DecisionKind::Failure {
         match entry.option.as_str() {
-            "retry" => lines.push(format!(
-                "Repeat {} on the same commit. It can fail again.",
-                view.node
-            )),
+            "retry" => lines.push(what_a_retry_repeats(view)),
             "stop" => lines.push("Stop this run and keep the failure in its history.".into()),
             _ => {}
         }
@@ -2517,6 +2527,7 @@ def test_payload():
             resolved_option: None,
             resolved_text: None,
             operation_inputs: inputs,
+            about_the_checks: false,
             launch_issues: Vec::new(),
             config_drift: None,
         };

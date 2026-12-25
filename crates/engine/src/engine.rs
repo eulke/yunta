@@ -8055,8 +8055,37 @@ impl Engine {
         Ok(state)
     }
 
+    /// What the answer `by` a person at a gate writes after itself. When the work goes on, the
+    /// open findings the gate shows are settled.
+    pub(crate) fn answered_gate(
+        state: &RunState,
+        open: &yunta_domain::fold::OpenDecision,
+        option: &OptionId,
+        workflow: Option<&Workflow>,
+        by: &Actor,
+    ) -> Vec<(Actor, EventBody)> {
+        use yunta_domain::workflow::{NodeKind, ReadKind};
+        let mut menu = open.menu.iter();
+        let sends_back = menu.any(|entry| entry.id == *option && entry.to.is_some());
+        let step = workflow.and_then(|workflow| workflow.nodes.get(&open.node.leaf()));
+        let shows_findings = step.is_some_and(|step| {
+            matches!(&step.kind, NodeKind::Gate(gate)
+                if gate.shows.iter().any(|read| read.kind == ReadKind::Findings))
+        });
+        let settled = state.open_findings.keys();
+        let settled = settled.filter(|_| shows_findings && !sends_back);
+        let settled = settled.map(|id| {
+            let how = format!("gate:{}:{option}", open.node);
+            let id = id.clone();
+            (by.clone(), EventBody::FindingSettled { id, how })
+        });
+        settled
+            .chain(Self::gate_completion(state, open, option, "gate"))
+            .collect()
+    }
+
     // Commit the answer with the visit and route, so no driver sees a half-applied choice.
-    pub(crate) fn gate_completion(
+    fn gate_completion(
         state: &RunState,
         open: &yunta_domain::fold::OpenDecision,
         option: &OptionId,
@@ -9852,40 +9881,12 @@ impl Engine {
                 if will_close_untrusted_entry {
                     batch.push((actor.clone(), EventBody::RunClosed));
                 } else {
-                    let chosen_opt = open_dec.menu.iter().find(|o| o.id == params.option);
-                    let chosen_routes_back = chosen_opt.is_some_and(|o| o.to.is_some());
-
-                    // When a gate showing `findings` resolves to an option without `to`,
-                    // settle every currently open finding cleanly in the event log.
-                    if !chosen_routes_back && !state.open_findings.is_empty() {
-                        let shows_findings = self
-                            .workflow_for_node_path(&params.run_id, &events, &open_dec.node)
-                            .and_then(|wf| wf.nodes.get(&open_dec.node.leaf()).cloned())
-                            .is_some_and(|wf_node| match wf_node.kind {
-                                yunta_domain::workflow::NodeKind::Gate(g) => g
-                                    .shows
-                                    .iter()
-                                    .any(|r| r.kind == yunta_domain::workflow::ReadKind::Findings),
-                                _ => false,
-                            });
-                        if shows_findings {
-                            for fid in state.open_findings.keys() {
-                                batch.push((
-                                    actor.clone(),
-                                    EventBody::FindingSettled {
-                                        id: fid.clone(),
-                                        how: format!("gate:{}:{}", open_dec.node, params.option),
-                                    },
-                                ));
-                            }
-                        }
-                    }
-
-                    batch.extend(Self::gate_completion(
-                        &state,
-                        &open_dec,
-                        &params.option,
-                        "gate",
+                    let node = &open_dec.node;
+                    let workflow = self.workflow_for_node_path(&params.run_id, &events, node);
+                    let workflow = workflow.as_ref();
+                    let option = &params.option;
+                    batch.extend(Self::answered_gate(
+                        &state, &open_dec, option, workflow, &actor,
                     ));
                 }
             }
@@ -12557,6 +12558,15 @@ impl Engine {
                 entry.in_walk = entry.excluded_reason.is_none();
             }
             view.route.stops = yunta_domain::outline::stops(&state, checked);
+            let stopped = |stop: &&yunta_domain::outline::RouteStop| {
+                stop.mark == yunta_domain::outline::RouteStopMark::Stopped
+            };
+            for stop in view.route.stops.iter().filter(stopped) {
+                let mut nodes = view.route.nodes.iter_mut();
+                if let Some(step) = nodes.find(|step| Some(&step.path) == stop.node.as_ref()) {
+                    step.status = "stopped".to_string();
+                }
+            }
             view.usage.cap =
                 crate::exec_loop::budget::ceiling(self, &state, false).unwrap_or_default();
         }
@@ -21209,15 +21219,21 @@ pub(crate) fn sandbox_unavailable() -> ProtocolError {
 fn random_lease_holder_id(prefix: &str) -> Result<String, ProtocolError> {
     /// Number of random entropy bytes (`128` bits) embedded in each distributed lease holder ID.
     const LEASE_HOLDER_ENTROPY_BYTES: usize = 16;
-    let mut rnd = [0u8; LEASE_HOLDER_ENTROPY_BYTES];
-    getrandom::fill(&mut rnd).map_err(|err| {
+    let rnd = random_bytes::<LEASE_HOLDER_ENTROPY_BYTES>()?;
+    Ok(format!("{prefix}-{}", const_hex::encode(rnd)))
+}
+
+/// Bytes nobody can foresee, from the operating system.
+pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N], ProtocolError> {
+    let mut bytes = [0u8; N];
+    getrandom::fill(&mut bytes).map_err(|err| {
         ProtocolError::new(
             ErrorCode::Internal,
             Some("entropy_unavailable"),
             format!("OS cryptographic randomness unavailable: {err}"),
         )
     })?;
-    Ok(format!("{prefix}-{}", const_hex::encode(rnd)))
+    Ok(bytes)
 }
 
 /// Converts a [`yunta_store::traits::StoreError`] into an actionable [`ProtocolError`],

@@ -410,7 +410,8 @@ fn main() -> ExitCode {
                             );
                         }
                         TurnAction::RequestApplyPatch { .. }
-                        | TurnAction::RequestExecCommandArgv { .. } => {}
+                        | TurnAction::RequestExecCommandArgv { .. }
+                        | TurnAction::CallReadingTool { .. } => {}
                         TurnAction::SpawnStderrHolderAndExit { code, stderr } => {
                             #[cfg(unix)]
                             {

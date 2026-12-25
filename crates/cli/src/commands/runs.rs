@@ -1467,7 +1467,12 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
             .connected_role()
             .is_none_or(|role| role.can_invoke(Method::DecisionResolve));
     if decision.kind == DecisionKind::Failure {
-        if let Some(attempt) = snapshot
+        if decision.about_the_checks {
+            out.stdout.push_str(&format!(
+                "The checks failed before {} started.\n",
+                decision.node
+            ));
+        } else if let Some(attempt) = snapshot
             .as_ref()
             .and_then(|run| run.failures.iter().rev().find(|f| f.node == decision.node))
         {
@@ -1485,7 +1490,12 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
                 .push_str("Details unavailable. Inspect the step before choosing.\n");
         }
         if may_answer && offered("retry") {
-            out.stdout.push_str("Retry repeats the step on the same commit. To use a fix, commit it and start a new run.\n");
+            let what = if decision.about_the_checks {
+                "the checks"
+            } else {
+                "the step"
+            };
+            out.stdout.push_str(&format!("Retry repeats {what} on the same commit. To use a fix, commit it and start a new run.\n"));
         }
         if may_answer && offered("stop") {
             out.stdout
@@ -2023,6 +2033,7 @@ mod tests {
             resolved_option: None,
             resolved_text: None,
             operation_inputs: BTreeMap::new(),
+            about_the_checks: false,
             launch_issues: Vec::new(),
             config_drift: None,
         }

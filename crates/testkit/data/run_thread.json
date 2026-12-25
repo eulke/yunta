@@ -4561,7 +4561,7 @@
             "decision_kind": "failure",
             "node": "ship",
             "question": "tests failed. How should the run go on?",
-            "detail": "Retry runs the same step again on the same commit.",
+            "detail": "Retry runs the checks again on the same commit.",
             "state": {
               "kind": "open"
             }
@@ -4620,7 +4620,8 @@
           "settled": false
         }
       ],
-      "notes": []
+      "notes": [],
+      "about_the_checks": true
     },
     "plan": {
       "plan": {
@@ -6048,7 +6049,7 @@
             "decision_kind": "failure",
             "node": "ship",
             "question": "tests failed. How should the run go on?",
-            "detail": "Retry runs the same step again on the same commit.",
+            "detail": "",
             "state": {
               "kind": "answered",
               "answer": "Retry the checks",
@@ -8124,7 +8125,7 @@
             "decision_kind": "failure",
             "node": "ship",
             "question": "tests failed. How should the run go on?",
-            "detail": "Retry runs the same step again on the same commit.",
+            "detail": "",
             "state": {
               "kind": "answered",
               "answer": "Retry the checks",
@@ -9653,7 +9654,7 @@
             "decision_kind": "failure",
             "node": "report",
             "question": "report failed. How should the run go on?",
-            "detail": "Exit 3 · attempt 1. Retry runs the same step again on the same commit.",
+            "detail": "Exit 3 · attempt 1.",
             "state": {
               "kind": "answered",
               "answer": "Retry step",
@@ -9688,7 +9689,7 @@
             "decision_kind": "failure",
             "node": "report",
             "question": "report failed. How should the run go on?",
-            "detail": "Exit 3 · attempt 2. Retry runs the same step again on the same commit.",
+            "detail": "Exit 3 · attempt 2.",
             "state": {
               "kind": "answered",
               "answer": "Retry step",
@@ -9723,7 +9724,7 @@
             "decision_kind": "failure",
             "node": "report",
             "question": "report failed. How should the run go on?",
-            "detail": "Exit 3 · attempt 3. Retry runs the same step again on the same commit.",
+            "detail": "Exit 3 · attempt 3.",
             "state": {
               "kind": "answered",
               "answer": "Retry step",
@@ -10207,7 +10208,7 @@
             "path": "change",
             "kind": "agent",
             "in_walk": true,
-            "status": "pending",
+            "status": "stopped",
             "visits": 1
           }
         ],
@@ -10397,7 +10398,7 @@
             "path": "copy",
             "kind": "gate",
             "in_walk": true,
-            "status": "pending",
+            "status": "stopped",
             "visits": 1
           }
         ],
@@ -10714,7 +10715,9 @@
         {
           "option": "publish",
           "offered": true,
-          "next_nodes": [],
+          "next_nodes": [
+            "release"
+          ],
           "settles_findings": {},
           "note_routing": [],
           "recommended": false,
@@ -10723,7 +10726,9 @@
         {
           "option": "leave",
           "offered": true,
-          "next_nodes": [],
+          "next_nodes": [
+            "release"
+          ],
           "settles_findings": {},
           "note_routing": [],
           "recommended": false,

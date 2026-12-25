@@ -10,6 +10,7 @@ use yunta_domain::event::{
     SessionFailureCause,
 };
 use yunta_domain::grant::at_cap;
+use yunta_domain::outline;
 
 use crate::tools::session_handler::{JUDGE_CHANGE_APPROVE_PREFIX, REOPEN_PREFIX};
 
@@ -76,8 +77,7 @@ pub(super) fn sentence(words: &str) -> String {
 }
 
 pub(crate) fn option_name(kind: DecisionKind, label: &str) -> String {
-    let (name, _) = option_label(kind, label);
-    capitalized(&name.replace('`', ""))
+    outline::option_name(option_label(kind, label).0)
 }
 
 /// What the engine wrote after the name of an option of its own, which the detail of the
@@ -101,7 +101,7 @@ fn option_label(kind: DecisionKind, label: &str) -> (&str, Option<&str>) {
     }
 }
 
-pub(super) fn count(n: usize, one: &str) -> String {
+pub(crate) fn count(n: usize, one: &str) -> String {
     match n {
         1 => format!("1 {one}"),
         _ => format!("{n} {one}s"),

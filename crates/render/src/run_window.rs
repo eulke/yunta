@@ -586,6 +586,11 @@ impl RunWindow {
         }
         let same = self.run.as_ref() == Some(&run);
         let moved = (self.run.as_ref()).is_none_or(|held| held.revision != run.revision);
+        let went_on = (self.run.as_ref()).is_some_and(|held| !held.status.is_final());
+        if went_on && run.status.is_final() {
+            // It says what the run went on with, and the run is over.
+            self.done.clear();
+        }
         self.run = Some(run);
         self.unread = None;
         if same {

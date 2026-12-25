@@ -200,7 +200,7 @@ pub struct ReadKnowledgeToolParams {
     pub max_lines: Option<u64>,
 }
 
-fn schema_object<T: JsonSchema>() -> JsonObject {
+pub(crate) fn schema_object<T: JsonSchema>() -> JsonObject {
     match serde_json::to_value(schema_for!(T)) {
         Ok(Value::Object(mut obj)) => {
             obj.entry("type".to_string())

@@ -1,11 +1,12 @@
 //! What answers a question gets to read: a page about the run, and the longer things as files
 //! beside it.
 //!
-//! The page is written from [`RunRecord`] and from where the run's code is, so the same two always
-//! give the same page. Every fact on it carries the marker that cites it, and its headings and its
-//! words are the engine's. Whatever somebody else wrote (a request, an agent, a decision, a file,
-//! a tool) sits between `<quoted>` tags, which none of it can open or close, so a sentence there
-//! that gives an order stays a sentence somebody wrote.
+//! The page is written from [`RunRecord`], from where the run's code is and from the key of the
+//! question's markers, so the same three always give the same page. Every fact on it carries the
+//! marker that cites it, and its headings and its words are the engine's. Whatever somebody else
+//! wrote (a request, an agent, a decision, a file, a tool) sits between `<quoted>` tags, which
+//! none of it can open or close, so a sentence there that gives an order stays a sentence somebody
+//! wrote.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -13,8 +14,10 @@ use std::sync::Arc;
 
 use yunta_domain::document::{split_lines, FindingSeverity, PlanChoice, TaskItem};
 use yunta_domain::event::{
-    CriterionJudgment, CriterionVerdict, DecisionKind, Event, EventBody, Failure, StopReason,
+    CriterionJudgment, CriterionVerdict, DecisionKind, Event, EventBody, Failure, RunStatus,
+    StopReason,
 };
+use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{DecisionId, Digest, NodePath, SessionId, TaskId, Timestamp};
 use yunta_domain::outline::{step_name, RouteStop, RouteStopKind, RouteStopMark};
 use yunta_protocol::side_chat::ReferenceTarget;
@@ -24,7 +27,7 @@ use yunta_protocol::views::{
 };
 use yunta_workspace::diff::{DiffLine, FileDiff};
 
-use super::references::{choice_label, line_label, task_label, References};
+use super::references::{choice_label, line_label, task_label, MarkerKey, References};
 use super::rows::Rows;
 
 /// 40 lines: the end of an output, where a failure says why. The whole of it is a file beside
@@ -111,16 +114,21 @@ impl Brief {
     pub(super) fn of(
         record: &RunRecord,
         code: Option<&Path>,
+        key: MarkerKey,
         clean: &dyn Fn(&str) -> String,
     ) -> Self {
         let mut writer = Writer {
             record,
             quotes: Quotes { clean },
             rows: Rows::of(&record.thread),
-            page: String::new(),
+            page: format!(
+                "The markers of this question start with `{}`.\n",
+                key.as_str()
+            ),
             desk: Vec::new(),
-            references: References::default(),
+            references: References::new(key),
             took: step_times(&record.events),
+            stood_still: StoodStill::of(&record.events, record.now),
         };
         writer.run();
         writer.request();
@@ -299,14 +307,12 @@ struct Writer<'a> {
     desk: Vec<DeskFile>,
     references: References,
     took: BTreeMap<NodePath, Vec<VisitTime>>,
+    stood_still: StoodStill,
 }
 
 impl Writer<'_> {
     fn heading(&mut self, title: &str) {
-        if !self.page.is_empty() {
-            self.page.push('\n');
-        }
-        self.line(&format!("## {title}"));
+        self.line(&format!("\n## {title}"));
     }
 
     fn line(&mut self, words: &str) {
@@ -386,12 +392,17 @@ impl Writer<'_> {
         let doing: Vec<String> = view
             .sessions
             .iter()
-            .filter(|session| session.active)
+            .filter(|session| is_at_work(session))
             .map(|session| format!("{} works on `{}`", session.runner, step_name(&session.node)))
             .collect();
-        if view.decisions.iter().any(|decision| decision.open) {
-            self.line("It waits for a person. Nothing goes on until somebody answers.");
-        } else if !doing.is_empty() {
+        if view.status == RunStatus::Waiting {
+            self.line(if self.stood_still.now {
+                "It waits for a person. Nothing goes on until somebody answers."
+            } else {
+                "It waits for a person, and what does not need the answer goes on meanwhile."
+            });
+        }
+        if !doing.is_empty() {
             self.line(&format!("{}.", doing.join(", ")));
         }
         if let Some(reason) = &view.stop_reason {
@@ -695,10 +706,10 @@ impl Writer<'_> {
             .and_then(|accounting| accounting.task.as_deref());
         let label = step_name(&session.node);
         let mark = self.worker_mark(session, task);
-        let state = if session.active {
+        let state = if is_at_work(session) {
             "at work"
         } else if session.parked {
-            "waiting for the next turn"
+            "waiting for an answer"
         } else {
             "finished"
         };
@@ -812,7 +823,7 @@ impl Writer<'_> {
 
     fn decision(&mut self, decision: &DecisionView) {
         let label = step_name(&decision.node);
-        let what = decision_words(decision.kind);
+        let what = decision_words(decision);
         let row = self.rows.decision(&decision.id);
         let mark = self.mark(format!("{label} decision"), row);
         let answer = answer_of(&self.record.events, &decision.id, self.quotes);
@@ -893,7 +904,7 @@ impl Writer<'_> {
                 "  Answer {}: {}",
                 self.quotes
                     .of(&option_label(decision, option.option.as_str())),
-                option_words(decision.kind, option, self.quotes)
+                option_words(decision, option, self.quotes)
             ));
         }
         let expires = self
@@ -1182,12 +1193,11 @@ impl Writer<'_> {
         if let (Some(first), Some(last)) = (first, last) {
             let ended = record.view.status.is_final();
             let until = if ended { last.at } else { record.now };
-            let waited = waiting_time(&record.events, until);
             self.line(&format!(
                 "{} {}, {} of it waiting for a person. {mark}",
                 if ended { "It took" } else { "So far it is" },
                 span(since(first.at, until)),
-                span(waited),
+                span(self.stood_still.for_ms),
             ));
         }
         let usage = &record.view.usage;
@@ -1280,13 +1290,14 @@ fn stop_words(reason: &StopReason) -> String {
     }
 }
 
-fn decision_words(kind: DecisionKind) -> &'static str {
-    match kind {
+fn decision_words(decision: &DecisionView) -> &'static str {
+    match decision.kind {
         DecisionKind::Gate => "a decision the workflow asks",
         DecisionKind::Questions => "questions of an agent",
         DecisionKind::Scope => "an agent asks to change more files",
         DecisionKind::Contest => "an agent says a check is wrong",
         DecisionKind::JudgeChange => "an agent changed a file that judges it",
+        DecisionKind::Failure if decision.about_the_checks => "the checks of the run failed",
         DecisionKind::Failure => "a step failed",
         DecisionKind::Cap => "the run reached a ceiling",
         DecisionKind::Reopen => "a decision the workflow asks again",
@@ -1302,7 +1313,7 @@ fn option_label(decision: &DecisionView, option: &str) -> String {
         .unwrap_or_else(|| option.to_string())
 }
 
-fn option_words(kind: DecisionKind, option: &DecisionMenuEntry, quotes: Quotes<'_>) -> String {
+fn option_words(decision: &DecisionView, option: &DecisionMenuEntry, quotes: Quotes<'_>) -> String {
     if !option.offered {
         return option.not_offered_reason.as_ref().map_or_else(
             || "it cannot be given at this moment.".to_string(),
@@ -1320,7 +1331,10 @@ fn option_words(kind: DecisionKind, option: &DecisionMenuEntry, quotes: Quotes<'
         words.push(format!("it raises the ceiling by {}", grant.amount));
     }
     if option.to_node.is_none() {
-        let known = match (kind, option.option.as_str()) {
+        let known = match (decision.kind, option.option.as_str()) {
+            (DecisionKind::Failure, "retry") if decision.about_the_checks => {
+                Some("it runs the checks again on the same commit, and the work done so far stays")
+            }
             (DecisionKind::Failure, "retry") => Some(
                 "it runs the same step again on the same commit, and the work done so far stays",
             ),
@@ -1372,29 +1386,45 @@ fn answer_of(
     })
 }
 
-/// The time the run spent with a decision open and nobody at work on anything else.
-fn waiting_time(events: &[Event], until: Timestamp) -> i64 {
-    let mut open = 0_usize;
-    let mut since_when = None;
-    let mut waited = 0;
-    for event in events {
-        match &event.body {
-            EventBody::DecisionOpened { .. } => {
-                open += 1;
-                since_when.get_or_insert(event.at);
+fn is_at_work(session: &SessionView) -> bool {
+    session.active && !session.parked
+}
+
+/// How long a run did nothing but wait for a person, in milliseconds, and whether it does now.
+struct StoodStill {
+    for_ms: i64,
+    now: bool,
+}
+
+impl StoodStill {
+    fn of(events: &[Event], now: Timestamp) -> Self {
+        let next = events.iter().skip(1).map(|event| event.at).chain([now]);
+        let mut state = RunState::default();
+        let mut for_ms = 0;
+        for (event, next) in events.iter().zip(next) {
+            state = fold(state, event);
+            if stands_still(&state) {
+                for_ms += since(event.at, next);
             }
-            EventBody::DecisionResolved { .. } => {
-                open = open.saturating_sub(1);
-                if open == 0 {
-                    if let Some(from) = since_when.take() {
-                        waited += since(from, event.at);
-                    }
-                }
-            }
-            _ => {}
+        }
+        Self {
+            for_ms,
+            now: stands_still(&state),
         }
     }
-    waited + since_when.map_or(0, |from| since(from, until))
+}
+
+/// Whether nothing goes on until a person answers: one agent of a step can ask while another
+/// works, and a branch can stop at a gate while the other runs a command.
+fn stands_still(state: &RunState) -> bool {
+    let mut agents = state.active_sessions.keys();
+    let mut steps = state.nodes.iter();
+    let asks = |path: &NodePath| state.open_decisions.values().any(|open| open.node == *path);
+    state.status == RunStatus::Waiting
+        && agents.all(|session| state.parked_sessions.contains_key(session))
+        && steps.all(|(path, step)| {
+            !step.in_flight || state.active_calls.contains_key(path) || asks(path)
+        })
 }
 
 fn is_red(judgment: &CriterionJudgment) -> bool {
@@ -1610,6 +1640,36 @@ mod tests {
         let (shown, cut) = tail(&format!("{}the end", "é".repeat(OUTPUT_BYTES)));
         assert!(cut);
         assert!(shown.ends_with("the end") && shown.len() <= OUTPUT_BYTES);
+    }
+
+    /// One agent of a step can wait for an answer while another works, and one branch while the
+    /// other runs a command.
+    #[test]
+    fn a_run_stands_still_only_while_nothing_goes_on() {
+        let (check, build) = (
+            NodePath::parse("check").unwrap(),
+            NodePath::parse("build").unwrap(),
+        );
+        let session = |id: &str| SessionId::parse(id).unwrap();
+        let (asks, works) = (
+            session("01J0000000000000000000ASKS"),
+            session("01J000000000000000000W0RKS"),
+        );
+        let decision = DecisionId::parse("01J00000000000000000ANSWER").unwrap();
+        let mut run = RunState {
+            status: RunStatus::Waiting,
+            ..RunState::default()
+        };
+        run.active_sessions.insert(asks.clone(), check.clone());
+        run.parked_sessions.insert(asks, decision);
+        assert!(stands_still(&run));
+
+        run.active_sessions.insert(works.clone(), check);
+        assert!(!stands_still(&run), "another agent of the step works");
+        run.active_sessions.remove(&works);
+
+        run.nodes.entry(build).or_default().in_flight = true;
+        assert!(!stands_still(&run), "a step of another branch runs");
     }
 
     #[test]

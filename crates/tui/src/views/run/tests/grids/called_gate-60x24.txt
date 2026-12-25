@@ -19,6 +19,6 @@
 
 ┌ ◆ Publish the release notes? ────────────────────────────┐
 │ Add a note to your answer…                               │
-│                              2 [Leave them]  1 [Publish] │
+│          2 [Leave them → release]  1 [Publish → release] │
 └──────────────────────────────────────────────────────────┘
   1 2 Answer  m Write  Tab Next  Esc Back  ? Keys

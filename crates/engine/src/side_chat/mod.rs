@@ -24,6 +24,7 @@
 //! - `answerer`: Who answers, and every reason why nobody can.
 //! - `session`: The one turn, what it says and what it spends.
 //! - `scratch`: The directory the CLI works in, and its box.
+//! - `files`: What Yunta reads for a CLI that may run nothing.
 //! - `gather`: The run, read from the engine.
 //! - `brief`: The page about the run, and the files beside it.
 //! - `prompt`: How to answer, and the message a question is sent in.
@@ -41,6 +42,7 @@ mod answering;
 mod brief;
 mod chat;
 mod exchange;
+mod files;
 mod gather;
 mod in_flight;
 mod places;

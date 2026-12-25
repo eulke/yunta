@@ -3159,6 +3159,56 @@ async fn workspace_work_and_initiative_cli_normal_output_shows_named_values_and_
     assert!(out_tsv.stdout.contains("checkout\t"), "{}", out_tsv.stdout);
 }
 
+/// The step the checks come before has not started, so nobody is told to look at it.
+#[tokio::test]
+async fn a_failure_of_the_checks_is_not_told_as_one_of_the_step() {
+    let mut decision = yunta_render::stories::sample_rebind_decision();
+    decision.node = NodePath::parse("ship").unwrap();
+    decision.config_drift = None;
+    decision
+        .menu
+        .retain(|entry| entry.option.as_str() != "rebind");
+    let mut run = sample_run_view(RunStatus::Waiting);
+    run.id = decision.run.clone();
+    run.decisions = vec![yunta_protocol::views::DecisionSummaryView {
+        id: decision.id.clone(),
+        kind: decision.kind,
+        node: decision.node.clone(),
+        open: true,
+        can_resolve: Some(true),
+        note_count: 0,
+        resolved_option: None,
+        expires_at: None,
+    }];
+    let mut said = Vec::new();
+    for about_the_checks in [false, true] {
+        decision.about_the_checks = about_the_checks;
+        let decisions = json!({ "items": run.decisions, "next_cursor": null });
+        let tx = RecordingTransport::with_responses(vec![
+            Ok(decisions),
+            Ok(json!(decision)),
+            Ok(json!(run)),
+        ]);
+        let out = run_cli_with_context(
+            &argv(&["decide", run.id.as_str()]),
+            &tx,
+            StreamContext::non_tty(),
+        )
+        .await;
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        said.push(out.stdout);
+    }
+    let [step, checks] = said.as_slice() else {
+        panic!("{said:?}");
+    };
+    assert!(step.contains("Retry repeats the step on"), "{step}");
+    assert!(
+        checks.contains("The checks failed before ship started.")
+            && checks.contains("Retry repeats the checks on"),
+        "{checks}"
+    );
+}
+
 #[tokio::test]
 async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_and_omit_when_absent()
 {
@@ -3273,6 +3323,7 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
             resolved_option: None,
             resolved_text: None,
             operation_inputs: op_inputs,
+            about_the_checks: false,
             launch_issues: Vec::new(),
             config_drift: None,
         })

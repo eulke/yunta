@@ -71,7 +71,7 @@ A setup check can find an installed CLI even when it cannot complete a turn. It 
 
 ### Set up the side chat
 
-Questions about a run need no setup when the run uses Claude Code or Codex. The provider that the run already uses answers with a light model. To choose who answers and what a day can cost, edit your personal configuration (`~/.yunta/config.yaml`), or the machine or organization layer:
+Questions about a run need no setup when the run uses Claude Code, or Codex 0.179 or later. The provider that the run already uses answers with a light model. To choose who answers and what a day can cost, edit your personal configuration (`~/.yunta/config.yaml`), or the machine or organization layer:
 
 ```yaml
 version: 1

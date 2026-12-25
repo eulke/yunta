@@ -489,7 +489,18 @@ impl HermeticGit {
     /// Lists strictly non-ignored untracked repository-relative file paths using NUL delimiters
     /// (`git ls-files --others --exclude-standard -z`).
     pub fn untracked_non_ignored(&self, repo: &Path) -> Result<Vec<String>, WorkspaceError> {
-        let out = self.run(repo, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+        self.listed(repo, &["--others"])
+    }
+
+    /// Lists every file of `tree` that git does not ignore, tracked or not. One that is tracked
+    /// stays in the list after somebody deletes it.
+    pub fn files(&self, tree: &Path) -> Result<Vec<String>, WorkspaceError> {
+        self.listed(tree, &["--cached", "--others"])
+    }
+
+    fn listed(&self, repo: &Path, which: &[&str]) -> Result<Vec<String>, WorkspaceError> {
+        let args = [&["ls-files"], which, &["--exclude-standard", "-z"]].concat();
+        let out = self.run(repo, &args)?;
         let mut paths: Vec<String> = out
             .stdout
             .split('\0')

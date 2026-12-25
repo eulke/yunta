@@ -1484,11 +1484,8 @@ pub async fn execute_delivery_judge(
 /// The node a delivery judgment's failure is reported on: the delivery point, or the call (or
 /// `delivery`) when the point is no node path.
 fn delivery_node(delivery_point: &str, call_path: Option<&NodePath>) -> NodePath {
-    NodePath::parse(delivery_point).unwrap_or_else(|_| {
-        call_path
-            .cloned()
-            .unwrap_or_else(|| NodePath::parse("delivery").unwrap_or_else(|_| NodePath::example()))
-    })
+    NodePath::parse(delivery_point)
+        .unwrap_or_else(|_| call_path.cloned().unwrap_or_else(NodePath::delivery))
 }
 
 /// Opens the failure decision of a delivery judgment on `node`: retry judges the delivery again,

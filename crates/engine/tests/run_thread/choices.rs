@@ -7,7 +7,7 @@ use yunta_domain::id::RunId;
 use yunta_providers::port::SessionFailureCause;
 
 use crate::cast::{says, Act, Scene};
-use crate::project::{lines, Project};
+use crate::project::{ana, lines, Project};
 use crate::stories::{small, webhooks, REQUEST, SMALL, SMALL_REQUEST, WEBHOOKS};
 
 const HEADER: &str = "version: 1
@@ -74,6 +74,30 @@ const NODES: &[(&str, &str)] = &[
 ",
     ),
     (
+        "tidied",
+        "  review: { kind: agent, permissions: read, prompt: Look for something small. }
+  ship:
+    kind: gate
+    after: [review]
+    message: Ship it?
+    shows: [findings]
+    options: [{ id: ship, label: Ship it }, { id: keep, label: Keep it here }]
+  mend: { kind: command, after: [ship], when: 'open(\"minor\") > 0', script: \"true\" }
+  tell: { kind: command, after: [ship], when: 'open(\"minor\") == 0', script: \"true\" }
+",
+    ),
+    (
+        "polished",
+        "  fix: { kind: tasks, plan: self, prompt: \"Plan and fix this: name the longest wait\" }
+  good:
+    kind: gate
+    after: [fix]
+    message: Is it good?
+    options: [{ id: good, label: It is }, { id: rough, label: It is rough }]
+  polish: { kind: tasks, plan: self, after: [good], when: 'gates.good == \"rough\"', prompt: \"Plan and fix this: polish it\" }
+",
+    ),
+    (
         "limited",
         "  answer:
     kind: agent
@@ -106,6 +130,16 @@ fn plays(scene: &Scene<'_>) -> Vec<Act> {
         return vec![
             Act::Calls("request_reopen", asks),
             says("I ask for more depth."),
+        ];
+    }
+    if scene.is_told("Look for something small") {
+        let finding = json!({
+            "title": "The guide could say more", "severity": "minor", "detail": "It is short.",
+            "location": { "kind": "tree", "path": "docs/webhooks.md", "line": 3 },
+        });
+        return vec![
+            Act::Calls("post_finding", finding),
+            says("One small thing."),
         ];
     }
     if scene.is_told("Say it past the limit of the provider") {
@@ -191,6 +225,64 @@ async fn a_step_that_waits_for_more_than_the_answer_does_not_come_next() {
     at.answers(&run, "quick").await;
     at.settles().await;
     assert_eq!(choices(&at, &run), ["Ship it -> send", "Keep it here -> "]);
+}
+
+/// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/scheduler.rs`
+#[tokio::test]
+async fn the_step_an_answer_starts_is_the_one_foreseen() {
+    let mut at = project();
+    let tidied = at.runs("tidied", None).await;
+    assert_eq!(
+        choices(&at, &tidied),
+        ["Ship it -> tell", "Keep it here -> tell"],
+        "the answer settles the finding that the other step waits for"
+    );
+    at.answers(&tidied, "ship").await;
+    at.settles().await;
+    let visits = |step: &str| {
+        let steps = at.view(&tidied).route.nodes;
+        let step = steps.iter().find(|one| one.path.as_str() == step);
+        step.unwrap().visits
+    };
+    assert_eq!((visits("tell"), visits("mend")), (1, 0));
+
+    let called = at.runs("release", None).await;
+    assert_eq!(
+        choices(&at, &called),
+        ["Publish -> release", "Leave them -> release"],
+        "the last gate of a called workflow ends the call"
+    );
+}
+
+/// What a stranger asked for waits at a door before any step, and one of its two answers opens it.
+///
+/// Reached by: `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn an_answer_that_runs_nothing_names_no_step() {
+    let at = project();
+    let asked = serde_json::from_value(json!({ "envelope": {
+        "source": "github", "external_id": "acme/payments-api#7", "fingerprint": "github:acme/payments-api#7",
+        "idempotency_key": "7", "target": { "project_id": "default", "workflow": "window" },
+        "trigger_actor": { "external_account_id": "somebody" }, "content_trust": "external_untrusted",
+        "payload": { "title": "Release it", "body_markdown": "Now." },
+    } }))
+    .unwrap();
+    let taken = at.engine.ingest_work_item(&asked, None, ana()).await;
+    let run = taken.unwrap().run_id.unwrap();
+    assert_eq!(
+        choices(&at, &run),
+        [
+            "Approve untrusted work item and run -> check",
+            "Close without running -> "
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_step_that_writes_its_own_plan_has_no_tasks_yet() {
+    let mut at = project();
+    let run = at.runs("polished", None).await;
+    assert_eq!(choices(&at, &run), ["It is -> ", "It is rough -> polish"]);
 }
 
 #[tokio::test]

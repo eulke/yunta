@@ -289,7 +289,8 @@ pub enum SessionEvent {
 /// and notified only after a file write completes without error.
 pub trait PolicyBroker: Send + Sync {
     /// Whether a tool may read `path`. Only a read the CLI asks about gets here: none asks about
-    /// the directory it works in, and Codex reads through commands.
+    /// the directory it works in, and Codex asks about none. It reads through commands, or
+    /// through [`SessionSpec::reading_tools`].
     fn authorize_read(&self, path: &Path) -> PermissionDecision;
     fn authorize_write(&self, path: &Path) -> PermissionDecision;
     fn authorize_command(&self, command: &str) -> PermissionDecision;
@@ -402,15 +403,25 @@ impl DefaultPolicyBroker {
     }
 }
 
+/// Whether a CLI can take `name` for another place than the system does: it reads `~` as a home,
+/// drops the spaces around a name, and follows `..` after a link in its own way.
+pub(crate) fn may_name_another_place(name: &Path) -> bool {
+    let text = name.to_string_lossy();
+    // What JavaScript trims, which counts this mark as a space.
+    let trimmed = text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    text.starts_with('~')
+        || trimmed != text
+        || name.components().any(|part| part == Component::ParentDir)
+}
+
 impl PolicyBroker for DefaultPolicyBroker {
     fn authorize_read(&self, path: &Path) -> PermissionDecision {
         let Some(roots) = &self.readable else {
             return PermissionDecision::Allow;
         };
-        // The system and the CLI take `..` after a link in two ways, so neither is guessed.
-        let climbs = path.components().any(|part| part == Component::ParentDir);
+        let guessed = may_name_another_place(path);
         let path = canonicalize_best_effort(&self.tree.join(path));
-        if !climbs && roots.iter().any(|root| path.starts_with(root)) {
+        if !guessed && roots.iter().any(|root| path.starts_with(root)) {
             PermissionDecision::Allow
         } else {
             PermissionDecision::Deny {
@@ -470,6 +481,21 @@ pub(crate) struct CodexGatewayOverride {
     pub env_key: Option<String>,
 }
 
+/// A tool that reads, served by Yunta to a CLI that runs nothing itself in this session. Not one
+/// of the run's own tools, which a session reaches through [`SessionSpec::mcp_socket`].
+#[derive(Clone)]
+pub struct ReadingTool {
+    pub name: &'static str,
+    pub description: &'static str,
+    /// The JSON Schema of its arguments.
+    pub input: serde_json::Value,
+    /// Blocks while it reads. The model is told what it returns, an error included.
+    pub read: Arc<ReadsFor>,
+}
+
+/// What a [`ReadingTool`] does with the arguments the model gave it.
+pub type ReadsFor = dyn Fn(&serde_json::Value) -> Result<String, String> + Send + Sync;
+
 /// Complete specification passed to [`ProviderRuntime::open`].
 pub struct SessionSpec {
     /// What every process of the session carries, so its end sweeps them all.
@@ -493,6 +519,9 @@ pub struct SessionSpec {
     /// Path to the `yunta` executable invoked by provider MCP config for `session-bridge`.
     pub yunta_binary: Option<PathBuf>,
     pub skills: Vec<SkillSpec>,
+    /// All a private question to Codex has to read with. A CLI with tools of its own that read
+    /// one file, and ask [`PolicyBroker::authorize_read`] first, keeps those and ignores these.
+    pub reading_tools: Vec<ReadingTool>,
     pub resume_handle: Option<String>,
     pub policy: Arc<dyn PolicyBroker>,
     pub redactor: SecretRedactor,

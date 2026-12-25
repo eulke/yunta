@@ -18,7 +18,7 @@ use super::exchange::{Exchange, Failure};
 use super::in_flight::Answering;
 use super::places::Places;
 use super::prompt::message;
-use super::references::Answer;
+use super::references::{Answer, MarkerKey};
 use super::session::{Ask, Listener, Told};
 use super::Reader;
 use crate::engine::Engine;
@@ -145,7 +145,7 @@ impl Engine {
         );
         let clean = |text: &str| redactor.redact(&places.left_out(text));
         let record = self.run_record(&chat.run, reader)?;
-        let brief = Brief::of(&record, tree.as_deref(), &clean);
+        let brief = Brief::of(&record, tree.as_deref(), MarkerKey::drawn()?, &clean);
         let kept = self.kept_exchanges(chat)?;
         let earlier: Vec<&Exchange> = kept
             .iter()

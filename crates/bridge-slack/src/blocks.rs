@@ -498,6 +498,7 @@ mod tests {
             resolved_option: None,
             resolved_text: None,
             operation_inputs: Default::default(),
+            about_the_checks: false,
             launch_issues: Vec::new(),
             config_drift: None,
         };
@@ -613,6 +614,7 @@ mod tests {
             resolved_option: None,
             resolved_text: None,
             operation_inputs: Default::default(),
+            about_the_checks: false,
             launch_issues: Vec::new(),
             config_drift: None,
         };
@@ -726,6 +728,7 @@ mod tests {
                 "order-id".to_string(),
                 "SECRET_OPERATION_INPUT_99".to_string(),
             )]),
+            about_the_checks: false,
             launch_issues: Vec::new(),
             config_drift: None,
         };

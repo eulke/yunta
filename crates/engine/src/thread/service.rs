@@ -281,8 +281,7 @@ impl Engine {
                 .is_none(),
             None => false,
         };
-        let ended = state.status == RunStatus::Finished;
-        let read = match ended && told.opened_pull_request() {
+        let read = match state.status.is_final() && told.opened_pull_request() {
             true => Some(self.get_run(run)?),
             false => None,
         };

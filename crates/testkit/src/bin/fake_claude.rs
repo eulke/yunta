@@ -125,6 +125,7 @@ fn main() -> ExitCode {
             yunta_testkit::personal::PersonalCli::ClaudeCode,
             &args,
         );
+        let actions = yunta_testkit::script::citing_a_source_of(trimmed, actions);
         turn_idx += 1;
 
         let mut interrupted = false;
@@ -354,7 +355,8 @@ fn main() -> ExitCode {
                     );
                 }
                 TurnAction::RequestApplyPatch { .. }
-                | TurnAction::RequestExecCommandArgv { .. } => {}
+                | TurnAction::RequestExecCommandArgv { .. }
+                | TurnAction::CallReadingTool { .. } => {}
                 TurnAction::SpawnStderrHolderAndExit { code, stderr } => {
                     #[cfg(unix)]
                     {

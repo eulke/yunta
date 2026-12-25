@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 use yunta_domain::document::{QuestionType, QuestionsDocument};
 
+use crate::thread::words::count;
+
 /// What stands before the answers, so an agent tells them from a comment.
 const HEADING: &str = "Structured answers:";
 const COMMENT: &str = "Additional comment: ";
@@ -33,7 +35,8 @@ pub(crate) fn as_kept(answers: &BTreeMap<String, Value>, freeform: Option<&str>)
 }
 
 /// What a kept text says to a person: the answer in a few words, and the rest of what they
-/// wrote. One question is answered by its value; of several, each goes beside its question.
+/// wrote. When one question was asked its value answers it; an answer to one of several goes
+/// beside its question.
 pub(crate) fn as_said(
     kept: &str,
     asked: Option<&QuestionsDocument>,
@@ -71,17 +74,14 @@ pub(crate) fn as_said(
     }
     match answers.as_slice() {
         [] => (None, comment.or_else(|| some(rest.trim().to_owned()))),
-        [(_, value)] => (Some(value.clone()), comment),
-        several => {
-            let mut lines: Vec<String> = several
+        [(_, value)] if questions.len() == 1 => (Some(value.clone()), comment),
+        given => {
+            let mut lines: Vec<String> = given
                 .iter()
                 .map(|(question, value)| format!("{question} {value}"))
                 .collect();
             lines.extend(comment);
-            (
-                Some(format!("{} answers", several.len())),
-                some(lines.join("\n")),
-            )
+            (Some(count(given.len(), "answer")), some(lines.join("\n")))
         }
     }
 }
@@ -138,6 +138,10 @@ mod tests {
             said("30 seconds", Some("Ask again\nin June"))
         );
         assert_eq!(
+            read(&[("cap", "30 seconds")], None, &two),
+            said("1 answer", Some("How long may a retry wait? 30 seconds"))
+        );
+        assert_eq!(
             read(
                 &[("cap", "30 seconds\nor a minute"), ("guide", "yes")],
                 Some("Thanks"),
@@ -150,6 +154,10 @@ mod tests {
                      Does the guide say it? yes\nThanks"
                 )
             )
+        );
+        assert_eq!(
+            read(&[("guide", "yes")], None, &two),
+            said("1 answer", Some("Does the guide say it? yes"))
         );
         let mut yes_or_no = questions(&[("guide", "Does the guide say it?")]);
         yes_or_no.questions[0].kind = QuestionType::Bool;

@@ -35,6 +35,11 @@ Paths: `crates/sandbox/src/proxy.rs`, `crates/engine/src/exec_loop/confinement.r
 
 The session proxy builds it empty, and private gateways pass as pinned endpoints instead. The field and its branch are deleted, with the proxy tests that fill it.
 
+### A confined command on macOS can signal processes outside its box
+Paths: `crates/sandbox/src/seatbelt.rs`
+
+The Seatbelt profile says nothing of signals, so a command of a session can end any process of the daemon's account, the daemon included. On Linux `bwrap` gives each session its own processes. The profile lets a process signal only its own box once a test shows that each CLI still ends what it starts.
+
 ### `bwrap` is found on the daemon's own `PATH`
 Paths: `crates/sandbox/src/bwrap.rs`
 

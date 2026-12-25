@@ -648,6 +648,7 @@ export type DecisionSummaryView = {
 };
 
 export type DecisionView = {
+  about_the_checks?: boolean | undefined;
   base_criteria?: Array<BaseCriterionView> | undefined;
   config_drift?: ConfigDriftView | null | undefined;
   diff_files?: Record<string, Array<[number, string]>> | undefined;

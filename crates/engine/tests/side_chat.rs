@@ -287,6 +287,19 @@ fn marker_beside(message: &str, words: &str) -> String {
     line.get(from..).unwrap().trim().to_string()
 }
 
+/// Every marker the page hands out, once.
+fn markers(message: &str) -> Vec<&str> {
+    let key = message.split('`').nth(1).unwrap();
+    let markers: std::collections::BTreeSet<&str> = message
+        .match_indices(&format!("[[{key}"))
+        .filter_map(|(at, _)| {
+            let marker = message.get(at..)?;
+            marker.get(..marker.find("]]")? + "]]".len())
+        })
+        .collect();
+    markers.into_iter().collect()
+}
+
 fn code_in(message: &str) -> Option<PathBuf> {
     let line = message
         .lines()
@@ -962,6 +975,26 @@ async fn an_answer_is_charged_what_it_cost_or_what_it_reserved() {
     assert_eq!(chat.spent.weighted_tokens, RESERVED + 900 + RESERVED);
 }
 
+/// Somebody away from the daemon's machine learns nothing of its directories, also from an answer
+/// that was cut in the middle of one.
+#[tokio::test]
+async fn an_answer_cut_inside_a_path_does_not_show_its_beginning() {
+    let mut world = World::at_the_gate().await;
+    let away = named("bob");
+    world.asks(&away, "Where is the cap?").await;
+    let mut cli = world.cli().await;
+    let code = code_in(&cli.message().await).unwrap().display().to_string();
+    let (half, _) = code.split_at(code.len() - 6);
+    cli.says(&format!("The cap is in {half}")).await;
+    cli.events
+        .send(SessionEvent::Usage(spends(RESERVED + 1)))
+        .await
+        .unwrap();
+    let chat = world.sees_the_end(&away).await;
+    assert!(matches!(last(&chat).state, ExchangeState::Failed { .. }));
+    assert_eq!(last(&chat).answer, "The cap is in");
+}
+
 /// A CLI that fails can print all of its help. Whoever sits at the daemon's machine reads how it
 /// starts, and somebody away from it reads none of it: it names accounts and hosts.
 #[tokio::test]
@@ -1235,15 +1268,7 @@ async fn an_answer_cites_only_rows_that_are_there() {
     world.asks(&local(), "What happened so far?").await;
     let mut cli = world.cli().await;
     let message = cli.message().await;
-    let markers: std::collections::BTreeSet<&str> = message
-        .match_indices("[[r")
-        .filter_map(|(at, _)| {
-            let marker = message.get(at..)?;
-            marker.get(..marker.find("]]")? + 2)
-        })
-        .collect();
-    let markers: Vec<&str> = markers.into_iter().collect();
-    cli.says(&format!("All of it {}.", markers.join(", ")))
+    cli.says(&format!("All of it {}.", markers(&message).join(", ")))
         .await;
     cli.ends(None).await;
 

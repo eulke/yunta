@@ -255,6 +255,19 @@ pub fn ready_steps(state: &RunState, plan: &CheckedWorkflow) -> Vec<NodeId> {
         .collect()
 }
 
+/// Whether every step of `plan` that runs has run, so that only its last checks are left. Not
+/// [`next`], which says nothing while a decision is open.
+#[must_use]
+pub fn is_walked(state: &RunState, plan: &CheckedWorkflow) -> bool {
+    let walk = resolve_walk(state, plan);
+    let progress = walk_progress(state, plan, &walk.active);
+    let mut visits = state.nodes.values();
+    walk.unresolved.is_empty()
+        && !progress.values().any(|visit| matches!(visit, Visit::Ready))
+        && !visits
+            .any(|visit| visit.in_flight || visit.owed_by_route || visit.last_failed.is_some())
+}
+
 fn is_ready(id: &NodeId, state: &RunState, progress: &BTreeMap<NodeId, Visit>) -> bool {
     let visit = state.nodes.get(&NodePath::from_node(id));
     matches!(progress.get(id), Some(Visit::Ready))

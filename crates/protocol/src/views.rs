@@ -266,6 +266,10 @@ pub struct DecisionView {
     /// Server-derived validated inputs for a published operation handoff, shown only to authorized owner approvers.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub operation_inputs: BTreeMap<String, String>,
+    /// Whether what failed is the checks of a delivery and not the step at `node`, which has not
+    /// started: a retry judges the same commit again. Never true of another kind.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub about_the_checks: bool,
     /// What stopped the launch of the node's last visit, each with its fix, written for the
     /// reader of this view. Empty unless the visit failed before its CLI started.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -406,7 +410,7 @@ pub struct DecisionMenuEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rounds: Option<u32>,
     /// The steps the run goes on with, when it does not send work back: the ones the answer lets
-    /// start. Empty when only the delivery is left.
+    /// start. Empty when only the delivery is left, and when a call has to end to know them.
     #[serde(default)]
     pub next_nodes: Vec<NodePath>,
     /// How many tasks the plan holds, when a step that builds it is next.

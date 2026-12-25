@@ -25,6 +25,7 @@ use yunta_store::side_chat::SideChatCharge;
 use super::answerer::{project_of, Answerer};
 use super::brief::{shortened, Brief, DeskFile};
 use super::exchange::{End, Failure};
+use super::files::{file_named_by, Files};
 use super::places::Places;
 use super::prompt::ANSWERING;
 use super::references::Answer;
@@ -257,6 +258,12 @@ impl Engine {
             .await
             .map_err(|_| broken("Its CLI"))?;
         let desk = scratch.desk();
+        let files_to_read = Files::of(
+            desk.clone(),
+            &ask.brief.desk,
+            tree.clone(),
+            self.workspace().git().clone(),
+        );
         // The second barrier: it lets no edit and no command through, keeps the CLI's login from
         // the model that asks to read it, and asks nobody.
         let broker = DefaultPolicyBroker::new(desk.clone(), &[], Vec::new(), false)
@@ -276,12 +283,18 @@ impl Engine {
                 mcp_socket: None,
                 yunta_binary: None,
                 skills: Vec::new(),
+                reading_tools: files_to_read.tools(),
                 resume_handle: None,
                 policy: Arc::new(broker),
                 redactor: redactor.clone(),
             })
             .await
-            .map_err(|err| cli_failed(&redactor.redact(&err.to_string()), remote))?;
+            .map_err(|err| match err {
+                ProviderError::Unsupported(why) => {
+                    Failure::new(why, "Update the CLI, then ask it again.")
+                }
+                err => cli_failed(&redactor.redact(&err.to_string()), remote),
+            })?;
         Ok(Opened {
             session,
             network,
@@ -343,7 +356,7 @@ async fn converse(
 
     let mut spent = Spent::default();
     let mut looked = Instant::now();
-    let mut told = false;
+    let mut told = None;
     // How the turn ends when nothing else says so: `None` for an exchange somebody else closed.
     let end: Option<End> = loop {
         let due = if words.fresh {
@@ -383,9 +396,8 @@ async fn converse(
                 response_text,
                 ..
             }) => {
-                told = true;
                 spent.ends(usage);
-                words.ends(&response_text);
+                told = Some(response_text);
                 break Some(match stop_reason {
                     StopReason::EndTurn => End::Answered,
                     StopReason::Interrupted => End::Failed(Failure::new(
@@ -411,12 +423,16 @@ async fn converse(
             }
         }
     };
-    if !told {
+    if told.is_none() {
         spent.winds_down(session).await;
     }
+    let said = match (&end, told) {
+        (Some(End::Answered), Some(response)) => words.whole(&response),
+        (_, response) => words.cut(&response.unwrap_or_default()),
+    };
     Told {
         end,
-        said: words.whole(),
+        said,
         charge: spent.charge(ask.reserved),
     }
 }
@@ -531,7 +547,8 @@ impl<'a> Words<'a> {
     }
 
     fn reads(&mut self, details: &ToolDetails) {
-        self.closes();
+        let held = self.secrets.finish();
+        self.raw.push_str(&held);
         if !self.raw.trim().is_empty() {
             self.before = std::mem::take(&mut self.raw);
         }
@@ -539,8 +556,28 @@ impl<'a> Words<'a> {
         self.fresh = true;
     }
 
-    fn ends(&mut self, response: &str) {
-        self.closes();
+    fn said(&self) -> Answer {
+        let settled = self.places.settled(&self.raw);
+        Answer::so_far(&self.places.left_out(settled), &self.ask.brief.references)
+    }
+
+    /// The answer the CLI ended by itself. `response` is the whole turn as it tells it, for one
+    /// that said nothing while it worked.
+    fn whole(mut self, response: &str) -> Answer {
+        let held = self.secrets.finish();
+        self.raw.push_str(&held);
+        self.falls_back_on(response);
+        Answer::whole(&self.places.left_out(&self.raw), &self.ask.brief.references)
+    }
+
+    /// The answer as far as it got. Its end may be half a secret, half a directory or half a
+    /// marker, so whatever could be one is left out.
+    fn cut(mut self, response: &str) -> Answer {
+        self.falls_back_on(response);
+        self.said()
+    }
+
+    fn falls_back_on(&mut self, response: &str) {
         if self.raw.trim().is_empty() {
             self.raw = if response.trim().is_empty() {
                 std::mem::take(&mut self.before)
@@ -548,21 +585,6 @@ impl<'a> Words<'a> {
                 self.redactor.redact(response)
             };
         }
-    }
-
-    fn closes(&mut self) {
-        let held = self.secrets.finish();
-        self.raw.push_str(&held);
-    }
-
-    fn said(&self) -> Answer {
-        let settled = self.places.settled(&self.raw);
-        Answer::growing(&self.places.left_out(settled), &self.ask.brief.references)
-    }
-
-    fn whole(mut self) -> Answer {
-        self.ends("");
-        Answer::whole(&self.places.left_out(&self.raw), &self.ask.brief.references)
     }
 
     fn clean(&self, text: &str) -> String {
@@ -587,7 +609,9 @@ impl<'a> Words<'a> {
         }
         self.tree
             .first_in(&asked)
-            .map_or_else(|| "the code".to_string(), str::to_string)
+            .map(str::to_string)
+            .or_else(|| file_named_by(details.arguments.as_deref()?))
+            .unwrap_or_else(|| "the code".to_string())
     }
 }
 

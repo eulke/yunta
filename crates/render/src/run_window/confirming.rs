@@ -17,7 +17,7 @@ use yunta_protocol::views::{ConfigDriftView, DecisionMenuEntry, DecisionView, No
 use super::deciding::{drift_lines, open_major_findings, Place};
 use super::writing::{key, place_label, with_runner};
 use super::*;
-use crate::plan::{applied_lines, finding_severity_label};
+use crate::plan::{applied_lines, finding_severity_label, what_a_retry_repeats};
 
 /// A key pressed twice by a tired hand falls inside 400 ms, and a person who read a line does
 /// not.
@@ -1089,10 +1089,9 @@ fn what_follows(
                 "Retry records your choice. The run stays stopped until you resume on this commit.",
             ));
         }
-        (DecisionKind::Failure, "retry") => lines.push(TonedLine::plain(format!(
-            "Repeats {} on the same commit. It can fail again.",
-            view.node
-        ))),
+        (DecisionKind::Failure, "retry") => {
+            lines.push(TonedLine::plain(what_a_retry_repeats(view)));
+        }
         (DecisionKind::Failure | DecisionKind::Cap, "stop") => {
             lines.push(TonedLine::plain(
                 "Stops this run and keeps it in its history.",

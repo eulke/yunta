@@ -29,10 +29,10 @@ const PRIVATE_BACKUP_DIR_MODE: u32 = 0o700;
 /// Current SQLite schema version supported by this build.
 pub const SCHEMA_VERSION: u32 = 13;
 
-/// Current derived-projection format version stored in `meta.projection_version`. Two, because
-/// a stored run snapshot keys its grants by cap and node, and a snapshot that keyed them by cap
-/// alone must be rebuilt from the log.
-pub const PROJECTION_VERSION: u32 = 2;
+/// Current derived-projection format version stored in `meta.projection_version`. Three, because
+/// a stored run snapshot says which checks of a delivery are red and at which step a person
+/// stopped the run, and a snapshot that says neither must be rebuilt from the log.
+pub const PROJECTION_VERSION: u32 = 3;
 
 /// Maximum event rows automatically rebuilt on local SQLite startup before deferring to maintenance mode.
 pub const AUTO_REBUILD_EVENT_THRESHOLD: u64 = 50_000;

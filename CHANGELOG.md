@@ -21,7 +21,7 @@ All notable product releases of Yunta are documented here.
 - Ask what a run is doing, why, or what comes next, at any moment and after it ended. The answer reads the run and cites its steps, its files and its decisions. It changes nothing in the run: it adds no event, takes no session of it, and spends none of its budget.
 - The chat belongs to the person who asks. Nobody else who opens the run sees it, and no agent can read it. An answer that would change the run comes as a draft, which you send or drop.
 - The provider the run already uses answers, with a light model, inside Yunta's sandbox and with no network but the provider's. `side_chat.runner` names another runner in a trusted layer, `side_chat.enabled: false` turns it off, and `side_chat.weighted_tokens_per_day` is what a person may spend in 24 hours, 1,000,000 unless set. A question reserves 60,000 of them until its cost is known.
-- Claude Code and Codex answer. Antigravity and the CLIs reached over ACP keep their conversations, so they do not. A machine with `sandbox: external` has no side chat.
+- Claude Code and Codex answer. Codex takes version 0.179 or later, and answers without running a command. Antigravity and the CLIs reached over ACP keep their conversations, so they do not. A machine with `sandbox: external` has no side chat.
 - `yunta ask <run-id> <question>` prints the answer as it grows, and without a question it shows what you asked before. MCP has `side_chat_get`, `side_chat_ask` and `side_chat_stop`.
 
 ### Answering a decision
@@ -43,7 +43,7 @@ All notable product releases of Yunta are documented here.
 - **Corrections:** pass `--follows` where you passed `--corrects`, and `follows` where a client sent `corrects` to `run.start`.
 - **Protocol version:** `protocol_version` is `4`. Update the daemon and its clients together, because a client that sends an earlier one is refused at `initialize` with `incompatible`.
 - **Reading outside your home:** with `permissions.read.mode: allowlist`, a session reads no directory at the top of the file system but the ones the operating system runs from. Mounted disks and directories of your own, such as `/Volumes` or `/data`, were readable. Name one in `permissions.read.allow` of a trusted layer if a session needs it.
-- **Stored state:** a store gains the tables that hold what agents say and each person's side chat, and an earlier release does not open it after that. Back it up before you upgrade.
+- **Stored state:** a store gains the tables that hold what agents say and each person's side chat, its projections carry version 3 and are rebuilt, and an earlier release does not open it after that. Back it up before you upgrade.
 
 ## 0.2.0
 

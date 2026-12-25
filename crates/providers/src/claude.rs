@@ -23,9 +23,9 @@ use yunta_sandbox::process::{ActivityTracker, ConfinedChild, ProcessGroupKiller}
 use crate::declaration::{CapabilitySet, ProviderKind};
 use crate::launch::{write_launch_files, PrivateFiles};
 use crate::port::{
-    classify_exit_failure, classify_provider_error, BoxFuture, PermissionDecision, PolicyBroker,
-    ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
-    SessionFailureCause, SessionSpec, StopReason, ToolPhase, Turn, Usage,
+    classify_exit_failure, classify_provider_error, may_name_another_place, BoxFuture,
+    PermissionDecision, PolicyBroker, ProviderError, ProviderRuntime, Session, SessionControl,
+    SessionEnd, SessionEvent, SessionFailureCause, SessionSpec, StopReason, ToolPhase, Turn, Usage,
 };
 use crate::skills::materialize_skills;
 use crate::transport::{
@@ -922,6 +922,13 @@ fn read_target(tool: &str, input: &Value) -> Option<PathBuf> {
     let text = |key: &str| input.get(key).and_then(Value::as_str);
     let place = text("file_path").or_else(|| text("path")).unwrap_or(".");
     let pattern = text("pattern").filter(|_| tool == "Glob").unwrap_or("");
+    let elsewhere = [place, pattern]
+        .into_iter()
+        .find(|name| may_name_another_place(Path::new(name)));
+    if let Some(name) = elsewhere {
+        // Joined, it would not show what the policy refuses it for.
+        return Some(PathBuf::from(name));
+    }
     let named = Path::new(pattern).components().take_while(|part| {
         let part = part.as_os_str().to_string_lossy();
         !part.contains(['*', '?', '[', '{'])
@@ -1204,7 +1211,8 @@ mod tests {
     }
 
     /// The box shows the CLI its own login, so only this answer keeps a login from the model. The
-    /// CLI follows a link before it asks, and asks with the path it was given.
+    /// CLI follows a link before it asks, and asks with the path it was given, which it may take
+    /// for another place than the system does.
     ///
     /// Reached by: `crates/providers/src/port.rs`, `crates/engine/src/side_chat/session.rs`
     #[cfg(unix)]
@@ -1234,9 +1242,20 @@ mod tests {
             ("Read", json!({ "file_path": tree.join("link") })),
             ("Read", json!({ "file_path": tree.join("../login/token") })),
             ("Read", json!({ "file_path": "../login/token" })),
+            ("Read", json!({ "file_path": "~/token" })),
+            (
+                "Read",
+                json!({ "file_path": format!(" {}", login.join("token").display()) }),
+            ),
+            (
+                "Read",
+                json!({ "file_path": format!("{} ", tree.join("link").display()) }),
+            ),
             ("Grep", json!({ "pattern": "secret", "path": login })),
             ("Glob", json!({ "pattern": login.join("*") })),
             ("Glob", json!({ "pattern": "../login/*", "path": tree })),
+            ("Glob", json!({ "pattern": "~/*" })),
+            ("Glob", json!({ "pattern": "*", "path": "~" })),
             ("LS", json!({ "path": dir.path() })),
         ];
         for (tool, input) in &inside {
@@ -1387,6 +1406,7 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
             mcp_socket: None,
             yunta_binary: None,
             skills: Vec::new(),
+            reading_tools: Vec::new(),
             resume_handle: None,
             policy: make_policy(),
             redactor: SecretRedactor::new(Vec::new()),

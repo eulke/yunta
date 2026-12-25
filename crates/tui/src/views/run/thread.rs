@@ -484,7 +484,7 @@ impl Telling<'_> {
             add("nothing", indented(INSIDE, pen.muted(says)));
         }
         if self.has_guide(&entry.id) {
-            add("guide", indented(INSIDE, guide(pen, Some(node.as_str()))));
+            add("guide", indented(INSIDE, guide(pen, node.as_str())));
         }
         pieces
     }
@@ -937,7 +937,7 @@ impl Telling<'_> {
             pieces.push(Piece::new(name, painted));
         }
         if self.has_guide(id) {
-            let guide = rows(guide(self.pen, None));
+            let guide = rows(guide(self.pen, "the checks"));
             pieces.push(Piece::new(PieceId::part(id, "guide"), guide));
         }
         pieces
@@ -1358,9 +1358,9 @@ pub(super) fn notes_on(
     painted
 }
 
-/// How to go on after a failure, and where to try it without spending anything.
-fn guide(pen: Pen<'_>, node: Option<&str>) -> Vec<ratatui::text::Line<'static>> {
-    let again = node.unwrap_or("the same step");
+/// How to go on after a failure of what a retry runs `again`, and where to try it without spending
+/// anything.
+fn guide(pen: Pen<'_>, again: &str) -> Vec<ratatui::text::Line<'static>> {
     pen.muted(&format!(
         "A retry runs {again} again on the same commit. To change the code, answer with what \
          should change, or stop the run and start over.\n\

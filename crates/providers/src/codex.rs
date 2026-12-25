@@ -24,7 +24,7 @@ use crate::declaration::{CapabilitySet, DegradedCapability, ProviderKind, SkillD
 use crate::launch::{write_launch_files, PrivateFiles, StateAccess};
 use crate::port::{
     classify_exit_failure, classify_provider_error, BoxFuture, PermissionDecision, PolicyBroker,
-    ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
+    ProviderError, ProviderRuntime, ReadingTool, Session, SessionControl, SessionEnd, SessionEvent,
     SessionFailureCause, SessionSpec, StopReason, ToolPhase, Turn, Usage,
 };
 use crate::skills::materialize_skills;
@@ -352,6 +352,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
     let activity_bg = activity.clone();
     let wd_slot_bg = Arc::clone(&wd_slot);
     let policy = Arc::clone(&spec.policy);
+    let reading_tools = spec.reading_tools.clone();
     let redactor = spec.redactor.clone();
     let tx_bg = tx.clone();
 
@@ -391,6 +392,9 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
             match msg {
                 IncomingJsonRpc::Response { id, outcome } => {
                     rpc_bg.resolve_response(&id, outcome);
+                }
+                IncomingJsonRpc::Request { id, method, params } if method == "item/tool/call" => {
+                    answer_tool_call(id, &params, &reading_tools, &rpc_bg);
                 }
                 IncomingJsonRpc::Request { id, method, params } => {
                     handle_codex_approval(
@@ -723,23 +727,30 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
         } else {
             let mut map = serde_json::Map::new();
             map.insert("cwd".to_string(), json!(spec.tree.to_string_lossy()));
-            if spec.provider.state_access == StateAccess::LoginOnly {
-                map.insert("ephemeral".to_string(), json!(true));
-                // Codex reads through commands. Its own sandbox does not start inside the box,
-                // which already lets them write nothing of the run, so it stays off.
-                map.insert("sandbox".to_string(), json!("danger-full-access"));
-                map.insert("approvalPolicy".to_string(), json!("never"));
-            } else {
-                map.insert("approvalPolicy".to_string(), json!("on-request"));
-            }
             if let Some(model) = &spec.model {
                 map.insert("model".to_string(), json!(model));
             }
-            if !base_instructions.is_empty() {
-                map.insert("baseInstructions".to_string(), json!(base_instructions));
+            if spec.provider.state_access == StateAccess::LoginOnly {
+                map.extend(private_thread(&base_instructions, &spec.reading_tools));
+            } else {
+                map.insert("approvalPolicy".to_string(), json!("on-request"));
+                if !base_instructions.is_empty() {
+                    map.insert("baseInstructions".to_string(), json!(base_instructions));
+                }
             }
-            rpc.call("thread/start", Value::Object(map), timeout)
-                .await?
+            let started = rpc
+                .call("thread/start", Value::Object(map), timeout)
+                .await?;
+            // A Codex that does not know the field starts the thread with every tool it has.
+            if spec.provider.state_access == StateAccess::LoginOnly
+                && started.get("isolatedDynamicTools") != Some(&Value::Bool(true))
+            {
+                return Err(ProviderError::Unsupported(
+                    "This version of Codex answers by running commands, which a question may not do. Codex 0.179 and later answer without them."
+                        .to_string(),
+                ));
+            }
+            started
         };
 
         let resolved_model = thread_resp
@@ -826,6 +837,70 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
             native_skills,
         },
     })
+}
+
+/// What starts a thread that reads through `tools` and has no other tool.
+///
+/// Codex reads through commands, and a command reads whatever the box shows, which holds the CLI's
+/// own login. So a private question runs none: its thread has no environment to run one in, and
+/// takes nothing from the person's configuration.
+fn private_thread(instructions: &str, tools: &[ReadingTool]) -> serde_json::Map<String, Value> {
+    let tools: Vec<Value> = tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "type": "function",
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": tool.input,
+            })
+        })
+        .collect();
+    let fields = [
+        ("ephemeral", json!(true)),
+        ("isolatedDynamicTools", json!(true)),
+        ("dynamicTools", json!(tools)),
+        ("environments", json!([])),
+        ("sandbox", json!("read-only")),
+        ("approvalPolicy", json!("never")),
+        // Codex refuses an isolated thread that does not say both.
+        ("baseInstructions", json!(instructions)),
+        ("developerInstructions", json!("")),
+    ];
+    fields
+        .into_iter()
+        .map(|(field, value)| (field.to_string(), value))
+        .collect()
+}
+
+/// Answers a call of one of `tools` from a task of its own: the stream goes on while it reads.
+fn answer_tool_call(id: JsonRpcId, params: &Value, tools: &[ReadingTool], rpc: &JsonRpcClient) {
+    let name = params
+        .get("tool")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let read = tools
+        .iter()
+        .find(|tool| tool.name == name)
+        .map(|tool| Arc::clone(&tool.read))
+        .ok_or_else(|| format!("There is no tool `{name}`."));
+    let arguments = params.get("arguments").cloned().unwrap_or_default();
+    let rpc = rpc.clone();
+    tokio::spawn(async move {
+        let told = match read {
+            Ok(read) => tokio::task::spawn_blocking(move || read(&arguments))
+                .await
+                .unwrap_or_else(|_| Err("It could not be read.".to_string())),
+            Err(why) => Err(why),
+        };
+        let (Ok(text) | Err(text)) = &told;
+        let answer = json!({
+            "success": told.is_ok(),
+            "contentItems": [{ "type": "inputText", "text": text }],
+        });
+        // best-effort: a session that ended waits for no answer.
+        let _ = rpc.respond_ok(&id, answer).await;
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2096,6 +2171,7 @@ for line in sys.stdin:
                 mcp_socket: None,
                 yunta_binary: None,
                 skills: Vec::new(),
+                reading_tools: Vec::new(),
                 resume_handle: resume,
                 policy: Arc::new(
                     DefaultPolicyBroker::new(tree.clone(), &[], Vec::new(), false).unwrap(),
@@ -2138,6 +2214,8 @@ for line in sys.stdin:
 
 #[cfg(all(test, unix))]
 mod private_thread_tests {
+    #![allow(clippy::unwrap_used)]
+
     use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -2151,65 +2229,95 @@ mod private_thread_tests {
     use crate::launch::testing::TestMachine;
     use crate::port::DefaultPolicyBroker;
 
-    const RECORDS_THREAD_START: &str = r#"#!/usr/bin/env python3
+    /// Records the start of its thread. In its turn it calls the tools `CALLS` lists and says what
+    /// it was told. `ISOLATES` is unset for a Codex that does not know what an isolated thread is.
+    const CODEX: &str = r#"#!/usr/bin/env python3
 import json, os, sys
+
+def send(**message):
+    print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+
 for line in sys.stdin:
     msg = json.loads(line)
-    result = {}
-    if msg.get("method") == "thread/start":
+    method, result = msg.get("method"), {}
+    if method == "thread/start":
         with open(os.environ["RECORD"], "w") as record:
             json.dump(msg["params"], record)
         result = {"thread": {"id": "thr-1"}}
+        if "ISOLATES" in os.environ:
+            result["isolatedDynamicTools"] = msg["params"].get("isolatedDynamicTools", False)
     if "id" in msg:
-        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+        send(id=msg["id"], result=result)
+    if method == "turn/start":
+        for n, (tool, arguments) in enumerate(json.loads(os.environ["CALLS"])):
+            send(id=100 + n, method="item/tool/call", params={"threadId": "thr-1",
+                "turnId": "t", "callId": str(n), "tool": tool, "arguments": arguments})
+            told = json.loads(sys.stdin.readline())["result"]
+            said = "%s %s\n" % (told["success"], told["contentItems"][0]["text"])
+            send(method="item/agentMessage/delta", params={"delta": said})
+        send(method="turn/completed", params={"turn": {"id": "t", "status": "completed"}})
 "#;
 
-    /// The thread of a private question is ephemeral, and the box alone confines its commands: one
-    /// that Codex confined too could open no file. A thread of a run is kept, to be resumed, and
-    /// asks.
-    #[tokio::test]
-    async fn only_a_private_question_starts_an_ephemeral_thread() {
-        let machine = TestMachine::new();
-        let tree = machine.root.join("tree");
-        std::fs::create_dir_all(&tree).unwrap();
-        let program = machine.root.join("fake-codex.py");
-        std::fs::write(&program, RECORDS_THREAD_START).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let secret = SecretName::parse("CODEX_KEY").unwrap();
-        let mut config = Config::default();
-        config
-            .host
-            .secrets
-            .insert(secret.clone(), SecretSource::Env("CODEX_KEY".to_string()));
-        config.host.providers.insert(
-            ProviderId::parse("codex").unwrap(),
-            ProviderConfig {
-                cli: Some(KnownCli::Codex),
-                acp: Vec::new(),
-                command: vec![program.to_string_lossy().into_owned()],
-                hosts: Vec::new(),
-                env: BTreeMap::new(),
-                secrets: BTreeMap::from([("OPENAI_API_KEY".to_string(), secret)]),
-                gateway: None,
-                loads: None,
-                source_scope: Some(ConfigScope::Organization),
-            },
-        );
+    struct Machine {
+        test: TestMachine,
+        config: Config,
+        tree: PathBuf,
+    }
 
-        let mut started = Vec::new();
-        for (name, state_access) in [
-            ("question", StateAccess::LoginOnly),
-            ("step", StateAccess::ReadWrite),
-        ] {
-            let session_dir = machine.root.join(name);
-            let record = machine.root.join(format!("{name}.json"));
-            let (provider, launch) = machine.launch_with(
+    impl Machine {
+        fn new() -> Self {
+            let test = TestMachine::new();
+            let tree = test.root.join("tree");
+            std::fs::create_dir_all(&tree).unwrap();
+            let program = test.root.join("codex.py");
+            std::fs::write(&program, CODEX).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let secret = SecretName::parse("CODEX_KEY").unwrap();
+            let mut config = Config::default();
+            config
+                .host
+                .secrets
+                .insert(secret.clone(), SecretSource::Env("CODEX_KEY".to_string()));
+            config.host.providers.insert(
+                ProviderId::parse("codex").unwrap(),
+                ProviderConfig {
+                    cli: Some(KnownCli::Codex),
+                    acp: Vec::new(),
+                    command: vec![program.to_string_lossy().into_owned()],
+                    hosts: Vec::new(),
+                    env: BTreeMap::new(),
+                    secrets: BTreeMap::from([("OPENAI_API_KEY".to_string(), secret)]),
+                    gateway: None,
+                    loads: None,
+                    source_scope: Some(ConfigScope::Organization),
+                },
+            );
+            Self { test, config, tree }
+        }
+
+        /// A session with one reading tool, `shout`, on a Codex told of `env`.
+        async fn opens(
+            &self,
+            name: &str,
+            state_access: StateAccess,
+            env: &[(&str, &str)],
+        ) -> Result<Session, ProviderError> {
+            let session_dir = self.test.root.join(name);
+            let record = self.record_of(name);
+            let mut env: BTreeMap<String, String> = env
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect();
+            env.insert("PATH".to_string(), std::env::var("PATH").unwrap());
+            env.insert("OPENAI_API_KEY".to_string(), "key".to_string());
+            env.insert("RECORD".to_string(), record.to_string_lossy().into_owned());
+            let (provider, launch) = self.test.launch_with(
                 state_access,
-                &config,
+                &self.config,
                 "codex",
                 LoadsPolicy::Run,
                 Confinement {
-                    tree: tree.clone(),
+                    tree: self.tree.clone(),
                     writable: vec![session_dir.clone()],
                     protected: Vec::new(),
                     unreadable: Vec::new(),
@@ -2217,11 +2325,7 @@ for line in sys.stdin:
                     network: Network::None,
                     sockets: Vec::new(),
                     env_endpoints: Vec::new(),
-                    env: BTreeMap::from([
-                        ("PATH".to_string(), std::env::var("PATH").unwrap()),
-                        ("OPENAI_API_KEY".to_string(), "key".to_string()),
-                        ("RECORD".to_string(), record.to_string_lossy().into_owned()),
-                    ]),
+                    env,
                     limits: ResourceLimits::default(),
                     loopback_ipc: false,
                     denied_loopback_ports: Vec::new(),
@@ -2234,45 +2338,130 @@ for line in sys.stdin:
                     cache_templates: None,
                     marker_dir: None,
                 },
-                &machine.root.join(format!("{name}-conversation")),
+                &self.test.root.join(format!("{name}-conversation")),
             );
-            let session = CodexAppServerDriver
+            let shout = ReadingTool {
+                name: "shout",
+                description: "Says it louder.",
+                input: json!({ "type": "object" }),
+                read: Arc::new(|arguments: &Value| {
+                    let words = arguments["words"].as_str().ok_or("Say `words`.")?;
+                    Ok(words.to_uppercase())
+                }),
+            };
+            CodexAppServerDriver
                 .open(SessionSpec {
-                    process_mark: yunta_sandbox::process::ProcessMark::new(&machine.root, name),
+                    process_mark: yunta_sandbox::process::ProcessMark::new(&self.test.root, name),
                     step_id: None,
                     provider,
                     launch,
                     model: None,
                     effort: None,
                     system_prompt: None,
-                    tree: tree.clone(),
+                    tree: self.tree.clone(),
                     session_dir,
                     mcp_socket: None,
                     yunta_binary: None,
                     skills: Vec::new(),
+                    reading_tools: vec![shout],
                     resume_handle: None,
                     policy: Arc::new(
-                        DefaultPolicyBroker::new(tree.clone(), &[], Vec::new(), false).unwrap(),
+                        DefaultPolicyBroker::new(self.tree.clone(), &[], Vec::new(), false)
+                            .unwrap(),
                     ),
                     redactor: SecretRedactor::new(Vec::new()),
                 })
                 .await
-                .unwrap();
-            session.control.close().await.unwrap();
-            let params: Value =
-                serde_json::from_str(&std::fs::read_to_string(record).unwrap()).unwrap();
-            started.push(json!([
-                params["ephemeral"],
-                params["sandbox"],
-                params["approvalPolicy"]
-            ]));
         }
+
+        fn record_of(&self, name: &str) -> PathBuf {
+            self.test.root.join(format!("{name}.json"))
+        }
+
+        fn started(&self, name: &str) -> Value {
+            serde_json::from_str(&std::fs::read_to_string(self.record_of(name)).unwrap()).unwrap()
+        }
+    }
+
+    /// The thread of a private question is ephemeral and can run nothing: its tools are the ones
+    /// Yunta serves. A thread of a run is kept, to be resumed, and asks.
+    #[tokio::test]
+    async fn only_a_private_question_starts_an_isolated_thread() {
+        let machine = Machine::new();
+        for (name, state_access) in [
+            ("question", StateAccess::LoginOnly),
+            ("step", StateAccess::ReadWrite),
+        ] {
+            let session = machine.opens(name, state_access, &[("ISOLATES", "")]).await;
+            session.unwrap().control.close().await.unwrap();
+        }
+        let tree = machine.tree.to_string_lossy();
         assert_eq!(
-            started,
-            [
-                json!([true, "danger-full-access", "never"]),
-                json!([null, null, "on-request"])
-            ]
+            machine.started("question"),
+            json!({
+                "cwd": tree,
+                "ephemeral": true,
+                "isolatedDynamicTools": true,
+                "dynamicTools": [{
+                    "type": "function",
+                    "name": "shout",
+                    "description": "Says it louder.",
+                    "inputSchema": { "type": "object" },
+                }],
+                "environments": [],
+                "sandbox": "read-only",
+                "approvalPolicy": "never",
+                "baseInstructions": "",
+                "developerInstructions": "",
+            })
+        );
+        assert_eq!(
+            machine.started("step"),
+            json!({ "cwd": tree, "approvalPolicy": "on-request" })
+        );
+    }
+
+    /// An older Codex ignores what it does not know, and would read by running commands.
+    #[tokio::test]
+    async fn a_codex_that_does_not_isolate_the_thread_gets_no_question() {
+        let machine = Machine::new();
+        let session = machine.opens("question", StateAccess::LoginOnly, &[]).await;
+        assert!(
+            matches!(&session, Err(ProviderError::Unsupported(why)) if why.contains("0.179")),
+            "{:?}",
+            session.err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_private_question_is_told_what_its_tools_read() {
+        let machine = Machine::new();
+        let calls = json!([
+            ["shout", { "words": "narwhal" }],
+            ["shout", {}],
+            ["exec_command", { "cmd": "cat auth.json" }],
+        ]);
+        let env = [("ISOLATES", ""), ("CALLS", &calls.to_string())];
+        let session = machine
+            .opens("question", StateAccess::LoginOnly, &env)
+            .await;
+        let mut session = session.unwrap();
+        let turn = Turn {
+            id: "1".to_string(),
+            prompt: "Read it.".to_string(),
+        };
+        session.control.send(turn).await.unwrap();
+        let said = loop {
+            match session.events.recv().await.unwrap() {
+                SessionEvent::TurnEnded { response_text, .. } => break response_text,
+                SessionEvent::Ended(end) => panic!("it ended before its answer: {end:?}"),
+                _ => {}
+            }
+        };
+        session.control.close().await.unwrap();
+        assert_eq!(
+            said,
+            "True NARWHAL\nFalse Say `words`.\nFalse There is no tool `exec_command`.\n"
         );
     }
 }

@@ -1065,6 +1065,7 @@ fn jira_truncation_closes_open_code_fence_so_adf_preserves_clickable_gatelink() 
         resolved_option: None,
         resolved_text: None,
         operation_inputs: BTreeMap::new(),
+        about_the_checks: false,
         launch_issues: Vec::new(),
         config_drift: None,
     };

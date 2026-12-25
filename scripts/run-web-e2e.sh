@@ -68,7 +68,7 @@ EOF
 case "\$PWD" in
   */desk) session=fixture-codex-question
     turn='
-      {"action":"voice","text":"It waits for you at \`review\`. [[r1]] <draft>Name the limit.</draft>"},
+      {"action":"voice","text":"It waits for you at \`review\`. {marker} <draft>Name the limit.</draft>"},
       {"action":"usage","input":900,"output":30,"cached":0}' ;;
   *) session=fixture-codex
     turn='

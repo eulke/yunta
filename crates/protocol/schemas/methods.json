@@ -3091,7 +3091,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The step it stands for. Absent for a stop that stands for several undecided ones."
+                "description": "The step it stands for, or `delivery` for the end of the run. Absent for a stop that stands\nfor several undecided ones."
               },
               "runners": {
                 "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
@@ -4583,7 +4583,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The step it stands for. Absent for a stop that stands for several undecided ones."
+                "description": "The step it stands for, or `delivery` for the end of the run. Absent for a stop that stands\nfor several undecided ones."
               },
               "runners": {
                 "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
@@ -6320,7 +6320,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The step it stands for. Absent for a stop that stands for several undecided ones."
+                "description": "The step it stands for, or `delivery` for the end of the run. Absent for a stop that stands\nfor several undecided ones."
               },
               "runners": {
                 "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
@@ -8071,7 +8071,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The step it stands for. Absent for a stop that stands for several undecided ones."
+                "description": "The step it stands for, or `delivery` for the end of the run. Absent for a stop that stands\nfor several undecided ones."
               },
               "runners": {
                 "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
@@ -9859,7 +9859,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The step it stands for. Absent for a stop that stands for several undecided ones."
+                "description": "The step it stands for, or `delivery` for the end of the run. Absent for a stop that stands\nfor several undecided ones."
               },
               "runners": {
                 "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
@@ -11650,7 +11650,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The step it stands for. Absent for a stop that stands for several undecided ones."
+                "description": "The step it stands for, or `delivery` for the end of the run. Absent for a stop that stands\nfor several undecided ones."
               },
               "runners": {
                 "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
@@ -13417,7 +13417,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The step it stands for. Absent for a stop that stands for several undecided ones."
+                "description": "The step it stands for, or `delivery` for the end of the run. Absent for a stop that stands\nfor several undecided ones."
               },
               "runners": {
                 "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
@@ -15427,7 +15427,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The step it stands for. Absent for a stop that stands for several undecided ones."
+                "description": "The step it stands for, or `delivery` for the end of the run. Absent for a stop that stands\nfor several undecided ones."
               },
               "runners": {
                 "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
@@ -17181,7 +17181,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The step it stands for. Absent for a stop that stands for several undecided ones."
+                "description": "The step it stands for, or `delivery` for the end of the run. Absent for a stop that stands\nfor several undecided ones."
               },
               "runners": {
                 "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
@@ -28893,7 +28893,7 @@
               },
               "next_nodes": {
                 "default": [],
-                "description": "The steps the run goes on with, when it does not send work back: the ones the answer lets\nstart. Empty when only the delivery is left.",
+                "description": "The steps the run goes on with, when it does not send work back: the ones the answer lets\nstart. Empty when only the delivery is left, and when a call has to end to know them.",
                 "items": {
                   "$ref": "#/$defs/NodePath"
                 },
@@ -30064,6 +30064,10 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Full hydrated view of a decision returned by `decision.get`.",
         "properties": {
+          "about_the_checks": {
+            "description": "Whether what failed is the checks of a delivery and not the step at `node`, which has not\nstarted: a retry judges the same commit again. Never true of another kind.",
+            "type": "boolean"
+          },
           "base_criteria": {
             "default": [],
             "items": {
@@ -30799,7 +30803,7 @@
               },
               "next_nodes": {
                 "default": [],
-                "description": "The steps the run goes on with, when it does not send work back: the ones the answer lets\nstart. Empty when only the delivery is left.",
+                "description": "The steps the run goes on with, when it does not send work back: the ones the answer lets\nstart. Empty when only the delivery is left, and when a call has to end to know them.",
                 "items": {
                   "$ref": "#/$defs/NodePath"
                 },
@@ -31970,6 +31974,10 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Full hydrated view of a decision returned by `decision.get`.",
         "properties": {
+          "about_the_checks": {
+            "description": "Whether what failed is the checks of a delivery and not the step at `node`, which has not\nstarted: a retry judges the same commit again. Never true of another kind.",
+            "type": "boolean"
+          },
           "base_criteria": {
             "default": [],
             "items": {
@@ -33420,7 +33428,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The step it stands for. Absent for a stop that stands for several undecided ones."
+                "description": "The step it stands for, or `delivery` for the end of the run. Absent for a stop that stands\nfor several undecided ones."
               },
               "runners": {
                 "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",
@@ -61113,7 +61121,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The step it stands for. Absent for a stop that stands for several undecided ones."
+                "description": "The step it stands for, or `delivery` for the end of the run. Absent for a stop that stands\nfor several undecided ones."
               },
               "runners": {
                 "description": "The runners the sessions of an agent start on, before their fallbacks: one for each of\nits reviewers. Empty for every other kind.",

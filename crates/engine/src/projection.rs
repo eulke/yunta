@@ -2474,7 +2474,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
 
     let raw_notes = decision_notes.on(decision_id).cloned().unwrap_or_default();
 
-    let next_steps = effective_workflow
+    let next_steps = workflow
         .filter(|_| matches!(kind, DecisionKind::Gate | DecisionKind::Reopen))
         .and_then(|workflow| NextSteps::at(decision_id, workflow, events, blobs));
     let gate_shows_findings = gate_node_def.is_some_and(|g| {
@@ -2696,10 +2696,15 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             // The step that waits for the answer goes on with it.
             _ => vec![node.clone()],
         };
+        // A step may build another plan than the one the gate shows, or write its own.
         let builds_the_plan = next_nodes.iter().any(|next| {
-            let step = effective_workflow.and_then(|workflow| workflow.nodes.get(&next.leaf()));
+            let builds = plan_binding_for_task_start(target_opened_seq, next);
             kind == DecisionKind::Gate
-                && step.is_some_and(|step| matches!(step.kind, NodeKind::Tasks(_)))
+                && next.parent() == call_parent
+                && builds.is_some_and(|(source, plan)| {
+                    latest_plan_source.as_ref() == Some(&source)
+                        && latest_plan_digest.as_ref() == Some(&plan)
+                })
         });
         let settles_findings = if !recovery && opt.to.is_none() {
             open_finding_counts.clone()
@@ -2982,6 +2987,22 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         None
     };
 
+    let red_checks = (kind == DecisionKind::Failure)
+        .then(|| {
+            let before = events.iter().rev();
+            let mut before = before.filter(|event| event.seq.get() < target_opened_seq);
+            before.find_map(|event| match &event.body {
+                EventBody::DeliveryJudged {
+                    delivery_point,
+                    results,
+                    ..
+                } if delivery_point == node.as_str() => Some(results),
+                _ => None,
+            })
+        })
+        .flatten()
+        .filter(|results| results.iter().any(|one| !one.verdict.passed()));
+
     let mut question = if let Some(request) = request_question {
         request
     } else if let Some(qdoc) = &questions {
@@ -2994,18 +3015,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             format!("{} questions on {node}", qdoc.questions.len())
         }
     } else if kind == DecisionKind::Failure {
-        let before = events.iter().rev();
-        let mut before = before.filter(|event| event.seq.get() < target_opened_seq);
-        let judged = before.find_map(|event| match &event.body {
-            EventBody::DeliveryJudged {
-                delivery_point,
-                results,
-                ..
-            } if delivery_point == node.as_str() => Some(results),
-            _ => None,
-        });
-        let red = judged.filter(|results| results.iter().any(|one| !one.verdict.passed()));
-        failure_asks(&red.map_or_else(
+        failure_asks(&red_checks.map_or_else(
             || yunta_domain::outline::step_name(&node),
             |results| checks_label(results),
         ))
@@ -3040,6 +3050,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             resolved_option,
             resolved_text,
             operation_inputs: BTreeMap::new(),
+            about_the_checks: red_checks.is_some(),
             launch_issues,
             config_drift: None,
         },

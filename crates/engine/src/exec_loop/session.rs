@@ -3850,6 +3850,7 @@ async fn run_assigned_session(
                 mcp_socket: Some(tool_server.socket_path().to_path_buf()),
                 yunta_binary: helper_bin,
                 skills: inv.skills.clone(),
+                reading_tools: Vec::new(),
                 resume_handle: resume_handle.clone(),
                 policy: Arc::clone(&policy) as Arc<dyn PolicyBroker>,
                 redactor: session_redactor.clone(),

@@ -613,7 +613,7 @@ fn state_says(run: &RunView, node: &NodeRouteView) -> String {
         "Optional"
     } else if node.visits == 0 && ended {
         "Not visited"
-    } else if run.status == RunStatus::Stopped && node.status == "running" {
+    } else if node.status == "stopped" {
         "Stopped"
     } else {
         return node.status.replace('_', " ");

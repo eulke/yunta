@@ -22,12 +22,12 @@
       thread 'store::keeps_deliveries' panicked at tests/store.rs:18:
       could not connect to postgres at 127.0.0.1:5432: connection refused (os error 61)
       test result: FAILED. 213 passed; 1 failed
-      A retry runs the same step again on the same commit. To change the code, answer with what should
+      A retry runs the checks again on the same commit. To change the code, answer with what should
       change, or stop the run and start over.
       yunta practice --failure practices it in a project of its own, with no provider.
 
      ┌ ! tests failed. How should the run go on? ───────────────────────────────────────────────────────┐
-     │   Retry runs the same step again on the same commit.                                             │
+     │   Retry runs the checks again on the same commit.                                                │
      │ Add a note to your answer…                                                                       │
      │                                                        2 [Stop run]  1 [Retry the checks → ship] │
      └──────────────────────────────────────────────────────────────────────────────────────────────────┘

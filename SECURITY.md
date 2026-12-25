@@ -62,7 +62,7 @@ Documented Linux socket limit: covering `$HOME`, Yunta's data directory, `/run`,
 | Claude Code or Codex, key through gateway | No | The CLI receives a short-lived run token; the off-machine gateway injects the real upstream key. | Closed by design. |
 | All providers | Forge token: No | Only the daemon uses forge tokens, strictly outside the box. | Closed by design. |
 
-A [question about a run](docs/explanation/security-and-sessions.md#questions-about-a-run) is a session that reads less. On Claude Code its tools open only the question's own files and the run's worktree, so they do not reach the login. On Codex the table holds.
+A [question about a run](docs/explanation/security-and-sessions.md#questions-about-a-run) is a session that reads less. Its tools open only the question's own files and the run's worktree, so they do not reach the login.
 
 ### Other user secrets by location
 

@@ -49,12 +49,13 @@ pub(super) enum About {
         question: String,
         detail: String,
     },
-    /// A step that failed, or the run's own checks.
+    /// A step that failed.
     Failure {
-        what: String,
         cause: Option<Failure>,
         attempt: u32,
     },
+    /// The run's own checks, by what they go by, which failed before the step started.
+    RedChecks(String),
 }
 
 pub(super) struct Answer {
@@ -70,14 +71,15 @@ impl Asked {
     /// What waits for the answer: the agent that asked, the checks that failed, or the step.
     pub(super) fn whom(&self) -> String {
         match (&self.about, &self.asker) {
-            (About::Failure { what, .. }, _) => what.clone(),
+            (About::RedChecks(checks), _) => checks.clone(),
             (_, Some(asker)) => asker.clone(),
             (_, None) => step_name(&self.node),
         }
     }
 
     pub(super) fn prompt(&self) -> &'static str {
-        let sends_back = self.menu.iter().any(|option| option.to.is_some());
+        let mut offered = self.menu.iter().filter(|option| option.offered);
+        let sends_back = offered.any(|option| option.to.is_some());
         match &self.about {
             About::Gate { external: true, .. } => "Comment on the pull request, not here",
             About::Gate { plan: Some(_), .. } if sends_back => "What should change in the plan?",
@@ -132,7 +134,7 @@ impl Asked {
                     None => format!("{whom} has a question"),
                 }
             }
-            About::Failure { .. } => words::failure_asks(&whom),
+            About::Failure { .. } | About::RedChecks(_) => words::failure_asks(&whom),
         }
     }
 
@@ -175,7 +177,8 @@ impl Asked {
             }
             About::Questions(_) => format!("{} waits for the answer.", self.whom()),
             About::Asks { detail, .. } => detail.clone(),
-            About::Failure { cause, attempt, .. } => {
+            About::RedChecks(_) => self.way_on(run, waits, "the checks").unwrap_or_default(),
+            About::Failure { cause, attempt } => {
                 let mut said = Vec::new();
                 if let Some(cause) = cause {
                     said.push(words::sentence(&words::failure(
@@ -185,26 +188,28 @@ impl Asked {
                     )));
                     said.extend(words::fix(cause, from.remote));
                 }
-                // The menu of a step nobody can run again holds only the way out, and its
-                // label goes on with the reason.
-                match self.menu.as_slice() {
-                    [stop] if cause.is_none() => {
-                        said.extend(words::said_after(self.kind, &stop.label).map(words::sentence));
-                    }
-                    menu if menu.iter().any(|option| option.id.as_str() == "retry") => {
-                        said.push(
-                            if run.status == RunStatus::Stopped {
-                                "Retry records your choice. The run stays stopped until you resume on this commit."
-                            } else {
-                                "Retry runs the same step again on the same commit."
-                            }
-                            .to_owned(),
-                        );
-                    }
-                    _ => {}
-                }
+                said.extend(self.way_on(run, waits, "the same step"));
                 said.join(" ")
             }
+        }
+    }
+
+    /// What there is to do about a failure, where a retry runs `again`.
+    fn way_on(&self, run: &RunState, waits: bool, again: &str) -> Option<String> {
+        let unexplained = !matches!(&self.about, About::Failure { cause: Some(_), .. });
+        match self.menu.as_slice() {
+            // The menu of a step nobody can run again holds only the way out, and its label goes
+            // on with the reason.
+            [stop] if unexplained => words::said_after(self.kind, &stop.label).map(words::sentence),
+            menu if waits && menu.iter().any(|option| option.id.as_str() == "retry") => {
+                Some(if run.status == RunStatus::Stopped {
+                    "Retry records your choice. The run stays stopped until you resume on this commit."
+                        .to_owned()
+                } else {
+                    format!("Retry runs {again} again on the same commit.")
+                })
+            }
+            _ => None,
         }
     }
 

@@ -122,6 +122,7 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum TurnAction {
+    /// [`MARKER`] in it stands for a source of the message the double was sent.
     Voice {
         text: String,
     },
@@ -183,6 +184,12 @@ pub enum TurnAction {
     CallBridgeTool {
         tool: String,
         arg: String,
+    },
+    /// Calls a tool Yunta serves to a CLI that may run nothing, and says as voice what it was
+    /// told. Only Codex has such calls.
+    CallReadingTool {
+        tool: String,
+        arguments: serde_json::Value,
     },
     PrintEnv,
     /// Loads the person's own content from where the real CLI loads it and says what it loaded
@@ -307,6 +314,25 @@ pub fn invoke_bridge_tool(
         .unwrap_or("")
         .to_string();
     Ok(text)
+}
+
+/// Stands in the text of a [`TurnAction::Voice`] for the first marker of a source, `[[…]]`, in
+/// the message the double was sent. Each question has its own, so no script can write one.
+pub const MARKER: &str = "{marker}";
+
+/// `actions` with [`MARKER`] in their words replaced by what it stands for in `message`.
+#[must_use]
+pub fn citing_a_source_of(message: &str, mut actions: Vec<TurnAction>) -> Vec<TurnAction> {
+    let first = message.split_once("[[").and_then(|(_, rest)| {
+        let (name, _) = rest.split_once("]]")?;
+        Some(format!("[[{name}]]"))
+    });
+    for action in &mut actions {
+        if let TurnAction::Voice { text } = action {
+            *text = text.replace(MARKER, first.as_deref().unwrap_or_default());
+        }
+    }
+    actions
 }
 
 /// `actions` with those a double of `cli`, started with `args`, carries out without a word to
