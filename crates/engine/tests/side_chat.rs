@@ -26,7 +26,9 @@ use yunta_engine::side_chat::{Person, Reader};
 use yunta_engine::thread::RunReader;
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::{DecisionResolveParams, RunDeleteParams, RunRequest};
+use yunta_protocol::methods::{
+    DecisionResolveParams, RunDeleteParams, RunRequest, RunResumeParams,
+};
 use yunta_protocol::side_chat::{
     ExchangeState, ReferenceTarget, RunReference, SideChat, SideChatExchange,
 };
@@ -167,11 +169,17 @@ impl SessionControl for Control {
     }
 }
 
-/// Hands every session of a question to the test, and every session of the run to a double that
-/// writes the plan.
+/// Which sessions the test plays: those of every question, and those of the run while it holds
+/// its agents. A double that writes the plan plays the rest.
+#[derive(Clone)]
+struct Stage {
+    clis: mpsc::UnboundedSender<Cli>,
+    holds_agents: Arc<AtomicBool>,
+}
+
 struct Providers {
     kind: ProviderKind,
-    asked: mpsc::UnboundedSender<Cli>,
+    stage: Stage,
 }
 
 impl ProviderRuntime for Providers {
@@ -181,7 +189,8 @@ impl ProviderRuntime for Providers {
 
     fn open(&self, spec: SessionSpec) -> BoxFuture<'_, Result<Session, ProviderError>> {
         Box::pin(async move {
-            if spec.step_id.as_deref() != Some("side-chat") {
+            let answers = spec.step_id.as_deref() == Some("side-chat");
+            if !answers && !self.stage.holds_agents.load(Ordering::SeqCst) {
                 let mode = ProtocolTestMode::AutoFulfillWithPlan {
                     plan: Box::new(plan()),
                 };
@@ -197,7 +206,8 @@ impl ProviderRuntime for Providers {
                 events: events_in.downgrade(),
                 turns: turns_in,
             };
-            self.asked
+            self.stage
+                .clis
                 .send(Cli {
                     spec,
                     events: events_in,
@@ -309,6 +319,10 @@ fn code_in(message: &str) -> Option<PathBuf> {
     line.split('`').nth(1).map(PathBuf::from)
 }
 
+fn alice() -> Actor {
+    Actor::person("alice", Surface::Cli)
+}
+
 fn local() -> Reader {
     Reader {
         person: Person::Local,
@@ -378,7 +392,7 @@ struct World {
     now: Arc<AtomicI64>,
     driver: Arc<Engine>,
     daemon: Arc<Engine>,
-    asked: mpsc::UnboundedSender<Cli>,
+    stage: Stage,
     clis: mpsc::UnboundedReceiver<Cli>,
     run: RunView,
 }
@@ -404,9 +418,13 @@ impl World {
         git.run(&repo, &["init", "-b", "main"]).unwrap();
         git.commit_all(&repo, "initial").unwrap();
         let now = Arc::new(AtomicI64::new(1_750_000_000_000));
-        let (asked, clis) = mpsc::unbounded_channel();
-        let driver = open_engine(root.path(), &kept, &now, true, &asked);
-        let daemon = open_engine(root.path(), &kept, &now, false, &asked);
+        let (played, clis) = mpsc::unbounded_channel();
+        let stage = Stage {
+            clis: played,
+            holds_agents: Arc::default(),
+        };
+        let driver = open_engine(root.path(), &kept, &now, true, &stage);
+        let daemon = open_engine(root.path(), &kept, &now, false, &stage);
         let run = driver
             .start_run(
                 &RunRequest {
@@ -416,7 +434,7 @@ impl World {
                     ),
                     ..RunRequest::default()
                 },
-                Actor::person("alice", Surface::Cli),
+                alice(),
             )
             .await
             .unwrap();
@@ -427,7 +445,7 @@ impl World {
             now,
             driver,
             daemon,
-            asked,
+            stage,
             clis,
             run,
         }
@@ -445,7 +463,7 @@ impl World {
     }
 
     fn another_daemon(&self) -> Arc<Engine> {
-        open_engine(self.root.path(), &self.kept, &self.now, false, &self.asked)
+        open_engine(self.root.path(), &self.kept, &self.now, false, &self.stage)
     }
 
     fn passes(&self, time: Duration) {
@@ -453,10 +471,10 @@ impl World {
         self.now.fetch_add(ms, Ordering::SeqCst);
     }
 
-    /// Answers the gate as somebody who saw the run when it reached it, and lets the run go on.
-    async fn answers(&self, option: &str, text: Option<&str>) {
+    /// The answer to the gate of somebody who saw the run when it reached it.
+    fn answer(&self, option: &str, text: Option<&str>) -> DecisionResolveParams {
         let gate = self.run.decisions.iter().find(|d| d.open).unwrap();
-        let answer = DecisionResolveParams {
+        DecisionResolveParams {
             run_id: self.id().clone(),
             decision_id: gate.id.clone(),
             option: OptionId::parse(option).unwrap(),
@@ -466,9 +484,57 @@ impl World {
             model: None,
             delegated_actor: None,
             expected_revision: Some(self.run.revision),
+        }
+    }
+
+    /// Answers the gate and lets the run go on.
+    async fn answers(&self, option: &str, text: Option<&str>) {
+        let answer = self.answer(option, text);
+        self.driver
+            .resolve_decision(&answer, alice())
+            .await
+            .unwrap();
+    }
+
+    /// Stops the run with an agent halfway through the second round of the plan, `worked` after
+    /// it started.
+    async fn stops_the_next_round(&mut self, worked: Duration) {
+        self.stage.holds_agents.store(true, Ordering::SeqCst);
+        let (driver, answer) = (
+            Arc::clone(&self.driver),
+            self.answer("adjust", Some("Say why.")),
+        );
+        let goes_on =
+            tokio::spawn(async move { driver.resolve_decision(&answer, alice()).await.unwrap() });
+        let mut agent = self.cli().await;
+        agent.message().await;
+        self.passes(worked);
+        self.driver.stop_run(self.id(), alice()).await.unwrap();
+        // Its process ends with the stop, and its last words with it.
+        drop(agent);
+        within(goes_on).await.unwrap();
+        self.stage.holds_agents.store(false, Ordering::SeqCst);
+    }
+
+    async fn resumes(&self) {
+        let resume = RunResumeParams {
+            run_id: self.id().clone(),
+            grant_tokens: None,
+            runner_override: None,
+            model: None,
+            delegated_actor: None,
         };
-        let signed = Actor::person("alice", Surface::Cli);
-        self.driver.resolve_decision(&answer, signed).await.unwrap();
+        self.driver.resume_run(&resume, alice()).await.unwrap();
+    }
+
+    /// What the CLI that answers a question gets to read.
+    async fn page(&mut self) -> String {
+        self.asks(&local(), "How is it going?").await;
+        let mut cli = self.cli().await;
+        let message = cli.message().await;
+        cli.ends(None).await;
+        self.sees_the_end(&local()).await;
+        message
     }
 
     fn thread(&self, who: &Reader) -> RunThread {
@@ -532,7 +598,7 @@ fn open_engine(
     kept: &Kept,
     now: &Arc<AtomicI64>,
     external_sandbox: bool,
-    asked: &mpsc::UnboundedSender<Cli>,
+    stage: &Stage,
 ) -> Arc<Engine> {
     let now = Arc::clone(now);
     let clock: Clock = Arc::new(move || Timestamp::from_millis(now.fetch_add(1, Ordering::SeqCst)));
@@ -561,11 +627,11 @@ fn open_engine(
     };
     let claude = ProviderId::parse("claude").unwrap();
     engine.record_models(&HostConfig::default(), &claude, offered);
-    let asked = asked.clone();
+    let stage = stage.clone();
     engine.set_provider_factory(Arc::new(move |kind| {
         Box::new(Providers {
             kind,
-            asked: asked.clone(),
+            stage: stage.clone(),
         })
     }));
     Arc::new(engine)
@@ -866,7 +932,7 @@ async fn whatever_takes_a_run_away_ends_its_answers_first() {
 
     world.asks(&local(), "What did I miss?").await;
     let cli = world.cli().await;
-    let actor = Actor::person("alice", Surface::Cli);
+    let actor = alice();
     world.daemon.close_run(world.id(), actor).await.unwrap();
     assert!(cli.is_closed());
     let chat = world.sees_the_end(&local()).await;
@@ -1348,6 +1414,55 @@ async fn a_failed_check_is_told_with_what_it_printed() {
     let chat = world.sees_the_end(&local()).await;
     assert_eq!(last(&chat).answer, "The check ended with exit 3.");
     assert_eq!(last(&chat).cites.len(), 1);
+}
+
+/// A run that stopped with an agent halfway says how long the step had been going, and neither
+/// that it goes on nor that its agent did its work. Once somebody resumes the run, the step is
+/// told by its new visit.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/domain/src/fold.rs`,
+/// `crates/domain/src/outline.rs`
+#[tokio::test]
+async fn a_step_the_run_left_halfway_is_told_as_cut() {
+    let mut world = World::at_the_gate().await;
+    world.stops_the_next_round(Duration::from_secs(140)).await;
+    world.passes(Duration::from_secs(600));
+    let page = world.page().await;
+    for words in [
+        "`plan` (agent): left halfway, because the run stopped there.",
+        "It had been going for 2m 20s when the run stopped. This was visit 2.",
+        "on `plan`: its session ended.",
+    ] {
+        assert!(page.contains(words), "`{words}` is not in:\n{page}");
+    }
+    for words in ["It has been going for", "on `plan`: finished."] {
+        assert!(!page.contains(words), "`{words}` is in:\n{page}");
+    }
+
+    world.resumes().await;
+    let page = world.page().await;
+    for words in ["`plan` (agent): done.", "This was visit 3."] {
+        assert!(page.contains(words), "`{words}` is not in:\n{page}");
+    }
+    assert!(!page.contains("when the run stopped"), "{page}");
+}
+
+/// A gate asks the same thing before and after a stop, so the time it waits goes on.
+///
+/// Reached by: `crates/domain/src/fold.rs`
+#[tokio::test]
+async fn a_gate_a_stopped_run_waited_at_goes_on_waiting_after_it() {
+    let mut world = World::at_the_gate().await;
+    world.passes(Duration::from_secs(60));
+    world.driver.stop_run(world.id(), alice()).await.unwrap();
+    world.passes(Duration::from_secs(60));
+    let page = world.page().await;
+    let stopped = "It had been going for 1m when the run stopped.";
+    assert!(page.contains(stopped), "{page}");
+    world.resumes().await;
+    world.passes(Duration::from_secs(60));
+    let page = world.page().await;
+    assert!(page.contains("It has been going for 3m."), "{page}");
 }
 
 /// What answers is the run's own provider on its light choice, at the version it lists today. An

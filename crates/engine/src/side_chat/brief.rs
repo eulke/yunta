@@ -267,23 +267,43 @@ fn short_commit(commit: &str) -> &str {
     commit.get(..SHORT_COMMIT).unwrap_or(commit)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct VisitTime {
-    pub(super) visit: u32,
-    pub(super) from: Timestamp,
-    /// Absent while it goes on.
-    pub(super) to: Option<Timestamp>,
+    visit: u32,
+    from: Timestamp,
+    end: VisitEnd,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum VisitEnd {
+    GoesOn,
+    Ended(Timestamp),
+    /// The run stopped with the visit halfway.
+    Cut(Timestamp),
+}
+
+impl VisitTime {
+    /// How long its step took, in milliseconds. Absent while it goes on and when the run left it
+    /// halfway.
+    pub(super) fn took(&self) -> Option<i64> {
+        match self.end {
+            VisitEnd::Ended(to) => Some(since(self.from, to)),
+            VisitEnd::GoesOn | VisitEnd::Cut(_) => None,
+        }
+    }
 }
 
 pub(super) fn step_times(events: &[Event]) -> BTreeMap<NodePath, Vec<VisitTime>> {
     let mut times: BTreeMap<NodePath, Vec<VisitTime>> = BTreeMap::new();
+    let mut state = RunState::default();
     for event in events {
+        state = fold(state, event);
         match &event.body {
             EventBody::NodeStarted { node, visit, .. } => {
                 times.entry(node.clone()).or_default().push(VisitTime {
                     visit: *visit,
                     from: event.at,
-                    to: None,
+                    end: VisitEnd::GoesOn,
                 });
             }
             EventBody::NodeFinished { node, visit, .. }
@@ -292,7 +312,26 @@ pub(super) fn step_times(events: &[Event]) -> BTreeMap<NodePath, Vec<VisitTime>>
                     .get_mut(node)
                     .and_then(|visits| visits.iter_mut().rfind(|time| time.visit == *visit));
                 if let Some(time) = open {
-                    time.to = Some(event.at);
+                    time.end = VisitEnd::Ended(event.at);
+                }
+            }
+            EventBody::RunStopped { .. } | EventBody::RunFinished { .. } | EventBody::RunClosed => {
+                for time in times.values_mut().flatten() {
+                    if matches!(time.end, VisitEnd::GoesOn) {
+                        time.end = VisitEnd::Cut(event.at);
+                    }
+                }
+            }
+            // An open question and a workflow inside this one go on in the same visit. Any other
+            // step starts again in another.
+            EventBody::RunResumed { .. } => {
+                for (node, visits) in &mut times {
+                    let goes_on = state.nodes.get(node).is_some_and(|step| step.in_flight)
+                        || state.open_decisions.values().any(|open| open.node == *node);
+                    let cut = |time: &&mut VisitTime| matches!(time.end, VisitEnd::Cut(_));
+                    if let Some(time) = visits.last_mut().filter(cut).filter(|_| goes_on) {
+                        time.end = VisitEnd::GoesOn;
+                    }
                 }
             }
             _ => {}
@@ -519,14 +558,14 @@ impl Writer<'_> {
             .get(node)
             .and_then(|visits| visits.last().copied());
         if let Some(time) = last {
-            let took = match time.to {
-                Some(to) => format!(" It took {}.", span(since(time.from, to))),
-                None => format!(
-                    " It has been going for {}.",
-                    span(since(time.from, record.now))
-                ),
-            };
-            line.push_str(&took);
+            let took = |to| span(since(time.from, to));
+            line.push_str(&match time.end {
+                VisitEnd::Ended(to) => format!(" It took {}.", took(to)),
+                VisitEnd::Cut(at) => {
+                    format!(" It had been going for {} when the run stopped.", took(at))
+                }
+                VisitEnd::GoesOn => format!(" It has been going for {}.", took(record.now)),
+            });
             if time.visit > 1 {
                 line.push_str(&format!(" This was visit {}.", time.visit));
             }
@@ -715,7 +754,7 @@ impl Writer<'_> {
         } else if session.parked {
             "waiting for an answer"
         } else {
-            "finished"
+            "its session ended"
         };
         let on = task.map_or_else(String::new, |task| format!(", task `{task}`"));
         let model = self.models.get(&session.id).unwrap_or(&session.model_name);

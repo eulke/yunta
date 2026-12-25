@@ -19,7 +19,7 @@ use yunta_protocol::thread::RunThread;
 use yunta_protocol::views::{RunView, SessionView, VoiceMessage};
 use yunta_store::traits::EventStore as _;
 
-use super::brief::{step_times, RunRecord, StandingPlan, StepWords};
+use super::brief::{step_times, RunRecord, StandingPlan, StepWords, VisitTime};
 use crate::changes::Unread;
 use crate::engine::{store_error_to_protocol, Engine};
 use crate::notes::AnswerDraft;
@@ -215,11 +215,7 @@ impl Engine {
         let mut taken: BTreeMap<NodePath, Vec<i64>> = BTreeMap::new();
         for other in alike.into_iter().take(COMPARED_RUNS) {
             for (node, visits) in step_times(&self.events_for_run(&other.run)?) {
-                let last = visits.iter().rev().find_map(|time| {
-                    let to = time.to?;
-                    Some(to.as_millis().saturating_sub(time.from.as_millis()))
-                });
-                if let Some(took) = last {
+                if let Some(took) = visits.iter().rev().find_map(VisitTime::took) {
                     taken.entry(node).or_default().push(took);
                 }
             }
