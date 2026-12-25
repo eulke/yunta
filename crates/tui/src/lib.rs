@@ -3710,6 +3710,7 @@ nodes:
                     rebound,
                     granted,
                     picked: None,
+                    warnings: Vec::new(),
                 },
             });
             assert_eq!(app.screen, ScreenId::RunMap);
@@ -3799,6 +3800,49 @@ nodes:
         );
     }
 
+    /// A resumed run runs on its screen as soon as the resume is recorded, with the model the
+    /// person picked and what to know of it under its header, and stays as it was when they gave
+    /// it nothing.
+    ///
+    /// Reached by: `crates/tui/src/intent.rs`, `crates/tui/src/state.rs`, `crates/render/src/plan.rs`
+    #[test]
+    fn a_resumed_run_says_what_it_goes_on_with() {
+        use serde_json::json;
+        use yunta_domain::event::RunStatus;
+
+        let warning =
+            "Claude Code does not list `claude-haiku-9-9`. Yunta passes it as you wrote it.";
+        let haiku = json!({
+            "provider": "claude", "cli": "claude", "id": "claude-haiku-9-9",
+            "name": "Haiku 9.9", "effort": "high",
+        });
+        let mut app = seeded_app();
+        app.on_resize(160, 40);
+        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert_eq!(app.screen, ScreenId::RunMap);
+        let mut run = app.active_run.clone().unwrap();
+        let resume = Effect::ResumeRun {
+            run_id: run.id.clone(),
+            model: None,
+        };
+        assert_eq!(resume.to_rpc_params()["return_after_commit"], true);
+
+        run.decisions.clear();
+        run.status = RunStatus::Running;
+        run.revision += 1;
+        let _ = app.apply_news(resume.decode_response(json!({ "run": run })));
+        assert_eq!(app.active_run.as_ref(), Some(&run));
+        assert_eq!(app.run_message, None);
+
+        run.revision += 1;
+        let answer = json!({ "run": run, "picked": haiku, "warnings": [warning] });
+        let _ = app.apply_news(resume.decode_response(answer));
+        assert_eq!(app.active_run.as_ref(), Some(&run));
+        let text = paint(&mut app);
+        assert!(text.contains("goes on with Haiku 9.9 · High"), "{text}");
+        assert!(text.contains(&format!("warning: {warning}")), "{text}");
+    }
+
     fn runner_change(runner: &str, from: Option<&str>, to: &str) -> RunnerChangeView {
         RunnerChangeView {
             runner: yunta_domain::id::RunnerName::parse(runner).unwrap(),
@@ -3839,6 +3883,7 @@ nodes:
                 ],
                 granted: Some("zq granted node sort 7m 30s more of wall time".into()),
                 picked: None,
+                warnings: Vec::new(),
             },
         });
         assert_eq!(app.screen, ScreenId::RunMap);
@@ -3880,6 +3925,7 @@ nodes:
                         .collect(),
                     granted: None,
                     picked: None,
+                    warnings: Vec::new(),
                 },
             });
             render_app_to_text(&mut app, 60, 24, &TuiTheme::plain_unicode())

@@ -231,6 +231,7 @@ async fn resume(
         runner_override: runner.map(|name| RunnerName::parse(name).unwrap()),
         model: model.map(|text| text.parse().unwrap()),
         grant_tokens: None,
+        return_after_commit: false,
         delegated_actor: None,
     };
     engine.resume_run(&params, alice()).await

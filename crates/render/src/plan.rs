@@ -17,6 +17,7 @@ use yunta_domain::document::{
     FindingSeverity, Part, Passage, QuestionType, QuestionsDocument, TaskCriterion, TaskItem,
     TasksDocument,
 };
+use yunta_domain::model::ExactModel;
 use yunta_protocol::methods::DecisionResolveResult;
 use yunta_protocol::views::{
     ConfigDriftView, DecisionMenuEntry, DecisionView, FindingView, LaunchIssueView, NoteState,
@@ -1230,20 +1231,41 @@ pub fn runner_change_line(change: &RunnerChangeView) -> String {
 
 /// The lines every surface says after a resolution, in order: `applied runners.builder  Latest
 /// Opus on Claude Code -> Gemini Neon on Antigravity` for each runner `rebind` applied, then the
-/// sentence of what `grant` raised, then `goes on with GPT 6.3 Astra · Low` for the model a person
-/// picked for `retry`. They are the result's rows, never the rows the decision showed, because
-/// `rebind` applies the configuration as it stands when the answer is recorded. Empty when the
-/// answer applied none of them.
+/// sentence of what `grant` raised, then the [`goes_on_lines`] of a `retry` or a `rebind`. They
+/// are the result's rows, never the rows the decision showed, because `rebind` applies the
+/// configuration as it stands when the answer is recorded. Empty when the answer applied none of
+/// them.
 #[must_use]
 pub fn applied_lines(resolved: &DecisionResolveResult) -> Vec<String> {
-    let picked = resolved.picked.as_ref().map(ModelChoice::from);
-    resolved
-        .rebound
-        .iter()
-        .map(|change| format!("applied {}", runner_change_line(change)))
-        .chain(resolved.granted.clone())
-        .chain(picked.map(|model| format!("goes on with {model}")))
+    let DecisionResolveResult {
+        rebound,
+        granted,
+        picked,
+        warnings,
+        ..
+    } = resolved;
+    let changes = rebound.iter().map(runner_change_line);
+    changes
+        .map(|change| format!("applied {change}"))
+        .chain(granted.clone())
+        .chain(goes_on_lines(picked.as_ref(), warnings))
         .collect()
+}
+
+/// The lines every surface says of a run that goes on: `goes on with GPT 6.3 Astra · Low` for the
+/// model a person picked, then each warning of what they gave it. Empty when it goes on as it was.
+#[must_use]
+pub fn goes_on_lines(picked: Option<&ExactModel>, warnings: &[String]) -> Vec<String> {
+    let picked = picked.map(ModelChoice::from);
+    let goes_on = picked.map(|model| format!("goes on with {model}"));
+    let warnings = warnings.iter().map(|warning| warning_line(warning));
+    goes_on.into_iter().chain(warnings).collect()
+}
+
+/// `warning: Claude Code does not list ...`, as every surface that speaks in lines says one.
+#[must_use]
+pub fn warning_line(warning: &str) -> String {
+    format!("warning: {warning}")
 }
 
 /// What stopped a launch, each issue with its fix, as the server wrote them for this reader.

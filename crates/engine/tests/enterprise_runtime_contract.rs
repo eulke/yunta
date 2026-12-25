@@ -2003,6 +2003,7 @@ fn resume_params(run_id: &RunId) -> yunta_protocol::methods::RunResumeParams {
         runner_override: None,
         model: None,
         grant_tokens: None,
+        return_after_commit: false,
         delegated_actor: None,
     }
 }

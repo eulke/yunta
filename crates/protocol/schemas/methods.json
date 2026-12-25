@@ -11747,6 +11747,10 @@
             ],
             "description": "The model the run goes on with, in the sessions it has yet to open. Refused beside\n`runner_override`: both say what the next session runs with."
           },
+          "return_after_commit": {
+            "description": "`true` answers as soon as the resume is recorded, while the daemon drives the run on. A\ndrive that fails after that answer records the run's stop in its log. `false` (default)\nanswers once the run finishes, stops or waits for a decision.",
+            "type": "boolean"
+          },
           "run_id": {
             "$ref": "#/$defs/RunId"
           },
@@ -12874,6 +12878,204 @@
             ],
             "type": "object"
           },
+          "RunView": {
+            "description": "Complete folded snapshot of one run returned by `run.get` and `run:<id>` attach.",
+            "properties": {
+              "base_sha": {
+                "type": "string"
+              },
+              "branch": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "corrects": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A stopped run explicitly selected when starting this correction."
+              },
+              "decisions": {
+                "items": {
+                  "$ref": "#/$defs/DecisionSummaryView"
+                },
+                "type": "array"
+              },
+              "delivery": {
+                "items": {
+                  "$ref": "#/$defs/DeliveryView"
+                },
+                "type": "array"
+              },
+              "failures": {
+                "description": "Attempts in event order, including steps that recover on retry.",
+                "items": {
+                  "$ref": "#/$defs/NodeFailureView"
+                },
+                "type": "array"
+              },
+              "findings": {
+                "items": {
+                  "$ref": "#/$defs/FindingView"
+                },
+                "type": "array"
+              },
+              "head_commit": {
+                "type": "string"
+              },
+              "id": {
+                "$ref": "#/$defs/RunId"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "project": {
+                "description": "Canonical project key that owns this run (when registered or recorded).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "pull_request": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PullRequestView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "receipt": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Digest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "request": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "route": {
+                "$ref": "#/$defs/RouteView"
+              },
+              "sessions": {
+                "items": {
+                  "$ref": "#/$defs/SessionView"
+                },
+                "type": "array"
+              },
+              "status": {
+                "$ref": "#/$defs/RunStatus"
+              },
+              "stop_reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StopReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "stopped_on": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StoppedSessionView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The session a stopped run was on, for a resume with another model. Absent while a failed\nstep waits for its answer: a resume goes back to that question, which takes the model."
+              },
+              "target": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunTarget"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "tasks": {
+                "items": {
+                  "$ref": "#/$defs/TaskView"
+                },
+                "type": "array"
+              },
+              "trees": {
+                "items": {
+                  "$ref": "#/$defs/TreeView"
+                },
+                "type": "array"
+              },
+              "usage": {
+                "$ref": "#/$defs/UsageView"
+              },
+              "work_item_fingerprint": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "worker_recovery": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkerRecoveryView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "revision",
+              "workflow",
+              "status",
+              "base_sha",
+              "head_commit",
+              "route",
+              "tasks",
+              "decisions",
+              "findings",
+              "sessions",
+              "usage",
+              "trees",
+              "delivery"
+            ],
+            "type": "object"
+          },
           "RunnerName": {
             "description": "Identifier of a configured runner.",
             "type": "string"
@@ -13436,202 +13638,34 @@
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Complete folded snapshot of one run returned by `run.get` and `run:<id>` attach.",
+        "description": "Result of `run.resume`: the run, and what the person gave it to go on with as the engine read\nit.",
         "properties": {
-          "base_sha": {
-            "type": "string"
-          },
-          "branch": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "corrects": {
+          "picked": {
             "anyOf": [
               {
-                "$ref": "#/$defs/RunId"
+                "$ref": "#/$defs/ExactModel"
               },
               {
                 "type": "null"
               }
             ],
-            "description": "A stopped run explicitly selected when starting this correction."
+            "description": "The model the run goes on with, when the person picked one."
           },
-          "decisions": {
+          "run": {
+            "$ref": "#/$defs/RunView"
+          },
+          "warnings": {
+            "description": "What a launch report would warn about in the model or the runner the person gave.",
             "items": {
-              "$ref": "#/$defs/DecisionSummaryView"
+              "type": "string"
             },
             "type": "array"
-          },
-          "delivery": {
-            "items": {
-              "$ref": "#/$defs/DeliveryView"
-            },
-            "type": "array"
-          },
-          "failures": {
-            "description": "Attempts in event order, including steps that recover on retry.",
-            "items": {
-              "$ref": "#/$defs/NodeFailureView"
-            },
-            "type": "array"
-          },
-          "findings": {
-            "items": {
-              "$ref": "#/$defs/FindingView"
-            },
-            "type": "array"
-          },
-          "head_commit": {
-            "type": "string"
-          },
-          "id": {
-            "$ref": "#/$defs/RunId"
-          },
-          "outcome": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/RunOutcome"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "project": {
-            "description": "Canonical project key that owns this run (when registered or recorded).",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "pull_request": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/PullRequestView"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "receipt": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Digest"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "request": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "revision": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "route": {
-            "$ref": "#/$defs/RouteView"
-          },
-          "sessions": {
-            "items": {
-              "$ref": "#/$defs/SessionView"
-            },
-            "type": "array"
-          },
-          "status": {
-            "$ref": "#/$defs/RunStatus"
-          },
-          "stop_reason": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/StopReason"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "stopped_on": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/StoppedSessionView"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "The session a stopped run was on, for a resume with another model. Absent while a failed\nstep waits for its answer: a resume goes back to that question, which takes the model."
-          },
-          "target": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/RunTarget"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "tasks": {
-            "items": {
-              "$ref": "#/$defs/TaskView"
-            },
-            "type": "array"
-          },
-          "trees": {
-            "items": {
-              "$ref": "#/$defs/TreeView"
-            },
-            "type": "array"
-          },
-          "usage": {
-            "$ref": "#/$defs/UsageView"
-          },
-          "work_item_fingerprint": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "worker_recovery": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/WorkerRecoveryView"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "workflow": {
-            "type": "string"
           }
         },
         "required": [
-          "id",
-          "revision",
-          "workflow",
-          "status",
-          "base_sha",
-          "head_commit",
-          "route",
-          "tasks",
-          "decisions",
-          "findings",
-          "sessions",
-          "usage",
-          "trees",
-          "delivery"
+          "run"
         ],
-        "title": "RunView",
+        "title": "RunResumeResult",
         "type": "object"
       }
     },
@@ -20616,6 +20650,13 @@
                   },
                   "runner": {
                     "$ref": "#/$defs/RunnerName"
+                  },
+                  "warnings": {
+                    "description": "What the person was told of `config` when they applied it.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
                   }
                 },
                 "required": [
@@ -20638,6 +20679,13 @@
                   },
                   "pick": {
                     "$ref": "#/$defs/PickedModel"
+                  },
+                  "warnings": {
+                    "description": "What the person was told when they asked, the same in every event of one request.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
                   }
                 },
                 "required": [
@@ -33909,6 +33957,13 @@
           },
           "run": {
             "$ref": "#/$defs/RunView"
+          },
+          "warnings": {
+            "description": "What a launch report would warn about in the model `retry` goes on with or in what `rebind`\napplied.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -52213,6 +52268,13 @@
                   },
                   "runner": {
                     "$ref": "#/$defs/RunnerName"
+                  },
+                  "warnings": {
+                    "description": "What the person was told of `config` when they applied it.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
                   }
                 },
                 "required": [
@@ -52235,6 +52297,13 @@
                   },
                   "pick": {
                     "$ref": "#/$defs/PickedModel"
+                  },
+                  "warnings": {
+                    "description": "What the person was told when they asked, the same in every event of one request.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
                   }
                 },
                 "required": [

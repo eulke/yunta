@@ -41,7 +41,7 @@ use yunta_protocol::methods::{
     MergeQueueItemIdParams, MergeQueueStatusParams, MergeQueueStatusView, Method, PackParams,
     PolicyStatusView, ProjectInitParams, ProjectParams, ProviderProbeParams, ProviderProbeResult,
     Role, RunActionParams, RunDeleteParams, RunDeleteResult, RunIdParams, RunListParams,
-    RunResumeParams, SessionMessageParams, WorkflowCheckParams, WorkflowGetParams,
+    RunResumeParams, RunResumeResult, SessionMessageParams, WorkflowCheckParams, WorkflowGetParams,
     WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
@@ -51,7 +51,7 @@ use yunta_protocol::views::{
     PackSummary, Page, ProjectInitView, ProviderStatusView, RunView, RunViewSurface,
     SubscriptionEvent, WorkflowCheckView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
-use yunta_render::plan::{applied_lines, option_label};
+use yunta_render::plan::{applied_lines, goes_on_lines, option_label};
 
 use crate::workspace::{
     read_only_role_notice, ConfigScope, ConfigScopeEditorState, ConnectionState, DaemonOption,
@@ -2726,6 +2726,7 @@ impl DaemonConnection {
                 grant_tokens: None,
                 runner_override: None,
                 model,
+                return_after_commit: true,
                 delegated_actor: None,
             }),
             Method::RunDelete => json!(RunDeleteParams {
@@ -2795,11 +2796,27 @@ impl DaemonConnection {
                                     }
                                 }
                             } else {
-                                if let Ok(updated) = serde_json::from_value::<RunView>(val) {
+                                let (updated, says) = if method == Method::RunResume {
+                                    let resumed =
+                                        serde_json::from_value::<RunResumeResult>(val).ok();
+                                    resumed.map_or((None, Vec::new()), |resumed| {
+                                        let picked = resumed.picked.as_ref();
+                                        let says = goes_on_lines(picked, &resumed.warnings);
+                                        (Some(resumed.run), says)
+                                    })
+                                } else {
+                                    (serde_json::from_value::<RunView>(val).ok(), Vec::new())
+                                };
+                                if let Some(updated) = updated {
                                     s.apply_existing_run_update(updated);
                                 }
+                                let message = if says.is_empty() {
+                                    format!("Completed {}", method.name())
+                                } else {
+                                    says.join("; ")
+                                };
                                 s.status_notice = Some(StatusNotice {
-                                    message: format!("Completed {}", method.name()),
+                                    message,
                                     is_error: false,
                                 });
                             }

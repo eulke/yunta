@@ -3010,6 +3010,7 @@ nodes:
             grant_tokens: Some(500),
             runner_override: None,
             model: None,
+            return_after_commit: false,
             delegated_actor: None,
         }),
     )
@@ -3026,6 +3027,7 @@ nodes:
             grant_tokens: Some(500),
             runner_override: None,
             model: None,
+            return_after_commit: false,
             delegated_actor: None,
         }),
     )
@@ -6958,6 +6960,7 @@ nodes:
                 grant_tokens: None,
                 runner_override: None,
                 model: None,
+                return_after_commit: false,
                 delegated_actor: None,
             },
             Actor::engine(),
@@ -8659,6 +8662,7 @@ nodes:
             grant_tokens: None,
             runner_override: None,
             model: None,
+            return_after_commit: false,
             delegated_actor: None,
         })
         .expect("untampered repo pack matching allowlisted publisher must validate cleanly");
@@ -8741,6 +8745,7 @@ nodes:
                 grant_tokens: None,
                 runner_override: None,
                 model: None,
+                return_after_commit: false,
                 delegated_actor: None,
             },
             Actor::engine(),
@@ -12048,6 +12053,7 @@ nodes:
                     grant_tokens: None,
                     runner_override: None,
                     model: None,
+                    return_after_commit: false,
                     delegated_actor: None,
                 },
                 Actor::engine(),
@@ -12096,6 +12102,7 @@ nodes:
                     grant_tokens: None,
                     runner_override: None,
                     model: None,
+                    return_after_commit: false,
                     delegated_actor: None,
                 },
                 Actor::engine(),
@@ -12136,6 +12143,7 @@ nodes:
                     grant_tokens: None,
                     runner_override: None,
                     model: None,
+                    return_after_commit: false,
                     delegated_actor: None,
                 },
                 Actor::engine(),

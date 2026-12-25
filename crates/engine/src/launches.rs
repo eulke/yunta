@@ -86,7 +86,7 @@ impl Engine {
         params: &RunResumeParams,
     ) -> Result<(Config, Vec<Candidate>), ProtocolError> {
         let state = self.load_existing_run_state(&params.run_id)?;
-        let picks = self.picks_of_a_resume(params, &state)?;
+        let picks = self.picks_of_a_resume(params, &state)?.picks;
         let config = self.run_launch_config(&state)?;
         let launches = self.launches_resumed(params, &state, &picks, &config)?;
         Ok((config, launches))
@@ -162,6 +162,31 @@ impl Engine {
         let state = self.load_existing_run_state(run_id)?;
         let config = self.run_launch_config(&state)?;
         let providers = providers_of(provider, &config.host);
+        self.ask_for_missing_models(&config, &providers, is_remote)
+            .await;
+        Ok(())
+    }
+
+    /// [`Self::ask_for_models_of`] for what `params` gives a stopped run to go on with: a model,
+    /// or a runner and the ones that take over from it.
+    pub async fn ask_for_models_of_a_resume(
+        &self,
+        params: &RunResumeParams,
+        is_remote: bool,
+    ) -> Result<(), ProtocolError> {
+        if let Some(pick) = &params.model {
+            let provider = pick.provider.as_ref();
+            return self
+                .ask_for_models_to_go_on(&params.run_id, provider, is_remote)
+                .await;
+        }
+        if params.runner_override.is_none() {
+            return Ok(());
+        }
+        let state = self.load_existing_run_state(&params.run_id)?;
+        let config = self.run_launch_config(&state)?;
+        let launches = self.launches_resumed(params, &state, &[], &config)?;
+        let providers = launches.into_iter().map(|each| each.provider).collect();
         self.ask_for_missing_models(&config, &providers, is_remote)
             .await;
         Ok(())

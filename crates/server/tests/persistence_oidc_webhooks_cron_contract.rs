@@ -1880,6 +1880,7 @@ runners:
             runner_override: Some(RunnerName::parse("denied-r").unwrap()),
             model: None,
             grant_tokens: None,
+            return_after_commit: false,
             delegated_actor: None,
         }),
     )
@@ -1902,6 +1903,7 @@ runners:
             runner_override: None,
             model: None,
             grant_tokens: None,
+            return_after_commit: false,
             delegated_actor: None,
         }),
     )
@@ -2646,6 +2648,7 @@ limits:
             runner_override: None,
             model: None,
             grant_tokens: None,
+            return_after_commit: false,
             delegated_actor: None,
         }),
     )

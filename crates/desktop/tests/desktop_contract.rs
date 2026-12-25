@@ -8150,8 +8150,8 @@ fn live_change_lines(case: &str, key: &str) -> Vec<String> {
 }
 
 /// A daemon holding one run that waits on a decision: it answers the refresh with that run,
-/// `decision.get` with the decision as it stands now, and each `decision.resolve` with the next
-/// queued answer, and records every call.
+/// `decision.get` with the decision as it stands now, and each `decision.resolve` and
+/// `run.resume` with the next queued answer, and records every call.
 struct LiveChangeDaemon {
     run: yunta_protocol::views::RunView,
     decision: std::sync::Mutex<yunta_protocol::views::DecisionView>,
@@ -8186,6 +8186,7 @@ impl LiveChangeDaemon {
             rebound,
             granted,
             picked: None,
+            warnings: Vec::new(),
         }))
     }
 }
@@ -8208,15 +8209,15 @@ impl DesktopTransport for LiveChangeDaemon {
                     Ok(json!({ "items": [], "next_cursor": null }))
                 }
                 Method::DecisionGet => Ok(json!(self.decision.lock().unwrap().clone())),
-                Method::DecisionResolve => {
+                Method::DecisionResolve | Method::RunResume => {
                     let answer = self.answers.lock().unwrap().pop_front().unwrap_or_else(|| {
                         Err(ProtocolError::new(
                             yunta_protocol::error::ErrorCode::Internal,
                             None,
-                            "the test queued no answer for this resolution",
+                            "the test queued no answer for this call",
                         ))
                     });
-                    if answer.is_ok() {
+                    if answer.is_ok() && method == Method::DecisionResolve {
                         let mut decision = self.decision.lock().unwrap();
                         decision.open = false;
                         decision.resolved_option =
@@ -8727,6 +8728,47 @@ fn a_grant_sends_its_field_as_left_and_a_refused_amount_stays_at_the_field(
     assert!(!desk.decision().open);
     assert_eq!(desk.message(), [(Said, granted[0].clone())]);
     desk.bounds("decision-message");
+}
+
+/// A resume from the window asks for the answer that comes once it is recorded, shows the run
+/// going on from it, and says the model the person picked and what to know of it.
+///
+/// Reached by: `crates/desktop/src/connection.rs`, `crates/render/src/plan.rs`
+#[gpui::test]
+fn a_resumed_run_says_what_it_goes_on_with(cx: &mut TestAppContext) {
+    use yunta_domain::event::RunStatus;
+
+    let mut desk = LiveChangeDesk::open(cx, live_change_view("failure"));
+    let warning = "Claude Code does not list `claude-haiku-9-9`. Yunta passes it as you wrote it.";
+    let haiku = json!({
+        "provider": "claude", "cli": "claude", "id": "claude-haiku-9-9",
+        "name": "Haiku 9.9", "effort": "high",
+    });
+    let mut run = desk.daemon.run.clone();
+    run.status = RunStatus::Running;
+    run.decisions.clear();
+    for (picked, warnings, says) in [
+        (Value::Null, json!([]), "Completed run.resume".to_string()),
+        (
+            haiku,
+            json!([warning]),
+            format!("goes on with Haiku 9.9 · High; warning: {warning}"),
+        ),
+    ] {
+        run.revision += 1;
+        let answer = json!({ "run": run, "picked": picked, "warnings": warnings });
+        desk.daemon.answer_next(Ok(answer));
+        let run_id = run.id.clone();
+        desk.connection.update(&mut desk.cx, |c, cx| {
+            c.run_lifecycle_action(Method::RunResume, run_id, cx)
+        });
+        desk.wait_until("the run goes on in the window", |s| {
+            s.runs.iter().any(|shown| shown == &run)
+        });
+        assert_eq!(desk.notice(), Some(says));
+    }
+    let sent = desk.daemon.sent(Method::RunResume);
+    assert!(sent.iter().all(|sent| sent["return_after_commit"] == true));
 }
 
 /// A refused `rebind` shows the engine's words in its confirmation and the decision stays
@@ -9614,7 +9656,7 @@ mod new_run_script {
                             serde_json::from_value(params).expect("run.resume reads");
                         let runs = self.runs.lock().unwrap();
                         let run = runs.iter().find(|run| run.id == asked.run_id);
-                        let answer = json!(run.expect("the daemon has the run"));
+                        let answer = json!({ "run": run.expect("the daemon has the run") });
                         self.sent.lock().unwrap().push_back(Request::Resume(asked));
                         Ok(answer)
                     }

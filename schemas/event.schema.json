@@ -870,6 +870,13 @@
             },
             "runner": {
               "$ref": "#/$defs/RunnerName"
+            },
+            "warnings": {
+              "description": "What the person was told of `config` when they applied it.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             }
           },
           "required": [
@@ -892,6 +899,13 @@
             },
             "pick": {
               "$ref": "#/$defs/PickedModel"
+            },
+            "warnings": {
+              "description": "What the person was told when they asked, the same in every event of one request.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             }
           },
           "required": [

@@ -931,6 +931,9 @@ pub enum EventBody {
         /// The version `config` stood for. Absent when no list said.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<ExactModel>,
+        /// What the person was told of `config` when they applied it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<String>,
     },
     /// A person picked a model for the sessions a started run has yet to open. Not a rebind: the
     /// runner keeps its definition and its fallbacks.
@@ -939,6 +942,9 @@ pub enum EventBody {
         /// What the person asked for, as the request wrote it: `opus`, where `pick` has the
         /// version it stood for. An answer sent again is the same one when it asks for the same.
         asked: ModelPick,
+        /// What the person was told when they asked, the same in every event of one request.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<String>,
     },
     NodeStarted {
         node: NodePath,

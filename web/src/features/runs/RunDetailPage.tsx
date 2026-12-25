@@ -28,6 +28,7 @@ import { formatDurationMs } from "../health/healthData";
 import { baselineCents } from "../health/healthHistory";
 import { ContinueWith } from "../models/ContinueWith";
 import { ModelInUse, sessionInUse } from "../models/ModelInUse";
+import { modelWords } from "../models/model";
 import { sameModelButton } from "../models/nextModel";
 import { RunActivity } from "./RunActivity";
 import { RunConversation } from "./RunConversation";
@@ -184,6 +185,8 @@ export function RunDetailPage({
   const stopReasonText = formatStopReason(run.stop_reason);
   const stoppedOn = run.stopped_on;
   const withTheSameModel = sameModelButton(run);
+  const resumed =
+    mutations.resumeRun.data?.run.id === run.id ? mutations.resumeRun.data : undefined;
   const goOn = (model: Pick<RunResumeParams, "model"> = {}) =>
     mutations.resumeRun.mutate({ run_id: run.id, ...model });
   const prepareCorrection = () => void navigate({ to: "/new", search: { corrects: run.id } });
@@ -454,6 +457,18 @@ export function RunDetailPage({
       {!resuming && mutations.resumeRun.isError ? (
         <div className="mt-4">
           <ErrorBanner error={mutations.resumeRun.error} />
+        </div>
+      ) : null}
+      {resumed?.picked || resumed?.warnings?.length ? (
+        <div role="status" className="mt-4 grid gap-1 text-label">
+          {resumed.picked && run.status !== "stopped" ? (
+            <p className="text-tone-success-fg">Goes on with {modelWords(resumed.picked)}</p>
+          ) : null}
+          {resumed.warnings?.map((warning) => (
+            <p key={warning} className="text-tone-warning-fg">
+              {warning}
+            </p>
+          ))}
         </div>
       ) : null}
       {mutations.syncRun.isError ? (

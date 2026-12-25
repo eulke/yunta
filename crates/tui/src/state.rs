@@ -28,7 +28,9 @@ use yunta_protocol::views::{
     WorkflowSummaryView,
 };
 use yunta_render::model_picker::ModelLists;
-use yunta_render::plan::{applied_lines, format_plan_review_message, PlanReviewMessage};
+use yunta_render::plan::{
+    applied_lines, format_plan_review_message, goes_on_lines, PlanReviewMessage,
+};
 use yunta_render::views::ordered_runs;
 
 /// Maximum automatic follow-up `decision.get` retries when replies arrive with `revision: None`,
@@ -3839,6 +3841,14 @@ impl TuiApp {
             News::RunRefused { run_id, error } => {
                 self.say_about_run(&run_id, RunWords::Refused(error));
             }
+            News::RunResumed(resumed) => {
+                let run_id = resumed.run.id.clone();
+                let goes_on = goes_on_lines(resumed.picked.as_ref(), &resumed.warnings);
+                effects.extend(self.apply_news(News::RunUpdated(resumed.run)));
+                if !goes_on.is_empty() {
+                    self.say_about_run(&run_id, RunWords::Said(goes_on));
+                }
+            }
             News::RunGranted(granted) => {
                 let run_id = granted.run.id.clone();
                 effects.extend(self.apply_news(News::RunUpdated(granted.run)));
@@ -6679,6 +6689,7 @@ mod decision_receipt_tests {
                 rebound: Vec::new(),
                 granted: None,
                 picked: None,
+                warnings: Vec::new(),
             },
         });
         assert_eq!(app.active_run.as_ref(), Some(&latest));
@@ -6709,6 +6720,7 @@ mod decision_receipt_tests {
                 rebound: Vec::new(),
                 granted: None,
                 picked: None,
+                warnings: Vec::new(),
             },
         });
         assert_eq!(app.active_run.as_ref(), Some(&latest));
@@ -6721,6 +6733,7 @@ mod decision_receipt_tests {
                 rebound: Vec::new(),
                 granted: None,
                 picked: None,
+                warnings: Vec::new(),
             },
         });
         assert_eq!(app.active_run.as_ref(), Some(&other));
@@ -6743,6 +6756,7 @@ mod decision_receipt_tests {
                 rebound: Vec::new(),
                 granted: None,
                 picked: None,
+                warnings: Vec::new(),
             },
         });
         assert_eq!(app.screen, ScreenId::PlanReview);
@@ -7287,6 +7301,7 @@ mod voice_tests {
                 rebound: Vec::new(),
                 granted: None,
                 picked: None,
+                warnings: Vec::new(),
             },
         });
         assert_eq!(

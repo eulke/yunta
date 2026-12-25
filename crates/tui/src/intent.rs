@@ -33,9 +33,9 @@ use yunta_protocol::methods::{
     Method, MetricsFlakyResult, ModelRefresh, PackParams, PolicyStatusView, ProjectInitParams,
     ProjectParams, ProviderModelsParams, ProviderProbeParams, ProviderProbeResult, Role,
     RunDeleteParams, RunGrantParams, RunGrantResult, RunListParams, RunPreflightParams,
-    RunPruneParams, RunPruneResult, RunResumeParams, RunStartParams, SessionMessageParams,
-    WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams, WorkflowListParams,
-    WorkflowSaveParams, WorkflowSaveResult,
+    RunPruneParams, RunPruneResult, RunResumeParams, RunResumeResult, RunStartParams,
+    SessionMessageParams, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams,
+    WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
@@ -481,6 +481,7 @@ impl Effect {
                 grant_tokens: None,
                 runner_override: None,
                 model: model.clone(),
+                return_after_commit: true,
                 delegated_actor: None,
             }),
             Self::GrantRun {
@@ -805,10 +806,10 @@ impl Effect {
                     error,
                 },
             ),
-            Self::StopRun { .. }
-            | Self::ResumeRun { .. }
-            | Self::CloseRun { .. }
-            | Self::SyncRun { .. } => decode_or_err::<RunView>(val, News::RunUpdated),
+            Self::StopRun { .. } | Self::CloseRun { .. } | Self::SyncRun { .. } => {
+                decode_or_err::<RunView>(val, News::RunUpdated)
+            }
+            Self::ResumeRun { .. } => decode_or_err::<RunResumeResult>(val, News::RunResumed),
             Self::GrantRun { .. } => decode_or_err::<RunGrantResult>(val, News::RunGranted),
             Self::DeleteRun { run_id, .. } => News::RunDeleted(run_id.clone()),
             Self::PruneRuns { .. } => decode_or_err::<RunPruneResult>(val, News::PruneCompleted),
@@ -1096,6 +1097,8 @@ pub enum News {
     },
     RunLoaded(RunView),
     RunUpdated(RunView),
+    /// A resume recorded, with what the run goes on with.
+    RunResumed(RunResumeResult),
     /// A grant recorded, with the engine's sentence for what it raised.
     RunGranted(RunGrantResult),
     RunDeleted(RunId),

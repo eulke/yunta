@@ -805,23 +805,23 @@ pub(crate) fn runners_picks_define(
     unknown.into_iter().filter_map(defined).collect()
 }
 
-/// What a run of `candidates`, everything its sessions can launch with, should know and does not
-/// stop it: an effort the model lacks, a model its provider does not list.
-pub(crate) fn runner_warnings<'c>(
-    candidates: impl Iterator<Item = &'c Candidate>,
+/// What a person should know of `runners` as `config` defines them, and does not stop a run that
+/// launches with them: an effort the model lacks, a model its provider does not list.
+pub(crate) fn runner_warnings<'n>(
+    runners: impl IntoIterator<Item = &'n RunnerName>,
     config: &Config,
     providers: &Providers<'_>,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     let mut seen = BTreeSet::new();
-    for candidate in candidates.filter(|candidate| !candidate.picked) {
-        let Some(runner) = config.run.runners.get(&candidate.runner) else {
+    for name in runners {
+        let Some(runner) = config.run.runners.get(name) else {
             continue;
         };
         let Some(provider) = providers.get(&runner.provider) else {
             continue;
         };
-        if !seen.insert(&candidate.runner) || !provider.lists_models() {
+        if !seen.insert(name) || !provider.lists_models() {
             continue;
         }
         let rule = ModelRule::read(runner.model.as_deref(), &provider.offered);
@@ -840,8 +840,7 @@ pub(crate) fn runner_warnings<'c>(
         }
         let at = runs.map_or_else(|| "its own level".to_owned(), effort_name);
         warnings.push(format!(
-            "{} asks for {}, which {} does not have. It runs at {at}.",
-            candidate.runner,
+            "{name} asks for {}, which {} does not have. It runs at {at}.",
             effort_name(asked),
             model.name
         ));
@@ -1591,7 +1590,8 @@ runners:
             let models = providers.fixed(&config, Vec::new());
             let (run, loads) = (&config.run, config.run.default_loads);
             let candidates = models.candidates_without_picks(run, loads, &name(runner));
-            runner_warnings(candidates.iter(), &config, &providers)
+            let runners = candidates.iter().map(|candidate| &candidate.runner);
+            runner_warnings(runners, &config, &providers)
         };
         assert_eq!(
             warnings(CONFIG, "triage"),

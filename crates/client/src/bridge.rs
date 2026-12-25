@@ -19,13 +19,13 @@ use url::Url;
 use yunta_domain::document::{Part, Passage};
 use yunta_domain::event::CapKind;
 use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId, RunnerName, SessionId};
-use yunta_domain::model::{ModelPick, NotAPick};
+use yunta_domain::model::{ExactModel, ModelPick, NotAPick};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AckResult, DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, DelegatedActor,
     EventsAckParams, EventsSincePage, EventsSinceParams, PublicEventRecord, Role, RunActionParams,
-    RunGrantParams, RunGrantResult, RunIdParams, RunResumeParams, SessionMessageParams,
-    TokenCreateParams, TokenCreatedView, TokenPurpose,
+    RunGrantParams, RunGrantResult, RunIdParams, RunResumeParams, RunResumeResult,
+    SessionMessageParams, TokenCreateParams, TokenCreatedView, TokenPurpose,
 };
 use yunta_protocol::views::{DecisionView, RunView};
 
@@ -508,7 +508,12 @@ pub enum BridgeCommandOutcome {
     NoteAdded,
     SessionSteered,
     RunStopped,
-    RunResumed,
+    /// The run goes on, with the model the person picked, and what they should know of what they
+    /// gave it.
+    RunResumed {
+        picked: Option<ExactModel>,
+        warnings: Vec<String>,
+    },
     RunClosed,
     /// What the grant raised, in the words the engine wrote for it.
     CapGranted {
@@ -734,7 +739,9 @@ pub async fn execute_bridge_command(
             Ok(BridgeCommandOutcome::RunStopped)
         }
         BridgeCommand::Resume { runner, model } => {
-            let _: RunView = client
+            let RunResumeResult {
+                picked, warnings, ..
+            } = client
                 .call(
                     "run.resume",
                     &RunResumeParams {
@@ -742,11 +749,13 @@ pub async fn execute_bridge_command(
                         grant_tokens: None,
                         runner_override: runner,
                         model,
+                        // A chat gives a bridge seconds to answer, and a run takes minutes.
+                        return_after_commit: true,
                         delegated_actor,
                     },
                 )
                 .await?;
-            Ok(BridgeCommandOutcome::RunResumed)
+            Ok(BridgeCommandOutcome::RunResumed { picked, warnings })
         }
         BridgeCommand::Close => {
             let _: RunView = client

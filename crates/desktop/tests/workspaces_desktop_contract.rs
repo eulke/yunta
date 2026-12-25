@@ -3035,6 +3035,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                                 rebound: Vec::new(),
                                 granted: None,
                                 picked: None,
+                                warnings: Vec::new(),
                             })
                             .unwrap(),
                         )

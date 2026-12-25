@@ -58,7 +58,7 @@ The runner of a node that names none is the first runner by name. A fallback tha
 ### Screens offer different answers
 Paths: `crates/tui/src/state.rs`, `crates/bridge-slack/src/lib.rs`, `web/src/features/work/WorkPage.tsx`
 
-A grant outside a decision takes any cap in the CLI and the web app, only the token budget in the terminal UI, and nothing in the desktop app. A bridge's answer to a decision does not say what `rebind` or `grant` applied. Every screen offers the same answers and reports what the engine applied.
+A grant outside a decision takes any cap in the CLI and the web app, only the token budget in the terminal UI, and nothing in the desktop app. A bridge that answers a decision says neither what `rebind`, `grant` or `retry` applied nor its warnings: only `/yunta resume` and `/yunta grant` say what the engine recorded. Every screen offers the same answers and reports what the engine applied.
 
 ### The shared scripts skip Windows
 Paths: `crates/tui/src/views/new_run.rs`, `crates/tui/src/views/model_picker.rs`, `crates/desktop/tests/desktop_contract.rs`, `crates/testkit/Cargo.toml`

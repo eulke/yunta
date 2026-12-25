@@ -1618,6 +1618,7 @@ nodes:
                 runner_override: Some(yunta_domain::id::RunnerName::parse("backup").unwrap()),
                 model: None,
                 grant_tokens: None,
+                return_after_commit: false,
                 delegated_actor: None,
             },
             Actor::person("alice", Surface::Cli),

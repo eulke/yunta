@@ -480,6 +480,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             runner,
             config,
             model,
+            ..
         } => {
             state.config.runners.insert(runner.clone(), config.clone());
             state.models.rebind(runner, model.clone());
@@ -1312,6 +1313,7 @@ mod tests {
                     runner: builder.clone(),
                     config: rebound.clone(),
                     model: None,
+                    warnings: Vec::new(),
                 },
             },
         );

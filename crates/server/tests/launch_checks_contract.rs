@@ -36,7 +36,7 @@ use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AuditExportPage, AuditExportParams, DecisionResolveParams, DecisionResolveResult,
-    PolicySaveParams, PreflightMode, Role, RunPreflightParams, RunRequest,
+    PolicySaveParams, PreflightMode, Role, RunPreflightParams, RunRequest, RunResumeResult,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::views::{
@@ -109,9 +109,12 @@ fn launchable_fixture() -> Fixture {
 fn repository(claude_keys: Option<&str>) -> Fixture {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
-    let person = tmp.path().join("person");
     let data = tmp.path().join("data");
-    for dir in [&repo.join(".yunta/workflows"), &person, &data] {
+    for dir in [
+        &repo.join(".yunta/workflows"),
+        &tmp.path().join("person"),
+        &data,
+    ] {
         std::fs::create_dir_all(dir).unwrap();
     }
     std::fs::write(repo.join(".yunta/config.yaml"), PROJECT_CONFIG).unwrap();
@@ -160,11 +163,23 @@ nodes:
         .unwrap();
     }
 
+    let fx = served(tmp);
+    fx.engine
+        .set_provider_factory(ProtocolTestProvider::factory(
+            ProtocolTestMode::AutoFulfill,
+            TestProviderTrace::new(),
+        ));
+    fx
+}
+
+/// A daemon over the repository, the person layer and the data in `tmp`, whose sessions run the
+/// CLIs of the account.
+fn served(tmp: TempDir) -> Fixture {
     let engine = Arc::new(
         Engine::open(
-            repo,
-            person,
-            data,
+            tmp.path().join("repo"),
+            tmp.path().join("person"),
+            tmp.path().join("data"),
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
@@ -172,10 +187,6 @@ nodes:
         )
         .unwrap(),
     );
-    engine.set_provider_factory(ProtocolTestProvider::factory(
-        ProtocolTestMode::AutoFulfill,
-        TestProviderTrace::new(),
-    ));
     let disp = Dispatcher::new(
         Arc::clone(&engine),
         tmp.path().join("yunta.sock"),
@@ -2780,8 +2791,9 @@ async fn a_model_goes_with_a_start_an_answer_and_a_resume() {
     let stop = answer(&answered.run, "stop", None);
     call_rpc(&fx.disp, "decision.resolve", stop).await;
     let resume = json!({ "run_id": run.id, "model": { "model": "claude-sonnet-5" } });
-    let done: RunView =
+    let resumed: RunResumeResult =
         serde_json::from_value(call_rpc(&fx.disp, "run.resume", resume).await).unwrap();
+    let done = resumed.run;
     assert_eq!(done.status, RunStatus::Finished, "{done:#?}");
     let ran: Vec<_> = done.sessions.iter().map(|each| &each.model_name).collect();
     assert_eq!(ran, ["Opus 5.6", "Haiku 5.5", "Sonnet 5"]);
@@ -2872,6 +2884,49 @@ async fn a_run_that_goes_on_says_the_warnings_of_a_start() {
     assert_eq!(resumed["run"]["status"], "finished", "{resumed:#}");
     assert!(resumed.get("picked").is_none(), "{resumed:#}");
     assert_eq!(resumed["warnings"], unlisted("claude-haiku-9-7"));
+}
+
+/// The runner a person names for a resume can be of a provider nobody asked for its models. Its
+/// CLI is asked before the run goes on, as a start asks one, so the answer warns of a model that
+/// CLI does not list. A CLI that gives no list stops nothing.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/launches.rs`, `crates/engine/src/model_lists.rs`
+#[cfg(unix)]
+#[tokio::test]
+async fn a_resume_asks_the_provider_of_the_runner_it_names() {
+    use yunta_testkit::models::{break_cli, plant_cli, starts, DoubleModel};
+
+    let fx = served(launchable_fixture().tmp);
+    let bin = fx.tmp.path().join("home/.local/bin");
+    let sonnet = DoubleModel::new("claude-sonnet-5", "Sonnet 5", &["low", "high"]);
+    let astra = DoubleModel::new("gpt-6.3-astra", "GPT 6.3 Astra", &["low", "high"]);
+    plant_cli(&bin, KnownCli::Claude, &[sonnet]);
+    let codex = plant_cli(&bin, KnownCli::Codex, &[astra]);
+    let agy = plant_cli(&bin, KnownCli::Antigravity, &[]);
+    break_cli(&agy, "not signed in");
+    let spares = "  spare:\n    provider: codex\n    model: gpt-6.9-nova\n  silent:\n    provider: antigravity\n    model: gemini-9-neon\n";
+    write(
+        &fx,
+        PROJECT_CONFIG_PATH,
+        &format!("{PROJECT_CONFIG}{spares}"),
+    );
+    // The run waits at its gate before and after each resume, so no session starts a CLI.
+    let run = call_rpc(&fx.disp, "run.start", json!(named("launch"))).await;
+    for (runner, warnings) in [
+        (
+            "spare",
+            json!(["Codex does not list `gpt-6.9-nova`. Yunta passes it as you wrote it."]),
+        ),
+        ("silent", Value::Null),
+    ] {
+        call_rpc(&fx.disp, "run.stop", json!({ "run_id": run["id"] })).await;
+        let asked = (starts(&codex), starts(&agy));
+        let resume = json!({ "run_id": run["id"], "runner_override": runner });
+        let resumed = call_rpc(&fx.disp, "run.resume", resume).await;
+        assert_eq!(resumed["run"]["status"], "waiting", "{resumed:#}");
+        assert_eq!(resumed["warnings"], warnings, "{resumed:#}");
+        assert_ne!((starts(&codex), starts(&agy)), asked, "{runner} was asked");
+    }
 }
 
 /// A run a schedule starts is judged by the version its configuration's rule stands for that

@@ -797,6 +797,11 @@ export function DecisionDeskPage({
                   : ` for ${decision.kind} · ${decision.id.slice(-6)}`}
               </span>
             )}
+            {answered?.warnings?.map((warning) => (
+              <span key={warning} className="text-tone-warning-fg">
+                {warning}
+              </span>
+            ))}
             {decision.kind === "failure" &&
               decision.resolved_option === "retry" &&
               run?.status === "stopped" && (

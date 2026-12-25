@@ -400,7 +400,8 @@ async fn grant_resume_config_save_and_project_send_exact_protocol_payloads() {
         json!({
             "run_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "grant_tokens": null,
-            "runner_override": "reviewer"
+            "runner_override": "reviewer",
+            "return_after_commit": true
         })
     );
     assert_eq!(calls[3].0, Method::ProjectAdd);
@@ -4417,7 +4418,11 @@ async fn each_command_sends_the_model_a_person_picks() {
         ),
         (vec!["resume", run], Method::RunResume, "model", Value::Null),
     ] {
-        let tx = RecordingTransport::new(json!(sample_run_view(RunStatus::Running)));
+        let answer = match method {
+            Method::RunResume => json!({ "run": sample_run_view(RunStatus::Finished) }),
+            _ => json!(sample_run_view(RunStatus::Running)),
+        };
+        let tx = RecordingTransport::new(answer);
         let args = argv(&[&["--json"][..], &args].concat());
         let out = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
         assert_eq!(out.exit_code, 0, "{args:?}: {}", out.stderr);

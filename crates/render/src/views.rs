@@ -33,6 +33,7 @@ use crate::blocks::{
     note, problem_callout, prose, ribbon_doc, section, section_toned, table_block, titled_doc,
 };
 use crate::method_views::workflow_place_label;
+use crate::plan::warning_line;
 use crate::words::at_effort;
 
 pub use crate::method_views::{
@@ -1192,9 +1193,7 @@ pub fn render_preflight(report: &PreflightReport) -> Document {
     for issue in &report.issues {
         doc = doc.with(problem_callout(&issue.message, Some(&issue.fix)));
     }
-    for warn in &report.warnings {
-        doc = doc.with(note(format!("warning: {warn}")));
-    }
+    doc = with_warnings(doc, &report.warnings);
     if !report.inputs.is_empty() {
         let items = report
             .inputs
@@ -1209,11 +1208,18 @@ pub fn render_preflight(report: &PreflightReport) -> Document {
 /// Renders only preflight status and warnings for advisory stderr output when preflight passes.
 #[must_use]
 pub fn render_preflight_warnings(report: &PreflightReport) -> Document {
-    let mut doc = preflight_header(report);
-    for warn in &report.warnings {
-        doc = doc.with(note(format!("warning: {warn}")));
-    }
-    doc
+    with_warnings(preflight_header(report), &report.warnings)
+}
+
+/// Renders the warnings of an answer that takes a run on, for stderr.
+#[must_use]
+pub fn render_warnings(warnings: &[String]) -> Document {
+    with_warnings(Document::new(), warnings)
+}
+
+fn with_warnings(doc: Document, warnings: &[String]) -> Document {
+    let notes = warnings.iter().map(|warning| note(warning_line(warning)));
+    notes.fold(doc, Document::with)
 }
 
 /// Renders a run receipt for CLI display or compact summaries.

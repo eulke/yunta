@@ -9,7 +9,7 @@ use yunta_domain::event::Event;
 use yunta_domain::model::{effort_name, Model, ModelRule, ProviderModels};
 use yunta_protocol::methods::{
     readiness_verdict, DecisionResolveResult, RunDeleteResult, RunGrantResult, RunPruneResult,
-    WorkflowSaveResult,
+    RunResumeResult, WorkflowSaveResult,
 };
 use yunta_protocol::views::{
     ConfigSourceView, DaemonStatusView, DecisionSummaryView, MigrationPlanView, ModelListSource,
@@ -24,7 +24,7 @@ use crate::blocks::{
     kv_block, kv_code, note, problem_callout, prose, ribbon_doc, section, section_toned,
     table_block, titled_doc,
 };
-use crate::plan::applied_lines;
+use crate::plan::{applied_lines, goes_on_lines};
 use crate::views::{
     by_family, daemon_notice_blocks, daemon_status_rows, decision_kind_label, default_model_name,
     node_status_tone, render_run_status, takeovers,
@@ -119,20 +119,28 @@ pub fn render_run_grant(res: &RunGrantResult) -> Document {
     .with(prose(&res.granted))
 }
 
-/// Renders `decision.resolve` result (`yunta decide`): the run, with what the answer applied
-/// right under its header and before its details, each runner `rebind` applied
-/// (`applied runners.builder  Latest Opus on Claude Code -> GPT 6.2 Sol on Codex`) and what
-/// `grant` raised.
+/// Renders `decision.resolve` result (`yunta decide`): the run, and what the answer applied.
 #[must_use]
 pub fn render_decision_resolve(res: &DecisionResolveResult) -> Document {
-    let mut doc = render_run_status(&res.run);
-    let applied = applied_lines(res).into_iter().map(prose);
+    run_with_lines(&res.run, applied_lines(res))
+}
+
+/// Renders `run.resume` result (`yunta resume`): the run, and what it goes on with.
+#[must_use]
+pub fn render_run_resume(res: &RunResumeResult) -> Document {
+    run_with_lines(&res.run, goes_on_lines(res.picked.as_ref(), &res.warnings))
+}
+
+/// `run` with `lines` right under its header and before its details.
+fn run_with_lines(run: &RunView, lines: Vec<String>) -> Document {
+    let mut doc = render_run_status(run);
+    let lines = lines.into_iter().map(prose);
     let header = doc
         .blocks
         .iter()
         .take_while(|block| matches!(block, Block::BadgeRow { .. }))
         .count();
-    doc.blocks.splice(header..header, applied);
+    doc.blocks.splice(header..header, lines);
     doc
 }
 

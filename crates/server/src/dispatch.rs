@@ -2686,32 +2686,16 @@ impl Dispatcher {
                     )
                     .await?;
                 let run = match admission {
-                    Admission::AlreadyStarted(run) => *run,
+                    Admission::AlreadyStarted(run) => {
+                        self.tell_of_a_driven_run(&run, auth.remote);
+                        *run
+                    }
                     Admission::Created(run_id) => {
-                        let dispatcher = self
-                            .self_weak
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.as_ref()?.upgrade());
-                        if p.return_after_commit && (!auth.remote || dispatcher.is_some()) {
-                            drive_detached(
-                                dispatcher,
-                                Arc::clone(&target_engine),
-                                run_id.clone(),
-                                actor,
-                                auth.remote,
-                            );
-                            return to_val(target_engine.get_run(&run_id)?);
-                        }
-                        target_engine.drive_run(&run_id, actor).await?;
-                        target_engine.get_run(&run_id)?
+                        let early = p.return_after_commit;
+                        self.drive_on(&target_engine, &run_id, actor, early, auth.remote)
+                            .await?
                     }
                 };
-                if auth.remote {
-                    self.maybe_publish_verified_check(&run);
-                }
-                self.outbox.notify_deliveries();
-                self.publish_run_change(&run);
                 to_val(run)
             }
             "run.get" => {
@@ -2793,10 +2777,7 @@ impl Dispatcher {
                     .resolve_run_spend_project(&p.run_id)
                     .or_else(|| auth.project.clone())
                     .unwrap_or_else(|| "default".to_string());
-                if let Some(pick) = &p.model {
-                    eng.ask_for_models_to_go_on(&p.run_id, pick.provider.as_ref(), auth.remote)
-                        .await?;
-                }
+                eng.ask_for_models_of_a_resume(&p, auth.remote).await?;
                 let (cfg, launches) = eng.launches_of_a_resume(&p)?;
                 self.policy.check_run_start_for_project_with_launches(
                     &project_id,
@@ -2810,10 +2791,12 @@ impl Dispatcher {
                     eng.validate_resume_run(&p)?;
                     self.commit_delegated_approval_replay(replay.as_ref())?;
                 }
-                let run = eng.resume_run(&p, effective_actor).await?;
-                self.outbox.notify_deliveries();
-                self.publish_run_change(&run);
-                to_val(run)
+                let mut resumed = eng.commit_resume(&p, effective_actor.clone())?;
+                let early = p.return_after_commit;
+                resumed.run = self
+                    .drive_on(&eng, &p.run_id, effective_actor, early, auth.remote)
+                    .await?;
+                to_val(resumed)
             }
             "run.close" => {
                 let p: RunActionParams = parse_params(params)?;
@@ -3232,34 +3215,10 @@ impl Dispatcher {
                 let applied = eng.decision_applied(&p.run_id, &p.decision_id)?;
                 let mut run = eng.get_run(&p.run_id)?;
                 if continue_run {
-                    let remote = auth.remote;
-                    let dispatcher = self
-                        .self_weak
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.as_ref()?.upgrade());
-                    if request.return_after_commit && (!remote || dispatcher.is_some()) {
-                        let id = p.run_id.clone();
-                        tokio::spawn(async move {
-                            if let Err(error) = eng.drive_run(&id, effective_actor).await {
-                                tracing::warn!(run = %id, ?error, "Cannot continue after recording a decision");
-                            }
-                            if let (Some(dispatcher), Ok(current)) = (dispatcher, eng.get_run(&id))
-                            {
-                                if remote {
-                                    dispatcher.maybe_publish_verified_check(&current);
-                                }
-                                dispatcher.outbox.notify_deliveries();
-                                dispatcher.publish_decisions_change(&current);
-                            }
-                        });
-                    } else {
-                        eng.drive_run(&p.run_id, effective_actor).await?;
-                        run = eng.get_run(&p.run_id)?;
-                        if remote {
-                            self.maybe_publish_verified_check(&run);
-                        }
-                    }
+                    let early = request.return_after_commit;
+                    run = self
+                        .drive_on(&eng, &p.run_id, effective_actor, early, auth.remote)
+                        .await?;
                 }
                 self.outbox.notify_deliveries();
                 self.publish_decisions_change(&run);
@@ -3268,6 +3227,7 @@ impl Dispatcher {
                     rebound: applied.rebound,
                     granted: applied.granted,
                     picked: applied.picked,
+                    warnings: applied.warnings,
                 })
             }
             "session.steer" => {
@@ -9051,6 +9011,47 @@ self.engine.person_root(),
         Ok(view)
     }
 
+    /// Drives `run_id` from where a start, an answer or a resume recorded it, and gives the run to
+    /// answer with. An `early` answer leaves the drive to a task of its own ([`drive_detached`]).
+    /// Otherwise the call answers once the run settles.
+    async fn drive_on(
+        &self,
+        engine: &Arc<yunta_engine::engine::Engine>,
+        run_id: &RunId,
+        actor: Actor,
+        early: bool,
+        remote: bool,
+    ) -> Result<yunta_protocol::views::RunView, ProtocolError> {
+        let dispatcher = self
+            .self_weak
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref()?.upgrade());
+        if early && (!remote || dispatcher.is_some()) {
+            drive_detached(
+                dispatcher,
+                Arc::clone(engine),
+                run_id.clone(),
+                actor,
+                remote,
+            );
+            return engine.get_run(run_id);
+        }
+        engine.drive_run(run_id, actor).await?;
+        let run = engine.get_run(run_id)?;
+        self.tell_of_a_driven_run(&run, remote);
+        Ok(run)
+    }
+
+    /// Tells the forge, the outbox and the subscribers how far a drive took `run`.
+    fn tell_of_a_driven_run(&self, run: &yunta_protocol::views::RunView, remote: bool) {
+        if remote {
+            self.maybe_publish_verified_check(run);
+        }
+        self.outbox.notify_deliveries();
+        self.publish_run_change(run);
+    }
+
     pub(crate) fn publish_run_change(&self, run: &yunta_protocol::views::RunView) {
         broadcast_run_change(&self.shared.events_tx, &self.last_published_rev, run, false);
     }
@@ -9060,13 +9061,13 @@ self.engine.person_root(),
     }
 }
 
-/// Drives `run_id`, which a `run.start` with `return_after_commit` admitted, in a task of its
-/// own, and then does what the call does after an inline drive: the verified check for a
-/// `remote` caller, the outbox, the run change, through `dispatcher` when there is one. The call
-/// publishes nothing itself: the engine's sink tells subscribers each event as it is written, so
-/// the view the call answers with has nothing to add. A drive that fails has no caller left to
-/// tell: the run records its own stop, and the task logs the error. A daemon that shuts down ends
-/// the drive as it ends an inline one, with no fault, and the next daemon resumes the run.
+/// Drives `run_id` in a task of its own, for a call with `return_after_commit`, and then tells of
+/// it through `dispatcher`, when there is one, what the call tells after an inline drive. The
+/// call publishes nothing of the drive itself: the engine's sink tells subscribers each event as
+/// it is written, so the view the call answers with has nothing to add. A drive that fails has no
+/// caller left to tell: the run records its own stop, and the task logs the error. A daemon that
+/// shuts down ends the drive as it ends an inline one, with no fault, and the next daemon resumes
+/// the run.
 fn drive_detached(
     dispatcher: Option<Arc<Dispatcher>>,
     engine: Arc<yunta_engine::engine::Engine>,
@@ -9076,14 +9077,10 @@ fn drive_detached(
 ) {
     tokio::spawn(async move {
         if let Err(error) = engine.drive_run(&run_id, actor).await {
-            tracing::warn!(run = %run_id, ?error, "Cannot drive a run after answering its start");
+            tracing::warn!(run = %run_id, ?error, "Cannot drive a run after answering its call");
         }
         if let (Some(dispatcher), Ok(run)) = (dispatcher, engine.get_run(&run_id)) {
-            if remote {
-                dispatcher.maybe_publish_verified_check(&run);
-            }
-            dispatcher.outbox.notify_deliveries();
-            dispatcher.publish_run_change(&run);
+            dispatcher.tell_of_a_driven_run(&run, remote);
         }
     });
 }

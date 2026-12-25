@@ -300,7 +300,8 @@ fn handoff(method: Method, result: &Value) -> Option<String> {
             next
         }
         Method::RunStart | Method::RunGet | Method::RunStop | Method::RunResume | Method::DecisionResolve => {
-            let source = if method == Method::DecisionResolve {result.get("run")?} else {result};
+            let wrapped = matches!(method, Method::DecisionResolve | Method::RunResume);
+            let source = if wrapped { result.get("run")? } else { result };
             let run: RunView = serde_json::from_value(source.clone()).ok()?;
             let id = &run.id;
             let decisions: Vec<_> = run.decisions.iter().filter(|d|d.open).map(|d|{
@@ -2228,12 +2229,14 @@ mod tests {
             }],
             granted: None,
             picked: None,
+            warnings: Vec::new(),
         };
         let granted = yunta_protocol::methods::DecisionResolveResult {
             run: run.clone(),
             rebound: Vec::new(),
             granted: Some("granted node sort 7m 30s more of wall time".into()),
             picked: None,
+            warnings: Vec::new(),
         };
         for (result, applied) in [
             (

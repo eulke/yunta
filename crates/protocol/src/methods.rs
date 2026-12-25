@@ -1288,8 +1288,26 @@ pub struct RunResumeParams {
     /// `runner_override`: both say what the next session runs with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelPick>,
+    /// `true` answers as soon as the resume is recorded, while the daemon drives the run on. A
+    /// drive that fails after that answer records the run's stop in its log. `false` (default)
+    /// answers once the run finishes, stops or waits for a decision.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub return_after_commit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_actor: Option<DelegatedActor>,
+}
+
+/// Result of `run.resume`: the run, and what the person gave it to go on with as the engine read
+/// it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RunResumeResult {
+    pub run: RunView,
+    /// The model the run goes on with, when the person picked one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picked: Option<ExactModel>,
+    /// What a launch report would warn about in the model or the runner the person gave.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Parameters for `run.grant`.
@@ -1485,6 +1503,10 @@ pub struct DecisionResolveResult {
     /// The model `retry` goes on with, when the person picked one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picked: Option<ExactModel>,
+    /// What a launch report would warn about in the model `retry` goes on with or in what `rebind`
+    /// applied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Parameters for `session.steer` and `session.interrupt`.
@@ -2180,7 +2202,10 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<RunPruneResult>(),
         ),
         Method::RunList => (schema_val::<RunListParams>(), schema_val::<Page<RunView>>()),
-        Method::RunResume => (schema_val::<RunResumeParams>(), schema_val::<RunView>()),
+        Method::RunResume => (
+            schema_val::<RunResumeParams>(),
+            schema_val::<RunResumeResult>(),
+        ),
         Method::RunGrant => (
             schema_val::<RunGrantParams>(),
             schema_val::<RunGrantResult>(),

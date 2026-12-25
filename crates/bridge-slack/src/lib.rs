@@ -61,6 +61,7 @@ use yunta_protocol::methods::{
     IngestionSubmitParams, IngestionSubmitResult, PublicEventRecord, RunIdParams,
 };
 use yunta_protocol::views::{DecisionView, Page, RunView};
+use yunta_render::plan::goes_on_lines;
 
 pub use api::{SlackApiClient, DEFAULT_SLACK_API_URL};
 pub use blocks::{
@@ -2808,16 +2809,20 @@ async fn handle_slack_commands(
 }
 
 /// What the slash command answers the person once the engine ran a live command: that the
-/// bridge relayed it, then what a grant raised in the engine's words, on its own line.
+/// bridge relayed it, then what a grant raised or what a resumed run goes on with, in the
+/// engine's words, each on its own line.
 fn relayed_command_reply(run_id: &RunId, outcome: &BridgeCommandOutcome) -> String {
     let relayed = format!("Relayed command for run `{}`.", run_id.as_str());
     match outcome {
         BridgeCommandOutcome::CapGranted { granted } => format!("{relayed}\n{granted}"),
+        BridgeCommandOutcome::RunResumed { picked, warnings } => {
+            let goes_on = goes_on_lines(picked.as_ref(), warnings);
+            [vec![relayed], goes_on].concat().join("\n")
+        }
         BridgeCommandOutcome::DecisionResolved
         | BridgeCommandOutcome::NoteAdded
         | BridgeCommandOutcome::SessionSteered
         | BridgeCommandOutcome::RunStopped
-        | BridgeCommandOutcome::RunResumed
         | BridgeCommandOutcome::RunClosed => relayed,
     }
 }

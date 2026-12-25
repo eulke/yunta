@@ -3,11 +3,12 @@
 //! call answers once the run settles. Everything else a start answers is the same either way: a
 //! refusal carries its launch report, a reserved name is refused, and one idempotency key gives
 //! one run however close its starts come. A drive that fails after a detached answer stops the
-//! run with its fault, as an inline drive does.
+//! run with its fault, as an inline drive does. `run.resume` takes `return_after_commit` with the
+//! same meaning, for the run it records as going on.
 //!
 //! A test holds the run's first node with a provider whose session opens only once the test
 //! releases it, so whether the call answered before the node ended needs no clock. Each wait is
-//! bounded, so a start that drives inline or a drive that never ends fails the test instead of
+//! bounded, so a call that drives inline or a drive that never ends fails the test instead of
 //! hanging it.
 
 #![allow(
@@ -29,7 +30,7 @@ use yunta_domain::event::{RunStatus, StopReason, Surface};
 use yunta_domain::id::{RunId, Timestamp};
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
-use yunta_protocol::error::ProtocolError;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{PreflightMode, RunPreflightParams, RunRequest};
 use yunta_protocol::rpc::{RpcId, RpcNotification, RpcRequest};
 use yunta_protocol::views::{PreflightIssueKind, PreflightReport, RunView, SubscriptionEvent};
@@ -488,17 +489,12 @@ async fn a_drive_that_fails_after_a_detached_answer_stops_the_run_with_its_fault
     );
 }
 
-/// A run a person stopped on its first session, which ran out of quota. Every session after that
-/// one works, once [`Fixture::hold`] lets it open.
+/// A run of [`CALLS_WORKFLOW`] a person stopped on its first session, which ran out of quota.
+/// Every session after that one works, once [`Fixture::hold`] lets it open.
 async fn stopped_on_its_first_session() -> (Fixture, RunId) {
     let fx = fixture_whose_sessions(ProtocolTestMode::QuotaExhaustedFirst { fail_count: 1 });
     fx.hold.release.notify_one();
-    let run = start(
-        &fx.disp,
-        json!({"workflow": "held", "request": "the release notes"}),
-    )
-    .await
-    .unwrap();
+    let run = start(&fx.disp, json!({"workflow": "calls"})).await.unwrap();
     opened(&fx.hold).await;
     assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
     let stop = json!({"run_id": run.id, "decision_id": run.decisions[0].id, "option": "stop"});
@@ -545,4 +541,41 @@ async fn a_detached_resume_answers_before_its_step_ends() {
 
     let finished = settled(&mut told, &run).await;
     assert_eq!(finished.status, RunStatus::Finished, "{finished:#?}");
+}
+
+/// Without `return_after_commit`, a resume answers its caller with what the drive came to: the run
+/// as it settled, or the error the drive failed with, here a call of a workflow removed while the
+/// node before it ran.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn an_attached_resume_answers_with_what_its_drive_came_to() {
+    for removed in [false, true] {
+        let (fx, run) = stopped_on_its_first_session().await;
+        let call = rpc(&fx.disp, "run.resume", json!({"run_id": run}));
+        tokio::pin!(call);
+        within("the run's first node opening its session", async {
+            tokio::select! {
+                biased;
+                answer = &mut call => panic!("the resume answered before its step ran: {answer:?}"),
+                () = fx.hold.opening.notified() => {}
+            }
+        })
+        .await;
+        if removed {
+            std::fs::remove_file(fx.tmp.path().join("repo/.yunta/workflows/leaf.yaml")).unwrap();
+        }
+        fx.hold.release.notify_one();
+        let answer = within("the resume answering", call).await;
+        let status = fx.engine.get_run(&run).unwrap().status;
+        if removed {
+            let failed = answer.expect_err("the drive has no workflow to call");
+            assert_eq!(failed.code, ErrorCode::NotFound, "{failed:?}");
+            assert_eq!(status, RunStatus::Stopped);
+        } else {
+            let answered = answer.unwrap();
+            assert_eq!(answered["run"]["status"], "finished", "{answered:#}");
+            assert_eq!(status, RunStatus::Finished);
+        }
+    }
 }

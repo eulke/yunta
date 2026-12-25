@@ -812,7 +812,11 @@ nodes:
 
         let resume1 =
             run_cli_with_transport(&argv(&["resume", &run_id_str, "--grant", "50000"]), &tx).await;
-        assert_eq!(resume1.exit_code, 0, "resume1 failed: {}", resume1.stderr);
+        assert_eq!(
+            resume1.exit_code, 3,
+            "a followed resume settling on the gate exits as a run does: {}",
+            resume1.stderr
+        );
 
         let events1 = engine.events_for_run(&run_id).unwrap();
         let grants1: Vec<(CapKind, u64)> = events1
@@ -849,7 +853,7 @@ nodes:
             &tx,
         )
         .await;
-        assert_eq!(resume2.exit_code, 0, "resume2 failed: {}", resume2.stderr);
+        assert_eq!(resume2.exit_code, 3, "resume2 failed: {}", resume2.stderr);
 
         let events2 = engine.events_for_run(&run_id).unwrap();
         let grants2: Vec<(CapKind, u64)> = events2

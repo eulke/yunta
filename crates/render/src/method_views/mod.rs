@@ -28,8 +28,9 @@ use yunta_protocol::methods::{
     KnowledgeResolveResult, KnowledgeSearchResult, KnowledgeSourcesResult, KnowledgeSyncResult,
     LearningProposalsResult, LearningSignalsResult, LearningTriggerResult, MergeQueueStatusView,
     MergeQueueVerifyResult, Method, MetricsExportResult, MetricsFlakyResult, PolicyStatusView,
-    ProviderProbeResult, RunDeleteResult, RunGrantResult, RunPruneResult, ScheduleEntry,
-    ScheduleFireResult, TokenCreatedView, TokenView, WebhookEntry, WorkflowSaveResult,
+    ProviderProbeResult, RunDeleteResult, RunGrantResult, RunPruneResult, RunResumeResult,
+    ScheduleEntry, ScheduleFireResult, TokenCreatedView, TokenView, WebhookEntry,
+    WorkflowSaveResult,
 };
 use yunta_protocol::views::{
     DaemonStatusView, DecisionSummaryView, DecisionView, MigrationApplyResult, MigrationPlanView,
@@ -52,7 +53,7 @@ pub use self::core::{
     render_doctor_maintenance_report, render_doctor_report, render_document_shape, render_project,
     render_project_init, render_project_list, render_provider_models, render_run_delete,
     render_run_events, render_run_grant, render_run_node_status, render_run_prune,
-    render_workflow_save,
+    render_run_resume, render_workflow_save,
 };
 pub(crate) use self::labels::workflow_place_label;
 pub use self::ops::{
@@ -116,7 +117,6 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
         Method::RunGet
         | Method::RunStart
         | Method::RunStop
-        | Method::RunResume
         | Method::RunClose
         | Method::RunSync => serde_json::from_value::<RunView>(val.clone())
             .ok()
@@ -124,6 +124,9 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
         Method::DecisionResolve => serde_json::from_value::<DecisionResolveResult>(val.clone())
             .ok()
             .map(|r| render_decision_resolve(&r)),
+        Method::RunResume => serde_json::from_value::<RunResumeResult>(val.clone())
+            .ok()
+            .map(|r| render_run_resume(&r)),
         Method::RunGrant => serde_json::from_value::<RunGrantResult>(val.clone())
             .ok()
             .map(|r| render_run_grant(&r)),

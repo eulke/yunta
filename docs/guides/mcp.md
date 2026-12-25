@@ -83,7 +83,7 @@ For local practice, run `yunta practice --failure` from a terminal and approve t
 
 > Read this run using `run_get`. Show me the failed step, how many times it ran and its last exit status. Use `decision_get` to inspect the open decision. Preview retry and wait for my answer.
 
-When a session failed because its account ran out of quota or refused the model, ask to go on with another one. The assistant offers the versions of `provider_models` and passes your choice in `model`, to `decision_resolve` with `retry`, or to `run_resume` when the run stopped. The preview names the model before you approve it.
+When a session failed because its account ran out of quota or refused the model, ask to go on with another one. The assistant offers the versions of `provider_models` and passes your choice in `model`, to `decision_resolve` with `retry`, or to `run_resume` when the run stopped. The preview names the model before you approve it, and the answer names it again with anything a start would warn about.
 
 The practice check exits with status 7 twice. A successful tool call means the assistant can read the result. The run still needs a decision. Retry uses the same commit. If the check needs a new commit, stop this attempt and [start a corrected run](../tutorial.md).
 

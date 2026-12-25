@@ -1,8 +1,9 @@
-//! Another model for a run that already started: the session it stopped on, and the pick a
-//! person makes to go on.
+//! Another model for a run that already started: the session it stopped on, and what a person
+//! gives it to go on.
 //!
 //! A pick of a live run passes the checks a start makes of its own (`model_picks`), over the
-//! workflows the run recorded and the configuration it froze. What differs:
+//! workflows the run recorded and the configuration it froze, and comes with the warnings a start
+//! says ([`ToGoOn`]). What differs:
 //!
 //! - A pick that names nothing is for the session the run stopped on, the one the person is asked
 //!   about.
@@ -32,10 +33,33 @@ use crate::engine::{
     Engine,
 };
 use crate::launch_check::LaunchCheck;
-use crate::model_picks::{read, Asked, Reviewers};
+use crate::model_picks::{read, runner_warnings, Asked, Reviewers};
 use crate::model_views::{failures_that_wait, reviewers_that_ran, stopped_on, stopped_step};
 use crate::reach::{loads, Place, RecordedCalls};
 use crate::refusal::launch_refusal;
+
+/// What a person gives a run that is going, as the engine read it.
+#[derive(Debug, Default)]
+pub(crate) struct ToGoOn {
+    pub(crate) picks: Vec<PickedModel>,
+    /// What a launch report would say of the model or the runner they gave.
+    pub(crate) warnings: Vec<String>,
+}
+
+impl ToGoOn {
+    /// The picks as the log keeps them, for the request that `asked` for them.
+    pub(crate) fn recorded(self, asked: &ModelPick) -> Vec<EventBody> {
+        let Self { picks, warnings } = self;
+        let picks = picks.into_iter();
+        picks
+            .map(|pick| EventBody::ModelPicked {
+                pick,
+                asked: asked.clone(),
+                warnings: warnings.clone(),
+            })
+            .collect()
+    }
+}
 
 impl Engine {
     /// The session the step at `path` failed on, for a retry with another model.
@@ -91,15 +115,18 @@ impl Engine {
         of_step().unwrap_or(state.config.default_loads)
     }
 
-    /// What `params` picks for the run of `state` to go on with, or why it cannot. Nothing when
-    /// it picks no model.
+    /// What `params` gives the run of `state` to go on with, or why it cannot: a model, a runner,
+    /// or nothing.
     pub(crate) fn picks_of_a_resume(
         &self,
         params: &RunResumeParams,
         state: &RunState,
-    ) -> Result<Vec<PickedModel>, ProtocolError> {
+    ) -> Result<ToGoOn, ProtocolError> {
         let Some(pick) = &params.model else {
-            return Ok(Vec::new());
+            return Ok(ToGoOn {
+                warnings: self.warnings_of_the_runner(params, state)?,
+                ..ToGoOn::default()
+            });
         };
         if params.runner_override.is_some() {
             return Err(ProtocolError::invalid(
@@ -140,7 +167,7 @@ impl Engine {
         (kind, step): (DecisionKind, &NodePath),
         option: &OptionId,
         pick: &ModelPick,
-    ) -> Result<Vec<PickedModel>, ProtocolError> {
+    ) -> Result<ToGoOn, ProtocolError> {
         if option.as_str() != "retry" {
             return Err(ProtocolError::invalid(
                 "model_without_retry",
@@ -157,6 +184,22 @@ impl Engine {
             ));
         };
         self.picks_to_go_on(run_id, events, state, Some(&failed), pick)
+    }
+
+    /// What a launch report would say of the runner `params` names, and of the ones that take over
+    /// from it.
+    fn warnings_of_the_runner(
+        &self,
+        params: &RunResumeParams,
+        state: &RunState,
+    ) -> Result<Vec<String>, ProtocolError> {
+        if params.runner_override.is_none() {
+            return Ok(Vec::new());
+        }
+        let config = self.run_launch_config(state)?;
+        let launches = self.launches_resumed(params, state, &[], &config)?;
+        let runners = launches.iter().map(|candidate| &candidate.runner);
+        Ok(runner_warnings(runners, &config, &self.providers(&config)))
     }
 
     /// The workflows the calls in `events` entered, as they were then.
@@ -185,7 +228,7 @@ impl Engine {
         state: &RunState,
         stopped: Option<&StoppedSessionView>,
         pick: &ModelPick,
-    ) -> Result<Vec<PickedModel>, ProtocolError> {
+    ) -> Result<ToGoOn, ProtocolError> {
         let pick = for_the_stopped_session(pick, stopped);
         let config = self.run_launch_config(state)?;
         let providers = self.providers(&config);
@@ -252,7 +295,10 @@ impl Engine {
                 }
             }
         }
-        Ok(picked.picks)
+        Ok(ToGoOn {
+            picks: picked.picks,
+            warnings: read.warnings,
+        })
     }
 }
 

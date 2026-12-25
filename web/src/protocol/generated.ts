@@ -569,6 +569,7 @@ export type DecisionResolveResult = {
   picked?: ExactModel | null | undefined;
   rebound?: Array<RunnerChangeView> | undefined;
   run: RunView;
+  warnings?: Array<string> | undefined;
 };
 
 export type DecisionSummaryView = {
@@ -792,10 +793,12 @@ export type EventBody = {
   kind: "runner_rebound";
   model?: ExactModel | null | undefined;
   runner: RunnerName;
+  warnings?: Array<string> | undefined;
 } | {
   asked: ModelPick;
   kind: "model_picked";
   pick: PickedModel;
+  warnings?: Array<string> | undefined;
 } | {
   base_commit: string;
   kind: "node_started";
@@ -3014,8 +3017,15 @@ export type RunResumeParams = {
   delegated_actor?: DelegatedActor | null | undefined;
   grant_tokens?: number | null | undefined;
   model?: ModelPick | null | undefined;
+  return_after_commit?: boolean | undefined;
   run_id: RunId;
   runner_override?: RunnerName | null | undefined;
+};
+
+export type RunResumeResult = {
+  picked?: ExactModel | null | undefined;
+  run: RunView;
+  warnings?: Array<string> | undefined;
 };
 
 export type RunStartParams = {
@@ -4408,7 +4418,7 @@ export interface MethodMap {
   };
   "run.resume": {
     params: RunResumeParams;
-    result: RunView;
+    result: RunResumeResult;
     minRole: "runner";
     errors: ProtocolErrorCode;
   };

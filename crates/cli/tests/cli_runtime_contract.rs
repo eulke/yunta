@@ -415,6 +415,7 @@ nodes:
                         runner,
                         config,
                         model,
+                        ..
                     } => Some((runner, config, model, &e.actor)),
                     _ => None,
                 })
@@ -466,6 +467,10 @@ nodes:
         )
         .await;
         let sock = daemon.socket_path().to_path_buf();
+        let mut told = daemon
+            .ready_dispatcher()
+            .expect("ready dispatcher")
+            .subscribe_notifications();
         let start = |key: &'static str| {
             let (sock, proj) = (sock.clone(), proj.clone());
             async move {
@@ -499,6 +504,11 @@ nodes:
         let first = start("ship-1").await;
         assert_eq!(first.status.code(), Some(0), "{first:?}");
         let run = RunId::parse(run_of(&first)).unwrap();
+        // The command returned before the drive opened the gate.
+        assert_eq!(
+            settled_status(&mut told, run.as_str()).await,
+            RunStatus::Waiting
+        );
 
         // The run passes its gate in the log alone, so it counts as running without a session.
         let state = engine.fold_run_state(&run).unwrap();
@@ -683,7 +693,8 @@ nodes:
             .arg(daemon.socket_path())
             .args(args)
             .stdin(Stdio::null())
-            .stdout(output.reopen().unwrap())
+            // One file position for both, so neither writes over the other.
+            .stdout(output.as_file().try_clone().unwrap())
             .stderr(output.as_file().try_clone().unwrap());
         for (key, value) in envs {
             command.env(key, value);

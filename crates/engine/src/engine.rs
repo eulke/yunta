@@ -38,7 +38,7 @@ use yunta_domain::learning::{
     DEFAULT_LEARNING_REJECT_COOLDOWN_MS,
 };
 use yunta_domain::metrics::MetricsSummaryView;
-use yunta_domain::model::{name_of, Candidate, ExactModel, ModelRule, PickedModel, RunModels};
+use yunta_domain::model::{name_of, Candidate, ExactModel, ModelRule, RunModels};
 use yunta_domain::naming::{resolve_workspace_names, ResolvedWorkspaceNames};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::rag::RagReplayKey;
@@ -55,8 +55,8 @@ use yunta_protocol::methods::{
     KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult, LearningSignalsParams,
     LearningSignalsResult, LearningTriggerParams, LearningTriggerResult, MetricsExportResult,
     MetricsFlakyResult, PreflightMode, RunDeleteParams, RunDeleteResult, RunGrantParams,
-    RunGrantResult, RunPruneParams, RunPruneResult, RunRequest, RunResumeParams, RunStartParams,
-    SessionMessageParams, WorkspacePreviewParams,
+    RunGrantResult, RunPruneParams, RunPruneResult, RunRequest, RunResumeParams, RunResumeResult,
+    RunStartParams, SessionMessageParams, WorkspacePreviewParams,
 };
 use yunta_protocol::views::{
     DecisionView, GrantProposalView, LaunchIssueView, PreflightIssue, PreflightIssueKind,
@@ -87,6 +87,7 @@ use crate::exec_loop::{
 };
 use crate::knowledge::KnowledgeRegistry;
 use crate::launch_check::LoopbackGateway;
+use crate::live_models::ToGoOn;
 use crate::merge_queue::QueueJudgment;
 use crate::model_picks::{
     launches_judged, runner_warnings, what_stops, Asked, Problem, Providers, StartModels,
@@ -110,6 +111,8 @@ pub struct AppliedAnswer {
     pub granted: Option<String>,
     /// The model `retry` goes on with, when the person picked one.
     pub picked: Option<ExactModel>,
+    /// What the person was told of the model, or of what `rebind` applied.
+    pub warnings: Vec<String>,
 }
 
 /// A complete check set and the validated configuration used to resolve it.
@@ -6615,8 +6618,10 @@ impl Engine {
                     issues.extend(stopped.iter().map(Problem::issue));
                 }
                 issues.extend(picked_wrong.iter().map(Problem::issue));
+                let launched = sessions.iter().flat_map(|session| &session.candidates);
+                let by_rule = launched.filter(|candidate| !candidate.picked);
                 warnings.extend(runner_warnings(
-                    sessions.iter().flat_map(|session| &session.candidates),
+                    by_rule.map(|candidate| &candidate.runner),
                     &cfg,
                     &providers,
                 ));
@@ -9526,24 +9531,21 @@ impl Engine {
                 &params.option,
                 pick,
             )?
-            .into_iter()
-            .map(|given| EventBody::ModelPicked {
-                pick: given,
-                asked: pick.clone(),
-            })
-            .collect()
+            .recorded(pick)
         } else if open_dec.kind == DecisionKind::Failure && params.option.as_str() == "rebind" {
             let drift = self.live_drift(&params.run_id, &state, &events, &open_dec.node, remote);
             if let Some(refusal) = drift.refusal {
                 return Err(refusal);
             }
-            let launch_config = self.run_launch_config(&state)?;
+            let mut launch_config = self.run_launch_config(&state)?;
+            launch_config.run.runners.extend(drift.change.clone());
             let providers = self.providers(&launch_config);
             drift
                 .change
                 .into_iter()
                 .map(|(runner, config)| EventBody::RunnerRebound {
                     model: providers.exact(&config),
+                    warnings: runner_warnings([&runner], &launch_config, &providers),
                     runner,
                     config,
                 })
@@ -9984,6 +9986,7 @@ impl Engine {
             rebound,
             granted,
             picked: applied.picked.into_iter().next().map(|pick| pick.model),
+            warnings: applied.warnings,
         })
     }
 
@@ -11046,12 +11049,12 @@ impl Engine {
         self.checked_resume(params).map(|_| ())
     }
 
-    /// What `params` resumes its run with, its picked models among them, once nothing refuses it.
-    fn checked_resume(&self, params: &RunResumeParams) -> Result<Vec<PickedModel>, ProtocolError> {
+    /// What `params` gives its run to go on with, once nothing refuses it.
+    fn checked_resume(&self, params: &RunResumeParams) -> Result<ToGoOn, ProtocolError> {
         let state = self.load_existing_run_state(&params.run_id)?;
-        let picks = self.picks_of_a_resume(params, &state)?;
+        let given = self.picks_of_a_resume(params, &state)?;
         let launch_config = self.run_launch_config(&state)?;
-        let resumed = || self.launches_resumed(params, &state, &picks, &launch_config);
+        let resumed = || self.launches_resumed(params, &state, &given.picks, &launch_config);
         let names_a_runner = params.runner_override.is_some();
         let of_a_runner = names_a_runner.then(&resumed).transpose()?;
         validate_resume_gateways(&launch_config, of_a_runner.as_deref())?;
@@ -11064,7 +11067,7 @@ impl Engine {
         if let Some(amount) = params.grant_tokens {
             self.check_grant(&params.run_id, CapKind::Tokens, amount, None)?;
         }
-        Ok(picks)
+        Ok(given)
     }
 
     /// Validates the grant's amount, its scope, the run and node it names, and the organization
@@ -11432,15 +11435,29 @@ impl Engine {
         Ok(processed)
     }
 
-    /// Resumes a stopped run, optionally granting tokens, overriding the runner or picking the
-    /// model its next sessions run on.
+    /// Resumes a stopped run and drives it until it settles.
     pub async fn resume_run(
         &self,
         params: &RunResumeParams,
         actor: Actor,
     ) -> Result<RunView, ProtocolError> {
+        self.commit_resume(params, actor.clone())?;
+        self.drive_run(&params.run_id, actor).await?;
+        self.get_run(&params.run_id)
+    }
+
+    /// Records that a stopped run goes on, with the tokens, the runner or the model a person
+    /// gives it for its next sessions. The caller drives it. Not `decision.resolve`'s commit: a
+    /// resume sent again resumes again.
+    pub fn commit_resume(
+        &self,
+        params: &RunResumeParams,
+        actor: Actor,
+    ) -> Result<RunResumeResult, ProtocolError> {
         let cfg = self.load_config();
-        let picks = self.checked_resume(params)?;
+        let given = self.checked_resume(params)?;
+        let picked = given.picks.first().map(|pick| pick.model.clone());
+        let warnings = given.warnings.clone();
         let mut batch = Vec::new();
         if let Some(amount) = params.grant_tokens {
             batch.push((
@@ -11453,14 +11470,11 @@ impl Engine {
             ));
         }
         if let Some(asked) = &params.model {
-            let picked = |pick| EventBody::ModelPicked {
-                pick,
-                asked: asked.clone(),
-            };
-            batch.extend(picks.into_iter().map(|pick| (actor.clone(), picked(pick))));
+            let picked = given.recorded(asked).into_iter();
+            batch.extend(picked.map(|body| (actor.clone(), body)));
         }
         batch.push((
-            actor.clone(),
+            actor,
             EventBody::RunResumed {
                 runner_override: params.runner_override.clone(),
             },
@@ -11475,10 +11489,11 @@ impl Engine {
             .map_err(store_err)?
             .ok_or_else(|| ProtocolError::not_found("run", params.run_id.as_str()))?;
         self.emit_run_event(&params.run_id);
-        // best-effort: rehydrate recorded RAG snippets for deterministic resume replay.
-        let _ = self.rehydrate_rag_replay(&params.run_id);
-        self.drive_run(&params.run_id, actor).await?;
-        self.get_run(&params.run_id)
+        Ok(RunResumeResult {
+            run: self.get_run(&params.run_id)?,
+            picked,
+            warnings,
+        })
     }
 
     /// Grants more of a cap to a live or stopped run, for one node or for the whole run.
