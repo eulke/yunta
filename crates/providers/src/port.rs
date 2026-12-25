@@ -1,7 +1,7 @@
 //! Provider runtime port, session control handle, event stream, policy broker,
 //! and error classification shared by all protocol drivers.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub use futures_util::future::BoxFuture;
@@ -11,7 +11,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use yunta_domain::document::TokenTotals;
 use yunta_domain::launch::SandboxBackend;
-use yunta_sandbox::confinement::SandboxError;
+use yunta_sandbox::confinement::{canonicalize_best_effort, SandboxError};
 use yunta_sandbox::env::SecretRedactor;
 use yunta_sandbox::process::{ProcessMark, WatchdogViolation};
 
@@ -285,9 +285,12 @@ pub enum SessionEvent {
     Ended(SessionEnd),
 }
 
-/// Broker queried by protocol drivers before approving file writes or shell commands,
+/// Broker queried by protocol drivers before approving reads, file writes or shell commands,
 /// and notified only after a file write completes without error.
 pub trait PolicyBroker: Send + Sync {
+    /// Whether a tool may read `path`. Only a read the CLI asks about gets here: none asks about
+    /// the directory it works in, and Codex reads through commands.
+    fn authorize_read(&self, path: &Path) -> PermissionDecision;
     fn authorize_write(&self, path: &Path) -> PermissionDecision;
     fn authorize_command(&self, command: &str) -> PermissionDecision;
     fn on_file_written(&self, path: &Path);
@@ -303,6 +306,8 @@ pub struct DefaultPolicyBroker {
     protected_globs: Option<GlobSet>,
     judge_globs: Option<GlobSet>,
     approved_judge_globs: Option<GlobSet>,
+    /// `None` when whatever the box shows may be read.
+    readable: Option<Vec<PathBuf>>,
     allow_commands: bool,
     command_policy: yunta_domain::shell::CompiledCommandPolicy,
     written_files: Mutex<Vec<PathBuf>>,
@@ -326,10 +331,22 @@ impl DefaultPolicyBroker {
             protected_globs: None,
             judge_globs: None,
             approved_judge_globs: None,
+            readable: None,
             allow_commands,
             command_policy: yunta_domain::shell::CompiledCommandPolicy::default(),
             written_files: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Lets tools read inside `roots` and nowhere else. The box cannot say so: it has to show the
+    /// CLI its own login.
+    #[must_use]
+    pub fn with_reads_only_in(mut self, roots: impl IntoIterator<Item = PathBuf>) -> Self {
+        let roots = roots
+            .into_iter()
+            .map(|root| canonicalize_best_effort(&root));
+        self.readable = Some(roots.collect());
+        self
     }
 
     /// Attaches `permissions.commands.allow` and `permissions.commands.deny` rules
@@ -386,6 +403,22 @@ impl DefaultPolicyBroker {
 }
 
 impl PolicyBroker for DefaultPolicyBroker {
+    fn authorize_read(&self, path: &Path) -> PermissionDecision {
+        let Some(roots) = &self.readable else {
+            return PermissionDecision::Allow;
+        };
+        // The system and the CLI take `..` after a link in two ways, so neither is guessed.
+        let climbs = path.components().any(|part| part == Component::ParentDir);
+        let path = canonicalize_best_effort(&self.tree.join(path));
+        if !climbs && roots.iter().any(|root| path.starts_with(root)) {
+            PermissionDecision::Allow
+        } else {
+            PermissionDecision::Deny {
+                reason: "it is not one of the files this session may read".to_string(),
+            }
+        }
+    }
+
     fn authorize_write(&self, path: &Path) -> PermissionDecision {
         let Ok(globs) = self.writable_globs.lock() else {
             return PermissionDecision::Deny {

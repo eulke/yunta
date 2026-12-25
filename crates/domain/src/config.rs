@@ -3109,7 +3109,6 @@ fn parse_metrics_config(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), 
     Ok(())
 }
 
-/// The key of the day's ceiling, among the ceilings a layer set.
 const SIDE_CHAT_DAY_KEY: &str = "side_chat.weighted_tokens_per_day";
 
 fn parse_side_chat_config(

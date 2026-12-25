@@ -24,10 +24,9 @@ use yunta_workspace::git::HermeticGit;
 
 use crate::cast::{Cast, Hands, Script};
 
-/// How long a test waits for something that must happen. Reached only by a broken test.
+/// Reached only by a broken test.
 const PATIENCE: Duration = Duration::from_secs(60);
 
-/// The name the project is registered under.
 const NAME: &str = "payments-api";
 
 const CONFIG: &str = "version: 1
@@ -91,7 +90,6 @@ pub struct Project {
 }
 
 impl Project {
-    /// A project with `workflows`, whose agents follow `script`.
     pub fn with(workflows: &[(&str, &str)], script: Script) -> Self {
         let root = TempDir::new().unwrap();
         let repo = root.path().join(NAME);
@@ -135,17 +133,14 @@ impl Project {
         }
     }
 
-    /// The folder everything of the project is in.
     pub fn root(&self) -> PathBuf {
         self.root.path().to_owned()
     }
 
-    /// Adds a workflow to the project, for one that names a file of this run of the test.
     pub fn has_workflow(&self, name: &str, source: &str) {
         self.commits(&format!("workflows/{name}.yaml"), source);
     }
 
-    /// From here on a run starts its steps at most so many times before it asks.
     pub fn limits_visits(&self, visits: u32) {
         let limits = format!("limits: {{ visits: {visits} }}\n");
         self.commits("config.yaml", &(CONFIG.to_owned() + &limits));
@@ -174,12 +169,10 @@ impl Project {
         self.restarts();
     }
 
-    /// Starts the database the project's tests need.
     pub fn starts_the_database(&self) {
         std::fs::write(self.root.path().join("database"), "").unwrap();
     }
 
-    /// Starts a run and leaves it going.
     pub async fn starts(&mut self, workflow: &str, request: Option<&str>) -> RunId {
         self.starts_with(RunStartParams {
             follows: None,
@@ -205,7 +198,6 @@ impl Project {
         run
     }
 
-    /// Lets the run go on from where its log is.
     pub fn goes_on(&mut self, run: &RunId) {
         let (engine, run) = (Arc::clone(&self.engine), run.clone());
         self.drive = Some(tokio::spawn(
@@ -213,7 +205,6 @@ impl Project {
         ));
     }
 
-    /// Waits until the run stops for somebody or ends.
     pub async fn settles(&mut self) {
         if let Some(drive) = self.drive.take() {
             within(drive).await.unwrap().unwrap();
@@ -226,7 +217,6 @@ impl Project {
         run
     }
 
-    /// Waits until an agent is in the command that holds it.
     pub async fn is_there(&self, name: &'static str) {
         within(self.cast.is_there(name)).await;
     }
@@ -248,7 +238,6 @@ impl Project {
         run
     }
 
-    /// Waits until a decision is open, whatever else goes on in the run.
     pub async fn somebody_asks(&self, run: &RunId) {
         within(async {
             while self.view(run).decisions.is_empty() {
@@ -258,7 +247,6 @@ impl Project {
         .await;
     }
 
-    /// The first decision that is open.
     pub fn open(&self, run: &RunId) -> OpenDecision {
         let events = self.engine.events_for_run(run).unwrap();
         let state = events.iter().fold(
@@ -306,7 +294,6 @@ impl Project {
             .unwrap();
     }
 
-    /// Ana writes to the agent at work, and waits for the engine to take it.
     pub async fn writes(&self, run: &RunId, text: &str, interrupts: bool) {
         let said = SessionMessageParams {
             run_id: run.clone(),
@@ -320,7 +307,6 @@ impl Project {
             .unwrap();
     }
 
-    /// The daemon dies and another one opens the same data.
     pub fn restarts(&mut self) {
         if let Some(drive) = self.drive.take() {
             drive.abort();
@@ -342,9 +328,9 @@ impl Project {
         let reader = RunReader {
             actor: name.to_owned(),
             names: BTreeSet::from([name.to_owned()]),
-            answers: may,
-            messages: may,
-            starts: may,
+            may_answer: may,
+            may_message: may,
+            may_start: may,
             ..RunReader::default()
         };
         self.engine.run_thread(run, &reader).unwrap()
@@ -516,10 +502,10 @@ pub fn line(entry: &ThreadEntry) -> String {
             });
             format!("{headline}, {decisions_by_reader} answers of the reader{pull_request}")
         }
+        ThreadEntryBody::FollowedBy { run } => format!("followed by {}", run.short_id()),
     }
 }
 
-/// The word a client reads for a state.
 fn word(state: &impl serde::Serialize) -> String {
     serde_json::to_value(state)
         .unwrap()
@@ -544,7 +530,6 @@ pub fn ids(thread: &RunThread) -> Vec<&str> {
     ids
 }
 
-/// Who takes the reader's words, as a screen shows it.
 pub fn takes(thread: &RunThread) -> Vec<String> {
     thread
         .addressees

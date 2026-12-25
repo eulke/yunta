@@ -7,13 +7,12 @@
 use super::brief::{quoted, Brief};
 use super::exchange::Exchange;
 
-/// How a question about a run is answered.
 pub(super) const ANSWERING: &str = include_str!("answering.md");
 
 /// 12 exchanges: a conversation nobody has to repeat, at a few hundred words.
 const EARLIER: usize = 12;
 
-/// The message that asks the question of `asked`, with the exchanges before it, oldest first.
+/// `earlier` is oldest first.
 pub(super) fn message(brief: &Brief, earlier: &[&Exchange], asked: &Exchange) -> String {
     let mut message = format!("{}\n", brief.page);
     let told: Vec<&&Exchange> = earlier

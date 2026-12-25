@@ -51,7 +51,7 @@ pub fn sample_rebind_decision() -> DecisionView {
     view.menu = vec![
         entry("retry", Some(yunta_domain::drift::RETRY_AS_IT_WAS_LABEL)),
         entry("rebind", Some(yunta_domain::drift::REBIND_LABEL)),
-        entry("stop", None),
+        entry("stop", Some("Stop run")),
     ];
     view.recommendation = None;
     view.plan = None;
@@ -243,6 +243,7 @@ fn verifies_total() {
             id: "F-1".into(),
             severity: FindingSeverity::Major,
             summary: "Document fallback when HOME is unset".into(),
+            detail: None,
             location: Some("task:global-flag".into()),
             settled: false,
             proposed_criterion: None,

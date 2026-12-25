@@ -11,13 +11,13 @@ use serde_with::serde_as;
 use crate::config::RunConfig;
 use crate::document::{FindingSeverity, TokenTotals};
 use crate::event::{
-    CapKind, CriterionVerdict, DeadlineKind, DecisionKind, DecisionOption, Event, EventBody,
-    Failure, NoteKey, RunFollows, RunOutcome, RunStatus, RunTarget, StopReason,
+    CapKind, DeadlineKind, DecisionKind, DecisionOption, Event, EventBody, Failure, NoteKey,
+    RunFollows, RunOutcome, RunStatus, RunTarget, StopReason,
 };
 use crate::grant::GrantScope;
 use crate::id::{
-    DecisionId, Digest, EnvName, FindingId, GateId, LeaseId, NodePath, OptionId, OutputName,
-    ProjectId, RunId, Seq, SessionId, StepId, Timestamp, WorkflowName,
+    DecisionId, Digest, EnvName, FindingId, GateId, LeaseId, NodeId, NodePath, OptionId,
+    OutputName, ProjectId, RunId, Seq, SessionId, StepId, Timestamp, WorkflowName,
 };
 
 /// A pass certifies the obligations present at this sequence and coverage.
@@ -25,6 +25,14 @@ use crate::id::{
 pub struct DeliveryEvidence {
     pub at: Seq,
     pub includes_enclosing_invariants: bool,
+}
+
+/// The invariants that the last judgment of the run's delivery found red, on the commit it judged.
+/// Not [`DeliveryEvidence`], which a judgment leaves only when all of it passed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedChecks {
+    pub commit: String,
+    pub invariants: BTreeSet<NodeId>,
 }
 
 /// Explicit binding recorded by the Control Plane for an interrupted worker failure decision.
@@ -155,6 +163,8 @@ pub struct RunState {
     /// Sequence of the last passing judgment for each candidate. A snapshot
     /// without that evidence must recheck the commit before delivery.
     pub delivery_judgments: BTreeMap<String, DeliveryEvidence>,
+    /// Absent once the run goes on from them: a person answered the failure, or the work moved.
+    pub red_checks: Option<RedChecks>,
     pub expired_decisions: BTreeSet<DecisionId>,
     pub total_node_visits: u32,
     pub writer_lease_held_by: Option<NodePath>,
@@ -226,6 +236,7 @@ impl Default for RunState {
             grants: BTreeMap::new(),
             open_findings: BTreeMap::new(),
             delivery_judgments: BTreeMap::new(),
+            red_checks: None,
             expired_decisions: BTreeSet::new(),
             total_node_visits: 0,
             writer_lease_held_by: None,
@@ -255,6 +266,7 @@ impl RunState {
 
     fn invalidate_delivery(&mut self) {
         self.delivery_judgments.clear();
+        self.red_checks = None;
         for frame in self.active_calls.values_mut() {
             frame.delivery_judgments.clear();
         }
@@ -691,6 +703,15 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             includes_enclosing_invariants,
             ..
         } => {
+            let red = results.iter().filter(|judged| !judged.verdict.passed());
+            let red: Vec<&str> = red.map(|judged| judged.name.as_str()).collect();
+            if !delivery_point.contains('/') {
+                let invariant = |name: &&str| NodeId::parse(name.strip_prefix("invariant:")?).ok();
+                state.red_checks = (!red.is_empty()).then(|| RedChecks {
+                    commit: commit.clone(),
+                    invariants: red.iter().filter_map(invariant).collect(),
+                });
+            }
             let judgments = match delivery_point.rsplit_once('/') {
                 Some((prefix, _)) => NodePath::parse(prefix)
                     .ok()
@@ -699,12 +720,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                 None => Some(&mut state.delivery_judgments),
             };
             if let Some(judgments) = judgments {
-                if results.iter().all(|r| {
-                    matches!(
-                        r.verdict,
-                        CriterionVerdict::Green | CriterionVerdict::Skipped { .. }
-                    )
-                }) {
+                if red.is_empty() {
                     judgments.insert(
                         commit.clone(),
                         DeliveryEvidence {
@@ -896,6 +912,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                         }
                     }
                     DecisionKind::Failure => {
+                        state.red_checks = None;
                         let is_active_call = state.active_calls.contains_key(&closed.node);
                         let node_state = state.nodes.entry(closed.node.clone()).or_default();
                         node_state.in_flight = is_active_call;

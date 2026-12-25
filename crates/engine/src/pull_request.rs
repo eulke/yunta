@@ -6,7 +6,7 @@
 //! to the forge, so it is never an event of the run. The forge's last answer stays here, in
 //! memory, and [`Engine::get_run`] shows it in place of what the log says. A daemon that restarts
 //! shows what the log says until it asks again. While the forge does not answer, what it last said
-//! still shows, and [`EndedPullRequests::is_stale`] tells whoever words it.
+//! still shows, and the view says that it may no longer be so.
 //!
 //! [`Engine::sync_run`] asks when a person or a webhook of the forge says so, and before a run
 //! that follows this one starts. [`Engine::follow_pull_request`] asks because somebody reads the
@@ -28,7 +28,6 @@ use crate::engine::Engine;
 #[derive(Debug, Default)]
 pub(crate) struct EndedPullRequests(Mutex<BTreeMap<RunId, Asked>>);
 
-/// When the forge was last asked, and its last answer.
 #[derive(Debug)]
 struct Asked {
     at: Timestamp,
@@ -46,8 +45,8 @@ struct Said {
 }
 
 impl EndedPullRequests {
-    /// Keeps an answer that came at `at`. A merge is the end of a pull request, so an answer that
-    /// was on its way before it takes nothing back.
+    /// A merge is the end of a pull request, so an answer that was on its way before it takes
+    /// nothing back.
     fn keep(&self, run: &RunId, at: Timestamp, answer: &PullRequestRecord) {
         let Ok(mut by_run) = self.0.lock() else {
             return;
@@ -73,7 +72,7 @@ impl EndedPullRequests {
         by_run.insert(run.clone(), answered);
     }
 
-    /// The forge did not answer about `run`. Returns whether that is news.
+    /// Returns whether that is news.
     fn went_unanswered(&self, run: &RunId) -> bool {
         let Ok(mut by_run) = self.0.lock() else {
             return false;
@@ -81,13 +80,6 @@ impl EndedPullRequests {
         by_run
             .get_mut(run)
             .is_some_and(|asked| !std::mem::replace(&mut asked.unanswered, true))
-    }
-
-    /// Whether what is known of the pull request of `run` may no longer be so: the forge did not
-    /// answer the last time somebody asked.
-    pub(crate) fn is_stale(&self, run: &RunId) -> bool {
-        let by_run = self.0.lock();
-        by_run.is_ok_and(|by_run| by_run.get(run).is_some_and(|asked| asked.unanswered))
     }
 
     /// Takes the next question about `run`, unless one went out in the last `every` milliseconds:
@@ -114,7 +106,6 @@ impl EndedPullRequests {
         }
     }
 
-    /// Writes in the view of a run that ended what the forge last said of its pull request.
     pub(crate) fn show_in(&self, view: &mut RunView) {
         let Some(shown) = view
             .pull_request
@@ -126,7 +117,11 @@ impl EndedPullRequests {
         let Ok(by_run) = self.0.lock() else {
             return;
         };
-        if let Some(said) = by_run.get(&view.id).and_then(|asked| asked.said.as_ref()) {
+        let Some(asked) = by_run.get(&view.id) else {
+            return;
+        };
+        shown.stale = asked.unanswered;
+        if let Some(said) = &asked.said {
             shown.state = said.state.name().to_string();
             shown.merge_commit.clone_from(&said.merge_commit);
         }
@@ -140,8 +135,6 @@ impl EndedPullRequests {
 }
 
 impl Engine {
-    /// Keeps what the forge answered about the pull request of `run`, which ended, and tells
-    /// whoever follows the run when that changes its view.
     pub(crate) fn keep_forge_answer(
         &self,
         run: &RunId,
@@ -149,10 +142,9 @@ impl Engine {
     ) -> Result<RunView, ProtocolError> {
         let mut view = self.get_run(run)?;
         let known = view.pull_request.clone();
-        let was_stale = self.ended_pull_requests.is_stale(run);
         self.ended_pull_requests.keep(run, self.now(), answer);
         self.ended_pull_requests.show_in(&mut view);
-        if was_stale || view.pull_request != known {
+        if view.pull_request != known {
             self.emit_run_event(run);
         }
         Ok(view)

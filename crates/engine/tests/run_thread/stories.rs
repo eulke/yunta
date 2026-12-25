@@ -13,7 +13,6 @@ pub const REQUEST: &str =
 
 pub const SMALL_REQUEST: &str = "Say in the guide when the wait stops growing";
 
-/// Plans, proves, asks, builds, reviews, tests and ships.
 pub const WEBHOOKS: &str = r#"version: 1
 description: Plans a change, builds it with proof and ships it.
 inputs: { request: { type: text } }
@@ -165,7 +164,6 @@ fn overflow() -> String {
     )
 }
 
-/// What each agent of [`WEBHOOKS`] does.
 pub fn webhooks(scene: &Scene<'_>) -> Vec<Act> {
     if scene.is_told("### Current Task (`") {
         return builds(scene);
@@ -272,7 +270,6 @@ fn reviews(scene: &Scene<'_>) -> Vec<Act> {
     acts
 }
 
-/// The small workflows, by name.
 pub const SMALL: &[(&str, &str)] = &[
     ("brief", BRIEF),
     ("guide", CHANGE_GUIDE),
@@ -379,7 +376,6 @@ nodes:
 /// How a session starts when somebody answered what the one before it asked.
 const ANSWERED: &str = "resolved as `";
 
-/// What each agent of [`SMALL`] does.
 pub fn small(scene: &Scene<'_>) -> Vec<Act> {
     let asks = |questions: Value| Act::Calls("ask", json!({ "questions": questions }));
     // The answer of a person comes to another session of the same agent.

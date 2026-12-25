@@ -67,7 +67,7 @@ impl KeptConversation {
         Self(writes.then_some(file))
     }
 
-    /// Writes one side of the conversation down. A CLI that cannot write its history goes on.
+    /// A CLI that cannot write its history goes on.
     pub fn note(&self, words: &str) {
         let Some(file) = &self.0 else {
             return;
@@ -91,7 +91,6 @@ impl KeptConversation {
     }
 }
 
-/// The home a double runs in.
 #[must_use]
 pub fn home() -> PathBuf {
     std::env::var_os("HOME").map_or_else(PathBuf::new, PathBuf::from)

@@ -129,8 +129,9 @@ const GLOB_CHARS: [char; 6] = ['*', '?', '[', ']', '{', '}'];
 /// withheld logins, and the gateway's base URL and credential, added to the caller's box. A
 /// launch that writes no CLI state ([`StateAccess::ReadOnly`]) reads the catalog's writable and
 /// replaceable entries instead of writing them, and one that writes the login alone
-/// ([`StateAccess::LoginOnly`]) finds the rest of that state hidden. Reads the file system only
-/// to tell an existing regular login file (protected) from a symlink or an absent one.
+/// ([`StateAccess::LoginOnly`]) finds the rest of what the CLI keeps hidden. Reads the file
+/// system only to tell an existing regular login file (protected) from a symlink or an absent
+/// one.
 ///
 /// # Errors
 ///
@@ -284,7 +285,7 @@ pub fn derive_launch(
 }
 
 /// The CLI's own home, granted in place: its state written (or read, for a launch that writes
-/// none; or hidden but for the login, for one that keeps no conversation), the files it replaces
+/// none; or hidden with all it reads but for the login, for a private question), the files it replaces
 /// through a sibling temporary (granted writable on a sandbox that cannot let a rename land), its
 /// read-only carve-outs, and what it reads. A grant of a path the box's default credential rules
 /// hide lifts that rule for this path alone.
@@ -292,15 +293,16 @@ fn grant_declaration(resolved: &ResolvedProvider, confinement: &mut Confinement)
     let declaration = &resolved.declaration;
     let host_paths = &resolved.host_paths;
     let access = resolved.state_access;
-    let mut hidden = Vec::new();
-    let mut opened: Vec<&String> = declaration.readable.iter().collect();
+    let shows = |entry: &&String| access != StateAccess::LoginOnly || declaration.is_login(entry);
+    let (mut opened, mut hidden): (Vec<&String>, Vec<&String>) =
+        declaration.readable.iter().partition(shows);
     for entry in &declaration.state {
+        if !shows(&entry) {
+            hidden.push(entry);
+            continue;
+        }
         let path = host_paths.under_home(entry);
         match access {
-            StateAccess::LoginOnly if !declaration.is_login(entry) => {
-                hidden.push(path);
-                continue;
-            }
             StateAccess::ReadWrite | StateAccess::LoginOnly => confinement.writable.push(path),
             StateAccess::ReadOnly => confinement.readable.push(path),
         }
@@ -323,6 +325,7 @@ fn grant_declaration(resolved: &ResolvedProvider, confinement: &mut Confinement)
     for entry in opened {
         grant_readable(confinement, host_paths.under_home(entry));
     }
+    let hidden = hidden.into_iter().map(|entry| host_paths.under_home(entry));
     confinement.unreadable.extend(hidden);
 }
 

@@ -7,8 +7,8 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// The last things read, by name. The least recently used go first when they outgrow the budget.
-/// The last one read always stays, however large: asking for it twice reads it once.
+/// The least recently used go first when they outgrow the budget. The last one read always stays,
+/// however large: asking for it twice reads it once.
 pub(crate) struct Recent<K, V> {
     budget: usize,
     kept: Mutex<VecDeque<Kept<K, V>>>,
@@ -28,8 +28,8 @@ impl<K: PartialEq, V> Recent<K, V> {
         }
     }
 
-    /// What `name` is, from memory or as `read` returns it with its size in bytes. A read that
-    /// fails keeps nothing, so the next caller tries again.
+    /// `read` returns the value with its size in bytes. A read that fails keeps nothing, so the
+    /// next caller tries again.
     pub(crate) fn get<E>(
         &self,
         name: K,

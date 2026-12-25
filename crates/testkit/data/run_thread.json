@@ -761,7 +761,8 @@
           "next_task_count": 3,
           "settles_findings": {},
           "note_routing": [],
-          "recommended": false
+          "recommended": false,
+          "label": "Approve plan"
         },
         {
           "option": "adjust",
@@ -769,10 +770,10 @@
           "to_node": "plan",
           "next_round": 1,
           "next_nodes": [],
-          "next_task_count": 3,
           "settles_findings": {},
           "note_routing": [],
-          "recommended": false
+          "recommended": false,
+          "label": "Ask for changes"
         }
       ],
       "plan": {
@@ -1875,7 +1876,7 @@
       "kind": "gate",
       "node": "approve-plan",
       "open": true,
-      "question": "Approve the plan and its proofs before anyone writes code? task:cap requires revalidation. task:docs requires revalidation. task:overflow requires revalidation.",
+      "question": "Approve the plan and its proofs before anyone writes code?",
       "menu": [
         {
           "option": "approve",
@@ -1886,7 +1887,8 @@
           "next_task_count": 3,
           "settles_findings": {},
           "note_routing": [],
-          "recommended": false
+          "recommended": false,
+          "label": "Approve plan"
         },
         {
           "option": "adjust",
@@ -1894,10 +1896,10 @@
           "to_node": "plan",
           "next_round": 2,
           "next_nodes": [],
-          "next_task_count": 3,
           "settles_findings": {},
           "note_routing": [],
-          "recommended": false
+          "recommended": false,
+          "label": "Ask for changes"
         }
       ],
       "plan": {
@@ -2141,8 +2143,8 @@
         ],
         "part_changes": {
           "task:cap": "changed",
-          "task:docs": "changed",
-          "task:overflow": "changed"
+          "task:docs": "stands",
+          "task:overflow": "stands"
         }
       }
     },
@@ -2580,7 +2582,7 @@
           {
             "kind": "gate",
             "node": "approve-plan",
-            "label": "approve-plan: Approve plan",
+            "label": "approve-plan",
             "mark": "done"
           },
           {
@@ -3772,7 +3774,7 @@
           {
             "kind": "gate",
             "node": "approve-plan",
-            "label": "approve-plan: Approve plan",
+            "label": "approve-plan",
             "mark": "done"
           },
           {
@@ -3798,13 +3800,13 @@
             "kind": "command",
             "node": "tests",
             "label": "tests",
-            "mark": "ahead"
+            "mark": "failed"
           },
           {
             "kind": "gate",
             "node": "ship",
             "label": "ship",
-            "mark": "waiting"
+            "mark": "asks"
           },
           {
             "kind": "pull_request",
@@ -4504,6 +4506,7 @@
                 "id": "01KZDTMM80WDVSQ5ZMMZ0NYEE0",
                 "severity": "minor",
                 "summary": "The guide could say when the wait stops growing",
+                "detail": "A reader learns the limit but not that it is reached at attempt 5.",
                 "location": "docs/webhooks.md:3",
                 "settled": false
               }
@@ -4582,7 +4585,7 @@
       "kind": "failure",
       "node": "ship",
       "open": true,
-      "question": "How should Yunta recover from the failure in `ship`?",
+      "question": "tests failed. How should the run go on?",
       "menu": [
         {
           "option": "retry",
@@ -4592,7 +4595,8 @@
           ],
           "settles_findings": {},
           "note_routing": [],
-          "recommended": false
+          "recommended": false,
+          "label": "Retry the checks"
         },
         {
           "option": "stop",
@@ -4600,7 +4604,8 @@
           "next_nodes": [],
           "settles_findings": {},
           "note_routing": [],
-          "recommended": false
+          "recommended": false,
+          "label": "Stop run"
         }
       ],
       "document_deliverers": {},
@@ -5240,7 +5245,7 @@
           {
             "kind": "gate",
             "node": "approve-plan",
-            "label": "approve-plan: Approve plan",
+            "label": "approve-plan",
             "mark": "done"
           },
           {
@@ -5988,6 +5993,7 @@
                 "id": "01KZDTMM80WDVSQ5ZMMZ0NYEE0",
                 "severity": "minor",
                 "summary": "The guide could say when the wait stops growing",
+                "detail": "A reader learns the limit but not that it is reached at attempt 5.",
                 "location": "docs/webhooks.md:3",
                 "settled": false
               }
@@ -6148,12 +6154,12 @@
           "next_nodes": [
             "pr"
           ],
-          "next_task_count": 3,
           "settles_findings": {
             "minor": 1
           },
           "note_routing": [],
-          "recommended": false
+          "recommended": false,
+          "label": "Ship pull request"
         },
         {
           "option": "adjust",
@@ -6161,10 +6167,10 @@
           "to_node": "plan",
           "next_round": 2,
           "next_nodes": [],
-          "next_task_count": 3,
           "settles_findings": {},
           "note_routing": [],
-          "recommended": false
+          "recommended": false,
+          "label": "Ask for changes"
         }
       ],
       "plan": {
@@ -7305,7 +7311,7 @@
           {
             "kind": "gate",
             "node": "approve-plan",
-            "label": "approve-plan: Approve plan",
+            "label": "approve-plan",
             "mark": "done"
           },
           {
@@ -7336,7 +7342,7 @@
           {
             "kind": "gate",
             "node": "ship",
-            "label": "ship: Ship pull request",
+            "label": "ship",
             "mark": "done"
           },
           {
@@ -8063,6 +8069,7 @@
                 "id": "01KZDTMM80WDVSQ5ZMMZ0NYEE0",
                 "severity": "minor",
                 "summary": "The guide could say when the wait stops growing",
+                "detail": "A reader learns the limit but not that it is reached at attempt 5.",
                 "location": "docs/webhooks.md:3",
                 "settled": true
               }
@@ -8253,8 +8260,7 @@
               "base_branch": "main",
               "state": "open"
             },
-            "receipt": "sha256:bed6feb1a33733ebb10cc5fd0561f5d346c1e5ab29d29d4b36dc97bf2ef20687",
-            "followed_by": []
+            "receipt": "sha256:bed6feb1a33733ebb10cc5fd0561f5d346c1e5ab29d29d4b36dc97bf2ef20687"
           }
         }
       ],
@@ -9174,10 +9180,13 @@
         {
           "option": "answer",
           "offered": true,
-          "next_nodes": [],
+          "next_nodes": [
+            "brief"
+          ],
           "settles_findings": {},
           "note_routing": [],
-          "recommended": false
+          "recommended": false,
+          "label": "Send answers"
         }
       ],
       "questions": {
@@ -9433,7 +9442,8 @@
           ],
           "settles_findings": {},
           "note_routing": [],
-          "recommended": false
+          "recommended": false,
+          "label": "Approve"
         },
         {
           "option": "deny",
@@ -9443,7 +9453,8 @@
           ],
           "settles_findings": {},
           "note_routing": [],
-          "recommended": false
+          "recommended": false,
+          "label": "Deny"
         }
       ],
       "document_deliverers": {},
@@ -9645,7 +9656,7 @@
             "detail": "Exit 3 · attempt 1. Retry runs the same step again on the same commit.",
             "state": {
               "kind": "answered",
-              "answer": "Retry report",
+              "answer": "Retry step",
               "by": "you chose it",
               "notes": []
             }
@@ -9680,7 +9691,7 @@
             "detail": "Exit 3 · attempt 2. Retry runs the same step again on the same commit.",
             "state": {
               "kind": "answered",
-              "answer": "Retry report",
+              "answer": "Retry step",
               "by": "you chose it",
               "notes": []
             }
@@ -9715,7 +9726,7 @@
             "detail": "Exit 3 · attempt 3. Retry runs the same step again on the same commit.",
             "state": {
               "kind": "answered",
-              "answer": "Retry report",
+              "answer": "Retry step",
               "by": "you chose it",
               "notes": []
             }
@@ -9759,11 +9770,13 @@
         {
           "option": "grant",
           "offered": true,
-          "next_nodes": [],
+          "next_nodes": [
+            "report"
+          ],
           "settles_findings": {},
           "note_routing": [],
           "recommended": false,
-          "label": "grant this node 1 more",
+          "label": "Grant this node 1 more",
           "grant": {
             "cap": "visits",
             "amount": "1",
@@ -9776,7 +9789,8 @@
           "next_nodes": [],
           "settles_findings": {},
           "note_routing": [],
-          "recommended": false
+          "recommended": false,
+          "label": "Stop run"
         }
       ],
       "document_deliverers": {},
@@ -10058,10 +10072,13 @@
         {
           "option": "answer",
           "offered": true,
-          "next_nodes": [],
+          "next_nodes": [
+            "check"
+          ],
           "settles_findings": {},
           "note_routing": [],
-          "recommended": false
+          "recommended": false,
+          "label": "Send answers"
         }
       ],
       "questions": {
@@ -10199,7 +10216,7 @@
             "kind": "agent",
             "node": "change",
             "label": "change",
-            "mark": "ahead",
+            "mark": "stopped",
             "runners": [
               "builder"
             ]
@@ -10389,7 +10406,7 @@
             "kind": "gate",
             "node": "copy",
             "label": "copy",
-            "mark": "asks"
+            "mark": "stopped"
           }
         ]
       },
@@ -10460,8 +10477,7 @@
             "kind": "outcome",
             "headline": "Closed",
             "took_ms": 90000,
-            "decisions_by_reader": 0,
-            "followed_by": []
+            "decisions_by_reader": 0
           }
         }
       ],
@@ -10701,7 +10717,8 @@
           "next_nodes": [],
           "settles_findings": {},
           "note_routing": [],
-          "recommended": false
+          "recommended": false,
+          "label": "Publish"
         },
         {
           "option": "leave",
@@ -10709,7 +10726,8 @@
           "next_nodes": [],
           "settles_findings": {},
           "note_routing": [],
-          "recommended": false
+          "recommended": false,
+          "label": "Leave them"
         }
       ],
       "document_deliverers": {},
@@ -10803,7 +10821,7 @@
       "run": "01KZDTMM8052VVTXKA0M3AGZZ4",
       "revision": 7,
       "outlook": {
-        "text": "It ended without changes"
+        "text": "The project is as it was"
       },
       "moment": "Finished without changes",
       "entries": [
@@ -10841,8 +10859,7 @@
             "took_ms": 0,
             "decisions_by_reader": 0,
             "branch": "0000002x",
-            "receipt": "sha256:1a0c01a1b1a629f8c18715ee7dae561dc89d62984d754f98987b55ce0672537b",
-            "followed_by": []
+            "receipt": "sha256:1a0c01a1b1a629f8c18715ee7dae561dc89d62984d754f98987b55ce0672537b"
           }
         }
       ],

@@ -19,10 +19,8 @@ use yunta_sandbox::ca_bundle::CaBundle;
 use crate::engine::{Engine, HostConfigError};
 use crate::exec_loop::prompt::{resolve_runner_chain, resolve_single_runner, ResolvedRunner};
 
-/// What a refusal tells whoever can change the configuration.
 const NAME_ANOTHER: &str = "Name a runner of Claude Code or Codex in `side_chat.runner`.";
 
-/// The provider, the model and the configuration one question is answered with.
 pub(super) struct Answerer {
     pub(super) runner: ResolvedRunner,
     pub(super) config: Config,
@@ -54,7 +52,6 @@ pub(super) fn launch_refusal(issue: &LaunchIssue, remote: bool) -> SideChatRefus
 }
 
 impl Engine {
-    /// Who would answer a question about the run of `events`, or why nobody can.
     pub(super) fn side_answerer(
         &self,
         run: &RunView,
@@ -87,10 +84,12 @@ impl Engine {
                 "Remove `sandbox: external` from the machine's configuration.",
             ));
         };
-        // A question reads the run. What else an open machine shows its agents is not for it.
+        // A question reads the run, and nothing else of the machine. An open one never checked
+        // what `read.allow` names, so there it says nothing.
         if config.host.read.mode == ReadMode::Open {
-            config.host.read.mode = ReadMode::PrivateHome;
+            config.host.read.allow.clear();
         }
+        config.host.read.mode = ReadMode::Allowlist;
         let policy = self.active_policy();
         let runner = self.side_runner(&config, &state, run, events, policy.as_ref())?;
         let ca_bundle = crate::trust::load_ca_bundle(
@@ -238,7 +237,6 @@ impl Engine {
     }
 }
 
-/// The project a turn of the run of `state` is paid by.
 pub(super) fn project_of(state: &RunState) -> &str {
     state
         .project
@@ -246,7 +244,6 @@ pub(super) fn project_of(state: &RunState) -> &str {
         .map_or("default", yunta_domain::id::ProjectId::as_str)
 }
 
-/// `runner` on what its CLI answers a short question with.
 fn light(runner: ResolvedRunner) -> ResolvedRunner {
     let choice = runner
         .declaration

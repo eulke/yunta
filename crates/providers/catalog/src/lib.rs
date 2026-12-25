@@ -122,15 +122,14 @@ pub enum PersonalSwitch {
     HomeEnv(&'static str),
 }
 
-/// How a CLI holds a conversation it keeps no copy of, and answers with tools that read and
-/// nothing else.
+/// How a CLI holds a conversation it keeps no copy of.
 /// Not [`PersonalSwitch`]: that is what the CLI loads, this is what it leaves behind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnkeptConversation {
     /// Flags of the launch: no session file, and only the tools that read.
     Flags(&'static [&'static str]),
-    /// The conversation is opened as an ephemeral thread in a read-only sandbox that never asks
-    /// for more, which Codex's app-server takes in `thread/start`.
+    /// The conversation is opened as an ephemeral thread, which Codex's app-server takes in
+    /// `thread/start`. It has no tool that only reads: its commands write what the box lets them.
     EphemeralThread,
 }
 

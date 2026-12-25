@@ -20,7 +20,6 @@ const CLOSES_WITHIN: Duration = Duration::from_secs(10);
 
 type Key = (RunId, String, u64);
 
-/// The answers under way in one daemon.
 #[derive(Default)]
 pub(crate) struct SideSessions {
     open: Mutex<BTreeMap<Key, Arc<watch::Sender<bool>>>>,
@@ -28,7 +27,7 @@ pub(crate) struct SideSessions {
     swept: std::sync::Once,
 }
 
-/// One answer under way. Dropping it says that nothing of the answer is left.
+/// Dropping it says that nothing of the answer is left.
 pub(super) struct Answering {
     key: Key,
     sessions: Arc<SideSessions>,
@@ -46,8 +45,8 @@ impl SideSessions {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes note of an answer that starts. The first of a daemon removes what an earlier daemon
-    /// left in `data_dir`, before anything of this one is there.
+    /// The first answer of a daemon removes what an earlier daemon left in `data_dir`, before
+    /// anything of this one is there.
     pub(super) fn starts(
         self: &Arc<Self>,
         chat: &SideChatKey,
@@ -65,7 +64,6 @@ impl SideSessions {
         }
     }
 
-    /// The chats with an answer under way here, of `run` or of every run.
     pub(super) fn chats(&self, run: Option<&RunId>) -> Vec<SideChatKey> {
         self.lock()
             .keys()
@@ -77,7 +75,7 @@ impl SideSessions {
             .collect()
     }
 
-    /// Tells the answers of `chats` to stop. Whoever calls it wrote in the store why they did.
+    /// Whoever calls it wrote in the store why they did.
     pub(super) fn stop(&self, chats: &[SideChatKey]) -> Stopping {
         let told: Vec<_> = self
             .lock()
@@ -100,7 +98,6 @@ impl SideSessions {
 pub(crate) struct Stopping(Vec<Arc<watch::Sender<bool>>>);
 
 impl Stopping {
-    /// Waits until nothing of them is left, for as long as a run waits.
     pub(crate) async fn over(self) {
         let gone = futures_util::future::join_all(self.0.iter().map(|sender| sender.closed()));
         // best-effort: one that does not close in time is killed with its box, and writes nothing.

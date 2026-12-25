@@ -394,6 +394,13 @@ impl RunWindow {
         self.chat.open
     }
 
+    /// Whether a question can be asked now. One the daemon refused can be asked again, while the
+    /// box still says why it was refused.
+    #[must_use]
+    pub fn takes_a_question(&self) -> bool {
+        self.chat_off().is_none()
+    }
+
     /// Why no question can be asked at this time.
     fn chat_off(&self) -> Option<String> {
         let chat = self.chat.chat.as_ref();

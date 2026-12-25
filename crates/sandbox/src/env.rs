@@ -261,7 +261,7 @@ const STREAMING_REGEX_OVERLAP_BYTES: usize = 256;
 /// Upper bound in bytes on a single open-ended streaming regex match before flushing `[REDACTED]`.
 const MAX_STREAMING_REDACT_HOLD_BYTES: usize = 4096;
 
-/// The secrets a redactor knows letter by letter. Printing it says how many they are.
+/// Printing it says how many secrets it holds.
 #[derive(Clone, Default)]
 struct Literals(std::sync::Arc<[String]>);
 
@@ -571,7 +571,6 @@ impl StreamingRedactor {
         }
     }
 
-    /// Whether the end of what it was fed is still held, waiting for what follows.
     #[must_use]
     pub fn holds_back(&self) -> bool {
         !self.pending.is_empty()

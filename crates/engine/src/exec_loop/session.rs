@@ -1175,7 +1175,6 @@ impl OpenTaskSession {
             .await
     }
 
-    /// Shows `frame` to whoever follows the run, and keeps what the frame makes due.
     fn say(&mut self, engine: &Engine, frame: VoiceMessage) {
         engine.emit_voice(frame.clone());
         let rows = self.voice.hear(frame);
@@ -1187,8 +1186,8 @@ impl OpenTaskSession {
         self.keep_voice(engine, rows);
     }
 
-    /// Writes `rows`. A store that refuses them stops no agent: the rows wait for the next write,
-    /// and the log says so.
+    /// A store that refuses `rows` stops no agent: they wait for the next write, and the log says
+    /// so.
     fn keep_voice(&mut self, engine: &Engine, rows: Vec<crate::voice::Row>) {
         if !rows.is_empty() {
             if let Err(err) = crate::voice::keep(&engine.store_arc(), &rows) {

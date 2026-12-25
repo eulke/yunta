@@ -16,6 +16,11 @@ use super::writing::{inner, place_label, AmountField, Button, Press, Quoted};
 use super::*;
 use crate::plan::runner_change_line;
 
+/// What a question says while nothing goes out without its answer.
+const REQUIRED: &str = "Required";
+/// What it says while its answer is the agent's.
+const ASSUMED: &str = "Assumed";
+
 /// The heading over what a published operation was given. Somebody outside wrote those values, so
 /// each screen paints them with its own way to show a hidden character.
 pub const UNCHECKED_INPUTS: &str =
@@ -87,22 +92,27 @@ impl Desk {
         answered.collect()
     }
 
-    /// `2 of 3 answered`, and the texts of the required ones that are not. Empty without
-    /// questions.
-    pub(super) fn answered_lines(&self) -> Vec<TonedLine> {
+    /// `2 of 3 answered`, when it asks anything.
+    fn answered(&self) -> Option<String> {
         let questions = self.questions();
-        if questions.is_empty() {
+        let has_answer = |asked: &&QuestionItem| self.answer(asked) != Answer::Missing;
+        let answered = questions.iter().filter(has_answer).count();
+        (!questions.is_empty()).then(|| format!("{answered} of {} answered", questions.len()))
+    }
+
+    /// How many of its questions are answered, and the texts of the required ones that are not.
+    /// Empty for a single question: the box has it as its heading.
+    fn answered_lines(&self) -> Vec<TonedLine> {
+        if self.questions().len() < 2 {
             return Vec::new();
         }
-        let missing = |asked: &&QuestionItem| self.answer(asked) != Answer::Missing;
-        let answered = questions.iter().filter(missing).count();
-        let mut lines = vec![TonedLine::plain(format!(
-            "{answered} of {} answered",
-            questions.len()
-        ))];
         let required = self.missing().into_iter();
-        lines.extend(required.map(|asked| TonedLine::caution(format!("Required: {}", asked.text))));
-        lines
+        let required = required.map(|asked| format!("Required: {}", asked.text));
+        let answered = self.answered().map(TonedLine::plain);
+        answered
+            .into_iter()
+            .chain(required.map(TonedLine::caution))
+            .collect()
     }
 
     /// Each answer that goes, the assumed ones marked.
@@ -308,6 +318,20 @@ pub struct QuestionRow {
     pub answer: String,
     /// `Required`, `Assumed`, or nothing.
     pub says: &'static str,
+}
+
+impl QuestionRow {
+    /// Whether nothing is answered until this is.
+    #[must_use]
+    pub fn is_missing(&self) -> bool {
+        self.says == REQUIRED
+    }
+
+    /// Whether the answer is the agent's, which stands until the person gives theirs.
+    #[must_use]
+    pub fn is_assumed(&self) -> bool {
+        self.says == ASSUMED
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -562,7 +586,7 @@ impl RunWindow {
     #[must_use]
     pub fn questions(&self, decision: &DecisionId) -> Option<QuestionsCard> {
         let desk = self.desks.get(decision)?;
-        let answered = desk.answered_lines().into_iter().next()?.text;
+        let answered = desk.answered()?;
         let rows = desk.questions().iter().map(|asked| {
             let answer = desk.answer(asked);
             QuestionRow {
@@ -574,8 +598,8 @@ impl RunWindow {
                     QuestionType::Bool => QuestionControl::YesOrNo,
                 },
                 says: match &answer {
-                    Answer::Assumed(_) => "Assumed",
-                    Answer::Missing if asked.required => "Required",
+                    Answer::Assumed(_) => ASSUMED,
+                    Answer::Missing if asked.required => REQUIRED,
                     _ => "",
                 },
                 answer: (answer.words())
@@ -659,6 +683,14 @@ impl RunWindow {
     }
 
     // Notes.
+
+    /// The notes on what the decision in the box shows, for the evidence to put each on its place.
+    #[must_use]
+    pub fn notes(&self) -> Vec<KeptNote> {
+        self.decision_in_the_box()
+            .map(|decision| self.kept_notes(decision))
+            .unwrap_or_default()
+    }
 
     /// The notes above the text: the kept ones, then those on their way or refused, then the
     /// private ones.

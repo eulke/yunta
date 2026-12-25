@@ -6,10 +6,12 @@
 
 use yunta_domain::document::{FindingSeverity, Part, Passage, TasksDocument};
 use yunta_domain::event::{
-    Actor, ActorKind, CriterionJudgment, CriterionVerdict, DecisionKind, DecisionResolutionHow,
-    Failure, SessionFailureCause,
+    Actor, ActorKind, CriterionJudgment, DecisionKind, DecisionResolutionHow, Failure,
+    SessionFailureCause,
 };
 use yunta_domain::grant::at_cap;
+
+use crate::tools::session_handler::{JUDGE_CHANGE_APPROVE_PREFIX, REOPEN_PREFIX};
 
 /// Longest summary taken from an agent's own words: past it a row stops being one line.
 const SENTENCE_CHARS: usize = 160;
@@ -30,7 +32,6 @@ impl Reads<'_> {
         self.0 == Some(id)
     }
 
-    /// `you`, or the name of whoever did it.
     pub(super) fn name(self, actor: &Actor) -> String {
         match actor.kind {
             _ if self.is(&actor.id) => "you".to_owned(),
@@ -49,7 +50,6 @@ impl Reads<'_> {
         }
     }
 
-    /// `your`, or `ana's`.
     pub(super) fn whose(self, id: &str) -> String {
         if self.is(id) {
             "your".to_owned()
@@ -66,7 +66,6 @@ pub(super) fn capitalized(words: &str) -> String {
     })
 }
 
-/// A sentence that ends as one, so another can follow it.
 pub(super) fn sentence(words: &str) -> String {
     let words = capitalized(words.trim());
     if words.is_empty() || words.ends_with(['.', '?', '!']) {
@@ -76,7 +75,32 @@ pub(super) fn sentence(words: &str) -> String {
     }
 }
 
-/// `1 task`, `3 tasks`.
+pub(crate) fn option_name(kind: DecisionKind, label: &str) -> String {
+    let (name, _) = option_label(kind, label);
+    capitalized(&name.replace('`', ""))
+}
+
+/// What the engine wrote after the name of an option of its own, which the detail of the
+/// decision says: the files an agent asks to change, why it asks, why a step cannot run again.
+pub(super) fn said_after(kind: DecisionKind, label: &str) -> Option<&str> {
+    option_label(kind, label).1
+}
+
+/// The label of an option as the log holds it: its name, and what goes after it. A workflow
+/// writes names only, whatever is in them.
+fn option_label(kind: DecisionKind, label: &str) -> (&str, Option<&str>) {
+    let ends = match kind {
+        DecisionKind::JudgeChange if label.starts_with(JUDGE_CHANGE_APPROVE_PREFIX) => ": ",
+        DecisionKind::Reopen if label.starts_with(REOPEN_PREFIX) => ": ",
+        DecisionKind::Failure => ". ",
+        _ => return (label, None),
+    };
+    match label.split_once(ends) {
+        Some((name, more)) => (name, Some(more)),
+        None => (label, None),
+    }
+}
+
 pub(super) fn count(n: usize, one: &str) -> String {
     match n {
         1 => format!("1 {one}"),
@@ -118,7 +142,6 @@ pub(super) fn first_sentence(said: &str) -> String {
     format!("{}…", cut.trim_end())
 }
 
-/// The end of what a command printed, by whole lines while they fit.
 pub(super) fn tail(output: &str) -> String {
     // A command that printed only to one of its outputs leaves the other as an empty line.
     let printed = output.trim_end().trim_start_matches(['\r', '\n']);
@@ -205,7 +228,7 @@ const fn severity_name(severity: FindingSeverity) -> &'static str {
     }
 }
 
-/// Why a step failed, in one line. A remote reader is not told what only this machine may see.
+/// A remote reader is not told what only this machine may see.
 pub(super) fn failure(failure: &Failure, attempt: u32, remote: bool) -> String {
     match failure {
         Failure::Command {
@@ -295,9 +318,13 @@ pub(super) fn fix(failure: &Failure, remote: bool) -> Option<String> {
     }
 }
 
+pub(crate) fn failure_asks(what: &str) -> String {
+    format!("{what} failed. How should the run go on?")
+}
+
 /// What the run's own checks over a commit go by: the invariant, when only one failed or only
 /// one is there, else all of them.
-pub(super) fn checks_label(results: &[CriterionJudgment]) -> String {
+pub(crate) fn checks_label(results: &[CriterionJudgment]) -> String {
     fn invariant(result: &CriterionJudgment) -> Option<&str> {
         result.name.strip_prefix("invariant:")
     }
@@ -315,14 +342,8 @@ pub(super) fn checks_label(results: &[CriterionJudgment]) -> String {
     }
 }
 
-/// The checks that did not pass. One that was not meant to run did not fail.
 pub(super) fn failed(results: &[CriterionJudgment]) -> impl Iterator<Item = &CriterionJudgment> {
-    results.iter().filter(|result| {
-        !matches!(
-            result.verdict,
-            CriterionVerdict::Green | CriterionVerdict::Skipped { .. }
-        )
-    })
+    results.iter().filter(|result| !result.verdict.passed())
 }
 
 /// Who answered a decision, after the option they took: `you signed`, `triage recommended it`.
@@ -389,7 +410,6 @@ pub(super) fn place(part: &Part, passage: Option<Passage>, plan: Option<&TasksDo
     }
 }
 
-/// What the project calls one of its own checks: the invariant or the guard.
 pub(super) fn own_check(name: &str) -> &str {
     let kind = ["invariant:", "guard:"];
     let named = kind.iter().find_map(|kind| name.strip_prefix(kind));
@@ -417,6 +437,51 @@ mod tests {
         let long = first_sentence(&"palabra ñandú ".repeat(40));
         assert_eq!(long.chars().last(), Some('…'));
         assert!(long.chars().count() <= SENTENCE_CHARS);
+    }
+
+    #[test]
+    fn an_option_is_called_by_its_name_and_not_by_what_the_engine_wrote_after_it() {
+        for (kind, label, name, after) in [
+            (
+                DecisionKind::Gate,
+                "ship: the `fast` way. Now",
+                "Ship: the fast way. Now",
+                None,
+            ),
+            (
+                DecisionKind::JudgeChange,
+                "Approve judge changes: ci/test.sh, tests/judge.sh",
+                "Approve judge changes",
+                Some("ci/test.sh, tests/judge.sh"),
+            ),
+            (
+                DecisionKind::Reopen,
+                "Reopen to `thorough`: it grew: twice",
+                "Reopen to thorough",
+                Some("it grew: twice"),
+            ),
+            (
+                DecisionKind::Reopen,
+                "Deep: all of it",
+                "Deep: all of it",
+                None,
+            ),
+            (
+                DecisionKind::Failure,
+                "Stop run. Cannot evaluate `when` for `tell`. Check it.",
+                "Stop run",
+                Some("Cannot evaluate `when` for `tell`. Check it."),
+            ),
+            (
+                DecisionKind::Cap,
+                "grant this node 1 more",
+                "Grant this node 1 more",
+                None,
+            ),
+        ] {
+            assert_eq!(option_name(kind, label), name);
+            assert_eq!(said_after(kind, label), after, "{label}");
+        }
     }
 
     #[test]

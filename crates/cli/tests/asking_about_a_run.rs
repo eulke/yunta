@@ -29,14 +29,13 @@ use yunta_server::dispatch::Dispatcher;
 use yunta_server::socket::LocalDaemon;
 use yunta_workspace::git::HermeticGit;
 
-/// How long a test waits for something that must happen. Reached only by a broken test.
+/// Reached only by a broken test.
 const PATIENCE: Duration = Duration::from_secs(60);
 
 /// Shorter than the 20 s a daemon holds a read of a chat that does not change, so a stop that
 /// waits behind one is seen.
 const AT_ONCE: Duration = Duration::from_secs(12);
 
-/// Says the start of an answer and never ends it.
 #[derive(Clone, Default)]
 struct NeverEnds {
     closed: Arc<AtomicBool>,
@@ -89,7 +88,6 @@ impl SessionControl for Control {
     }
 }
 
-/// A daemon with one run, waiting at a gate.
 async fn waiting_run(root: &Path, answers: NeverEnds) -> (LocalDaemon, PathBuf, RunId) {
     let repo = root.join("repo");
     std::fs::create_dir_all(repo.join(".yunta/workflows")).unwrap();
@@ -130,8 +128,6 @@ async fn waiting_run(root: &Path, answers: NeverEnds) -> (LocalDaemon, PathBuf, 
     (daemon, repo, run.id)
 }
 
-/// Runs `yunta ask` in a terminal, presses Ctrl-C once `words` are on it, and returns the exit
-/// code, everything the terminal showed and how long the command took to go.
 fn ask_and_press_ctrl_c(root: &Path, repo: &Path, args: &[&str], words: &str) -> Ended {
     let terminal = native_pty_system()
         .openpty(PtySize {
@@ -194,8 +190,8 @@ struct Ended {
     took: Duration,
 }
 
-/// The answer grows on the terminal. Ctrl-C stops it at once, also while the daemon holds the
-/// read that waits for more, and what it said stays on the screen and in the chat.
+/// Ctrl-C stops the answer at once, also while the daemon holds the read that waits for more, and
+/// what it said stays on the screen and in the chat.
 ///
 /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/cli/src/lib.rs`,
 /// `crates/client/src/socket.rs`, `crates/server/src/socket.rs`, `crates/engine/src/side_chat/chat.rs`

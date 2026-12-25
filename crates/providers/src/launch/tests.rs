@@ -1270,10 +1270,9 @@ fn claude_runs_in_its_home_with_its_switch_under_run_and_without_it_under_person
     assert!(person.files.is_empty());
 }
 
-/// A person's private question reaches a CLI that is asked to keep nothing, and whose place for
-/// conversations is hidden in case it keeps one anyway. The login is all it may write, and
-/// `loads: person` loads nothing here. Without the hidden places the question could also read
-/// what the agents of other runs said.
+/// The CLI's place for conversations is hidden in case it keeps one anyway. Without the hidden
+/// places the question could also read the person's settings, and what the agents of other runs
+/// said. `loads: person` loads nothing here.
 #[test]
 fn a_private_question_writes_the_login_and_leaves_no_conversation() {
     let machine = Machine::new();
@@ -1297,6 +1296,7 @@ fn a_private_question_writes_the_login_and_leaves_no_conversation() {
         ));
         let confinement = &launch.confinement;
         for kept in [
+            ".claude",
             ".claude/projects",
             ".claude/debug",
             ".claude/todos",
@@ -1314,6 +1314,11 @@ fn a_private_question_writes_the_login_and_leaves_no_conversation() {
             .replaceable
             .iter()
             .any(|file| file.target == machine.home(".claude.json")));
+        if cfg!(target_os = "macos") {
+            let keychain = machine.home("Library/Keychains");
+            assert!(confinement.readable.contains(&keychain));
+            assert!(!confinement.unreadable.contains(&keychain));
+        }
     }
 
     machine.codex_login();
@@ -1336,8 +1341,7 @@ fn a_private_question_writes_the_login_and_leaves_no_conversation() {
         .any(|file| file.target == machine.home(".codex/auth.json")));
 }
 
-/// A CLI that saves every conversation answers no private question, and the refusal names the
-/// setting that picks another one.
+/// The refusal names the setting that picks another CLI.
 #[test]
 fn a_cli_that_keeps_every_conversation_gets_no_private_question() {
     let machine = Machine::new();

@@ -91,10 +91,23 @@ pub fn follows_say(follows: &RunFollows) -> Vec<String> {
 /// What was changed, in so many files and lines: `4 files · +36 −4`.
 #[must_use]
 pub fn changes_say(files: &[ChangedFile]) -> String {
-    let added: usize = files.iter().map(|file| file.added).sum();
-    let removed: usize = files.iter().map(|file| file.removed).sum();
+    let (added, removed) = lines_changed(files);
+    format!("{} · +{added} −{removed}", files_say(files))
+}
+
+/// How many files were changed: `4 files`.
+#[must_use]
+pub fn files_say(files: &[ChangedFile]) -> String {
     let noun = super::counted(files.len(), "file", "files");
-    format!("{} {noun} · +{added} −{removed}", files.len())
+    format!("{} {noun}", files.len())
+}
+
+/// The lines that came and the lines that went, in all the files.
+#[must_use]
+pub fn lines_changed(files: &[ChangedFile]) -> (usize, usize) {
+    let added = files.iter().map(|file| file.added).sum();
+    let removed = files.iter().map(|file| file.removed).sum();
+    (added, removed)
 }
 
 /// The title of a plan's card and, for a plan another round took the place of, its one line.

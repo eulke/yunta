@@ -13,8 +13,7 @@ const SUGGESTED: usize = 3;
 /// 40 characters: a choice longer than this makes a question that reads as a paragraph.
 const LONGEST_CHOICE: usize = 40;
 
-/// Up to three questions worth asking of the run `thread` tells, which is at `stage`. None of
-/// `asked`.
+/// None of `asked` comes back.
 pub(super) fn suggestions<'a>(
     stage: Stage,
     thread: &RunThread,
@@ -108,8 +107,6 @@ fn agents_at_work(thread: &RunThread) -> usize {
     entries.filter(|entry| at_work(&entry.body)).count()
 }
 
-/// What the plan that waits for an answer chose first, when it is short enough to ask about by
-/// its words.
 fn choice_to_ask_about(thread: &RunThread) -> Option<String> {
     let open: Vec<&DecisionId> = thread
         .entries

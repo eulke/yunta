@@ -39,7 +39,6 @@ impl<'a> Rows<'a> {
         self.last(|body| matches!(body, Body::Decision { decision, .. } if decision == asked))
     }
 
-    /// The run's own checks, by when they were judged and on what.
     pub(super) fn checks(self, at: Timestamp, judged: &str) -> Option<&'a ThreadEntry> {
         self.0.iter().find(|entry| {
             entry.at == at
@@ -48,7 +47,6 @@ impl<'a> Rows<'a> {
         })
     }
 
-    /// Where the work of a session shows.
     pub(super) fn session(self, session: &SessionId) -> Option<&'a ThreadEntry> {
         self.last(|body| matches!(body, Body::Step { sessions, .. } if sessions.contains(session)))
     }

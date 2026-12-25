@@ -912,9 +912,6 @@ fn payments_target() -> yunta_protocol::views::RunTargetView {
     .expect("recorded workspace target")
 }
 
-/// A step's agents are read by the step's name, whole, whatever the number of sessions its last
-/// visit took, and the plan by no name at all.
-///
 /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/method_views/reading.rs`
 #[tokio::test]
 async fn reading_a_run_finds_the_sessions_of_a_step_and_its_current_plan() {
@@ -1099,7 +1096,6 @@ async fn changes_go_to_the_daemon_as_they_were_typed() {
     assert!(out.stdout.contains("It is gone."), "{}", out.stdout);
 }
 
-/// A chat of one question, as the daemon answers with it.
 fn asked_chat(id: &RunId, state: Value, answer: &str) -> Value {
     json!({
         "run": id, "answered_by": "haiku", "mark": answer, "suggestions": [],
@@ -1111,8 +1107,7 @@ fn asked_chat(id: &RunId, state: Value, answer: &str) -> Value {
     })
 }
 
-/// Asking waits for the answer, reading the chat again from the mark it has, and prints it once
-/// when somebody pipes it. An answer that fails says so to a script.
+/// Asking reads the chat again from the mark it has. An answer that fails says so to a script.
 ///
 /// Reached by: `crates/cli/src/commands/runs.rs`, `crates/render/src/method_views/side_chat.rs`
 #[tokio::test]

@@ -25,14 +25,13 @@ use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
 use yunta_workspace::git::HermeticGit;
 
-/// How long a test waits for something that must happen. Reached only by a broken test.
+/// Reached only by a broken test.
 const PATIENCE: Duration = Duration::from_secs(60);
 
 /// Words that are nowhere but in one question and its answer.
 const ASKED: &str = "Does the marmot sleep?";
 const TOLD: &str = "The capybara does not say.";
 
-/// Answers every question with [`TOLD`].
 struct Answers(ProviderKind);
 
 /// Holds the session open: a CLI ends a turn, not its session.

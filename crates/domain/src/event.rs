@@ -75,16 +75,15 @@ pub enum RunOutcome {
 pub struct RunFollows {
     /// The run the person followed.
     pub run: RunId,
-    /// The run whose change the first commit holds and the project's base does not, so what this
-    /// one delivers holds both: `run`, or the one `run` started from when it left no change of its
-    /// own. Absent when the project's base has everything the run starts from.
+    /// The run whose change the first commit holds while no base of the project a run could start
+    /// from has it, so what this one delivers holds both: `run`, or the one `run` started from
+    /// when it left no change of its own. Absent when such a base has the change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub includes: Option<RunId>,
 }
 
-/// What the gate that shows a run's changes and its pull request say of a run that started from
-/// the change of another, by its log: the gate's diff is against that change and leaves it out,
-/// and what a person approves there delivers both.
+/// What the gate and the pull request say of a run that started from the change of another: the
+/// gate's diff leaves that change out, and what a person approves there delivers both.
 #[must_use]
 pub fn included_change(events: &[Event]) -> Option<String> {
     events.iter().find_map(|event| match &event.body {
@@ -618,6 +617,14 @@ pub enum CriterionVerdict {
     Red { exit_code: i32 },
     NoResult { cause: String },
     Skipped { reason: String },
+}
+
+impl CriterionVerdict {
+    /// A check that did not apply is no failure.
+    #[must_use]
+    pub const fn passed(&self) -> bool {
+        matches!(self, Self::Green | Self::Skipped { .. })
+    }
 }
 
 /// Per-criterion judgment entry recorded in `criteria_judged` and `delivery_judged`.

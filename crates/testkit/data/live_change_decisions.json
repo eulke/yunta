@@ -11,20 +11,24 @@
         {
           "option": "retry",
           "offered": true,
-          "next_nodes": [],
+          "next_nodes": [
+            "builder"
+          ],
           "settles_findings": {},
           "note_routing": [],
           "recommended": false,
-          "label": "retry as it was"
+          "label": "Retry as it was"
         },
         {
           "option": "rebind",
           "offered": true,
-          "next_nodes": [],
+          "next_nodes": [
+            "builder"
+          ],
           "settles_findings": {},
           "note_routing": [],
           "recommended": false,
-          "label": "apply the new runner from here"
+          "label": "Apply the new runner from here"
         },
         {
           "option": "stop",
@@ -32,7 +36,8 @@
           "next_nodes": [],
           "settles_findings": {},
           "note_routing": [],
-          "recommended": false
+          "recommended": false,
+          "label": "Stop run"
         }
       ],
       "document_deliverers": {},
@@ -57,8 +62,8 @@
       "Your .yunta/config.yaml changed since this run started:",
       "runners.builder  claude / opus -> antigravity / gemini-4-neon",
       "It also changed commands, guards: a live run keeps what it started with. Start a new run to take them.",
-      "retry as it was",
-      "apply the new runner from here"
+      "Retry as it was",
+      "Apply the new runner from here"
     ],
     "after_rebind": [
       "applied runners.builder  claude / opus -> antigravity / gemini-4-neon"
@@ -76,11 +81,13 @@
         {
           "option": "grant",
           "offered": true,
-          "next_nodes": [],
+          "next_nodes": [
+            "sort"
+          ],
           "settles_findings": {},
           "note_routing": [],
           "recommended": false,
-          "label": "grant this node 7m 30s more",
+          "label": "Grant this node 7m 30s more",
           "grant": {
             "cap": "wall_time",
             "amount": "7m 30s",
@@ -93,7 +100,8 @@
           "next_nodes": [],
           "settles_findings": {},
           "note_routing": [],
-          "recommended": false
+          "recommended": false,
+          "label": "Stop run"
         }
       ],
       "document_deliverers": {},
@@ -104,7 +112,7 @@
     },
     "lines": [
       "sort stopped: 30m 1s of wall time, over its cap of 30m",
-      "grant this node 7m 30s more"
+      "Grant this node 7m 30s more"
     ],
     "after_grant": [
       "granted node sort 7m 30s more of wall time"

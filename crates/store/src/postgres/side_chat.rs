@@ -11,8 +11,6 @@ use crate::traits::StoreError;
 use crate::voice::{from_column, to_column};
 
 impl PostgresStore {
-    /// Records a question and charges its reservation, or says what stops it. One transaction,
-    /// so two questions of one person never both pass a check only one of them fits.
     pub fn open_side_exchange(
         &self,
         question: &SideQuestion,
@@ -51,20 +49,18 @@ impl PostgresStore {
             if open_since.is_some_and(|at| at >= limits.lost_before.as_millis()) {
                 return Ok(SideChatOpening::Busy);
             }
-            if let Some(ceiling) = limits.day_ceiling {
-                let spent: i64 = tx
-                    .query_one(
-                        "SELECT COALESCE(SUM(weighted_tokens), 0)::BIGINT FROM side_chat_spending
-                         WHERE person = $1 AND at >= $2",
-                        &[&person, &limits.day_start.as_millis()],
-                    )
-                    .await
-                    .map_err(pg_err)?
-                    .get(0);
-                if from_column(spent).saturating_add(question.reserved) > ceiling {
-                    return Ok(SideChatOpening::OverCeiling);
-                }
-            }
+            let spent: i64 = tx
+                .query_one(
+                    "SELECT COALESCE(SUM(weighted_tokens), 0)::BIGINT FROM side_chat_spending
+                     WHERE person = $1 AND at >= $2",
+                    &[&person, &limits.day_start.as_millis()],
+                )
+                .await
+                .map_err(pg_err)?
+                .get(0);
+            let Some(reserved) = limits.day.reserves(from_column(spent)) else {
+                return Ok(SideChatOpening::OverCeiling);
+            };
             tx.execute(
                 "UPDATE side_chat SET open = FALSE WHERE run_id = $1 AND person = $2 AND open",
                 &[&run, &person],
@@ -108,18 +104,19 @@ impl PostgresStore {
                     &person,
                     &id,
                     &question.at.as_millis(),
-                    &to_column(question.reserved),
+                    &to_column(reserved),
                 ],
             )
             .await
             .map_err(pg_err)?;
             tx.commit().await.map_err(pg_err)?;
-            Ok(SideChatOpening::Opened(from_column(id)))
+            Ok(SideChatOpening::Opened {
+                id: from_column(id),
+                reserved,
+            })
         })
     }
 
-    /// Writes an exchange over its own open row, and says whether it was still open. One that
-    /// ended, was asked before `lost_before`, or went with its run is left as it is.
     pub fn write_side_exchange(
         &self,
         chat: &SideChatKey,
@@ -157,7 +154,6 @@ impl PostgresStore {
         })
     }
 
-    /// Replaces the reservation of an exchange with what it cost, whatever came of its answer.
     pub fn charge_side_exchange(
         &self,
         chat: &SideChatKey,
@@ -186,7 +182,6 @@ impl PostgresStore {
         })
     }
 
-    /// The exchanges of one person about one run, oldest first.
     pub fn side_exchanges(&self, chat: &SideChatKey) -> Result<Vec<SideChatRecord>, StoreError> {
         let pool = self.pool();
         let chat = chat.clone();
@@ -221,7 +216,6 @@ impl PostgresStore {
         })
     }
 
-    /// The people with a question open about `run`.
     pub fn open_side_chats(&self, run: &RunId) -> Result<Vec<SideChatKey>, StoreError> {
         let pool = self.pool();
         let run = run.clone();
@@ -244,7 +238,6 @@ impl PostgresStore {
         })
     }
 
-    /// What `person` was charged since `day_start`, oldest first, over every run.
     pub fn side_chat_charges(
         &self,
         person: &str,
@@ -269,7 +262,6 @@ impl PostgresStore {
         })
     }
 
-    /// Whether `ledger` is the gateway id of an exchange still being answered.
     pub fn side_ledger_is_open(
         &self,
         ledger: &RunId,

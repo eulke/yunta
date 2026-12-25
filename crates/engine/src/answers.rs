@@ -10,7 +10,7 @@ use yunta_domain::document::{QuestionType, QuestionsDocument};
 const HEADING: &str = "Structured answers:";
 const COMMENT: &str = "Additional comment: ";
 
-/// The text an answer is kept as. Absent when the person wrote nothing.
+/// Absent when the person wrote nothing.
 pub(crate) fn as_kept(answers: &BTreeMap<String, Value>, freeform: Option<&str>) -> Option<String> {
     let trimmed_freeform = freeform.map(str::trim).filter(|s| !s.is_empty());
     if answers.is_empty() {

@@ -346,7 +346,7 @@ impl HermeticGit {
         }
     }
 
-    /// Whether `descendant` holds the history of `commit`. Both commits have to exist.
+    /// Both commits have to exist.
     pub fn is_ancestor(
         &self,
         repo: &Path,

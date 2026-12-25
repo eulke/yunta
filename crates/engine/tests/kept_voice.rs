@@ -24,7 +24,7 @@ use yunta_providers::port::{
 };
 use yunta_workspace::git::HermeticGit;
 
-/// How long a test waits for something that must happen. Reached only by a broken test.
+/// Reached only by a broken test.
 const PATIENCE: Duration = Duration::from_secs(30);
 
 const CONFIG: &str = "version: 1
@@ -67,7 +67,6 @@ fn open_engine(root: &Path) -> Engine {
     .unwrap()
 }
 
-/// The agent's side of an open session.
 struct Puppet {
     events: mpsc::Sender<SessionEvent>,
     turns: mpsc::Receiver<Turn>,
@@ -167,7 +166,6 @@ fn runs_tests(phase: ToolPhase, result: Option<&str>) -> SessionEvent {
     }
 }
 
-/// A run whose agent is a puppet with an open turn.
 struct Stage {
     root: TempDir,
     engine: Arc<Engine>,
@@ -240,7 +238,6 @@ impl Stage {
         }
     }
 
-    /// The agent does `event`, and whoever follows the run live sees it.
     async fn plays(&mut self, event: SessionEvent) -> VoiceMessage {
         self.puppet.events.send(event).await.unwrap();
         let frame = within(self.live.recv()).await.unwrap();
@@ -265,7 +262,6 @@ impl Stage {
         within(self.puppet.turns.recv()).await.unwrap();
     }
 
-    /// What a client reads of the only session.
     fn read(&self, engine: &Engine) -> Vec<(String, String)> {
         let (run_id, session_id) = self.talking.clone().unwrap();
         let page = engine
@@ -408,9 +404,6 @@ async fn the_last_words_of_a_turn_are_kept_however_it_ends() {
     }
 }
 
-/// A long answer closes rows as it grows, and its reader sees one message, on one page or
-/// across several.
-///
 /// Reached by: `crates/store/src/voice.rs`
 #[tokio::test]
 async fn a_long_answer_reads_as_one_message_and_pages_from_the_end() {

@@ -179,9 +179,10 @@ fn row(entry: &ThreadEntry) -> Block {
         ThreadEntryBody::Decision {
             question,
             detail,
+            caution,
             state,
             ..
-        } => decision(question, detail, state, &at),
+        } => decision(question, detail, caution.as_deref(), state, &at),
         ThreadEntryBody::Changes { files, .. } => {
             let counts = files.iter().map(|file| {
                 (
@@ -215,6 +216,9 @@ fn row(entry: &ThreadEntry) -> Block {
             says.push(note(at));
             section(headline, says)
         }
+        ThreadEntryBody::FollowedBy { run } => {
+            section(format!("Followed by {}", run.short_id()), vec![note(at)])
+        }
     }
 }
 
@@ -230,10 +234,14 @@ fn step_state(state: StepState) -> (&'static str, Tone) {
 
 fn finding(finding: &FindingView) -> String {
     let severity = finding_severity_label(finding.severity);
-    match &finding.answer {
-        Some(answer) => format!("{severity}: {} Answer: {answer}", finding.summary),
-        None => format!("{severity}: {}", finding.summary),
-    }
+    let answer = finding.answer.as_ref();
+    let answer = answer.map(|answer| format!("Answer: {answer}"));
+    let says = line([
+        &finding.summary,
+        finding.detail.as_deref().unwrap_or_default(),
+        &answer.unwrap_or_default(),
+    ]);
+    format!("{severity}: {says}")
 }
 
 /// Two lines for each task: which it is and how it goes, then what proves it, who does it and the
@@ -287,8 +295,15 @@ fn failure(failure: &CheckFailure) -> Block {
     code_block(title, None, &failure.output)
 }
 
-fn decision(question: &str, detail: &str, state: &DecisionState, at: &str) -> Block {
+fn decision(
+    question: &str,
+    detail: &str,
+    caution: Option<&str>,
+    state: &DecisionState,
+    at: &str,
+) -> Block {
     let mut says: Vec<Block> = prose_of(detail).collect();
+    says.extend(caution.into_iter().flat_map(prose_of));
     let title = match state {
         DecisionState::Open { deadline } => {
             if let Some(deadline) = deadline {
@@ -328,7 +343,6 @@ fn outcome(body: &ThreadEntryBody) -> Vec<KeyValueRow> {
         branch,
         pull_request,
         receipt,
-        followed_by,
         ..
     } = body
     else {
@@ -358,10 +372,6 @@ fn outcome(body: &ThreadEntryBody) -> Vec<KeyValueRow> {
             .as_ref()
             .map(|receipt| kv_code("receipt", receipt.as_str())),
     );
-    if !followed_by.is_empty() {
-        let runs: Vec<&str> = followed_by.iter().map(|run| run.short_id()).collect();
-        facts.push(kv("followed by", runs.join(", ")));
-    }
     facts
 }
 
@@ -390,6 +400,11 @@ mod tests {
                 words.extend(by.as_deref());
                 words.extend(output.iter().flat_map(|output| output.lines()));
                 words.extend(findings.iter().map(|finding| finding.summary.as_str()));
+                words.extend(
+                    findings
+                        .iter()
+                        .filter_map(|finding| finding.detail.as_deref()),
+                );
                 words
             }
             ThreadEntryBody::Message { to, by, text, .. } => vec![to, by, text],
@@ -428,10 +443,12 @@ mod tests {
             ThreadEntryBody::Decision {
                 question,
                 detail,
+                caution,
                 state,
                 ..
             } => {
                 let mut words = vec![question.as_str(), detail];
+                words.extend(caution.as_deref());
                 match state {
                     DecisionState::Open { deadline } => {
                         words.push("open");
@@ -464,6 +481,7 @@ mod tests {
                 words.extend(branch.as_deref());
                 words
             }
+            ThreadEntryBody::FollowedBy { run } => vec![run.short_id()],
         }
     }
 

@@ -176,7 +176,6 @@ macro_rules! method_table {
         }
 
         impl Method {
-            /// Every method, in the order of the table.
             pub const ALL: &'static [Method] = &[$(Self::$variant,)+];
 
             /// Wire method name (`"run.start"`, `"decision.note"`, etc.).
@@ -1067,7 +1066,6 @@ pub struct DecisionNoteParams {
 }
 
 impl DecisionNoteParams {
-    /// The note, apart from the decision it is on.
     #[must_use]
     pub fn part_note(&self) -> PartNote {
         PartNote {

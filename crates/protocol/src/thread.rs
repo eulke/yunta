@@ -156,8 +156,9 @@ pub enum ThreadEntryBody {
         pull_request: Option<PullRequestView>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         receipt: Option<Digest>,
-        followed_by: Vec<RunId>,
     },
+    /// A later run that follows this one.
+    FollowedBy { run: RunId },
 }
 
 /// What does the work of a step.

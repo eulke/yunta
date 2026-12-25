@@ -1856,6 +1856,7 @@ mod tests {
             base_branch: "main".into(),
             state: "open".into(),
             merge_commit: None,
+            stale: false,
         });
         *list_items.lock().await = vec![
             serde_json::to_value(make_github_run_view(

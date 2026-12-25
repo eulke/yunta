@@ -971,8 +971,7 @@ async fn ten_node_noop_workflow_fixed_cost_per_node_stays_fast() {
     );
 }
 
-/// A project whose `plan` agent writes a plan that the gate `approve` shows, with every prompt the
-/// agents receive kept in the trace, and the run at its first decision.
+/// Every prompt the agents receive is kept in the trace.
 struct PlanAtItsGate {
     _tmp: TempDir,
     engine: Engine,
@@ -1061,8 +1060,6 @@ nodes:
         }
     }
 
-    /// The answer `option` with `text` to the decision that is open in `run`, signed over its
-    /// revision.
     fn answer(run: &RunView, option: &str, text: &str) -> DecisionResolveParams {
         DecisionResolveParams {
             run_id: run.id.clone(),
@@ -1164,8 +1161,7 @@ async fn the_text_of_an_answer_that_sends_work_back_reaches_the_agent_that_does_
     );
 }
 
-/// What a person wrote about single parts travels inside the answer: recorded with it in one step
-/// or not at all, and read by the agent after the words on the whole decision.
+/// The agent reads the notes after the words on the whole decision.
 #[tokio::test]
 async fn notes_sent_with_an_answer_are_recorded_with_it_or_not_at_all() {
     let at = PlanAtItsGate::open().await;
@@ -1237,8 +1233,7 @@ async fn notes_sent_with_an_answer_are_recorded_with_it_or_not_at_all() {
     );
 }
 
-/// Before a person sends an answer, its menu says where the text and each note would go under each
-/// option, and reading it records nothing.
+/// Reading the menu of a decision with a draft records nothing.
 #[tokio::test]
 async fn an_answer_about_to_be_sent_says_where_each_note_goes() {
     let at = PlanAtItsGate::open().await;
@@ -1282,8 +1277,7 @@ async fn an_answer_about_to_be_sent_says_where_each_note_goes() {
     assert_eq!(at.recorded().len(), before);
 }
 
-/// A step that failed is done again by its own agent, who reads what the person said of it. The
-/// decision is no gate, so it takes no notes on parts.
+/// The decision is no gate, so it takes no notes on parts.
 #[tokio::test]
 async fn the_text_of_a_retry_reaches_the_step_that_failed() {
     let at = PlanAtItsGate::open_with(

@@ -13,7 +13,6 @@ use serde::{Deserialize, Serialize};
 use yunta_domain::id::TaskId;
 use yunta_protocol::side_chat::{ReferenceTarget, RunReference};
 
-/// What opens and closes the words a person could send to the run.
 const DRAFT_OPENS: &str = "<draft>";
 const DRAFT_CLOSES: &str = "</draft>";
 
@@ -21,12 +20,11 @@ const DRAFT_CLOSES: &str = "</draft>";
 /// one.
 const LONGEST_MARKER: usize = 60;
 
-/// The things of a run handed out to be cited, each under its marker.
 #[derive(Debug, Clone, Default)]
 pub(super) struct References(Vec<RunReference>);
 
 impl References {
-    /// The marker that cites `to`. The same thing always gets the same one.
+    /// The same thing always gets the same marker.
     pub(super) fn mark(&mut self, label: impl Into<String>, to: ReferenceTarget) -> String {
         self.marker_of(&to).unwrap_or_else(|| {
             self.0.push(RunReference {
@@ -37,7 +35,6 @@ impl References {
         })
     }
 
-    /// The marker of `to`, when it was handed out.
     pub(super) fn marker_of(&self, to: &ReferenceTarget) -> Option<String> {
         let place = self.0.iter().position(|known| known.to == *to)?;
         Some(marker(place))
@@ -49,8 +46,6 @@ impl References {
     }
 }
 
-/// What was said, without a marker in it: the words, what they cite, and what they propose to
-/// send.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Answer {
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -66,25 +61,22 @@ impl Answer {
         self.text.is_empty() && self.draft.is_none()
     }
 
-    /// Reads what a model has said so far.
     pub(super) fn growing(raw: &str, references: &References) -> Self {
         Reading::new(raw, references, false).answer()
     }
 
-    /// Reads everything a model said.
     pub(super) fn whole(raw: &str, references: &References) -> Self {
         Reading::new(raw, references, true).answer()
     }
 }
 
-/// What the text that starts at a `[` is.
 enum Bracket<'a> {
     /// Names between brackets, of what was handed out or of nothing.
     Marker {
         names: Vec<&'a str>,
         len: usize,
     },
-    /// Everything there is could be the start of a marker.
+    /// Everything there is could be a marker that is not over.
     Unfinished,
     Text,
 }
@@ -149,8 +141,7 @@ impl<'a> Reading<'a> {
         }
     }
 
-    /// Moves one character to what was said. A terminal obeys control characters, so none of
-    /// them passes.
+    /// A terminal obeys control characters, so none of them passes.
     fn take(&mut self, next: char) {
         self.rest = &self.rest[next.len_utf8()..];
         if !next.is_control() || matches!(next, '\n' | '\t') {
@@ -170,7 +161,7 @@ impl<'a> Reading<'a> {
         };
     }
 
-    /// Reads `<draft>` and `</draft>`. Returns whether the reading waits for the rest of one.
+    /// Returns whether the reading waits for the rest of a tag.
     fn tag(&mut self) -> bool {
         for (tag, opens) in [(DRAFT_OPENS, true), (DRAFT_CLOSES, false)] {
             if let Some(rest) = self.rest.strip_prefix(tag) {
@@ -186,7 +177,7 @@ impl<'a> Reading<'a> {
         false
     }
 
-    /// Reads what starts at a `[`. Returns whether the reading waits for the rest of it.
+    /// Returns whether the reading waits for the rest of what the `[` starts.
     fn bracket(&mut self) -> bool {
         let (names, len) = match self.bracket_at(self.rest) {
             Bracket::Text => {
@@ -238,46 +229,46 @@ impl<'a> Reading<'a> {
     }
 
     /// What the `[` that starts `at` opens. Inside code only a marker that was handed out is one:
-    /// `[[bin]]` is a line of a file there.
+    /// `[[bin]]` is a line of a file there. One that was handed out stays one with a bracket
+    /// short; a name a model made up is one only between both pairs, and is words otherwise.
     fn bracket_at(&self, at: &'a str) -> Bracket<'a> {
-        let (inner, closes) = match at.strip_prefix("[[") {
-            Some(inner) => (inner, "]]"),
-            None => (&at[1..], "]"),
+        let (inner, double) = match at.strip_prefix("[[") {
+            Some(inner) => (inner, true),
+            None => (&at[1..], false),
         };
-        let handed_out = |name: &str| {
+        let (inside, after) = match inner.split_once(']') {
+            Some((inside, after)) => (inside, Some(after)),
+            None => (inner, None),
+        };
+        let handed_out = |name: &&str| {
             name.strip_prefix('r').is_some_and(|number| {
                 !number.is_empty() && number.chars().all(|digit| digit.is_ascii_digit())
             })
         };
-        let made_up = |name: &str| {
-            closes == "]]" && self.code.is_none() && name.starts_with(char::is_alphabetic)
-        };
-        let Some(end) = inner.find(closes) else {
-            let could_be_one = split_names(inner.trim_end_matches(']'))
-                .all(|name| name.is_empty() || name == "r" || handed_out(name) || made_up(name));
-            let fits = inner.chars().count() <= LONGEST_MARKER && !inner.contains('\n');
-            let only_a_bracket = self.whole && closes == "]" && inner.is_empty();
-            return if could_be_one && fits && !only_a_bracket {
-                Bracket::Unfinished
-            } else {
-                Bracket::Text
-            };
-        };
-        let inside = &inner[..end];
+        let begun = |name: &&str| after.is_none() && (name.is_empty() || *name == "r");
+        let made_up =
+            |name: &&str| double && self.code.is_none() && name.starts_with(char::is_alphabetic);
         let names: Vec<&str> = split_names(inside).collect();
-        let fits = inside.chars().count() <= LONGEST_MARKER && !inside.contains('\n');
-        if fits && names.iter().all(|name| handed_out(name) || made_up(name)) {
-            Bracket::Marker {
+        if inside.chars().count() > LONGEST_MARKER || inside.contains('\n') {
+            return Bracket::Text;
+        }
+        let closed_twice = double && after.is_some_and(|after| after.starts_with(']'));
+        let more_may_come = after.is_none_or(|after| double && after.is_empty()) && !self.whole;
+        let is_one = names.iter().all(|name| {
+            handed_out(name) || begun(name) || (made_up(name) && (closed_twice || more_may_come))
+        });
+        let only_a_bracket = self.whole && !double && inner.is_empty();
+        match after {
+            _ if !is_one || only_a_bracket => Bracket::Text,
+            Some(_) if !more_may_come => Bracket::Marker {
                 names,
-                len: at.len() - inner.len() + end + closes.len(),
-            }
-        } else {
-            Bracket::Text
+                len: at.len() - inner.len() + inside.len() + 1 + usize::from(closed_twice),
+            },
+            _ => Bracket::Unfinished,
         }
     }
 }
 
-/// The marker of the thing at `place` among those handed out.
 fn marker(place: usize) -> String {
     format!("[[r{}]]", place + 1)
 }
@@ -365,6 +356,8 @@ mod tests {
                 vec!["src/c.rs", "src/a.rs"],
             ),
             ("One [r2] bracket", "One bracket", vec!["src/b.rs"]),
+            ("The cap [[r1] holds", "The cap holds", vec!["src/a.rs"]),
+            ("The cap holds [[r1]", "The cap holds", vec!["src/a.rs"]),
             ("Glued[[r1]]words", "Gluedwords", vec!["src/a.rs"]),
         ] {
             let answer = Answer::whole(raw, &handed_out());
@@ -399,6 +392,8 @@ mod tests {
             "The test `a[0]` and [1] stay.",
             "Pick one of [a, b].",
             "a < b and `<draft>` too",
+            "It opens [[the plan and never closes it",
+            "It closes [[the plan] once",
         ] {
             assert_eq!(Answer::whole(raw, &handed_out()).text, raw);
         }

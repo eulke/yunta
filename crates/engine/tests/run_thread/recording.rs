@@ -27,7 +27,6 @@ fn file() -> PathBuf {
 }
 
 impl Project {
-    /// Everything a client reads of `run` now.
     fn record(&self, state: &str, run: &RunId) -> RecordedRun {
         let mut view = self.view(run);
         for decision in view.decisions.iter_mut().filter(|decision| decision.open) {
@@ -129,7 +128,6 @@ impl Project {
     }
 }
 
-/// The story of a request, from the plan to the pull request.
 async fn records_the_story() -> Vec<Value> {
     let mut at = Project::with(&[("webhooks", WEBHOOKS)], webhooks);
     let mut states = Vec::new();
@@ -177,7 +175,6 @@ async fn records_the_story() -> Vec<Value> {
     stable(&at, states)
 }
 
-/// Each small workflow, left in the state it is for.
 async fn records_the_rest() -> Vec<Value> {
     let mut at = Project::with(SMALL, small);
     let mut states = Vec::new();
@@ -230,8 +227,6 @@ async fn records_the_rest() -> Vec<Value> {
     stable
 }
 
-/// The recording says what the engine answers, state by state.
-///
 /// Reached by: `crates/engine/src/thread.rs`, `crates/engine/src/projection.rs`,
 /// `crates/domain/src/outline.rs`, `crates/protocol/src/thread.rs`
 #[tokio::test]
@@ -269,7 +264,6 @@ async fn a_run_reads_as_it_is_recorded_in_every_state() {
     );
 }
 
-/// Where two answers differ, by path, with both values.
 fn differences(at: &str, kept: &Value, read: &Value, out: &mut Vec<String>) {
     match (kept, read) {
         (Value::Object(kept), Value::Object(read)) => {
@@ -322,7 +316,6 @@ fn stable(at: &Project, states: Vec<RecordedRun>) -> Vec<Value> {
 
 #[derive(Default)]
 struct Names {
-    /// The folder of the project on this machine.
     root: String,
     given: BTreeMap<String, String>,
     ids: u128,
@@ -367,7 +360,6 @@ impl Names {
         }
     }
 
-    /// Finds every id, commit and digest, in the order they are read.
     fn learn(&mut self, value: &Value) {
         match value {
             Value::String(text) => self.learn_from(text),

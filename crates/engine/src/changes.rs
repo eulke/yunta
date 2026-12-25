@@ -43,7 +43,7 @@ pub(crate) enum Unread {
 }
 
 impl Engine {
-    /// The files `run_id` changed. The lines are only of the one at `path`, when it names one.
+    /// Only the file at `path` comes with its lines.
     pub fn run_changes(
         &self,
         run_id: &RunId,
@@ -75,7 +75,6 @@ impl Engine {
         })
     }
 
-    /// The files changed between the base of a run and its last commit, with their lines.
     pub(crate) fn run_diff(
         &self,
         run_id: &RunId,
@@ -177,7 +176,6 @@ mod tests {
 
     use super::*;
 
-    /// A repository with one commit, and the engine of its daemon.
     struct Project {
         root: PathBuf,
         git: HermeticGit,
@@ -225,7 +223,6 @@ mod tests {
             committed(&self.git, &self.root)
         }
 
-        /// A run that went from `base` through each of `steps`.
         fn run(&self, base: &str, steps: Vec<EventBody>) -> RunId {
             let run = RunId::example();
             let created = body(json!({
@@ -263,7 +260,6 @@ mod tests {
         )
     }
 
-    /// A gate opens over `commit` and keeps `unified`, the change it shows.
     fn gate_over(project: &Project, commit: &str, unified: &str) -> [EventBody; 2] {
         let stored = project.engine.blobs().put(unified.as_bytes(), u64::MAX);
         [

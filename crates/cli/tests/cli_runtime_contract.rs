@@ -325,7 +325,10 @@ nodes:
             );
             assert_eq!(
                 unchanged,
-                yunta_domain::drift::NoRunnerChange::Unchanged.to_string(),
+                format!(
+                    "option `rebind` cannot be chosen: {}",
+                    yunta_domain::drift::NoRunnerChange::Unchanged
+                ),
                 "an unchanged configuration is refused with what to change"
             );
 
@@ -367,8 +370,9 @@ nodes:
             for line in [
                 "Your .yunta/config.yaml changed since this run started:",
                 "runners.builder  claude / opus -> codex / gpt-5.3-codex",
-                "1. retry as it was (retry)",
-                "2. apply the new runner from here (rebind)",
+                "1. Retry as it was (retry)",
+                "2. Apply the new runner from here (rebind)",
+                "3. Stop run (stop)",
             ] {
                 assert!(shown.contains(line), "missing {line:?} in:\n{shown}");
             }
@@ -474,9 +478,18 @@ nodes:
             run["id"].as_str().unwrap().to_string()
         };
 
+        let mut told = daemon
+            .ready_dispatcher()
+            .expect("ready dispatcher")
+            .subscribe_notifications();
         let first = start("ship-1").await;
         assert_eq!(first.status.code(), Some(0), "{first:?}");
         let run = RunId::parse(run_of(&first)).unwrap();
+        // The command returns while the daemon drives the run to its gate.
+        assert_eq!(
+            settled_status(&mut told, run.as_str()).await,
+            RunStatus::Waiting
+        );
 
         // The run passes its gate in the log alone, so it counts as running without a session.
         let state = engine.fold_run_state(&run).unwrap();

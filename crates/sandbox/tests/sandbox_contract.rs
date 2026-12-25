@@ -412,6 +412,46 @@ mod unix_contract {
         assert!(out.contains("TOP-SECRET-DECOY"));
     }
 
+    /// Where a box hides `/var`, `sh` complains of every command, `git` does not run or prints
+    /// errors, and the clock says UTC, unless it shows what macOS keeps there for them.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_tools_of_macos_run_where_var_is_hidden() {
+        let root = TempDir::new().unwrap();
+        let [tree, sess] = ["work", "sess"].map(|dir| {
+            let dir = root.path().join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        });
+        let conf = base_confinement(
+            &tree,
+            vec![tree.clone(), sess.clone()],
+            Vec::new(),
+            vec!["/var".into()],
+            vec![tree.clone(), sess.clone()],
+            Network::None,
+            Vec::new(),
+            "contract-var",
+            &sess,
+        );
+        let tools = "xcode-select --print-path && git --version && date +%Z";
+        let outside = std::process::Command::new("/bin/sh")
+            .args(["-c", tools])
+            .env_remove("TZ")
+            .output()
+            .unwrap();
+        assert!(outside.status.success(), "{outside:?}");
+        let (ok, inside, said) = run_sh(&conf, tools, "contract-var").await;
+        assert!(ok, "{said}");
+        assert_eq!(inside, String::from_utf8(outside.stdout).unwrap());
+        assert_eq!(said, "");
+
+        for rest in ["/private/var/db", "/private/var/folders"] {
+            let (shown, _, _) = run_sh(&conf, &format!("ls {rest}"), "contract-var").await;
+            assert!(!shown, "{rest} is shown");
+        }
+    }
+
     #[tokio::test]
     async fn staged_ca_bundle_is_read_from_inside_while_the_host_bundle_stays_hidden() {
         let root = TempDir::new().unwrap();

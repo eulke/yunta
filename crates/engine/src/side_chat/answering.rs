@@ -28,7 +28,6 @@ use crate::thread::RunReader;
 /// interrupted CLI says what it cost, and that is written.
 pub(super) const ANSWERS_WITHIN: Duration = Duration::from_secs(110);
 
-/// A question on record, with what it takes to answer it.
 pub(super) struct Asked {
     pub(super) chat: SideChatKey,
     pub(super) id: u64,
@@ -40,7 +39,6 @@ pub(super) struct Asked {
     pub(super) until: Instant,
 }
 
-/// Writes a growing answer over its exchange.
 struct Keeper {
     engine: Arc<Engine>,
     chat: SideChatKey,
@@ -72,7 +70,6 @@ impl Listener for Keeper {
 }
 
 impl Engine {
-    /// Answers `asked` and writes what came of it.
     pub(super) async fn answer_side_chat(self: Arc<Self>, asked: Asked, mut answering: Answering) {
         let Asked {
             chat,
@@ -129,8 +126,9 @@ impl Engine {
         }
     }
 
-    /// The page about the run as it is, and the message that asks about it, with no secret and
-    /// no directory of this machine in either.
+    /// The page about the run as it is, and the message that asks about it, with no secret in
+    /// either. The one directory of this machine they name is the run's own tree, where the CLI
+    /// finds the code, and the answer is shown without it.
     fn write_question(
         self: &Arc<Self>,
         chat: &SideChatKey,
@@ -146,7 +144,8 @@ impl Engine {
                 .chain([self.project_root(), self.data_dir()]),
         );
         let clean = |text: &str| redactor.redact(&places.left_out(text));
-        let brief = Brief::of(&self.run_record(&chat.run, reader)?).with_each_text(&clean);
+        let record = self.run_record(&chat.run, reader)?;
+        let brief = Brief::of(&record, tree.as_deref(), &clean);
         let kept = self.kept_exchanges(chat)?;
         let earlier: Vec<&Exchange> = kept
             .iter()
@@ -155,15 +154,5 @@ impl Engine {
             .collect();
         let message = message(&brief, &earlier, exchange);
         Ok((brief, message))
-    }
-}
-
-impl Told {
-    /// Somebody closed the exchange before anything was sent.
-    fn closed() -> Self {
-        Self {
-            end: None,
-            ..Self::unsent(Failure::new("", ""))
-        }
     }
 }

@@ -50,6 +50,17 @@ pub struct TasksDocument {
 }
 
 impl TasksDocument {
+    /// The tasks that are not in `before` as they are here. Not [`Self::impacted_tasks`], which
+    /// adds the ones that stayed as they were and depend on them.
+    #[must_use]
+    pub fn changed_tasks(&self, before: &Self) -> BTreeSet<TaskId> {
+        let changed = self
+            .tasks
+            .iter()
+            .filter(|task| !before.tasks.contains(task));
+        changed.map(|task| task.id.clone()).collect()
+    }
+
     /// Contracts to judge again after a plan edit. Shared instructions or a new
     /// integration order affect everyone. Local edits propagate along dependencies.
     pub fn impacted_tasks(&self, before: &Self) -> BTreeSet<TaskId> {

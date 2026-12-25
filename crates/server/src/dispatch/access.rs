@@ -171,7 +171,6 @@ impl Catalog {
     }
 }
 
-/// What a person needs in a project to call `method` there.
 fn access_of(method: Method) -> Access {
     match method.min_role() {
         Role::Viewer => Access::Read,
@@ -202,16 +201,15 @@ impl Dispatcher {
                 .is_ok()
     }
 
-    /// Whoever calls, as they read this run.
     pub(super) fn run_reader(&self, c: &Catalog, auth: &AuthContext, run: &RunId) -> RunReader {
         RunReader {
             actor: auth.actor_id.clone(),
             names: self.names_of(auth),
             groups: auth.groups.clone(),
             remote: auth.remote,
-            answers: self.may_answer(c, auth, run),
-            messages: self.may(c, auth, run, Method::SessionSteer),
-            starts: self.may(c, auth, run, Method::RunStart),
+            may_answer: self.may_answer(c, auth, run),
+            may_message: self.may(c, auth, run, Method::SessionSteer),
+            may_start: self.may(c, auth, run, Method::RunStart),
         }
     }
 
@@ -245,7 +243,6 @@ impl Dispatcher {
         Ok(view)
     }
 
-    /// Tells whoever calls which notes of a decision, and of its round before, they wrote.
     pub(super) fn mark_own_notes(&self, auth: &AuthContext, decision: &mut DecisionView) {
         let names = self.names_of(auth);
         let before = decision.previous_round.iter_mut();

@@ -73,7 +73,6 @@ pub struct Reader {
     pub can_ask: bool,
 }
 
-/// Whose chat it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Person {
     /// Whoever sits at the daemon's machine.

@@ -40,6 +40,21 @@ const DENIED_HOST_LOOPBACK_PORTS: &[u16] = &[
     22, 80, 443, 2375, 2376, 3306, 5432, 6379, 8000, 8080, 8443, 9200, 11434, 27017,
 ];
 
+/// What macOS keeps in `/var` for its own programs, readable where a box hides the rest of
+/// `/var`: the time zone, which developer tools `git` and `python3` stand for, and which shell
+/// `sh` is. Without them `git` does not run, and macOS asks the person at the screen to install
+/// the tools they have. All are links and tables of the system.
+const SYSTEM_PLACES: [&str; 3] = [
+    "/private/var/db/timezone",
+    "/private/var/db/xcode_select_link",
+    "/private/var/select",
+];
+
+/// The file in the person's temporary directory where the developer tools of macOS note which
+/// program each of them is. A box shows it too: without it `git` prints two errors each time, or
+/// asks Xcode again where it is.
+const TOOLS_FOUND: &str = "xcrun_db";
+
 /// Renders the exact Seatbelt Scheme profile for `confinement`.
 pub fn render_profile(confinement: &Confinement) -> String {
     render_profile_for(confinement, None)
@@ -291,6 +306,13 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
     for glob in &temporary_globs {
         push_glob(&mut read_rules, ReadRuleKind::Allow, glob);
     }
+    let mut system_places = SYSTEM_PLACES.map(PathBuf::from).to_vec();
+    // The file itself and never what a link in its place leads to.
+    system_places.push(canonicalize_best_effort(&std::env::temp_dir()).join(TOOLS_FOUND));
+    system_places.retain(|place| canon_unreadable.iter().any(|root| place.starts_with(root)));
+    for place in &system_places {
+        push_subpath(&mut read_rules, ReadRuleKind::Allow, place.clone());
+    }
     for u in &canon_unreadable {
         push_subpath(&mut read_rules, ReadRuleKind::Deny, u.clone());
     }
@@ -374,6 +396,9 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
     }
     for r in &canon_readable {
         collect_ancestors(r, &mut traversal_ancestors);
+    }
+    for place in &system_places {
+        collect_ancestors(place, &mut traversal_ancestors);
     }
     for w in &canon_writable {
         collect_ancestors(w, &mut traversal_ancestors);

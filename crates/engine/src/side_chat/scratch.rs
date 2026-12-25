@@ -1,15 +1,18 @@
 //! The place an answer is written from, and the box that keeps it there.
 //!
 //! The CLI works in a directory of files the engine wrote for it and reads the run's own tree.
-//! It writes in one directory of its own, which goes with the exchange. The box hides the rest:
-//! the home, the project, the other runs and the daemon's data. It is what holds, whatever a
-//! flag of the CLI does.
+//! It writes in one directory of its own, which goes with the exchange. Whoever asks may be far
+//! from this machine, so the box hides the rest of it: the project, the other runs, the daemon's
+//! data, the home and every other place that is not the system's. It is what holds, whatever a
+//! flag of the CLI does. What the CLI itself has to read, its program and its login, the box
+//! cannot hide, and the policy of the session refuses it to every tool.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use yunta_domain::config::Config;
-use yunta_sandbox::confinement::{Confinement, ProxyEndpoint};
+use yunta_providers::discovery::ResolvedProviderBinary;
+use yunta_sandbox::confinement::{canonicalize_best_effort, Confinement, ProxyEndpoint};
 use yunta_sandbox::process::ProcessMark;
 
 use super::brief::DeskFile;
@@ -29,13 +32,13 @@ pub(super) struct Scratch {
     root: tempfile::TempDir,
 }
 
-/// What the box of an answer is built with besides its directories.
 pub(super) struct BoxNeeds<'a> {
     pub(super) config: &'a Config,
     pub(super) provider_env: &'a BTreeMap<String, String>,
     pub(super) secrets: &'a BTreeMap<String, String>,
     pub(super) process_mark: &'a ProcessMark,
     pub(super) proxy: Option<&'a ProxyEndpoint>,
+    pub(super) program: &'a ResolvedProviderBinary,
     /// The run's own tree, while it exists.
     pub(super) run_tree: Option<&'a Path>,
 }
@@ -82,8 +85,8 @@ impl Scratch {
         self.root().join("k")
     }
 
-    /// The box of an answer. A path the configuration lets every agent read stays hidden when it
-    /// reaches the project: from here only the run's own tree is.
+    /// A path the configuration lets every agent read is open here only when the CLI's program is
+    /// in it, for an installation Yunta does not find by itself.
     pub(super) fn confine(
         &self,
         engine: &Engine,
@@ -92,8 +95,9 @@ impl Scratch {
         let project = engine.project_root();
         let mut config = needs.config.clone();
         config.host.read.allow.retain(|allowed| {
-            let allowed = engine.host_paths().expand_tilde(allowed);
-            !allowed.starts_with(project) && !project.starts_with(&allowed)
+            let allowed = canonicalize_best_effort(&engine.host_paths().expand_tilde(allowed));
+            let program = [&needs.program.launch_path, &needs.program.canonical_path];
+            program.iter().any(|path| path.starts_with(&allowed))
         });
         let desk = self.desk();
         let session = self.session();

@@ -172,7 +172,6 @@ impl CheckedWorkflow {
         node.writes_tree() || self.writing_calls.contains(id)
     }
 
-    /// Whether a person may be asked inside the call, known before it is entered.
     pub(crate) fn may_ask_inside(&self, call: &NodeId) -> bool {
         self.asking_calls.contains(call)
     }
@@ -478,29 +477,20 @@ impl<'a> From<&'a CheckContext> for CallFrame<'a> {
     }
 }
 
-/// Recover the facts visible at a recorded decision. The workflow passes
-/// validation at run start. Later calls have no recorded definition yet,
+/// The workflow of a run as its log recorded it, to replay it at one of its decisions. It
+/// passes validation at run start. Later calls have no recorded definition yet,
 /// so replay only derives dependencies and the types of available outputs.
-pub fn recorded_values(
+pub fn recorded_plan(
     workflow: &Workflow,
-    state: &crate::fold::RunState,
+    config: &RunConfig,
     ctx: &CheckContext,
-) -> Result<MapValueEnv, Vec<CheckDiagnostic>> {
+) -> Result<CheckedWorkflow, Vec<CheckDiagnostic>> {
     let output_memo = std::cell::RefCell::new(MemoTable::default());
-    let graph = workflow_graph::<true>(
-        workflow,
-        &state.config,
-        ctx,
-        &CallFrame::from(ctx),
-        &output_memo,
-    );
+    let graph = workflow_graph::<true>(workflow, config, ctx, &CallFrame::from(ctx), &output_memo);
     if !graph.diags.is_empty() {
         return Err(graph.diags);
     }
-    Ok(crate::scheduler::value_env_from_state(
-        state,
-        &graph.analysis.bind(workflow.clone()),
-    ))
+    Ok(graph.analysis.bind(workflow.clone()))
 }
 
 struct WorkflowGraph<'a, const WITH_CALLEES: bool> {

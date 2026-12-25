@@ -23,7 +23,7 @@ use yunta_sandbox::process::ProcessMark;
 use yunta_store::side_chat::SideChatCharge;
 
 use super::answerer::{project_of, Answerer};
-use super::brief::{Brief, DeskFile};
+use super::brief::{shortened, Brief, DeskFile};
 use super::exchange::{End, Failure};
 use super::places::Places;
 use super::prompt::ANSWERING;
@@ -46,7 +46,6 @@ const LOOKS_EVERY: Duration = Duration::from_secs(1);
 /// 3 s for an interrupted turn to say what it cost, and as much again for its CLI to close.
 const WINDS_DOWN: Duration = Duration::from_secs(3);
 
-/// What a question is asked with, once somebody can answer it.
 pub(super) struct Ask {
     pub(super) run: RunId,
     pub(super) answerer: Answerer,
@@ -62,13 +61,11 @@ pub(super) struct Ask {
     pub(super) until: Instant,
 }
 
-/// Where a growing answer goes.
 pub(super) trait Listener: Send {
-    /// Keeps what was said so far. Returns whether anybody still waits for the rest.
+    /// Returns whether anybody still waits for the rest.
     fn hears(&mut self, said: &Answer, reading: Option<&str>) -> bool;
 }
 
-/// How a session ended.
 pub(super) struct Told {
     /// `None` when whoever closed the exchange already wrote its end.
     pub(super) end: Option<End>,
@@ -78,7 +75,6 @@ pub(super) struct Told {
 }
 
 impl Told {
-    /// The question never reached a provider.
     pub(super) fn unsent(failure: Failure) -> Self {
         Self {
             end: Some(End::Failed(failure)),
@@ -86,10 +82,18 @@ impl Told {
             charge: Some(SideChatCharge::default()),
         }
     }
+
+    /// Somebody closed the exchange before the question was sent.
+    pub(super) fn closed() -> Self {
+        Self {
+            end: None,
+            said: Answer::default(),
+            charge: Some(SideChatCharge::default()),
+        }
+    }
 }
 
 impl Engine {
-    /// Asks and listens until the answer ends, and leaves nothing behind.
     pub(super) async fn side_session(
         &self,
         ask: &Ask,
@@ -99,7 +103,7 @@ impl Engine {
         let open = tokio::time::timeout_at(ask.until, self.open_side_session(ask));
         let opened = tokio::select! {
             opened = open => opened,
-            () = stopped(stop) => return Told { end: None, ..Told::unsent(too_slow()) },
+            () = stopped(stop) => return Told::closed(),
         };
         let opened = match opened {
             Ok(Ok(opened)) => opened,
@@ -227,6 +231,7 @@ impl Engine {
                     secrets: &secrets,
                     process_mark: &process_mark,
                     proxy: proxy.as_ref(),
+                    program: &resolved.binary,
                     run_tree: tree.as_deref(),
                 },
             )
@@ -252,9 +257,11 @@ impl Engine {
             .await
             .map_err(|_| broken("Its CLI"))?;
         let desk = scratch.desk();
-        // The second barrier: it lets no edit and no command through, and asks nobody.
+        // The second barrier: it lets no edit and no command through, keeps the CLI's login from
+        // the model that asks to read it, and asks nobody.
         let broker = DefaultPolicyBroker::new(desk.clone(), &[], Vec::new(), false)
-            .map_err(|_| broken("Its sandbox"))?;
+            .map_err(|_| broken("Its sandbox"))?
+            .with_reads_only_in(std::iter::once(desk.clone()).chain(tree.clone()));
         let session = (self.provider_factory())(runner.kind)
             .open(SessionSpec {
                 process_mark,
@@ -296,7 +303,6 @@ struct Opened {
     redactor: SecretRedactor,
 }
 
-/// Ready once somebody asked this daemon to stop the answer.
 async fn stopped(stop: &mut tokio::sync::watch::Receiver<bool>) {
     if stop.wait_for(|stop| *stop).await.is_err() {
         // Nobody is left who could.
@@ -304,7 +310,6 @@ async fn stopped(stop: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-/// Sends the question and listens to its one turn.
 async fn converse(
     ask: &Ask,
     session: &mut Session,
@@ -416,11 +421,9 @@ async fn converse(
     }
 }
 
-/// What a turn has spent, as far as its CLI says.
 #[derive(Default)]
 struct Spent {
     so_far: Usage,
-    /// What the turn cost whole, once it is over.
     whole: Option<Usage>,
 }
 
@@ -439,7 +442,6 @@ impl Spent {
         self.so_far.weighted_tokens
     }
 
-    /// Interrupts the turn and gives it a moment to say what it cost.
     async fn winds_down(&mut self, session: &mut Session) {
         // best-effort: a CLI that does not take it is closed right after.
         let _ = tokio::time::timeout(WINDS_DOWN, session.control.interrupt()).await;
@@ -548,7 +550,6 @@ impl<'a> Words<'a> {
         }
     }
 
-    /// Lets go of the words the redactor was holding back.
     fn closes(&mut self) {
         let held = self.secrets.finish();
         self.raw.push_str(&held);
@@ -568,7 +569,6 @@ impl<'a> Words<'a> {
         self.redactor.redact(&self.places.left_out(text))
     }
 
-    /// What a person is told it looks at.
     fn name_of(&self, details: &ToolDetails) -> String {
         let asked = [&details.command, &details.arguments]
             .into_iter()
@@ -605,12 +605,17 @@ fn too_much() -> Failure {
     )
 }
 
+/// 300 characters hold the error of a CLI. What it prints around it, help included, is for the
+/// probe that the fix names.
+const OWN_WORDS: usize = 300;
+
 /// `why` holds the CLI's own words, which name accounts and hosts of the daemon's machine.
 fn cli_failed(why: &str, remote: bool) -> Failure {
-    let reason = if remote || why.trim().is_empty() {
+    let why = shortened(why, OWN_WORDS);
+    let reason = if remote || why.is_empty() {
         "The CLI that answers failed.".to_string()
     } else {
-        format!("The CLI that answers failed: {}", why.trim())
+        format!("The CLI that answers failed: {why}")
     };
     Failure::new(
         reason,

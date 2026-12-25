@@ -97,7 +97,7 @@ use crate::maintenance::{
     sanitize_items_for_remote, sanitize_plan_for_remote, DaemonService, SharedDaemonState,
 };
 use crate::oidc::OidcVerifier;
-use crate::outbox::{OutboxHub, WebhookWorkerConfig};
+use crate::outbox::{redact_json_value, OutboxHub, WebhookWorkerConfig};
 use crate::policy::PolicyManager;
 use crate::schedules::ScheduleStore;
 use crate::topic::Topic;
@@ -3021,7 +3021,9 @@ impl Dispatcher {
                     &p.run_id,
                     "read plan of run",
                 )?;
-                to_val(eng.run_plan(&p.run_id, &p.document)?)
+                let mut plan = to_val(eng.run_plan(&p.run_id, &p.document)?)?;
+                redact_json_value(&mut plan, &self.redactor());
+                Ok(plan)
             }
             "run.changes" => {
                 let p: RunChangesParams = parse_params(params)?;
@@ -9001,7 +9003,6 @@ self.engine.person_root(),
         require_initiative_spec_project_access(auth, &spec, action)
     }
 
-    /// Refuses a topic of a run this caller cannot read.
     fn authorize_topic_run(&self, auth: &AuthContext, topic: &Topic) -> Result<(), ProtocolError> {
         let Some(run_id) = topic.run() else {
             return Ok(());
@@ -10451,12 +10452,13 @@ mod run_change_tests {
     }
 
     /// The pull request of a finished run goes on after its last event, so whoever follows the
-    /// run hears that it merged, once, at the revision the run ended with.
+    /// run hears that it merged, or that the forge stopped answering, once, at the revision the
+    /// run ended with.
     #[test]
     fn a_pull_request_that_goes_on_after_the_run_is_told_at_the_same_revision() {
         let (tx, mut rx) = broadcast::channel(16);
         let tracker = Mutex::new(PublishedRunState::default());
-        let finished = |state: &str| RunView {
+        let finished = |state: &str, stale: bool| RunView {
             status: RunStatus::Finished,
             pull_request: Some(PullRequestView {
                 number: 212,
@@ -10465,17 +10467,21 @@ mod run_change_tests {
                 base_branch: "main".into(),
                 state: state.into(),
                 merge_commit: None,
+                stale,
             }),
             ..run_at(9, false)
         };
-        for (state, tells) in [
-            ("open", vec!["run at 9"]),
-            ("open", vec![]),
-            ("merged", vec!["run at 9"]),
-            ("merged", vec![]),
+        for (state, stale, tells) in [
+            ("open", false, vec!["run at 9"]),
+            ("open", false, vec![]),
+            ("open", true, vec!["run at 9"]),
+            ("open", true, vec![]),
+            ("open", false, vec!["run at 9"]),
+            ("merged", false, vec!["run at 9"]),
+            ("merged", false, vec![]),
         ] {
-            broadcast_run_change(&tx, &tracker, &finished(state), false);
-            assert_eq!(told(&mut rx), tells, "{state}");
+            broadcast_run_change(&tx, &tracker, &finished(state, stale), false);
+            assert_eq!(told(&mut rx), tells, "{state} {stale}");
         }
     }
 

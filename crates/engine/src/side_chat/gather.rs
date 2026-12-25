@@ -35,7 +35,6 @@ const FEWEST_RUNS: usize = 3;
 /// 400 messages of one session, its latest: about what an hour of work says.
 const KEPT_MESSAGES: usize = 400;
 
-/// Where a run is, read without the rest of its record.
 pub(super) struct Whereabouts {
     pub(super) view: RunView,
     pub(super) events: Vec<Event>,
@@ -44,7 +43,6 @@ pub(super) struct Whereabouts {
 }
 
 impl Engine {
-    /// Where `run` is, as `reader` reads it.
     pub(super) fn whereabouts(
         self: &Arc<Self>,
         run: &RunId,
@@ -59,7 +57,6 @@ impl Engine {
         })
     }
 
-    /// Everything a question of `reader` about `run` may be answered from.
     pub(super) fn run_record(
         self: &Arc<Self>,
         run: &RunId,
@@ -168,7 +165,6 @@ impl Engine {
         })
     }
 
-    /// What each command and check of the run printed, as far as it was kept.
     fn printed(&self, events: &[Event]) -> BTreeMap<Digest, String> {
         let outputs: BTreeSet<&Digest> = events
             .iter()
@@ -197,8 +193,7 @@ impl Engine {
             .collect()
     }
 
-    /// The median time of each step over the last finished runs of the same workflow in the same
-    /// project. A step that fewer than [`FEWEST_RUNS`] of them finished is left out.
+    /// A step that fewer than [`FEWEST_RUNS`] runs finished is left out.
     fn usual_times(&self, run: &RunId) -> Result<BTreeMap<NodePath, i64>, ProtocolError> {
         let runs = self
             .store_arc()
@@ -242,10 +237,8 @@ fn median(mut times: Vec<i64>) -> Option<i64> {
     times.get(times.len() / 2).copied()
 }
 
-/// What a step does, from its kind and what it is allowed to touch.
 fn what_it_does(node: &Node) -> StepWords {
     let mut runs = None;
-    let mut answers = BTreeMap::new();
     let does = match &node.kind {
         NodeKind::Agent(agent) => {
             let who = if agent.runners.len() > 1 {
@@ -271,11 +264,7 @@ fn what_it_does(node: &Node) -> StepWords {
             "Agents build the tasks of the plan, and the engine runs each task's checks before it accepts the task"
                 .to_string()
         }
-        NodeKind::Gate(gate) => {
-            let labels = gate.options.iter();
-            answers.extend(labels.map(|option| (option.id.to_string(), option.label.clone())));
-            "The run waits for a person's answer".to_string()
-        }
+        NodeKind::Gate(_) => "The run waits for a person's answer".to_string(),
         NodeKind::Call(call) => format!("It runs the workflow `{}`", call.workflow),
         NodeKind::PullRequest(pull_request) => if pull_request.draft {
             "It opens a draft pull request, after the run's own checks of the change"
@@ -288,6 +277,5 @@ fn what_it_does(node: &Node) -> StepWords {
         does,
         runs,
         described: node.common.description.clone(),
-        answers,
     }
 }

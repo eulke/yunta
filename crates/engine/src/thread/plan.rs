@@ -15,6 +15,7 @@ use yunta_domain::id::{DecisionId, Digest, NodePath, SessionId, TaskId, Timestam
 use yunta_domain::outline::PlansWritten;
 use yunta_protocol::thread::{PlanStanding, ThreadEntryBody, ThreadTask, ThreadTaskState};
 
+use super::step::Agent;
 use super::words::{self, Reads};
 use super::{Place, Sources};
 use crate::notes::task_of_part;
@@ -23,6 +24,8 @@ use crate::notes::task_of_part;
 pub(super) struct Written {
     pub(super) node: NodePath,
     pub(super) visit: u32,
+    /// The event that accepted it.
+    pub(super) seq: u64,
     pub(super) round: u32,
     pub(super) digest: Digest,
     pub(super) document: TasksDocument,
@@ -51,7 +54,7 @@ pub(super) struct Building {
 pub(super) struct TaskWork {
     pub(super) stage: Stage,
     pub(super) commit: Option<String>,
-    pub(super) by: Option<String>,
+    pub(super) by: Option<Agent>,
     pub(super) sessions: Vec<SessionId>,
     /// The checks that failed on the commit the work starts from.
     red_on_base: BTreeSet<String>,
@@ -74,7 +77,6 @@ impl TaskWork {
         self.judged.clear();
     }
 
-    /// Whether every check that judged the finished work passed.
     pub(super) fn passes(&self) -> bool {
         !self.judged.is_empty() && self.judged.values().all(|green| *green)
     }
@@ -98,13 +100,21 @@ impl TaskWork {
 }
 
 impl Written {
-    /// What the outline needs to say which round a person waits for.
-    pub(super) fn written(&self, run: &RunState) -> PlansWritten {
-        let visit = run.nodes.get(&self.node);
-        PlansWritten {
-            rounds: self.round,
-            in_this_visit: visit.is_some_and(|now| now.in_flight && now.visits == self.visit),
-        }
+    /// What the outline needs to say which round a person waits for, by the step that wrote it
+    /// and by each call that step is in: a gate beside a call shows the plan the call hands out.
+    pub(super) fn written<'a>(
+        &'a self,
+        run: &'a RunState,
+    ) -> impl Iterator<Item = (NodePath, PlansWritten)> + 'a {
+        std::iter::successors(Some(self.node.clone()), NodePath::parent).map(move |step| {
+            let now = run.nodes.get(&step).filter(|now| now.in_flight);
+            let started = now.and_then(|now| now.last_started_seq);
+            let written = PlansWritten {
+                rounds: self.round,
+                in_this_visit: started.is_some_and(|started| started < self.seq),
+            };
+            (step, written)
+        })
     }
 
     fn standing(&self, building: Option<&Building>) -> PlanStanding {
@@ -290,7 +300,7 @@ impl Written {
             },
             proof: proof(&proofs, work).to_owned(),
             commit: work.and_then(|work| work.commit.clone()),
-            by: work.and_then(|work| work.by.clone()),
+            by: work.and_then(|work| work.by.as_ref().map(Agent::to_string)),
             change: self.change(&task.id, reads),
             sessions: work.map_or_else(Vec::new, |work| work.sessions.clone()),
         }
@@ -336,15 +346,6 @@ impl TaskWork {
             Stage::Working => ThreadTaskState::Waiting,
         }
     }
-}
-
-/// The tasks of `plan` that are not in `before` as they are now.
-pub(super) fn changed(plan: &TasksDocument, before: &TasksDocument) -> BTreeSet<TaskId> {
-    plan.tasks
-        .iter()
-        .filter(|task| !before.tasks.contains(task))
-        .map(|task| task.id.clone())
-        .collect()
 }
 
 /// The names of the checks of a task that fail until its work is done. A guard passes before

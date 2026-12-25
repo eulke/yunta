@@ -41,6 +41,7 @@ mod saying;
 mod writing;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use yunta_domain::document::Part;
 use yunta_domain::event::{CapKind, DecisionKind, RunOutcome, RunStatus, StopReason};
@@ -66,8 +67,8 @@ pub use deciding::{
 };
 pub use listening::{LiveLine, Said, ToolGroup, ToolRow, SILENT_AFTER_MS};
 pub use saying::{
-    changes_say, checks_say, decision_says, failure_says, follows_say, message_says, outcome_rows,
-    plan_says, span,
+    changes_say, checks_say, decision_says, failure_says, files_say, follows_say, lines_changed,
+    message_says, outcome_rows, plan_says, span,
 };
 pub use writing::{
     AmountField, Button, MessageState, OutgoingMessage, Press, Quoted, Recipient, Writing,
@@ -87,6 +88,12 @@ pub const RESUME_FROM_CHECKPOINT: &str = "Resume from checkpoint";
 /// Names one call until its answer comes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ticket(u64);
+
+impl fmt::Display for Ticket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
 
 /// How the screen reaches the daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -387,6 +394,10 @@ impl Reading {
     }
 }
 
+fn unread_line(error: &ProtocolError) -> TonedLine {
+    TonedLine::bad(format!("Could not read the run. {}", error.fix))
+}
+
 /// The window of one run, for one reader.
 #[derive(Debug, Clone)]
 pub struct RunWindow {
@@ -646,6 +657,14 @@ impl RunWindow {
 
     // What the header says.
 
+    /// The line of the header that says why there is no thread, while there is none to show.
+    #[must_use]
+    pub fn untold(&self) -> Option<TonedLine> {
+        let tells_nothing = self.run.is_some() && self.thread.is_none();
+        let error = self.unread.as_ref().filter(|_| tells_nothing)?;
+        Some(unread_line(error))
+    }
+
     /// The top of the window at `now`, or `None` until the run arrives.
     #[must_use]
     pub fn header(&self, now: Timestamp) -> Option<Header> {
@@ -656,22 +675,18 @@ impl RunWindow {
         let lost = run.worker_recovery.as_ref();
         let mut lines: Vec<TonedLine> = Vec::new();
         lines.extend(self.link_line());
-        if let Some(error) = &self.unread {
-            lines.push(TonedLine::bad(format!(
-                "Could not read the run. {}",
-                error.fix
-            )));
-        }
+        lines.extend(self.unread.as_ref().map(unread_line));
         if let Some(recovery) = lost.filter(|_| confirming::waits_for_a_worker(run)) {
             lines.push(TonedLine::caution(format!(
                 "Worker {} lost; checkpoint ready",
                 recovery.lost_worker
             )));
         }
+        let standing = self.standing(run);
         Some(Header {
             title: title.to_string(),
-            standing: self.standing(run),
-            calm: self.calm(now),
+            standing,
+            calm: self.calm(standing, now),
             menu: self.menu(),
             lines,
             offers_checkpoint,
@@ -686,7 +701,7 @@ impl RunWindow {
             (RunStatus::Finished, _) => Standing::Delivered,
             (RunStatus::Running | RunStatus::Waiting, _) => {
                 let mut open = run.decisions.iter().filter(|decision| decision.open);
-                let waits = run.status == RunStatus::Waiting;
+                let waits = run.status == RunStatus::Waiting && !self.is_ahead_of_its_thread(run);
                 if open.any(|decision| self.may_answer(&decision.id)) {
                     Standing::NeedsYou
                 } else if waits {
@@ -698,12 +713,21 @@ impl RunWindow {
         }
     }
 
-    fn calm(&self, now: Timestamp) -> String {
+    /// Whether the thread still tells an earlier `run`. The thread says who may answer, so until it
+    /// comes nobody knows whether the reader is the one a decision waits for.
+    fn is_ahead_of_its_thread(&self, run: &RunView) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| thread.revision < run.revision)
+    }
+
+    fn calm(&self, standing: Standing, now: Timestamp) -> String {
         let Some(outlook) = self.thread.as_ref().map(|thread| &thread.outlook) else {
             return String::new();
         };
         match outlook.at {
             Some(at) => format!("{} {}", outlook.text, saying::due(at, now)),
+            None if outlook.text == standing.words() => String::new(),
             None => outlook.text.clone(),
         }
     }
@@ -787,15 +811,20 @@ impl RunWindow {
             ThreadEntryBody::Checks { failed, .. } => *failed > 0,
             _ => false,
         };
-        let shown_by_it = |entry: &&ThreadEntry| match &entry.body {
+        // The question comes after the card it is about, and it is the card that has to be read.
+        let card = |entry: &&ThreadEntry| match &entry.body {
             ThreadEntryBody::Plan { decision: at, .. }
             | ThreadEntryBody::Changes { decision: at, .. } => at.as_ref() == Some(decision),
+            _ => false,
+        };
+        let question = |entry: &&ThreadEntry| match &entry.body {
             ThreadEntryBody::Decision { decision: at, .. } => at == decision,
             _ => false,
         };
         let failure = matches!(summary.kind, DecisionKind::Failure | DecisionKind::Cap);
         let at = (failure.then(|| entries().find(failed_step)).flatten())
-            .or_else(|| entries().find(shown_by_it))?;
+            .or_else(|| entries().find(card))
+            .or_else(|| entries().find(question))?;
         Some(at.id.as_str())
     }
 
@@ -916,10 +945,11 @@ impl RunWindow {
     }
 }
 
-/// Why a run stopped, as the box says it under `This run is stopped.`
-fn stop_words(reason: &StopReason, now: Timestamp) -> String {
-    match reason {
-        StopReason::Person => "Somebody stopped it.".to_string(),
+/// Why a run stopped, as the box says it under `This run is stopped.` The thread says who stopped
+/// it when a person did.
+fn stop_words(reason: &StopReason, now: Timestamp) -> Option<String> {
+    Some(match reason {
+        StopReason::Person => return None,
         StopReason::Cap { cap } => {
             format!("It reached its limit {}.", saying::limit_of(*cap))
         }
@@ -935,19 +965,18 @@ fn stop_words(reason: &StopReason, now: Timestamp) -> String {
         StopReason::EngineFault { fault_id } => {
             format!("Something failed inside Yunta ({fault_id}).")
         }
-    }
+    })
 }
 
-/// The words on an option: the daemon's when it gives some, else its id in sentence case.
-fn option_words(option: &OptionId, label: Option<&str>) -> String {
-    if let Some(label) = label {
-        return label.to_string();
-    }
-    let spaced = option.as_str().replace(['_', '-'], " ");
-    let mut letters = spaced.chars();
+/// The words on an option, in sentence case as the thread says the one that was taken: the
+/// daemon's when it gives some, else its id.
+#[must_use]
+pub fn option_words(option: &OptionId, label: Option<&str>) -> String {
+    let words = label.map_or_else(|| option.as_str().replace(['_', '-'], " "), str::to_string);
+    let mut letters = words.chars();
     match letters.next() {
         Some(first) => first.to_uppercase().chain(letters).collect(),
-        None => spaced,
+        None => words,
     }
 }
 

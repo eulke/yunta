@@ -24,18 +24,18 @@ use yunta_providers::port::{
     SessionFailureCause, SessionSpec, StopReason, ToolDetails, ToolPhase, Turn, Usage,
 };
 
-/// One thing an agent does.
 pub enum Act {
     Says(String),
-    /// Runs a command, for so many seconds, that prints this.
-    Runs(String, i64, String),
+    Runs {
+        command: String,
+        seconds: i64,
+        prints: String,
+    },
     /// Starts a command and stays in it until the test lets go of this name.
     StaysIn(&'static str, String),
     /// Leaves this text in a file of the worktree, or takes the file away.
     Writes(&'static str, Option<String>),
-    /// Calls a tool of the run.
     Calls(&'static str, Value),
-    /// Its session fails.
     Fails(SessionFailureCause),
 }
 
@@ -44,7 +44,11 @@ pub fn says(words: &str) -> Act {
 }
 
 pub fn runs(command: &str, seconds: i64, prints: &str) -> Act {
-    Act::Runs(command.to_owned(), seconds, prints.to_owned())
+    Act::Runs {
+        command: command.to_owned(),
+        seconds,
+        prints: prints.to_owned(),
+    }
 }
 
 pub fn stays_in(name: &'static str, command: &str) -> Act {
@@ -59,7 +63,6 @@ pub fn submits(output: &str, value: Value) -> Act {
     Act::Calls("submit", json!({ "output": output, "value": value }))
 }
 
-/// Answers every note a person left, as followed.
 pub fn answers_notes(scene: &Scene<'_>, answer: &str) -> Vec<Act> {
     let notes = scene.prompt.split_once("### Carried Person Notes");
     let lines = notes.map_or("", |(_, carried)| carried).lines();
@@ -73,7 +76,6 @@ pub fn answers_notes(scene: &Scene<'_>, answer: &str) -> Vec<Act> {
         .collect()
 }
 
-/// Which turn of which agent this is.
 pub struct Scene<'a> {
     /// Everything the agent was told, from the first turn of its session to this one.
     pub prompt: &'a str,
@@ -110,14 +112,12 @@ impl Hands {
     }
 }
 
-/// Which agents the test holds, and which of them are there.
 #[derive(Default)]
 struct Held {
     names: BTreeSet<&'static str>,
     there: BTreeSet<&'static str>,
 }
 
-/// Every agent of a project.
 #[derive(Clone)]
 pub struct Cast {
     script: Script,
@@ -179,7 +179,11 @@ impl Cast {
                     self.hands.pass(4);
                     stage.shows(SessionEvent::Voice { delta: words }).await;
                 }
-                Act::Runs(command, seconds, prints) => {
+                Act::Runs {
+                    command,
+                    seconds,
+                    prints,
+                } => {
                     let call = stage.starts(&command).await;
                     self.hands.pass(seconds);
                     stage.ends(call, &command, &prints).await;
@@ -217,7 +221,6 @@ impl Cast {
     }
 }
 
-/// One open session, from the side of its agent.
 struct Stage {
     events: mpsc::Sender<SessionEvent>,
     tree: PathBuf,
@@ -259,8 +262,7 @@ fn command_event(call: i64, command: &str, phase: ToolPhase, prints: Option<&str
     }
 }
 
-/// Calls a tool of the run as an agent's CLI does. A refusal is the script's mistake, so it
-/// stops the test with what the tool said.
+/// A refusal is the script's mistake, so it stops the test with what the tool said.
 async fn calls(socket: &Path, tool: &str, arguments: Value) {
     let (reads, mut writes) = UnixStream::connect(socket).await.unwrap().into_split();
     let mut lines = BufReader::new(reads).lines();

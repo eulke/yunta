@@ -203,7 +203,6 @@ fn extract_b_path_from_git_header(rest: &str) -> Option<String> {
     rest.split_whitespace().nth(1).and_then(clean_diff_path)
 }
 
-/// One file of a diff, with its lines numbered on both sides.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileDiff {
     pub path: String,
@@ -217,7 +216,20 @@ pub struct FileDiff {
     pub cut: usize,
 }
 
-/// One line of a diff, with its number on each side that has it.
+impl FileDiff {
+    /// Whether it has the line `number` of the file as the change leaves it or, with `removed`,
+    /// a line it takes out that had that number.
+    #[must_use]
+    pub fn shows(&self, number: usize, removed: bool) -> bool {
+        self.lines.iter().any(|line| match line {
+            DiffLine::Context { new, .. } | DiffLine::Added { new, .. } => {
+                !removed && *new == number
+            }
+            DiffLine::Removed { old, .. } => removed && *old == number,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffLine {
     Context {

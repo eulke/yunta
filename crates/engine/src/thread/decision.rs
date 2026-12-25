@@ -24,14 +24,11 @@ pub(super) struct Asked {
     pub(super) asker: Option<String>,
     pub(super) menu: Vec<DecisionOption>,
     pub(super) about: About,
-    /// The step that recommends an answer to it.
     pub(super) recommender: Option<String>,
     pub(super) answer: Option<Answer>,
 }
 
-/// What a decision is about, which gives its question and the words under it.
 pub(super) enum About {
-    /// A gate of the workflow, with its own question.
     Gate {
         question: String,
         /// The plan it shows, by its place among those of the run.
@@ -44,6 +41,8 @@ pub(super) enum About {
         findings: Vec<FindingSeverity>,
         /// `Includes the change of a run`, for one that started from it.
         includes: Option<String>,
+        /// The forge answers it, and it takes no note.
+        external: bool,
     },
     Questions(Option<QuestionsDocument>),
     Asks {
@@ -54,7 +53,6 @@ pub(super) enum About {
     Failure {
         what: String,
         cause: Option<Failure>,
-        /// Which try of the step failed.
         attempt: u32,
     },
 }
@@ -78,10 +76,10 @@ impl Asked {
         }
     }
 
-    /// What a person writes with an answer that sends work back, by what they look at.
     pub(super) fn prompt(&self) -> &'static str {
         let sends_back = self.menu.iter().any(|option| option.to.is_some());
         match &self.about {
+            About::Gate { external: true, .. } => "Comment on the pull request, not here",
             About::Gate { plan: Some(_), .. } if sends_back => "What should change in the plan?",
             About::Gate { changes: true, .. } if sends_back => {
                 "What should change before it ships?"
@@ -134,7 +132,7 @@ impl Asked {
                     None => format!("{whom} has a question"),
                 }
             }
-            About::Failure { .. } => format!("{whom} failed. How should the run go on?"),
+            About::Failure { .. } => words::failure_asks(&whom),
         }
     }
 
@@ -159,7 +157,10 @@ impl Asked {
                         .menu
                         .iter()
                         .find(|entry| entry.id == recommended.option)
-                        .map_or(recommended.option.as_str(), |entry| &entry.label);
+                        .map_or_else(
+                            || recommended.option.to_string(),
+                            |entry| words::option_name(self.kind, &entry.label),
+                        );
                     let who = self.recommender.as_deref().unwrap_or("The run");
                     words::sentence(&format!("{who} recommends {option}: {}", recommended.why))
                 });
@@ -185,9 +186,11 @@ impl Asked {
                     said.extend(words::fix(cause, from.remote));
                 }
                 // The menu of a step nobody can run again holds only the way out, and its
-                // label is where the reason is.
+                // label goes on with the reason.
                 match self.menu.as_slice() {
-                    [stop] if cause.is_none() => said.push(words::sentence(&stop.label)),
+                    [stop] if cause.is_none() => {
+                        said.extend(words::said_after(self.kind, &stop.label).map(words::sentence));
+                    }
                     menu if menu.iter().any(|option| option.id.as_str() == "retry") => {
                         said.push(
                             if run.status == RunStatus::Stopped {
@@ -205,7 +208,6 @@ impl Asked {
         }
     }
 
-    /// Whether it shows a finding that is reason enough not to go on.
     fn is_grave(&self) -> bool {
         let findings = self.open_findings().iter();
         findings.copied().any(words::is_grave)
@@ -218,7 +220,6 @@ impl Asked {
         }
     }
 
-    /// What deserves a look before an answer: a grave finding, a task nothing proves.
     fn caution(&self, plan: Option<&Written>) -> Option<String> {
         let findings = self
             .is_grave()
@@ -243,7 +244,7 @@ impl Asked {
         };
         let label = label
             .or_else(|| answer.applied.as_deref().map(words::capitalized))
-            .or_else(|| option.map(|option| words::capitalized(&option.label.replace('`', ""))))
+            .or_else(|| option.map(|option| words::option_name(self.kind, &option.label)))
             .unwrap_or_else(|| words::capitalized(answer.option.as_str()));
         // A cap's text is the amount granted, which the answer already says.
         let text = text.filter(|_| self.kind != DecisionKind::Cap);

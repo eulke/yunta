@@ -53,7 +53,7 @@ use crate::views::{
 };
 
 pub use self::core::{
-    render_config_value, render_decision_list, render_decision_resolve,
+    format_utc_timestamp_ms, render_config_value, render_decision_list, render_decision_resolve,
     render_doctor_maintenance_report, render_doctor_report, render_document_shape, render_project,
     render_project_init, render_project_list, render_provider_models, render_run_delete,
     render_run_events, render_run_grant, render_run_node_status, render_run_prune,

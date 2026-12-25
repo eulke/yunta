@@ -804,7 +804,6 @@ fn extract_run_topic_snapshot(
     }
 }
 
-/// Reads a run, what the agents of one of its steps said, or its plan.
 pub(super) async fn handle_read(
     ctx: &CommandCtx<'_>,
     run: String,
@@ -821,8 +820,8 @@ pub(super) async fn handle_read(
     read.unwrap_or_else(|err| ctx.render_error(&err))
 }
 
-/// Everything the agents of `step` said in its last visit. A visit has more than one session when
-/// a fallback took over or its tasks ran at the same time.
+/// The last visit of `step`, which has more than one session when a fallback took over or its tasks
+/// ran at the same time.
 async fn read_step(
     ctx: &CommandCtx<'_>,
     run: &str,
@@ -900,8 +899,7 @@ fn decoded<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, ProtocolEr
     })
 }
 
-/// Shows what the person asked about a run, or asks and waits for the answer. On a terminal the
-/// answer grows as it is written. Anywhere else it is printed once, when it ends.
+/// On a terminal the answer grows as it is written. Anywhere else it is printed once, when it ends.
 pub(super) async fn handle_ask(
     ctx: &CommandCtx<'_>,
     run: String,
@@ -925,8 +923,7 @@ pub(super) async fn handle_ask(
     }
 }
 
-/// Asks, then reads the chat each time it differs until the question has an end. Ctrl-C stops
-/// the answer, and what it had said is printed.
+/// Ctrl-C stops the answer, and what it had said is printed.
 async fn wait_for_answer(
     ctx: &CommandCtx<'_>,
     run: &str,
@@ -991,7 +988,6 @@ async fn wait_for_answer(
     }
 }
 
-/// The part of a terminal an answer grows in, when somebody looks at one.
 fn growing_region(ctx: &CommandCtx<'_>) -> Option<LiveRegion<io::Stderr>> {
     if !ctx.stream.stderr_tty || ctx.flags.json || ctx.flags.tsv {
         return None;
@@ -1615,12 +1611,11 @@ fn validate_decide_batch_against_view(
                 ));
             };
             if !entry.offered {
+                let why = (entry.not_offered_reason.as_ref())
+                    .map_or_else(String::new, |why| format!(": {why}"));
                 return Err(ProtocolError::refused(
                     "option_not_offered",
-                    entry
-                        .not_offered_reason
-                        .clone()
-                        .unwrap_or_else(|| format!("option `{opt_name}` is currently unavailable")),
+                    format!("option `{opt_name}` cannot be chosen{why}"),
                 ));
             }
         }

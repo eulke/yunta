@@ -9,6 +9,8 @@ All notable product releases of Yunta are documented here.
 - One box stands under the thread. It writes to the agent at work, answers the open decision, or says what the next run should change. Text on a line of the diff, a task or a choice goes with the answer, and the box shows where each word goes before you sign.
 - A task, a file, a finding and the record of the run open beside the thread. The window replaces the run's tabs, the list of its sessions and the decision's own screen, and every link to a decision opens the run at it.
 - `run.thread` returns the thread in the words every screen shows, `run.plan` the plan with what is known of each proof, and `run.changes` the files and their lines. `yunta read <run-id>` prints the thread, a step with `--step <node>` and the plan with `--plan`. `yunta changes <run-id> [path]` prints the files, or the lines of one. MCP has `run_thread`, `run_plan` and `run_changes`.
+- The steps New run shows stay under the run's title and say how far it is: which one works, which one waits for you, which one failed, and where a stopped run was.
+- A finding opens with what its reviewer wrote about it. The screens showed its title alone.
 - An agent of a step starts and works while another agent of the same step waits for an answer. Before, its start failed the step.
 
 ### What agents say is kept
@@ -26,6 +28,9 @@ All notable product releases of Yunta are documented here.
 - What a person writes with an answer that sends work back reaches the agent that does the work, as the first note it must answer. It is the text of a gate's option with `to`, and of the retry of a failed step, where each task of the step reads it.
 - `decision.resolve` takes `notes`, recorded with the answer in one transaction under the rules of `decision.note`. `yunta decide <run-id> <option> --note PART TEXT` sends them there, so a refused answer leaves no note behind, and MCP's `decision_resolve` takes them too.
 - `decision.get` takes the text and the notes about to be sent and says where each would go under every option. `yunta decide` and the preview of `decision_resolve` print it.
+- Each option of a decision carries the name its workflow or the engine gives it, on every surface: `Approve plan`, `Keep on local branch`, `Retry step`. `decision.get` gave a gate's options no name, so the screens showed the option's id.
+- The steps `decision.get` lists after an option in `next_nodes` are those that start once it is recorded. Before, it listed every step after the gate, so `Keep on local branch` announced the pull request that answer rules out.
+- An option that sends work back to a step this run does not go through is not offered: a quick change that never had a plan no longer lists `Revise plan`. An option nobody can take says why in words.
 
 ### Following an earlier run
 - `yunta run <workflow> --follows <run-id>` starts the next request after a run that finished, as well as the correction of one that stopped. A run that follows a finished one starts from the change that run delivered, unless the project's base branch has it or the request names a base, and delivers both. A run that stopped or changed nothing passes on the change it started from. A change that merged on the remote counts too: Yunta fetches the remote's branch and starts there, and the person's own branch stays where it is. MCP's `run_start` and `run_preflight` take `follows` too, and the report says where the run would start.
@@ -37,6 +42,7 @@ All notable product releases of Yunta are documented here.
 - **Runs from an earlier release:** a run whose log holds a `run_correction_linked` event, or a `pull_request_opened` event without its two branches, opens for inspection and is never driven. Every run of an earlier release that opened a pull request or corrected another one holds such an event. Finish or stop those runs before you upgrade.
 - **Corrections:** pass `--follows` where you passed `--corrects`, and `follows` where a client sent `corrects` to `run.start`.
 - **Protocol version:** `protocol_version` is `4`. Update the daemon and its clients together, because a client that sends an earlier one is refused at `initialize` with `incompatible`.
+- **Reading outside your home:** with `permissions.read.mode: allowlist`, a session reads no directory at the top of the file system but the ones the operating system runs from. Mounted disks and directories of your own, such as `/Volumes` or `/data`, were readable. Name one in `permissions.read.allow` of a trusted layer if a session needs it.
 - **Stored state:** a store gains the tables that hold what agents say and each person's side chat, and an earlier release does not open it after that. Back it up before you upgrade.
 
 ## 0.2.0

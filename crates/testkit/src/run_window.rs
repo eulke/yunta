@@ -44,7 +44,6 @@ use yunta_protocol::side_chat::SideChat;
 use yunta_protocol::thread::{Addressee, Outlook, RunThread, ThreadEntry};
 use yunta_protocol::views::{DecisionView, NoteDestination, Page, RunView, VoiceMessage};
 
-/// The run at its moments and the cases every screen runs.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunWindowScript {
@@ -55,7 +54,6 @@ pub struct RunWindowScript {
     /// The entries of the thread and the addressees, by the names a moment lists them with.
     entries: BTreeMap<String, ThreadEntry>,
     addressees: BTreeMap<String, Addressee>,
-    /// What `decision.get` answers.
     decisions: BTreeMap<String, DecisionView>,
     moments: BTreeMap<String, ScriptMoment>,
     /// What `run.voice` answers. A page is read further back at the page its cursor names.
@@ -78,7 +76,6 @@ struct ScriptMoment {
     decisions: Vec<String>,
 }
 
-/// The run at one moment, as the daemon answers it.
 #[derive(Debug, Clone)]
 pub struct Moment {
     pub run: RunView,
@@ -94,7 +91,7 @@ pub struct ScriptCase {
     pub rule: String,
     /// Where the run is when the window opens.
     pub at: String,
-    /// What the reader is to the daemon. An approver when a case does not say.
+    /// An approver when a case does not say.
     #[serde(default = "approver")]
     pub role: Role,
     pub steps: Vec<Step>,
@@ -104,7 +101,6 @@ const fn approver() -> Role {
     Role::Approver
 }
 
-/// One step of a case.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Step {
@@ -124,7 +120,6 @@ pub enum Step {
     Write {
         text: String,
     },
-    /// Quotes a place of the evidence in the box.
     Quote(ScriptPlace),
     /// Takes the chip off.
     DropQuote {},
@@ -155,11 +150,9 @@ pub enum Step {
     Pick {
         item: String,
     },
-    /// Picks `runner` in the runner picker.
     PickRunner {
         runner: RunnerName,
     },
-    /// `Resume from checkpoint`.
     ResumeFromCheckpoint {},
     SetLimit {
         cap: CapKind,
@@ -171,7 +164,6 @@ pub enum Step {
     },
     /// The button that signs the confirmation.
     Confirm {},
-    /// Leaves the confirmation.
     Back {},
     ReadAgain {},
     /// `Send again` on the message that says `text`.
@@ -182,11 +174,9 @@ pub enum Step {
     TakeBack {
         text: String,
     },
-    /// Opens a place in the evidence.
     OpenPlace {
         part: Part,
     },
-    /// Opens the row of a session's step.
     OpenRow {
         session: SessionId,
     },
@@ -203,18 +193,15 @@ pub enum Step {
     },
     /// `Ask about this` on a place of the evidence.
     AskAbout(ScriptPlace),
-    /// Asks what the side chat's box holds.
     Ask {},
     /// Asks the suggestion that reads `question`.
     Suggest {
         question: String,
     },
     StopChat {},
-    /// `Ask again` on the exchange that asked `question`.
     AskAgain {
         question: String,
     },
-    /// Takes the draft of the exchange that asked `question`.
     UseDraft {
         question: String,
     },
@@ -237,11 +224,9 @@ pub enum Step {
     HoldReads {},
     /// Every read that waits is answered. Those the answers cause wait again.
     AnswerReads {},
-    /// Every read that waits fails.
     FailReads {
         fix: String,
     },
-    /// How the screen reaches the daemon.
     Link {
         state: ScriptLink,
         #[serde(default)]
@@ -424,7 +409,6 @@ pub enum Step {
     },
 }
 
-/// A place of the evidence.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScriptPlace {
@@ -506,7 +490,6 @@ pub struct ShownBox {
 #[serde(deny_unknown_fields)]
 pub struct ShownButton {
     pub label: String,
-    /// The step it leads to.
     #[serde(default)]
     pub to: Option<String>,
     #[serde(default)]
@@ -541,10 +524,8 @@ pub struct ShownConfirmation {
     pub unchecked_inputs: Option<BTreeMap<String, String>>,
     pub answers: Option<Vec<String>>,
     pub notes: Option<Vec<ShownGoing>>,
-    /// The places nobody opened.
     pub unopened: Option<Vec<String>>,
     pub accepted: Option<bool>,
-    /// What the limit to raise holds.
     pub limit: Option<ShownLimit>,
     pub signs: Option<String>,
     /// The label of the button that signs.
@@ -591,7 +572,6 @@ pub struct ShownMessage {
     pub sends_again: bool,
 }
 
-/// Something a session said or did.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ShownSaid {

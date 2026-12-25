@@ -2,10 +2,10 @@
 //! compares the whole thread, so a row that says too much fails it as one that says too little.
 
 use serde_json::{json, Value};
-use yunta_domain::id::{GateId, OptionId};
+use yunta_domain::id::{GateId, OptionId, RunId};
 use yunta_forge::port::PullRequestState;
 use yunta_protocol::methods::{RunResumeParams, RunStartParams, WorkerClaimParams};
-use yunta_protocol::thread::{AddresseeKind, ThreadEntryBody};
+use yunta_protocol::thread::{AddresseeKind, RunThread, ThreadEntryBody};
 
 use crate::cast::{answers_notes, says, stays_in, submits, writes, Act, Scene};
 use crate::project::{ana, asks, ids, lines, takes, within, Project};
@@ -126,6 +126,24 @@ const NODES: &[(&str, &str)] = &[
 ",
     ),
     (
+        "plans-apart",
+        "  plan: { kind: call, workflow: a-plan }
+  go:
+    kind: gate
+    after: [plan]
+    ask: always
+    message: Build it like this?
+    shows: [nodes.plan.tasks]
+    options: [{ id: go, label: Build it }, { id: adjust, label: Ask for changes, to: plan }]
+",
+    ),
+    (
+        "a-plan",
+        "  write: { kind: agent, permissions: read, prompt: Plan two tasks., outputs: { tasks: tasks } }
+  read: { kind: agent, permissions: read, after: [write], prompt: Say when the wait stops growing., outputs: { summary: text } }
+",
+    ),
+    (
         "hands-over",
         "  plan: { kind: agent, permissions: read, prompt: Plan two tasks., outputs: { tasks: tasks } }
   build: { kind: call, after: [plan], workflow: takes-over, inputs: { plan: \"${nodes.plan.tasks}\" } }
@@ -144,12 +162,12 @@ const NODES: &[(&str, &str)] = &[
     ),
 ];
 
-/// A project with every workflow of this file and the small ones.
 fn project() -> Project {
     let nodes = NODES.iter().map(|(name, nodes)| {
         let takes = |inputs: &str| HEADER.replace("inputs: { request: { type: text } }\n", inputs);
         let header = match *name {
             "inner" => takes(""),
+            "a-plan" => takes("outputs: { tasks: nodes.write.tasks }\n"),
             "takes-over" => takes("inputs: { plan: { type: tasks } }\n"),
             _ => HEADER.to_owned(),
         };
@@ -247,7 +265,14 @@ fn plays(scene: &Scene<'_>) -> Vec<Act> {
             "proves": "The guide keeps its section", "proof": [],
         });
         plan["tasks"][1]["unproven"] = json!("Nobody tests a guide.");
-        return vec![submits("tasks", plan), says("Two tasks.")];
+        let answers = answers_notes(scene, "Its first check counts the seconds.");
+        if !answers.is_empty() {
+            plan["tasks"][0]["title"] = json!("Say how many seconds in the code");
+        }
+        let mut acts = vec![submits("tasks", plan)];
+        acts.extend(answers);
+        acts.push(says("Two tasks."));
+        return acts;
     }
     if scene.is_told("Look for what could go wrong") {
         return vec![
@@ -489,6 +514,11 @@ async fn reviewers_of_the_same_change_have_a_row_each_and_a_finding_is_in_its_ow
         "{told:#?}"
     );
     assert_eq!(ship.moment, "The change is ready for you");
+    let ThreadEntryBody::Step { findings, .. } = &ship.entries[5].body else {
+        panic!("{:?}", ship.entries[5]);
+    };
+    let detail = "A reader learns the limit but not that it is reached at attempt 5.";
+    assert_eq!(findings[0].detail.as_deref(), Some(detail));
 }
 
 #[tokio::test]
@@ -507,6 +537,14 @@ async fn a_failed_check_opens_a_question_and_says_what_failed() {
         ]
     );
     assert_eq!(failed.moment, "tests failed");
+    let Some(ThreadEntryBody::Decision {
+        decision, question, ..
+    }) = failed.entries.last().map(|entry| &entry.body)
+    else {
+        panic!("{:?}", failed.entries.last());
+    };
+    let read_alone = at.engine.get_decision(&run, decision).unwrap();
+    assert_eq!(read_alone.question, *question);
     let output = failed
         .entries
         .iter()
@@ -594,9 +632,9 @@ async fn a_step_that_fails_again_and_again_counts_its_tries_until_it_reaches_its
     };
     let expected = [
         vec!["you asked: Run report".to_owned()],
-        failed(1, "Retry report, you chose it").to_vec(),
-        failed(2, "Retry report, you chose it").to_vec(),
-        failed(3, "Retry report, you chose it").to_vec(),
+        failed(1, "Retry step, you chose it").to_vec(),
+        failed(2, "Retry step, you chose it").to_vec(),
+        failed(3, "Retry step, you chose it").to_vec(),
         vec!["report reached a limit. How should the run go on? | 3 node visits, at its cap of 3. | open".to_owned()],
     ]
     .concat();
@@ -730,13 +768,18 @@ async fn an_answer_nobody_gave_says_where_it_came_from() {
 
     let run = at.runs("ship", Some(SMALL_REQUEST)).await;
     let number = at.view(&run).pull_request.unwrap().number;
-    let told = lines(&at.thread(&run));
+    let waits = at.thread(&run);
     assert_eq!(
-        told[2..],
+        lines(&waits)[2..],
         [
             format!("pr done: Opened pull request #{number}"),
             "Did it merge? |  | open".to_owned()
         ]
+    );
+    // Its words go on the pull request: here it takes an answer and no note.
+    assert_eq!(
+        takes(&waits),
+        ["Answer merged: Comment on the pull request, not here"]
     );
     at.forge
         .set_state(number, PullRequestState::Merged)
@@ -791,8 +834,8 @@ async fn an_agent_that_is_slow_to_start_begins_while_another_waits_for_an_answer
         lines(&at.thread(&run))[1..],
         [
             "check · reviewer (reviewer · opus) waiting: ",
-            "Who reads this table? | check · reviewer waits for the answer. | open",
             "check · reviewer-alt (reviewer-alt · sonnet) waiting: ",
+            "Who reads this table? | check · reviewer waits for the answer. | open",
             "How many attempts does the queue make? | check · reviewer-alt waits for the answer. | open",
         ]
     );
@@ -919,6 +962,23 @@ async fn what_a_retry_does_depends_on_whether_the_run_stopped() {
 }
 
 #[tokio::test]
+async fn a_plan_follows_a_note_its_agent_answers_after_handing_it_in() {
+    let mut at = project();
+    let run = at.runs("weigh", Some(SMALL_REQUEST)).await;
+    at.answers_with(&run, "adjust", |answer| {
+        answer.text = Some("Say how many seconds.".to_owned());
+    })
+    .await;
+    at.settles().await;
+    let told = lines(&at.thread(&run));
+    let gate = told.last().unwrap();
+    assert!(
+        gate.contains("Round 2. One task changed with your note."),
+        "{told:#?}"
+    );
+}
+
+#[tokio::test]
 async fn an_open_question_says_what_deserves_a_look_and_an_answered_one_what_there_was() {
     let mut at = project();
     let run = at.runs("weigh", Some(SMALL_REQUEST)).await;
@@ -1040,6 +1100,33 @@ async fn the_steps_of_a_called_workflow_go_by_their_path_in_each_round() {
     );
 }
 
+/// A called workflow that goes on after its plan has not handed it out, so nobody waits for a
+/// second one yet.
+#[tokio::test]
+async fn a_plan_of_a_called_workflow_counts_its_rounds_for_the_gate_that_shows_it() {
+    let mut at = project();
+    at.cast.hold("answer");
+    let run = at.starts("plans-apart", Some(SMALL_REQUEST)).await;
+    for (until, ready) in [
+        ("the plan is ready", "The plan is ready for you"),
+        ("the new plan is ready", "Round 2 is ready for you"),
+    ] {
+        at.is_there("answer").await;
+        assert_eq!(
+            at.thread(&run).outlook.text,
+            format!("Nothing for you until {until}")
+        );
+        at.cast.let_go("answer");
+        at.settles().await;
+        assert_eq!(at.thread(&run).moment, ready);
+        at.cast.hold("answer");
+        at.answers(&run, "adjust").await;
+    }
+    at.is_there("answer").await;
+    at.cast.let_go("answer");
+    at.settles().await;
+}
+
 #[tokio::test]
 async fn a_step_that_plans_for_itself_shows_its_agent_and_then_the_plan_it_builds() {
     let mut at = project();
@@ -1091,11 +1178,32 @@ async fn a_run_says_what_it_follows_and_which_runs_follow_it() {
         lines(&at.thread(&second))[0],
         "you asked: Say it in the first line, after another run"
     );
-    let followed = at.thread(&first).entries.pop().unwrap();
-    let ThreadEntryBody::Outcome { followed_by, .. } = followed.body else {
-        panic!("a run that ended ends with its outcome: {followed:?}");
-    };
-    assert_eq!(followed_by, [second]);
+    assert_eq!(follower(&at.thread(&first)), Some(second.clone()));
+
+    // A run a person stopped and started over is followed as well.
+    at.cast.hold("change");
+    let stopped = at.starts("retry", Some(SMALL_REQUEST)).await;
+    at.is_there("change").await;
+    at.engine.stop_run(&stopped, ana()).await.unwrap();
+    at.settles().await;
+    at.cast.let_go("change");
+    assert_eq!(follower(&at.thread(&stopped)), None);
+    let over = at
+        .starts_with(RunStartParams {
+            follows: Some(stopped.clone()),
+            return_after_commit: false,
+            run: asks("retry", Some("Say it in the first line")),
+        })
+        .await;
+    at.settles().await;
+    assert_eq!(follower(&at.thread(&stopped)), Some(over));
+}
+
+fn follower(thread: &RunThread) -> Option<RunId> {
+    match &thread.entries.last()?.body {
+        ThreadEntryBody::FollowedBy { run } => Some(run.clone()),
+        _ => None,
+    }
 }
 
 #[tokio::test]

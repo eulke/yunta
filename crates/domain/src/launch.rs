@@ -1468,7 +1468,6 @@ impl ProviderIssue {
     }
 }
 
-/// The CLIs that hold a conversation without keeping it, as a person reads them.
 fn clis_that_keep_no_conversation() -> String {
     let names: Vec<&str> = KnownCli::ALL
         .iter()

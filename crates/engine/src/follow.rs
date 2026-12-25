@@ -26,7 +26,6 @@ use yunta_workspace::git::{tracking_branch, WorkspaceError};
 
 use crate::engine::Engine;
 
-/// The rule of every refusal about the run a request follows.
 pub(crate) const RULE: &str = "followed_run";
 
 /// How long a start waits for the remote to hand over a merged change: enough for a slow
@@ -34,29 +33,24 @@ pub(crate) const RULE: &str = "followed_run";
 /// starts from the change itself.
 const MERGE_FETCH_WAIT: Duration = Duration::from_secs(10);
 
-/// The earlier run a request may follow, as its log and its forge leave it.
 #[derive(Debug, Clone)]
 pub struct FollowedRun {
     id: RunId,
-    /// The repository it worked in, when its record says so.
     repository: Option<ProjectId>,
     /// What the next run is about, if this one or the one it started from changed anything.
     change: Option<Change>,
 }
 
-/// The change a followed run leaves.
 #[derive(Debug, Clone)]
 struct Change {
     /// The run that made it.
     by: RunId,
-    /// The commit that run delivered.
     commit: String,
     /// The commit its pull request left on the branch that took it.
     merge: Option<String>,
 }
 
 impl FollowedRun {
-    /// What the log records of a run that follows this one.
     pub(crate) fn link(&self, includes: Option<RunId>) -> RunFollows {
         RunFollows {
             run: self.id.clone(),
@@ -77,15 +71,12 @@ impl FollowedRun {
     }
 }
 
-/// The commit a run starts from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StartPoint {
     pub(crate) base_sha: String,
-    /// The earlier run the request follows, as the log records it.
     pub(crate) follows: Option<RunFollows>,
 }
 
-/// Why no commit is there to start from.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum NoStartPoint {
     #[error(transparent)]
@@ -95,7 +86,6 @@ pub(crate) enum NoStartPoint {
 }
 
 impl NoStartPoint {
-    /// What a person does when the change of the run they follow is gone.
     pub(crate) const CHANGE_GONE_FIX: &str = "Start from a branch or from the project's base.";
 }
 
@@ -159,7 +149,6 @@ impl Engine {
         })
     }
 
-    /// The change `run` leaves to the one that follows it.
     fn change_left_by(&self, run: &RunView) -> Result<Option<Change>, ProtocolError> {
         let state = self.fold_run_state(&run.id)?;
         Ok(whose_change_is_left(&run.id, &state).map(|by| {
@@ -233,36 +222,44 @@ impl Engine {
                 follows: Some(followed.link(None)),
             });
         };
-        let bases = self.project_bases(cfg);
-        let base_sha = match named {
-            Some(_) => base,
-            None => self.start_with(change, &base, &bases)?,
+        let with_it = self.base_with(change, &self.project_bases(cfg))?;
+        let base_sha = match (named, &with_it) {
+            (Some(_), _) => base,
+            (None, Some(with_it)) => with_it.clone(),
+            (None, None) => self.commit_of(change)?,
         };
-        let includes =
-            self.holds(&base_sha, &change.commit)? && !self.any_holds(&bases, &change.commit)?;
+        // A base the change is in, but that no run starts from, does not carry it to the next
+        // run: only this one does.
+        let includes = with_it.is_none() && self.holds(&base_sha, &change.commit)?;
         Ok(StartPoint {
             base_sha,
             follows: Some(followed.link(includes.then(|| change.by.clone()))),
         })
     }
 
-    /// The first of `bases` that has `change` and everything `base` has, or else the change.
-    fn start_with(
+    /// The first of `bases` that has `change` and everything the first of them has.
+    fn base_with(
         &self,
         change: &Change,
-        base: &str,
         bases: &[String],
-    ) -> Result<String, NoStartPoint> {
+    ) -> Result<Option<String>, WorkspaceError> {
+        let Some(own) = bases.first() else {
+            return Ok(None);
+        };
         for candidate in bases {
             for commit in [Some(&change.commit), change.merge.as_ref()]
                 .into_iter()
                 .flatten()
             {
-                if self.holds(candidate, commit)? && self.holds(candidate, base)? {
-                    return Ok(candidate.clone());
+                if self.holds(candidate, commit)? && self.holds(candidate, own)? {
+                    return Ok(Some(candidate.clone()));
                 }
             }
         }
+        Ok(None)
+    }
+
+    fn commit_of(&self, change: &Change) -> Result<String, NoStartPoint> {
         let git = self.workspace().git();
         if !git.commit_exists(self.project_root(), &change.commit)? {
             return Err(NoStartPoint::ChangeGone);
@@ -305,7 +302,7 @@ pub(crate) fn whose_change_is_left(run: &RunId, state: &RunState) -> Option<RunI
     state.follows.as_ref()?.includes.clone()
 }
 
-/// The base a request names. A blank one names none.
+/// A blank base names none.
 fn named_base(base: Option<&str>) -> Option<&str> {
     base.map(str::trim).filter(|base| !base.is_empty())
 }

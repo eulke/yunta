@@ -212,7 +212,7 @@ impl ToolGroup {
 /// The line of a session at work.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveLine {
-    /// `Running cargo test`. Empty until it uses a tool.
+    /// `Running cargo test`, `Edit src/retry.rs`. Empty until it uses a tool.
     pub does: String,
     /// `active now`, `active 12 s ago`.
     pub beat: String,
@@ -320,12 +320,13 @@ impl RunWindow {
     }
 
     /// A live frame of the topic `run:<id>/voice`. One of a row that is closed is let go: the
-    /// daemon keeps it.
+    /// daemon keeps it. Whoever starts to listen first gets again what was said before, so a frame
+    /// is as old as it says and not as when it came.
     pub fn heard(&mut self, frame: VoiceMessage, now: Timestamp) -> Reaction {
         let listening = self.listening.get_mut(&frame.session_id);
         if let Some(listening) = listening.filter(|held| held.open) {
             listening.heard_at = Some(now);
-            listening.spoke_at = Some(now);
+            listening.spoke_at = Some(frame.at).max(listening.spoke_at);
             listening.hear(frame);
         }
         Reaction::default()
@@ -399,18 +400,29 @@ impl RunWindow {
             .rev()
             .chain(listening.kept.iter().rev());
         let mut calls = frames.filter_map(|frame| Some((frame, frame.tool_call.as_deref()?)));
-        let does = calls.next().map(|(frame, call)| {
-            let about = preview(call);
-            let what = if about.is_empty() { &call.name } else { &about };
-            match status(&frame.kind) {
-                "running" => format!("Running {what}"),
-                "failed" => format!("Failed: {what}"),
-                _ => format!("Ran {what}"),
-            }
-        });
+        let does = calls
+            .next()
+            .map(|(frame, call)| doing(call, status(&frame.kind)));
         Some(LiveLine {
             does: does.unwrap_or_default(),
             beat: saying::beat(heard, now),
         })
+    }
+}
+
+/// What a call does, in a line. A command runs, and any other tool goes by its own name.
+fn doing(call: &ToolCallView, status: &str) -> String {
+    let about = preview(call);
+    let is_command = call.command.is_some() && !about.is_empty();
+    let what = match (is_command, about.is_empty()) {
+        (true, _) => about,
+        (false, true) => call.name.clone(),
+        (false, false) => format!("{} {about}", call.name),
+    };
+    match status {
+        "failed" => format!("Failed: {what}"),
+        _ if !is_command => what,
+        "running" => format!("Running {what}"),
+        _ => format!("Ran {what}"),
     }
 }

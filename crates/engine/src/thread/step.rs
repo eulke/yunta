@@ -5,6 +5,7 @@
 //! somebody works on it, waits, or could not finish it.
 
 use std::collections::BTreeSet;
+use std::fmt;
 
 use yunta_domain::document::{DocumentKind, Part, RecommendationDocument, TasksDocument};
 use yunta_domain::event::{Failure, RunStatus};
@@ -26,7 +27,6 @@ pub(super) enum Share {
     Task(TaskId),
 }
 
-/// How the work ended.
 pub(super) enum End {
     Done,
     Failed(Failure),
@@ -38,6 +38,19 @@ pub(super) enum End {
     Cut,
 }
 
+/// Who does a step: `builder · opus`.
+#[derive(Debug, Clone)]
+pub(super) struct Agent {
+    pub(super) runner: String,
+    pub(super) model: String,
+}
+
+impl fmt::Display for Agent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} · {}", self.runner, self.model)
+    }
+}
+
 pub(super) struct Work {
     pub(super) place: Place,
     pub(super) at: Timestamp,
@@ -47,8 +60,7 @@ pub(super) struct Work {
     pub(super) attempt: u32,
     pub(super) does: StepDoes,
     pub(super) share: Share,
-    /// Who does it, and the model it runs on: `builder`, `opus`.
-    pub(super) by: Option<(String, String)>,
+    pub(super) by: Option<Agent>,
     pub(super) sessions: Vec<SessionId>,
     pub(super) documents: Vec<(DocumentKind, Digest)>,
     pub(super) findings: Vec<FindingId>,
@@ -56,14 +68,11 @@ pub(super) struct Work {
     pub(super) answered: Vec<String>,
     /// The notes among those it says it followed, with who wrote each and what it is about.
     pub(super) followed: Vec<(String, Part)>,
-    /// The pull request it opened.
     pub(super) pull_request: Option<u64>,
     pub(super) end: Option<(Timestamp, End)>,
-    /// What it asked last, in a few words.
     pub(super) asked: Option<String>,
     /// When its last session closed.
     pub(super) closed: Option<Timestamp>,
-    /// It failed and tries again by itself.
     pub(super) tries_again: bool,
 }
 
@@ -77,7 +86,7 @@ impl Work {
         }
     }
 
-    /// Whether the thread shows it. The plan says how a task that needs nobody goes.
+    /// The plan says how a task that needs nobody goes.
     pub(super) fn shows(&self) -> bool {
         !matches!(
             (&self.share, &self.end),
@@ -108,15 +117,11 @@ impl Work {
     pub(super) fn addressee(&self) -> String {
         let label = self.label();
         match &self.by {
-            Some((runner, _)) if !label.ends_with(runner.as_str()) => format!("{label} · {runner}"),
+            Some(Agent { runner, .. }) if !label.ends_with(runner.as_str()) => {
+                format!("{label} · {runner}")
+            }
             _ => label,
         }
-    }
-
-    pub(super) fn by(&self) -> Option<String> {
-        self.by
-            .as_ref()
-            .map(|(runner, model)| format!("{runner} · {model}"))
     }
 
     pub(super) fn state(&self, run: &RunState) -> StepState {
@@ -162,7 +167,7 @@ impl Work {
             visit: self.visit,
             does: self.does,
             label: self.label(),
-            by: self.by(),
+            by: self.by.as_ref().map(Agent::to_string),
             state,
             summary: if state == StepState::Waiting && self.has_its_answer(run) {
                 "It has its answer and goes on with the rest of its step".to_owned()
@@ -180,7 +185,6 @@ impl Work {
         }
     }
 
-    /// The people a sentence of the row names.
     pub(super) fn people(&self) -> impl Iterator<Item = &str> {
         self.answered.iter().map(String::as_str)
     }
@@ -198,7 +202,6 @@ impl Work {
         }
     }
 
-    /// What came of it, from facts before words.
     fn summary(
         &self,
         state: StepState,
@@ -273,7 +276,6 @@ impl Work {
     }
 }
 
-/// What a document an agent delivered says, when it says it in fewer words than the agent.
 fn document(kind: DocumentKind, digest: &Digest, from: &Sources<'_>) -> Option<String> {
     match kind {
         DocumentKind::Tasks => {

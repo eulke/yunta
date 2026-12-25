@@ -15,7 +15,6 @@ use super::references::Answer;
 /// 4,000 characters: a page of text. A longer one would take its answer's room in the prompt.
 const LONGEST_QUESTION: usize = 4_000;
 
-/// What a person asked: some text, and not more than a page of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub(super) struct Question(String);
@@ -43,7 +42,6 @@ impl Question {
     }
 }
 
-/// Why a question got no whole answer, in words for the person who asked, with what they can do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Failure {
     pub(super) reason: String,
@@ -58,7 +56,6 @@ impl Failure {
         }
     }
 
-    /// Nobody answers it any more, and nobody was left to say so.
     fn lost() -> Self {
         Self::new("The daemon that was answering stopped.", "Ask it again.")
     }
@@ -68,7 +65,6 @@ impl Failure {
     }
 }
 
-/// How an answer ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum End {
     Answered,
@@ -89,7 +85,6 @@ enum Course {
     Failed(Failure),
 }
 
-/// A question, where the run was when it was asked, and how its answer goes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Exchange {
     moment: String,
@@ -112,7 +107,6 @@ impl Exchange {
         }
     }
 
-    /// The exchange with what it has said so far, and what it looks at while it says nothing.
     pub(super) fn answering(&self, said: Answer, reading: Option<String>) -> Self {
         self.then(Course::Answering { reading }, said)
     }
@@ -127,7 +121,6 @@ impl Exchange {
         self.then(course, said)
     }
 
-    /// The exchange ended with what it had said.
     pub(super) fn cut(&self, end: End) -> Self {
         self.ended(end, self.said.clone())
     }
@@ -157,7 +150,6 @@ impl Exchange {
     }
 }
 
-/// An exchange read back from the store, with what the clock says of it.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct KeptExchange {
     pub(super) id: u64,

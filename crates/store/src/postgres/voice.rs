@@ -7,7 +7,6 @@ use crate::traits::StoreError;
 use crate::voice::{from_column, keep_voice_sql, to_column, VoiceRecord};
 
 impl PostgresStore {
-    /// Keeps `records` together: a reader finds all of them or none.
     pub fn keep_voice(&self, records: &[VoiceRecord]) -> Result<(), StoreError> {
         let pool = self.pool();
         let records = records.to_vec();
@@ -49,8 +48,6 @@ impl PostgresStore {
         })
     }
 
-    /// The last `limit` rows of `session` that start before the frame `before`, oldest first.
-    /// Without `before`, the last ones it has.
     pub fn voice_before(
         &self,
         run: &RunId,

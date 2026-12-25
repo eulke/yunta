@@ -24,19 +24,16 @@ mod unix_side_chat {
     use yunta_protocol::side_chat::{ExchangeState, SideChatExchange};
     use yunta_workspace::git::HermeticGit;
 
-    /// How long an answer may take. Reached only by a broken test.
+    /// Reached only by a broken test.
     const PATIENCE: Duration = Duration::from_secs(60);
 
     /// Said to the agent of the run, whose CLI keeps its conversation.
     const TOLD_TO_THE_AGENT: &str = "Count the quokkas";
 
-    /// Asked on the side.
     const ASKED: &str = "Where is the narwhal?";
 
-    /// Answered on the side.
     const ANSWERED: &str = "The run says nothing of a wombat.";
 
-    /// A CLI that answers, and the double that stands in for it.
     struct Cli {
         id: &'static str,
         double: &'static str,
@@ -84,8 +81,11 @@ mod unix_side_chat {
         // A machine where the person used the CLI before, so it finds where it keeps things.
         std::fs::create_dir_all(home.join(".claude/projects")).unwrap();
         let host_paths = yunta_testkit::host::host_paths(&home);
-        // See `personal_content.rs`: where the sandbox hides nothing and every CLI can read.
+        // An installation Yunta does not find by itself: the person opens its directory, which has
+        // the program and all it reads. For where it is, see `personal_content.rs`.
         let fixtures = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let double = fixtures.path().join(cli.id);
+        std::fs::hard_link(cli.double, &double).unwrap();
         let script = fixtures.path().join("double-script.json");
         let plays = |turn: Value| {
             let script_of = json!({ "session_id": "side-1", "keeps": keeps, "turns": [turn] });
@@ -110,7 +110,7 @@ mod unix_side_chat {
             &format!(
                 "version: 1\nproviders:\n  {id}:\n    cli: {id}\n    command: [\"{double}\", \"--script\", \"{script}\"]\n{entry}runners:\n  builder:\n    provider: {id}\n",
                 id = cli.id,
-                double = cli.double,
+                double = double.display(),
                 script = script.display(),
             ),
         );
@@ -122,7 +122,10 @@ mod unix_side_chat {
         );
         write(
             &root.path().join("person/config.yaml"),
-            &format!("version: 1\n{source}"),
+            &format!(
+                "version: 1\npermissions:\n  read:\n    allow: [\"{}\"]\n{source}",
+                fixtures.path().display()
+            ),
         );
         let git =
             HermeticGit::new(root.path().join("git"), &yunta_testkit::host::path_var()).unwrap();

@@ -725,7 +725,9 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
             map.insert("cwd".to_string(), json!(spec.tree.to_string_lossy()));
             if spec.provider.state_access == StateAccess::LoginOnly {
                 map.insert("ephemeral".to_string(), json!(true));
-                map.insert("sandbox".to_string(), json!("read-only"));
+                // Codex reads through commands. Its own sandbox does not start inside the box,
+                // which already lets them write nothing of the run, so it stays off.
+                map.insert("sandbox".to_string(), json!("danger-full-access"));
                 map.insert("approvalPolicy".to_string(), json!("never"));
             } else {
                 map.insert("approvalPolicy".to_string(), json!("on-request"));
@@ -2149,7 +2151,6 @@ mod private_thread_tests {
     use crate::launch::testing::TestMachine;
     use crate::port::DefaultPolicyBroker;
 
-    /// Answers the handshake and writes down what `thread/start` asked for.
     const RECORDS_THREAD_START: &str = r#"#!/usr/bin/env python3
 import json, os, sys
 for line in sys.stdin:
@@ -2163,8 +2164,9 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
 "#;
 
-    /// The thread of a private question is ephemeral, reads and never asks for more. A thread of
-    /// a run is kept, to be resumed, and asks.
+    /// The thread of a private question is ephemeral, and the box alone confines its commands: one
+    /// that Codex confined too could open no file. A thread of a run is kept, to be resumed, and
+    /// asks.
     #[tokio::test]
     async fn only_a_private_question_starts_an_ephemeral_thread() {
         let machine = TestMachine::new();
@@ -2268,7 +2270,7 @@ for line in sys.stdin:
         assert_eq!(
             started,
             [
-                json!([true, "read-only", "never"]),
+                json!([true, "danger-full-access", "never"]),
                 json!([null, null, "on-request"])
             ]
         );

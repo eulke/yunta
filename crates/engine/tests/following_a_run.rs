@@ -24,7 +24,6 @@ use yunta_protocol::views::{DecisionView, PreflightIssueKind, PreflightReport, R
 use yunta_testkit::agent_double::ProtocolTestProvider;
 use yunta_workspace::git::HermeticGit;
 
-/// The project every request names.
 const PROJECT: &str = "shop";
 
 /// Appends one line and keeps the change on the run's branch.
@@ -64,7 +63,6 @@ nodes:
   approve: {kind: gate, after: [edit], shows: [changes], ask: always, options: [{id: ok, label: Approve}]}
 ";
 
-/// A repository with one commit on `main`, its daemon's engine and its forge.
 struct Shop {
     tmp: TempDir,
     repo: PathBuf,
@@ -134,12 +132,10 @@ impl Shop {
         }
     }
 
-    /// The run `workflow` leaves, driven until it finishes or waits.
     async fn run(&self, workflow: &str) -> RunView {
         self.start(None, Self::request(workflow)).await.unwrap()
     }
 
-    /// The run that follows `earlier`, with the same workflow and nothing else named.
     async fn after(&self, earlier: &RunView) -> Result<RunView, ProtocolError> {
         self.start(Some(&earlier.id), Self::request(&earlier.workflow))
             .await
@@ -171,7 +167,6 @@ impl Shop {
         }
     }
 
-    /// What the launch report says of the run that would follow `earlier`.
     async fn report_after(&self, earlier: &RunView) -> PreflightReport {
         let request = Self::request(&earlier.workflow);
         let followed = self
@@ -223,7 +218,6 @@ impl Shop {
         merge
     }
 
-    /// The forge says from here on that the pull request of `run` merged as `commit`.
     fn merged_as(&self, run: &RunView, commit: Option<String>) {
         let merged = PullRequestState::Merged;
         self.forge.set_state(number(run), merged).unwrap();
@@ -258,13 +252,11 @@ impl Shop {
         }
     }
 
-    /// The gate `run` waits at, as a person reads it.
     fn gate(&self, run: &RunView) -> DecisionView {
         let open = run.decisions.iter().find(|decision| decision.open).unwrap();
         self.engine.get_decision(&run.id, &open.id).unwrap()
     }
 
-    /// Approves the gate `run` waits at.
     async fn approve(&self, run: &RunView) -> RunView {
         let approve = DecisionResolveParams {
             run_id: run.id.clone(),
@@ -280,15 +272,13 @@ impl Shop {
         self.engine.resolve_decision(&approve, alice).await.unwrap()
     }
 
-    /// The lines of `work.txt` in the commit `run` delivered.
     fn lines(&self, run: &RunView) -> usize {
         let file = format!("{}:work.txt", run.head_commit);
         let shown = self.git.run(&self.repo, &["show", &file]).unwrap();
         shown.stdout.lines().count()
     }
 
-    /// Asserts that `later` follows `earlier` from `base`, whose change it `includes`, and that
-    /// its log alone says all three.
+    /// The log of `later` alone has to say all of it.
     fn assert_starts(
         &self,
         later: &RunView,
@@ -435,11 +425,14 @@ async fn a_run_that_follows_a_change_merged_on_the_remote_starts_from_the_remote
 }
 
 /// Starting from the project's base would drop the change, and starting from the remote's branch
-/// would drop work of the person's own or land on a branch that is not the project's.
+/// would drop work of the person's own or land on a branch that is not the project's. The run
+/// says that it holds the change also when the remote's branch has that very commit: a run that
+/// starts it over reads it there.
 #[tokio::test]
 async fn a_merge_no_run_can_start_from_leaves_the_change_itself() {
     for obstacle in [
         "main has work of its own",
+        "main has work of its own and the merge kept the commit",
         "the remote cannot be read",
         "another branch took it",
         "the forge names no commit",
@@ -452,8 +445,16 @@ async fn a_merge_no_run_can_start_from_leaves_the_change_itself() {
             _ => "main",
         };
         shop.merge_elsewhere(&other, &earlier, branch);
+        if obstacle.ends_with("the merge kept the commit") {
+            let kept = format!("+{}:refs/heads/main", earlier.head_commit);
+            shop.git
+                .run(&shop.repo, &["push", "origin", &kept])
+                .unwrap();
+            shop.merged_as(&earlier, Some(earlier.head_commit.clone()));
+        }
         match obstacle {
-            "main has work of its own" => {
+            "main has work of its own"
+            | "main has work of its own and the merge kept the commit" => {
                 std::fs::write(shop.repo.join("mine.txt"), "mine\n").unwrap();
                 shop.git.commit_all(&shop.repo, "mine").unwrap();
             }

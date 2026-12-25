@@ -24,6 +24,8 @@ const SEE_THE_PLACE: &str = "See the quoted line.";
 const AN_APPROVER_ANSWERS: &str = "You can read this run. An approver answers it.";
 /// The same while nothing waits for anybody.
 const READING_ONLY: &str = "You can read this run.";
+/// What stands for the box while a command runs, or while whom to write to next is on its way.
+const NOBODY_WORKS: &str = "No agent is working now.";
 
 /// Something of the evidence a person points at, to quote it or to ask about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -377,14 +379,23 @@ impl RunWindow {
             return WritingBox::Reading;
         };
         let Some(to) = self.addressee() else {
-            let waits = run.decisions.iter().any(|decision| decision.open);
-            return WritingBox::ReadOnly(if waits {
-                AN_APPROVER_ANSWERS
-            } else {
-                READING_ONLY
-            });
+            return WritingBox::ReadOnly(self.nobody_listens(run));
         };
         WritingBox::Writing(Box::new(self.writing(run, to, now)))
+    }
+
+    /// Why what the reader writes has nobody to go to.
+    fn nobody_listens(&self, run: &RunView) -> &'static str {
+        let is_ahead = self.is_ahead_of_its_thread(run);
+        if !is_ahead && run.decisions.iter().any(|decision| decision.open) {
+            return AN_APPROVER_ANSWERS;
+        }
+        let goes_on = is_ahead || matches!(run.status, RunStatus::Running | RunStatus::Waiting);
+        if goes_on && self.role.can_invoke(Method::SessionSteer) {
+            NOBODY_WORKS
+        } else {
+            READING_ONLY
+        }
     }
 
     fn writing(&self, run: &RunView, to: &Addressee, now: Timestamp) -> Writing {
@@ -406,7 +417,8 @@ impl RunWindow {
             text: draft.map(|draft| draft.text.clone()).unwrap_or_default(),
             placeholder: to.prompt.clone(),
             recipients: self.recipients(to),
-            note: to.note.clone(),
+            // Of an agent that has not started, it is why nothing can be sent, and the button has it.
+            note: (to.note.clone()).filter(|_| !matches!(to.to, AddresseeKind::NextAgent { .. })),
             buttons: self.buttons(run, to),
             off: None,
             quotes_as: match &to.to {
@@ -432,8 +444,8 @@ impl RunWindow {
             AddresseeKind::NextRun { .. } if run.status == RunStatus::Stopped => {
                 writing.heading = Some("This run is stopped.".to_string());
                 let why = run.stop_reason.as_ref();
-                let why = why.map(|reason| TonedLine::plain(stop_words(reason, now)));
-                writing.details.extend(why);
+                let why = why.and_then(|reason| stop_words(reason, now));
+                writing.details.extend(why.map(TonedLine::plain));
                 if self.retry_waits(run) {
                     writing.details.push(TonedLine::plain(super::RETRY_WAITS));
                 }
@@ -470,7 +482,9 @@ impl RunWindow {
         chosen.or_else(|| listed.first())
     }
 
-    pub(super) fn decision_in_the_box(&self) -> Option<&DecisionId> {
+    /// The decision the box answers.
+    #[must_use]
+    pub fn decision_in_the_box(&self) -> Option<&DecisionId> {
         match &self.addressee()?.to {
             AddresseeKind::Decision { decision } => Some(decision),
             _ => None,
@@ -673,7 +687,11 @@ impl RunWindow {
             }
             AddresseeKind::NextAgent { .. } => buttons.push(Button {
                 main: !asks,
-                off: Some(format!("{} has not started yet", name_in(&to.label))),
+                off: Some(
+                    to.note
+                        .clone()
+                        .unwrap_or_else(|| "It has not started yet".into()),
+                ),
                 ..button(Press::Send, "Send")
             }),
             AddresseeKind::Decision { decision } => {

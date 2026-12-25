@@ -42,7 +42,6 @@ pub(crate) fn kept_text(note: &PartNote) -> Option<&str> {
     (!note.text.trim().is_empty()).then_some(note.text.as_str())
 }
 
-/// A decision as it opened, with what decides which step an answer to it sends back to work.
 struct OpenedDecision {
     kind: DecisionKind,
     node: NodePath,
@@ -167,8 +166,7 @@ impl DecisionNotes {
         })
     }
 
-    /// The step `option` of `decision` sends back to work, if any. The text of that answer goes to
-    /// the agents of that step.
+    /// The step `option` of `decision` sends back to work, if any.
     pub(crate) fn sent_back(&self, decision: &DecisionId, option: &OptionId) -> Option<&NodePath> {
         self.opened.get(decision)?.sent_back(option)
     }

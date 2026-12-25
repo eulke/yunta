@@ -1782,9 +1782,9 @@ fn build_decision_foot_block(view: &DecisionView) -> Block {
 /// [`option_label`] on every surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChosenBy {
-    /// The person types the id (`yunta decide <run> rebind`): `1. retry as it was (retry)`.
+    /// The person types the id (`yunta decide <run> rebind`): `1. Retry as it was (retry)`.
     Id,
-    /// The person presses the line's digit: `1. retry as it was`.
+    /// The person presses the line's digit: `1. Retry as it was`.
     Digit,
 }
 
@@ -2249,6 +2249,7 @@ mod tests {
             id: "F-1".into(),
             severity: FindingSeverity::Major,
             summary: "check".into(),
+            detail: None,
             location: Some(loc.into()),
             settled: false,
             proposed_criterion: None,
@@ -2420,6 +2421,7 @@ def test_payload():
             id: "f1".into(),
             severity: FindingSeverity::Major,
             summary: "check".into(),
+            detail: None,
             location: Some(loc.into()),
             settled: false,
             proposed_criterion: None,

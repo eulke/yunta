@@ -77,11 +77,13 @@ impl ProviderDeclaration {
         self.builtin.map_or(&[], |cli| cli.profile().personal)
     }
 
-    /// Whether the state entry `entry` holds the person's login, not what the CLI said.
+    /// Whether `entry` is where the person's login is, and not what else the CLI keeps.
     #[must_use]
     pub fn is_login(&self, entry: &str) -> bool {
-        self.builtin
-            .is_some_and(|cli| cli.profile().login_paths.contains(&entry))
+        KEYCHAIN_PATHS.contains(&entry)
+            || self
+                .builtin
+                .is_some_and(|cli| cli.profile().login_paths.contains(&entry))
     }
 
     /// Returns the `$HOME`-relative directory paths from [`Self::state`] that should exist

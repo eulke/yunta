@@ -405,8 +405,11 @@ pub struct DecisionMenuEntry {
     pub next_round: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rounds: Option<u32>,
+    /// The steps the run goes on with, when it does not send work back: the ones the answer lets
+    /// start. Empty when only the delivery is left.
     #[serde(default)]
     pub next_nodes: Vec<NodePath>,
+    /// How many tasks the plan holds, when a step that builds it is next.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_task_count: Option<usize>,
     #[serde(default)]
@@ -414,9 +417,8 @@ pub struct DecisionMenuEntry {
     #[serde(default)]
     pub note_routing: Vec<NoteDestination>,
     pub recommended: bool,
-    /// The engine's words for an option whose words say more than its name: the amount and
-    /// scope a grant proposes, that a retry keeps the runner the run has. Absent for an option
-    /// every screen names by its id.
+    /// What the option is called, in sentence case: as its workflow names it, or as the engine
+    /// does, with the amount and scope a grant proposes. The thread says the same once it is taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     /// What a `grant` option proposes. Absent on every other option.
@@ -509,6 +511,9 @@ pub struct FindingView {
     pub id: String,
     pub severity: FindingSeverity,
     pub summary: String,
+    /// What its reviewer says of it beyond the summary. Only the thread of the run has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
     pub settled: bool,
@@ -610,6 +615,9 @@ pub struct PullRequestView {
     /// The commit it left on `base_branch`, once the forge said so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_commit: Option<String>,
+    /// The forge did not answer the last time it was asked, so `state` is what it said before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
 }
 
 /// Incremental change emitted on `run:<id>` subscriptions.

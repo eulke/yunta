@@ -100,6 +100,7 @@ use crate::projection::{
 use crate::pull_request::EndedPullRequests;
 use crate::rag::{RagBroker, RagQueryContext, RagQueryResult};
 use crate::recent::Recent;
+use crate::thread::words::option_name;
 use crate::workflows::{sha256_hex, WorkflowStore};
 
 /// A complete check set and the validated configuration used to resolve it.
@@ -936,7 +937,6 @@ const MAX_WORKER_TRANSITION_RETRIES: usize = 4;
 /// Thirty seconds tolerates six missed heartbeats at the default worker cadence.
 pub const DEFAULT_WORKER_HEARTBEAT_TIMEOUT_MS: i64 = 30_000;
 
-/// The one decision a batch of notes is on, and the notes.
 fn notes_on_one_decision(
     notes: &[DecisionNoteParams],
 ) -> Result<(&RunId, &DecisionId, Vec<PartNote>), ProtocolError> {
@@ -2348,7 +2348,6 @@ impl Engine {
         }
     }
 
-    /// What one session of a run said and did, as kept: a page of it, the latest by default.
     pub fn run_voice(&self, params: &RunVoiceParams) -> Result<Page<VoiceMessage>, ProtocolError> {
         crate::voice::page(&self.store, params)
     }
@@ -3354,7 +3353,6 @@ impl Engine {
             .map(|bytes| bytes.as_ref().clone())
     }
 
-    /// The answers this daemon is giving about its runs.
     pub(crate) fn side_sessions(&self) -> &Arc<crate::side_chat::SideSessions> {
         &self.side_sessions
     }
@@ -8058,7 +8056,7 @@ impl Engine {
     }
 
     // Commit the answer with the visit and route, so no driver sees a half-applied choice.
-    fn gate_completion(
+    pub(crate) fn gate_completion(
         state: &RunState,
         open: &yunta_domain::fold::OpenDecision,
         option: &OptionId,
@@ -9335,7 +9333,7 @@ impl Engine {
         Ok(())
     }
 
-    /// The events that record `notes`, already checked, with their text stored.
+    /// `notes` are already checked.
     fn note_events(
         &self,
         decision_id: &DecisionId,
@@ -9690,11 +9688,11 @@ impl Engine {
                     ));
                 }
                 Some(opt) if !opt.offered => {
+                    let why = (opt.withheld_reason.as_ref())
+                        .map_or_else(String::new, |why| format!(": {why}"));
                     return Err(ProtocolError::refused(
                         "option_not_offered",
-                        opt.withheld_reason
-                            .clone()
-                            .unwrap_or_else(|| "option is not offered".to_string()),
+                        format!("option `{}` cannot be chosen{why}", params.option),
                     ));
                 }
                 Some(_) => {}
@@ -9810,8 +9808,8 @@ impl Engine {
         let interruption = state.worker_interruptions.get(&params.decision_id);
         let will_stop_run = matches!(open_dec.kind, DecisionKind::Failure | DecisionKind::Cap)
             && params.option.as_str() == "stop";
-        let will_close_untrusted_entry = params.option.as_str() == "close"
-            && Self::events_have_synthetic_untrusted_entry_decision(&events, &params.decision_id);
+        let will_close_untrusted_entry =
+            Self::closes_before_running(&events, &params.decision_id, &params.option);
         if !will_stop_run && !will_close_untrusted_entry {
             // An answer is checked against the run as that answer leaves it: the runners a
             // `rebind` puts in place are the ones the run goes on with.
@@ -10188,6 +10186,17 @@ impl Engine {
             &events,
             decision_id,
         ))
+    }
+
+    /// Whether `option` ends the run before anything of it starts: `close` at the gate that
+    /// admits a work item nobody trusts.
+    pub(crate) fn closes_before_running(
+        events: &[Event],
+        decision: &DecisionId,
+        option: &OptionId,
+    ) -> bool {
+        option.as_str() == "close"
+            && Self::events_have_synthetic_untrusted_entry_decision(events, decision)
     }
 
     fn events_have_synthetic_untrusted_entry_decision(
@@ -12504,7 +12513,6 @@ impl Engine {
         }
     }
 
-    /// What the person asked of `run_id`, for a workflow that takes a request.
     pub(crate) fn request_of(&self, run_id: &RunId, events: &[Event]) -> Option<String> {
         let kept = self.requests.lock().ok();
         kept.and_then(|kept| kept.get(run_id).cloned()).or_else(|| {
@@ -12702,7 +12710,6 @@ impl Engine {
             .ok_or_else(|| ProtocolError::not_found("receipt", run_id.as_str()))
     }
 
-    /// A plan accepted in `run_id` with every check it promises, whether or not a gate shows it.
     pub fn run_plan(&self, run_id: &RunId, document: &Digest) -> Result<RunPlan, ProtocolError> {
         let events = self.events_for_run(run_id)?;
         if events.is_empty() {
@@ -17226,7 +17233,7 @@ impl Engine {
                     menu: vec![
                         DecisionOption {
                             id: OptionId::parse("retry").unwrap_or_else(|_| OptionId::example()),
-                            label: "Run step again (confirm idempotent)".to_string(),
+                            label: "Run step again, it is safe to repeat".to_string(),
                             offered: true,
                             withheld_reason: None,
                             to: None,
@@ -20544,7 +20551,10 @@ fn show_live_drift(view: &mut DecisionView, state: &RunState, drift: LiveDrift) 
                     drift.refusal.as_ref().map(|refusal| refusal.fix.clone());
             }
             "retry" if offered => {
-                entry.label = Some(yunta_domain::drift::RETRY_AS_IT_WAS_LABEL.to_string());
+                entry.label = Some(option_name(
+                    view.kind,
+                    yunta_domain::drift::RETRY_AS_IT_WAS_LABEL,
+                ));
             }
             _ => {}
         }
@@ -20573,7 +20583,7 @@ fn show_offered_grant(view: &mut DecisionView, offered: Result<GrantProposal, Pr
     {
         match &offered {
             Ok(proposal) => {
-                entry.label = Some(proposal.label());
+                entry.label = Some(option_name(view.kind, &proposal.label()));
                 entry.grant = Some(GrantProposalView::from(proposal));
             }
             Err(refusal) => {

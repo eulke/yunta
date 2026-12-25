@@ -1,15 +1,15 @@
 //! A run told from top to bottom, for `run.thread`: every row, line and count of it, worded once
 //! so no screen composes a sentence of its own.
 //!
-//! [`Told::from`] reads the log once and says everything that is the same for whoever reads.
-//! [`Told::to`] is the light part of each read: it says `you` where the reader is the one who
+//! `Told::from` reads the log once and says everything that is the same for whoever reads.
+//! `Told::to` is the light part of each read: it says `you` where the reader is the one who
 //! acted, and adds where the run is, whether it needs them and who takes their words. Everything
-//! that is not in the log of the run comes through [`Sources`], so the same events always tell
+//! that is not in the log of the run comes through `Sources`, so the same events always tell
 //! the same thread and a test tells one with no daemon behind it.
 //!
 //! A row belongs to what it is about and never to its position: a visit of a step, a round of a
 //! plan, a decision, an event. That gives it an id that holds while the run moves. Where it goes
-//! is its [`Place`], the sequence of the event that puts it there, so a row that moves changes
+//! is its `Place`, the sequence of the event that puts it there, so a row that moves changes
 //! its place and keeps its id.
 //!
 //! The sentences are in `words`; what each kind of row knows of itself is in `step`, `plan` and
@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::de::DeserializeOwned;
 use yunta_domain::check::CheckedWorkflow;
 use yunta_domain::document::{
-    DocumentKind, Part, QuestionsDocument, RecommendationDocument, SpecDocument,
+    DocumentKind, Part, QuestionsDocument, RecommendationDocument, SpecDocument, TasksDocument,
 };
 use yunta_domain::event::{
     included_change, Actor, CallInputDocument, CriterionJudgment, CriterionVerdict, DecisionKind,
@@ -30,7 +30,7 @@ use yunta_domain::fold::{fold, RunState};
 use yunta_domain::grant::{at_cap, granted};
 use yunta_domain::id::{DecisionId, Digest, NodePath, RunId, SessionId, TaskId, Timestamp};
 use yunta_domain::outline::{
-    self, gate_question, step_name, stops, PlansWritten, Progress, PullRequestNews, Reader,
+    self, beside, gate_question, step_name, stops, PlansWritten, Progress, PullRequestNews, Reader,
     RouteStopKind, RouteStopMark,
 };
 use yunta_domain::scheduler::{
@@ -53,34 +53,42 @@ mod decision;
 mod plan;
 mod service;
 mod step;
-mod words;
+pub(crate) mod words;
 
 use decision::{About, Answer, Asked};
 use plan::{Building, Stage, TaskWork, Written};
 pub(crate) use service::KeptThreads;
 pub use service::RunReader;
-use step::{End, Share, Work};
+use step::{Agent, End, Share, Work};
 use words::{capitalized, Reads};
 
-/// Where a row goes: the event that puts it there, then its order among the rows of that event.
-type Place = (u64, u32);
+/// Where a row goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Place {
+    /// The event that puts it there.
+    seq: u64,
+    /// Among the rows of that event.
+    order: u32,
+}
 
-/// What a thread is told from.
+impl Place {
+    const fn at(seq: u64) -> Self {
+        Self { seq, order: 0 }
+    }
+}
+
 pub(crate) struct Sources<'a> {
     pub(crate) events: &'a [Event],
-    /// What the person asked for. Absent for a workflow that takes no request.
+    /// Absent for a workflow that takes no request.
     pub(crate) request: Option<&'a str>,
     pub(crate) plan: &'a CheckedWorkflow,
-    /// The workflow of a call the state is in.
     pub(crate) called: &'a dyn Fn(&RunState, &NodePath) -> Option<CheckedWorkflow>,
     pub(crate) read: ReadBlob<'a>,
-    /// The last thing the agent of a session said.
     pub(crate) last_words: &'a dyn Fn(&SessionId) -> Option<String>,
-    /// The files the run changed. Absent when nobody can say it.
+    /// `None` when nobody can say it.
     pub(crate) changes: &'a dyn Fn(&RunState) -> Option<Vec<ChangedFile>>,
     /// The branch a change of the project ends in.
     pub(crate) project_base: &'a dyn Fn() -> String,
-    /// Takes out what nobody may read.
     pub(crate) redact: &'a dyn Fn(&str) -> String,
     /// Whether the readers are on another machine.
     pub(crate) remote: bool,
@@ -103,8 +111,7 @@ impl Sources<'_> {
         text.map(|text| self.clean(&text))
     }
 
-    /// The end of what a command printed. It is cleaned whole and cut after: nobody would know
-    /// the half of a secret for one.
+    /// It is cleaned whole and cut after: nobody would know the half of a secret for one.
     fn output(&self, digest: &Digest) -> Option<String> {
         let printed = String::from_utf8_lossy(&(self.read)(digest)?).into_owned();
         Some(words::tail(&self.clean(&printed)))
@@ -146,24 +153,32 @@ pub(crate) struct Told {
     plan: CheckedWorkflow,
     calls: BTreeMap<NodePath, CheckedWorkflow>,
     plans: BTreeMap<NodePath, PlansWritten>,
-    /// What the run's own checks go by, when the open failure is theirs.
     red_checks: Option<String>,
     /// Who wrote the notes the work under way answers.
     noted_by: BTreeSet<String>,
     started: Option<Timestamp>,
     opened_pull_request: bool,
-    /// The branch a change of the project ends in, for a run another one can follow.
+    /// Only for a run another one can follow.
     project_base: Option<String>,
     rows: Vec<Row>,
     /// How many decisions each person answered.
     answered: BTreeMap<String, u32>,
-    /// What the box says for each open decision.
-    asks: BTreeMap<DecisionId, (String, &'static str)>,
-    /// Whom each session at work is.
-    at_work: BTreeMap<SessionId, (String, String)>,
+    open: BTreeMap<DecisionId, AnswerBox>,
+    at_work: BTreeMap<SessionId, AtWork>,
 }
 
-/// Who reads the thread, by what they may do in the run.
+/// What the box says while its words answer a decision.
+struct AnswerBox {
+    label: String,
+    prompt: &'static str,
+}
+
+struct AtWork {
+    /// Whom a person writes to: `overflow · builder`.
+    addressee: String,
+    runner: String,
+}
+
 pub(crate) struct ReaderNow<'a> {
     /// The names their acts carry in the log.
     pub(crate) names: &'a BTreeSet<String>,
@@ -171,21 +186,18 @@ pub(crate) struct ReaderNow<'a> {
     pub(crate) answers: &'a BTreeSet<DecisionId>,
     /// The sessions that take their words now.
     pub(crate) messages: &'a BTreeSet<SessionId>,
-    /// Whether they may write to an agent of the run once it is there.
-    pub(crate) writes: bool,
-    /// Whether they may start a run.
-    pub(crate) starts: bool,
+    /// To an agent of the run, once it is there.
+    pub(crate) may_message: bool,
+    /// A run like this one.
+    pub(crate) may_start: bool,
 }
 
 /// What is known of a run besides its log, which can change while the log does not.
 #[derive(Default)]
 pub(crate) struct Around {
     pub(crate) pull_request: Option<PullRequestView>,
-    /// The forge did not answer the last time, so the pull request may have moved on.
-    pub(crate) forge_is_silent: bool,
-    /// The runs that follow it.
-    pub(crate) followed_by: Vec<RunId>,
-    /// The run it follows is no longer there.
+    /// The runs that follow it, with when each was started.
+    pub(crate) followed_by: Vec<(RunId, Timestamp)>,
     pub(crate) followed_is_gone: bool,
     pub(crate) next: NextStart,
 }
@@ -254,7 +266,7 @@ impl Told {
         let news = around.pull_request.as_ref().map(|known| PullRequestNews {
             number: known.number,
             state: &known.state,
-            stale: around.forge_is_silent,
+            stale: known.stale,
         });
         let moment = progress.moment(&whom);
         let thread = RunThread {
@@ -274,32 +286,33 @@ impl Told {
             let mut names = reader.names.iter();
             names.find_map(|name| row.to.get(name)).cloned()
         };
-        self.rows
-            .iter()
-            .map(|row| {
-                let mut body = mine(row).unwrap_or_else(|| row.entry.body.clone());
-                match &mut body {
-                    ThreadEntryBody::Request { follows, .. } if around.followed_is_gone => {
-                        *follows = None;
-                    }
-                    ThreadEntryBody::Outcome {
-                        decisions_by_reader,
-                        pull_request,
-                        followed_by,
-                        ..
-                    } => {
-                        *decisions_by_reader = reader.names.iter().map(answered).sum();
-                        pull_request.clone_from(&around.pull_request);
-                        followed_by.clone_from(&around.followed_by);
-                    }
-                    _ => {}
+        let of_the_run = self.rows.iter().map(|row| {
+            let mut body = mine(row).unwrap_or_else(|| row.entry.body.clone());
+            match &mut body {
+                ThreadEntryBody::Request { follows, .. } if around.followed_is_gone => {
+                    *follows = None;
                 }
-                ThreadEntry {
-                    body,
-                    ..row.entry.clone()
+                ThreadEntryBody::Outcome {
+                    decisions_by_reader,
+                    pull_request,
+                    ..
+                } => {
+                    *decisions_by_reader = reader.names.iter().map(answered).sum();
+                    pull_request.clone_from(&around.pull_request);
                 }
-            })
-            .collect()
+                _ => {}
+            }
+            ThreadEntry {
+                body,
+                ..row.entry.clone()
+            }
+        });
+        let after = around.followed_by.iter().map(|(run, at)| ThreadEntry {
+            id: format!("followed_by:{run}"),
+            at: *at,
+            body: ThreadEntryBody::FollowedBy { run: run.clone() },
+        });
+        of_the_run.chain(after).collect()
     }
 
     /// Who takes the reader's words now: the open decisions they can answer, then the agents at
@@ -308,7 +321,7 @@ impl Told {
         match self.state.status {
             RunStatus::Closed => Vec::new(),
             RunStatus::Stopped | RunStatus::Finished => reader
-                .starts
+                .may_start
                 .then(|| next_run(&self.state, around))
                 .into_iter()
                 .collect(),
@@ -319,13 +332,13 @@ impl Told {
                     .into_iter()
                     .filter(|open| reader.answers.contains(&open.decision))
                     .filter_map(|open| {
-                        let (label, prompt) = self.asks.get(&open.decision)?;
+                        let answers = self.open.get(&open.decision)?;
                         Some(Addressee {
                             to: AddresseeKind::Decision {
                                 decision: open.decision.clone(),
                             },
-                            label: label.clone(),
-                            prompt: (*prompt).to_owned(),
+                            label: answers.label.clone(),
+                            prompt: answers.prompt.to_owned(),
                             note: None,
                         })
                     });
@@ -333,16 +346,16 @@ impl Told {
                     .at_work
                     .iter()
                     .filter(|(session, _)| reader.messages.contains(*session))
-                    .map(|(session, (label, runner))| Addressee {
+                    .map(|(session, agent)| Addressee {
                         to: AddresseeKind::Session {
                             session: session.clone(),
                         },
-                        label: format!("To {label}"),
-                        prompt: format!("Message {runner}…"),
+                        label: format!("To {}", agent.addressee),
+                        prompt: format!("Message {}…", agent.runner),
                         note: None,
                     });
                 let mut takes: Vec<Addressee> = decisions.chain(sessions).collect();
-                if takes.is_empty() && reader.writes && self.state.open_decisions.is_empty() {
+                if takes.is_empty() && reader.may_message && self.state.open_decisions.is_empty() {
                     takes.extend(self.next_agent());
                 }
                 takes
@@ -382,7 +395,6 @@ impl Told {
     }
 }
 
-/// The box for another run over this one, and what that one starts from.
 fn next_run(state: &RunState, around: &Around) -> Addressee {
     let (includes, note) = match &around.next {
         NextStart::Fresh => (None, "From a fresh base".to_owned()),
@@ -423,6 +435,20 @@ struct Asking {
     asked: String,
 }
 
+/// Where a building is.
+#[derive(Clone, Copy)]
+struct BuildingAt {
+    /// Among the plans of the run.
+    plan: usize,
+    /// Among the buildings of that plan.
+    building: usize,
+}
+
+struct FailedTry {
+    failure: Failure,
+    attempt: u32,
+}
+
 /// Reads the log event by event and keeps what each row needs to say.
 struct Teller<'a> {
     from: &'a Sources<'a>,
@@ -431,7 +457,6 @@ struct Teller<'a> {
     includes: Option<String>,
     state: RunState,
     calls: BTreeMap<NodePath, CheckedWorkflow>,
-    /// The documents each call was given.
     given: BTreeMap<NodePath, BTreeMap<String, CallInputDocument>>,
     started: Option<(Timestamp, Actor)>,
     works: Vec<Work>,
@@ -439,14 +464,12 @@ struct Teller<'a> {
     current: BTreeMap<NodePath, Vec<usize>>,
     of_session: BTreeMap<SessionId, usize>,
     plans: Vec<Written>,
-    /// The plan each step is building, and which of its buildings that is.
-    building: BTreeMap<NodePath, (usize, usize)>,
+    building: BTreeMap<NodePath, BuildingAt>,
     asked: Vec<Asked>,
     judged: Vec<Judged>,
     findings: Findings,
-    /// Why the last visit of each step failed, and which try it was.
-    failed: BTreeMap<NodePath, (Failure, u32)>,
-    /// The document of the last questions each session asked.
+    /// The last visit of each step that failed and did not do its work since.
+    failed: BTreeMap<NodePath, FailedTry>,
     questions: BTreeMap<SessionId, Digest>,
     /// What each decision is about, said by the event before the one that opens it.
     asking: BTreeMap<DecisionId, Asking>,
@@ -542,12 +565,12 @@ impl<'a> Teller<'a> {
                 runner_name,
                 ..
             } => {
-                let by = (
-                    runner_name
+                let by = Agent {
+                    runner: runner_name
                         .as_ref()
                         .map_or_else(|| provider.to_string(), ToString::to_string),
-                    requested_model.as_ref().unwrap_or(model).clone(),
-                );
+                    model: requested_model.as_ref().unwrap_or(model).clone(),
+                };
                 let share = match (task, review_role) {
                     (Some(task), _) => Share::Task(task.clone()),
                     (None, Some(role)) => Share::Reviewer(role.clone()),
@@ -606,11 +629,9 @@ impl<'a> Teller<'a> {
                 spec_digest,
                 ..
             } => {
-                if let (Some((plan, _)), Some(digest)) =
-                    (self.building.get(node).copied(), spec_digest)
-                {
+                if let (Some(at), Some(digest)) = (self.building.get(node).copied(), spec_digest) {
                     let proofs = self.from.document(digest);
-                    if let (Some(plan), Some(proofs)) = (self.plans.get_mut(plan), proofs) {
+                    if let (Some(plan), Some(proofs)) = (self.plans.get_mut(at.plan), proofs) {
                         plan.proofs = Some(proofs);
                     }
                 }
@@ -626,7 +647,16 @@ impl<'a> Teller<'a> {
                 if let Some(work) = row.and_then(|row| self.works.get_mut(row)) {
                     work.answered.push(note.author.clone());
                     if *followed {
-                        work.followed.push((note.author.clone(), note.part.clone()));
+                        let note = (note.author.clone(), note.part.clone());
+                        // Its agent hands in the plan that follows a note before it answers the
+                        // note, or after.
+                        let written = |plan: &&mut Written| {
+                            plan.node == work.node && plan.visit == work.visit
+                        };
+                        if let Some(plan) = self.plans.iter_mut().rfind(written) {
+                            plan.notes.push(note.clone());
+                        }
+                        work.followed.push(note);
                     }
                 }
             }
@@ -687,7 +717,7 @@ impl<'a> Teller<'a> {
                 let judged = self.judged.iter();
                 let before = judged.filter(|judged| judged.point == *delivery_point);
                 self.judged.push(Judged {
-                    place: (seq, 0),
+                    place: Place::at(seq),
                     at,
                     attempt: u32::try_from(before.count()).unwrap_or(u32::MAX) + 1,
                     point: delivery_point.clone(),
@@ -759,11 +789,11 @@ impl<'a> Teller<'a> {
 
     fn work(&self, node: &NodePath, visit: u32, does: StepDoes, share: Share) -> Work {
         Work {
-            place: (0, 0),
+            place: Place::at(0),
             at: Timestamp::from_millis(0),
             node: node.clone(),
             visit,
-            attempt: self.failed.get(node).map_or(1, |(_, tried)| tried + 1),
+            attempt: self.next_attempt(node),
             does,
             share,
             by: None,
@@ -778,6 +808,11 @@ impl<'a> Teller<'a> {
             closed: None,
             tries_again: false,
         }
+    }
+
+    /// Which try of the step comes next, since it last did its work.
+    fn next_attempt(&self, node: &NodePath) -> u32 {
+        self.failed.get(node).map_or(1, |last| last.attempt + 1)
     }
 
     fn add(&mut self, work: Work) -> usize {
@@ -813,7 +848,7 @@ impl<'a> Teller<'a> {
         };
         for (order, (does, share)) in (0..).zip(shares) {
             let work = Work {
-                place: (seq, order),
+                place: Place { seq, order },
                 at,
                 ..self.work(node, visit, does, share)
             };
@@ -825,7 +860,7 @@ impl<'a> Teller<'a> {
     /// what it wrote in an earlier visit, once it has.
     fn plan_to_build(&self, node: &NodePath, source: &TaskPlanSource) -> Option<usize> {
         let TaskPlanSource::Ref(source) = source else {
-            return self.building.get(node).map(|(plan, _)| *plan);
+            return self.building.get(node).map(|at| at.plan);
         };
         let source = source.trim().trim_end_matches('?');
         if let Some(input) = source.strip_prefix("inputs.") {
@@ -848,7 +883,6 @@ impl<'a> Teller<'a> {
             .rposition(|plan| plan.node == *writer || plan.node.strip_prefix(writer).is_some())
     }
 
-    /// A step starts to build a plan, or goes on with the one it could not finish.
     fn builds(&mut self, plan: usize, node: &NodePath, visit: u32, seq: u64, at: Timestamp) {
         let Some(written) = self.plans.get_mut(plan) else {
             return;
@@ -863,7 +897,7 @@ impl<'a> Teller<'a> {
                 written.buildings.push(Building {
                     node: node.clone(),
                     visit,
-                    place: (seq, 0),
+                    place: Place::at(seq),
                     at,
                     tasks: BTreeMap::new(),
                     built: false,
@@ -872,7 +906,7 @@ impl<'a> Teller<'a> {
             }
         };
         if let Some(building) = written.buildings.get_mut(nth) {
-            building.place = (seq, 0);
+            building.place = Place::at(seq);
             building.at = at;
             building.visit = visit;
             for work in building.tasks.values_mut() {
@@ -881,12 +915,16 @@ impl<'a> Teller<'a> {
                 }
             }
         }
-        self.building.insert(node.clone(), (plan, nth));
+        let at = BuildingAt {
+            plan,
+            building: nth,
+        };
+        self.building.insert(node.clone(), at);
     }
 
     fn building_of(&mut self, node: &NodePath) -> Option<&mut Building> {
-        let (plan, nth) = self.building.get(node)?;
-        self.plans.get_mut(*plan)?.buildings.get_mut(*nth)
+        let at = self.building.get(node)?;
+        self.plans.get_mut(at.plan)?.buildings.get_mut(at.building)
     }
 
     fn task_work(&mut self, node: &NodePath, task: &TaskId) -> Option<&mut TaskWork> {
@@ -899,17 +937,17 @@ impl<'a> Teller<'a> {
         let share = Share::Task(task.clone());
         let known = self.row_of(node, &share);
         known.unwrap_or_else(|| {
-            let building = self.building_of(node).map(|b| (b.place.0, b.visit));
+            let building = self.building_of(node).map(|b| (b.place.seq, b.visit));
             let (seq, visit) = building.unwrap_or((seq, 1));
             // Agents that start at once are in the order of their plan, whoever was first.
-            let of_plan = self.building.get(node).and_then(|(plan, _)| {
-                let plan = &self.plans.get(*plan)?.document;
+            let of_plan = self.building.get(node).and_then(|at| {
+                let plan = &self.plans.get(at.plan)?.document;
                 plan.tasks.iter().position(|item| item.id == *task)
             });
             let nth = of_plan.unwrap_or_else(|| self.current.get(node).map_or(0, Vec::len));
             let order = u32::try_from(nth).unwrap_or(u32::MAX).saturating_add(1);
             let work = Work {
-                place: (seq, order),
+                place: Place { seq, order },
                 at,
                 ..self.work(node, visit, StepDoes::Agent, share)
             };
@@ -961,7 +999,7 @@ impl<'a> Teller<'a> {
         share: Share,
         node: &NodePath,
         visit: u32,
-        by: (String, String),
+        by: Agent,
         seq: u64,
         at: Timestamp,
     ) {
@@ -970,7 +1008,7 @@ impl<'a> Teller<'a> {
             // A step that plans for itself has no row until the agent that plans is there.
             Share::Whole | Share::Reviewer(_) => self.row_of(node, &share).unwrap_or_else(|| {
                 let work = Work {
-                    place: (seq, 0),
+                    place: Place::at(seq),
                     at,
                     ..self.work(node, visit, StepDoes::Agent, share.clone())
                 };
@@ -989,7 +1027,7 @@ impl<'a> Teller<'a> {
                 if !work.sessions.contains(session) {
                     work.sessions.push(session.clone());
                 }
-                work.by = Some(format!("{} · {}", by.0, by.1));
+                work.by = Some(by);
             }
         }
     }
@@ -1041,7 +1079,7 @@ impl<'a> Teller<'a> {
         row: Option<usize>,
         at: Timestamp,
     ) {
-        let Some(document) = self.from.document(digest) else {
+        let Some(document) = self.from.document::<TasksDocument>(digest) else {
             return;
         };
         let of_step = |plan: &Written| plan.node == *node;
@@ -1062,14 +1100,16 @@ impl<'a> Teller<'a> {
         let round = earlier.as_ref().map_or(1, |earlier| earlier.round + 1);
         let changed = earlier.map(|earlier| {
             earlier.replaced_by = Some(round);
-            plan::changed(&document, &earlier.document)
+            document.changed_tasks(&earlier.document)
         });
         let notes = row
             .and_then(|row| self.works.get(row))
             .map_or_else(Vec::new, |work| work.followed.clone());
+        let seq = self.state.last_seq;
         let written = Written {
             node: node.clone(),
             visit,
+            seq,
             round,
             digest: digest.clone(),
             document,
@@ -1088,7 +1128,6 @@ impl<'a> Teller<'a> {
             .node(node)
             .is_some_and(|node| matches!(node.kind, NodeKind::Tasks(_)));
         if builds_it {
-            let seq = self.state.last_seq;
             self.building.remove(node);
             self.builds(until, node, visit, seq, at);
             self.author_builds(node, row);
@@ -1098,13 +1137,14 @@ impl<'a> Teller<'a> {
     /// The agent that planned for itself goes on to build every task, in the same session.
     fn author_builds(&mut self, node: &NodePath, row: Option<usize>) {
         let author = row.and_then(|row| self.works.get(row));
-        let Some((by, sessions)) = author.map(|work| (work.by(), work.sessions.clone())) else {
+        let Some((by, sessions)) = author.map(|work| (work.by.clone(), work.sessions.clone()))
+        else {
             return;
         };
-        let Some((plan, _)) = self.building.get(node) else {
+        let Some(at) = self.building.get(node) else {
             return;
         };
-        let tasks = self.plans.get(*plan).map(|plan| &plan.document.tasks);
+        let tasks = self.plans.get(at.plan).map(|plan| &plan.document.tasks);
         let tasks: Vec<TaskId> = tasks
             .into_iter()
             .flatten()
@@ -1133,7 +1173,6 @@ impl<'a> Teller<'a> {
             .collect()
     }
 
-    /// What a check proves, for one a plan or a step declares, or what the project calls it.
     fn check_says(&self, name: &str, promised: &BTreeMap<String, (TaskId, String)>) -> String {
         if let Some((_, proves)) = promised.get(name) {
             return proves.clone();
@@ -1201,8 +1240,11 @@ impl<'a> Teller<'a> {
                 }
             }
         }
-        let tried = self.failed.get(node).map_or(1, |(_, tried)| tried + 1);
-        self.failed.insert(node.clone(), (failure.clone(), tried));
+        let failed = FailedTry {
+            failure: failure.clone(),
+            attempt: self.next_attempt(node),
+        };
+        self.failed.insert(node.clone(), failed);
         for row in self.current.get(node).into_iter().flatten() {
             let Some(work) = self.works.get_mut(*row) else {
                 continue;
@@ -1247,15 +1289,28 @@ impl<'a> Teller<'a> {
                 } = &about
                 {
                     if let Some(plan) = self.plans.get_mut(*plan) {
-                        plan.shown = Some(((seq, 0), event.at, decision.clone()));
+                        plan.shown = Some((Place::at(seq), event.at, decision.clone()));
                     }
                 }
                 about
             }
-            DecisionKind::Reopen => About::Asks {
-                question: gate_question(self.gate_node(node), node),
-                detail: "The answer it had is asked again.".to_owned(),
-            },
+            DecisionKind::Reopen => {
+                let question = gate_question(self.gate_node(node), node);
+                let mut labels = menu.iter().map(|option| option.label.as_str());
+                let detail = match labels.find_map(|label| words::said_after(*decision_kind, label))
+                {
+                    // An agent asks for it, and its label says why.
+                    Some(why) => {
+                        let asked = "Asked to change an answer".to_owned();
+                        self.asks_for(parked_session.as_ref(), asked);
+                        let who = words::capitalized(asker.as_deref().unwrap_or("An agent"));
+                        let why = words::sentence(why);
+                        format!("{who} asks to change the answer it had. {why}")
+                    }
+                    None => "The answer it had is asked again.".to_owned(),
+                };
+                About::Asks { question, detail }
+            }
             DecisionKind::Questions => {
                 let asked: Option<QuestionsDocument> = parked_session
                     .as_ref()
@@ -1280,11 +1335,8 @@ impl<'a> Teller<'a> {
             }
             DecisionKind::JudgeChange => {
                 let who = asker.as_deref().unwrap_or(&step);
-                let files = menu.iter().find_map(|option| {
-                    option
-                        .label
-                        .strip_prefix(crate::tools::session_handler::JUDGE_CHANGE_APPROVE_PREFIX)
-                });
+                let mut labels = menu.iter().map(|option| option.label.as_str());
+                let files = labels.find_map(|label| words::said_after(*decision_kind, label));
                 self.asks_for(
                     parked_session.as_ref(),
                     "Asked to change what judges its work".to_owned(),
@@ -1297,8 +1349,8 @@ impl<'a> Teller<'a> {
             }
             DecisionKind::Cap => About::Asks {
                 question: format!("{step} reached a limit. How should the run go on?"),
-                detail: match self.failed.get(node) {
-                    Some((Failure::Cap { cap, used, allowed }, _)) => {
+                detail: match self.failed.get(node).map(|last| &last.failure) {
+                    Some(Failure::Cap { cap, used, allowed }) => {
                         words::sentence(&at_cap(*cap, *used, *allowed))
                     }
                     _ => String::new(),
@@ -1312,13 +1364,13 @@ impl<'a> Teller<'a> {
                     .filter(|judged| of_its_visit.is_none() && judged.point == node.as_str());
                 About::Failure {
                     what: checks.map_or(step, |judged| words::checks_label(&judged.results)),
-                    cause: of_its_visit.map(|(failure, _)| failure.clone()),
-                    attempt: of_its_visit.map_or(1, |(_, tried)| *tried),
+                    cause: of_its_visit.map(|last| last.failure.clone()),
+                    attempt: of_its_visit.map_or(1, |last| last.attempt),
                 }
             }
         };
         self.asked.push(Asked {
-            place: (seq, 2),
+            place: Place { seq, order: 2 },
             at: event.at,
             decision: decision.clone(),
             kind: *decision_kind,
@@ -1375,7 +1427,7 @@ impl<'a> Teller<'a> {
             of_this.map(|(_, said)| said)
         });
         let by = advice
-            .and_then(|work| work.by.as_ref().map(|(runner, _)| runner.clone()))
+            .and_then(|work| work.by.as_ref().map(|by| by.runner.clone()))
             .or_else(|| adviser.as_ref().map(step_name));
         (
             About::Gate {
@@ -1385,6 +1437,7 @@ impl<'a> Teller<'a> {
                 recommended,
                 findings: findings.into_iter().flatten().collect(),
                 includes: self.includes.clone().filter(|_| changes),
+                external: gate.is_some_and(|gate| gate.external.is_some()),
             },
             by,
         )
@@ -1435,7 +1488,7 @@ impl<'a> Teller<'a> {
                 }
                 _ => None,
             })
-            .last()
+            .next_back()
     }
 
     fn decision_answered(
@@ -1475,7 +1528,7 @@ impl<'a> Teller<'a> {
         }
     }
 
-    /// What a person wrote on the parts of a decision, without what they wrote of the whole.
+    /// Without what a person wrote of the whole decision.
     fn notes_on(&self, asked: &Asked) -> Vec<ThreadNote> {
         let plan = match &asked.about {
             About::Gate {
@@ -1512,7 +1565,7 @@ impl<'a> Teller<'a> {
             .and_then(|row| self.works.get(*row))
             .map_or_else(|| "the agent".to_owned(), Work::addressee);
         let text = self.from.clean(&self.from.text(text).unwrap_or_default());
-        let place = ((seq, 0), format!("message:{seq}"), at);
+        let place = (Place::at(seq), format!("message:{seq}"), at);
         let person = [actor.id.as_str()];
         self.rows.push(if text.trim().is_empty() {
             Row::new(place, person, |reads| ThreadEntryBody::Fact {
@@ -1551,8 +1604,7 @@ impl<'a> Teller<'a> {
                 ),
                 StopReason::ProviderLimit { .. } => (
                     false,
-                    "The provider's limit was reached. The run goes on by itself when it lifts"
-                        .to_owned(),
+                    "The provider's limit was reached".to_owned(),
                     FactTone::Neutral,
                 ),
                 StopReason::EngineFault { .. } => (
@@ -1620,7 +1672,7 @@ impl<'a> Teller<'a> {
         let seq = event.seq.get();
         let text = self.from.clean(&text);
         self.rows.push(Row::new(
-            ((seq, 0), format!("fact:{seq}"), event.at),
+            (Place::at(seq), format!("fact:{seq}"), event.at),
             theirs.then_some(actor.id.as_str()),
             |reads| ThreadEntryBody::Fact {
                 text: if theirs {
@@ -1670,10 +1722,10 @@ impl<'a> Teller<'a> {
             branch: self.state.bound_branch.clone(),
             pull_request: None,
             receipt: self.state.receipt.clone(),
-            followed_by: Vec::new(),
         };
+        let place = Place { seq, order: 3 };
         self.rows
-            .push(Row::new(((seq, 3), "outcome".to_owned(), at), [], |_| {
+            .push(Row::new((place, "outcome".to_owned(), at), [], |_| {
                 body.clone()
             }));
     }
@@ -1780,7 +1832,10 @@ impl<'a> Teller<'a> {
                 .last()
                 .map_or(Timestamp::from_millis(0), |last| last.at);
             let id = format!("checks:{point}:{attempt}");
-            let place = (self.state.last_seq, 1);
+            let place = Place {
+                seq: self.state.last_seq,
+                order: 1,
+            };
             Row::new((place, id, at), [], |_| body.clone())
         }));
         rows
@@ -1793,8 +1848,8 @@ impl<'a> Teller<'a> {
                 && self.state.open_decisions.contains_key(&asked.decision)
         });
         let ended = self.state.status.is_final();
-        let (place, at, decision) = match open {
-            Some(asked) if !ended => ((asked.place.0, 1), asked.at, Some(asked.decision.clone())),
+        let (seq, at, decision) = match open {
+            Some(asked) if !ended => (asked.place.seq, asked.at, Some(asked.decision.clone())),
             _ if ended => {
                 let last = self.from.events.iter().rfind(|event| {
                     matches!(
@@ -1802,7 +1857,7 @@ impl<'a> Teller<'a> {
                         EventBody::RunFinished { .. } | EventBody::RunClosed
                     )
                 })?;
-                ((last.seq.get(), 1), last.at, None)
+                (last.seq.get(), last.at, None)
             }
             _ => return None,
         };
@@ -1813,6 +1868,7 @@ impl<'a> Teller<'a> {
             head: self.state.head_commit.clone(),
             files,
         };
+        let place = Place { seq, order: 1 };
         Some(Row::new((place, "changes".to_owned(), at), [], |_| {
             body.clone()
         }))
@@ -1827,7 +1883,7 @@ impl<'a> Teller<'a> {
             },
             |request| self.from.clean(request),
         );
-        let place = ((0, 0), "request".to_owned(), *at);
+        let place = (Place::at(0), "request".to_owned(), *at);
         Some(Row::new(place, [actor.id.as_str()], |reads| {
             ThreadEntryBody::Request {
                 text: text.clone(),
@@ -1843,6 +1899,7 @@ impl<'a> Teller<'a> {
             .iter()
             .map(|finding| FindingView {
                 summary: self.from.clean(&finding.summary),
+                detail: self.from.clean_some(finding.detail.clone()),
                 answer: self.from.clean_some(finding.answer.clone()),
                 ..finding.clone()
             })
@@ -1908,13 +1965,16 @@ impl<'a> Teller<'a> {
                 } => Some(what.clone()),
                 _ => None,
             });
-        let asks = self
+        let open = self
             .asked
             .iter()
             .filter(open)
             .map(|asked| {
-                let label = format!("Answer {}", asked.whom());
-                (asked.decision.clone(), (label, asked.prompt()))
+                let answers = AnswerBox {
+                    label: format!("Answer {}", asked.whom()),
+                    prompt: asked.prompt(),
+                };
+                (asked.decision.clone(), answers)
             })
             .collect();
         let at_work = self
@@ -1924,14 +1984,18 @@ impl<'a> Teller<'a> {
             .filter(|session| !self.state.parked_sessions.contains_key(*session))
             .filter_map(|session| {
                 let work = self.works.get(*self.of_session.get(session)?)?;
-                let runner = work.by.as_ref().map_or("the agent", |(runner, _)| runner);
-                Some((session.clone(), (work.addressee(), runner.to_owned())))
+                let runner = work.by.as_ref().map_or("the agent", |by| &by.runner);
+                let agent = AtWork {
+                    addressee: work.addressee(),
+                    runner: runner.to_owned(),
+                };
+                Some((session.clone(), agent))
             })
             .collect();
         let plans = self
             .plans
             .iter()
-            .map(|plan| (plan.node.clone(), plan.written(&self.state)))
+            .flat_map(|plan| plan.written(&self.state))
             .collect();
         Told {
             plan: self.from.plan.clone(),
@@ -1945,15 +2009,9 @@ impl<'a> Teller<'a> {
             opened_pull_request: self.opened_pull_request,
             rows,
             answered: self.answered,
-            asks,
+            open,
             at_work,
             state: self.state,
         }
     }
-}
-
-/// The step named in the same workflow as `node`.
-fn beside(node: &NodePath, step: &yunta_domain::id::NodeId) -> NodePath {
-    node.parent()
-        .map_or_else(|| NodePath::from_node(step), |call| call.join(step))
 }

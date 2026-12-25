@@ -40,7 +40,6 @@ const ROW_BYTES: usize = 8 * 1024;
 /// Messages a page holds when the caller names no limit: more than any screen shows at once.
 const DEFAULT_PAGE: usize = 200;
 
-/// What a row holds besides what the store orders and finds it by.
 #[derive(Serialize, Deserialize)]
 struct Body {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,7 +65,6 @@ pub(crate) struct VoiceKeeper {
     waiting: BTreeMap<u64, VoiceMessage>,
 }
 
-/// The prose under way.
 struct Prose {
     first_seq: u64,
     /// The last frame joined, with the words of the row and the time of its first one.
@@ -136,7 +134,7 @@ impl VoiceKeeper {
         }
     }
 
-    /// Joins `frame` to the prose under way. Returns whether that filled its row.
+    /// Returns whether `frame` filled the row.
     fn hear_prose(&mut self, frame: VoiceMessage) -> bool {
         let at = frame.at;
         match &mut self.prose {
@@ -189,7 +187,6 @@ impl VoiceKeeper {
         self.prose = None;
     }
 
-    /// Whether anything heard is not written.
     pub(crate) fn has_unwritten(&self) -> bool {
         !self.waiting.is_empty() || self.prose.as_ref().is_some_and(|prose| !prose.written)
     }
@@ -218,7 +215,6 @@ impl VoiceKeeper {
     }
 }
 
-/// Writes `rows`, all or none.
 pub(crate) fn keep(store: &ControlStore, rows: &[Row]) -> Result<(), StoreError> {
     let records = rows
         .iter()
@@ -478,8 +474,7 @@ mod tests {
         assert!(!keeper.has_unwritten());
     }
 
-    /// A secret can reach the engine in pieces no fragment shows, also where one row ends and
-    /// the next begins.
+    /// The pieces can also fall where one row ends and the next begins.
     #[test]
     fn a_secret_split_across_fragments_is_never_written() {
         let secret = "sk-0123456789abcdef";

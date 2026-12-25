@@ -351,7 +351,7 @@ impl GrantProposal {
         }
     }
 
-    /// The option's words: `grant this node 7m 30s more` or `grant the run 20,000 more`.
+    /// The option's words: `Grant this node 7m 30s more` or `Grant the run 20,000 more`.
     #[must_use]
     pub fn label(&self) -> String {
         let scope = if self.node.is_some() {
@@ -360,7 +360,7 @@ impl GrantProposal {
             "the run"
         };
         format!(
-            "grant {scope} {} more",
+            "Grant {scope} {} more",
             self.cap.notation().reading(self.amount)
         )
     }
@@ -373,8 +373,8 @@ pub fn cap_stop(node: &NodePath, cap: CapKind, used: u64, allowed: u64) -> Strin
     format!("{node} stopped: {}", at_cap(cap, used, allowed))
 }
 
-/// How much a step used of what it may: `30m 1s of wall time, over its cap of 30m`. The measured
-/// amount rounds up to the cap's grain, so a node over its cap reads over it.
+/// `30m 1s of wall time, over its cap of 30m`. The measured amount rounds up to the cap's grain, so
+/// a node over its cap reads over it.
 #[must_use]
 pub fn at_cap(cap: CapKind, used: u64, allowed: u64) -> String {
     let notation = cap.notation();
@@ -446,7 +446,7 @@ mod tests {
                 82_063,
                 80_000,
                 "sort stopped: 82,063 weighted tokens, over the run's cap of 80,000",
-                "grant the run 20,000 more",
+                "Grant the run 20,000 more",
                 "20000",
             ),
             (
@@ -454,7 +454,7 @@ mod tests {
                 82_063,
                 80_000,
                 "sort stopped: 82,063 weighted tokens, over its cap of 80,000",
-                "grant this node 20,000 more",
+                "Grant this node 20,000 more",
                 "20000",
             ),
             (
@@ -462,7 +462,7 @@ mod tests {
                 1_800_400,
                 1_800_000,
                 "sort stopped: 30m 1s of wall time, over its cap of 30m",
-                "grant this node 7m 30s more",
+                "Grant this node 7m 30s more",
                 "7m 30s",
             ),
             (
@@ -470,7 +470,7 @@ mod tests {
                 13,
                 12,
                 "sort stopped: 13 node visits, over its cap of 12",
-                "grant this node 3 more",
+                "Grant this node 3 more",
                 "3",
             ),
             (
@@ -478,7 +478,7 @@ mod tests {
                 2 * GIB + 1,
                 2 * GIB,
                 "sort stopped: 2049MiB of memory, over its cap of 2GiB",
-                "grant this node 512MiB more",
+                "Grant this node 512MiB more",
                 "512MiB",
             ),
             (
@@ -486,7 +486,7 @@ mod tests {
                 9,
                 8,
                 "sort stopped: 9 processes, over its cap of 8",
-                "grant this node 2 more",
+                "Grant this node 2 more",
                 "2",
             ),
             (
@@ -494,7 +494,7 @@ mod tests {
                 5 * GIB + 300 * KIB,
                 5 * GIB,
                 "sort stopped: 5121MiB on disk, over its cap of 5GiB",
-                "grant this node 1280MiB more",
+                "Grant this node 1280MiB more",
                 "1280MiB",
             ),
         ];
@@ -517,10 +517,10 @@ mod tests {
         let wall = GrantProposal::for_cap(CapKind::WallTime, 13_300, 10_000, &sort);
         assert_eq!(
             (wall.amount, wall.label()),
-            (4_000, "grant this node 4s more".into())
+            (4_000, "Grant this node 4s more".into())
         );
         let memory = GrantProposal::for_cap(CapKind::Memory, GIB + 300 * MIB + 5, GIB, &sort);
-        assert_eq!(memory.label(), "grant this node 301MiB more");
+        assert_eq!(memory.label(), "Grant this node 301MiB more");
         assert_eq!(
             GrantProposal::for_cap(CapKind::Visits, 9, 4, &sort).amount,
             5
@@ -531,7 +531,7 @@ mod tests {
         );
         assert_eq!(
             GrantProposal::for_cap(CapKind::Disk, 0, 0, &sort).label(),
-            "grant this node 1MiB more"
+            "Grant this node 1MiB more"
         );
         assert_eq!(
             GrantProposal::for_cap(CapKind::Tokens, 82_063, 80_000, &sort).node,

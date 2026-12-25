@@ -962,7 +962,9 @@ fn entry_lines(entry: &ThreadEntryBody) -> Vec<String> {
             rows.map(|(name, value)| format!("{name} {value}"))
                 .collect()
         }
-        ThreadEntryBody::Step { .. } | ThreadEntryBody::Fact { .. } => Vec::new(),
+        ThreadEntryBody::Step { .. }
+        | ThreadEntryBody::Fact { .. }
+        | ThreadEntryBody::FollowedBy { .. } => Vec::new(),
     }
 }
 

@@ -3134,8 +3134,7 @@
               {
                 "enum": [
                   "running",
-                  "done",
-                  "failed"
+                  "done"
                 ],
                 "type": "string"
               },
@@ -3158,6 +3157,16 @@
                 "const": "waiting",
                 "description": "Waits for a person now.",
                 "type": "string"
+              },
+              {
+                "const": "failed",
+                "description": "It failed, and the run tries it again or asks a person how to go on.",
+                "type": "string"
+              },
+              {
+                "const": "stopped",
+                "description": "The run stopped, or was closed, before it ended.",
+                "type": "string"
               }
             ]
           },
@@ -3173,7 +3182,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
+                "description": "The run whose change the first commit holds while no base of the project a run could start\nfrom has it, so what this one delivers holds both: `run`, or the one `run` started from\nwhen it left no change of its own. Absent when such a base has the change."
               },
               "run": {
                 "$ref": "#/$defs/RunId",
@@ -3932,6 +3941,13 @@
                   "null"
                 ]
               },
+              "detail": {
+                "description": "What its reviewer says of it beyond the summary. Only the thread of the run has it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "id": {
                 "type": "string"
               },
@@ -4515,6 +4531,10 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "stale": {
+                "description": "The forge did not answer the last time it was asked, so `state` is what it said before.",
+                "type": "boolean"
+              },
               "state": {
                 "description": "`open`, `approved`, `changes_requested`, `merged` or `closed`.",
                 "type": "string"
@@ -4606,8 +4626,7 @@
               {
                 "enum": [
                   "running",
-                  "done",
-                  "failed"
+                  "done"
                 ],
                 "type": "string"
               },
@@ -4629,6 +4648,16 @@
               {
                 "const": "waiting",
                 "description": "Waits for a person now.",
+                "type": "string"
+              },
+              {
+                "const": "failed",
+                "description": "It failed, and the run tries it again or asks a person how to go on.",
+                "type": "string"
+              },
+              {
+                "const": "stopped",
+                "description": "The run stopped, or was closed, before it ended.",
                 "type": "string"
               }
             ]
@@ -4667,7 +4696,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
+                "description": "The run whose change the first commit holds while no base of the project a run could start\nfrom has it, so what this one delivers holds both: `run`, or the one `run` started from\nwhen it left no change of its own. Absent when such a base has the change."
               },
               "run": {
                 "$ref": "#/$defs/RunId",
@@ -5649,6 +5678,13 @@
                   "null"
                 ]
               },
+              "detail": {
+                "description": "What its reviewer says of it beyond the summary. Only the thread of the run has it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "id": {
                 "type": "string"
               },
@@ -6232,6 +6268,10 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "stale": {
+                "description": "The forge did not answer the last time it was asked, so `state` is what it said before.",
+                "type": "boolean"
+              },
               "state": {
                 "description": "`open`, `approved`, `changes_requested`, `merged` or `closed`.",
                 "type": "string"
@@ -6323,8 +6363,7 @@
               {
                 "enum": [
                   "running",
-                  "done",
-                  "failed"
+                  "done"
                 ],
                 "type": "string"
               },
@@ -6346,6 +6385,16 @@
               {
                 "const": "waiting",
                 "description": "Waits for a person now.",
+                "type": "string"
+              },
+              {
+                "const": "failed",
+                "description": "It failed, and the run tries it again or asks a person how to go on.",
+                "type": "string"
+              },
+              {
+                "const": "stopped",
+                "description": "The run stopped, or was closed, before it ended.",
                 "type": "string"
               }
             ]
@@ -6384,7 +6433,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
+                "description": "The run whose change the first commit holds while no base of the project a run could start\nfrom has it, so what this one delivers holds both: `run`, or the one `run` started from\nwhen it left no change of its own. Absent when such a base has the change."
               },
               "run": {
                 "$ref": "#/$defs/RunId",
@@ -7380,6 +7429,13 @@
                   "null"
                 ]
               },
+              "detail": {
+                "description": "What its reviewer says of it beyond the summary. Only the thread of the run has it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "id": {
                 "type": "string"
               },
@@ -7963,6 +8019,10 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "stale": {
+                "description": "The forge did not answer the last time it was asked, so `state` is what it said before.",
+                "type": "boolean"
+              },
               "state": {
                 "description": "`open`, `approved`, `changes_requested`, `merged` or `closed`.",
                 "type": "string"
@@ -8054,8 +8114,7 @@
               {
                 "enum": [
                   "running",
-                  "done",
-                  "failed"
+                  "done"
                 ],
                 "type": "string"
               },
@@ -8077,6 +8136,16 @@
               {
                 "const": "waiting",
                 "description": "Waits for a person now.",
+                "type": "string"
+              },
+              {
+                "const": "failed",
+                "description": "It failed, and the run tries it again or asks a person how to go on.",
+                "type": "string"
+              },
+              {
+                "const": "stopped",
+                "description": "The run stopped, or was closed, before it ended.",
                 "type": "string"
               }
             ]
@@ -8115,7 +8184,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
+                "description": "The run whose change the first commit holds while no base of the project a run could start\nfrom has it, so what this one delivers holds both: `run`, or the one `run` started from\nwhen it left no change of its own. Absent when such a base has the change."
               },
               "run": {
                 "$ref": "#/$defs/RunId",
@@ -9148,6 +9217,13 @@
                   "null"
                 ]
               },
+              "detail": {
+                "description": "What its reviewer says of it beyond the summary. Only the thread of the run has it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "id": {
                 "type": "string"
               },
@@ -9731,6 +9807,10 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "stale": {
+                "description": "The forge did not answer the last time it was asked, so `state` is what it said before.",
+                "type": "boolean"
+              },
               "state": {
                 "description": "`open`, `approved`, `changes_requested`, `merged` or `closed`.",
                 "type": "string"
@@ -9822,8 +9902,7 @@
               {
                 "enum": [
                   "running",
-                  "done",
-                  "failed"
+                  "done"
                 ],
                 "type": "string"
               },
@@ -9845,6 +9924,16 @@
               {
                 "const": "waiting",
                 "description": "Waits for a person now.",
+                "type": "string"
+              },
+              {
+                "const": "failed",
+                "description": "It failed, and the run tries it again or asks a person how to go on.",
+                "type": "string"
+              },
+              {
+                "const": "stopped",
+                "description": "The run stopped, or was closed, before it ended.",
                 "type": "string"
               }
             ]
@@ -9883,7 +9972,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
+                "description": "The run whose change the first commit holds while no base of the project a run could start\nfrom has it, so what this one delivers holds both: `run`, or the one `run` started from\nwhen it left no change of its own. Absent when such a base has the change."
               },
               "run": {
                 "$ref": "#/$defs/RunId",
@@ -10919,6 +11008,13 @@
                   "null"
                 ]
               },
+              "detail": {
+                "description": "What its reviewer says of it beyond the summary. Only the thread of the run has it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "id": {
                 "type": "string"
               },
@@ -11502,6 +11598,10 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "stale": {
+                "description": "The forge did not answer the last time it was asked, so `state` is what it said before.",
+                "type": "boolean"
+              },
               "state": {
                 "description": "`open`, `approved`, `changes_requested`, `merged` or `closed`.",
                 "type": "string"
@@ -11593,8 +11693,7 @@
               {
                 "enum": [
                   "running",
-                  "done",
-                  "failed"
+                  "done"
                 ],
                 "type": "string"
               },
@@ -11616,6 +11715,16 @@
               {
                 "const": "waiting",
                 "description": "Waits for a person now.",
+                "type": "string"
+              },
+              {
+                "const": "failed",
+                "description": "It failed, and the run tries it again or asks a person how to go on.",
+                "type": "string"
+              },
+              {
+                "const": "stopped",
+                "description": "The run stopped, or was closed, before it ended.",
                 "type": "string"
               }
             ]
@@ -11654,7 +11763,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
+                "description": "The run whose change the first commit holds while no base of the project a run could start\nfrom has it, so what this one delivers holds both: `run`, or the one `run` started from\nwhen it left no change of its own. Absent when such a base has the change."
               },
               "run": {
                 "$ref": "#/$defs/RunId",
@@ -12666,6 +12775,13 @@
                   "null"
                 ]
               },
+              "detail": {
+                "description": "What its reviewer says of it beyond the summary. Only the thread of the run has it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "id": {
                 "type": "string"
               },
@@ -13249,6 +13365,10 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "stale": {
+                "description": "The forge did not answer the last time it was asked, so `state` is what it said before.",
+                "type": "boolean"
+              },
               "state": {
                 "description": "`open`, `approved`, `changes_requested`, `merged` or `closed`.",
                 "type": "string"
@@ -13340,8 +13460,7 @@
               {
                 "enum": [
                   "running",
-                  "done",
-                  "failed"
+                  "done"
                 ],
                 "type": "string"
               },
@@ -13363,6 +13482,16 @@
               {
                 "const": "waiting",
                 "description": "Waits for a person now.",
+                "type": "string"
+              },
+              {
+                "const": "failed",
+                "description": "It failed, and the run tries it again or asks a person how to go on.",
+                "type": "string"
+              },
+              {
+                "const": "stopped",
+                "description": "The run stopped, or was closed, before it ended.",
                 "type": "string"
               }
             ]
@@ -13401,7 +13530,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
+                "description": "The run whose change the first commit holds while no base of the project a run could start\nfrom has it, so what this one delivers holds both: `run`, or the one `run` started from\nwhen it left no change of its own. Absent when such a base has the change."
               },
               "run": {
                 "$ref": "#/$defs/RunId",
@@ -14656,6 +14785,13 @@
                   "null"
                 ]
               },
+              "detail": {
+                "description": "What its reviewer says of it beyond the summary. Only the thread of the run has it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "id": {
                 "type": "string"
               },
@@ -15239,6 +15375,10 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "stale": {
+                "description": "The forge did not answer the last time it was asked, so `state` is what it said before.",
+                "type": "boolean"
+              },
               "state": {
                 "description": "`open`, `approved`, `changes_requested`, `merged` or `closed`.",
                 "type": "string"
@@ -15330,8 +15470,7 @@
               {
                 "enum": [
                   "running",
-                  "done",
-                  "failed"
+                  "done"
                 ],
                 "type": "string"
               },
@@ -15353,6 +15492,16 @@
               {
                 "const": "waiting",
                 "description": "Waits for a person now.",
+                "type": "string"
+              },
+              {
+                "const": "failed",
+                "description": "It failed, and the run tries it again or asks a person how to go on.",
+                "type": "string"
+              },
+              {
+                "const": "stopped",
+                "description": "The run stopped, or was closed, before it ended.",
                 "type": "string"
               }
             ]
@@ -15391,7 +15540,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
+                "description": "The run whose change the first commit holds while no base of the project a run could start\nfrom has it, so what this one delivers holds both: `run`, or the one `run` started from\nwhen it left no change of its own. Absent when such a base has the change."
               },
               "run": {
                 "$ref": "#/$defs/RunId",
@@ -16390,6 +16539,13 @@
                   "null"
                 ]
               },
+              "detail": {
+                "description": "What its reviewer says of it beyond the summary. Only the thread of the run has it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "id": {
                 "type": "string"
               },
@@ -16973,6 +17129,10 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "stale": {
+                "description": "The forge did not answer the last time it was asked, so `state` is what it said before.",
+                "type": "boolean"
+              },
               "state": {
                 "description": "`open`, `approved`, `changes_requested`, `merged` or `closed`.",
                 "type": "string"
@@ -17064,8 +17224,7 @@
               {
                 "enum": [
                   "running",
-                  "done",
-                  "failed"
+                  "done"
                 ],
                 "type": "string"
               },
@@ -17087,6 +17246,16 @@
               {
                 "const": "waiting",
                 "description": "Waits for a person now.",
+                "type": "string"
+              },
+              {
+                "const": "failed",
+                "description": "It failed, and the run tries it again or asks a person how to go on.",
+                "type": "string"
+              },
+              {
+                "const": "stopped",
+                "description": "The run stopped, or was closed, before it ended.",
                 "type": "string"
               }
             ]
@@ -17125,7 +17294,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
+                "description": "The run whose change the first commit holds while no base of the project a run could start\nfrom has it, so what this one delivers holds both: `run`, or the one `run` started from\nwhen it left no change of its own. Absent when such a base has the change."
               },
               "run": {
                 "$ref": "#/$defs/RunId",
@@ -26344,6 +26513,13 @@
                   "null"
                 ]
               },
+              "detail": {
+                "description": "What its reviewer says of it beyond the summary. Only the thread of the run has it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "id": {
                 "type": "string"
               },
@@ -26483,6 +26659,10 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "stale": {
+                "description": "The forge did not answer the last time it was asked, so `state` is what it said before.",
+                "type": "boolean"
+              },
               "state": {
                 "description": "`open`, `approved`, `changes_requested`, `merged` or `closed`.",
                 "type": "string"
@@ -26512,7 +26692,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
+                "description": "The run whose change the first commit holds while no base of the project a run could start\nfrom has it, so what this one delivers holds both: `run`, or the one `run` started from\nwhen it left no change of its own. Absent when such a base has the change."
               },
               "run": {
                 "$ref": "#/$defs/RunId",
@@ -26991,12 +27171,6 @@
                       }
                     ]
                   },
-                  "followed_by": {
-                    "items": {
-                      "$ref": "#/$defs/RunId"
-                    },
-                    "type": "array"
-                  },
                   "headline": {
                     "description": "`Delivered`, `Finished without changes`, `Closed`.",
                     "type": "string"
@@ -27035,8 +27209,24 @@
                   "kind",
                   "headline",
                   "took_ms",
-                  "decisions_by_reader",
-                  "followed_by"
+                  "decisions_by_reader"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "A later run that follows this one.",
+                "properties": {
+                  "kind": {
+                    "const": "followed_by",
+                    "type": "string"
+                  },
+                  "run": {
+                    "$ref": "#/$defs/RunId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "run"
                 ],
                 "type": "object"
               }
@@ -28687,7 +28877,7 @@
                 "description": "What a `grant` option proposes. Absent on every other option."
               },
               "label": {
-                "description": "The engine's words for an option whose words say more than its name: the amount and\nscope a grant proposes, that a retry keeps the runner the run has. Absent for an option\nevery screen names by its id.",
+                "description": "What the option is called, in sentence case: as its workflow names it, or as the engine\ndoes, with the amount and scope a grant proposes. The thread says the same once it is taken.",
                 "type": [
                   "string",
                   "null"
@@ -28703,6 +28893,7 @@
               },
               "next_nodes": {
                 "default": [],
+                "description": "The steps the run goes on with, when it does not send work back: the ones the answer lets\nstart. Empty when only the delivery is left.",
                 "items": {
                   "$ref": "#/$defs/NodePath"
                 },
@@ -28717,6 +28908,7 @@
                 ]
               },
               "next_task_count": {
+                "description": "How many tasks the plan holds, when a step that builds it is next.",
                 "format": "uint",
                 "minimum": 0,
                 "type": [
@@ -28835,6 +29027,13 @@
             "description": "Reviewer finding shown in run views and plan review gates.",
             "properties": {
               "answer": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "detail": {
+                "description": "What its reviewer says of it beyond the summary. Only the thread of the run has it.",
                 "type": [
                   "string",
                   "null"
@@ -30584,7 +30783,7 @@
                 "description": "What a `grant` option proposes. Absent on every other option."
               },
               "label": {
-                "description": "The engine's words for an option whose words say more than its name: the amount and\nscope a grant proposes, that a retry keeps the runner the run has. Absent for an option\nevery screen names by its id.",
+                "description": "What the option is called, in sentence case: as its workflow names it, or as the engine\ndoes, with the amount and scope a grant proposes. The thread says the same once it is taken.",
                 "type": [
                   "string",
                   "null"
@@ -30600,6 +30799,7 @@
               },
               "next_nodes": {
                 "default": [],
+                "description": "The steps the run goes on with, when it does not send work back: the ones the answer lets\nstart. Empty when only the delivery is left.",
                 "items": {
                   "$ref": "#/$defs/NodePath"
                 },
@@ -30614,6 +30814,7 @@
                 ]
               },
               "next_task_count": {
+                "description": "How many tasks the plan holds, when a step that builds it is next.",
                 "format": "uint",
                 "minimum": 0,
                 "type": [
@@ -30732,6 +30933,13 @@
             "description": "Reviewer finding shown in run views and plan review gates.",
             "properties": {
               "answer": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "detail": {
+                "description": "What its reviewer says of it beyond the summary. Only the thread of the run has it.",
                 "type": [
                   "string",
                   "null"
@@ -32570,6 +32778,13 @@
                   "null"
                 ]
               },
+              "detail": {
+                "description": "What its reviewer says of it beyond the summary. Only the thread of the run has it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "id": {
                 "type": "string"
               },
@@ -33153,6 +33368,10 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "stale": {
+                "description": "The forge did not answer the last time it was asked, so `state` is what it said before.",
+                "type": "boolean"
+              },
               "state": {
                 "description": "`open`, `approved`, `changes_requested`, `merged` or `closed`.",
                 "type": "string"
@@ -33244,8 +33463,7 @@
               {
                 "enum": [
                   "running",
-                  "done",
-                  "failed"
+                  "done"
                 ],
                 "type": "string"
               },
@@ -33267,6 +33485,16 @@
               {
                 "const": "waiting",
                 "description": "Waits for a person now.",
+                "type": "string"
+              },
+              {
+                "const": "failed",
+                "description": "It failed, and the run tries it again or asks a person how to go on.",
+                "type": "string"
+              },
+              {
+                "const": "stopped",
+                "description": "The run stopped, or was closed, before it ended.",
                 "type": "string"
               }
             ]
@@ -33305,7 +33533,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
+                "description": "The run whose change the first commit holds while no base of the project a run could start\nfrom has it, so what this one delivers holds both: `run`, or the one `run` started from\nwhen it left no change of its own. Absent when such a base has the change."
               },
               "run": {
                 "$ref": "#/$defs/RunId",
@@ -60066,6 +60294,13 @@
                   "null"
                 ]
               },
+              "detail": {
+                "description": "What its reviewer says of it beyond the summary. Only the thread of the run has it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "id": {
                 "type": "string"
               },
@@ -60826,6 +61061,10 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "stale": {
+                "description": "The forge did not answer the last time it was asked, so `state` is what it said before.",
+                "type": "boolean"
+              },
               "state": {
                 "description": "`open`, `approved`, `changes_requested`, `merged` or `closed`.",
                 "type": "string"
@@ -60917,8 +61156,7 @@
               {
                 "enum": [
                   "running",
-                  "done",
-                  "failed"
+                  "done"
                 ],
                 "type": "string"
               },
@@ -60940,6 +61178,16 @@
               {
                 "const": "waiting",
                 "description": "Waits for a person now.",
+                "type": "string"
+              },
+              {
+                "const": "failed",
+                "description": "It failed, and the run tries it again or asks a person how to go on.",
+                "type": "string"
+              },
+              {
+                "const": "stopped",
+                "description": "The run stopped, or was closed, before it ended.",
                 "type": "string"
               }
             ]
@@ -61000,7 +61248,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The run whose change the first commit holds and the project's base does not, so what this\none delivers holds both: `run`, or the one `run` started from when it left no change of its\nown. Absent when the project's base has everything the run starts from."
+                "description": "The run whose change the first commit holds while no base of the project a run could start\nfrom has it, so what this one delivers holds both: `run`, or the one `run` started from\nwhen it left no change of its own. Absent when such a base has the change."
               },
               "run": {
                 "$ref": "#/$defs/RunId",

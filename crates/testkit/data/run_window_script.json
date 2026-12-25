@@ -237,6 +237,19 @@
         "state": { "kind": "open", "deadline": { "at": 1766570399999 } }
       }
     },
+    "one_question": {
+      "id": "decision:one-question",
+      "at": 1766570100000,
+      "body": {
+        "kind": "decision",
+        "decision": "01J0000000000000000000ASK1",
+        "decision_kind": "questions",
+        "node": "plan",
+        "question": "What is the limit?",
+        "detail": "",
+        "state": { "kind": "open" }
+      }
+    },
     "ship_gate": {
       "id": "decision:ship",
       "at": 1766570100000,
@@ -276,8 +289,7 @@
         "kind": "outcome",
         "headline": "Delivered",
         "took_ms": 1140000,
-        "decisions_by_reader": 2,
-        "followed_by": []
+        "decisions_by_reader": 2
       }
     },
     "request_after": {
@@ -506,7 +518,6 @@
         "took_ms": 3900000,
         "decisions_by_reader": 1,
         "branch": "yunta/RETRY1",
-        "followed_by": [],
         "delivery": {
           "commit": "9f3e1c7",
           "passed": false,
@@ -526,7 +537,6 @@
         "took_ms": 90061000,
         "decisions_by_reader": 0,
         "branch": "yunta/RETRY1",
-        "followed_by": [],
         "pull_request": {
           "number": 212,
           "url": "https://github.com/acme/payments-api/pull/212",
@@ -546,7 +556,8 @@
     "nobody_yet": {
       "to": { "kind": "next_agent", "node": "build" },
       "label": "To build · builder",
-      "prompt": "Message builder…"
+      "prompt": "Message builder…",
+      "note": "builder has not started yet"
     },
     "plan_gate": {
       "to": { "kind": "decision", "decision": "01J0000000000000000000P1AN" },
@@ -580,6 +591,11 @@
     },
     "questions": {
       "to": { "kind": "decision", "decision": "01J0000000000000000000ASKS" },
+      "label": "Answer plan",
+      "prompt": "Anything else it should know?"
+    },
+    "one_question": {
+      "to": { "kind": "decision", "decision": "01J0000000000000000000ASK1" },
       "label": "Answer plan",
       "prompt": "Anything else it should know?"
     },
@@ -878,7 +894,7 @@
           "option": "grant",
           "offered": true,
           "recommended": false,
-          "label": "Grant this step 7m 30s more",
+          "label": "grant this node 7m 30s more",
           "grant": { "cap": "wall_time", "amount": "7m 30s", "node": "build" }
         },
         { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
@@ -912,6 +928,26 @@
             "required": false
           }
         ]
+      }
+    },
+    "one_question": {
+      "id": "01J0000000000000000000ASK1",
+      "run": "01J00000000000000000RETRY1",
+      "kind": "questions",
+      "node": "plan",
+      "open": true,
+      "question": "What is the limit?",
+      "menu": [
+        {
+          "option": "answer",
+          "offered": true,
+          "recommended": false,
+          "label": "Send answers",
+          "to_node": "plan"
+        }
+      ],
+      "questions": {
+        "questions": [{ "id": "limit", "text": "What is the limit?", "type": "text" }]
       }
     },
     "ship": {
@@ -1182,6 +1218,27 @@
       "says": "Building the plan",
       "entries": ["request", "planned", "plan_approved", "capping", "overflowing"],
       "addressees": ["cap_agent", "overflow_agent"]
+    },
+    "checking": {
+      "run": {
+        "revision": 24,
+        "status": "running",
+        "sessions": [],
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          }
+        ]
+      },
+      "outlook": { "text": "Nothing for you right now" },
+      "says": "Running the checks",
+      "entries": ["request", "planned", "plan_approved", "checks_running"],
+      "addressees": []
     },
     "building_messaged": {
       "run": {
@@ -1469,6 +1526,27 @@
       "entries": ["request", "planning", "questions"],
       "addressees": ["questions"],
       "decisions": ["questions"]
+    },
+    "one_question": {
+      "run": {
+        "revision": 5,
+        "status": "waiting",
+        "decisions": [
+          {
+            "id": "01J0000000000000000000ASK1",
+            "kind": "questions",
+            "node": "plan",
+            "open": true,
+            "note_count": 0,
+            "can_resolve": true
+          }
+        ]
+      },
+      "outlook": { "text": "The run waits for your answer" },
+      "says": "plan asks you",
+      "entries": ["request", "planning", "one_question"],
+      "addressees": ["one_question"],
+      "decisions": ["one_question"]
     },
     "failed": {
       "run": {
@@ -2458,11 +2536,64 @@
         {
           "step": "header_shows",
           "standing": "Waiting for an approver",
-          "calm": "Waiting for an approver",
+          "calm": "",
           "menu": ["Open workflow", "Copy link", "Copy run id", "Compare in Health"]
         },
         { "step": "run_moves", "to": "closed" },
         { "step": "no_box", "words": "You can read this run." }
+      ]
+    },
+    {
+      "name": "a_box_with_no_agent_to_listen_says_so",
+      "rule": "A command runs and no agent takes words. Whoever may write is told that, and not that they only read.",
+      "at": "building",
+      "steps": [
+        { "step": "open" },
+        { "step": "run_moves", "to": "checking" },
+        { "step": "no_box", "words": "No agent is working now." },
+        { "step": "run_moves", "to": "failed" },
+        { "step": "box_shows", "to": "Answer tests" }
+      ]
+    },
+    {
+      "name": "nobody_is_told_they_only_read_while_the_end_of_a_run_arrives",
+      "rule": "The run ends before the thread that offers the next one. Until then no agent works, and whoever may start a run is not told that they only read.",
+      "at": "checking",
+      "steps": [
+        { "step": "open" },
+        { "step": "hold_reads" },
+        { "step": "run_moves", "to": "delivered" },
+        { "step": "no_box", "words": "No agent is working now." },
+        { "step": "answer_reads" },
+        { "step": "box_shows", "note": "From this run's branch" }
+      ]
+    },
+    {
+      "name": "a_reader_is_told_they_read_while_no_agent_works",
+      "rule": "That no agent works matters only to who could write to one.",
+      "at": "checking",
+      "role": "viewer",
+      "steps": [{ "step": "open" }, { "step": "no_box", "words": "You can read this run." }]
+    },
+    {
+      "name": "nobody_is_said_to_wait_before_the_thread_says_for_whom",
+      "rule": "The run arrives before the thread that says who may answer it, and the header claims nothing meanwhile.",
+      "at": "planning",
+      "steps": [
+        { "step": "open" },
+        { "step": "hold_reads" },
+        { "step": "run_moves", "to": "plan_gate" },
+        {
+          "step": "header_shows",
+          "standing": "Running",
+          "calm": "Nothing for you until the plan is ready"
+        },
+        { "step": "answer_reads" },
+        {
+          "step": "header_shows",
+          "standing": "Needs you",
+          "calm": "Nothing is written until you answer"
+        }
       ]
     },
     {
@@ -2581,7 +2712,7 @@
             { "label": "Adjust plan", "to": "plan" }
           ]
         },
-        { "step": "thread_starts_at", "entry": "decision:plan" }
+        { "step": "thread_starts_at", "entry": "plan:plan:1" }
       ]
     },
     {
@@ -3506,6 +3637,16 @@
         },
         { "step": "box_shows", "details": ["2 of 3 answered", "Deadline reached"] },
         {
+          "step": "questions_show",
+          "decision": "01J0000000000000000000ASKS",
+          "answered": "2 of 3 answered",
+          "rows": [
+            { "text": "What is the limit?", "answer": "one minute", "says": "Assumed" },
+            { "text": "Keep the jitter?", "answer": "Yes", "says": "" },
+            { "text": "Which level does it log at?", "answer": "", "says": "" }
+          ]
+        },
+        {
           "step": "answer_question",
           "decision": "01J0000000000000000000ASKS",
           "question": "limit",
@@ -3530,8 +3671,29 @@
       ]
     },
     {
+      "name": "a_question_alone_is_what_the_box_asks",
+      "rule": "Its text is the heading, so nothing under it repeats the question or counts to one.",
+      "at": "one_question",
+      "steps": [
+        { "step": "open" },
+        { "step": "box_shows", "heading": "What is the limit?", "details": [] },
+        {
+          "step": "questions_show",
+          "decision": "01J0000000000000000000ASK1",
+          "answered": "0 of 1 answered",
+          "rows": [{ "text": "What is the limit?", "answer": "", "says": "Required" }]
+        },
+        { "step": "press", "button": "Send answers" },
+        { "step": "wait", "ms": 400 },
+        {
+          "step": "confirmation_shows",
+          "blocked": "Answer 1 required question first: What is the limit?"
+        }
+      ]
+    },
+    {
       "name": "a_grant_carries_its_amount_alone",
-      "rule": "The amount has its own field, and what the person wrote stays out of it.",
+      "rule": "The amount has its own field, and what the person wrote stays out of it. An option reads in sentence case however the daemon words it.",
       "at": "capped",
       "steps": [
         { "step": "open" },
@@ -3540,11 +3702,14 @@
           "step": "box_shows",
           "amount": "7m 30s",
           "details": ["Answers itself with Stop run in 3 h"],
-          "buttons": [{ "label": "Grant this step 7m 30s more", "main": true }, { "label": "Stop run" }]
+          "buttons": [
+            { "label": "Grant this node 7m 30s more", "main": true },
+            { "label": "Stop run" }
+          ]
         },
         { "step": "set_amount", "amount": "15m" },
         { "step": "write", "text": "It was close." },
-        { "step": "press", "button": "Grant this step 7m 30s more" },
+        { "step": "press", "button": "Grant this node 7m 30s more" },
         { "step": "wait", "ms": 400 },
         {
           "step": "confirmation_shows",
@@ -3605,7 +3770,7 @@
         {
           "step": "box_shows",
           "heading": "This run is stopped.",
-          "details": ["Somebody stopped it."],
+          "details": [],
           "note": "From a fresh base",
           "buttons": [
             { "label": "Start over", "off": "Say what should change first." },
@@ -4328,6 +4493,158 @@
       ]
     },
     {
+      "name": "what_was_said_before_somebody_came_is_not_news",
+      "rule": "The daemon repeats what an agent said to whoever comes to listen, so a frame is as old as when it was said.",
+      "at": "building",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_row", "session": "01J000000000000000000S0CAP" },
+        {
+          "step": "hears",
+          "frames": [
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 1,
+              "at": 1766570390000,
+              "turn": 1,
+              "kind": "tool_started",
+              "text": "",
+              "tool_call": { "id": 1, "name": "bash", "command": "cargo check" }
+            }
+          ]
+        },
+        {
+          "step": "live_line_says",
+          "session": "01J000000000000000000S0CAP",
+          "does": "Running cargo check",
+          "beat": "active 10 s ago"
+        }
+      ]
+    },
+    {
+      "name": "only_a_command_is_said_to_run",
+      "rule": "A command runs. Any other tool goes by its own name, with what it was used on.",
+      "at": "building",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_row", "session": "01J000000000000000000S0CAP" },
+        {
+          "step": "hears",
+          "frames": [
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 1,
+              "at": 1766570400000,
+              "turn": 1,
+              "kind": "tool_started",
+              "text": "",
+              "tool_call": { "id": 1, "name": "Bash", "command": "cargo test cap" }
+            }
+          ]
+        },
+        {
+          "step": "live_line_says",
+          "session": "01J000000000000000000S0CAP",
+          "does": "Running cargo test cap",
+          "beat": "active now"
+        },
+        {
+          "step": "hears",
+          "frames": [
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 2,
+              "at": 1766570400000,
+              "turn": 1,
+              "kind": "tool_finished",
+              "text": "",
+              "tool_call": { "id": 1, "name": "Bash", "command": "cargo test cap" }
+            }
+          ]
+        },
+        {
+          "step": "live_line_says",
+          "session": "01J000000000000000000S0CAP",
+          "does": "Ran cargo test cap",
+          "beat": "active now"
+        },
+        {
+          "step": "hears",
+          "frames": [
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 3,
+              "at": 1766570400000,
+              "turn": 1,
+              "kind": "tool_finished",
+              "text": "",
+              "tool_call": {
+                "id": 2,
+                "name": "Edit",
+                "arguments": "{\"file_path\":\"docs/webhooks.md\"}"
+              }
+            }
+          ]
+        },
+        {
+          "step": "live_line_says",
+          "session": "01J000000000000000000S0CAP",
+          "does": "Edit docs/webhooks.md",
+          "beat": "active now"
+        },
+        {
+          "step": "hears",
+          "frames": [
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 4,
+              "at": 1766570400000,
+              "turn": 1,
+              "kind": "tool_error",
+              "text": "",
+              "tool_call": {
+                "id": 3,
+                "name": "Edit",
+                "arguments": "{\"file_path\":\"docs/webhooks.md\"}"
+              }
+            }
+          ]
+        },
+        {
+          "step": "live_line_says",
+          "session": "01J000000000000000000S0CAP",
+          "does": "Failed: Edit docs/webhooks.md",
+          "beat": "active now"
+        },
+        {
+          "step": "hears",
+          "frames": [
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 5,
+              "at": 1766570400000,
+              "turn": 1,
+              "kind": "tool_started",
+              "text": "",
+              "tool_call": { "id": 4, "name": "TodoWrite" }
+            }
+          ]
+        },
+        {
+          "step": "live_line_says",
+          "session": "01J000000000000000000S0CAP",
+          "does": "TodoWrite",
+          "beat": "active now"
+        }
+      ]
+    },
+    {
       "name": "what_came_before_is_read_on_request",
       "rule": "A long session starts at its end and goes back a page at a time.",
       "at": "building",
@@ -4436,11 +4753,11 @@
     },
     {
       "name": "a_stop_says_why",
-      "rule": "The box of a stopped run has the reason, and when a provider has quota again.",
+      "rule": "The box of a stopped run has the reason, and when a provider has quota again. Who stopped it is in the thread.",
       "at": "stopped",
       "steps": [
         { "step": "open" },
-        { "step": "box_shows", "details": ["Somebody stopped it."] },
+        { "step": "box_shows", "details": [] },
         { "step": "run_moves", "to": "stopped_without_quota" },
         { "step": "box_shows", "details": ["Its provider has quota again in 1 m."] },
         { "step": "wait", "ms": 60000 },

@@ -65,7 +65,6 @@ impl TestMachine {
         )
     }
 
-    /// Like [`Self::launch`], for a launch that writes what `state_access` says.
     pub(crate) fn launch_with(
         &self,
         state_access: StateAccess,

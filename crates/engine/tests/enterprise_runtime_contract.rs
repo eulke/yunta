@@ -2854,8 +2854,8 @@ async fn a_step_says_which_runners_the_pick_of_a_request_replaces() {
     }
 }
 
-/// The stops of a run follow it: a gate that waits, a step whose launch is refused and waits for a
-/// person, and every step done once the retry finishes.
+/// The stops of a run follow it: a gate that waits, a step whose launch is refused, which is
+/// failed until a person answers, and every step done once the retry finishes.
 ///
 /// Reached by: `crates/domain/src/outline.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
@@ -2889,8 +2889,8 @@ async fn the_stops_of_a_run_move_as_it_goes() {
     assert_eq!(
         stops(),
         vec![
-            at("entry: Go", RouteStopMark::Done),
-            at("work", RouteStopMark::Waiting)
+            at("entry", RouteStopMark::Done),
+            at("work", RouteStopMark::Failed)
         ]
     );
 
@@ -2921,7 +2921,7 @@ async fn the_stops_of_a_run_move_as_it_goes() {
     assert_eq!(
         stops(),
         vec![
-            at("entry: Go", RouteStopMark::Done),
+            at("entry", RouteStopMark::Done),
             at("work", RouteStopMark::Done)
         ]
     );

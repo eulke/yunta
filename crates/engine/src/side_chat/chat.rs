@@ -19,7 +19,7 @@ use super::exchange::{End, Exchange, Failure, KeptExchange, Question};
 use super::gather::Whereabouts;
 use super::in_flight::Stopping;
 use super::references::{choice_label, line_label, task_label};
-use super::spending::{day_ceiling, reservation, room_at, DAY_MS};
+use super::spending::{day_of, room_at, DAY_MS};
 use super::suggestions::suggestions;
 use super::{Reader, LOST_AFTER_MS};
 use crate::changes::Unread;
@@ -133,12 +133,10 @@ impl Engine {
             .map_err(store_error_to_protocol)
     }
 
-    /// An exchange still open and asked before this has nobody behind it.
     pub(super) fn lost_before(&self) -> Timestamp {
         self.now().saturating_add_millis(-LOST_AFTER_MS)
     }
 
-    /// Writes `end` over the open exchange of each of `chats`, with what it had said.
     fn cut_side_chats(&self, chats: &[SideChatKey], end: &End) {
         let lost_before = self.lost_before();
         let store = self.store_arc();
@@ -242,7 +240,6 @@ impl Engine {
         Ok(chat)
     }
 
-    /// Why `reader` cannot ask any more today, if they cannot.
     fn day_is_over(
         &self,
         reader: &Reader,
@@ -253,7 +250,7 @@ impl Engine {
             .store_arc()
             .side_chat_charges(&reader.person.key(), day_start)
             .map_err(store_error_to_protocol)?;
-        let room = room_at(&charges, day_ceiling(config.weighted_tokens_per_day));
+        let room = room_at(&charges, day_of(config.weighted_tokens_per_day));
         Ok(room.map(|at| SideChatRefusal {
             code: "side_chat_day_ceiling".to_string(),
             message: "You asked as much as a day allows.".to_string(),
@@ -264,7 +261,6 @@ impl Engine {
         }))
     }
 
-    /// Records a question that can be answered, and pays for it.
     fn open_question(
         self: &Arc<Self>,
         run: &RunId,
@@ -283,8 +279,6 @@ impl Engine {
         let about = about
             .map(|about| self.that_exists(&place, about))
             .transpose()?;
-        let ceiling = day_ceiling(answerer.config.host.side_chat.weighted_tokens_per_day);
-        let reserved = reservation(ceiling);
         let exchange = Exchange::asked(question, about, place.thread.moment);
         let chat = reader.chat_about(run);
         let ledger = self.next_run_id();
@@ -297,16 +291,15 @@ impl Engine {
                 body: serde_json::to_string(&exchange)
                     .map_err(|err| ProtocolError::internal(err.to_string()))?,
                 ledger: ledger.clone(),
-                reserved,
                 limits: SideChatLimits {
                     lost_before: self.lost_before(),
                     day_start: now.saturating_add_millis(-DAY_MS),
-                    day_ceiling: ceiling,
+                    day: day_of(answerer.config.host.side_chat.weighted_tokens_per_day),
                 },
             })
             .map_err(store_error_to_protocol)?;
         match opening {
-            SideChatOpening::Opened(id) => Ok(Asked {
+            SideChatOpening::Opened { id, reserved } => Ok(Asked {
                 chat,
                 id,
                 exchange,
@@ -332,7 +325,8 @@ impl Engine {
         }
     }
 
-    /// `about` in the daemon's words, when the run has such a thing.
+    /// `about` in the daemon's words, when the run has such a thing. A line the change does not
+    /// show is about its file: the run moves while a person writes.
     fn that_exists(
         &self,
         place: &Whereabouts,
@@ -345,17 +339,31 @@ impl Engine {
                 yunta_domain::fold::fold,
             )
         };
-        let changed = |path: &str| match self.run_diff(run, &state(), &place.events) {
-            Ok(files) => Ok(files.iter().any(|file| file.path == path)),
-            Err(Unread::Gone(_)) => Ok(false),
+        let changes = || match self.run_diff(run, &state(), &place.events) {
+            Ok(files) => Ok(files),
+            Err(Unread::Gone(_)) => Ok(Arc::default()),
             Err(Unread::Failed(err)) => Err(err),
         };
-        let label = match &about.to {
-            ReferenceTarget::Record => Some("record".to_string()),
-            ReferenceTarget::File { path } => changed(path)?.then(|| path.clone()),
-            ReferenceTarget::Line { path, line, .. } => {
-                changed(path)?.then(|| line_label(path, *line))
+        let to = match about.to {
+            ReferenceTarget::Line {
+                path,
+                line,
+                removed,
+            } if !changes()?
+                .iter()
+                .any(|file| file.path == path && file.shows(line, removed)) =>
+            {
+                ReferenceTarget::File { path }
             }
+            to => to,
+        };
+        let label = match &to {
+            ReferenceTarget::Record => Some("record".to_string()),
+            ReferenceTarget::File { path } => {
+                let known = changes()?.iter().any(|file| file.path == *path);
+                known.then(|| path.clone())
+            }
+            ReferenceTarget::Line { path, line, .. } => Some(line_label(path, *line)),
             ReferenceTarget::Task { document, task } => {
                 let plan = self.run_plan(run, document)?.plan;
                 let known = plan.tasks.iter().any(|known| known.id == *task);
@@ -383,10 +391,7 @@ impl Engine {
                 "The run has nothing by that reference. Ask without `about`, or with one the run shows.",
             )
         })?;
-        Ok(RunReference {
-            label,
-            to: about.to,
-        })
+        Ok(RunReference { label, to })
     }
 }
 
@@ -425,7 +430,6 @@ fn spent(kept: &[KeptExchange]) -> SideChatSpent {
     }
 }
 
-/// Names what `chat` says.
 fn mark_of(chat: &SideChat) -> Result<String, ProtocolError> {
     /// 16 of 64 characters: enough to tell two states of one chat apart.
     const LENGTH: usize = 16;

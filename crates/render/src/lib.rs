@@ -120,7 +120,7 @@ mod tests {
             [
                 Some(yunta_domain::drift::RETRY_AS_IT_WAS_LABEL),
                 Some(yunta_domain::drift::REBIND_LABEL),
-                None
+                Some("Stop run")
             ]
         );
         let row = runner_change_line(&drift.runners[0]);
@@ -181,15 +181,18 @@ mod tests {
                 &failure,
                 failure_lines,
                 vec![
-                    "1. retry as it was (retry)",
-                    "2. apply the new runner from here (rebind)",
-                    "3. stop",
+                    "1. Retry as it was (retry)",
+                    "2. Apply the new runner from here (rebind)",
+                    "3. Stop run (stop)",
                 ],
             ),
             (
                 &cap,
                 cap_lines,
-                vec!["1. grant this node 7m 30s more (grant)", "2. stop"],
+                vec![
+                    "1. Grant this node 7m 30s more (grant)",
+                    "2. Stop run (stop)",
+                ],
             ),
         ] {
             let output = plain_terminal(140, GlyphSet::Unicode).draw(&render_decision(view));
