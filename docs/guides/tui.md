@@ -1,39 +1,79 @@
 # Work from the terminal
 
-Run `yunta tui` in your repository. The Inbox shows decisions you can answer, stops you can recover from, work in progress and receipts you can verify. A read-only decision or a deliberate stop stays visible without adding to the number that needs your attention. Press `s` to start a run.
+Run `yunta tui` in your repository. The Inbox shows decisions you can answer, stops you can recover from, work in progress and receipts you can verify. A read-only decision or a run you stopped yourself stays visible without adding to the number that needs your attention. Press `s` to start a run.
 
 ## Try a first run
 
 On macOS or Linux, press `g` in a local Inbox to preview a separate Git repository. Read the destination and proposed files. Press `Esc` to cancel or `Enter` to create the repository and start the check. The example needs no AI provider. The daemon keeps the run history and your original project stays selected for other launches.
 
-When the `intro` decision opens, choose `1` to accept, then press `Enter` to confirm. To check again first, choose `2` and confirm. When the map shows a new waiting decision, press `d` to open it. After the run finishes, press `3` and then `v` to verify its receipt. Press `i` to return to the Inbox. To try a failed check, follow the [shell guide](cli.md#recover-from-a-failed-step).
+When the run asks about its README, press `1` to accept, then `Enter` to confirm. To check again first, press `2` and confirm. The new decision takes the same box. After the run finishes, press `i` to return to the Inbox. Select the run under **Verify receipts** and press `v`. To try a failed check, follow the [shell guide](cli.md#recover-from-a-failed-step).
 
-To jump to a known run, use `yunta status <run-id>` for the map or `yunta decide <run-id>` for review. Use `--json` to inspect the same run in a script.
+To jump to a known run, use `yunta status <run-id>`. `yunta decide <run-id>` opens the same run at its decision. Use `--json` to inspect a run in a script.
 
 When stdout or stdin is redirected, `--json`, `--tsv`, or `--no-tui` is supplied, `CI`/`YUNTA_NO_TUI` is set, `TERM=dumb`, or non-interactive flags (`--follow`, `--node`, option/note/answers) are passed, `yunta` prints stream output instead of entering full-screen mode. Pass `--glyphs ascii` (or set `YUNTA_GLYPHS=ascii`) to force strict 7-bit ASCII frames and sparklines. When connected to a remote `--server`, the cockpit header displays the active server target; clear saved remote credentials with `yunta logout`.
 
-## Follow a run with the keyboard
+## Move between screens
 
 | Where you are | What to do |
 | --- | --- |
-| Inbox | Use `j` and `k` to select a case. Type `/` to filter by workspace, project, repository, work item, run, step, or decision. Combine terms with spaces. Press `Enter` to apply the filter, `Esc` to undo an edit or `Esc` again to clear the applied filter. The preview follows the highlighted case, beside the list at 80 columns and below it on smaller screens. Press `Enter` for the decision, active session, receipt or map. Use `m` for the map, `l` for an active session, or `v` to verify a receipt. |
+| Inbox | Use `j` and `k` to select a case and `Enter` to open its run at what it asks. Press `v` on a finished run to verify its receipt. Type `/` to filter by workspace, project, repository, work item, run, step, or decision. Combine terms with spaces. Press `Enter` to apply the filter, `Esc` to undo an edit or `Esc` again to clear the applied filter. The preview follows the highlighted case, beside the list at 80 columns and below it on smaller screens. |
 | New run | Write what the run is for and press `Enter`. `Ctrl+N` adds a line, `Tab` goes to the options, `Ctrl+S` starts from any of them and `Esc` goes back. |
-| Work | Press `1` for runs, `2` for the queue or `6` for initiatives. Use `/` to filter runs and `Enter` to inspect one. |
-| Run detail | Press `1` for the map, `2` for live output, `3` for the receipt or `4` for events. Press `d` to decide. Use `Esc` to return to the list. A run you start opens on `2`, ready to write to its agent. If it asks you something before any agent works, that decision opens as soon as it waits for you. |
-| Live session | When several agents are active, select the step on the map. Use `m` to check the recipient and write a message, `Enter` to send it, `Ctrl+N` for another line, `!` to interrupt, `G` to follow the tail and `Esc` to return. |
-| Review | Use `Tab` to switch places, `j` and `k` to move, `p` to reveal proof and `n` for notes. |
+| Runs | Press `Enter` to open a run, or `d` to open it at its decision. Use `/` to filter and `a` to switch between active and all runs. `x` stops the selected run, `u` resumes it and `y` refreshes its pull request. |
 
-The footer shows what Enter opens on the selected row. The map starts on the step that needs attention. A message draft belongs to its run, agent and visit. If the visit ends, the draft stays unsent.
+Press `i` for the Inbox when you are not writing. From the Inbox or the list of runs, press `1` for runs, `2` for the queue, `3` for packs, `4` for Health, `5` for Knowledge or `6` for initiatives. In Knowledge, switch tabs with `Tab`. Use `/` to search. Check the selected item carefully before using `s` to sync a source or `x` to dismiss a proposal.
 
-In **Voice** or a full-screen session, press `t` to expand tool groups and inspect available commands, arguments, exit codes, durations and results. Press `t` again to fold them. Failed and unfinished tools stay visible. Previews are redacted, length-limited and temporary.
+The same key can do different things on another screen. The last row shows the keys that work where you are, and `?` lists all of them.
 
-Press `Esc` to return from a review or live session to the screen where you opened it. From the runs list, map, session or review, press `i` for the Inbox when you are outside a text field or confirmation. The runs list also accepts `t`. Use `3` for packs, `4` for Health and `5` for Knowledge. In Knowledge, switch tabs with `Tab`. Use `/` to search. Check the selected item carefully before using `s` to sync a source or `x` to dismiss a proposal.
+## Follow and answer a run
 
-If a step fails, open **Failure review** to see the attempts, any recorded exit status and the workflow file. Check the named step against the base commit. A personal workflow lives under the daemon user's home directory. Retry repeats the step on the same commit. Stop keeps the history. In the Inbox or on the map, `x` asks to stop an active run and `u` asks to resume a stopped run. Press `Enter` to confirm or `Esc` to cancel.
+A run has the same thread, box and side chat as [in the browser](web.md#follow-a-run). It opens ready to read, at the question or the failure when there is one. Press `m` to write in the box and `Esc` to go back to reading.
 
-To use a committed fix, open the stopped run in the same project and press `C`. The screen keeps the original workflow, project and workspace, and fills in the request. Press `Enter` to start a separate run from the new base, or `Esc` to return without starting one. If the commit has not changed, nothing starts. Commit your fix and press `Ctrl+S`, or take **Repeat on the same commit** to test the same base. From a shell, use `yunta run <workflow> --follows <stopped-run-id>`. The command looks up the original project and workspace. A workspace correction gets a new work item.
+1. Use `↑` and `↓` to scroll, and `Tab` to go from one thing to the next. Press `Enter` to open a step, a task or a file. `G` goes to the end.
+2. To comment on a passage, open it, choose its lines with `Shift+↑` and `Shift+↓`, and press `n`. Write the note and keep it.
+3. Press the number of an option, or write first and then choose the option with `Tab`. `Enter` on an empty text never answers.
+4. Read the confirmation. `Enter` shows the rest when it does not fit, and signs at its end. `Space` checks that you go on without opening everything. `Esc` goes back.
 
-The same key can do different things on another screen. Press `?` for the active shortcuts.
+A key that you hold down signs nothing. [Answer a decision](web.md#answer-a-decision) and [a failure or a limit](web.md#answer-a-failure-or-a-limit) say what each option does.
+
+- Evidence and the side chat open beside the thread from 120 columns, and over it in a narrower terminal. The smallest size is 60 columns by 24 rows.
+- When you come back to the terminal window, Yunta reads the open decision again. A change to your configuration shows without a restart.
+- What you write stays while `yunta tui` runs.
+
+### Keys while you read a run
+
+| Key | What it does |
+| --- | --- |
+| `m` | Write in the box |
+| `1` to `9` | Choose an option of the decision |
+| `d` | Go to the decision that waits |
+| `a` | Ask in the side chat |
+| `r` | Open the record |
+| `t` | Open or fold the tools of the step |
+| `!` | Interrupt the agent's turn |
+| `x`, `u` | Stop or resume the run |
+| `o` | Change the runner of a stopped run |
+| `g` | Raise a limit |
+| `y` | Refresh the pull request |
+| `c`, `D` | Close or delete the run |
+| `e`, `l`, `I` | Open the workflow, copy the link or copy the run ID |
+| `H` | Compare in Health |
+
+An act that changes the run asks first. A key shows only when the run allows its act.
+
+### Keys while you write, ask or read evidence
+
+| Where you are | What to do |
+| --- | --- |
+| The box | `Enter` sends. `Ctrl+N` adds a line, `Tab` goes to the buttons and `Ctrl+E` opens the text in `$VISUAL` or `$EDITOR`. |
+| Evidence | `↑` and `↓` move by line. `[` and `]` open the previous or the next thing. `n` quotes the lines, `a` asks about them, and `e` opens the file in your editor. `Tab` goes to the run. |
+| The side chat | `Enter` asks and `Ctrl+N` adds a line. `↑` goes to the suggestions, and `Tab` goes to the run. [What the chat can do](web.md#ask-about-a-run) |
+| The record | `[` and `]` open the previous or the next section. `Enter` opens an event, and `v` verifies the receipt. |
+
+`Esc` closes one thing at a time.
+
+To test a commit with a fix, open the stopped run, write what should change and choose **Start over**. [Stop, resume and start over](web.md#stop-resume-and-start-over) says what each act keeps.
+
+On the list of runs, `Space g` raises the token budget of the selected run without a decision. The key list names the amount, such as `Grant the run 500,000 more tokens`. Resume a stopped run separately.
 
 ## Start a run
 
@@ -50,7 +90,7 @@ An option shows when there is something to choose. The line under the box says w
 
 - `Enter` waits for no check. When a value is missing, the screen names it and moves you to its field.
 - When a model, or one it falls back to, cannot launch on this machine, or a step names a runner your configuration does not declare, the screen says why and offers a model that can. After you fix the provider, choose **Check again**. Move to a way out with `Tab` and take it with `Enter`. One that opens Settings, Providers or Migrations comes back to the same request with `Esc`.
-- The run's screen opens as soon as the daemon accepts the request. `Esc` leaves New run meanwhile, and the run starts all the same.
+- The run opens as soon as the daemon accepts the request, ready to write to its agent. `Esc` leaves New run meanwhile, and the run starts all the same.
 - While `yunta tui` runs, leaving the screen keeps the text and what you chose for each workflow. A start clears the text and the choices for its workflow.
 
 A warning beside a model describes a past refusal and cannot confirm the current balance. In Providers (`7`), press `p` to check a provider's setup, or `T` to send it one paid test turn after you confirm.
@@ -75,43 +115,8 @@ Press `S` from Inbox or Runs. Switch layers with `Tab`, `←` or `→`. Project 
 - Press `Ctrl+O` in the workflow list of New run (workflow YAML) or `e` in Settings (Person/Project config YAML) to release raw mode and alternate screen, launch `$VISUAL` or `$EDITOR` directly without a shell, preserve comments and key order, display inline `(line, column, length)` caret diagnostics on invalid YAML, and recover cleanly from compare-and-swap revision conflicts.
 - Pressing `Ctrl+Z` on POSIX terminals suspends the TUI cleanly (`SIGTSTP`), restores normal shell mode, and re-enters raw mode and alternate screen on `fg` (`SIGCONT`).
 
-## Leaving inline notes and confirming decisions
-
-Check the destination in the review header. If the decision includes **Operation inputs**, inspect each quoted value before you approve. For a **Read only** decision, ask an authorized approver to review it.
-
-Press `b` for the overview or `f` for findings. Press `w` to jump to the first line of the next file in a task, wrapping at the end. Press `p` to switch between changes and proof. Each view remembers your line and horizontal position while you stay on the task. From the overview, either key takes you to the first task. Press `n` to start a note.
-
-- Move the mark with `↑` and `↓` over parts, per-criterion proof items, and source/proof lines (or pre-select a range with `v` then `j`/`k`).
-- Press `tab` to stretch the passage over additional lines and `shift+tab` to shrink it, writing the exact same `decision_noted` passage as `yunta decide <run-id> --note <start>-<end>@<part> "<text>"`.
-- Press `Ctrl+E` to edit the draft in `$VISUAL` or `$EDITOR`. Saving in the editor returns to the same passage. The draft remains private until you press `Enter` in Yunta.
-- Press `Enter` to save the note to the daemon or `Esc` to close the composer and keep the draft on that passage during this session.
-
-Press `Q` to jump to questions. Answer any required questions. For a yes or no, press `y` or `n`. Use the number keys for choices and `a` to edit free text. A default assumption can satisfy a question. If an answer is missing, Yunta moves the cursor to that question.
-
-Choose an option with `1` through `9`. Outside questions, `a` selects approve or accept when the menu offers exactly one of them. Use `x` for adjust when available. Each shortcut opens the same confirmation as the numbered choice. Read the confirmation footer, including note routing, proof changes and any unresolved findings. Scroll with `j` and `k` if necessary, or with `Up` and `Down` while the confirmation's field holds text; the footer names the keys that scroll. Press `Enter` to confirm or `Esc` to cancel. Each option keeps its own draft feedback. A stale review or a lost connection requires another look before you can confirm.
-
-## Failure and cap decisions
-
-A failure or cap decision reads in the engine's words, the same as `yunta decide <run-id>` prints them. The options show their labels alone, because a number key chooses here:
-
-```text
-builder failed: the provider account's quota is exhausted
-
-Your .yunta/config.yaml changed since this run started:
-  runners.builder  claude / opus -> codex / gpt-5.3-codex
-
-1. retry as it was | 2. apply the new runner from here | 3. stop
-```
-
-- The review reads the decision again when the terminal window regains focus. Edit your configuration in another window, come back, and the change shows without a restart. Pressing an option the decision withholds, such as `rebind` before anything changed, says why and reads the decision again; if the fresh decision offers it and you have not opened another confirmation meanwhile, the confirmation opens. If that read fails, the press is forgotten.
-- After `rebind`, the run screen says what the engine applied, which is what your configuration gave when you answered, one line per runner: `applied runners.builder  claude / opus -> codex / gpt-5.3-codex`. After `grant`, it says what the engine granted: `granted node sort 7m 30s more of wall time`. These lines show under that run's header alone, and go when you leave the run's screens.
-- A cap decision's `grant` opens with the proposed amount in its field, such as `grant this node 7m 30s more: 7m 30s`. Press `Enter` to grant it, or press `Ctrl+U`, type another amount in the same notation as `yunta grant` takes, and press `Enter`. An empty field grants the proposal.
-- When the engine refuses your answer, such as an amount it cannot read or a runner the organization forbids, its words show in the confirmation, your text stays in the field and the decision stays open. The review reads the decision again: if the decision changed, such as the option no longer being on offer, the confirmation closes and the engine's words stay on the review's message line. A refusal that arrives after you left the review shows on the screen you are on.
-
-On the runs list (`Space g`) and the run detail (`g`), Yunta raises the run's token budget without a decision. The keymap names the amount (`grant the run 500,000 more weighted tokens`), and the screen shows the engine's answer, such as `granted the run 500,000 more weighted tokens`.
-
 ## Environment variables
 
 The TUI honors standard terminal controls and Yunta appearance variables on the client side (`NO_COLOR`, `YUNTA_LOOK`, `YUNTA_HYPERLINKS`, `YUNTA_GLYPHS`, `YUNTA_MOTION`, `YUNTA_NO_TUI`). None of these reach the daemon or affect run execution.
 
-[Start a local run](../tutorial.md) · [Open a visual diff](web.md) · [Look up process exit codes](../reference/protocol.md#cli-output-modes-and-exit-codes)
+[Start a local run](../tutorial.md) · [Open the same run in a browser](web.md) · [Look up process exit codes](../reference/protocol.md#cli-output-modes-and-exit-codes)

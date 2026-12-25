@@ -62,6 +62,40 @@ Use `yunta practice --failure` for an example that checks for a missing file. In
 
 The failure menu shows the correction preflight to operators who can start a run. For a committed fix, start from the stopped run's project. Use `yunta run <workflow> --follows <stopped-run-id> --preflight` and check the new base and workspace. Remove `--preflight` to launch a separate run.
 
+## Read a run and answer it
+
+The commands below say in the shell what [the run's window](web.md#follow-a-run) shows on the screens.
+
+```sh
+yunta read <run-id>
+yunta read <run-id> --plan
+yunta changes <run-id>
+yunta changes <run-id> src/retry.rs
+```
+
+1. Read the question with `yunta decide <run-id> --no-tui`. It shows what the question is about, then the options and the step that each one leads to.
+2. Answer with your notes in the same command. The notes are recorded with the answer or not at all.
+
+```sh
+yunta decide <run-id> adjust --text "Keep the first five delays" --note task:cap "Name the constant after what it limits"
+```
+
+The command says which step reads the text and each note. To comment on lines of a changed file, write them before the part, as in `--note 4-9@changes:src/retry.rs "Say why the wait has a limit"`.
+
+- `yunta say <run-id> "<message>"` writes to the agent at work, and `--interrupt` ends its turn. When several work at once, name one with `--session` and an ID from `yunta status <run-id> --json`.
+- `yunta read <run-id> --step <node>` shows what the agents of one step said and did.
+
+## Ask about a run
+
+`yunta ask <run-id> "<question>"` asks what a run is doing, why, or what comes next. The answer reads the run and changes nothing in it.
+
+```sh
+yunta ask <run-id> "Why did the check fail?"
+yunta ask <run-id>
+```
+
+Without a question, the command shows what you asked before and what you could ask. `Ctrl+C` stops the answer. The same chat is open in the browser and in `yunta tui`. [What it can do and what it costs](web.md#ask-about-a-run)
+
 ## Follow a finished run
 
 `yunta run <workflow> --follows <run-id> "<request>"` starts the next request after a run that finished, with the same project, workspace and workflow. Any unique end of the run ID will do.

@@ -126,7 +126,7 @@ limits:
 | --- | --- | --- |
 | `side_chat.enabled` | `true` | Whether questions are answered. A layer that says `false` decides for every layer under it. |
 | `side_chat.runner` | the provider the run already uses, on its light choice | The runner that answers. A project file cannot set it, because it would send what a run holds to a provider of its choice. |
-| `side_chat.weighted_tokens_per_day` | `1000000` | What one person may spend on questions in 24 hours, in all runs. A lower layer can only reduce it. `0` sets no ceiling of its own. |
+| `side_chat.weighted_tokens_per_day` | `1000000` | What one person may spend on questions in any 24 hours, in all runs. A question counts as 60,000, or as what is left of the day, until its cost is known. It keeps that count when the provider never tells the cost. Deleting a run gives nothing back. A lower layer can only reduce the ceiling. `0` sets none. |
 
 ## Key environment variables
 

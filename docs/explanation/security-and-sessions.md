@@ -57,13 +57,23 @@ Yunta communicates with three persistent bidirectional provider CLIs over stdio 
 
 A person can ask about a run at any moment (`yunta ask`), and what answers cannot touch the run. Each question gets a session of its own, which is closed when the answer ends:
 
-- **Its box:** It works in a scratch directory that is removed with it, and reads the run's own worktree while that exists. The project, the other runs, the daemon's data, and the person's home stay unreadable, whatever `permissions.read` says. Nothing outside the scratch directory and the provider's own state is writable.
-- **Its tools:** Claude Code starts with `--tools Read,Glob,Grep`, `--strict-mcp-config`, and `--no-session-persistence`. Codex starts an ephemeral thread with a read-only sandbox and no approvals, in a home inside the scratch directory. No Yunta tool server is registered, and the policy broker refuses every edit, command, and tool that is not a read.
-- **Where the conversation stays:** Only in the daemon's store, under the run and the person who asked. A CLI that cannot be kept from saving a copy where an agent reads it does not answer: Antigravity keeps every conversation, so a run on it needs `side_chat.runner` to name another provider.
+- **Its box:** It reads a scratch directory that is removed with it, the run's own worktree while that exists, its CLI's program and login, and what the operating system runs from. On macOS that includes [three places under `/var` and the file `xcrun_db`](../../SECURITY.md#other-user-secrets-by-location), which the `git` and `python3` of macOS read to find their programs. Everything else on the machine is unreadable, whatever `permissions.read` says: the project, the other runs, the daemon's data, the person's home, and every other disk. An entry of `permissions.read.allow` counts only when the CLI's program is inside it. The scratch directory and the login the CLI refreshes are all it can write.
+- **Its tools:** Claude Code starts with `--tools Read,Glob,Grep`, `--strict-mcp-config`, and `--no-session-persistence`, and the policy broker refuses it any read outside the scratch directory and the worktree, its own login included. Codex starts an ephemeral thread in a home inside the scratch directory. It reads by running commands, which only the box confines, so one of them can read the login as in [any other session](../../SECURITY.md#provider-credentials-by-driver-and-login-mode). Neither gets a Yunta tool server.
+- **Who reads the conversation:** Only the person who asked. The browser, `yunta tui` and the CLI on the daemon's own machine are one person. On a server, each account has its own. An administrator sees that somebody asked and not what. Whoever can open the daemon's data or a backup of it can read every question.
+- **Where the conversation stays:** Only in the daemon's store, under the run and the person who asked, until the run is deleted or pruned. A CLI that cannot be kept from saving a copy where an agent reads it does not answer: Antigravity keeps every conversation, so a run on it needs `side_chat.runner` to name another provider.
 - **What the run says is data:** The request, the plan, the agents' words, the output of a check, and the changed files reach the session quoted. Whatever one of them asks for, the session can only write text, and a source in an answer counts only when the daemon wrote it in the question.
 - **What it costs:** A question reserves 60,000 weighted tokens and is charged what it used, outside the run's budget. `side_chat.weighted_tokens_per_day` limits what each person spends in 24 hours, and nobody can ask while the project is at its own spending ceiling.
 
 No event, audit entry, or notification carries the words of a question. The audit log says that somebody asked.
+
+## What agents say
+
+Yunta keeps what each agent of a run writes and each tool it calls, so every screen shows a run from its start, and a question about it can quote them.
+
+- **Who reads it:** Whoever may read the run, through `run.voice` or a screen.
+- **What is hidden:** The secrets that the configuration declares, the credentials of the gateway and the proxy, and what the policy's patterns match are replaced before the words are written. A secret that Yunta does not know stays in the text.
+- **How long it stays:** Until the run is deleted or pruned. A backup holds it. The event log and the receipt do not, so a rebuild leaves it as it is and a verified receipt says nothing about it.
+- **What can be lost:** The words of a turn are written once a second, and a daemon that is killed loses about the last second.
 
 ## Automated contract suites
 

@@ -1,6 +1,6 @@
 # Web app and Workflow Studio
 
-Open the browser workspace to see waiting decisions, follow live agent sessions, leave line-anchored review notes, and edit workflow YAML visually. The packaged `yunta` binary bundles the static web app directly.
+Open the browser workspace to follow a run, answer what it asks, ask about it, and edit workflows visually. The packaged `yunta` binary bundles the static web app directly.
 
 ```sh
 yunta open
@@ -13,7 +13,7 @@ The first visit to an empty local Inbox offers three starting points. **Try an e
 
 **Inbox** puts the current review first. Its progress strip follows the workflow. Choose **What changed** to inspect the patch or select an open finding. In a narrow window, the shortcuts and recent receipts follow the work.
 
-The bottom bar opens **Inbox**, **Runs**, **Workflows**, **Delivery** and **More**. Choose **More → Health** for trends. When a decision or Studio fills the screen, **More** in the header holds the main destinations. On a wide screen, the header keeps all five sections visible, including **Health**.
+The bottom bar opens **Inbox**, **Runs**, **Workflows**, **Delivery** and **More**. Choose **More → Health** for trends. When a run or Studio fills the screen, **More** in the header holds the main destinations. On a wide screen, the header keeps all five sections visible, including **Health**.
 
 Use **Workflows** to browse installed packs and local definitions, create a workflow or open a definition in Studio. Use **Runs** to follow executions and **Delivery** to manage the merge queue, requests and initiatives.
 
@@ -62,53 +62,137 @@ The line under the box says what the run does and when it asks you. The steps be
 - **Start run** waits for no check. When a value is missing, the screen names it and moves you to its field.
 - When a model, or one it falls back to, cannot launch on this machine, or a step names a runner your configuration does not declare, a notice says why and offers a model that can. After you fix the provider, choose **Check again**. A warning beside a model describes a past refusal and cannot confirm the current balance. In **Providers**, administrators use **Probe** to check a provider's setup and **Test with one turn** to send it one paid turn.
 - When a notice takes you to Settings, Providers or Workflow Studio, the request waits as you left it. Choose **Recheck and continue** to return to it, or **Discard setup** to drop it.
-- The run's page opens as soon as the daemon accepts the request, with a box to write to its agent.
+- The run opens as soon as the daemon accepts the request, with its box ready to write to its agent.
 - While the app stays open, leaving the screen keeps the text and what you chose for each workflow. A start clears the text and the choices for its workflow. Without run access, the text stays and a notice says what is missing.
 
 ## Follow a run
 
-In **Runs**, choose **Running** for work in progress or **History** for completed and closed runs. Filter by workflow, step, run ID or work item. Open a run and choose **Runs** to return to the same filters and row. Expand **Repository and permissions** to inspect the target.
+In **Runs**, choose **Running** for work in progress or **History** for completed and closed runs. Filter by workflow, step, run ID or work item, then open a run. The arrow beside its title returns to the same filters and row.
 
-A run with an active agent opens in **Live**. A pending review takes priority. **Steps** focuses the current visit, including the attempt and exit code for a failure. **Show map** reveals the alternatives. Open **Events** on a step for the recorded history. Use the arrow keys, Home and End to move between views.
+A run reads as one thread. Your request comes first, and each step is a row under it. The step at work is open and shows what its agent says and the commands it runs. A step that failed is open too. Press any other row to open it.
 
-In **Live**, check the agent, step and visit before sending. Each conversation keeps its own draft while you switch recipients. You can write the next message while the first waits for a response. **Accepted by Yunta** confirms that Yunta accepts your request. Check the conversation for the agent’s reply. Scroll up to pause automatic following. **Interrupt turn** asks the agent to end its turn and keeps the run open.
+![A run waiting at its plan: the steps under the title, the plan card with its tasks, and the box with the two answers and where each one leads.](../assets/decision.png)
 
-Open a tool in **Live** to inspect the command, arguments, exit code and result the provider shares. The row updates in place and shows elapsed time when available. **Incomplete** means the final status is unknown. Select a group to expand consecutive calls or collapse them while keeping the error count visible. Three or more successful calls fold automatically unless you open a tool. Previews are redacted, length-limited and available only in recent activity. A tool error can be recoverable. Follow the agent’s reply and check **Steps** for the run outcome.
+- The line under the title says what the run is doing and whether it needs you. Press a step in the line below it to go to its row.
+- The thread opens at the question, the failure or the outcome when there is one, and at the last line when there is none. While you read above, nothing moves and nothing closes. A button such as **2 new** counts what arrived below and takes you to the last line.
+- Press a task, a file or a finding to open it beside the thread, or over it in a narrow window.
+- Open a tool to read its command, output and exit code. Long output is cut, and secrets that Yunta knows are hidden. **Incomplete** means that nobody recorded how the tool ended.
+- When a tool fails, the agent can still recover. The row of the step says how the step ended.
 
-A finished run can have an unverified receipt. Choose **Receipt** to check the recorded evidence and download it. A mismatch can also indicate a difference in event formats. Keep the original and copy the diagnostic for the project owner. If the check is unavailable, reconnect and try again.
+The words of the agents stay with the run, so an earlier attempt still opens after you restart Yunta.
 
-## Review changes in Decision Desk
+### Write to an agent
 
-Decision Desk keeps the workflow stage above the review. Use the section buttons to switch between the plan, changed files, proof, findings, questions and notes as they become available. **Places** opens the full index. On wide screens the right panel keeps the question, open findings and consequences beside the evidence. In a narrow window the decision controls stay at the bottom.
+The box at the bottom names the agent it writes to, such as **To cap · builder**. Press the name to choose another agent at work. Write the message and choose **Send**. **Accepted by Yunta** means that Yunta has the message. The agent's reply appears in its row.
 
-![Decision Desk displays changed files, inline line-anchored review notes, and the pinned Approve and Adjust decision bar.](../assets/decision.png)
+- When the next agent has not started, your words wait in the box until it does.
+- **Interrupt turn…** ends the agent's turn and keeps the run open. What you wrote goes with it.
+- Each agent, each decision and the side chat keep their own text. It is there when you leave the run, come back or reload the page.
 
-1. Open **Changes** or select a file under **Places** and tap a line number. To select a range, choose **Extend selection** and tap the other line. A keyboard also supports **Shift+click**.
-2. Write concrete revision feedback—for example, *“Cap backoff at 30 seconds and cover attempt 64 overflow.”*—and choose **Keep note**. Saving a note keeps the decision open.
-3. Inspect each option's destination before clicking (here, **Adjust** routes to `revise` while **Approve** continues to `ship`).
-4. Review the confirmation sheet and confirm. If another actor resolves or updates the decision while you read, reload to inspect the live revision.
+## Answer a decision
 
-When a decision asks an owning team to authorize a published operation, **The change** and the confirmation sheet display the requester-submitted operation inputs read-only with control characters escaped.
+When a run needs an answer, the box holds the question, what to know before you answer it, and one button for each option. The arrow in a button names the step that the answer leads to.
 
-Use **Copy link** to share a deep link preserving `?place=` and `?lines=` (recipients still authenticate with their own permissions).
+1. Read what the question is about. The plan and the changes are cards in the thread, and each task or file opens beside it.
+2. Choose a line number to comment on a passage. For a range, choose **Extend selection** and then the last line, or use **Shift+click**.
+3. Choose **Quote in note**, write what should change, and choose **Keep note**. For example, *“Cap the wait at 30 seconds and cover attempt 64.”* Keeping a note does not answer the decision.
+4. Choose an option. The box shows what follows from it: the step the run goes to, where your notes go, and what you have not opened.
+5. Read to the end and confirm. If you left something unopened, open it or check that you go on without it.
 
-Signing pauses if the browser loses its connection. After you reconnect, review any changes before confirming. If another person replies first, the decision shows their recorded choice.
+If the run changes while you read, nothing is signed. Choose **Read again** to see what the answer does now. If another person answers first, the thread shows their answer.
 
-Inbox offers **Resume private note** when you leave a draft on a passage. It restores the passage and selection in the same tab. Signing sends your answers. Any unsent notes stay private under **Private notes** in the closed decision. You can copy the text or discard each note.
+- **An agent's questions** come in the same box, one below the other. Choose or write each answer, then choose **Send answers**. An answer marked **Assumed** is the agent's own guess, and it stands unless you change it.
+- **Several decisions** can be open in one run. The box shows one, and the others wait in the thread with an **Answer** button.
+- **A note you do not send** stays under the box, marked **Only here. It does not go with your answer.** Open it, remove it or send it later.
+- **A published operation** that waits for your team shows the values the requester submitted. Nobody checked them, so read them before you confirm.
+- **⋯ › Copy link** copies the address of what you are reading, with the lines you chose. Whoever opens it signs in with their own access.
+- **Without a connection**, nothing can be signed. The run catches up when you reconnect.
 
-In **Runs**, confirm the run and revision before you stop or resume it. If the connection drops, wait for the run list to refresh. If another client changes the run, close the dialog and review the new state before you try again. A budget grant increases the chosen limit. Resume a stopped run separately.
+### Answer a failure or a limit
 
-## Handle a failure during a review
+A step that failed stays open in the thread with its output, its attempts and its exit code. The box asks how the run goes on. The buttons are the engine's own options, so `yunta decide` and the other apps show the same words:
 
-1. Choose **Review failures** when a different run needs help. The alert leaves your current editor open.
-2. Check the project, workflow, step, attempts and exit code. If details are missing, refresh them before you confirm.
-3. **Retry step** uses the same base. **Stop run** ends this attempt. To check a new commit, stop the run, commit the fix and choose **Prepare correction**.
-4. Check the request and choose **Start run**. The original workspace, project and workflow stay fixed even when you open the run from another project. A correction gets a new work item. If the repository or workspace changes, start a separate run. The correction's page opens when it starts. Choose **Verify receipt** there when it finishes. **Delivery → Work items → History** links the correction to its source and shows delivery checks by commit.
-5. Choose **Resume private note** in **Inbox** to return to the open review and its text selection. Before the correction starts, **Back to my work** does the same.
+| Option | What it does |
+| --- | --- |
+| **Retry step** or **Retry as it was** | Runs the step again from the same commit. |
+| **Apply the new runner from here** | Goes on with the runner that your edited configuration names. |
+| **Grant 1 more visit** | Raises the limit that stopped the step and goes on. |
+| **Stop run** | Stops the run and keeps its branch and its record. |
 
-**Start run** reads the commit first. If it is still the original one, nothing starts. Commit your fix and choose **Start run** again. Choose **Repeat on the same commit** only when you intend to test the same base.
+- An option that is not available says why beside its name. Edit the configuration in another window and come back: the box reads it again.
+- When your configuration changed since the run started, the box lists what changed, such as `runners.builder  claude / opus -> codex / gpt-5.3-codex`.
+- A grant has a field for the amount, with the proposal in it. Write another amount as `yunta grant` takes it, such as `10m` or `20,000`. A grant carries only the amount, so a note stays in the box.
+- What you write with a retry goes to the agent that runs the step again.
+- When the engine refuses an answer, its reason shows in the box and your text stays.
+
+The alert **Review failures** in the header opens a run that failed while you work somewhere else. When several failed, it lists them. What you wrote in the first run waits in its box.
 
 [Practice with a missing file](../tutorial.md#recover-from-a-failed-command)
+
+## Ask about a run
+
+Choose **Side chat** to ask what a run is doing, why it did something or what comes next. A light model reads the run and answers beside the thread. It cannot change the run, and the agents never see it.
+
+1. Write a question, or choose one of those it suggests.
+2. Press **Enter** to ask. **Shift+Enter** adds a line.
+3. Choose a reference in the answer to go to that step, or to open the evidence it names.
+
+- To ask about a passage, choose its lines and then **Ask about this**.
+- The chat can draft a note, a message to an agent or a follow-up request. A button such as **Add to my note** puts the draft in the box. You send it.
+- If you write a question in the box, **Ask in side chat** takes its place as the main button.
+- Only you see your questions. The line under an answer says which model wrote it and what it cost. That spending is outside the run's budget.
+
+[Choose who answers and how much a day can cost](configure.md#set-up-the-side-chat) · [What a question can read](../explanation/security-and-sessions.md#questions-about-a-run)
+
+## Stop, resume and start over
+
+**⋯** in the header of a run holds the acts that no question asks for. Each one says what it does before you confirm.
+
+- **Stop run…** interrupts the work. A decision that is open stays open.
+- **Raise a limit…** grants more of a limit to a step or to the whole run. A stopped run stays stopped after a grant.
+- **Close run…** ends its sessions and removes its worktree and the local branch that is only its own. The record stays.
+- **Delete run…** also removes the record. It needs administrator access.
+
+The box of a stopped run says why it stopped and offers the ways to go on:
+
+- **Resume** goes on with the same run, on the commit it started from. If one of the run's own limits stopped it, raise that limit first. If a provider's limit stopped it, resume when the limit lifts. The run does not resume by itself.
+- **Change runner…** goes on with another provider or model.
+- **Start over** begins another run with what you write. Commit your fix first. The box says where the new run starts, such as **From a fresh base**, and the stopped run stays as it is.
+
+The rows under **Runs** offer the same acts without opening the run. There, **Grant cap…** raises a limit of a stopped run. Choose the limit, a step or **the whole run**, and the amount.
+
+If the process that runs the steps is lost, the header offers **Resume from checkpoint**.
+
+## Start what comes next
+
+A finished run ends with its outcome: the pull request or the commit, the checks, the branch and how long it took. To go on from there, write what should change next in the box and choose **Start follow-up**. The box says where the next run starts, such as **From this run's branch**. Each run links to the other.
+
+[Which change a follow-up starts from](cli.md#follow-a-finished-run)
+
+## Read the record
+
+Choose **Record** for everything the run wrote down. Questions in the side chat are not in it.
+
+- **Events** lists each recorded event. Filter it by step or type, and open an event to read it whole.
+- **Receipt** checks the evidence when you open it, and lets you download it. A mismatch can also mean that another version of Yunta wrote the run. Keep the original and choose **Copy diagnostic** for the owner of the project.
+- **Usage** shows the tokens, the limit and the cost of each session.
+- **Steps** lists every step, including those the run left out, with its visits and decisions. **Show the map** draws them.
+- **Details** says where the run works, what it can read and write, and which commit it started from.
+
+## Use the keyboard in a run
+
+Single letters work while you are not writing. Press **?** for this list on the screen.
+
+| Key | What it does |
+| --- | --- |
+| **Cmd+Enter** or **Ctrl+Enter** | Press the main button |
+| **c** | Write in the box |
+| **a** | Ask in the side chat |
+| **j** and **k** | Open the next or the previous thing to read |
+| **n** | Open the next thing you have not opened |
+| **[** | Open the record |
+| **Shift+↑** and **Shift+↓** | Choose several lines |
+| **Esc** | Close what is open |
 
 ## Compare periods in Health
 
@@ -117,26 +201,6 @@ Choose a project and period. Open a contributing run and use the browser Back bu
 Choose a workflow and select a metric to chart it. In **Volume**, switch between daily and weekly counts for longer periods. Use the arrow keys on the chart or choose **Table**, then open a date to inspect the runs behind the value. **Previous period** toggles the comparison. **Needs intervention** narrows the list to waiting and stopped runs.
 
 Delivery rate and median duration use finished runs. The daemon reports median duration for a whole project period. Rework counts runs that visit a step more than once. Cost trends use $3 per million weighted tokens and include every start in the cost per delivery. **System snapshot** shows the daemon’s totals and pricing for all workflows, along with safety and flaky test data. Retention, permissions and missing run details can limit trends. A change in pricing basis can prevent a comparison of the daemon’s cost figures.
-
-## Failure and cap decisions
-
-A failure or cap decision reads in the engine's words, the same as `yunta decide <run-id>` prints them. **The change** shows the question and, when your configuration changed since the run started, what changed:
-
-```text
-builder failed: the provider account's quota is exhausted
-
-Your .yunta/config.yaml changed since this run started:
-  runners.builder  claude / opus -> codex / gpt-5.3-codex
-```
-
-Each option's button carries the engine's label, such as **apply the new runner from here…**, and the confirmation and its **Sign** button say the same words. Once the decision is resolved, the page names the option it recorded by the same label. An option the decision withholds shows why beside its label.
-
-- The page reads an open decision again when the browser window regains focus. Edit your configuration in another window, come back, and the change shows without a reload. Choosing an option the decision withholds, such as `rebind` before anything changed, reads the decision again; if the fresh decision offers it, the confirmation opens. If a fresh read shows a different configuration change, or changes the option you are confirming, the confirmation closes and you choose again from what the page now shows. A note you typed stays.
-- A cap decision's `grant` opens with the proposed amount in its field, such as `7m 30s` under **grant this node 7m 30s more**. Sign to grant it, or replace it with another amount in the same notation as `yunta grant` takes. An empty field grants the proposal. The amount belongs to the grant's confirmation: choose **Back** and open **Stop**, and its note field holds only what you wrote there.
-- When the engine refuses your answer, such as an amount it cannot read or a runner the organization forbids, its words show under the field, your text stays in the field and the decision stays open.
-- After `rebind`, the page says what the engine applied, which is what your configuration gave when you signed: `applied runners.builder  claude / opus -> codex / gpt-5.3-codex`. After `grant`, it says what the engine granted: `granted node sort 7m 30s more of wall time`.
-
-To raise a stopped run's cap without a decision, choose **Grant cap…** on its row under **Runs**. Pick any cap, and for a cap a node holds pick a node of the run or leave **the whole run**; the token budget is the run's alone, so it asks for no node. Type the amount in the cap's notation, such as `10m` or `20,000`. The engine's refusal shows under the field, and after a grant the page shows the engine's answer beside the run's short id, such as `granted node sort 10m more of wall time`, until you open the dialog again or leave the page.
 
 ## Edit a workflow in Studio
 

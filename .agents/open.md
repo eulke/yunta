@@ -25,6 +25,11 @@ Paths: `crates/providers/src/port.rs`, `crates/domain/src/event.rs`
 
 `classify_provider_error` reads those causes from the words of the CLI's error, and `SessionFailureCause::RefusedModel` and `ContextExhausted` have no producer. Each cause comes from the CLI's structured protocol once its driver reads one; the variants no driver produces are deleted.
 
+### A run stopped by a provider's rate limit waits for a person
+Paths: `crates/domain/src/fold.rs`, `crates/engine/src/engine.rs`
+
+`run_stopped` records when the limit lifts and the fold keeps it as a `come_back` deadline, but nothing appends `deadline_reached` for it, so the run goes on only when somebody resumes it. The daemon resumes it once its tick covers that deadline as it covers the expiry of a gate.
+
 ### `ProxyConfig::private_hosts` is always empty
 Paths: `crates/sandbox/src/proxy.rs`, `crates/engine/src/exec_loop/confinement.rs`
 
@@ -51,9 +56,9 @@ Paths: `crates/domain/src/drift.rs`, `crates/engine/src/launch_check.rs`
 The runner of a node that names none is the first runner by name. A fallback that `rebind` adds under a name that sorts first becomes that runner. The default runner is a declared choice, frozen with the run.
 
 ### Screens offer different answers
-Paths: `crates/tui/src/state.rs`, `crates/bridge-slack/src/lib.rs`, `web/src/features/work/WorkPage.tsx`
+Paths: `crates/bridge-slack/src/lib.rs`, `web/src/features/work/WorkPage.tsx`
 
-A grant outside a decision takes any cap in the CLI and the web app, only the token budget in the terminal UI, and nothing in the desktop app. A bridge's answer to a decision does not say what `rebind` or `grant` applied. Every screen offers the same answers and reports what the engine applied.
+A bridge's answer to a decision does not say what `rebind` or `grant` applied. Every screen offers the same answers and reports what the engine applied.
 
 ### The New run script skips Windows
 Paths: `crates/tui/src/views/new_run.rs`, `crates/desktop/tests/desktop_contract.rs`, `crates/testkit/Cargo.toml`
@@ -64,6 +69,11 @@ The terminal UI and the desktop app run the New run script on Unix only, because
 Paths: `crates/sandbox/src/process.rs`, `crates/server/src/dispatch.rs`
 
 `sweep_marked_processes` runs only when a launch ends, so the processes of a daemon that crashed keep running on macOS. A panic in `drive_detached` records nothing in the run's log. A daemon sweeps the marks it finds at start, and a panicked drive records the run's stop.
+
+### A secret a document quotes is hidden in some answers only
+Paths: `crates/server/src/dispatch.rs`, `crates/engine/src/projection.rs`
+
+`run.thread`, `run.plan`, `run.changes` and `run.voice` replace the secrets the daemon knows. `decision.get` and `run.events` return a plan, a proof file or a diff as its author wrote it, so a secret quoted there reaches whoever may read the run. The secret is replaced once, when the document enters the log, and every answer reads it replaced.
 
 ### `read.allow` under `read.mode: open` is dropped without a word
 Paths: `crates/engine/src/exec_loop/confinement.rs`, `crates/providers/src/launch/resolve.rs`

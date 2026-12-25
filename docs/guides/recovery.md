@@ -76,14 +76,14 @@ yunta resume <run-id>
 
 `yunta grant` raises the run's token budget. `--cap` names another cap, and `--node <node>` raises it at that node only: `yunta grant <run-id> 20000 --cap session_tokens --node sort`. The run's token budget belongs to the run and takes no node.
 
-- **Amounts:** The amount takes the notation your configuration takes for the same limit: a whole number of weighted tokens, visits, or processes (`20000`), a duration of wall time (`10m`, `1h 30m`), or a size of memory or disk (`512MiB`, `2GiB`, or a bare number of bytes). `yunta grant <run-id> 10m --cap wall_time --node sort` prints `granted node sort 10m more of wall time`; `600000` for wall time is refused, because a duration needs its unit. Quote an amount that holds a space, such as `'1h 30m'`, so the shell passes it as one argument.
+- **Amounts:** The amount takes the notation your configuration takes for the same limit: a whole number of weighted tokens, visits, or processes (`20000`), a duration of wall time (`10m`, `1h 30m`), or a size of memory or disk (`512MiB`, `2GiB`, or a bare number of bytes). `yunta grant <run-id> 2 --cap visits --node sort` prints `Granted sort 2 more visits`. `600000` for wall time is refused, because a duration needs its unit. Quote an amount that holds a space, such as `'1h 30m'`, so the shell passes it as one argument.
 - **Only existing limits:** A grant adds to a limit the run has and never sets one. A cap the run does not limit, such as a token budget of `0` or wall time at a node with no `timeout` and no session wall limit, is refused, because there is nothing to raise.
 
 Pass `--runner <alternate-runner>` to `yunta resume` to continue an interrupted visit on another configured runner over the intact worktree with a deterministic Handover Digest, preserving all completed tasks and worktree changes.
 
 ### Multiple open decisions and binary Git conflicts
 
-- **Multiple open decisions:** Each reply resolves one decision; follow the next decision link in Decision Desk or inspect remaining open decisions with `yunta decide <run-id> --json`. Parallel tasks keep isolated worktrees while waiting.
+- **Multiple open decisions:** Each answer resolves one decision. The box of the run then shows the next one, and `yunta decide <run-id> --json` lists those still open. Parallel tasks keep isolated worktrees while waiting.
 - **Unresolved Git index conflicts:** When Git cannot write inline conflict markers (such as binary additions or edit/delete conflicts), inspect `git status` inside the task worktree under `<data_dir>/worktrees`, resolve and stage with `git add` or `git rm`, leave the commit to Yunta, and run `yunta resume <run-id>`.
 
 ### Native session resume vs. Handover Digest
@@ -118,9 +118,9 @@ A runner whose account runs out of quota or refuses its credential, with no fall
 builder failed: the provider account's quota is exhausted
   Your .yunta/config.yaml changed since this run started:
     runners.builder  claude / opus -> codex / gpt-5.3-codex
-  1. retry as it was (retry)
-  2. apply the new runner from here (rebind)
-  3. stop
+  1. Retry as it was (retry)
+  2. Apply the new runner from here (rebind)
+  3. Stop run (stop)
 ```
 
 `yunta decide <run-id> rebind` reads your configuration again, applies the definition it gives now to the failed node's runner and to each runner of its fallback chain, records one `runner_rebound` event per runner, and retries the node.
@@ -129,28 +129,22 @@ builder failed: the provider account's quota is exhausted
 - **Checks:** A new definition must pass the organization policy and gateway checks a start applies, and its provider must be one the run's start knew. The policy reads the run as `rebind` leaves it, so a new definition that replaces a model the policy forbids repairs the run. With nothing to apply, or a definition the checks refuse, the answer says why and the decision stays open.
 - **Other changes:** When other keys or the workflow changed too, the decision lists them. A live run keeps what it started with, and a new run takes them. Replay reads the recorded definitions, never your files.
 - **Limits:** The decision names only the runners the failed node reaches through its fallbacks, so a change to another runner is neither shown nor applied. Its heading names the file that defines the first runner that changed, even when two files changed runners. A node that names no runner takes the run's first runner by name, so a fallback that `rebind` adds under a name that sorts first becomes the runner of those nodes.
-- **Terminal review:** In `yunta tui`, the review reads the decision again when you return to the terminal window, so an edit made elsewhere shows there (see [Failure and cap decisions](tui.md#failure-and-cap-decisions)).
+- **Edits in another window:** The web app, the desktop app and `yunta tui` read the decision again when you come back to their window, so an edit made elsewhere shows there. [What each option does](web.md#answer-a-failure-or-a-limit)
 
 ### Grant more on a cap decision
 
-A node over a cap opens a decision that proposes a grant:
+A node that reaches a cap opens a decision that proposes a grant:
 
 ```text
-sort stopped: 82,063 weighted tokens, over its cap of 80,000
-  1. grant this node 20,000 more (grant)
-  2. stop
+sort stopped: 3 visits, at its limit of 3
+  1. Grant 1 more visit (grant)
+  2. Stop run (stop)
 ```
 
-`yunta decide <run-id> grant` grants the proposed amount: a quarter of the cap and at least what the node went over by, rounded up to a whole second of wall time or a whole MiB of memory or disk, and for the run's token budget never more than the organization's ceiling leaves above the run's cap. `yunta decide <run-id> grant --text 30000` grants another amount, written in the same notation as `yunta grant` takes. The answer prints the grant the engine recorded, such as `granted node sort 7m 30s more of wall time`. A stop and its proposal read in that notation too:
-
-```text
-sort stopped: 30m 1s of wall time, over its cap of 30m
-  1. grant this node 7m 30s more (grant)
-  2. stop
-```
+`yunta decide <run-id> grant` grants the proposed amount: a quarter of the cap and at least what the node went over by, rounded up to a whole second of wall time or a whole MiB of memory or disk, and for the run's token budget never more than the organization's ceiling leaves above the run's cap. `yunta decide <run-id> grant --text 2` grants another amount, written in the same notation as `yunta grant` takes. The proposals read in that notation too, such as `Grant 7m 30s more`, `Grant 20,000 more tokens`, or `Grant 512MiB more`. The answer prints the grant the engine recorded, such as `Granted sort 2 more visits`.
 
 - **Where a grant goes:** A grant of the run's token budget goes to the run. A grant of `session_tokens`, `wall_time`, `memory`, `processes`, `disk`, or `visits` goes to the node that stopped, and the retry runs under the raised limit.
-- **Organization ceiling:** The ceiling still wins. A run whose token budget is 80,000 under a ceiling of 90,000 is offered `grant the run 10,000 more`, a typed amount over that room is refused, and a run already at the ceiling sees `grant` withheld with the reason.
+- **Organization ceiling:** The ceiling still wins. A run whose token budget is 80,000 under a ceiling of 90,000 is offered `Grant the run 10,000 more tokens`, a typed amount over that room is refused, and a run already at the ceiling sees `grant` withheld with the reason.
 - **A grant raises a limit:** A grant adds to a limit and never sets one, so a grant of a cap the run does not limit where the grant applies is refused with `grant_no_limit`.
 
 ## Live backups, restore, and diagnostics

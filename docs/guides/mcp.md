@@ -60,7 +60,15 @@ Check that the workflow and repository match your intent. Then ask the assistant
 
 ## Review the same run
 
-Ask the assistant for the status of that run, or open it in the [web app](web.md) with `yunta open <run-id>`. Use the same server and project. Check the destination in `run_get`. Inspect the diff, checks, and any quoted operation inputs before you choose a route. If `can_resolve` is false, ask an authorized approver to review the decision.
+Ask the assistant to read that run, or open it in the [web app](web.md) with `yunta open <run-id>`. Use the same server and project. `run_thread` returns the run from top to bottom in the words every screen shows, and says whether it needs you. `run_plan` returns the plan with its proofs, `run_changes` the changed files and their lines, and `run_voice` what one agent said and did. Check the destination in `run_get`. Inspect the diff, checks, and any quoted operation inputs before you choose a route. If `can_resolve` is false, ask an authorized approver to review the decision.
+
+## Ask about a run
+
+Your assistant can answer from what it reads, or put the question to the [side chat](web.md#ask-about-a-run) of the run with `side_chat_ask`. The side chat spends your tokens, outside the run's budget, and changes nothing in the run.
+
+> Ask the side chat of this run why the check failed. Show me the answer and what it is based on.
+
+The answer grows. The assistant reads the rest with `side_chat_get`, and `side_chat_stop` ends it. A draft in the answer has not been sent. Read it before you let the assistant use it.
 
 ## Review a failure with your assistant
 

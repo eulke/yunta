@@ -69,6 +69,26 @@ Your choices apply to this run only. **Workflow default** undoes them.
 
 A setup check can find an installed CLI even when it cannot complete a turn. It cannot confirm provider access or remaining credits. A quota warning means a turn in this project exhausted that provider's quota within the past hour. It clears after a successful turn on that provider, after an hour, or when the daemon restarts. A test turn can cost money. Send one only if you want to test access to the provider. The provider can choose a different model for that test.
 
+### Set up the side chat
+
+Questions about a run need no setup when the run uses Claude Code or Codex. The provider that the run already uses answers with a light model. To choose who answers and what a day can cost, edit your personal configuration (`~/.yunta/config.yaml`), or the machine or organization layer:
+
+```yaml
+version: 1
+runners:
+  answers:
+    provider: codex
+side_chat:
+  runner: answers
+  weighted_tokens_per_day: 500000
+```
+
+- **Name a runner** when the run uses Antigravity or another ACP CLI. Those CLIs keep their conversations, so they cannot answer.
+- **Turn it off** with `side_chat.enabled: false`. A project file can turn it off and lower the day's ceiling. It cannot name the runner or raise the ceiling.
+- **Nobody can ask** with `sandbox: external`, or while the project is at its own spending ceiling.
+
+A change applies to the next question. [What each key means](../reference/cli-and-config.md#side-chat-keys) · [What a question can read](../explanation/security-and-sessions.md#questions-about-a-run)
+
 ### Corporate TLS root CAs and upstream proxies
 
 When a corporate TLS-inspecting proxy or internal certificate authority signs outbound HTTPS connections, set `network.ca_bundle` and `network.upstream_proxy` in the machine (`/etc/yunta/config.yaml`), organization, or personal (`~/.yunta/config.yaml`) layer—never in repository `.yunta/config.yaml`:
@@ -167,6 +187,6 @@ yunta decide <run-id> ship
 yunta status <run-id> --json
 ```
 
-Verify the receipt (`yunta verify <run-id> --json`) once finished. For workflows waiting on an external forge gate, run `yunta sync <run-id>` to refresh status.
+Verify the receipt (`yunta verify <run-id> --json`) once finished. A gate that the forge answers takes no note in Yunta. Comment on the pull request instead. The gate answers itself once the pull request reaches a state that its options name, such as approved, merged, or closed. `yunta sync <run-id>` asks the forge at once.
 
 [Choose a workflow from the gallery](../gallery.md) · [Start runs from GitHub, Jira, or Slack](bridges.md) · [CLI and config reference](../reference/cli-and-config.md)

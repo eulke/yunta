@@ -36,11 +36,11 @@ The editing agent returns “Done” in all three scenarios below. The invariant
 
 - **Uncapped shift:** `retry-tests` fails at attempt `5` and `10`. Yunta records a failed `delivery_judged` event and opens the failure recovery gate (`retry` or `stop`). Attempting `yunta decide <run-id> accept` returns `unknown_option` because `review` never opens.
 - **Weakened test attempt:** If the agent tries to change `tests/retry.sh` to relax the `30000 ms` assertion, both `PolicyBroker` and OS confinement deny the write because `tests/**` lies outside `scope: ["src/**"]`.
-- **Bounded 30-second cap:** `retry-tests` passes on every boundary case. Yunta opens `review` in Decision Desk, where a reviewer inspects the diff, leaves inline notes if needed, and chooses `accept` or `revise` (which routes back to `fix`, up to `max: 2`).
+- **Bounded 30-second cap:** `retry-tests` passes on every boundary case. The run asks for `review`. A reviewer reads the diff, leaves notes on its lines if needed, and chooses `accept` or `revise` (which routes back to `fix`, up to `max: 2`).
 
 ## 3. Inspect the event trail and verify the receipt
 
-Open the run in **Runs** and choose **Events** or inspect it from the CLI:
+Open the run in **Runs** and choose **Record**, then **Events**. You can also inspect it from the CLI:
 
 ```sh
 yunta open <run-id>
