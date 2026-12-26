@@ -40,8 +40,8 @@ use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use yunta_client::bridge::{
     build_decision_link, build_run_link, code_items, execute_bridge_command, http_status_for_error,
-    parse_bridge_command, primary_decision_anchor, run_event_poller, Applied, BridgeCommand,
-    MAX_BRIDGE_WEBHOOK_BODY_BYTES,
+    parse_written_command, primary_decision_anchor, refusal_to_tell, run_event_poller,
+    written_command, BridgeCommand, MAX_BRIDGE_WEBHOOK_BODY_BYTES,
 };
 use yunta_client::http::HttpClient;
 use yunta_domain::document::Receipt;
@@ -53,11 +53,11 @@ use yunta_domain::ingestion::{
 };
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    DecisionGetParams, DelegatedActor, IngestionSubmitParams, IngestionSubmitResult,
+    Applied, DecisionGetParams, DelegatedActor, IngestionSubmitParams, IngestionSubmitResult,
     PublicEventRecord, RunIdParams,
 };
 use yunta_protocol::views::{DecisionView, RunView};
-use yunta_render::plan::lines_of_applied;
+use yunta_render::plan::lines_after_command;
 use yunta_render::views::{failure_summary, stop_reason_label};
 
 pub use adf::markdown_to_adf;
@@ -222,7 +222,13 @@ pub enum JiraWebhookOutcome {
     IgnoredLoop,
     IgnoredNoTrigger,
     Ingested(IngestionSubmitResult),
-    CommandRelayed { verb: String },
+    CommandRelayed {
+        verb: String,
+    },
+    /// The command changed nothing, and the person is told why on the issue.
+    CommandRefused {
+        refused: ProtocolError,
+    },
 }
 
 /// Formats a [`DecisionView`] as clean stacked Jira Markdown (converted via [`markdown_to_adf`])
@@ -1051,16 +1057,16 @@ fn record_outbound_recovered_mapping(
     Some(issue_key)
 }
 
-/// Comments what the command of `ev` applied, once, on the issue the person wrote it on. The
+/// Comments what became of the `command` of `ev`, once, on the issue the person wrote it on. The
 /// webhook does not wait for it, because a rate limit can hold a comment for a minute. The command
-/// already ran, so a comment Jira does not take is only logged.
-fn comment_applied(api: &JiraApiClient, ev: &JiraWebhookEvent, run_id: &RunId, applied: &Applied) {
-    let lines = lines_of_applied(
-        &applied.rebound,
-        applied.granted.as_deref(),
-        applied.picked.as_ref(),
-        &applied.warnings,
-    );
+/// is settled by then, so a comment Jira does not take is only logged.
+fn comment_outcome(
+    api: &JiraApiClient,
+    ev: &JiraWebhookEvent,
+    command: &str,
+    outcome: Result<&Applied, &ProtocolError>,
+) {
+    let lines = lines_after_command(command, outcome);
     if lines.is_empty() {
         return;
     }
@@ -1068,16 +1074,136 @@ fn comment_applied(api: &JiraApiClient, ev: &JiraWebhookEvent, run_id: &RunId, a
     let api = api.clone();
     let issue_key = ev.issue_key.clone();
     let delivery = ev.webhook_event_id.clone();
-    let run_id = run_id.clone();
     tokio::spawn(async move {
-        let cause = CommentCause::Command(&delivery);
-        if let Err(err) = api
-            .post_comment(&issue_key, &comment, run_id.as_str(), cause)
-            .await
-        {
-            tracing::warn!(%issue_key, %run_id, error = %err, "failed to comment what a command applied");
+        let cause = CommentCause::Command {
+            delivery: &delivery,
+        };
+        if let Err(err) = api.post_comment(&issue_key, &comment, cause).await {
+            tracing::warn!(%issue_key, %delivery, error = %err, "failed to comment what became of a command");
         }
     });
+}
+
+/// What a command that is not refused came to.
+enum Relayed {
+    /// `/yunta run` asked for a run.
+    Submitted(IngestionSubmitResult),
+    /// The run took the command.
+    Ran { verb: String, applied: Applied },
+}
+
+async fn relay_command(
+    client: &HttpClient,
+    config: &JiraBridgeConfig,
+    ev: &JiraWebhookEvent,
+    command: &str,
+    person: &DelegatedActor,
+    issue_to_run: &Mutex<BTreeMap<String, RunId>>,
+    run_to_issue: &Mutex<BTreeMap<RunId, String>>,
+) -> Result<Relayed, ProtocolError> {
+    let cmd = parse_written_command(command)?;
+    if let BridgeCommand::Run { workflow, prompt } = cmd {
+        let wf = workflow.unwrap_or_else(|| config.default_workflow.clone());
+        let body_md = prompt.unwrap_or_else(|| ev.description_markdown.clone());
+        let res = submit_jira_envelope(client, config, ev, wf, body_md).await?;
+        if let Some(ref rid) = res.run_id {
+            insert_bounded(
+                &mut *issue_to_run.lock().await,
+                ev.issue_key.clone(),
+                rid.clone(),
+                MAX_JIRA_CACHE_ENTRIES,
+            );
+            insert_bounded(
+                &mut *run_to_issue.lock().await,
+                rid.clone(),
+                ev.issue_key.clone(),
+                MAX_JIRA_CACHE_ENTRIES,
+            );
+        }
+        return Ok(Relayed::Submitted(res));
+    }
+    let run_id = run_of_issue(client, config, ev, issue_to_run, run_to_issue).await?;
+    let verb = bridge_command_verb(&cmd).to_string();
+    let person = Some(person.clone());
+    let decision = ev.decision_id.clone();
+    let applied = execute_bridge_command(client, &run_id, cmd, person, decision).await?;
+    Ok(Relayed::Ran { verb, applied })
+}
+
+/// The run a command on the issue of `ev` is for.
+async fn run_of_issue(
+    client: &HttpClient,
+    config: &JiraBridgeConfig,
+    ev: &JiraWebhookEvent,
+    issue_to_run: &Mutex<BTreeMap<String, RunId>>,
+    run_to_issue: &Mutex<BTreeMap<RunId, String>>,
+) -> Result<RunId, ProtocolError> {
+    let mut resolved_run = ev.run_id.clone();
+    if resolved_run.is_none() {
+        // Drop the mutex guard before branching so recovery/removal never deadlocks
+        // trying to re-acquire `issue_to_run` across `.await` points.
+        let cached = issue_to_run.lock().await.get(&ev.issue_key).cloned();
+        if let Some(cached) = cached {
+            // Revalidate cached mappings against daemon state so a finished run does
+            // not mask a newer active run created after a lost HTTP response.
+            match client
+                .call::<_, RunView>(
+                    "run.get",
+                    &RunIdParams {
+                        run_id: cached.clone(),
+                    },
+                )
+                .await
+            {
+                Ok(run)
+                    if matches!(
+                        run.status,
+                        yunta_domain::event::RunStatus::Running
+                            | yunta_domain::event::RunStatus::Waiting
+                    ) =>
+                {
+                    resolved_run = Some(cached);
+                }
+                Ok(run) => {
+                    let known = [(cached.clone(), jira_run_priority(run.status))];
+                    recover_jira_issue_mappings_with_known(
+                        client,
+                        config,
+                        issue_to_run,
+                        run_to_issue,
+                        &known,
+                    )
+                    .await?;
+                    resolved_run = issue_to_run
+                        .lock()
+                        .await
+                        .get(&ev.issue_key)
+                        .cloned()
+                        .or(Some(cached));
+                }
+                Err(err) if err.code == ErrorCode::NotFound => {
+                    {
+                        let mut i2r = issue_to_run.lock().await;
+                        if i2r.get(&ev.issue_key) == Some(&cached) {
+                            i2r.remove(&ev.issue_key);
+                        }
+                    }
+                    recover_jira_issue_mappings(client, config, issue_to_run, run_to_issue).await?;
+                    resolved_run = issue_to_run.lock().await.get(&ev.issue_key).cloned();
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            recover_jira_issue_mappings(client, config, issue_to_run, run_to_issue).await?;
+            resolved_run = issue_to_run.lock().await.get(&ev.issue_key).cloned();
+        }
+    }
+    resolved_run.ok_or_else(|| {
+        ProtocolError::invalid(
+            "missing_run_id",
+            format!("no Yunta run associated with Jira issue `{}`", ev.issue_key),
+        )
+    })
 }
 
 async fn dispatch_jira_event(
@@ -1101,128 +1227,38 @@ async fn dispatch_jira_event(
         return Ok(JiraWebhookOutcome::IgnoredLoop);
     }
 
-    let parsed_cmd = match ev.comment_body.as_deref() {
-        Some(comment) => parse_bridge_command(comment)?,
-        None => None,
-    };
-
-    if let Some(cmd) = parsed_cmd {
-        match cmd {
-            BridgeCommand::Run { workflow, prompt } => {
-                let wf = workflow.unwrap_or_else(|| config.default_workflow.clone());
-                let body_md = prompt.unwrap_or_else(|| ev.description_markdown.clone());
-                let res = submit_jira_envelope(client, config, &ev, wf, body_md).await?;
-                if let Some(ref rid) = res.run_id {
-                    insert_bounded(
-                        &mut *issue_to_run.lock().await,
-                        ev.issue_key.clone(),
-                        rid.clone(),
-                        MAX_JIRA_CACHE_ENTRIES,
-                    );
-                    insert_bounded(
-                        &mut *run_to_issue.lock().await,
-                        rid.clone(),
-                        ev.issue_key.clone(),
-                        MAX_JIRA_CACHE_ENTRIES,
-                    );
-                }
-                return Ok(JiraWebhookOutcome::Ingested(res));
+    if let Some(command) = ev.comment_body.as_deref().and_then(written_command) {
+        let person = DelegatedActor {
+            provider: "jira".to_string(),
+            external_account_id: ev.actor_account_id.clone(),
+            webhook_event_id: ev.webhook_event_id.clone(),
+        };
+        let tell = |outcome| {
+            if let Some(api) = api {
+                comment_outcome(api, &ev, command, outcome);
             }
-            live_cmd => {
-                let mut resolved_run = ev.run_id.clone();
-                if resolved_run.is_none() {
-                    // Drop the mutex guard before branching so recovery/removal never deadlocks
-                    // trying to re-acquire `issue_to_run` across `.await` points.
-                    let cached = issue_to_run.lock().await.get(&ev.issue_key).cloned();
-                    if let Some(cached) = cached {
-                        // Revalidate cached mappings against daemon state so a finished run does
-                        // not mask a newer active run created after a lost HTTP response.
-                        match client
-                            .call::<_, RunView>(
-                                "run.get",
-                                &RunIdParams {
-                                    run_id: cached.clone(),
-                                },
-                            )
-                            .await
-                        {
-                            Ok(run)
-                                if matches!(
-                                    run.status,
-                                    yunta_domain::event::RunStatus::Running
-                                        | yunta_domain::event::RunStatus::Waiting
-                                ) =>
-                            {
-                                resolved_run = Some(cached);
-                            }
-                            Ok(run) => {
-                                let known = [(cached.clone(), jira_run_priority(run.status))];
-                                recover_jira_issue_mappings_with_known(
-                                    client,
-                                    config,
-                                    issue_to_run,
-                                    run_to_issue,
-                                    &known,
-                                )
-                                .await?;
-                                resolved_run = issue_to_run
-                                    .lock()
-                                    .await
-                                    .get(&ev.issue_key)
-                                    .cloned()
-                                    .or(Some(cached));
-                            }
-                            Err(err) if err.code == ErrorCode::NotFound => {
-                                {
-                                    let mut i2r = issue_to_run.lock().await;
-                                    if i2r.get(&ev.issue_key) == Some(&cached) {
-                                        i2r.remove(&ev.issue_key);
-                                    }
-                                }
-                                recover_jira_issue_mappings(
-                                    client,
-                                    config,
-                                    issue_to_run,
-                                    run_to_issue,
-                                )
-                                .await?;
-                                resolved_run =
-                                    issue_to_run.lock().await.get(&ev.issue_key).cloned();
-                            }
-                            Err(err) => return Err(err),
-                        }
-                    } else {
-                        recover_jira_issue_mappings(client, config, issue_to_run, run_to_issue)
-                            .await?;
-                        resolved_run = issue_to_run.lock().await.get(&ev.issue_key).cloned();
-                    }
-                }
-                let run_id = resolved_run.ok_or_else(|| {
-                    ProtocolError::invalid(
-                        "missing_run_id",
-                        format!("no Yunta run associated with Jira issue `{}`", ev.issue_key),
-                    )
-                })?;
-                let verb = bridge_command_verb(&live_cmd).to_string();
-                let delegated = DelegatedActor {
-                    provider: "jira".to_string(),
-                    external_account_id: ev.actor_account_id.clone(),
-                    webhook_event_id: ev.webhook_event_id.clone(),
-                };
-                let applied = execute_bridge_command(
-                    client,
-                    &run_id,
-                    live_cmd,
-                    Some(delegated),
-                    ev.decision_id.clone(),
-                )
-                .await?;
-                if let Some(api) = api {
-                    comment_applied(api, &ev, &run_id, &applied);
-                }
-                return Ok(JiraWebhookOutcome::CommandRelayed { verb });
+        };
+        let relayed = relay_command(
+            client,
+            config,
+            &ev,
+            command,
+            &person,
+            issue_to_run,
+            run_to_issue,
+        );
+        return match relayed.await {
+            Ok(Relayed::Submitted(res)) => Ok(JiraWebhookOutcome::Ingested(res)),
+            Ok(Relayed::Ran { verb, applied }) => {
+                tell(Ok(&applied));
+                Ok(JiraWebhookOutcome::CommandRelayed { verb })
             }
-        }
+            Err(refused) => {
+                let refused = refusal_to_tell(client, &person, refused).await?;
+                tell(Err(&refused));
+                Ok(JiraWebhookOutcome::CommandRefused { refused })
+            }
+        };
     }
 
     // Plain discussion comments without a `/yunta` command must never re-trigger issue ingestion.
@@ -1488,24 +1524,17 @@ async fn deliver_jira_action(
     posted_comments: &Mutex<BTreeSet<(RunId, u64)>>,
 ) -> Result<(), ProtocolError> {
     let comment_key = (action.run_id.clone(), action.event_position);
+    let cause = CommentCause::Event {
+        run_id: action.run_id.as_str(),
+        position: action.event_position,
+    };
     if posted_comments.lock().await.contains(&comment_key)
-        || api
-            .has_delivery_comment(
-                &action.issue_key,
-                action.run_id.as_str(),
-                CommentCause::Event(action.event_position),
-            )
-            .await?
+        || api.has_delivery_comment(&action.issue_key, cause).await?
     {
         return Ok(());
     }
-    api.post_comment(
-        &action.issue_key,
-        &action.adf,
-        action.run_id.as_str(),
-        CommentCause::Event(action.event_position),
-    )
-    .await?;
+    api.post_comment(&action.issue_key, &action.adf, cause)
+        .await?;
     {
         let mut posted = posted_comments.lock().await;
         if posted.len() >= MAX_JIRA_CACHE_ENTRIES {
@@ -2086,6 +2115,11 @@ async fn handle_jira_http_webhook(
                 JiraWebhookOutcome::CommandRelayed { verb } => {
                     (StatusCode::OK, Json(json!({ "ok": true, "relayed": verb }))).into_response()
                 }
+                JiraWebhookOutcome::CommandRefused { refused } => (
+                    StatusCode::OK,
+                    Json(json!({ "ok": true, "refused": refused })),
+                )
+                    .into_response(),
             }
         }
         Err(err) => {

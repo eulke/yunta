@@ -1777,6 +1777,11 @@ nodes:
     /// The status the bridge answers Jira with once the person comments `text` on the issue. The
     /// same `event` is the same delivery.
     async fn comments(&self, event: &str, text: &str) -> u16 {
+        self.comments_as("acct-bob", event, text).await
+    }
+
+    /// As [`Self::comments`], from the Jira account `person`. The bridge knows only `acct-bob`.
+    async fn comments_as(&self, person: &str, event: &str, text: &str) -> u16 {
         let event = JiraWebhookEvent {
             webhook_event_id: event.into(),
             issue_key: "PAY-7".into(),
@@ -1785,7 +1790,7 @@ nodes:
             issue_type: None,
             labels: Vec::new(),
             status_name: None,
-            actor_account_id: "acct-bob".into(),
+            actor_account_id: person.into(),
             actor_account_type: "atlassian".into(),
             actor_groups: Vec::new(),
             reporter_account_type: None,
@@ -1834,7 +1839,6 @@ nodes:
                 "key": JIRA_BRIDGE_PROPERTY_KEY,
                 "value": {
                     "origin": "bridge-jira",
-                    "run_id": self.run,
                     "webhook_event_id": event,
                 },
             }],
@@ -1940,9 +1944,124 @@ async fn a_command_in_jira_leaves_one_comment_with_what_it_applied() {
     jira.stop().await;
 }
 
+/// A person whose command is refused reads why on the same issue, in one comment that names the
+/// command: one nobody can read, a model that is not there or that the organization forbids, a
+/// step that is not there. The words are the ones the shell prints, and the delivery counts as
+/// handled, so Jira does not send it again. The run keeps its log, and the same delivery again
+/// says nothing and runs nothing, even when the command would be taken by then. A person the
+/// bridge does not know is told nothing.
+///
+/// Reached by: `crates/client/src/bridge.rs`, `crates/bridge-jira/src/lib.rs`, `crates/bridge-jira/src/api.rs`, `crates/render/src/plan.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_command_refused_in_jira_is_answered_there_once() {
+    let (sent, mut said) = tokio::sync::mpsc::unbounded_channel();
+    let jira = RunInJira::with(axum::routing::post(
+        move |axum::extract::Path(issue): axum::extract::Path<String>,
+              axum::Json(comment): axum::Json<serde_json::Value>| async move {
+            if !tells_an_event(&comment) {
+                sent.send((issue, comment)).unwrap();
+            }
+            axum::http::StatusCode::CREATED
+        },
+    ))
+    .await;
+    let on_the_issue = |comment| Some(("PAY-7".to_owned(), comment));
+    let log = || jira.engine.events_for_run(&jira.run).unwrap().len();
+    // The organization allows one model from here on.
+    jira.engine
+        .set_active_policy(Some(yunta_domain::policy::OrgPolicy {
+            trusted_identity_mapping: true,
+            models_allow: vec!["haiku".into()],
+            ..Default::default()
+        }));
+    let before = log();
+
+    let early = "/yunta resume --model claude/claude-haiku-5-5";
+    let no_node = format!(
+        "fix: run '{}' has no node 'nowhere'; name a node of its workflow",
+        jira.run
+    );
+    let refused = [
+        (
+            "ev-typo",
+            "/yunta stopp",
+            vec![
+                "invalid [invalid_bridge_command]: /yunta stopp",
+                "fix: error: unrecognized subcommand 'stopp'",
+                "tip: a similar subcommand exists: 'stop'",
+                "Usage: /yunta [OPTIONS] <COMMAND>",
+            ],
+        ),
+        (
+            "ev-model",
+            "/yunta decide retry --model acme/haiku",
+            vec![
+                "invalid [unknown_provider]: /yunta decide retry --model acme/haiku",
+                "fix: There is no provider 'acme'. Use one of: claude, codex, antigravity.",
+            ],
+        ),
+        (
+            "ev-policy",
+            "/yunta decide retry --model claude/claude-opus-5-6",
+            vec![
+                "refused [policy_model_denied]: /yunta decide retry --model claude/claude-opus-5-6",
+                "fix: model 'claude-opus-5-6' is not allowed by organization policy (allowed: \
+                 haiku)",
+            ],
+        ),
+        (
+            "ev-step",
+            "/yunta grant 5 --cap visits --node nowhere",
+            vec![
+                "invalid [unknown_node]: /yunta grant 5 --cap visits --node nowhere",
+                &no_node,
+            ],
+        ),
+        (
+            "ev-early",
+            early,
+            vec![
+                "invalid [failure_waits]: /yunta resume --model claude/claude-haiku-5-5",
+                "fix: plan failed and waits for an answer. Answer it with retry and the model.",
+            ],
+        ),
+    ];
+    for (delivery, command, lines) in refused {
+        assert_eq!(jira.comments(delivery, command).await, 200, "{command}");
+        let comment = jira.comment(delivery, &lines);
+        assert_eq!(
+            within("Jira getting why a command is refused", said.recv()).await,
+            on_the_issue(comment)
+        );
+        assert_eq!(jira.comments(delivery, command).await, 409, "{command}");
+    }
+    let stranger = "acct-stranger";
+    let typo = jira.comments_as(stranger, "ev-stranger-1", "/yunta stopp");
+    assert_eq!(typo.await, 400);
+    let stop = jira.comments_as(stranger, "ev-stranger-2", "/yunta stop");
+    assert_eq!(stop.await, 403);
+    assert_eq!(log(), before, "a refused command changes nothing");
+
+    let retry = "/yunta decide retry --model claude/claude-haiku-5-5";
+    assert_eq!(jira.comments("ev-retry", retry).await, 200);
+    let comment = jira.comment("ev-retry", &["goes on with Haiku 5.5"]);
+    assert_eq!(
+        within("Jira getting what the retry applied", said.recv()).await,
+        on_the_issue(comment),
+        "nothing was said of a delivery sent again, or to a person the bridge does not know"
+    );
+    jira.works().await;
+    assert_eq!(jira.comments("ev-stop", "/yunta stop").await, 200);
+    let stopped = log();
+    assert_eq!(jira.comments("ev-early", early).await, 409);
+    assert_eq!(log(), stopped, "a refused command does not run later");
+    assert!(said.try_recv().is_err(), "nothing else is said");
+    jira.stop().await;
+}
+
 /// Jira that is slow to take the comment on what a command applied, and then refuses it, changes
 /// nothing: the bridge answers the delivery at once, and the same delivery again neither runs the
-/// command nor comments a second time.
+/// command nor comments a second time. The same holds for a command that is refused.
 ///
 /// Reached by: `crates/bridge-jira/src/lib.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
@@ -1984,5 +2103,22 @@ async fn a_comment_jira_refuses_changes_nothing_of_its_command() {
     .await;
     let comment = jira.comment("ev-again", &["granted the run 7 more node visits"]);
     assert_eq!(said, Some(comment));
+
+    let refused = "/yunta grant 5 --cap bananas";
+    let log = jira.engine.events_for_run(&jira.run).unwrap().len();
+    assert_eq!(jira.comments("ev-refused", refused).await, 200);
+    let said = within("the bridge saying why the grant is refused", tried.recv()).await;
+    let lines = [
+        "invalid [invalid_cap]: /yunta grant 5 --cap bananas",
+        "fix: unknown cap 'bananas'; expected one of tokens, session_tokens, wall_time, visits, \
+         memory, processes, disk",
+    ];
+    assert_eq!(said, Some(jira.comment("ev-refused", &lines)));
+    assert_eq!(jira.comments("ev-refused", refused).await, 409);
+    refuses.notify_waiters();
+    assert_eq!(jira.comments("ev-refused", refused).await, 409);
+    let after = jira.engine.events_for_run(&jira.run).unwrap().len();
+    assert_eq!(after, log, "a refused command changes nothing");
+    assert!(tried.try_recv().is_err(), "nothing else is said");
     jira.stop().await;
 }

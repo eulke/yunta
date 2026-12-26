@@ -2797,11 +2797,8 @@ impl Dispatcher {
                     now_epoch_ms(),
                 )?;
                 self.check_delegated_replay_not_seen(replay.as_ref())?;
-                if replay.is_some() {
-                    eng.validate_resume_run(&p)?;
-                    self.commit_delegated_approval_replay(replay.as_ref())?;
-                }
-                let mut resumed = eng.commit_resume(&p, effective_actor.clone())?;
+                let relay_key = replay.map(|r| r.replay_key);
+                let mut resumed = eng.commit_resume(&p, effective_actor.clone(), relay_key)?;
                 let early = p.return_after_commit;
                 resumed.run = self
                     .drive_on(&eng, &p.run_id, effective_actor, early, auth.remote)
@@ -5896,6 +5893,16 @@ impl Dispatcher {
                 to_val(AckResult {
                     ok: true,
                     detail: Some(format!("appended {count} events")),
+                })
+            }
+            "delegation.claim" => {
+                let person: DelegatedActor = parse_params(params)?;
+                let (_, _, replay) =
+                    self.prepare_delegated_bridge_actor(auth, actor, Some(&person))?;
+                self.commit_delegated_approval_replay(replay.as_ref())?;
+                to_val(AckResult {
+                    ok: true,
+                    detail: None,
                 })
             }
             "worker.voice_stream" => {

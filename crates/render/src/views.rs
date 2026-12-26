@@ -2070,12 +2070,17 @@ pub fn render_error(err: &ProtocolError) -> Document {
     if let Some(report) = PreflightReport::of_refusal(err) {
         return render_preflight(&report);
     }
-    let code_text = error_code_label(err.code);
-    let title = match &err.rule {
-        Some(rule) => format!("{code_text} [{rule}]"),
-        None => code_text.to_string(),
-    };
-    Document::new().with(problem_callout(title, Some(&err.fix)))
+    Document::new().with(problem_callout(error_title(err), Some(&err.fix)))
+}
+
+/// `refused [parallel_runs]`: the kind of `err` and its rule, as every surface titles it.
+#[must_use]
+pub(crate) fn error_title(err: &ProtocolError) -> String {
+    let kind = error_code_label(err.code);
+    match &err.rule {
+        Some(rule) => format!("{kind} [{rule}]"),
+        None => kind.to_owned(),
+    }
 }
 
 /// Maps a [`RunStatus`] to its semantic [`Tone`].

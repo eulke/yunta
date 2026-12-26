@@ -257,7 +257,7 @@ runners:
 }
 
 #[tokio::test]
-async fn validate_resume_run_refuses_unknown_or_ambiguous_runner_override_without_org_policy() {
+async fn resume_run_refuses_unknown_or_ambiguous_runner_override_without_org_policy() {
     let fixture = setup_repo(
         "\
 version: 1
@@ -328,28 +328,36 @@ nodes:
 
     // 1. Unknown runner override fails closed even with zero OrgPolicy.
     let unknown_err = engine
-        .validate_resume_run(&RunResumeParams {
-            run_id: run.id.clone(),
-            grant_tokens: None,
-            runner_override: Some(RunnerName::parse("totally-unknown").unwrap()),
-            model: None,
-            return_after_commit: false,
-            delegated_actor: None,
-        })
-        .expect_err("unknown runner override must fail validate_resume_run");
+        .resume_run(
+            &RunResumeParams {
+                run_id: run.id.clone(),
+                grant_tokens: None,
+                runner_override: Some(RunnerName::parse("totally-unknown").unwrap()),
+                model: None,
+                return_after_commit: false,
+                delegated_actor: None,
+            },
+            yunta_domain::event::Actor::engine(),
+        )
+        .await
+        .expect_err("unknown runner override must fail resume_run");
     assert_eq!(unknown_err.rule.as_deref(), Some("unknown_provider"));
 
     // 2. Bare `claude` override under ambiguous `claude-us`/`claude-eu` bindings fails closed.
     let ambig_err = engine
-        .validate_resume_run(&RunResumeParams {
-            run_id: run.id,
-            grant_tokens: None,
-            runner_override: Some(RunnerName::parse("claude").unwrap()),
-            model: None,
-            return_after_commit: false,
-            delegated_actor: None,
-        })
-        .expect_err("ambiguous bare CLI runner override must fail validate_resume_run");
+        .resume_run(
+            &RunResumeParams {
+                run_id: run.id,
+                grant_tokens: None,
+                runner_override: Some(RunnerName::parse("claude").unwrap()),
+                model: None,
+                return_after_commit: false,
+                delegated_actor: None,
+            },
+            yunta_domain::event::Actor::engine(),
+        )
+        .await
+        .expect_err("ambiguous bare CLI runner override must fail resume_run");
     assert_eq!(
         ambig_err.rule.as_deref(),
         Some("ambiguous_cli_gateway_binding")

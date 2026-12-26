@@ -7606,7 +7606,13 @@ impl Engine {
                     batch.push((created.actor, EventBody::RunCorrectionLinked { original }));
                 }
                 self.store
-                    .append_admitted_batch(&run_id, created.at, batch, cfg.run.limits.parallel_runs)
+                    .append_admitted_batch(
+                        &run_id,
+                        created.at,
+                        batch,
+                        cfg.run.limits.parallel_runs,
+                        None,
+                    )
                     .map(|_| ())
                     .map_err(store_err)
             }
@@ -11061,13 +11067,8 @@ impl Engine {
         .then_some(ConfigScope::Person)
     }
 
-    /// Validates policy, pack signatures, runner override, picked model and token cap ceilings
-    /// before consuming a delegated bridge replay key for `run.resume`.
-    pub fn validate_resume_run(&self, params: &RunResumeParams) -> Result<(), ProtocolError> {
-        self.checked_resume(params).map(|_| ())
-    }
-
-    /// What `params` gives its run to go on with, once nothing refuses it.
+    /// What `params` gives its run to go on with, once policy, pack signatures, the runner
+    /// override, the picked model and the token cap ceilings allow it.
     fn checked_resume(&self, params: &RunResumeParams) -> Result<ToGoOn, ProtocolError> {
         let state = self.load_existing_run_state(&params.run_id)?;
         let given = self.picks_of_a_resume(params, &state)?;
@@ -11458,7 +11459,7 @@ impl Engine {
         params: &RunResumeParams,
         actor: Actor,
     ) -> Result<RunView, ProtocolError> {
-        self.commit_resume(params, actor.clone())?;
+        self.commit_resume(params, actor.clone(), None)?;
         self.drive_run(&params.run_id, actor).await?;
         self.get_run(&params.run_id)
     }
@@ -11466,10 +11467,14 @@ impl Engine {
     /// Records that a stopped run goes on, with the tokens, the runner or the model a person
     /// gives it for its next sessions. The caller drives it. Not `decision.resolve`'s commit: a
     /// resume sent again resumes again.
+    ///
+    /// `relay_key` is the delivery of a bridge that brought it, spent with the events it records:
+    /// a resume that is refused, by the limit of active runs too, spends nothing.
     pub fn commit_resume(
         &self,
         params: &RunResumeParams,
         actor: Actor,
+        relay_key: Option<String>,
     ) -> Result<RunResumeResult, ProtocolError> {
         let cfg = self.load_config();
         let given = self.checked_resume(params)?;
@@ -11506,6 +11511,7 @@ impl Engine {
                 (self.clock)(),
                 batch,
                 cfg.run.limits.parallel_runs,
+                relay_key,
             )
             .map_err(store_err)?
             .ok_or_else(|| ProtocolError::not_found("run", params.run_id.as_str()))?;
