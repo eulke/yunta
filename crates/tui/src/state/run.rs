@@ -1407,7 +1407,11 @@ impl RunScreen {
                 self.settle()
             }
             Stop::FurtherBack(session) => self.act(Action::ReadFurtherBack(session)),
-            Stop::Relay(at) => self.turn_over(Fold::Relay(at), false),
+            Stop::Relay(at) => {
+                // What it says is short, so it comes into view with its line.
+                self.keeps_in_view = true;
+                self.turn_over(Fold::Relay(at), false)
+            }
             Stop::TakesOver { runner, .. } => Turn::wants(Wants::WhoTakesOver { runner }),
             Stop::Tools(session, call) => {
                 let by_itself = self.rests_open(&session, call);

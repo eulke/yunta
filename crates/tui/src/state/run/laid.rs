@@ -11,6 +11,7 @@
 //! number, which is why nothing that arrives above or below moves what is under their eyes.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use ratatui::text::Line;
@@ -325,6 +326,19 @@ impl Roll {
         self.stops()
             .find(|(_, held)| *held == stop)
             .map(|(row, _)| row)
+    }
+
+    /// The row of `stop`, with what a relay says under it.
+    pub(crate) fn rows_with(&self, stop: &Stop) -> Option<Range<usize>> {
+        let row = self.row_with(stop)?;
+        let end = match stop {
+            Stop::Relay(_) => {
+                let at = self.piece_at(row)?;
+                self.starts.get(at)? + self.pieces.get(at)?.rows.len()
+            }
+            _ => row + 1,
+        };
+        Some(row..end)
     }
 
     /// What counts and starts in the rows from `top` on.

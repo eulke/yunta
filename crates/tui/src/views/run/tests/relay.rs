@@ -201,6 +201,34 @@ fn a_long_name_keeps_the_end_that_tells_it() {
     }
 }
 
+/// The keys walk down to a line that then is the last one on screen. What it says when it opens
+/// comes up with it.
+///
+/// Reached by: `crates/tui/src/views/run.rs`, `crates/tui/src/state/run/laid.rs`
+#[test]
+fn why_a_model_changed_shows_at_the_bottom_of_the_screen() {
+    let theme = TuiTheme::plain_unicode();
+    for size in [(80, 24), SMALL] {
+        let mut run = flagged_once("Opus 5.6", "Opus 4.8");
+        let said = run.voice.values_mut().next().expect("it said something");
+        for message in said.iter_mut() {
+            message.text = [message.text.as_str(); 20].join("\n\n");
+        }
+        let mut watched = watched_by_an_admin(run, size, &theme);
+        watched.press(KeyCode::Home);
+        watched.walk("the relay", &is_relay);
+        let folded = watched.at.look().thread();
+        let last = folded.lines().rfind(|row| !row.contains("more below"));
+        assert!(last.is_some_and(|row| row.contains('⇄')), "{folded}");
+
+        watched.press(KeyCode::Enter);
+        let open = watched.at.look().thread();
+        for words in ["⇄", "flagged as unsafe", "Choose who takes over"] {
+            assert!(open.contains(words), "{size:?} hides {words}\n{open}");
+        }
+    }
+}
+
 /// A folded step that says what came of it has no room for who worked in it, so a sign says that
 /// its model changed. One that says who works there says both models.
 ///
