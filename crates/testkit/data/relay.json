@@ -1242,6 +1242,38 @@
       ]
     },
     {
+      "case": "tasks at the same time that read the same are one",
+      "visits": 1,
+      "seats": [{ "role": "builder", "cli": "claude", "model": "Opus 5.6 · High" }],
+      "sessions": [
+        { "id": 1, "task": "cap", "model_name": "Opus 5.6", "effort": "high" },
+        { "id": 2, "task": "overflow", "model_name": "Opus 5.6", "effort": "high" }
+      ],
+      "agents": [{ "figure": "Opus 5.6 · High" }]
+    },
+    {
+      "case": "tasks are told apart once another model works in one of them",
+      "visits": 1,
+      "seats": [{ "role": "builder", "cli": "claude", "model": "Opus 5.6 · High" }],
+      "sessions": [
+        { "id": 1, "task": "cap", "model_name": "Opus 5.6", "effort": "high" },
+        { "id": 2, "task": "overflow", "model_name": "Opus 5.6", "effort": "high", "is_over": true },
+        {
+          "id": 3,
+          "goes_on_from": 2,
+          "task": "overflow",
+          "runner": "reviewer",
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "took_over": { "from": "Opus 5.6", "because": "flagged" }
+        }
+      ],
+      "agents": [
+        { "role": "cap", "figure": "Opus 5.6 · High" },
+        { "role": "overflow", "figure": "Opus 5.6 → GPT 6.3 Astra (flagged request)" }
+      ]
+    },
+    {
       "case": "a run whose steps say no seats has its conversations alone",
       "visits": 1,
       "seats": [],

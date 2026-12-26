@@ -31,7 +31,7 @@ use yunta_forge::port::ForgePort;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{DecisionGetParams, PublicEventRecord, RunIdParams};
 use yunta_protocol::views::{DecisionView, RunView};
-use yunta_render::views::{failure_summary, stop_reason_label};
+use yunta_render::views::{checks_failed, failure_summary, stop_reason_label};
 
 pub use server::{run_github_bridge_server, GitHubBridgeServer};
 
@@ -300,7 +300,9 @@ pub fn format_decision_comment_with_run(
             verification(run)
         ));
         if failure {
-            if let Some(summary) = failure_summary(run, Some(&decision.node)) {
+            let checks = checks_failed(&decision.node, decision.about_the_checks);
+            let step = || failure_summary(run, Some(&decision.node));
+            if let Some(summary) = checks.or_else(step) {
                 md.push_str(&format!("- {summary}\n"));
             }
         }
@@ -505,6 +507,8 @@ pub(crate) async fn prepare_github_public_event(
                     &DecisionGetParams {
                         run_id: ev.run_id.clone(),
                         decision_id: dec_id.clone(),
+                        text: None,
+                        notes: Vec::new(),
                     },
                 )
                 .await?;

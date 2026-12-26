@@ -1,7 +1,6 @@
 //! Real end-to-end tests over `LocalDaemon` Unix domain sockets verifying:
-//! 1. Automatic initial bootstrap load (including globally installed packs) and
-//!    live push subscriptions (`runs`, `run:<id>`, `run:<id>/voice`) delivering
-//!    updates into `TuiApp` without polling.
+//! 1. A terminal that opens reads what the daemon has, globally installed packs included, and
+//!    then what the runs do arrives by itself, also while a side chat waits for its answer.
 //! 2. Scoped `config.get` + CAS `config.save` round-trip and stale-revision
 //!    conflict detection over a real daemon.
 //! 3. `McpServer` over persistent `SocketRpcTransport` returning real typed
@@ -9,6 +8,9 @@
 //!    across multiple consecutive tool calls.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+#[cfg(unix)]
+mod at_a_terminal;
 
 #[cfg(unix)]
 mod unix_live_subscriptions {
@@ -20,16 +22,25 @@ mod unix_live_subscriptions {
     use tempfile::TempDir;
     use tokio::sync::mpsc;
     use yunta::SocketRpcTransport;
-    use yunta_domain::event::Surface;
-    use yunta_domain::id::{SessionId, Timestamp};
+    use yunta_domain::event::{CapKind, EventBody, RunStatus, Surface};
+    use yunta_domain::id::Timestamp;
     use yunta_engine::engine::{Clock, Engine};
     use yunta_forge::port::InMemoryForge;
     use yunta_mcp::McpServer;
-    use yunta_protocol::methods::{Method, RunRequest};
-    use yunta_protocol::views::VoiceMessage;
+    use yunta_protocol::methods::{AuditExportParams, Method, RunRequest};
+    use yunta_protocol::views::RunView;
+    use yunta_providers::declaration::{CapabilitySet, ProviderKind};
+    use yunta_providers::port::{
+        BoxFuture, ProviderError, ProviderRuntime, Session, SessionControl, SessionEvent,
+        SessionSpec, Turn,
+    };
     use yunta_server::dispatch::Dispatcher;
     use yunta_server::socket::LocalDaemon;
-    use yunta_tui::{DaemonPerformer, Effect, News, ScreenId, SettingsScope, TuiApp, TuiTransport};
+    use yunta_tui::{
+        DaemonPerformer, Effect, InitialView, News, ScreenId, SettingsScope, TuiApp, TuiTransport,
+    };
+
+    use crate::at_a_terminal::Person;
 
     fn fixed_clock() -> Clock {
         Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
@@ -59,8 +70,10 @@ nodes:
       - { id: go, label: Proceed }
 "#;
 
+    /// `boxed` is a machine where Yunta puts its own sandbox around what it launches.
     async fn setup_daemon_with_global_pack(
         root: &std::path::Path,
+        boxed: bool,
     ) -> (LocalDaemon, Arc<Engine>, std::path::PathBuf) {
         let proj = root.join("proj");
         let person = root.join("person");
@@ -112,7 +125,7 @@ nodes:
                 data,
                 forge,
                 fixed_clock(),
-                true,
+                !boxed,
                 yunta_testkit::host::host_paths(root.join("home")),
             )
             .unwrap(),
@@ -153,342 +166,217 @@ nodes:
         }
     }
 
-    #[tokio::test]
-    async fn tui_boots_with_global_pack_and_receives_live_run_and_voice_pushes() {
-        let tmp = TempDir::new().unwrap();
-        let (daemon, engine, _proj) = setup_daemon_with_global_pack(tmp.path()).await;
+    /// Says the start of an answer and never ends it, which is an agent at work and also a side
+    /// chat that answers.
+    #[derive(Clone, Default)]
+    struct NeverEnds;
 
-        let tui_tx = Arc::new(SocketRpcTransport::new(
-            daemon.socket_path().to_path_buf(),
-            Surface::Tui,
-            false,
-        ));
-        let performer =
-            DaemonPerformer::new(Arc::clone(&tui_tx), tokio::runtime::Handle::current());
-        let (news_tx, mut news_rx) = mpsc::unbounded_channel();
-        let mut app = TuiApp::new();
+    struct Control {
+        _events: mpsc::Sender<SessionEvent>,
+    }
 
-        // 1. Booting automatically emits initial load effects (no `r` press!).
-        let boot = app.bootstrap();
-        assert!(!boot.is_empty());
-        performer.dispatch_all(boot, &news_tx);
+    impl ProviderRuntime for NeverEnds {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Claude
+        }
 
-        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
-            a.workflows.iter().any(|w| w.name == "demo/quick") && a.daemon_status.is_some()
-        })
-        .await;
-        assert!(app.runs.is_empty());
-
-        // 2. Another client starts a run on the same daemon -> TUI receives live push WITHOUT polling!
-        let cli_tx =
-            SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Cli, false);
-        let start_val = cli_tx
-            .invoke(
-                Method::RunStart,
-                serde_json::to_value(RunRequest {
-                    workflow: "demo/quick".into(),
-                    request: Some("Live push verification".into()),
-                    ..Default::default()
+        fn open(&self, _: SessionSpec) -> BoxFuture<'_, Result<Session, ProviderError>> {
+            Box::pin(async {
+                let (events_in, events) = mpsc::channel(4);
+                let delta = "It waits for you to answer.".to_string();
+                events_in.send(SessionEvent::Voice { delta }).await.unwrap();
+                Ok(Session {
+                    control: Arc::new(Control { _events: events_in }),
+                    events,
+                    capabilities: CapabilitySet::default(),
+                    backend: yunta_domain::launch::SandboxBackend::External,
                 })
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        let started_id: yunta_domain::id::RunId =
-            serde_json::from_value(start_val["id"].clone()).unwrap();
+            })
+        }
+    }
 
-        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
-            a.runs.iter().any(|r| r.id == started_id)
-        })
-        .await;
-
-        // 3. `demo/quick` finishes immediately; toggle `a` (All runs) so finished runs are visible,
-        // then press `Enter` -> DaemonPerformer automatically subscribes to `run:<id>` and `run:<id>/voice`.
-        let show_all = app.handle_key(KeyEvent::plain(KeyCode::Char('a')), false);
-        performer.dispatch_all(show_all.effects, &news_tx);
-        let open_step = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-        performer.dispatch_all(open_step.effects, &news_tx);
-        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
-            a.active_run.as_ref().is_some_and(|r| r.id == started_id)
-        })
-        .await;
-
-        // Wait until the daemon has handled DaemonPerformer's automatic `subscribe` calls
-        // (`runs`, `decisions`, `merge_queue`, `initiatives`, `run:<id>`, `run:<id>/voice`).
-        let sub_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let sub_count = daemon
-                .ready_dispatcher()
-                .expect("ready dispatcher")
-                .audit()
-                .export(&yunta_protocol::methods::AuditExportParams::default())
-                .unwrap()
-                .records
-                .iter()
-                .filter(|r| r.method == "subscribe" && r.allowed)
-                .count();
-            if sub_count >= 6 {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < sub_deadline,
-                "timed out waiting for DaemonPerformer automatic subscriptions (got {sub_count})"
-            );
-            tokio::task::yield_now().await;
+    impl SessionControl for Control {
+        fn send(&self, _: Turn) -> BoxFuture<'_, Result<(), ProviderError>> {
+            Box::pin(async { Ok(()) })
         }
 
-        // Emit a live voice message via Dispatcher::publish_voice AFTER subscription is active
-        // (zero manual `subscribe` calls -> proves pure live push delivery over Unix socket!).
-        let voice_msg = VoiceMessage {
-            run_id: started_id.clone(),
-            session_id: SessionId::example(),
-            seq: 1,
-            tool_call: None,
-            turn: Some(1),
-            kind: "voice".into(),
-            text: "Checking repository status live".into(),
-            stand_in: None,
+        fn interrupt(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn close(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn resume_handle(&self) -> Option<String> {
+            None
+        }
+    }
+
+    async fn starts(daemon: &LocalDaemon, workflow: &str, request: &str) -> RunView {
+        let cli = SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Cli, false);
+        let asked = RunRequest {
+            workflow: workflow.into(),
+            request: Some(request.into()),
+            ..Default::default()
         };
-        daemon
-            .ready_dispatcher()
-            .expect("ready dispatcher")
-            .publish_voice(voice_msg);
+        let started = cli
+            .invoke(Method::RunStart, serde_json::to_value(asked).unwrap())
+            .await;
+        serde_json::from_value(started.unwrap()).unwrap()
+    }
 
-        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
-            a.voice
-                .iter()
-                .any(|v| v.text == "Checking repository status live")
-        })
-        .await;
+    /// What a terminal with one run open subscribes to: the runs, the decisions, the merge queue,
+    /// the initiatives, the run and its voice.
+    const TOPICS: usize = 6;
 
-        for (seq, kind) in [
-            (2, "tool_started"),
-            (3, "tool_finished"),
-            (2, "tool_started"),
-        ] {
-            daemon
-                .ready_dispatcher()
-                .unwrap()
-                .publish_voice(VoiceMessage {
-                    run_id: started_id.clone(),
-                    session_id: SessionId::example(),
-                    seq,
-                    turn: Some(1),
-                    kind: kind.into(),
-                    text: "Bash".into(),
-                    tool_call: Some(Box::new(yunta_protocol::views::ToolCallView {
-                        id: 2,
-                        name: "Bash".into(),
-                        command: Some("test api".into()),
-                        result: (seq == 3).then(|| "passed".into()),
-                        ..Default::default()
-                    })),
-                    stand_in: None,
-                });
-        }
-        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
-            a.voice
-                .iter()
-                .any(|v| v.tool_call.as_ref().and_then(|t| t.result.as_deref()) == Some("passed"))
-        })
-        .await;
-        assert_eq!(
-            app.voice.iter().filter(|m| m.tool_call.is_some()).count(),
-            1
-        );
+    /// How many times the person's terminal asked the daemon for `method`.
+    fn asked_for(daemon: &LocalDaemon, method: &str) -> usize {
+        let dispatcher = daemon.ready_dispatcher().expect("ready dispatcher");
+        let audit = dispatcher
+            .audit()
+            .export(&AuditExportParams::default())
+            .unwrap();
+        let records = audit.records.iter();
+        records
+            .filter(|record| record.method == method && record.allowed)
+            .count()
+    }
+
+    /// The terminal hears of a run somebody else starts, and of what it does, with no key pressed
+    /// and no list asked for again. When the daemon goes, it says so.
+    #[tokio::test]
+    async fn a_run_of_somebody_else_arrives_and_moves_by_itself() {
+        let tmp = TempDir::new().unwrap();
+        let (daemon, engine, _proj) = setup_daemon_with_global_pack(tmp.path(), false).await;
+        let mut person = Person::opens(daemon.socket_path(), InitialView::Runs);
+        person.presses(KeyCode::Char('s'));
+        person.reads(&["New run in", "demo/gated"]).await;
+        person.presses(KeyCode::Esc);
+
+        let run = starts(&daemon, "demo/gated", "Watch it from here").await;
+        person.reads(&["Watch it from here"]).await;
+        person.presses(KeyCode::Enter);
+        person
+            .reads(&["Watch it from here", "Needs you", "[Proceed]"])
+            .await;
+
+        let decision = run.decisions.first().expect("the gate is open").id.clone();
+        let answer = json!({"run_id": run.id, "decision_id": decision, "option": "go"});
+        let cli = SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Cli, false);
+        cli.invoke(Method::DecisionResolve, answer).await.unwrap();
+        person
+            .reads(&["Proceed · you signed", "Finished without changes"])
+            .await;
 
         drop(engine);
         daemon.stop().await;
-
-        // 4. Stopping the local daemon propagates `TransportEvent::Disconnected` -> TUI flips offline!
-        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
-            !a.connection.connected
-        })
-        .await;
+        person.reads(&["Offline"]).await;
     }
 
+    /// The side chat waits for its answer on a connection of its own, so what the run does
+    /// meanwhile arrives as it happens, and the terminal keeps the one subscription it had.
+    ///
+    /// Reached by: `crates/client/src/socket.rs`, `crates/server/src/dispatch.rs`, `crates/tui/src/runtime.rs`, `crates/tui/src/state/run.rs`
     #[tokio::test]
-    async fn run_map_lifecycle_actions_execute_against_local_daemon() {
+    async fn a_side_chat_that_waits_leaves_the_run_live() {
         let tmp = TempDir::new().unwrap();
-        let (daemon, engine, _proj) = setup_daemon_with_global_pack(tmp.path()).await;
+        // A question is answered only where Yunta has its own sandbox.
+        let (daemon, engine, _proj) = setup_daemon_with_global_pack(tmp.path(), true).await;
+        engine.set_provider_factory(Arc::new(|_| Box::new(NeverEnds)));
+        let run = starts(&daemon, "demo/gated", "Ask while it moves").await;
+        let mut person = Person::opens(daemon.socket_path(), InitialView::Run(run.id.clone()));
+        person.reads(&["Ask while it moves", "Needs you"]).await;
 
-        let tui_tx = Arc::new(SocketRpcTransport::new(
-            daemon.socket_path().to_path_buf(),
-            Surface::Tui,
-            false,
-        ));
-        let performer =
-            DaemonPerformer::new(Arc::clone(&tui_tx), tokio::runtime::Handle::current());
-        let (news_tx, mut news_rx) = mpsc::unbounded_channel();
-        let mut app = TuiApp::new();
+        person.presses(KeyCode::Char('a'));
+        person.reads(&["Side chat"]).await;
+        person.types("What does it wait for?");
+        person.presses(KeyCode::Enter);
+        person.reads(&["It waits for you to answer.", "Stop"]).await;
 
-        let boot = app.bootstrap();
-        performer.dispatch_all(boot, &news_tx);
-        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
-            a.workflows.iter().any(|w| w.name == "demo/quick")
-        })
-        .await;
+        // The answer never ends, so the read that waits for more of it is held for as long as
+        // this takes.
+        let decision = run.decisions.first().expect("the gate is open").id.clone();
+        let answer = json!({"run_id": run.id, "decision_id": decision, "option": "go"});
+        let cli = SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Cli, false);
+        cli.invoke(Method::DecisionResolve, answer).await.unwrap();
+        let grid = person.reads(&["Finished without changes"]).await;
+        assert!(grid.contains("It waits for you to answer."), "{grid}");
+        assert_eq!(asked_for(&daemon, "subscribe"), TOPICS);
+        assert_eq!(asked_for(&daemon, "unsubscribe"), 0);
+        // What is asked beside a run is no part of it.
+        let events = engine.events_for_run(&run.id).unwrap();
+        let log = serde_json::to_string(&events).unwrap();
+        assert!(!log.contains("What does it wait for?"), "{log}");
+        daemon.stop().await;
+    }
 
-        // Start a gated run via CLI so it enters `Waiting` and exercises Grant, Sync, Stop, Resume, Close.
-        let cli_tx =
-            SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Cli, false);
-        let start_val = cli_tx
-            .invoke(
-                Method::RunStart,
-                serde_json::to_value(RunRequest {
-                    workflow: "demo/gated".into(),
-                    request: Some("Lifecycle action verification".into()),
-                    ..Default::default()
-                })
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        let run_id: yunta_domain::id::RunId =
-            serde_json::from_value(start_val["id"].clone()).unwrap();
+    /// Each act of the header asks once more, does nothing when the person goes back, and then
+    /// does it on the daemon and shows what came of it.
+    #[tokio::test]
+    async fn the_acts_of_a_run_reach_the_daemon() {
+        let tmp = TempDir::new().unwrap();
+        let (daemon, engine, _proj) = setup_daemon_with_global_pack(tmp.path(), false).await;
+        let run = starts(&daemon, "demo/gated", "Act on it").await;
+        let mut person = Person::opens(daemon.socket_path(), InitialView::Run(run.id.clone()));
+        person.reads(&["Act on it", "Needs you"]).await;
+        let status = || engine.get_run(&run.id).unwrap().status;
 
-        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
-            a.runs.iter().any(|r| r.id == run_id)
-        })
-        .await;
-
-        assert_eq!(app.screen, ScreenId::Inbox);
-        let open_step = app.handle_key(KeyEvent::plain(KeyCode::Char('m')), false);
-        performer.dispatch_all(open_step.effects, &news_tx);
-        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
-            a.screen == ScreenId::RunMap && a.active_run.as_ref().is_some_and(|r| r.id == run_id)
-        })
-        .await;
-        let initial_cap = app.active_run.as_ref().unwrap().usage.cap;
-        let rev_before_grant = app.active_run.as_ref().unwrap().revision;
-
-        // 1. Press `g` (GrantRun) -> real daemon persists GrantRecorded(CapKind::Tokens) and raises cap!
-        let grant_step = app.handle_key(KeyEvent::plain(KeyCode::Char('g')), false);
-        performer.dispatch_all(grant_step.effects, &news_tx);
-        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
-            a.last_error.is_some()
-                || a.active_run
-                    .as_ref()
-                    .is_some_and(|r| r.revision > rev_before_grant && r.usage.cap > initial_cap)
-        })
-        .await;
-        assert!(
-            app.last_error.is_none(),
-            "RunMap `g` grant failed against LocalDaemon: {:?}",
-            app.last_error
-        );
-        let events = engine.events_for_run(&run_id).unwrap();
-        assert!(
-            events.iter().any(|e| matches!(
-                e.body,
-                yunta_domain::event::EventBody::GrantRecorded {
-                    cap: yunta_domain::event::CapKind::Tokens,
+        person.presses(KeyCode::Char('g'));
+        person
+            .reads(&["Raise a limit", "Say how much to add."])
+            .await;
+        person.types("10000");
+        person.presses(KeyCode::Enter);
+        person.reads(&["Enter Raise limit"]).await;
+        person.presses(KeyCode::Enter);
+        person
+            .reads(&["You granted the run 10,000 more tokens"])
+            .await;
+        let raised = |event: &yunta_domain::event::Event| {
+            matches!(
+                event.body,
+                EventBody::GrantRecorded {
+                    cap: CapKind::Tokens,
                     ..
                 }
-            )),
-            "GrantRun must persist CapKind::Tokens in EventLog"
-        );
-
-        // 2. Press `y` (SyncRun) -> succeeds cleanly with zero error.
-        let sync_step = app.handle_key(KeyEvent::plain(KeyCode::Char('y')), false);
-        performer.dispatch_all(sync_step.effects, &news_tx);
-        let sync_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let sync_done = daemon
-                .ready_dispatcher()
-                .expect("ready dispatcher")
-                .audit()
-                .export(&yunta_protocol::methods::AuditExportParams::default())
-                .unwrap()
-                .records
-                .iter()
-                .any(|r| r.method == "run.sync" && r.allowed);
-            if sync_done {
-                break;
-            }
-            assert!(tokio::time::Instant::now() < sync_deadline);
-            tokio::task::yield_now().await;
-        }
-        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
-            a.active_run.as_ref().is_some_and(|r| r.id == run_id)
-        })
-        .await;
-        assert!(app.last_error.is_none());
-
-        let confirm_after_cancel = |app: &mut TuiApp, key: char| {
-            let key = KeyEvent::plain(KeyCode::Char(key));
-            assert!(app.handle_key(key, false).effects.is_empty());
-            assert!(app.lifecycle_confirm.is_some());
-            assert!(app
-                .handle_key(KeyEvent::plain(KeyCode::Esc), false)
-                .effects
-                .is_empty());
-            assert!(app.lifecycle_confirm.is_none());
-            assert!(app.handle_key(key, false).effects.is_empty());
-            let action = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-            assert_eq!(action.effects.len(), 1);
-            action
+            )
         };
-        let stop_step = confirm_after_cancel(&mut app, 'x');
-        performer.dispatch_all(stop_step.effects, &news_tx);
-        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
-            a.last_error.is_some()
-                || a.active_run
-                    .as_ref()
-                    .is_some_and(|r| r.status == yunta_domain::event::RunStatus::Stopped)
-        })
-        .await;
-        assert!(
-            app.last_error.is_none(),
-            "RunMap `x` stop failed against LocalDaemon: {:?}",
-            app.last_error
-        );
+        assert!(engine.events_for_run(&run.id).unwrap().iter().any(raised));
 
-        let resume_step = confirm_after_cancel(&mut app, 'u');
-        performer.dispatch_all(resume_step.effects, &news_tx);
-        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
-            a.last_error.is_some()
-                || a.active_run
-                    .as_ref()
-                    .is_some_and(|r| r.status != yunta_domain::event::RunStatus::Stopped)
-        })
-        .await;
-        assert!(
-            app.last_error.is_none(),
-            "RunMap `u` resume failed against LocalDaemon: {:?}",
-            app.last_error
-        );
-
-        // 5. Press `c` (arms 2-step lifecycle confirm) then `Enter` -> transitions persisted RunStatus to Closed!
-        let arm_close = app.handle_key(KeyEvent::plain(KeyCode::Char('c')), false);
-        assert!(app.lifecycle_confirm.is_some());
-        assert!(arm_close.effects.is_empty());
-        let confirm_close = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-        performer.dispatch_all(confirm_close.effects, &news_tx);
-        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
-            a.last_error.is_some()
-                || a.active_run
-                    .as_ref()
-                    .is_some_and(|r| r.status == yunta_domain::event::RunStatus::Closed)
-        })
-        .await;
-        assert!(
-            app.last_error.is_none(),
-            "RunMap `c` close failed against LocalDaemon: {:?}",
-            app.last_error
-        );
-        assert_eq!(
-            engine.get_run(&run_id).unwrap().status,
-            yunta_domain::event::RunStatus::Closed
-        );
-
+        for (key, confirm, then, says) in [
+            ('x', "Stop run", RunStatus::Stopped, "This run is stopped."),
+            (
+                'u',
+                "Resume",
+                RunStatus::Waiting,
+                "Add a note to your answer",
+            ),
+            (
+                'c',
+                "Close run",
+                RunStatus::Closed,
+                "You can read this run.",
+            ),
+        ] {
+            let before = status();
+            person.presses(KeyCode::Char(key));
+            person.reads(&[&format!("Enter {confirm}")]).await;
+            person.presses(KeyCode::Esc);
+            assert_eq!(status(), before, "`{key}` and Esc");
+            person.presses(KeyCode::Char(key));
+            person.signs(confirm).await;
+            // What stands at the bottom follows the run, and has the keys of what comes next.
+            person.reads(&[says]).await;
+            assert_eq!(status(), then, "`{key}`");
+        }
         daemon.stop().await;
     }
 
     #[tokio::test]
     async fn settings_loads_real_config_and_enforces_cas_against_local_daemon() {
         let tmp = TempDir::new().unwrap();
-        let (daemon, _engine, proj) = setup_daemon_with_global_pack(tmp.path()).await;
+        let (daemon, _engine, proj) = setup_daemon_with_global_pack(tmp.path(), false).await;
 
         let tx = Arc::new(SocketRpcTransport::new(
             daemon.socket_path().to_path_buf(),
@@ -640,7 +528,7 @@ nodes:
     async fn mcp_server_returns_real_schemas_and_reuses_persistent_socket() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         let tmp = TempDir::new().unwrap();
-        let (daemon, _engine, _proj) = setup_daemon_with_global_pack(tmp.path()).await;
+        let (daemon, _engine, _proj) = setup_daemon_with_global_pack(tmp.path(), false).await;
 
         let transport =
             SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Mcp, false);

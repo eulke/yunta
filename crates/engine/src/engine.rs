@@ -17,7 +17,7 @@ use yunta_domain::config::{
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{
     Actor, CapKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event, EventBody,
-    RunStatus, StopReason,
+    RunFollows, RunStatus, StopReason,
 };
 use yunta_domain::fold::{fold, ActiveCallFrame, RunState};
 use yunta_domain::grant::GrantProposal;
@@ -54,15 +54,16 @@ use yunta_protocol::methods::{
     KnowledgeResolveResult, KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSyncParams,
     KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult, LearningSignalsParams,
     LearningSignalsResult, LearningTriggerParams, LearningTriggerResult, MetricsExportResult,
-    MetricsFlakyResult, PreflightMode, RunDeleteParams, RunDeleteResult, RunGrantParams,
+    MetricsFlakyResult, PartNote, PreflightMode, RunDeleteParams, RunDeleteResult, RunGrantParams,
     RunGrantResult, RunPruneParams, RunPruneResult, RunRequest, RunResumeParams, RunResumeResult,
-    RunStartParams, SessionMessageParams, WorkspacePreviewParams,
+    RunStartParams, RunVoiceParams, SessionMessageParams, WorkspacePreviewParams,
 };
+use yunta_protocol::thread::RunPlan;
 use yunta_protocol::views::{
-    DecisionView, GrantProposalView, LaunchIssueView, PreflightIssue, PreflightIssueKind,
+    DecisionView, GrantProposalView, LaunchIssueView, Page, PreflightIssue, PreflightIssueKind,
     PreflightReport, ProjectInitView, ProjectView, ProviderGatewayStatusView, ProviderStatusView,
     RemediationAction, RunOutline, RunView, RunnerChangeView, RunnerModelView, StatsView,
-    VerifyReport, VoiceMessage, WorkflowInputView,
+    VerifyReport, VoiceMessage, WorkflowInputView, WrittenAmount,
 };
 use yunta_providers::declaration::ProviderDeclaration;
 use yunta_sandbox::compose::{
@@ -85,6 +86,7 @@ use crate::exec_loop::{
     default_provider_factory, next_temp_nonce, EngineRuntimeHandle, LiveSessionHandle,
     ProviderFactory, RunEventSink, VoiceSink, DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
 };
+use crate::follow::{self, FollowedRun, NoStartPoint};
 use crate::knowledge::KnowledgeRegistry;
 use crate::launch_check::LoopbackGateway;
 use crate::live_models::ToGoOn;
@@ -93,13 +95,17 @@ use crate::model_picks::{
     launches_judged, runner_warnings, what_stops, Asked, Problem, Providers, StartModels,
 };
 use crate::model_views::{rule_in_words, SessionModels};
+use crate::notes::AnswerDraft;
 use crate::packs::PackManager;
 use crate::projection::{
-    compute_stats, decision_diff_files, load_questions_document_for_decision,
-    project_decision_view, project_run_view, verify_run_receipt,
+    compute_stats, decision_diff_files, load_questions_document_for_decision, project_run_plan,
+    project_run_view, verify_run_receipt,
 };
+use crate::pull_request::EndedPullRequests;
 use crate::rag::{RagBroker, RagQueryContext, RagQueryResult};
 use crate::reach::{distinct, seats, Reach, ReachedSession, ReachedWorkflows, RecordedCalls};
+use crate::recent::Recent;
+use crate::thread::words::option_name;
 use crate::workflows::{sha256_hex, WorkflowStore};
 
 /// What an answer to a decision applied to its run, in the words of a screen.
@@ -253,6 +259,8 @@ pub(crate) struct LiveDrift {
     pub(crate) launches: Vec<Candidate>,
     /// Why `rebind` applies nothing now: no change, or a change the checks refuse.
     pub(crate) refusal: Option<ProtocolError>,
+    /// The configuration gives the node the runners it has.
+    pub(crate) unchanged: bool,
     /// Keys of the frozen configuration, and `workflow`, that a start now freezes differently.
     pub(crate) frozen: Vec<String>,
     /// The layer whose file defines the changed runners now, when one layer does.
@@ -882,6 +890,9 @@ enum OperationContractInputMode {
 /// Maximum blob size accepted for engine-stored documents and notes (4 MiB).
 const DEFAULT_MAX_OBJECT_BYTES: u64 = MAX_STORED_OUTPUT_BYTES;
 
+/// Room for the plans and answers of a few hundred runs, which every list of runs reads (8 MiB).
+const RECENT_BLOB_BYTES: usize = 8 * 1024 * 1024;
+
 /// Default confined command timeout in seconds for `command` nodes and `box.run`.
 const COMMAND_NODE_TIMEOUT_SECS: u64 = DEFAULT_CMD_TIMEOUT_SECS;
 
@@ -953,6 +964,31 @@ const MAX_WORKER_TRANSITION_RETRIES: usize = 4;
 
 /// Thirty seconds tolerates six missed heartbeats at the default worker cadence.
 pub const DEFAULT_WORKER_HEARTBEAT_TIMEOUT_MS: i64 = 30_000;
+
+fn notes_on_one_decision(
+    notes: &[DecisionNoteParams],
+) -> Result<(&RunId, &DecisionId, Vec<PartNote>), ProtocolError> {
+    let Some(first) = notes.first() else {
+        return Err(ProtocolError::invalid(
+            "empty_note_batch",
+            "at least one note is required",
+        ));
+    };
+    if notes
+        .iter()
+        .any(|note| note.run_id != first.run_id || note.decision_id != first.decision_id)
+    {
+        return Err(ProtocolError::invalid(
+            "mixed_note_batch",
+            "all notes in an atomic batch must target the same run and decision",
+        ));
+    }
+    Ok((
+        &first.run_id,
+        &first.decision_id,
+        notes.iter().map(DecisionNoteParams::part_note).collect(),
+    ))
+}
 
 fn effective_object_size_limit(cfg: &RunConfig) -> u64 {
     if cfg.limits.object_size.0 == 0 {
@@ -1663,7 +1699,7 @@ type ActiveLeaseMap = Arc<Mutex<BTreeMap<(RunId, LeaseId), (TreeLease, bool)>>>;
 enum RunOrigin {
     Requested {
         reserved: Option<RunId>,
-        corrects: Option<RunId>,
+        follows: Option<RunId>,
     },
     MergeRepair(String),
 }
@@ -1731,18 +1767,37 @@ pub struct Engine {
     cached_resolved_secrets: Arc<Mutex<VecDeque<String>>>,
     extra_redaction_secrets: Arc<Mutex<Option<ExtraSecretsHook>>>,
     pub(crate) quota_notices: Arc<crate::execution::QuotaNotices>,
+    side_sessions: Arc<crate::side_chat::SideSessions>,
     run_prs: Arc<Mutex<BTreeMap<RunId, u64>>>,
+    pub(crate) ended_pull_requests: Arc<EndedPullRequests>,
     run_pushed_shas: Arc<Mutex<BTreeMap<(RunId, String), String>>>,
     worker_control_signals: Arc<Mutex<BTreeMap<RunId, PendingWorkerSignals>>>,
     worker_lease_ttl_ms: Arc<std::sync::atomic::AtomicI64>,
     external_sandbox: bool,
     remote_mode: Arc<std::sync::atomic::AtomicBool>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) recent_diffs: Arc<crate::changes::RecentDiffs>,
+    recent_blobs: Arc<Recent<Digest, Vec<u8>>>,
+    pub(crate) threads: Arc<crate::thread::KeptThreads>,
 }
 
 enum SteeringTarget {
     Local(SessionId, LiveSessionHandle),
     Worker(SessionId, yunta_domain::cluster::WorkerLeaseRecord),
+}
+
+/// Whether the log has the message `sender` calls `key`.
+fn has_message(events: &[Event], key: &str, sender: &Actor) -> bool {
+    events.iter().any(|event| {
+        let EventBody::MessageAccepted {
+            idempotency_key: Some(held),
+            ..
+        } = &event.body
+        else {
+            return false;
+        };
+        held == key && event.actor.id == sender.id
+    })
 }
 
 pub(crate) struct RecordedCall {
@@ -1936,7 +1991,9 @@ impl Engine {
             cached_resolved_secrets: Arc::new(Mutex::new(VecDeque::new())),
             extra_redaction_secrets: Arc::new(Mutex::new(None)),
             quota_notices: Arc::default(),
+            side_sessions: Arc::default(),
             run_prs: Arc::new(Mutex::new(BTreeMap::new())),
+            ended_pull_requests: Arc::default(),
             run_pushed_shas: Arc::new(Mutex::new(BTreeMap::new())),
             worker_control_signals: Arc::new(Mutex::new(BTreeMap::new())),
             worker_lease_ttl_ms: Arc::new(std::sync::atomic::AtomicI64::new(
@@ -1945,6 +2002,9 @@ impl Engine {
             external_sandbox,
             remote_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            recent_diffs: Arc::new(crate::changes::recent_diffs()),
+            recent_blobs: Arc::new(Recent::within(RECENT_BLOB_BYTES)),
+            threads: Arc::default(),
         })
     }
 
@@ -2043,13 +2103,18 @@ impl Engine {
             cached_resolved_secrets: Arc::new(Mutex::new(VecDeque::new())),
             extra_redaction_secrets: Arc::clone(&self.extra_redaction_secrets),
             quota_notices: Arc::clone(&self.quota_notices),
+            side_sessions: Arc::clone(&self.side_sessions),
             run_prs: Arc::clone(&self.run_prs),
+            ended_pull_requests: Arc::clone(&self.ended_pull_requests),
             run_pushed_shas: Arc::clone(&self.run_pushed_shas),
             worker_control_signals: Arc::clone(&self.worker_control_signals),
             worker_lease_ttl_ms: Arc::clone(&self.worker_lease_ttl_ms),
             external_sandbox: self.external_sandbox,
             remote_mode: Arc::clone(&self.remote_mode),
             shutting_down: Arc::clone(&self.shutting_down),
+            recent_diffs: Arc::clone(&self.recent_diffs),
+            recent_blobs: Arc::clone(&self.recent_blobs),
+            threads: Arc::clone(&self.threads),
         })
     }
 
@@ -2292,7 +2357,7 @@ impl Engine {
             .unwrap_or_else(|_| default_provider_factory())
     }
 
-    /// Emits an ephemeral [`VoiceMessage`] to the registered voice sink, if any.
+    /// Shows a [`VoiceMessage`] to whoever follows the run live. Keeping it is the turn loop's.
     pub(crate) fn emit_voice(&self, msg: VoiceMessage) {
         let sink = self.voice_sink.lock().ok().and_then(|g| g.clone());
         if let Some(f) = sink {
@@ -2322,6 +2387,10 @@ impl Engine {
             remote_mode: Arc::clone(&self.remote_mode),
             shutting_down: Arc::clone(&self.shutting_down),
         }
+    }
+
+    pub fn run_voice(&self, params: &RunVoiceParams) -> Result<Page<VoiceMessage>, ProtocolError> {
+        crate::voice::page(&self.store, params)
     }
 
     /// Returns the current clock timestamp.
@@ -3068,6 +3137,7 @@ impl Engine {
         self.shutting_down
             .store(true, std::sync::atomic::Ordering::Release);
 
+        self.end_own_side_chats().over().await;
         let handles: Vec<LiveSessionHandle> = {
             if let Ok(mut map) = self.live_sessions.lock() {
                 let keys: Vec<SessionId> = map.keys().cloned().collect();
@@ -3309,6 +3379,23 @@ impl Engine {
     /// Returns the content-addressed blob store.
     pub fn blobs(&self) -> &Arc<BlobBackend> {
         &self.blobs
+    }
+
+    /// What an event names by its digest, from memory when it was read lately. `None` when it is
+    /// gone.
+    pub(crate) fn recent_blob(&self, digest: &Digest) -> Option<Vec<u8>> {
+        self.recent_blobs
+            .get(digest.clone(), |digest| {
+                let bytes = self.blobs.get(digest)?;
+                let size = bytes.len();
+                Ok::<_, StoreError>((bytes, size))
+            })
+            .ok()
+            .map(|bytes| bytes.as_ref().clone())
+    }
+
+    pub(crate) fn side_sessions(&self) -> &Arc<crate::side_chat::SideSessions> {
+        &self.side_sessions
     }
 
     /// Returns the workspace manager owning hermetic Git operations and worktrees.
@@ -3870,16 +3957,13 @@ impl Engine {
     /// Resolves the effective base commit SHA, preferring explicit `requested`, then configured
     /// `config.project_base`, and falling back to `HEAD` when the default `"main"` branch name
     /// is absent in the repository.
-    fn resolve_effective_base_sha(
+    pub(crate) fn resolve_effective_base_sha(
         &self,
         requested: Option<&str>,
         cfg: &Config,
     ) -> Result<String, WorkspaceError> {
-        let base = requested
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.default_base(cfg));
-        self.workspace.resolve_base(Some(base))
+        self.workspace
+            .resolve_base(Some(requested.unwrap_or_else(|| self.default_base(cfg))))
     }
 
     /// The git ref a run starts from when its request names none: the project's base, or `HEAD`
@@ -3895,6 +3979,17 @@ impl Engine {
         }
     }
 
+    /// [`Self::default_base`] as a person names it: the branch checked out instead of `HEAD`.
+    pub(crate) fn base_branch(&self, cfg: &Config) -> String {
+        match self.default_base(cfg) {
+            "HEAD" => {
+                let checked_out = self.workspace.git().current_branch(&self.project_root);
+                checked_out.ok().flatten().unwrap_or_else(|| "HEAD".into())
+            }
+            configured => configured.to_owned(),
+        }
+    }
+
     /// What a run of this project can start from, as far as git reads its checkout: a directory
     /// with no repository answers with no branches and nothing uncommitted. `path` is where the
     /// project lives, for a reader who may see it.
@@ -3905,11 +4000,7 @@ impl Engine {
         let has_config = !matches!(loaded.project, ConfigLayerLoadState::Absent);
         let config = self.config_with_policy(loaded.effective);
         let checked_out = git.current_branch(&self.project_root).ok().flatten();
-        let base = match self.default_base(&config) {
-            "HEAD" => checked_out.as_deref().unwrap_or("HEAD"),
-            configured => configured,
-        }
-        .to_owned();
+        let base = self.base_branch(&config);
         let uncommitted_files = self
             .can_carry_changes()
             .then(|| git.status_paths(&self.project_root).ok())
@@ -5630,9 +5721,8 @@ impl Engine {
             .is_ok()
         {
             let remote_auth = self.remote_git_auth();
-            let tracking_ref = format!("refs/remotes/{remote}/{target_branch}");
-            let fetch_refspec = format!("+refs/heads/{target_branch}:{tracking_ref}");
-            git.fetch_with_auth(&self.project_root, remote, &fetch_refspec, &remote_auth)
+            let tracking_ref = git
+                .fetch_branch_with_auth(&self.project_root, remote, target_branch, &remote_auth)
                 .map_err(|e| {
                     format!("failed fetching target branch `{target_branch}` from `{remote}`: {e}")
                 })?;
@@ -6191,25 +6281,27 @@ impl Engine {
         allow_person: bool,
         is_remote: bool,
     ) -> Result<PreflightReport, ProtocolError> {
-        self.preflight_report(req, mode, allow_person, is_remote, None)
+        self.preflight_report(req, None, mode, allow_person, is_remote, None)
             .map(|(report, _)| report)
     }
 
-    /// [`Self::preflight_for_caller_with_mode`] for a start in the spend project `project_key`,
-    /// then the gateway step: each declared loopback gateway a session of the run would dial is
-    /// dialed, and a gateway URL a host source prints is read and checked, as a launch reads and
-    /// checks it. What it finds is an issue of the start, and blocks the choices it would stop
-    /// too. Skipped while the configuration itself does not load, which the report says already.
+    /// [`Self::preflight_for_caller_with_mode`] for a start in the spend project `project_key`
+    /// that follows `followed`, then the gateway step: each declared loopback gateway a session of
+    /// the run would dial is dialed, and a gateway URL a host source prints is read and checked,
+    /// as a launch reads and checks it. What it finds is an issue of the start, and blocks the
+    /// choices it would stop too. Skipped while the configuration itself does not load, which the
+    /// report says already.
     pub async fn preflight_dialing_gateways(
         &self,
         req: &RunRequest,
+        followed: Option<&FollowedRun>,
         mode: PreflightMode,
         allow_person: bool,
         is_remote: bool,
         project_key: Option<&str>,
     ) -> Result<CheckedPreflight, ProtocolError> {
         let (mut report, launches) =
-            self.preflight_report(req, mode, allow_person, is_remote, project_key)?;
+            self.preflight_report(req, followed, mode, allow_person, is_remote, project_key)?;
         let Some(launches) = launches else {
             return Ok(CheckedPreflight {
                 report,
@@ -6277,6 +6369,7 @@ impl Engine {
     fn preflight_report(
         &self,
         req: &RunRequest,
+        followed: Option<&FollowedRun>,
         mode: PreflightMode,
         allow_person: bool,
         is_remote: bool,
@@ -6972,15 +7065,16 @@ impl Engine {
             }
         }
 
-        let base_sha = match self.resolve_effective_base_sha(req.base.as_deref(), &cfg) {
-            Ok(sha) => Some(sha),
+        let start = match self.start_point(req.base.as_deref(), followed, &cfg) {
+            Ok(start) => Some(start),
             Err(err) => {
-                let (message, fix) = match err {
-                    WorkspaceError::UnknownRevision(_) => (
+                let (message, fix) = match &err {
+                    NoStartPoint::ChangeGone => (err.to_string(), NoStartPoint::CHANGE_GONE_FIX),
+                    NoStartPoint::Base(WorkspaceError::UnknownRevision(_)) => (
                         err.to_string(),
                         "start from a branch, tag or commit that exists (on the command line, `--base <ref>`)",
                     ),
-                    _ => (
+                    NoStartPoint::Base(_) => (
                         format!("cannot resolve base ref: {err}"),
                         "pass an existing git ref via `--base <ref>` or create an initial commit",
                     ),
@@ -6994,6 +7088,8 @@ impl Engine {
                 None
             }
         };
+        let (base_sha, follows) =
+            start.map_or((None, None), |start| (Some(start.base_sha), start.follows));
 
         let active_running = self.count_active_running_runs()?;
         if active_running >= usize::try_from(cfg.run.limits.parallel_runs).unwrap_or(usize::MAX) {
@@ -7020,6 +7116,7 @@ impl Engine {
             target,
             workflow: req.workflow.clone(),
             base_sha,
+            follows,
             warnings,
             issues,
             project_initialized,
@@ -7079,7 +7176,7 @@ impl Engine {
             allow_person,
             RunOrigin::Requested {
                 reserved: Some(reserved_run_id),
-                corrects: None,
+                follows: None,
             },
         )
         .await
@@ -7116,7 +7213,7 @@ impl Engine {
             allow_person,
             RunOrigin::Requested {
                 reserved,
-                corrects: None,
+                follows: None,
             },
         )
         .await
@@ -7125,16 +7222,20 @@ impl Engine {
     /// Admits the run `params` asks for as [`Self::start_run_for_project_scoped`] does, and drives
     /// nothing: a start a caller requests, which `launch_report` refuses when it fails. The
     /// report is asked only once no run holds the request's idempotency key or reserved run id,
-    /// so a retried start gets its run back whatever the report would say now.
-    pub async fn admit_run_for_project_scoped(
+    /// so a retried start gets its run back whatever the report would say now. It is given the
+    /// run the start follows, so both judge what one read of the forge said.
+    pub async fn admit_run_for_project_scoped<Report>(
         &self,
         params: &RunStartParams,
         project_key: Option<&str>,
         actor: Actor,
         allow_person: bool,
         reserved: Option<RunId>,
-        launch_report: impl Future<Output = Result<(), ProtocolError>>,
-    ) -> Result<Admission, ProtocolError> {
+        launch_report: impl FnOnce(Option<FollowedRun>) -> Report,
+    ) -> Result<Admission, ProtocolError>
+    where
+        Report: Future<Output = Result<(), ProtocolError>>,
+    {
         refuse_reserved_names(&params.run)?;
         self.admit_run(
             &params.run,
@@ -7143,7 +7244,7 @@ impl Engine {
             allow_person,
             RunOrigin::Requested {
                 reserved,
-                corrects: params.corrects.clone(),
+                follows: params.follows.clone(),
             },
             launch_report,
         )
@@ -7280,7 +7381,7 @@ impl Engine {
                 actor.clone(),
                 allow_person,
                 origin,
-                std::future::ready(Ok(())),
+                |_| std::future::ready(Ok(())),
             )
             .await?;
         match admission {
@@ -7306,17 +7407,20 @@ impl Engine {
     /// (schedules, work-item ingestion, merge-queue repair), which no report refuses: what these
     /// checks let through, such as a provider that cannot launch, the run's first session says
     /// in a decision.
-    async fn admit_run(
+    async fn admit_run<Report>(
         &self,
         req: &RunRequest,
         project_key: Option<&str>,
         actor: Actor,
         allow_person: bool,
         origin: RunOrigin,
-        launch_report: impl Future<Output = Result<(), ProtocolError>>,
-    ) -> Result<Admission, ProtocolError> {
-        let (merge_repair_item_id, reserved_run_id, corrects) = match origin {
-            RunOrigin::Requested { reserved, corrects } => (None, reserved, corrects),
+        launch_report: impl FnOnce(Option<FollowedRun>) -> Report,
+    ) -> Result<Admission, ProtocolError>
+    where
+        Report: Future<Output = Result<(), ProtocolError>>,
+    {
+        let (merge_repair_item_id, reserved_run_id, follows) = match origin {
+            RunOrigin::Requested { reserved, follows } => (None, reserved, follows),
             RunOrigin::MergeRepair(item) => (Some(item), None, None),
         };
         let spend_project = project_key
@@ -7362,38 +7466,19 @@ impl Engine {
         });
         if let Some(existing) = keyed {
             let existing = self.get_run(&existing)?;
-            if existing.corrects != corrects {
+            if existing.follows.as_ref().map(|follows| &follows.run) != follows.as_ref() {
                 return Err(ProtocolError::invalid(
-                    "correction_source",
+                    follow::RULE,
                     "This request key belongs to a different run. Use a fresh key.",
                 ));
             }
             return Ok(Admission::AlreadyStarted(Box::new(existing)));
         }
-        let correction_target = if let Some(original) = &corrects {
-            let previous = self.get_run(original)?;
-            if previous.project.as_deref() != Some(spend_project) {
-                return Err(ProtocolError::not_found("run", original.as_str()));
-            }
-            if previous.status != RunStatus::Stopped || previous.workflow != req.workflow {
-                return Err(ProtocolError::invalid(
-                    "correction_source",
-                    "Choose a stopped run of this workflow.",
-                ));
-            }
-            if let Some(workspace) = previous.target.as_ref().and_then(|t| t.workspace.as_ref()) {
-                if req.workspace.as_ref() != Some(workspace) {
-                    return Err(ProtocolError::invalid(
-                        "correction_source",
-                        "Select the workspace of the stopped run.",
-                    ));
-                }
-            }
-            previous.target
-        } else {
-            None
+        let followed = match &follows {
+            Some(earlier) => Some(self.followed_run(earlier, req, spend_project).await?),
+            None => None,
         };
-        launch_report.await?;
+        launch_report(followed.clone()).await?;
 
         let StartConfig {
             report: cfg_report,
@@ -7475,12 +7560,8 @@ impl Engine {
             &reachable.workflows,
             level,
         );
-        if correction_target.is_some_and(|previous| previous.repository_id != target.repository_id)
-        {
-            return Err(ProtocolError::invalid(
-                "correction_source",
-                "This project now points to a different repository. Start a separate run.",
-            ));
+        if let Some(followed) = &followed {
+            followed.check_repository(&target.repository_id)?;
         }
         let checked = self.workflow_as_started(
             wf,
@@ -7504,11 +7585,23 @@ impl Engine {
         )?;
         let frozen_effective_level = level.map(AdoptionLevel::as_u8);
 
-        let base_raw = match self.resolve_effective_base_sha(req.base.as_deref(), &cfg) {
-            Ok(sha) => sha,
-            Err(err @ WorkspaceError::UnbornRepository(_)) => return Err(ws_err(err)),
-            Err(_) => "0000000000000000000000000000000000000000".to_string(),
-        };
+        let (base_raw, follows) =
+            match self.start_point(req.base.as_deref(), followed.as_ref(), &cfg) {
+                Ok(start) => (start.base_sha, start.follows),
+                Err(NoStartPoint::Base(err @ WorkspaceError::UnbornRepository(_))) => {
+                    return Err(ws_err(err));
+                }
+                Err(err @ NoStartPoint::ChangeGone) => {
+                    return Err(ProtocolError::invalid(
+                        follow::RULE,
+                        format!("{err} {}", NoStartPoint::CHANGE_GONE_FIX),
+                    ));
+                }
+                Err(NoStartPoint::Base(_)) => (
+                    "0000000000000000000000000000000000000000".to_string(),
+                    followed.as_ref().map(|followed| followed.link(None)),
+                ),
+            };
 
         let run_id = reserved_run_id
             .clone()
@@ -7601,8 +7694,8 @@ impl Engine {
                 ))
             } else {
                 let mut batch = vec![(created.actor.clone(), created.body)];
-                if let Some(original) = corrects {
-                    batch.push((created.actor, EventBody::RunCorrectionLinked { original }));
+                if let Some(RunFollows { run, includes }) = follows {
+                    batch.push((created.actor, EventBody::RunFollows { run, includes }));
                 }
                 self.store
                     .append_admitted_batch(&run_id, created.at, batch, cfg.run.limits.parallel_runs)
@@ -7673,6 +7766,35 @@ impl Engine {
             let _ = store.save_run_snapshot(run_id, &state);
         }
         Ok(state)
+    }
+
+    /// What the answer `by` a person at a gate writes after itself. When the work goes on, the
+    /// open findings the gate shows are settled.
+    pub(crate) fn answered_gate(
+        state: &RunState,
+        open: &yunta_domain::fold::OpenDecision,
+        option: &OptionId,
+        workflow: Option<&Workflow>,
+        by: &Actor,
+    ) -> Vec<(Actor, EventBody)> {
+        use yunta_domain::workflow::{NodeKind, ReadKind};
+        let mut menu = open.menu.iter();
+        let sends_back = menu.any(|entry| entry.id == *option && entry.to.is_some());
+        let step = workflow.and_then(|workflow| workflow.nodes.get(&open.node.leaf()));
+        let shows_findings = step.is_some_and(|step| {
+            matches!(&step.kind, NodeKind::Gate(gate)
+                if gate.shows.iter().any(|read| read.kind == ReadKind::Findings))
+        });
+        let settled = state.open_findings.keys();
+        let settled = settled.filter(|_| shows_findings && !sends_back);
+        let settled = settled.map(|id| {
+            let how = format!("gate:{}:{option}", open.node);
+            let id = id.clone();
+            (by.clone(), EventBody::FindingSettled { id, how })
+        });
+        settled
+            .chain(Self::gate_completion(state, open, option, "gate"))
+            .collect()
     }
 
     // Commit the answer with the visit and route, so no driver sees a half-applied choice.
@@ -8849,37 +8971,28 @@ impl Engine {
         &self,
         notes: &[DecisionNoteParams],
     ) -> Result<(), ProtocolError> {
-        let Some(first) = notes.first() else {
-            return Err(ProtocolError::invalid(
-                "empty_note_batch",
-                "at least one note is required",
-            ));
-        };
-        for note in notes.iter().skip(1) {
-            if note.run_id != first.run_id || note.decision_id != first.decision_id {
-                return Err(ProtocolError::invalid(
-                    "mixed_note_batch",
-                    "all notes in an atomic batch must target the same run and decision",
-                ));
-            }
-        }
-        let events = self.events_for_run(&first.run_id)?;
-        let mut state = RunState::default();
-        let mut ever_opened = false;
-        for ev in &events {
-            if matches!(
-                &ev.body,
-                EventBody::DecisionOpened { decision, .. } if decision == &first.decision_id
-            ) {
-                ever_opened = true;
-            }
-            state = fold(state, ev);
-        }
+        let (run_id, decision_id, notes) = notes_on_one_decision(notes)?;
+        let events = self.events_for_run(run_id)?;
+        let state = events.iter().fold(RunState::default(), fold);
+        self.check_notes(run_id, decision_id, &events, &state, &notes)
+    }
+
+    /// Checks that a decision takes notes and that each of `notes` is on something it shows.
+    /// Every note a person writes passes here: one kept before answering, one recorded with the
+    /// answer, and one a person is about to answer with.
+    fn check_notes(
+        &self,
+        run_id: &RunId,
+        decision_id: &DecisionId,
+        events: &[Event],
+        state: &RunState,
+        notes: &[PartNote],
+    ) -> Result<(), ProtocolError> {
+        let ever_opened = events.iter().any(|ev| {
+            matches!(&ev.body, EventBody::DecisionOpened { decision, .. } if decision == decision_id)
+        });
         if !ever_opened {
-            return Err(ProtocolError::not_found(
-                "decision",
-                first.decision_id.as_str(),
-            ));
+            return Err(ProtocolError::not_found("decision", decision_id.as_str()));
         }
         if state.status.is_final() {
             return Err(ProtocolError::refused(
@@ -8887,7 +9000,7 @@ impl Engine {
                 "cannot leave a note on a finished or closed run",
             ));
         }
-        let Some(open_dec) = state.open_decisions.get(&first.decision_id) else {
+        let Some(open_dec) = state.open_decisions.get(decision_id) else {
             return Err(ProtocolError::refused(
                 "decision_not_open",
                 "notes are accepted only on open gate decisions",
@@ -8896,74 +9009,99 @@ impl Engine {
         if open_dec.kind != DecisionKind::Gate {
             return Err(ProtocolError::refused(
                 "not_a_gate",
-                "notes are accepted only on `gate` decisions",
+                "notes are accepted only on `gate` decisions; write what you say here as the text of your answer",
             ));
         }
-        let wf = self.workflow_for_node_path(&first.run_id, &events, &open_dec.node);
+        let wf = self.workflow_for_node_path(run_id, events, &open_dec.node);
         if open_dec.node.parent().is_some() && wf.is_none() {
             return Err(ProtocolError::new(
                 ErrorCode::Unavailable,
                 Some("missing_call_workflow"),
                 format!(
-                    "cannot validate notes on child gate `{}` because its recorded sub-workflow definition is unavailable",
+                    "cannot leave notes on child gate `{}` because its recorded sub-workflow definition is unavailable",
                     open_dec.node
                 ),
             ));
         }
-        let mut shown_count: usize = 0;
-        if let Some(w) = &wf {
-            if let Some(n) = w.nodes.get(&open_dec.node.leaf()) {
-                if let NodeKind::Gate(g) = &n.kind {
-                    if g.external.is_some() {
-                        return Err(ProtocolError::refused(
-                            "external_gate_no_notes",
-                            "external gates do not accept notes; comment on the pull request instead",
-                        ));
-                    }
-                    shown_count = g.shows.len();
-                }
-            }
+        let gate =
+            wf.as_ref().and_then(
+                |w| match w.nodes.get(&open_dec.node.leaf()).map(|n| &n.kind) {
+                    Some(NodeKind::Gate(gate)) => Some(gate),
+                    _ => None,
+                },
+            );
+        if gate.is_some_and(|g| g.external.is_some()) {
+            return Err(ProtocolError::refused(
+                "external_gate_no_notes",
+                "external gates do not accept notes; comment on the pull request instead",
+            ));
         }
-        let (current_view, slot_ctx) = crate::projection::project_decision_view_with_slots(
-            &first.run_id,
-            &first.decision_id,
-            &events,
+        let shown_count = gate.map_or(0, |g| g.shows.len());
+        let (shown, slots) = crate::projection::project_decision_view_with_slots(
+            run_id,
+            decision_id,
+            events,
             wf.as_ref(),
             self.blobs.as_ref(),
+            &AnswerDraft::default(),
         )?;
-        let diff_files = decision_diff_files(&first.decision_id, &events, self.blobs.as_ref());
-        let finding_ids: Vec<&str> = current_view
-            .findings
-            .iter()
-            .map(|f| f.id.as_str())
-            .collect();
-        for params in notes {
-            let (part_plan, part_proofs, part_task_proofs) = crate::projection::resolve_part_docs(
-                &params.part,
-                current_view.plan.as_ref(),
-                &current_view.proof_files,
-                &slot_ctx.default_task_proof_files,
-                &slot_ctx.shown_slots,
+        let diff_files = decision_diff_files(decision_id, events, self.blobs.as_ref());
+        let finding_ids: Vec<&str> = shown.findings.iter().map(|f| f.id.as_str()).collect();
+        for note in notes {
+            let (plan, proof_files, task_proof_files) = crate::projection::resolve_part_docs(
+                &note.part,
+                shown.plan.as_ref(),
+                &shown.proof_files,
+                &slots.default_task_proof_files,
+                &slots.shown_slots,
             );
             crate::notes::validate_part_exists_with_task_proofs(
-                &params.part,
-                part_plan,
-                part_proofs,
-                Some(part_task_proofs),
+                &note.part,
+                plan,
+                proof_files,
+                Some(task_proof_files),
                 &diff_files,
                 Some(&finding_ids),
                 Some(shown_count),
             )?;
-            let _extracted = crate::notes::extract_passage_with_task_proofs(
-                &params.part,
-                params.passage,
-                part_plan,
-                part_proofs,
-                Some(part_task_proofs),
+            crate::notes::extract_passage_with_task_proofs(
+                &note.part,
+                note.passage,
+                plan,
+                proof_files,
+                Some(task_proof_files),
                 &diff_files,
             )?;
         }
         Ok(())
+    }
+
+    /// `notes` are already checked.
+    fn note_events(
+        &self,
+        decision_id: &DecisionId,
+        notes: &[PartNote],
+        object_limit: u64,
+        actor: &Actor,
+    ) -> Result<Vec<(Actor, EventBody)>, ProtocolError> {
+        notes
+            .iter()
+            .map(|note| {
+                let text = crate::notes::kept_text(note)
+                    .map(|text| self.blobs.put(text.as_bytes(), object_limit))
+                    .transpose()
+                    .map_err(store_err)?;
+                Ok((
+                    actor.clone(),
+                    EventBody::DecisionNoted {
+                        decision: decision_id.clone(),
+                        part: note.part.clone(),
+                        passage: note.passage,
+                        text,
+                    },
+                ))
+            })
+            .collect()
     }
 
     /// Validates and commits a batch of notes on one open non-external `gate` decision
@@ -8973,165 +9111,30 @@ impl Engine {
         notes: &[DecisionNoteParams],
         actor: Actor,
     ) -> Result<DecisionView, ProtocolError> {
-        let Some(first) = notes.first() else {
-            return Err(ProtocolError::invalid(
-                "empty_note_batch",
-                "at least one note is required",
-            ));
-        };
-        for note in notes.iter().skip(1) {
-            if note.run_id != first.run_id || note.decision_id != first.decision_id {
-                return Err(ProtocolError::invalid(
-                    "mixed_note_batch",
-                    "all notes in an atomic batch must target the same run and decision",
-                ));
-            }
-        }
+        let (run_id, decision_id, notes) = notes_on_one_decision(notes)?;
 
         /// Maximum compare-and-swap retry attempts for concurrent note batches on an open gate.
         const MAX_NOTE_BATCH_CAS_ATTEMPTS: usize = 3;
 
         for _attempt in 0..MAX_NOTE_BATCH_CAS_ATTEMPTS {
-            let events = self.events_for_run(&first.run_id)?;
-            let expected_last_seq = events.last().map_or(0, |e| e.seq.get());
-            let mut state = RunState::default();
-            let mut ever_opened = false;
-            for ev in &events {
-                if matches!(
-                    &ev.body,
-                    EventBody::DecisionOpened { decision, .. } if decision == &first.decision_id
-                ) {
-                    ever_opened = true;
-                }
-                state = fold(state, ev);
-            }
-            if !ever_opened {
-                return Err(ProtocolError::not_found(
-                    "decision",
-                    first.decision_id.as_str(),
-                ));
-            }
-            if state.status.is_final() {
-                return Err(ProtocolError::refused(
-                    "run_closed",
-                    "cannot leave a note on a finished or closed run",
-                ));
-            }
-            let Some(open_dec) = state.open_decisions.get(&first.decision_id) else {
-                return Err(ProtocolError::refused(
-                    "decision_not_open",
-                    "notes are accepted only on open gate decisions",
-                ));
-            };
-            if open_dec.kind != DecisionKind::Gate {
-                return Err(ProtocolError::refused(
-                    "not_a_gate",
-                    "notes are accepted only on `gate` decisions",
-                ));
-            }
-            let wf = self.workflow_for_node_path(&first.run_id, &events, &open_dec.node);
-            if open_dec.node.parent().is_some() && wf.is_none() {
-                return Err(ProtocolError::new(
-                    ErrorCode::Unavailable,
-                    Some("missing_call_workflow"),
-                    format!(
-                        "cannot leave notes on child gate `{}` because its recorded sub-workflow definition is unavailable",
-                        open_dec.node
-                    ),
-                ));
-            }
-            let mut shown_count: usize = 0;
-            if let Some(w) = &wf {
-                if let Some(n) = w.nodes.get(&open_dec.node.leaf()) {
-                    if let NodeKind::Gate(g) = &n.kind {
-                        if g.external.is_some() {
-                            return Err(ProtocolError::refused(
-                                "external_gate_no_notes",
-                                "external gates do not accept notes; comment on the pull request instead",
-                            ));
-                        }
-                        shown_count = g.shows.len();
-                    }
-                }
-            }
-
-            let (current_view, slot_ctx) = crate::projection::project_decision_view_with_slots(
-                &first.run_id,
-                &first.decision_id,
-                &events,
-                wf.as_ref(),
-                self.blobs.as_ref(),
+            let events = self.events_for_run(run_id)?;
+            let state = events.iter().fold(RunState::default(), fold);
+            self.check_notes(run_id, decision_id, &events, &state, &notes)?;
+            let items = self.note_events(
+                decision_id,
+                &notes,
+                effective_object_size_limit(&state.config),
+                &actor,
             )?;
-            let diff_files = decision_diff_files(&first.decision_id, &events, self.blobs.as_ref());
-            let finding_ids: Vec<&str> = current_view
-                .findings
-                .iter()
-                .map(|f| f.id.as_str())
-                .collect();
-
-            // Validate every note in the batch before persisting any blob or event.
-            for params in notes {
-                let (part_plan, part_proofs, part_task_proofs) =
-                    crate::projection::resolve_part_docs(
-                        &params.part,
-                        current_view.plan.as_ref(),
-                        &current_view.proof_files,
-                        &slot_ctx.default_task_proof_files,
-                        &slot_ctx.shown_slots,
-                    );
-                crate::notes::validate_part_exists_with_task_proofs(
-                    &params.part,
-                    part_plan,
-                    part_proofs,
-                    Some(part_task_proofs),
-                    &diff_files,
-                    Some(&finding_ids),
-                    Some(shown_count),
-                )?;
-                let _extracted = crate::notes::extract_passage_with_task_proofs(
-                    &params.part,
-                    params.passage,
-                    part_plan,
-                    part_proofs,
-                    Some(part_task_proofs),
-                    &diff_files,
-                )?;
-            }
-
-            let obj_limit = effective_object_size_limit(&state.config);
-            let mut items = Vec::with_capacity(notes.len());
-            for params in notes {
-                let text_digest = if params.text.trim().is_empty() {
-                    None
-                } else {
-                    let d = self
-                        .blobs
-                        .put(params.text.as_bytes(), obj_limit)
-                        .map_err(store_err)?;
-                    Some(d)
-                };
-                items.push((
-                    actor.clone(),
-                    EventBody::DecisionNoted {
-                        decision: params.decision_id.clone(),
-                        part: params.part.clone(),
-                        passage: params.passage,
-                        text: text_digest,
-                    },
-                ));
-            }
-
-            match self.store.append_checked_batch(
-                &first.run_id,
-                expected_last_seq,
-                (self.clock)(),
-                items,
-            ) {
+            match self
+                .store
+                .append_checked_batch(run_id, state.last_seq, (self.clock)(), items)
+            {
                 Ok(Some(_)) => {
-                    self.emit_run_event(&first.run_id);
-                    return self.get_decision(&first.run_id, &first.decision_id);
+                    self.emit_run_event(run_id);
+                    return self.get_decision(run_id, decision_id);
                 }
-                Ok(None) => return Err(ProtocolError::not_found("run", first.run_id.as_str())),
+                Ok(None) => return Err(ProtocolError::not_found("run", run_id.as_str())),
                 Err(StoreError::SequenceMismatch { .. }) => {
                     // Concurrent event landed (possibly resolving the gate); re-validate on fresh state.
                     continue;
@@ -9148,7 +9151,7 @@ impl Engine {
 
         Err(ProtocolError::conflict(
             "concurrent_review_update",
-            serde_json::json!({ "decision_id": first.decision_id.as_str() }),
+            serde_json::json!({ "decision_id": decision_id.as_str() }),
             "concurrent updates changed the review while saving notes; retry",
         ))
     }
@@ -9179,7 +9182,8 @@ impl Engine {
         self.verify_open_decision_gate_approvers(run_id, open_dec, actor_id, actor_groups)
     }
 
-    fn verify_open_decision_gate_approvers(
+    /// The same, for a caller that already folded the run.
+    pub fn verify_open_decision_gate_approvers(
         &self,
         run_id: &RunId,
         open_dec: &yunta_domain::fold::OpenDecision,
@@ -9287,12 +9291,10 @@ impl Engine {
                         };
                         match candidate_answers {
                             Some(answers) => {
-                                let candidate_digest = format_resolved_decision_payload(
-                                    &answers,
-                                    params.text.as_deref(),
-                                )
-                                .filter(|p| !p.is_empty())
-                                .map(|p| Digest::of_bytes(p.as_bytes()));
+                                let candidate_digest =
+                                    crate::answers::as_kept(&answers, params.text.as_deref())
+                                        .filter(|p| !p.is_empty())
+                                        .map(|p| Digest::of_bytes(p.as_bytes()));
                                 candidate_digest == *existing_text
                             }
                             None => false,
@@ -9301,14 +9303,17 @@ impl Engine {
                         let applied = yunta_domain::resolution::applied(events, decision);
                         params.answers.is_empty()
                             && applied.asked == params.model
-                            && format_resolved_decision_payload(
-                                &BTreeMap::new(),
-                                params.text.as_deref(),
-                            )
-                            .filter(|p| !p.is_empty())
-                            .map(|p| Digest::of_bytes(p.as_bytes()))
+                            && crate::answers::as_kept(&BTreeMap::new(), params.text.as_deref())
+                                .filter(|p| !p.is_empty())
+                                .map(|p| Digest::of_bytes(p.as_bytes()))
                                 == *existing_text
                     };
+                    let same_answer = same_answer
+                        && crate::notes::DecisionNotes::read(events).holds(
+                            decision,
+                            &params.notes,
+                            &ev.actor.id,
+                        );
                     // Unversioned equivalent answers are idempotent across authorized callers.
                     let same_answer = same_answer
                         && (expected_revision.is_none()
@@ -9428,11 +9433,11 @@ impl Engine {
                     ));
                 }
                 Some(opt) if !opt.offered => {
+                    let why = (opt.withheld_reason.as_ref())
+                        .map_or_else(String::new, |why| format!(": {why}"));
                     return Err(ProtocolError::refused(
                         "option_not_offered",
-                        opt.withheld_reason
-                            .clone()
-                            .unwrap_or_else(|| "option is not offered".to_string()),
+                        format!("option `{}` cannot be chosen{why}", params.option),
                     ));
                 }
                 Some(_) => {}
@@ -9464,6 +9469,15 @@ impl Engine {
                 "Only a question accepts structured answers",
             ));
         }
+        if !params.notes.is_empty() {
+            self.check_notes(
+                &params.run_id,
+                &params.decision_id,
+                &events,
+                &state,
+                &params.notes,
+            )?;
+        }
         let resolved_answers = if open_dec.kind == DecisionKind::Questions {
             if let Some(qdoc) = load_questions_document_for_decision(
                 self.blobs.as_ref(),
@@ -9478,8 +9492,7 @@ impl Engine {
             BTreeMap::new()
         };
 
-        let resolved_payload =
-            format_resolved_decision_payload(&resolved_answers, params.text.as_deref());
+        let resolved_payload = crate::answers::as_kept(&resolved_answers, params.text.as_deref());
         let obj_limit = effective_object_size_limit(&state.config);
         let text_digest = match resolved_payload {
             Some(payload) if !payload.is_empty() => Some(
@@ -9494,28 +9507,13 @@ impl Engine {
             && params.option.as_str() == "grant"
         {
             let offered = self.offered_grant(&params.run_id, &state, &events, &open_dec.node)?;
-            let notation = offered.cap.notation();
-            let amount = match params.text.as_deref().map(str::trim) {
-                None | Some("") => offered.amount,
-                Some(raw) => notation.parse(raw).map_err(|refusal| {
-                    ProtocolError::invalid(
-                        "grant_amount",
-                        format!(
-                            "{refusal}, or none to grant the proposed {}",
-                            notation.reading(offered.amount)
-                        ),
-                    )
-                })?,
+            let grant = match written(params.text.as_deref()) {
+                Some(text) => {
+                    self.grant_as_written(&params.run_id, &state, &events, &offered, text)?
+                }
+                None => offered,
             };
-            self.check_grant_in(
-                &params.run_id,
-                &state,
-                &events,
-                offered.cap,
-                amount,
-                offered.node.as_ref(),
-            )?;
-            Some((offered.cap, amount, offered.node))
+            Some((grant.cap, grant.amount, grant.node))
         } else {
             None
         };
@@ -9568,8 +9566,8 @@ impl Engine {
         let interruption = state.worker_interruptions.get(&params.decision_id);
         let will_stop_run = matches!(open_dec.kind, DecisionKind::Failure | DecisionKind::Cap)
             && params.option.as_str() == "stop";
-        let will_close_untrusted_entry = params.option.as_str() == "close"
-            && Self::events_have_synthetic_untrusted_entry_decision(&events, &params.decision_id);
+        let will_close_untrusted_entry =
+            Self::closes_before_running(&events, &params.decision_id, &params.option);
         if !will_stop_run && !will_close_untrusted_entry {
             self.validate_run_continuation_policy(&params.run_id, &state)?;
             if changed.is_empty() {
@@ -9584,48 +9582,21 @@ impl Engine {
             checked_revision: Some(state.last_seq),
             how: DecisionResolutionHow::Person,
         };
-        // The last answer unblocks scheduling. Make its grant or waiver visible
+        // The last answer unblocks scheduling. Make its notes and its grant or waiver visible
         // in the same transaction so another driver cannot observe half a reply.
-        let mut batch = vec![(actor.clone(), resolved_body)];
+        let mut batch = self.note_events(&params.decision_id, &params.notes, obj_limit, &actor)?;
+        batch.push((actor.clone(), resolved_body));
         match open_dec.kind {
             DecisionKind::Gate => {
                 if will_close_untrusted_entry {
                     batch.push((actor.clone(), EventBody::RunClosed));
                 } else {
-                    let chosen_opt = open_dec.menu.iter().find(|o| o.id == params.option);
-                    let chosen_routes_back = chosen_opt.is_some_and(|o| o.to.is_some());
-
-                    // When a gate showing `findings` resolves to an option without `to`,
-                    // settle every currently open finding cleanly in the event log.
-                    if !chosen_routes_back && !state.open_findings.is_empty() {
-                        let shows_findings = self
-                            .workflow_for_node_path(&params.run_id, &events, &open_dec.node)
-                            .and_then(|wf| wf.nodes.get(&open_dec.node.leaf()).cloned())
-                            .is_some_and(|wf_node| match wf_node.kind {
-                                yunta_domain::workflow::NodeKind::Gate(g) => g
-                                    .shows
-                                    .iter()
-                                    .any(|r| r.kind == yunta_domain::workflow::ReadKind::Findings),
-                                _ => false,
-                            });
-                        if shows_findings {
-                            for fid in state.open_findings.keys() {
-                                batch.push((
-                                    actor.clone(),
-                                    EventBody::FindingSettled {
-                                        id: fid.clone(),
-                                        how: format!("gate:{}:{}", open_dec.node, params.option),
-                                    },
-                                ));
-                            }
-                        }
-                    }
-
-                    batch.extend(Self::gate_completion(
-                        &state,
-                        &open_dec,
-                        &params.option,
-                        "gate",
+                    let node = &open_dec.node;
+                    let workflow = self.workflow_for_node_path(&params.run_id, &events, node);
+                    let workflow = workflow.as_ref();
+                    let option = &params.option;
+                    batch.extend(Self::answered_gate(
+                        &state, &open_dec, option, workflow, &actor,
                     ));
                 }
             }
@@ -9928,6 +9899,17 @@ impl Engine {
         ))
     }
 
+    /// Whether `option` ends the run before anything of it starts: `close` at the gate that
+    /// admits a work item nobody trusts.
+    pub(crate) fn closes_before_running(
+        events: &[Event],
+        decision: &DecisionId,
+        option: &OptionId,
+    ) -> bool {
+        option.as_str() == "close"
+            && Self::events_have_synthetic_untrusted_entry_decision(events, decision)
+    }
+
     fn events_have_synthetic_untrusted_entry_decision(
         events: &[Event],
         decision_id: &DecisionId,
@@ -10001,7 +9983,8 @@ impl Engine {
         })
     }
 
-    /// Queries the forge for the run's PR and resolves any matching open `external` gate.
+    /// Asks the forge about the run's pull request. The answer resolves the open `external` gate
+    /// it matches, and once the run ended it shows in the run's view.
     pub async fn sync_run(&self, run_id: &RunId, actor: Actor) -> Result<RunView, ProtocolError> {
         let pr_num = self.existing_pr_for_run(run_id);
         if let Some(num) = pr_num {
@@ -10024,12 +10007,12 @@ impl Engine {
                 })?;
             {
                 let pr = fetched;
+                let events = self.events_for_run(run_id)?;
+                let state = events.iter().fold(RunState::default(), fold);
+                if state.status.is_final() {
+                    return self.keep_forge_answer(run_id, &pr);
+                }
                 if let Some(opt_name) = pr.state.gate_option_name() {
-                    let events = self.events_for_run(run_id)?;
-                    let mut state = RunState::default();
-                    for ev in &events {
-                        state = fold(state, ev);
-                    }
                     let matching_gate = state.open_decisions.values().find_map(|d| {
                         if d.kind != DecisionKind::Gate {
                             return None;
@@ -10347,6 +10330,8 @@ impl Engine {
         if let Ok(mut m) = self.run_prs.lock() {
             m.remove(run_id);
         }
+        self.ended_pull_requests.forget(run_id);
+        self.threads.forget(run_id);
         if let Ok(mut m) = self.worker_control_signals.lock() {
             m.remove(run_id);
         }
@@ -10901,6 +10886,7 @@ impl Engine {
                     change: BTreeMap::new(),
                     launches: Vec::new(),
                     refusal: Some(refusal),
+                    unchanged: false,
                     frozen: Vec::new(),
                     defined_in: None,
                 }
@@ -10920,25 +10906,26 @@ impl Engine {
             frozen.push("workflow".to_string());
             frozen.sort();
         }
-        let (change, launches) =
-            match yunta_domain::drift::runner_change(&state.config, &now.config.run, &roots) {
-                Ok(change) => {
-                    let launches = self.launches_of_a_change(run_id, state, &now.config, &change);
-                    (change, launches)
-                }
-                Err(none) => {
-                    let rule = match none {
-                        yunta_domain::drift::NoRunnerChange::Unchanged => "rebind_unchanged",
-                        yunta_domain::drift::NoRunnerChange::Undefined { .. } => {
-                            "rebind_undefined_runner"
-                        }
-                    };
-                    (
-                        BTreeMap::new(),
-                        Err(ProtocolError::refused(rule, none.to_string())),
-                    )
-                }
-            };
+        let found = yunta_domain::drift::runner_change(&state.config, &now.config.run, &roots);
+        let unchanged = found == Err(yunta_domain::drift::NoRunnerChange::Unchanged);
+        let (change, launches) = match found {
+            Ok(change) => {
+                let launches = self.launches_of_a_change(run_id, state, &now.config, &change);
+                (change, launches)
+            }
+            Err(none) => {
+                let rule = match none {
+                    yunta_domain::drift::NoRunnerChange::Unchanged => "rebind_unchanged",
+                    yunta_domain::drift::NoRunnerChange::Undefined { .. } => {
+                        "rebind_undefined_runner"
+                    }
+                };
+                (
+                    BTreeMap::new(),
+                    Err(ProtocolError::refused(rule, none.to_string())),
+                )
+            }
+        };
         let (launches, refusal) = match launches {
             Ok(launches) => (launches, None),
             Err(refusal) => (Vec::new(), Some(refusal)),
@@ -10951,6 +10938,7 @@ impl Engine {
             change,
             launches,
             refusal,
+            unchanged,
             frozen,
             defined_in,
         }
@@ -11268,14 +11256,35 @@ impl Engine {
             return Err(unavailable());
         }
         let handle = self
-            .live_sessions
-            .lock()
-            .map_err(|_| unavailable())?
-            .get(&session)
-            .filter(|h| h.run_id == params.run_id)
-            .cloned()
+            .live_session(&params.run_id, &session)
             .ok_or_else(unavailable)?;
         Ok(SteeringTarget::Local(session, handle))
+    }
+
+    fn live_session(&self, run_id: &RunId, session: &SessionId) -> Option<LiveSessionHandle> {
+        let live = self.live_sessions.lock().ok()?;
+        live.get(session)
+            .filter(|handle| handle.run_id == *run_id)
+            .cloned()
+    }
+
+    /// The agents of a run that take a person's words now: at work, not waiting for an answer,
+    /// and held by this daemon.
+    pub(crate) fn sessions_taking_messages(
+        &self,
+        run_id: &RunId,
+        state: &RunState,
+    ) -> BTreeSet<SessionId> {
+        if state.status.is_final() {
+            return BTreeSet::new();
+        }
+        state
+            .active_sessions
+            .keys()
+            .filter(|id| !state.parked_sessions.contains_key(*id))
+            .filter(|id| self.live_session(run_id, id).is_some())
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn stop_and_fence_workers(
@@ -11611,6 +11620,34 @@ impl Engine {
         Ok(proposal)
     }
 
+    /// `offered` with the amount a person wrote in `text`. Refused where the answer that carries
+    /// it would be.
+    fn grant_as_written(
+        &self,
+        run_id: &RunId,
+        state: &RunState,
+        events: &[Event],
+        offered: &GrantProposal,
+        text: &str,
+    ) -> Result<GrantProposal, ProtocolError> {
+        let notation = offered.cap.notation();
+        let amount = notation.parse(text).map_err(|refusal| {
+            ProtocolError::invalid(
+                "grant_amount",
+                format!(
+                    "{refusal}, or none to grant the proposed {}",
+                    notation.reading(offered.amount)
+                ),
+            )
+        })?;
+        let node = offered.node.as_ref();
+        self.check_grant_in(run_id, state, events, offered.cap, amount, node)?;
+        Ok(GrantProposal {
+            amount,
+            ..offered.clone()
+        })
+    }
+
     /// Closes a run permanently without finishing, terminating live sessions, releasing
     /// leases and ephemeral environments, and removing its run worktree and local git branch.
     /// Refuses runs already in a final state.
@@ -11638,6 +11675,7 @@ impl Engine {
                 ),
             ));
         }
+        self.end_side_chats_of(run_id).over().await;
         let worktrees = self.collect_run_worktrees(run_id);
         let bound_branch = state
             .bound_branch
@@ -11712,6 +11750,7 @@ impl Engine {
         // ephemeral environment can be released asynchronously first without holding a MutexGuard.
         let initial_state = self.load_existing_run_state(run_id)?;
         Self::ensure_deletable_status(run_id, initial_state.status, params.force)?;
+        self.end_side_chats_of(run_id).over().await;
         self.terminate_live_sessions_for_run(run_id, &initial_state)
             .await;
         self.release_all_environments_for_run(run_id, "run_deleted", false)
@@ -12122,6 +12161,9 @@ impl Engine {
                 }),
             )
         });
+        for run in &candidates {
+            self.end_side_chats_of(run);
+        }
         let (deleted_runs, _) = self
             .store
             .delete_runs_records_with_public_event(&candidates, false, event_meta)
@@ -12212,32 +12254,56 @@ impl Engine {
     }
 
     /// Records acceptance for one live target. The dispatcher forwards only to the selected lease.
+    /// A message the log has under its key is accepted already: it goes nowhere again, also when
+    /// its target is gone.
     pub async fn steer_session(
         &self,
         params: &SessionMessageParams,
         interrupt: bool,
         actor: Actor,
     ) -> Result<Option<yunta_domain::cluster::WorkerLeaseRecord>, ProtocolError> {
-        let state = self.load_existing_run_state(&params.run_id)?;
-        let target = self.steering_target(params, &state)?;
-        let session = match &target {
-            SteeringTarget::Local(id, _) | SteeringTarget::Worker(id, _) => id,
-        };
         let msg = params.message.as_deref().unwrap_or("");
-        let digest = self
-            .blobs
-            .put(msg.as_bytes(), effective_object_size_limit(&state.config))
-            .map_err(store_err)?;
-        let _steer_blob_pin = self.pin_in_flight_blob(digest.clone());
-        self.append_next(
-            &params.run_id,
-            actor,
-            EventBody::MessageAccepted {
+        let (target, digest) = loop {
+            let events = self.events_for_run(&params.run_id)?;
+            let key = params.idempotency_key.as_deref();
+            if key.is_some_and(|key| has_message(&events, key, &actor)) {
+                return Ok(None);
+            }
+            let state = events.iter().fold(RunState::default(), fold);
+            if state.last_seq == 0 {
+                return Err(ProtocolError::not_found("run", params.run_id.as_str()));
+            }
+            let target = self.steering_target(params, &state)?;
+            let session = match &target {
+                SteeringTarget::Local(id, _) | SteeringTarget::Worker(id, _) => id,
+            };
+            let digest = self
+                .blobs
+                .put(msg.as_bytes(), effective_object_size_limit(&state.config))
+                .map_err(store_err)?;
+            let _steer_blob_pin = self.pin_in_flight_blob(digest.clone());
+            let accepted = EventBody::MessageAccepted {
                 session: session.clone(),
                 text: digest.clone(),
                 interrupt,
-            },
-        )?;
+                idempotency_key: params.idempotency_key.clone(),
+            };
+            match self.store.append_checked_batch(
+                &params.run_id,
+                state.last_seq,
+                (self.clock)(),
+                vec![(actor.clone(), accepted)],
+            ) {
+                Ok(Some(_)) => {
+                    self.emit_run_event(&params.run_id);
+                    break (target, digest);
+                }
+                Ok(None) => return Err(ProtocolError::not_found("run", params.run_id.as_str())),
+                // The run moved: the same message may be in it, and its target may not.
+                Err(StoreError::SequenceMismatch { .. }) => {}
+                Err(error) => return Err(store_err(error)),
+            }
+        };
         match target {
             SteeringTarget::Worker(_, lease) => Ok(Some(lease)),
             SteeringTarget::Local(_, handle) => {
@@ -12261,6 +12327,16 @@ impl Engine {
         }
     }
 
+    pub(crate) fn request_of(&self, run_id: &RunId, events: &[Event]) -> Option<String> {
+        let kept = self.requests.lock().ok();
+        kept.and_then(|kept| kept.get(run_id).cloned()).or_else(|| {
+            events.iter().find_map(|event| match &event.body {
+                EventBody::RunCreated { inputs, .. } => inputs.get("request").cloned(),
+                _ => None,
+            })
+        })
+    }
+
     /// Returns the folded [`RunView`] snapshot for `run_id`.
     pub fn get_run(&self, run_id: &RunId) -> Result<RunView, ProtocolError> {
         let (events, live) = self.budgets.snapshot(self, run_id)?;
@@ -12273,26 +12349,18 @@ impl Engine {
             .then(|| self.workflow_for_run(run_id))
             .flatten();
         let wf = checked.as_ref().map(|c| &c.workflow).or(fallback.as_ref());
-        let req = self
-            .requests
-            .lock()
-            .ok()
-            .and_then(|m| m.get(run_id).cloned())
-            .or_else(|| {
-                events.iter().find_map(|ev| match &ev.body {
-                    EventBody::RunCreated { inputs, .. } => inputs.get("request").cloned(),
-                    _ => None,
-                })
-            });
-        let mut view = project_run_view(run_id, &events, wf, req);
-        if let Some(original) = &view.corrects {
+        let req = self.request_of(run_id, &events);
+        let mut view =
+            project_run_view(run_id, &events, wf, req, &|digest| self.recent_blob(digest));
+        self.ended_pull_requests.show_in(&mut view);
+        if let Some(follows) = &view.follows {
             if self
                 .store_arc()
-                .get_run_status(original.as_str())
+                .get_run_status(follows.run.as_str())
                 .map_err(store_err)?
                 .is_none()
             {
-                view.corrects = None;
+                view.follows = None;
             }
         }
         if let Some(checked) = checked.as_ref() {
@@ -12303,6 +12371,15 @@ impl Engine {
                 entry.in_walk = entry.excluded_reason.is_none();
             }
             view.route.stops = yunta_domain::outline::stops(&state, checked);
+            let stopped = |stop: &&yunta_domain::outline::RouteStop| {
+                stop.mark == yunta_domain::outline::RouteStopMark::Stopped
+            };
+            for stop in view.route.stops.iter().filter(stopped) {
+                let mut nodes = view.route.nodes.iter_mut();
+                if let Some(step) = nodes.find(|step| Some(&step.path) == stop.node.as_ref()) {
+                    step.status = "stopped".to_string();
+                }
+            }
             view.usage.cap =
                 crate::exec_loop::budget::ceiling(self, &state, false).unwrap_or_default();
         }
@@ -12345,6 +12422,10 @@ impl Engine {
         let Ok(parsed) = RunId::parse(run_id) else {
             return Ok(None);
         };
+        // A question about a run spends under an id of its own, which no run has.
+        if self.is_side_ledger(&parsed)? {
+            return Ok(Some(0));
+        }
         let state = self.fold_run_state(&parsed)?;
         if state.last_seq == 0 || !matches!(state.status, RunStatus::Running | RunStatus::Waiting) {
             return Ok(None);
@@ -12387,21 +12468,34 @@ impl Engine {
         run_id: &RunId,
         decision_id: &DecisionId,
     ) -> Result<DecisionView, ProtocolError> {
-        self.get_decision_for_reader(run_id, decision_id, false)
+        self.get_decision_for_reader(run_id, decision_id, &AnswerDraft::default(), false)
     }
 
-    /// Returns the hydrated [`DecisionView`] for `(run_id, decision_id)`. A `remote` reader's view
-    /// is projected from events redacted for a remote reader, so it holds no daemon-side detail
-    /// of a launch, and why `rebind` is withheld reads as a remote reader may read it. What an
-    /// open decision offers that the configuration or the organization decides is read now: the
-    /// runner `rebind` applies, and the grant a cap decision proposes.
+    /// Returns the hydrated [`DecisionView`] for `(run_id, decision_id)`. While the decision is
+    /// open, its menu says where what `draft` holds would go, and what its text would do as the
+    /// amount of a grant. A `remote` reader's view is projected from events redacted for a remote
+    /// reader, so it holds no daemon-side detail of a launch, and why `rebind` is withheld reads
+    /// as a remote reader may read it. What an open decision offers that the configuration or the
+    /// organization decides is read now: the runner `rebind` applies, and the grant a cap decision
+    /// proposes.
     pub fn get_decision_for_reader(
         &self,
         run_id: &RunId,
         decision_id: &DecisionId,
+        draft: &AnswerDraft,
         remote: bool,
     ) -> Result<DecisionView, ProtocolError> {
         let events = self.events_for_run(run_id)?;
+        let state = events.iter().fold(RunState::default(), fold);
+        let answered = AnswerDraft::default();
+        let draft = if state.open_decisions.contains_key(decision_id) {
+            draft
+        } else {
+            &answered
+        };
+        if !draft.notes.is_empty() {
+            self.check_notes(run_id, decision_id, &events, &state, &draft.notes)?;
+        }
         let mut read = events.clone();
         if remote {
             for event in &mut read {
@@ -12409,14 +12503,19 @@ impl Engine {
             }
         }
         let wf = self.workflow_for_run(run_id);
-        let mut view =
-            project_decision_view(run_id, decision_id, &read, wf.as_ref(), self.blobs.as_ref())?;
+        let (mut view, _) = crate::projection::project_decision_view_with_slots(
+            run_id,
+            decision_id,
+            &read,
+            wf.as_ref(),
+            self.blobs.as_ref(),
+            draft,
+        )?;
         let lists = |option: &str| view.menu.iter().any(|e| e.option.as_str() == option);
         let failure = view.kind == DecisionKind::Failure;
         let rebind = failure && lists("rebind");
         let grant = view.kind == DecisionKind::Cap && lists("grant");
         if view.open && (failure || grant) {
-            let state = events.iter().fold(RunState::default(), fold);
             if failure {
                 view.stopped_on = self.session_step_failed_on(run_id, &events, &state, &view.node);
             }
@@ -12427,7 +12526,11 @@ impl Engine {
             }
             if grant {
                 let offered = self.offered_grant(run_id, &state, &events, &view.node);
-                show_offered_grant(&mut view, offered);
+                let text = written(draft.text.as_deref());
+                let written = offered.as_ref().ok().zip(text).map(|(offered, text)| {
+                    self.grant_as_written(run_id, &state, &events, offered, text)
+                });
+                show_offered_grant(&mut view, offered, written);
             }
         }
         Ok(view)
@@ -12451,6 +12554,15 @@ impl Engine {
         verify
             .receipt
             .ok_or_else(|| ProtocolError::not_found("receipt", run_id.as_str()))
+    }
+
+    pub fn run_plan(&self, run_id: &RunId, document: &Digest) -> Result<RunPlan, ProtocolError> {
+        let events = self.events_for_run(run_id)?;
+        if events.is_empty() {
+            return Err(ProtocolError::not_found("run", run_id.as_str()));
+        }
+        project_run_plan(document, &events, &|digest| self.recent_blob(digest))
+            .ok_or_else(|| ProtocolError::not_found("plan", document.as_str()))
     }
 
     /// Verifies receipt integrity for `run_id`.
@@ -14863,21 +14975,19 @@ impl Engine {
             }
         };
         if !self.forge.uses_synthetic_sync_shas() {
-            if let Err(err) = git.run(
-                &self.project_root,
-                &["merge-base", "--is-ancestor", &target_commit, &commit_sha],
-            ) {
-                if !matches!(err, WorkspaceError::GitFailed { code: Some(1), .. }) {
+            match git.is_ancestor(&self.project_root, &target_commit, &commit_sha) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return QueueJudgment::Failed(format!(
+                        "synced PR commit `{commit_sha}` does not incorporate target branch `{}` commit `{target_commit}`",
+                        item.target_branch
+                    ));
+                }
+                Err(err) => {
                     return QueueJudgment::Unavailable(format!(
                         "cannot check target ancestry: {err}"
                     ));
                 }
-                return QueueJudgment::Failed(
-                        format!(
-                            "synced PR commit `{commit_sha}` does not incorporate target branch `{}` commit `{target_commit}`",
-                            item.target_branch
-                        ),
-                    );
             }
         }
 
@@ -15080,13 +15190,11 @@ impl Engine {
                     .is_ok()
                 {
                     let remote_auth = self.remote_git_auth();
-                    let fetch_refspec =
-                        format!("+refs/heads/{branch_name}:refs/remotes/{remote}/{branch_name}");
                     // best-effort: fetch remote PR branch commit before re-verifying SHA.
-                    let _ = git.fetch_with_auth(
+                    let _ = git.fetch_branch_with_auth(
                         &self.project_root,
                         remote,
-                        &fetch_refspec,
+                        branch_name,
                         &remote_auth,
                     );
                     resolve()
@@ -16971,7 +17079,7 @@ impl Engine {
                     menu: vec![
                         DecisionOption {
                             id: OptionId::parse("retry").unwrap_or_else(|_| OptionId::example()),
-                            label: "Run step again (confirm idempotent)".to_string(),
+                            label: "Run step again, it is safe to repeat".to_string(),
                             offered: true,
                             withheld_reason: None,
                             to: None,
@@ -18554,6 +18662,18 @@ impl Engine {
         frame: &ActiveCallFrame,
     ) -> Option<CheckedWorkflow> {
         let events = self.events_for_run(run_id).ok()?;
+        self.checked_workflow_for_call_in(run_id, &events, root_state, call_path, frame)
+    }
+
+    /// The same, for a caller that already read the log.
+    pub(crate) fn checked_workflow_for_call_in(
+        &self,
+        run_id: &RunId,
+        events: &[Event],
+        root_state: &RunState,
+        call_path: &NodePath,
+        frame: &ActiveCallFrame,
+    ) -> Option<CheckedWorkflow> {
         let mut ancestors: Vec<&ActiveCallFrame> = root_state
             .active_calls
             .values()
@@ -18564,7 +18684,7 @@ impl Engine {
             ancestors.into_iter().map(|f| f.workflow.clone()).collect();
         self.checked_workflow_for_recorded_call(
             run_id,
-            &events,
+            events,
             root_state,
             call_path,
             frame,
@@ -19977,8 +20097,12 @@ fn enforce_provider_gateway_policy(
 
 /// Puts what the configuration says now into the view of a failure decision that lists
 /// `rebind`: whether `rebind` is offered and why not, the words of `retry` when it is, and the
-/// drift a screen paints.
+/// drift a screen paints. While the configuration gives the node the runners it has, `rebind`
+/// is left out: nobody has anything to apply yet.
 fn show_live_drift(view: &mut DecisionView, host: &HostConfig, state: &RunState, drift: LiveDrift) {
+    if drift.unchanged {
+        view.menu.retain(|entry| entry.option.as_str() != "rebind");
+    }
     let offered = drift.refusal.is_none();
     for entry in &mut view.menu {
         match entry.option.as_str() {
@@ -19988,7 +20112,7 @@ fn show_live_drift(view: &mut DecisionView, host: &HostConfig, state: &RunState,
                     drift.refusal.as_ref().map(|refusal| refusal.fix.clone());
             }
             "retry" if offered => {
-                entry.label = Some(yunta_domain::drift::RETRY_AS_IT_WAS_LABEL.to_string());
+                entry.label = option_name(view.kind, yunta_domain::drift::RETRY_AS_IT_WAS_LABEL);
             }
             _ => {}
         }
@@ -20009,23 +20133,43 @@ fn show_live_drift(view: &mut DecisionView, host: &HostConfig, state: &RunState,
     });
 }
 
+/// The text a person wrote, when they wrote some.
+fn written(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|text| !text.is_empty())
+}
+
 /// Puts the grant a cap decision offers now into its view: the amount and the words of `grant`,
-/// or, when the grant would be refused, why it is withheld.
-fn show_offered_grant(view: &mut DecisionView, offered: Result<GrantProposal, ProtocolError>) {
-    for entry in view
-        .menu
-        .iter_mut()
-        .filter(|e| e.option.as_str() == "grant")
-    {
-        match &offered {
-            Ok(proposal) => {
-                entry.label = Some(proposal.label());
-                entry.grant = Some(GrantProposalView::from(proposal));
-            }
-            Err(refusal) => {
-                entry.offered = false;
-                entry.not_offered_reason = Some(refusal.fix.clone());
-            }
+/// with what the amount a person wrote would do, or, when the grant would be refused, why it is
+/// withheld.
+fn show_offered_grant(
+    view: &mut DecisionView,
+    offered: Result<GrantProposal, ProtocolError>,
+    written: Option<Result<GrantProposal, ProtocolError>>,
+) {
+    let kind = view.kind;
+    let label = |grant: &GrantProposal| option_name(kind, &grant.label());
+    let mut menu = view.menu.iter_mut();
+    let Some(entry) = menu.find(|entry| entry.option.as_str() == "grant") else {
+        return;
+    };
+    match &offered {
+        Ok(proposal) => {
+            entry.label = label(proposal);
+            entry.grant = Some(GrantProposalView {
+                written: written.map(|grant| match grant {
+                    Ok(grant) => WrittenAmount::Grants {
+                        label: label(&grant),
+                    },
+                    Err(refusal) => WrittenAmount::Refused {
+                        reason: refusal.fix,
+                    },
+                }),
+                ..GrantProposalView::from(proposal)
+            });
+        }
+        Err(refusal) => {
+            entry.offered = false;
+            entry.not_offered_reason = Some(refusal.fix.clone());
         }
     }
 }
@@ -20548,30 +20692,6 @@ fn validate_question_value(
     }
 }
 
-fn format_resolved_decision_payload(
-    answers: &BTreeMap<String, Value>,
-    freeform: Option<&str>,
-) -> Option<String> {
-    let trimmed_freeform = freeform.map(str::trim).filter(|s| !s.is_empty());
-    if answers.is_empty() {
-        return trimmed_freeform.map(str::to_string);
-    }
-    let mut lines = Vec::with_capacity(answers.len() + 2);
-    lines.push("Structured answers:".to_string());
-    for (k, v) in answers {
-        let rendered = match v {
-            Value::String(s) => s.clone(),
-            Value::Bool(b) => b.to_string(),
-            other => other.to_string(),
-        };
-        lines.push(format!("  - {k}: {rendered}"));
-    }
-    if let Some(note) = trimmed_freeform {
-        lines.push(format!("Additional comment: {note}"));
-    }
-    Some(lines.join("\n"))
-}
-
 fn lock_err() -> ProtocolError {
     ProtocolError::new(ErrorCode::Internal, Some("lock"), "engine lock poisoned")
 }
@@ -20609,15 +20729,21 @@ pub(crate) fn sandbox_unavailable() -> ProtocolError {
 fn random_lease_holder_id(prefix: &str) -> Result<String, ProtocolError> {
     /// Number of random entropy bytes (`128` bits) embedded in each distributed lease holder ID.
     const LEASE_HOLDER_ENTROPY_BYTES: usize = 16;
-    let mut rnd = [0u8; LEASE_HOLDER_ENTROPY_BYTES];
-    getrandom::fill(&mut rnd).map_err(|err| {
+    let rnd = random_bytes::<LEASE_HOLDER_ENTROPY_BYTES>()?;
+    Ok(format!("{prefix}-{}", const_hex::encode(rnd)))
+}
+
+/// Bytes nobody can foresee, from the operating system.
+pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N], ProtocolError> {
+    let mut bytes = [0u8; N];
+    getrandom::fill(&mut bytes).map_err(|err| {
         ProtocolError::new(
             ErrorCode::Internal,
             Some("entropy_unavailable"),
             format!("OS cryptographic randomness unavailable: {err}"),
         )
     })?;
-    Ok(format!("{prefix}-{}", const_hex::encode(rnd)))
+    Ok(bytes)
 }
 
 /// Converts a [`yunta_store::traits::StoreError`] into an actionable [`ProtocolError`],
@@ -21026,7 +21152,7 @@ nodes:
         for (i, event) in log.iter_mut().enumerate() {
             event.seq = yunta_domain::id::Seq::new(i as u64 + 1).unwrap();
         }
-        let projected = project_decision_view(
+        let projected = crate::projection::project_decision_view(
             &run.id,
             &approve_dec,
             &log,
@@ -21069,6 +21195,7 @@ nodes:
                     option: OptionId::parse("go").unwrap(),
                     text: None,
                     answers: BTreeMap::new(),
+                    notes: Vec::new(),
                     model: None,
                     delegated_actor: None,
                     expected_revision: None,
@@ -21738,6 +21865,7 @@ nodes:
                     option: OptionId::parse(choice).unwrap(),
                     text: None,
                     answers: BTreeMap::new(),
+                    notes: Vec::new(),
                     model: None,
                     delegated_actor: None,
                     expected_revision: Some(run.revision),
@@ -22456,6 +22584,7 @@ nodes:
                         option: OptionId::parse(option).unwrap(),
                         text: None,
                         answers: BTreeMap::new(),
+                        notes: Vec::new(),
                         model: None,
                         delegated_actor: None,
                         expected_revision: Some(run.revision),
@@ -22559,6 +22688,7 @@ nodes:
                         option: OptionId::parse("approve").unwrap(),
                         text: None,
                         answers: BTreeMap::new(),
+                        notes: Vec::new(),
                         model: None,
                         delegated_actor: None,
                         expected_revision: None,
@@ -22658,6 +22788,7 @@ nodes:
             option: OptionId::parse("accept").unwrap(),
             text: None,
             answers: BTreeMap::new(),
+            notes: Vec::new(),
             model: None,
             delegated_actor: None,
             expected_revision: Some(run.revision),
@@ -23236,7 +23367,7 @@ nodes:
             actor.clone(),
             true,
             Some(reserved.clone()),
-            async move {
+            |_| async move {
                 first_entered_flag.store(true, Ordering::SeqCst);
                 release_rx.await.unwrap()
             },
@@ -23247,7 +23378,7 @@ nodes:
             actor.clone(),
             true,
             Some(reserved.clone()),
-            async move {
+            |_| async move {
                 second_checked_flag.store(true, Ordering::SeqCst);
                 Err(ProtocolError::refused(
                     "launch_report_conflict",
@@ -23292,10 +23423,12 @@ nodes:
                 actor,
                 true,
                 None,
-                std::future::ready(Err(ProtocolError::refused(
-                    "ordinary_key_checked",
-                    "reserved admission must not populate ordinary idempotency keys",
-                ))),
+                |_| {
+                    std::future::ready(Err(ProtocolError::refused(
+                        "ordinary_key_checked",
+                        "reserved admission must not populate ordinary idempotency keys",
+                    )))
+                },
             )
             .await
             .unwrap_err();

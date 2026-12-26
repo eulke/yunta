@@ -44,6 +44,7 @@ use yunta_domain::cluster::{LeaderRole, WorkerControlSignal};
 use yunta_domain::event::{Actor, ActorKind, EventBody, RunStatus, Surface};
 use yunta_domain::id::{DecisionId, RunId, RunRef};
 use yunta_engine::engine::Admission;
+use yunta_engine::follow::FollowedRun;
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -58,15 +59,17 @@ use yunta_protocol::methods::{
     LearningPurgeActorParams, LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams,
     MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams,
     MetricsSummaryParams, PackParams, PolicySaveParams, PreflightMode, ProjectInitParams,
-    ProjectParams, RunActionParams, RunDeleteParams, RunEventsParams, RunGrantParams, RunIdParams,
-    RunListParams, RunPreflightParams, RunPruneParams, RunRequest, RunResumeParams, RunStartParams,
-    RunStartResult, RunStatsParams, ScheduleCatchup, ScheduleFireParams, ScheduleFireResult,
-    ScheduleListParams, ScheduleNameParams, ScheduleSetParams, SessionMessageParams,
-    SubscribeParams, SubscribeResult, TokenCreateParams, TokenRevokeParams, WebhookNameParams,
-    WebhookSetParams, WorkerAppendEventsParams, WorkerClaimParams, WorkerControlStreamParams,
-    WorkerHeartbeatParams, WorkerRegisterParams, WorkerReleaseParams, WorkerVoiceStreamParams,
-    WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams, WorkflowListParams,
-    WorkflowSaveParams, WorkflowSaveResult, WorkspacePreviewParams, PROTOCOL_VERSION,
+    ProjectParams, ResumeSubmission, RunActionParams, RunChangesParams, RunDeleteParams,
+    RunEventsParams, RunGrantParams, RunIdParams, RunListParams, RunPlanParams, RunPreflightParams,
+    RunPruneParams, RunRequest, RunStartParams, RunStartResult, RunStatsParams, RunVoiceParams,
+    ScheduleCatchup, ScheduleFireParams, ScheduleFireResult, ScheduleListParams,
+    ScheduleNameParams, ScheduleSetParams, SessionMessageParams, SideChatAskParams,
+    SideChatGetParams, SubscribeParams, SubscribeResult, TokenCreateParams, TokenRevokeParams,
+    WebhookNameParams, WebhookSetParams, WorkerAppendEventsParams, WorkerClaimParams,
+    WorkerControlStreamParams, WorkerHeartbeatParams, WorkerRegisterParams, WorkerReleaseParams,
+    WorkerVoiceStreamParams, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams,
+    WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult, WorkspacePreviewParams,
+    PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{
@@ -95,9 +98,10 @@ use crate::maintenance::{
     sanitize_items_for_remote, sanitize_plan_for_remote, DaemonService, SharedDaemonState,
 };
 use crate::oidc::OidcVerifier;
-use crate::outbox::{OutboxHub, WebhookWorkerConfig};
+use crate::outbox::{redact_json_value, OutboxHub, WebhookWorkerConfig};
 use crate::policy::PolicyManager;
 use crate::schedules::ScheduleStore;
+use crate::topic::Topic;
 use crate::voice::VoiceRing;
 
 /// Default poll interval in seconds for the background cron scheduler worker.
@@ -126,6 +130,9 @@ const MAX_FINISHED_PUBLISHED_RUNS: usize = 256;
 #[derive(Debug, Clone)]
 struct PublishedRunEntry {
     run_rev: u64,
+    /// The only part of a view that can change at the revision told: the forge goes on answering
+    /// about the pull request of a run whose log is closed.
+    pull_request: Option<yunta_protocol::views::PullRequestView>,
     decisions_rev: Option<u64>,
     open_decisions: Vec<yunta_protocol::views::DecisionSummaryView>,
     is_final: bool,
@@ -1186,8 +1193,8 @@ impl Dispatcher {
         Ok(())
     }
 
-    /// Stores an ephemeral voice frame in the ring buffer, broadcasts it to local
-    /// `run:<id>/voice` subscribers, and forwards it across PostgreSQL pods via `NOTIFY`.
+    /// Shows a frame to whoever follows the run live: it goes in the ring, to the subscribers of
+    /// `run:<id>/voice`, and to the other PostgreSQL pods via `NOTIFY`. The engine keeps it.
     pub fn publish_voice(&self, mut msg: VoiceMessage) {
         let redactor = self.redactor();
         redact_voice(&mut msg, &redactor);
@@ -1873,6 +1880,13 @@ impl Dispatcher {
                 | "run.receipt"
                 | "run.stats"
                 | "run.verify"
+                | "run.thread"
+                | "run.voice"
+                | "run.plan"
+                | "run.changes"
+                | "side_chat.get"
+                | "side_chat.ask"
+                | "side_chat.stop"
                 | "decision.list"
                 | "decision.get"
                 | "decision.note"
@@ -1894,9 +1908,11 @@ impl Dispatcher {
         params: &mut Value,
         auth: &AuthContext,
     ) -> Result<(), ProtocolError> {
-        if !Self::method_accepts_run_ref(method) {
-            return Ok(());
-        }
+        let field = match method {
+            "run.start" | "run.preflight" => "follows",
+            _ if Self::method_accepts_run_ref(method) => "run_id",
+            _ => return Ok(()),
+        };
         let Some(obj) = params.as_object_mut() else {
             return Ok(());
         };
@@ -1915,7 +1931,7 @@ impl Dispatcher {
                 self.engine.resolve_run_ref(&run_ref)
             }
         };
-        if let Some(val) = obj.get_mut("run_id") {
+        if let Some(val) = obj.get_mut(field) {
             if let Some(raw) = val.as_str() {
                 let resolved = resolve_one(raw)?;
                 *val = Value::String(resolved.as_str().to_string());
@@ -2081,8 +2097,9 @@ impl Dispatcher {
             }
             "subscribe" => {
                 let p: SubscribeParams = parse_params(params)?;
-                authorize_subscription_topic(auth, &p.topic)?;
-                self.authorize_subscription_project_scope(auth, &p.topic)?;
+                let topic = Topic::parse(&p.topic)?;
+                auth.authorize(topic.read_by())?;
+                self.authorize_topic_run(auth, &topic)?;
                 to_val(SubscribeResult {
                     subscription_id: format!("sub-{}", p.topic),
                     topic: p.topic,
@@ -2632,8 +2649,24 @@ impl Dispatcher {
                 )?;
                 catalog.check_launch(auth, &project_id, &mut p.run)?;
                 p.run.project = Some(project_id.clone());
+                self.check_followed_run(p.follows.as_ref(), &project_id)?;
+                let followed = match &p.follows {
+                    Some(earlier) => Some(
+                        target_engine
+                            .followed_run(earlier, &p.run, &project_id)
+                            .await?,
+                    ),
+                    None => None,
+                };
                 let report = self
-                    .preflight_report(&project_id, &target_engine, &p.run, p.mode, auth)
+                    .preflight_report(
+                        &project_id,
+                        &target_engine,
+                        &p.run,
+                        followed.as_ref(),
+                        p.mode,
+                        auth,
+                    )
                     .await?;
                 to_val(report)
             }
@@ -2648,15 +2681,10 @@ impl Dispatcher {
                 )?;
                 catalog.check_launch(auth, &project_id, &mut p.run)?;
                 p.run.project = Some(project_id.clone());
-                if let Some(original) = &p.corrects {
-                    // A mismatched source must reveal neither its project nor its existence.
-                    if !self.run_belongs_to_project(original, &project_id) {
-                        return Err(ProtocolError::not_found("run", original.as_str()));
-                    }
-                }
+                self.check_followed_run(p.follows.as_ref(), &project_id)?;
                 let reserved = self.reserve_workspace_run(&catalog, &actor.id, &mut p)?;
                 let mut warnings = Vec::new();
-                let launch_report = async {
+                let launch_report = async |followed: Option<FollowedRun>| {
                     target_engine
                         .ask_for_models_of(
                             &p.run,
@@ -2670,6 +2698,7 @@ impl Dispatcher {
                             &project_id,
                             &target_engine,
                             &p.run,
+                            followed.as_ref(),
                             PreflightMode::Launch,
                             auth,
                         )
@@ -2692,7 +2721,7 @@ impl Dispatcher {
                     .await?;
                 let answer = match admission {
                     Admission::AlreadyStarted(run) => {
-                        self.tell_of_a_driven_run(&run, auth.remote);
+                        self.tell_after_a_drive(&run, auth.remote);
                         RunStartResult {
                             run: *run,
                             warnings: Vec::new(),
@@ -2701,7 +2730,7 @@ impl Dispatcher {
                     Admission::Created(run_id) => {
                         let early = p.return_after_commit;
                         let run = self
-                            .drive_on(&target_engine, &run_id, actor, early, auth.remote)
+                            .drive_on(&target_engine, &run_id, actor, auth.remote, early)
                             .await?;
                         RunStartResult { run, warnings }
                     }
@@ -2713,6 +2742,7 @@ impl Dispatcher {
                 let eng =
                     self.engine_for_run_store_backed_authorized(auth, &p.run_id, "read run")?;
                 let mut run = eng.get_run(&p.run_id)?;
+                eng.follow_pull_request(&run);
                 self.show_decision_permissions(&catalog, auth, &mut run);
                 to_val(run)
             }
@@ -2773,7 +2803,10 @@ impl Dispatcher {
                 to_val(run)
             }
             "run.resume" => {
-                let p: RunResumeParams = parse_params(params)?;
+                let ResumeSubmission {
+                    resume: p,
+                    return_after_commit,
+                } = parse_params(params)?;
                 let (effective_actor, approver_id, replay) =
                     self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
                 let eng = self.engine_for_run_authorized(auth, &p.run_id, "resume run")?;
@@ -2802,9 +2835,14 @@ impl Dispatcher {
                     self.commit_delegated_approval_replay(replay.as_ref())?;
                 }
                 let mut resumed = eng.commit_resume(&p, effective_actor.clone())?;
-                let early = p.return_after_commit;
                 resumed.run = self
-                    .drive_on(&eng, &p.run_id, effective_actor, early, auth.remote)
+                    .drive_on(
+                        &eng,
+                        &p.run_id,
+                        effective_actor,
+                        auth.remote,
+                        return_after_commit,
+                    )
                     .await?;
                 to_val(resumed)
             }
@@ -2963,6 +3001,87 @@ impl Dispatcher {
                 };
                 to_val(Page { items, next_cursor })
             }
+            "run.voice" => {
+                let p: RunVoiceParams = parse_params(params)?;
+                let eng = self.engine_for_run_store_backed_authorized(
+                    auth,
+                    &p.run_id,
+                    "read what the agents of run said in",
+                )?;
+                let mut page = eng.run_voice(&p)?;
+                let redactor = self.redactor();
+                for message in &mut page.items {
+                    redact_voice(message, &redactor);
+                }
+                to_val(page)
+            }
+            "run.plan" => {
+                let p: RunPlanParams = parse_params(params)?;
+                let eng = self.engine_for_run_store_backed_authorized(
+                    auth,
+                    &p.run_id,
+                    "read plan of run",
+                )?;
+                let mut plan = to_val(eng.run_plan(&p.run_id, &p.document)?)?;
+                redact_json_value(&mut plan, &self.redactor());
+                Ok(plan)
+            }
+            "run.changes" => {
+                let p: RunChangesParams = parse_params(params)?;
+                let eng = self.engine_for_run_store_backed_authorized(
+                    auth,
+                    &p.run_id,
+                    "read changes of run",
+                )?;
+                let mut changes = tokio::task::spawn_blocking(move || {
+                    eng.run_changes(&p.run_id, p.path.as_deref())
+                })
+                .await
+                .map_err(|e| ProtocolError::internal(e.to_string()))??;
+                let redactor = self.redactor();
+                for line in changes.files.iter_mut().flat_map(|file| &mut file.lines) {
+                    line.text = redactor.redact(&line.text);
+                }
+                to_val(changes)
+            }
+            "run.thread" => {
+                let p: RunIdParams = parse_params(params)?;
+                let eng =
+                    self.engine_for_run_store_backed_authorized(auth, &p.run_id, "read run")?;
+                let reader = self.run_reader(&catalog, auth, &p.run_id);
+                let thread =
+                    tokio::task::spawn_blocking(move || eng.run_thread(&p.run_id, &reader))
+                        .await
+                        .map_err(|e| ProtocolError::internal(e.to_string()))??;
+                to_val(thread)
+            }
+            "side_chat.get" => {
+                let p: SideChatGetParams = parse_params(params)?;
+                let eng =
+                    self.engine_for_run_store_backed_authorized(auth, &p.run_id, "ask about run")?;
+                let reader = self.side_chat_reader(&catalog, auth, &p.run_id);
+                to_val(
+                    eng.side_chat(&p.run_id, &reader, p.after.as_deref())
+                        .await?,
+                )
+            }
+            "side_chat.ask" => {
+                let p: SideChatAskParams = parse_params(params)?;
+                let eng =
+                    self.engine_for_run_store_backed_authorized(auth, &p.run_id, "ask about run")?;
+                let reader = self.side_chat_reader(&catalog, auth, &p.run_id);
+                to_val(
+                    eng.ask_side_chat(&p.run_id, &reader, &p.question, p.about)
+                        .await?,
+                )
+            }
+            "side_chat.stop" => {
+                let p: RunIdParams = parse_params(params)?;
+                let eng =
+                    self.engine_for_run_store_backed_authorized(auth, &p.run_id, "ask about run")?;
+                let reader = self.side_chat_reader(&catalog, auth, &p.run_id);
+                to_val(eng.stop_side_chat(&p.run_id, &reader).await?)
+            }
             "run.receipt" => {
                 let p: RunIdParams = parse_params(params)?;
                 let eng = self.engine_for_run_store_backed_authorized(
@@ -3055,8 +3174,12 @@ impl Dispatcher {
                     &p.run_id,
                     "read decision for run",
                 )?;
+                let draft = yunta_engine::notes::AnswerDraft {
+                    text: p.text,
+                    notes: p.notes,
+                };
                 let mut decision =
-                    eng.get_decision_for_reader(&p.run_id, &p.decision_id, auth.remote)?;
+                    eng.get_decision_for_reader(&p.run_id, &p.decision_id, &draft, auth.remote)?;
                 self.project_handoff_entry_gate_decision(
                     &catalog,
                     auth,
@@ -3064,6 +3187,7 @@ impl Dispatcher {
                     &p.run_id,
                     &mut decision,
                 )?;
+                self.mark_own_notes(auth, &mut decision);
                 to_val(decision)
             }
             "decision.note" => {
@@ -3115,7 +3239,7 @@ impl Dispatcher {
                         if let Ok(run) = eng.get_run(&first.run_id) {
                             self.publish_decisions_change(&run);
                         }
-                        to_val(decision_for_reader(&eng, dec, auth.remote)?)
+                        to_val(self.decision_for_reader(auth, &eng, dec)?)
                     }
                     DecisionNoteRequest::Single(p) => {
                         let (effective_actor, _, replay) = self.prepare_delegated_bridge_actor(
@@ -3137,7 +3261,7 @@ impl Dispatcher {
                         if let Ok(run) = eng.get_run(&p.run_id) {
                             self.publish_decisions_change(&run);
                         }
-                        to_val(decision_for_reader(&eng, dec, auth.remote)?)
+                        to_val(self.decision_for_reader(auth, &eng, dec)?)
                     }
                 }
             }
@@ -3223,13 +3347,18 @@ impl Dispatcher {
                     auth.remote,
                 )?;
                 let applied = eng.decision_applied(&p.run_id, &p.decision_id)?;
-                let mut run = eng.get_run(&p.run_id)?;
-                if continue_run {
-                    let early = request.return_after_commit;
-                    run = self
-                        .drive_on(&eng, &p.run_id, effective_actor, early, auth.remote)
-                        .await?;
-                }
+                let run = if continue_run {
+                    self.drive_on(
+                        &eng,
+                        &p.run_id,
+                        effective_actor,
+                        auth.remote,
+                        request.return_after_commit,
+                    )
+                    .await?
+                } else {
+                    eng.get_run(&p.run_id)?
+                };
                 self.outbox.notify_deliveries();
                 self.publish_decisions_change(&run);
                 to_val(yunta_protocol::methods::DecisionResolveResult {
@@ -7164,6 +7293,7 @@ impl Dispatcher {
         project_id: &str,
         engine: &yunta_engine::engine::Engine,
         req: &RunRequest,
+        followed: Option<&FollowedRun>,
         mode: PreflightMode,
         auth: &AuthContext,
     ) -> Result<PreflightReport, ProtocolError> {
@@ -7172,7 +7302,14 @@ impl Dispatcher {
             config,
             launches,
         } = engine
-            .preflight_dialing_gateways(req, mode, !auth.remote, auth.remote, Some(project_id))
+            .preflight_dialing_gateways(
+                req,
+                followed,
+                mode,
+                !auth.remote,
+                auth.remote,
+                Some(project_id),
+            )
             .await?;
         let Some(cfg) = config else {
             return Ok(report);
@@ -8610,30 +8747,31 @@ self.engine.person_root(),
         self.resolve_run_spend_project(run_id).as_deref() == Some(scoped)
     }
 
+    /// Refuses a start that follows a run of another project as if that run did not exist: the
+    /// answer reveals neither its project nor its existence.
+    fn check_followed_run(
+        &self,
+        follows: Option<&RunId>,
+        project_id: &str,
+    ) -> Result<(), ProtocolError> {
+        match follows {
+            Some(earlier) if !self.run_belongs_to_project(earlier, project_id) => {
+                Err(ProtocolError::not_found("run", earlier.as_str()))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn show_decision_permissions(
         &self,
         catalog: &workspaces::Catalog,
         auth: &AuthContext,
         run: &mut yunta_protocol::views::RunView,
     ) {
-        use yunta_protocol::methods::Role;
         if !run.decisions.iter().any(|decision| decision.open) {
             return;
         }
-        let eligible = matches!(auth.role, Role::Admin | Role::Approver)
-            && self.run_accessible(
-                catalog,
-                auth,
-                &run.id,
-                yunta_domain::workspaces::Access::Approve,
-            )
-            && self
-                .resolve_run_starter(&run.id)
-                .and_then(|starter| {
-                    self.policy
-                        .check_decision_approver(starter.as_deref(), &auth.actor_id)
-                })
-                .is_ok();
+        let eligible = self.may_answer(catalog, auth, &run.id);
         for decision in run.decisions.iter_mut().filter(|decision| decision.open) {
             decision.can_resolve = Some(
                 eligible
@@ -8725,44 +8863,25 @@ self.engine.person_root(),
         require_initiative_spec_project_access(auth, &spec, action)
     }
 
-    fn authorize_subscription_project_scope(
-        &self,
-        auth: &AuthContext,
-        topic: &str,
-    ) -> Result<(), ProtocolError> {
-        let catalog = self.catalog()?;
-        let raw_id = if let Some(rest) = topic
-            .strip_prefix("run:")
-            .and_then(|r| r.strip_suffix("/voice"))
-        {
-            Some(rest)
-        } else {
-            topic.strip_prefix("run:").filter(|r| !r.contains('/'))
+    fn authorize_topic_run(&self, auth: &AuthContext, topic: &Topic) -> Result<(), ProtocolError> {
+        let Some(run_id) = topic.run() else {
+            return Ok(());
         };
-        if let Some(id_str) = raw_id {
-            let Ok(run_id) = RunId::parse(id_str) else {
-                return Err(ProtocolError::invalid(
-                    "invalid_run_id",
-                    format!("invalid run id `{id_str}` in subscription topic `{topic}`"),
-                ));
-            };
-            if !self.run_visible(&catalog, auth, &run_id) {
-                return Err(workspaces::denied());
-            }
-            let Some(scoped) = auth.project.as_deref() else {
-                return Ok(());
-            };
-            if !self.run_belongs_to_project(&run_id, scoped) {
-                return Err(ProtocolError::new(
+        if !self.run_visible(&self.catalog()?, auth, run_id) {
+            return Err(workspaces::denied());
+        }
+        match auth.project.as_deref() {
+            Some(scoped) if !self.run_belongs_to_project(run_id, scoped) => {
+                Err(ProtocolError::new(
                     ErrorCode::Forbidden,
                     Some("project_scope_denied"),
                     format!(
                         "token is scoped to project `{scoped}`; cannot subscribe to run `{run_id}`"
                     ),
-                ));
+                ))
             }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Filters a live subscription push notification against `subscribed` topics and
@@ -9011,16 +9130,16 @@ self.engine.person_root(),
         Ok(view)
     }
 
-    /// Drives `run_id` from where a start, an answer or a resume recorded it, and gives the run to
-    /// answer with. An `early` answer leaves the drive to a task of its own ([`drive_detached`]).
-    /// Otherwise the call answers once the run settles.
+    /// Drives `run_id` on once `engine` recorded what moves it, for a start, a resume and an
+    /// answer alike, and answers with the run: as it settles, or, for an `early` answer, as the
+    /// daemon reads it while a task of its own drives it.
     async fn drive_on(
         &self,
         engine: &Arc<yunta_engine::engine::Engine>,
         run_id: &RunId,
         actor: Actor,
-        early: bool,
         remote: bool,
+        early: bool,
     ) -> Result<yunta_protocol::views::RunView, ProtocolError> {
         let dispatcher = self
             .self_weak
@@ -9039,12 +9158,13 @@ self.engine.person_root(),
         }
         engine.drive_run(run_id, actor).await?;
         let run = engine.get_run(run_id)?;
-        self.tell_of_a_driven_run(&run, remote);
+        self.tell_after_a_drive(&run, remote);
         Ok(run)
     }
 
-    /// Tells the forge, the outbox and the subscribers how far a drive took `run`.
-    fn tell_of_a_driven_run(&self, run: &yunta_protocol::views::RunView, remote: bool) {
+    /// What follows a drive: the verified check of a `remote` caller's run, the deliveries it
+    /// left, and the change every subscriber hears.
+    fn tell_after_a_drive(&self, run: &yunta_protocol::views::RunView, remote: bool) {
         if remote {
             self.maybe_publish_verified_check(run);
         }
@@ -9061,13 +9181,12 @@ self.engine.person_root(),
     }
 }
 
-/// Drives `run_id` in a task of its own, for a call with `return_after_commit`, and then tells of
-/// it through `dispatcher`, when there is one, what the call tells after an inline drive. The
-/// call publishes nothing of the drive itself: the engine's sink tells subscribers each event as
-/// it is written, so the view the call answers with has nothing to add. A drive that fails has no
-/// caller left to tell: the run records its own stop, and the task logs the error. A daemon that
-/// shuts down ends the drive as it ends an inline one, with no fault, and the next daemon resumes
-/// the run.
+/// Drives `run_id` in a task of its own, for a call that already answered, and then does what the
+/// call does after an inline drive, through `dispatcher` when there is one. The call publishes
+/// nothing itself: the engine's sink tells subscribers each event as it is written, so the view
+/// the call answers with has nothing to add. A drive that fails has no caller left to tell: the
+/// run records its own stop, and the task logs the error. A daemon that shuts down ends the drive
+/// as it ends an inline one, with no fault, and the next daemon resumes the run.
 fn drive_detached(
     dispatcher: Option<Arc<Dispatcher>>,
     engine: Arc<yunta_engine::engine::Engine>,
@@ -9077,10 +9196,10 @@ fn drive_detached(
 ) {
     tokio::spawn(async move {
         if let Err(error) = engine.drive_run(&run_id, actor).await {
-            tracing::warn!(run = %run_id, ?error, "Cannot drive a run after answering its call");
+            tracing::warn!(run = %run_id, ?error, "Cannot drive a run after answering its caller");
         }
         if let (Some(dispatcher), Ok(run)) = (dispatcher, engine.get_run(&run_id)) {
-            dispatcher.tell_of_a_driven_run(&run, remote);
+            dispatcher.tell_after_a_drive(&run, remote);
         }
     });
 }
@@ -9165,13 +9284,14 @@ fn push_and_broadcast_voice_frame(
     let _ = events_tx.send(notif);
 }
 
-/// Tells subscribers of `run`: its snapshot when it is newer than the last one told, and its open
-/// decisions when they differ from the last ones told, or when `force_decisions` asks and nobody
-/// was told them at that revision. A view older than one already told says nothing of its own: a
-/// caller that read the run before a later event was written would otherwise take the decision
-/// that event opened off every subscriber's list. Forced, it tells the newest view's decisions
-/// when nobody was told them. Each notice is sent under the tracker's lock, so notices reach the
-/// channel in the order their revisions were compared.
+/// Tells subscribers of `run`: its snapshot when it is newer than the last one told or its pull
+/// request went on since, and its open decisions when they differ from the last ones told, or
+/// when `force_decisions` asks and nobody was told them at that revision. A view older than one
+/// already told says nothing of its own: a caller that read the run before a later event was
+/// written would otherwise take the decision that event opened off every subscriber's list.
+/// Forced, it tells the newest view's decisions when nobody was told them. Each notice is sent
+/// under the tracker's lock, so notices reach the channel in the order their revisions were
+/// compared.
 fn broadcast_run_change(
     events_tx: &broadcast::Sender<RpcNotification>,
     last_published_rev: &Mutex<PublishedRunState>,
@@ -9198,7 +9318,8 @@ fn broadcast_run_change(
         }
         return;
     }
-    let emit_run = prev.is_none_or(|p| p.run_rev < run.revision);
+    let emit_run =
+        prev.is_none_or(|p| p.run_rev < run.revision || p.pull_request != run.pull_request);
     let already_sent_decisions = prev.is_some_and(|p| {
         p.decisions_rev == Some(run.revision) && p.open_decisions == open_decisions
     });
@@ -9221,6 +9342,7 @@ fn broadcast_run_change(
         run.id.clone(),
         PublishedRunEntry {
             run_rev: run.revision,
+            pull_request: run.pull_request.clone(),
             decisions_rev,
             open_decisions: open_decisions.clone(),
             is_final: run.status.is_final(),
@@ -9314,79 +9436,56 @@ fn parse_params<T: DeserializeOwned>(val: Value) -> Result<T, ProtocolError> {
         .map_err(|e| ProtocolError::invalid("invalid_params", format!("invalid parameters: {e}")))
 }
 
-/// Builds initial snapshot notifications emitted right after a client subscribes
-/// to `run:<id>` or `run:<id>/voice` on either Unix sockets or WebSockets,
-/// enforcing `auth.project` tenant scope before returning any snapshot or voice frames.
+/// What a client is told right after it subscribes, on Unix sockets and WebSockets alike: the run
+/// as it is when it is newer than the one the client has, or the last frames of its agents.
+/// Nothing for a run the caller cannot read.
 pub(crate) fn build_initial_subscription_frames(
     dispatcher: &Dispatcher,
     auth: &AuthContext,
     sub: &SubscribeParams,
 ) -> Vec<RpcNotification> {
-    let mut frames = Vec::new();
-    if dispatcher
-        .authorize_subscription_project_scope(auth, &sub.topic)
-        .is_err()
-    {
-        return frames;
+    use yunta_protocol::views::SubscriptionEvent;
+
+    let Ok(topic) = Topic::parse(&sub.topic) else {
+        return Vec::new();
+    };
+    if dispatcher.authorize_topic_run(auth, &topic).is_err() {
+        return Vec::new();
     }
-    if let Some(raw_id) = sub
-        .topic
-        .strip_prefix("run:")
-        .and_then(|rest| rest.strip_suffix("/voice"))
-    {
-        if let Ok(run_id) = RunId::parse(raw_id) {
-            if auth
-                .project
-                .as_deref()
-                .is_some_and(|scoped| !dispatcher.run_belongs_to_project(&run_id, scoped))
-            {
-                return frames;
-            }
-            for msg in dispatcher.voice().snapshot(&run_id) {
-                frames.push(
-                    yunta_protocol::views::SubscriptionEvent::RunVoice {
-                        topic: sub.topic.clone(),
-                        run_id: run_id.clone(),
-                        message: msg,
-                    }
-                    .into_notification(),
-                );
-            }
-        }
-    } else if let Some(raw_id) = sub.topic.strip_prefix("run:") {
-        if !raw_id.contains('/') {
-            if let Ok(run_id) = RunId::parse(raw_id) {
-                if auth
-                    .project
-                    .as_deref()
-                    .is_some_and(|scoped| !dispatcher.run_belongs_to_project(&run_id, scoped))
-                {
-                    return frames;
+    match topic {
+        Topic::Voice(run_id) => dispatcher
+            .voice()
+            .snapshot(&run_id)
+            .into_iter()
+            .map(|message| {
+                SubscriptionEvent::RunVoice {
+                    topic: sub.topic.clone(),
+                    run_id: run_id.clone(),
+                    message,
                 }
-                let run_opt = dispatcher
-                    .engine_for_run_store_backed(&run_id)
-                    .ok()
-                    .and_then(|eng| eng.get_run(&run_id).ok());
-                if let Some(run) = run_opt {
-                    if sub.since_revision.is_none_or(|since| run.revision > since) {
-                        let change = RunChange {
-                            run_id: run.id.clone(),
-                            revision: run.revision,
-                            snapshot: run,
-                        };
-                        frames.push(
-                            yunta_protocol::views::SubscriptionEvent::RunChanged {
-                                topic: sub.topic.clone(),
-                                change: Box::new(change),
-                            }
-                            .into_notification(),
-                        );
-                    }
+                .into_notification()
+            })
+            .collect(),
+        Topic::Run(run_id) => dispatcher
+            .engine_for_run_store_backed(&run_id)
+            .ok()
+            .and_then(|eng| eng.get_run(&run_id).ok())
+            .filter(|run| sub.since_revision.is_none_or(|since| run.revision > since))
+            .map(|run| {
+                SubscriptionEvent::RunChanged {
+                    topic: sub.topic.clone(),
+                    change: Box::new(RunChange {
+                        run_id: run.id.clone(),
+                        revision: run.revision,
+                        snapshot: run,
+                    }),
                 }
-            }
-        }
+                .into_notification()
+            })
+            .into_iter()
+            .collect(),
+        Topic::Runs | Topic::Decisions | Topic::MergeQueue | Topic::Initiatives => Vec::new(),
     }
-    frames
 }
 
 /// Returns `true` when `notif` matches one of the topics currently tracked in `subscribed`.
@@ -9413,8 +9512,8 @@ pub(crate) fn notification_matches(subscribed: &HashSet<String>, notif: &RpcNoti
     if topic == "*" || subscribed.contains(topic) {
         return true;
     }
-    // `runs` receives state changes for every run topic (`run:<id>`, excluding `/voice`).
-    topic.starts_with("run:") && !topic.ends_with("/voice") && subscribed.contains("runs")
+    // Whoever follows `runs` hears of the state of each run, not of what its agents say.
+    subscribed.contains("runs") && matches!(Topic::parse(topic), Ok(Topic::Run(_)))
 }
 
 fn enforce_token_project_scope(
@@ -9437,29 +9536,6 @@ fn enforce_token_project_scope(
         }
     }
     Ok(())
-}
-
-pub(crate) fn authorize_subscription_topic(
-    auth: &AuthContext,
-    topic: &str,
-) -> Result<(), ProtocolError> {
-    use yunta_protocol::methods::Method;
-
-    let required = if topic == "runs" || topic.starts_with("run:") {
-        Method::RunGet
-    } else if topic == "decisions" {
-        Method::DecisionList
-    } else if topic == "merge_queue" {
-        Method::MergeQueueStatus
-    } else if topic == "initiatives" {
-        Method::InitiativeList
-    } else {
-        return Err(ProtocolError::invalid(
-            "unknown_topic",
-            format!("unknown subscription topic `{topic}`"),
-        ));
-    };
-    auth.authorize(required)
 }
 
 pub(crate) fn validate_local_project_root_path(raw: &str) -> Result<PathBuf, ProtocolError> {
@@ -10032,20 +10108,6 @@ fn load_remote_workflow_draft_view_sync(
     }))
 }
 
-/// A decision view as `remote` reads it: a remote reader's view is projected again from events
-/// redacted for a remote reader.
-fn decision_for_reader(
-    eng: &yunta_engine::engine::Engine,
-    view: yunta_protocol::views::DecisionView,
-    remote: bool,
-) -> Result<yunta_protocol::views::DecisionView, ProtocolError> {
-    if remote {
-        eng.get_decision_for_reader(&view.run, &view.id, true)
-    } else {
-        Ok(view)
-    }
-}
-
 /// Takes out of a receipt what a remote reader may not see of each session's launch.
 fn redact_receipt_launches_for_remote(receipt: &mut yunta_domain::document::Receipt) {
     for s in &mut receipt.sessions {
@@ -10200,7 +10262,7 @@ mod run_change_tests {
     use yunta_domain::event::DecisionKind;
     use yunta_domain::id::NodePath;
     use yunta_protocol::views::{
-        DecisionSummaryView, RouteView, RunView, SubscriptionEvent, UsageView,
+        DecisionSummaryView, PullRequestView, RouteView, RunView, SubscriptionEvent, UsageView,
     };
 
     fn run_at(revision: u64, gate_open: bool) -> RunView {
@@ -10209,6 +10271,7 @@ mod run_change_tests {
             kind: DecisionKind::Gate,
             node: NodePath::parse("approve").expect("a node path"),
             open: true,
+            about_the_checks: false,
             can_resolve: None,
             note_count: 0,
             resolved_option: None,
@@ -10229,7 +10292,7 @@ mod run_change_tests {
             tasks: Vec::new(),
             decisions: if gate_open { vec![gate] } else { Vec::new() },
             failures: Vec::new(),
-            corrects: None,
+            follows: None,
             findings: Vec::new(),
             sessions: Vec::new(),
             usage: UsageView::default(),
@@ -10282,6 +10345,40 @@ mod run_change_tests {
         assert_eq!(told(&mut rx), ["run at 4", "0 open at 4"]);
     }
 
+    /// The pull request of a finished run goes on after its last event, so whoever follows the
+    /// run hears that it merged, or that the forge stopped answering, once, at the revision the
+    /// run ended with.
+    #[test]
+    fn a_pull_request_that_goes_on_after_the_run_is_told_at_the_same_revision() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let tracker = Mutex::new(PublishedRunState::default());
+        let finished = |state: &str, stale: bool| RunView {
+            status: RunStatus::Finished,
+            pull_request: Some(PullRequestView {
+                number: 212,
+                url: "https://example.com/pull/212".into(),
+                head_branch: "yunta/retry".into(),
+                base_branch: "main".into(),
+                state: state.into(),
+                merge_commit: None,
+                stale,
+            }),
+            ..run_at(9, false)
+        };
+        for (state, stale, tells) in [
+            ("open", false, vec!["run at 9"]),
+            ("open", false, vec![]),
+            ("open", true, vec!["run at 9"]),
+            ("open", true, vec![]),
+            ("open", false, vec!["run at 9"]),
+            ("merged", false, vec!["run at 9"]),
+            ("merged", false, vec![]),
+        ] {
+            broadcast_run_change(&tx, &tracker, &finished(state, stale), false);
+            assert_eq!(told(&mut rx), tells, "{state} {stale}");
+        }
+    }
+
     /// Nobody is told an empty list when a run is first seen, so a forced call tells it. Forced
     /// with an older view, it tells the newest view's list once and never the older view's.
     #[test]
@@ -10312,6 +10409,8 @@ mod voice_preview_tests {
             run_id: RunId::example(),
             session_id: yunta_domain::id::SessionId::example(),
             seq: 2,
+            first_seq: 2,
+            at: yunta_domain::id::Timestamp::example(),
             turn: Some(1),
             kind: "tool_error".into(),
             text: "hidden".into(),

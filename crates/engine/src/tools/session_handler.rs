@@ -139,6 +139,10 @@ pub struct SessionToolState {
 /// the exact comma-separated judge paths authorized by the person.
 pub(crate) const JUDGE_CHANGE_APPROVE_PREFIX: &str = "Approve judge changes: ";
 
+/// How the label starts of the option an agent asks a gate to change its answer to. The option
+/// follows, then why.
+pub(crate) const REOPEN_PREFIX: &str = "Reopen to `";
+
 /// Immutable context describing the active node visit served by [`SessionRunToolHandler`].
 pub struct SessionToolRuntime<B: BlobStore + Send + Sync + 'static> {
     pub session_id: SessionId,
@@ -920,7 +924,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             node: self.rt.node.clone(),
             menu: vec![DecisionOption {
                 id: OptionId::parse("answer").unwrap_or_else(|_| OptionId::example()),
-                label: "Answer questions".to_string(),
+                label: "Send answers".to_string(),
                 offered: true,
                 withheld_reason: None,
                 to: None,
@@ -1265,9 +1269,10 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             menu: vec![
                 DecisionOption {
                     id: OptionId::parse("approve_base").unwrap_or_else(|_| OptionId::example()),
-                    label: "Waive the base proof only. Keep candidate and delivery checks".into(),
+                    label: "Waive the base proof only".into(),
                     offered: has_proof,
-                    withheld_reason: (!has_proof).then(|| "No base proof is required".to_string()),
+                    withheld_reason: (!has_proof)
+                        .then(|| "no proof is due on the base commit".to_string()),
                     to: None,
                 },
                 DecisionOption {
@@ -1348,7 +1353,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             menu: vec![
                 DecisionOption {
                     id: target_opt,
-                    label: format!("Reopen to `{to}`: {reason}"),
+                    label: format!("{REOPEN_PREFIX}{to}`: {reason}"),
                     offered: true,
                     withheld_reason: None,
                     to: None,

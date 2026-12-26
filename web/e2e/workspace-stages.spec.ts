@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { expect, test } from "@playwright/test";
+import { overflowOf, runWindow } from "./runWindow";
 
 const BASE_URL = process.env.YUNTA_E2E_URL ?? "http://127.0.0.1:8787";
 const BEARER_TOKEN = process.env.YUNTA_E2E_BEARER_TOKEN ?? "";
@@ -431,46 +432,22 @@ test.describe("Live Workspace Stages E2E", () => {
 
       await runLink.click();
       await expect(page).toHaveURL(/\/runs\//);
-      const openDecisionLink = page.getByRole("link", {
-        name: /Review changes|Review failure|Review decision|View decision/,
-      });
-      await expect(openDecisionLink).toBeVisible({ timeout: 10_000 });
-      await openDecisionLink.click();
-      await expect(page).toHaveURL(/\/decisions\//);
-
-      const overviewInputs = page.getByRole("region", { name: "Submitted operation inputs" });
+      const { box, thread, confirmation, asks } = runWindow(page);
+      const unchecked = { name: /^Nobody checked the values submitted for this operation/ };
+      const overviewInputs = box.getByRole("region", unchecked);
       await expect(overviewInputs).toBeVisible({ timeout: 10_000 });
       await expect(overviewInputs.getByText(orderInput, { exact: true })).toBeVisible();
       await expect(overviewInputs.getByText(noteInput, { exact: true })).toBeVisible();
+      expect(await overflowOf(page)).toBeLessThanOrEqual(1);
 
-      const overflowDecision = await page.evaluate(
-        () => document.documentElement.scrollWidth - window.innerWidth,
-      );
-      expect(overflowDecision).toBeLessThanOrEqual(1);
-
-      await page
-        .getByRole("button", { name: /approve run/i })
-        .first()
-        .click();
-      const confirmPanel = page.getByRole("region", {
-        name: "Confirm decision: Approve run",
-        exact: true,
-      });
-      const confirmInputs = confirmPanel.getByRole("region", {
-        name: "Submitted operation inputs",
-      });
-      await expect(confirmInputs).toBeVisible();
+      const sign = await asks("Approve untrusted work item and run");
+      const confirmInputs = confirmation.getByRole("region", unchecked);
       await expect(confirmInputs.getByText(orderInput, { exact: true })).toBeVisible();
       await expect(confirmInputs.getByText(noteInput, { exact: true })).toBeVisible();
-
-      const ackBox = confirmPanel.getByRole("checkbox");
-      if ((await ackBox.count()) > 0) {
-        await ackBox.first().check();
-      }
-      const signBtn = confirmPanel.getByRole("button", { name: /sign approve run/i });
-      await expect(signBtn).toBeEnabled({ timeout: 3_000 });
-      await signBtn.click();
-      await expect(page.getByText(/Resolved with/i)).toBeVisible({ timeout: 10_000 });
+      await sign.click();
+      await expect(thread.getByText(/^Approve untrusted work item and run · /)).toBeVisible({
+        timeout: 10_000,
+      });
 
       expect(consoleErrors).toEqual([]);
       expect(pageErrors).toEqual([]);

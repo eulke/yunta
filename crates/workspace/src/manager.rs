@@ -130,6 +130,17 @@ impl WorktreeManager {
         &self.repo_root
     }
 
+    /// Where git keeps what every linked tree of this repository shares. Not under
+    /// [`Self::repo_root`] when that is a linked tree itself.
+    pub fn shared_git_dir(&self) -> Result<PathBuf, WorkspaceError> {
+        self.shared_git_dir_of(&self.repo_root)
+    }
+
+    fn shared_git_dir_of(&self, tree: &Path) -> Result<PathBuf, WorkspaceError> {
+        let output = self.git.run(tree, &["rev-parse", "--git-common-dir"])?;
+        Ok(tree.join(output.stdout.trim()).canonicalize()?)
+    }
+
     /// Returns the root directory storing managed worktrees.
     pub fn worktrees_root(&self) -> &Path {
         &self.worktrees_root
@@ -338,14 +349,10 @@ impl WorktreeManager {
         {
             return Err(invalid());
         }
-        let common = |dir: &Path| -> Result<PathBuf, WorkspaceError> {
-            let output = self.git.run(dir, &["rev-parse", "--git-common-dir"])?;
-            Ok(dir.join(output.stdout.trim()).canonicalize()?)
-        };
-        let repo = common(&self.repo_root)?;
+        let repo = self.shared_git_dir()?;
         let dir = self.git.run(&tree, &["rev-parse", "--absolute-git-dir"])?;
         let admin = Path::new(dir.stdout.trim()).canonicalize()?;
-        if common(&tree)? != repo
+        if self.shared_git_dir_of(&tree)? != repo
             || admin.parent() != Some(repo.join("worktrees").as_path())
             || Path::new(std::fs::read_to_string(admin.join("gitdir"))?.trim()).canonicalize()?
                 != tree.join(".git")

@@ -19,7 +19,8 @@
 //! - `policy`: Verified [`policy::PolicyManager`], durably persisted signed policy bundles, UTC spend ceilings, and rate limits.
 //! - `schedules`: Control-store-backed restart-idempotent cron schedule registry and overlap queue ([`schedules::ScheduleStore`]).
 //! - `socket`: `0600` Unix-domain-socket [`socket::LocalDaemon`] listener.
-//! - `voice`: Bounded in-memory [`voice::VoiceRing`] for ephemeral `run:<id>/voice` streams.
+//! - `topic`: What a subscriber follows, parsed once.
+//! - `voice`: Bounded in-memory [`voice::VoiceRing`] with the last frames of `run:<id>/voice`.
 //! - `web_assets`: Embedded and development-fallback WebAssembly workspace bundle loader and strict CSP helper.
 //! - `ws`: RFC 6455 WebSocket upgrade and live JSON-RPC 2.0 subscription loop for browser clients.
 
@@ -37,6 +38,7 @@ pub mod outbox;
 pub mod policy;
 pub mod schedules;
 pub mod socket;
+mod topic;
 pub mod voice;
 pub mod web_assets;
 pub mod ws;

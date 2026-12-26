@@ -1,4 +1,5 @@
-//! `provider.models`, for every place of the app that shows the models of the providers.
+//! `provider.models`, for New run, Settings and the canvas of a workflow. The window of a run asks
+//! for itself, with the rest of what it reads: see `connection::run_window`.
 //!
 //! [`yunta_render::model_picker::ModelLists`] says when to ask and with what, so nothing here asks
 //! on its own.
@@ -7,11 +8,9 @@ use gpui::{App, Context};
 use yunta_domain::id::RunId;
 use yunta_protocol::methods::{ConfigGetParams, Method, ModelRefresh, ProviderModelsParams};
 use yunta_protocol::views::{ConfigGetResult, ProviderModelsView};
-use yunta_render::next_model::NextModel;
 use yunta_render::project_runners::ProjectRunners;
 
 use super::DaemonConnection;
-use crate::next_model::StoppedPlace;
 use crate::preview;
 use crate::workspace::{ConfigScope, SettingsAt};
 
@@ -150,47 +149,6 @@ impl DaemonConnection {
                 });
                 if let Some(refresh) = next {
                     conn.ask_provider_models(refresh, cx);
-                }
-            });
-        });
-    }
-
-    /// A stopped session a person can go on from is on screen at `place`.
-    pub(crate) fn follow_stopped(&self, place: &StoppedPlace, cx: &mut Context<Self>) {
-        let ask = self.store.update(cx, |s, _| s.follow_stopped(place));
-        if let Some(refresh) = ask {
-            self.ask_next_models(place.clone(), refresh, cx);
-            self.load_provider_statuses(cx);
-        }
-    }
-
-    /// Takes a `step` with the model the session at `place` goes on with.
-    pub(crate) fn step_next_model(
-        &self,
-        place: &StoppedPlace,
-        cx: &mut Context<Self>,
-        step: impl FnOnce(&mut NextModel) -> Option<ModelRefresh>,
-    ) {
-        let ask = self.store.update(cx, |s, cx| {
-            cx.notify();
-            s.step_next_model(place, step)
-        });
-        if let Some(refresh) = ask {
-            self.ask_next_models(place.clone(), refresh, cx);
-        }
-    }
-
-    fn ask_next_models(&self, place: StoppedPlace, refresh: ModelRefresh, cx: &mut Context<Self>) {
-        let connection = cx.weak_entity();
-        self.list_models(refresh, cx, move |lists, cx| {
-            // best-effort: the connection lives as long as the app.
-            let _ = connection.update(cx, |conn, cx| {
-                let next = conn.store.update(cx, |s, cx| {
-                    cx.notify();
-                    s.next_models_listed(&place, refresh, lists)
-                });
-                if let Some(refresh) = next {
-                    conn.ask_next_models(place, refresh, cx);
                 }
             });
         });

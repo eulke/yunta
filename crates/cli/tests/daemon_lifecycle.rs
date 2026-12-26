@@ -1440,6 +1440,56 @@ fn daemon_install_json_server_refusal_and_listen_lock_conflict_contract() {
     );
 }
 
+/// The terminal looks for a daemon that went away. While nobody starts one its looks start none,
+/// so a person can stop theirs with a terminal open, and it reaches the next one that starts.
+#[tokio::test]
+async fn a_terminal_reaches_the_daemon_that_came_back_and_starts_none_itself() {
+    use yunta_tui::{TransportEvent, TuiTransport};
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let sock = tmp.path().join("back.sock");
+    let _cleanup = DaemonCleanupGuard {
+        socket: sock.clone(),
+        home: home.clone(),
+    };
+    let start = || {
+        Command::new(yunta_bin())
+            .current_dir(&home)
+            .env("HOME", &home)
+            .args(["--socket", &sock.to_string_lossy(), "daemon", "start"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start a daemon")
+    };
+    let mut before = start();
+    wait_for_daemon_ready(&sock, &mut before, "the daemon before").await;
+    let terminal = SocketRpcTransport::new(sock.clone(), Surface::Tui, true)
+        .with_quiet_notices(true)
+        .with_skip_upgrade_check(true)
+        .with_daemon_exe(yunta_bin());
+    let mut events = terminal.transport_events().unwrap();
+    CliTransport::invoke(&terminal, Method::DaemonStop, json!({}))
+        .await
+        .expect("stop the daemon");
+    assert!(before.wait().unwrap().success());
+    assert!(SocketRpcTransport::wait_for_daemon_stop(&sock).await);
+    let told = events.recv().await.unwrap();
+    assert!(matches!(told, TransportEvent::Disconnected(_)), "{told:?}");
+
+    terminal.reconnect().await;
+    assert!(!sock.exists(), "a look started a daemon");
+    assert!(events.try_recv().is_err());
+
+    let mut after = start();
+    wait_for_daemon_ready(&sock, &mut after, "the daemon after").await;
+    terminal.reconnect().await;
+    let told = events.recv().await.unwrap();
+    assert!(matches!(told, TransportEvent::Reconnected), "{told:?}");
+}
+
 #[tokio::test]
 async fn solo_local_daemon_start_defers_signing_key_on_disk() {
     let tmp = TempDir::new().unwrap();

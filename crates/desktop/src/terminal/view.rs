@@ -700,7 +700,7 @@ impl TerminalPane {
 impl Render for TerminalPane {
     #[cfg_attr(not(unix), allow(unused_variables))]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (theme, is_remote, maximized, active_label, dock_h, left_w, right_w) = {
+        let (theme, is_remote, maximized, active_label, dock_h, left_w) = {
             let s = self.store.read(cx);
             let short = s
                 .active_run()
@@ -711,11 +711,6 @@ impl Render for TerminalPane {
             } else {
                 0.0
             };
-            let rw = if s.right_dock_open {
-                s.right_dock_px
-            } else {
-                0.0
-            };
             (
                 s.theme,
                 s.active_daemon.is_remote,
@@ -723,7 +718,6 @@ impl Render for TerminalPane {
                 short,
                 s.bottom_dock_px,
                 lw,
-                rw,
             )
         };
 
@@ -736,7 +730,6 @@ impl Render for TerminalPane {
                 dock_h,
                 maximized,
                 left_w,
-                right_w,
                 &theme,
             );
             self.apply_grid_dimensions(target_rows, target_cols);
@@ -990,8 +983,8 @@ impl Render for TerminalPane {
     }
 }
 
-/// Computes live `(rows, cols)` for the embedded PTY viewport, ignoring side dock widths
-/// when the window is in compact Focus Frame mode (`< 1024px`) where docks float as overlays.
+/// Computes live `(rows, cols)` for the embedded PTY viewport, ignoring the left dock
+/// when the window is in compact Focus Frame mode (`< 1024px`), where it floats as an overlay.
 #[cfg(unix)]
 #[must_use]
 pub fn compute_terminal_grid(
@@ -1000,15 +993,14 @@ pub fn compute_terminal_grid(
     dock_h: f32,
     maximized: bool,
     left_w: f32,
-    right_w: f32,
     theme: &DesktopTheme,
 ) -> (u16, u16) {
-    let (inline_left_w, inline_right_w) = if viewport_w < FOCUS_FRAME_BREAKPOINT_PX {
-        (0.0, 0.0)
+    let inline_left_w = if viewport_w < FOCUS_FRAME_BREAKPOINT_PX {
+        0.0
     } else {
-        (left_w, right_w)
+        left_w
     };
-    let avail_w = (viewport_w - inline_left_w - inline_right_w - TERMINAL_HPAD_PX).max(160.0);
+    let avail_w = (viewport_w - inline_left_w - TERMINAL_HPAD_PX).max(160.0);
     let pane_h = if maximized {
         (viewport_h - TERMINAL_MAXIMIZED_CHROME_PX).max(120.0)
     } else {
@@ -1116,13 +1108,13 @@ mod tests {
     fn compact_mode_terminal_columns_ignore_overlay_dock_widths() {
         let theme = DesktopTheme::new(ThemeMode::Dark, gpui::WindowAppearance::Dark, 1.0);
         let (_wide_rows, wide_cols) =
-            compute_terminal_grid(1440.0, 900.0, 220.0, false, 256.0, 384.0, &theme);
+            compute_terminal_grid(1440.0, 900.0, 220.0, false, 256.0, &theme);
         let (_narrow_rows, narrow_cols) =
-            compute_terminal_grid(800.0, 700.0, 220.0, false, 256.0, 384.0, &theme);
+            compute_terminal_grid(800.0, 700.0, 220.0, false, 256.0, &theme);
         // At 800px (< 1024px breakpoint), side docks overlay instead of shrinking center width,
         // so columns match the full 800px center pane rather than collapsing to 160px.
         let (_narrow_closed_rows, narrow_closed_cols) =
-            compute_terminal_grid(800.0, 700.0, 220.0, false, 0.0, 0.0, &theme);
+            compute_terminal_grid(800.0, 700.0, 220.0, false, 0.0, &theme);
         assert_eq!(narrow_cols, narrow_closed_cols);
         assert!(
             narrow_cols >= 90,

@@ -24,10 +24,10 @@ use yunta_sandbox::process::{ActivityTracker, ConfinedChild, ProcessGroupKiller}
 use crate::declaration::{CapabilitySet, ProviderKind};
 use crate::launch::{write_launch_files, PrivateFiles};
 use crate::port::{
-    classify_exit_failure, classify_provider_error, name_at, BoxFuture, LastReport, ModelReport,
-    PermissionDecision, PolicyBroker, ProviderError, ProviderRuntime, Session, SessionControl,
-    SessionEnd, SessionEvent, SessionFailureCause, SessionSpec, StopReason, ToolPhase, Turn, Usage,
-    WhenFlagged,
+    classify_exit_failure, classify_provider_error, may_name_another_place, name_at, BoxFuture,
+    LastReport, ModelReport, PermissionDecision, PolicyBroker, ProviderError, ProviderRuntime,
+    Session, SessionControl, SessionEnd, SessionEvent, SessionFailureCause, SessionSpec,
+    StopReason, ToolPhase, Turn, Usage, WhenFlagged,
 };
 use crate::skills::materialize_skills;
 use crate::transport::{
@@ -293,7 +293,16 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                 .map_err(|e| ProviderError::Protocol(e.to_string()))?,
         )
         .await?;
-        flags.push("--strict-mcp-config".to_string());
+        // A launch that loads nothing of the person's says it on its own; under `loads: person`
+        // the run's tools are still the only servers of the session.
+        if !spec
+            .launch
+            .trailing_args
+            .iter()
+            .any(|arg| arg == "--strict-mcp-config")
+        {
+            flags.push("--strict-mcp-config".to_string());
+        }
         flags.push("--mcp-config".to_string());
         flags.push(mcp_cfg_path.to_string_lossy().into_owned());
     }
@@ -534,8 +543,11 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
                                     let _ = tx
                                         .send(SessionEvent::ToolActivity {
                                             call_id,
-                                            tool: crate::activity::preview(&name, &redactor)
-                                                .unwrap_or_default(),
+                                            tool: crate::activity::preview(
+                                                own_name(&name),
+                                                &redactor,
+                                            )
+                                            .unwrap_or_default(),
                                             phase: ToolPhase::Started,
                                             details: Box::new(crate::activity::input(
                                                 item.get("input"),
@@ -919,8 +931,14 @@ fn evaluate_claude_tool(
         return (Some(cmd.to_string()), policy.authorize_command(cmd));
     }
 
-    if matches!(tool_name, "Read" | "Glob" | "Grep" | "LS") || tool_name.starts_with("mcp__yunta__")
-    {
+    if let Some(place) = read_target(tool_name, input) {
+        let decision = policy.authorize_read(&place);
+        let refused = matches!(decision, PermissionDecision::Deny { .. });
+        let target = refused.then(|| place.to_string_lossy().into_owned());
+        return (target, decision);
+    }
+
+    if tool_name.starts_with("mcp__yunta__") {
         return (None, PermissionDecision::Allow);
     }
 
@@ -931,6 +949,38 @@ fn evaluate_claude_tool(
             reason: format!("tool `{tool_name}` is not permitted by Yunta policy"),
         },
     )
+}
+
+/// The name of a tool without the server that has it. Claude Code calls the tools of a server
+/// `mcp__yunta__submit`, where Codex says `submit`.
+fn own_name(tool: &str) -> &str {
+    let of_a_server = (tool.strip_prefix("mcp__")).and_then(|rest| rest.split_once("__"));
+    of_a_server.map_or(tool, |(_, name)| name)
+}
+
+/// What a reading tool is about to look into, from the directory the CLI works in: a file, or
+/// where a search starts. A `Glob` pattern can name that place itself, as `/etc/*.conf` does.
+fn read_target(tool: &str, input: &Value) -> Option<PathBuf> {
+    if !matches!(tool, "Read" | "Glob" | "Grep" | "LS") {
+        return None;
+    }
+    let text = |key: &str| input.get(key).and_then(Value::as_str);
+    let place = text("file_path").or_else(|| text("path")).unwrap_or(".");
+    let pattern = text("pattern").filter(|_| tool == "Glob").unwrap_or("");
+    let elsewhere = [place, pattern]
+        .into_iter()
+        .find(|name| may_name_another_place(Path::new(name)));
+    if let Some(name) = elsewhere {
+        // Joined, it would not show what the policy refuses it for.
+        return Some(PathBuf::from(name));
+    }
+    let named = Path::new(pattern).components().take_while(|part| {
+        let part = part.as_os_str().to_string_lossy();
+        !part.contains(['*', '?', '[', '{'])
+    });
+    let mut target = PathBuf::from(place);
+    target.extend(named);
+    Some(target)
 }
 
 fn is_claude_write_tool(name: &str) -> bool {
@@ -1200,6 +1250,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_tool_of_a_server_goes_by_its_own_name() {
+        for (tool, name) in [
+            ("mcp__yunta__submit", "submit"),
+            ("mcp__issue_tracker__add__comment", "add__comment"),
+            ("Edit", "Edit"),
+            ("mcp__odd", "mcp__odd"),
+        ] {
+            assert_eq!(own_name(tool), name);
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn claude_scratch_overrides_configured_paths_with_canonical_session_root() {
@@ -1333,6 +1395,72 @@ mod tests {
 
         let mcp = check_claude_tool_policy("mcp__yunta__ping", &json!({}), &policy);
         assert_eq!(mcp, PermissionDecision::Allow);
+    }
+
+    /// The box shows the CLI its own login, so only this answer keeps a login from the model. The
+    /// CLI follows a link before it asks, and asks with the path it was given, which it may take
+    /// for another place than the system does.
+    ///
+    /// Reached by: `crates/providers/src/port.rs`, `crates/engine/src/side_chat/session.rs`
+    #[cfg(unix)]
+    #[test]
+    fn a_session_that_reads_some_places_is_refused_every_other() {
+        let dir = TempDir::new().unwrap();
+        let [desk, tree, login] = ["desk", "tree", "login"].map(|name| dir.path().join(name));
+        for place in [&desk, &tree, &login] {
+            std::fs::create_dir(place).unwrap();
+        }
+        std::fs::write(login.join("token"), "secret").unwrap();
+        std::os::unix::fs::symlink(login.join("token"), tree.join("link")).unwrap();
+        let broker = || DefaultPolicyBroker::new(desk.clone(), &[], vec![], false).unwrap();
+        let anywhere: Arc<dyn PolicyBroker> = Arc::new(broker());
+        let places = [desk.clone(), tree.clone()];
+        let some: Arc<dyn PolicyBroker> = Arc::new(broker().with_reads_only_in(places));
+
+        let inside = [
+            ("Read", json!({ "file_path": "record.txt" })),
+            ("Read", json!({ "file_path": tree.join("src/retry.rs") })),
+            ("Grep", json!({ "pattern": "/etc/hosts" })),
+            ("Glob", json!({ "pattern": "**/*.rs", "path": tree })),
+            ("Glob", json!({ "pattern": tree.join("src/*.rs") })),
+        ];
+        let outside = [
+            ("Read", json!({ "file_path": login.join("token") })),
+            ("Read", json!({ "file_path": tree.join("link") })),
+            ("Read", json!({ "file_path": tree.join("../login/token") })),
+            ("Read", json!({ "file_path": "../login/token" })),
+            ("Read", json!({ "file_path": "~/token" })),
+            (
+                "Read",
+                json!({ "file_path": format!(" {}", login.join("token").display()) }),
+            ),
+            (
+                "Read",
+                json!({ "file_path": format!("{} ", tree.join("link").display()) }),
+            ),
+            ("Grep", json!({ "pattern": "secret", "path": login })),
+            ("Glob", json!({ "pattern": login.join("*") })),
+            ("Glob", json!({ "pattern": "../login/*", "path": tree })),
+            ("Glob", json!({ "pattern": "~/*" })),
+            ("Glob", json!({ "pattern": "*", "path": "~" })),
+            ("LS", json!({ "path": dir.path() })),
+        ];
+        let link = json!({ "file_path": tree.join("link") });
+        let (told, _) = evaluate_claude_tool("Read", &link, &some);
+        assert_eq!(told.as_deref(), tree.join("link").to_str());
+        for (tool, input) in &inside {
+            let decision = check_claude_tool_policy(tool, input, &some);
+            assert_eq!(decision, PermissionDecision::Allow, "{tool} {input}");
+        }
+        for (tool, input) in &outside {
+            let decision = check_claude_tool_policy(tool, input, &some);
+            assert!(
+                matches!(decision, PermissionDecision::Deny { .. }),
+                "{tool} {input}"
+            );
+            let decision = check_claude_tool_policy(tool, input, &anywhere);
+            assert_eq!(decision, PermissionDecision::Allow, "{tool} {input}");
+        }
     }
 
     #[tokio::test]
@@ -1469,6 +1597,7 @@ json.dump({{'args': args, 'env': dict(os.environ), 'settings': settings_content,
             mcp_socket: None,
             yunta_binary: None,
             skills: Vec::new(),
+            reading_tools: Vec::new(),
             resume_handle: None,
             policy: make_policy(),
             redactor: SecretRedactor::new(Vec::new()),

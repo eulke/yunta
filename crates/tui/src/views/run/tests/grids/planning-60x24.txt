@@ -1,0 +1,24 @@
+ yunta / Runs / ECB43W                            Connected
+ Cap webhook retry backoff at 30 seconds and cover the att…
+ Running  Nothing for you until the plan is ready
+ ● plan ── spec ── ◆ approve-plan ── implement ── review ──
+────────────────────────────────────────────────────────────
+ › Cap webhook retry backoff at 30 seconds and cover the
+   attempt 64 overflow
+
+ ● plan builder · Opus 5.6 · High                     5 s ▴
+   Every retry goes through retry_delay_ms, so I will start
+   there and then look at who else computes a wait.
+   ✓ Bash cat src/retry.rs src/attempt.rs             2.4 s
+   Attempt::factor shifts by the attempt number. At 64 the
+   shift overflows, which panics in debug and wraps to 1 in
+   release.
+   · Running grep -rn 'retry' docs               active now
+
+
+
+┌──────────────────────────────────────────────────────────┐
+│ Message builder…                                         │
+│ To plan · builder              [Interrupt turn…]  [Send] │
+└──────────────────────────────────────────────────────────┘
+  m Message  Tab Next  a Side chat  Esc Back  ? Keys

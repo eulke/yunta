@@ -1862,6 +1862,7 @@ impl DaemonConnection {
                     }),
                     workflow: item.workflow.clone(),
                     base_sha: Some("4a91c8e".to_string()),
+                    follows: None,
                     warnings: Vec::new(),
                     issues,
                     project_initialized: true,
@@ -1898,6 +1899,7 @@ impl DaemonConnection {
                             expected_gen,
                             Method::RunPreflight,
                             json!(RunPreflightParams {
+                                follows: None,
                                 run: RunRequest {
                                     workflow,
                                     project: Some(project),

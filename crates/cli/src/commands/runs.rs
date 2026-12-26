@@ -9,14 +9,17 @@ use serde_json::{json, Value};
 use surco_cli::{LiveRegion, TerminalEnv};
 use surco_core::{Block, Document, RichText};
 use surco_tokens::Tone;
-use yunta_domain::document::{split_lines, Part, Passage, QuestionType};
-use yunta_domain::event::{CapKind, DecisionKind, RunStatus, StopReason};
+use yunta_domain::document::{split_lines, DocumentKind, Part, Passage, QuestionType};
+use yunta_domain::event::{CapKind, DecisionKind, Event, EventBody, RunStatus, StopReason};
 use yunta_domain::model::ModelPick;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
-    DecisionResolveResult, Method, ProviderModelsParams, RunGrantResult, RunResumeResult,
+    DecisionResolveResult, Method, PartNote, ProviderModelsParams, RunGrantResult, RunResumeResult,
 };
-use yunta_protocol::views::{DecisionSummaryView, DecisionView, Page, PreflightReport, RunView};
+use yunta_protocol::side_chat::{ExchangeState, SideChat};
+use yunta_protocol::views::{
+    DecisionSummaryView, DecisionView, Page, PreflightReport, RunView, VoiceMessage,
+};
 use yunta_render::plan::{applied_lines, goes_on_lines};
 use yunta_render::relay::step_agents;
 use yunta_render::views::render_warnings;
@@ -75,8 +78,8 @@ pub(super) fn terminal_summary(
     value: &Value,
 ) -> Option<String> {
     use yunta_render::views::{
-        node_status_tone, run_outcome_label, run_scope_label, run_status_tone, run_target_label,
-        stop_reason_label,
+        checks_failed, failure_summary, node_status_tone, run_outcome_label, run_scope_label,
+        run_status_tone, run_target_label, stop_reason_label,
     };
     use yunta_tui::geometry::sanitize_terminal_text as clean;
 
@@ -168,8 +171,11 @@ pub(super) fn terminal_summary(
     } else if let Some(project) = &run.project {
         line(Tone::Muted, format!("Project  {project}"));
     }
-    if let Some(original) = run.corrects.as_ref() {
-        line(Tone::Muted, format!("Corrects  {original}"));
+    if let Some(follows) = run.follows.as_ref() {
+        let change = yunta_render::views::whose_change(follows)
+            .map(|change| format!(" {sep} includes {change}"))
+            .unwrap_or_default();
+        line(Tone::Muted, format!("Follows  {}{change}", follows.run));
     }
     if let Some(req) = &run.request {
         line(Tone::Default, req.clone());
@@ -225,7 +231,11 @@ pub(super) fn terminal_summary(
             ),
         );
     }
-    if let Some(summary) = yunta_render::views::failure_summary(&run, None) {
+    let mut open = run.decisions.iter().filter(|held| held.open);
+    let checks = open.find_map(|held| checks_failed(&held.node, held.about_the_checks));
+    if let Some(checks) = checks {
+        line(Tone::Danger, checks);
+    } else if let Some(summary) = failure_summary(&run, None) {
         line(Tone::Danger, format!("Last failure  {summary}"));
     }
     if let Some(outcome) = run.outcome {
@@ -283,7 +293,7 @@ pub(super) fn terminal_summary(
         if ctx.can(Method::RunStart) {
             line(
                 Tone::Default,
-                format!("For a committed fix, use --corrects {id} on a new run."),
+                format!("For a committed fix, use --follows {id} on a new run."),
             );
         }
     } else if run.receipt.is_some() && ctx.can(Method::RunVerify) {
@@ -372,19 +382,14 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
 
     let mut project = args.project;
     let mut workspace = args.workspace;
-    if let Some(original) = args.corrects.as_ref().filter(|_| workspace.is_none()) {
-        let value = match ctx
-            .invoke(Method::RunGet, json!({"run_id": original}))
-            .await
-        {
+    if let Some(earlier) = args.follows.as_ref().filter(|_| workspace.is_none()) {
+        let value = match ctx.invoke(Method::RunGet, json!({"run_id": earlier})).await {
             Ok(value) => value,
             Err(err) => return ctx.render_error(&err),
         };
-        let Some(source) =
-            run_from_result(Method::RunGet, &value).filter(|run| &run.id == original)
-        else {
+        let Some(source) = run_from_result(Method::RunGet, &value) else {
             return ctx.render_error(&ProtocolError::internal(
-                "Cannot identify the stopped run. Inspect it with yunta status before correcting it.",
+                "Cannot read the run to follow. Inspect it with yunta status.",
             ));
         };
         project = project.or(source.project);
@@ -405,6 +410,9 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
         "models": args.models,
         "idempotency_key": args.idempotency_key,
     });
+    if let (Some(params), Some(earlier)) = (req.as_object_mut(), args.follows) {
+        params.insert("follows".into(), json!(earlier));
+    }
 
     if args.preflight {
         let result = match preflight(ctx, req, &args.models).await {
@@ -452,9 +460,6 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
     // nodes run: a start held for the whole first leg shows nothing until then, and over HTTP
     // outlives the client's request timeout.
     if let Some(params) = req.as_object_mut() {
-        if let Some(original) = args.corrects {
-            params.insert("corrects".into(), json!(original));
-        }
         params.insert("return_after_commit".into(), Value::Bool(true));
     }
     let asked = models::Asked::by_a_start(checked.as_ref(), &args.models);
@@ -863,6 +868,232 @@ fn extract_run_topic_snapshot(
     }
 }
 
+pub(super) async fn handle_read(
+    ctx: &CommandCtx<'_>,
+    run: String,
+    step: Option<String>,
+    plan: bool,
+    visit: Option<u32>,
+) -> CliOutput {
+    let read = if let Some(step) = step {
+        read_step(ctx, &run, &step, visit).await
+    } else if plan {
+        read_plan(ctx, &run, visit).await
+    } else {
+        return ctx.exec(Method::RunThread, json!({ "run_id": run })).await;
+    };
+    read.unwrap_or_else(|err| ctx.render_error(&err))
+}
+
+/// A `visit` of `step`, the last one by itself. It has more than one session when a fallback took
+/// over or its tasks ran at the same time.
+async fn read_step(
+    ctx: &CommandCtx<'_>,
+    run: &str,
+    step: &str,
+    visit: Option<u32>,
+) -> Result<CliOutput, ProtocolError> {
+    let view: RunView = decoded(ctx.invoke(Method::RunGet, json!({ "run_id": run })).await?)?;
+    let mut nodes = view.route.nodes.iter();
+    let Some(node) = nodes.find(|node| node.path.as_str() == step) else {
+        return Err(ProtocolError::not_found("step", step));
+    };
+    if let Some(visit) = visit.filter(|visit| !(1..=node.visits).contains(visit)) {
+        return Err(ProtocolError::not_found(
+            "visit",
+            &format!("{visit} of {step}"),
+        ));
+    }
+    let of_step = || view.sessions.iter().filter(|s| s.node.as_str() == step);
+    let visit = visit.or_else(|| of_step().map(|session| session.visit).max());
+    let mut said: Vec<VoiceMessage> = Vec::new();
+    for session in of_step().filter(|session| Some(session.visit) == visit) {
+        let mut before: Option<String> = None;
+        let mut heard: Vec<VoiceMessage> = Vec::new();
+        loop {
+            let params = json!({ "run_id": view.id, "session_id": session.id, "before": before });
+            let page: Page<VoiceMessage> = decoded(ctx.invoke(Method::RunVoice, params).await?)?;
+            heard.splice(..0, page.items);
+            before = page.next_cursor;
+            if before.is_none() {
+                break;
+            }
+        }
+        said.append(&mut heard);
+    }
+    if ctx.flags.json || ctx.flags.tsv {
+        let page = json!({ "items": said });
+        return Ok(ctx.format_output(Method::RunVoice, &page, None));
+    }
+    let doc = yunta_render::method_views::render_run_voice(&said, &view.sessions);
+    Ok(CliOutput::ok(ctx.draw(&doc, false)))
+}
+
+/// The last plan a step wrote, which is the one the run follows, or the last of a `visit`.
+async fn read_plan(
+    ctx: &CommandCtx<'_>,
+    run: &str,
+    visit: Option<u32>,
+) -> Result<CliOutput, ProtocolError> {
+    let events: Page<Event> = decoded(
+        ctx.invoke(Method::RunEvents, json!({ "run_id": run }))
+            .await?,
+    )?;
+    let current = events
+        .items
+        .iter()
+        .rev()
+        .find_map(|event| match &event.body {
+            EventBody::DocumentAccepted {
+                doc_kind: DocumentKind::Tasks,
+                digest,
+                visit: written_in,
+                ..
+            } if visit.is_none_or(|visit| visit == *written_in) => Some(digest),
+            _ => None,
+        });
+    let Some(document) = current else {
+        let why = visit.map_or_else(
+            || "This run has no plan yet.".to_string(),
+            |visit| format!("No step wrote a plan in its visit {visit}."),
+        );
+        return Err(ProtocolError::refused("run_without_plan", why));
+    };
+    Ok(ctx
+        .exec(
+            Method::RunPlan,
+            json!({ "run_id": run, "document": document }),
+        )
+        .await)
+}
+
+fn decoded<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, ProtocolError> {
+    serde_json::from_value(value).map_err(|err| {
+        ProtocolError::internal(format!("the daemon answered in an unknown shape: {err}"))
+    })
+}
+
+/// On a terminal the answer grows as it is written. Anywhere else it is printed once, when it ends.
+pub(super) async fn handle_ask(
+    ctx: &CommandCtx<'_>,
+    run: String,
+    question: Vec<String>,
+) -> CliOutput {
+    let question = question.join(" ");
+    if question.trim().is_empty() {
+        return ctx
+            .exec(Method::SideChatGet, json!({ "run_id": run }))
+            .await;
+    }
+    let mut growing = growing_region(ctx);
+    let answered = wait_for_answer(ctx, &run, &question, growing.as_mut()).await;
+    if let Some(region) = &mut growing {
+        // best-effort: the answer is printed whole below, whatever stays of the region.
+        let _ = region.clear();
+    }
+    match answered {
+        Ok(answered) => answered,
+        Err(err) => ctx.render_error(&err),
+    }
+}
+
+/// Ctrl-C stops the answer, and what it had said is printed.
+async fn wait_for_answer(
+    ctx: &CommandCtx<'_>,
+    run: &str,
+    question: &str,
+    mut growing: Option<&mut LiveRegion<io::Stderr>>,
+) -> Result<CliOutput, ProtocolError> {
+    let mut interrupted = std::pin::pin!(async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    });
+    // A Ctrl-C while the question is on its way waits for it to arrive: there is nothing to
+    // stop before.
+    let mut asking = std::pin::pin!(ctx.invoke(
+        Method::SideChatAsk,
+        json!({ "run_id": run, "question": question })
+    ));
+    let (mut told, mut stop) = tokio::select! {
+        biased;
+        () = &mut interrupted => (asking.await?, true),
+        asked = &mut asking => (asked?, false),
+    };
+    let mut asked = None;
+    loop {
+        let chat: SideChat = decoded(told.clone())?;
+        let id = *asked.get_or_insert(chat.exchanges.last().map_or(0, |last| last.id));
+        let Some(exchange) = chat.exchanges.iter().find(|exchange| exchange.id == id) else {
+            return Err(ProtocolError::not_found("question", question));
+        };
+        let answer = yunta_render::method_views::render_side_answer(&chat, exchange);
+        let exit_code = match exchange.state {
+            ExchangeState::Answering { .. } if stop => {
+                told = ctx
+                    .invoke(Method::SideChatStop, json!({ "run_id": chat.run }))
+                    .await?;
+                continue;
+            }
+            ExchangeState::Answering { .. } => {
+                if let Some(region) = &mut growing {
+                    // best-effort: the answer is printed whole when it ends.
+                    let _ = region.update(&answer);
+                }
+                let known = json!({ "run_id": chat.run, "after": chat.mark });
+                tokio::select! {
+                    biased;
+                    () = &mut interrupted => stop = true,
+                    next = ctx.invoke(Method::SideChatGet, known) => told = next?,
+                }
+                continue;
+            }
+            ExchangeState::Answered => 0,
+            ExchangeState::Stopped if stop => EXIT_SIGINT,
+            ExchangeState::Stopped | ExchangeState::Failed { .. } => 1,
+        };
+        let mut out = if ctx.flags.json || ctx.flags.tsv {
+            ctx.format_output(Method::SideChatAsk, &told, None)
+        } else {
+            CliOutput::ok(ctx.draw(&answer, false))
+        };
+        out.exit_code = exit_code;
+        return Ok(out);
+    }
+}
+
+fn growing_region(ctx: &CommandCtx<'_>) -> Option<LiveRegion<io::Stderr>> {
+    if !ctx.stream.stderr_tty || ctx.flags.json || ctx.flags.tsv {
+        return None;
+    }
+    let glyphs = ctx.flags.glyphs.map(|glyphs| match glyphs {
+        surco_term::GlyphSet::Ascii => "ascii".to_string(),
+        surco_term::GlyphSet::Unicode => "unicode".to_string(),
+    });
+    let env = TerminalEnv::from_lookup(
+        |name| {
+            let asked = (name == super::YUNTA_ENV_NAMES.glyphs).then(|| glyphs.clone());
+            asked.flatten().or_else(|| std::env::var(name).ok())
+        },
+        &super::YUNTA_ENV_NAMES,
+        ctx.stream.stdout_tty,
+        ctx.stream.stderr_tty,
+    );
+    let columns = ctx.stream.measured_columns;
+    let width = columns
+        .and_then(|c| u16::try_from(c).ok())
+        .filter(|c| *c > 0);
+    Some(LiveRegion::new(
+        io::stderr(),
+        width.unwrap_or(DEFAULT_LIVE_REGION_WIDTH),
+        env.theme(),
+        env.color_depth(ctx.stream.stderr_tty, ctx.flags.color),
+        env.glyphs(),
+        false,
+        true,
+    ))
+}
+
 pub(super) async fn handle_say(
     ctx: &CommandCtx<'_>,
     run: String,
@@ -927,7 +1158,7 @@ pub(super) async fn handle_resume(
         Err(mut err) => {
             if let Some(RunGrantResult { granted, .. }) = granted {
                 err.fix = format!(
-                    "{}. This command {granted}, and that stands: try again without --grant.",
+                    "{}. {granted}, and that stands: try again without --grant.",
                     err.fix.trim_end_matches('.')
                 );
             }
@@ -999,8 +1230,7 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
     }
     // 1. Validate EVERY `--note` address/body and `--answers` file atomically BEFORE any mutation.
     let (note_pairs, _) = args.notes.as_chunks::<2>();
-    let mut parsed_notes: Vec<(Part, Option<Passage>, String)> =
-        Vec::with_capacity(note_pairs.len());
+    let mut notes: Vec<PartNote> = Vec::with_capacity(note_pairs.len());
     for [addr, body] in note_pairs {
         let trimmed = body.trim();
         if trimmed.is_empty() {
@@ -1021,7 +1251,11 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
             Ok(parsed) => parsed,
             Err(err) => return ctx.render_error(&err),
         };
-        parsed_notes.push((part, passage, body.clone()));
+        notes.push(PartNote {
+            part,
+            passage,
+            text: body.clone(),
+        });
     }
 
     let answers: BTreeMap<String, Value> = if let Some(path) = args.answers {
@@ -1108,7 +1342,7 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
     };
 
     if let Some(ref place) = args.mark_opened {
-        if args.option.is_none() && parsed_notes.is_empty() && answers.is_empty() {
+        if args.option.is_none() && notes.is_empty() && answers.is_empty() {
             return ctx
                 .exec(
                     Method::DecisionMarkOpened,
@@ -1136,19 +1370,22 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
     }
 
     let mut canonical_run = args.run.clone();
+    let mut goes_to = String::new();
     // 3. When mutating notes or resolving, fetch DecisionView up front and validate EVERY anchor,
     //    passage bound, answer type, required question, and option BEFORE writing note #1 or bumping reviewRev.
-    if !parsed_notes.is_empty() || args.option.is_some() || !answers.is_empty() {
-        let dec_val = match ctx
-            .invoke(
-                Method::DecisionGet,
-                json!({
-                    "run_id": args.run,
-                    "decision_id": target_decision,
-                }),
-            )
-            .await
-        {
+    if !notes.is_empty() || args.option.is_some() || !answers.is_empty() {
+        // An answer is read back with what it is about to say, so the menu tells where that goes.
+        let shown = if args.option.is_some() {
+            json!({
+                "run_id": args.run,
+                "decision_id": target_decision,
+                "text": args.text,
+                "notes": notes,
+            })
+        } else {
+            json!({ "run_id": args.run, "decision_id": target_decision })
+        };
+        let dec_val = match ctx.invoke(Method::DecisionGet, shown).await {
             Ok(v) => v,
             Err(err) => return ctx.render_error(&err),
         };
@@ -1164,69 +1401,41 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
         };
         canonical_run = dec_view.run.as_str().to_string();
         let allow_server_idempotent_retry =
-            explicit_decision && parsed_notes.is_empty() && args.option.is_some() && !dec_view.open;
+            explicit_decision && args.option.is_some() && !dec_view.open;
         if !allow_server_idempotent_retry {
             if let Err(err) = validate_decide_batch_against_view(
                 &dec_view,
-                &parsed_notes,
+                &notes,
                 args.option.as_deref(),
                 &answers,
             ) {
                 return ctx.render_error(&err);
             }
         }
+        let chosen = dec_view
+            .menu
+            .iter()
+            .find(|entry| dec_view.open && args.option.as_deref() == Some(entry.option.as_str()));
+        for line in chosen
+            .iter()
+            .flat_map(|entry| &entry.note_routing)
+            .flat_map(yunta_render::plan::note_destination_lines)
+        {
+            goes_to.push_str(&line);
+            goes_to.push('\n');
+        }
     }
 
-    let submitted_notes = parsed_notes.clone();
-    let last_decision_val: Option<Value> = if parsed_notes.len() > 1 {
-        let batch: Vec<Value> = parsed_notes
-            .into_iter()
-            .map(|(part, passage, body)| {
-                json!({
-                    "run_id": canonical_run,
-                    "decision_id": target_decision,
-                    "part": part,
-                    "passage": passage,
-                    "text": body,
-                })
-            })
-            .collect();
-        match ctx
-            .invoke(Method::DecisionNote, json!({ "batch": batch }))
-            .await
-        {
-            Ok(val) => Some(val),
-            Err(err) => return ctx.render_error(&err),
-        }
-    } else if let Some((part, passage, body)) = parsed_notes.into_iter().next() {
-        match ctx
-            .invoke(
-                Method::DecisionNote,
-                json!({
-                    "run_id": canonical_run,
-                    "decision_id": target_decision,
-                    "part": part,
-                    "passage": passage,
-                    "text": body,
-                }),
-            )
-            .await
-        {
-            Ok(val) => Some(val),
-            Err(err) => return ctx.render_error(&err),
-        }
-    } else {
-        None
-    };
-
     if let Some(opt) = args.option {
-        let interactive = ctx.stream.stdout_tty && !ctx.flags.json && !ctx.flags.tsv;
+        let human = !ctx.flags.json && !ctx.flags.tsv;
+        let interactive = ctx.stream.stdout_tty && human;
         let params = json!({
             "run_id": canonical_run,
             "decision_id": target_decision,
             "option": opt,
             "text": args.text,
             "answers": answers,
+            "notes": notes,
             "supports_criterion_scopes": true,
         });
         let mut answer = match go_on(ctx, Method::DecisionResolve, params, args.model).await {
@@ -1244,6 +1453,9 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
         if output.exit_code != 0 {
             return output;
         }
+        if human {
+            output.stdout.insert_str(0, &goes_to);
+        }
         if interactive {
             output
                 .stdout
@@ -1255,21 +1467,41 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
             output.exit_code = EXIT_ENGINE_FAULT;
         }
         output
-    } else if let Some(val) = last_decision_val {
-        if ctx.flags.tsv && !submitted_notes.is_empty() {
+    } else if !notes.is_empty() {
+        let batch: Vec<Value> = notes
+            .iter()
+            .map(|note| {
+                json!({
+                    "run_id": canonical_run,
+                    "decision_id": target_decision,
+                    "part": note.part,
+                    "passage": note.passage,
+                    "text": note.text,
+                })
+            })
+            .collect();
+        let val = match ctx
+            .invoke(Method::DecisionNote, json!({ "batch": batch }))
+            .await
+        {
+            Ok(val) => val,
+            Err(err) => return ctx.render_error(&err),
+        };
+        if ctx.flags.tsv {
             if let Ok(dec) = serde_json::from_value::<DecisionView>(val.clone()) {
                 let mut out = String::new();
-                for (part, passage, body) in &submitted_notes {
-                    let (p_start, p_end) = passage.map_or((String::new(), String::new()), |p| {
-                        (p.start.to_string(), p.end.to_string())
-                    });
+                for note in &notes {
+                    let (p_start, p_end) =
+                        note.passage.map_or((String::new(), String::new()), |p| {
+                            (p.start.to_string(), p.end.to_string())
+                        });
                     out.push_str(&super::tsv_line(&[
                         dec.run.as_str().to_string(),
                         dec.id.as_str().to_string(),
-                        part.to_string(),
+                        note.part.to_string(),
                         p_start,
                         p_end,
-                        body.clone(),
+                        note.text.clone(),
                     ]));
                 }
                 return CliOutput::ok(out);
@@ -1324,7 +1556,7 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
         && decision.recommendation.is_none()
         && decision.launch_issues.is_empty()
     {
-        use yunta_render::plan::{format_menu_entry, ChosenBy};
+        use yunta_render::plan::format_menu_entry;
         let visit = snapshot
             .as_ref()
             .and_then(|r| r.route.nodes.iter().find(|n| n.path == decision.node))
@@ -1337,7 +1569,7 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
             yunta_tui::geometry::sanitize_terminal_text(&decision.question)
         );
         for (i, entry) in decision.menu.iter().enumerate() {
-            let label = format_menu_entry(i + 1, entry, &decision, ChosenBy::Id);
+            let label = format_menu_entry(i + 1, entry, &decision);
             out.stdout.push_str(&format!(
                 "  {}\n",
                 paint.word(
@@ -1373,7 +1605,12 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
         && summary.is_some_and(|d| d.open && d.can_resolve != Some(false))
         && ctx.can(Method::DecisionResolve);
     if decision.kind == DecisionKind::Failure {
-        if let Some(attempt) = snapshot
+        if decision.about_the_checks {
+            out.stdout.push_str(&format!(
+                "The checks failed before {} started.\n",
+                decision.node
+            ));
+        } else if let Some(attempt) = snapshot
             .as_ref()
             .and_then(|run| run.failures.iter().rev().find(|f| f.node == decision.node))
         {
@@ -1391,7 +1628,12 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
                 .push_str("Details unavailable. Inspect the step before choosing.\n");
         }
         if may_answer && offered("retry") {
-            out.stdout.push_str("Retry repeats the step on the same commit. To use a fix, commit it and start a new run.\n");
+            let what = if decision.about_the_checks {
+                "the checks"
+            } else {
+                "the step"
+            };
+            out.stdout.push_str(&format!("Retry repeats {what} on the same commit. To use a fix, commit it and start a new run.\n"));
             if let Some(stopped) = &decision.stopped_on {
                 let retry = format!("yunta decide {id} retry --decision {}", decision.id);
                 let way_on = models::goes_on_with_another(ctx, stopped, &retry).await;
@@ -1409,7 +1651,7 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
                 }) {
-                    out.stdout.push_str(&format!("After stopping and committing the fix, check the destination and new base with\n  yunta run {} --corrects {id} --preflight\n",run.workflow));
+                    out.stdout.push_str(&format!("After stopping and committing the fix, check the destination and new base with\n  yunta run {} --follows {id} --preflight\n",run.workflow));
                 }
             }
         }
@@ -1434,7 +1676,7 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
 
 fn validate_decide_batch_against_view(
     dec: &DecisionView,
-    notes: &[(Part, Option<Passage>, String)],
+    notes: &[PartNote],
     option: Option<&str>,
     answers: &BTreeMap<String, Value>,
 ) -> Result<(), ProtocolError> {
@@ -1444,8 +1686,8 @@ fn validate_decide_batch_against_view(
             format!("decision `{}` is already resolved", dec.id.as_str()),
         ));
     }
-    for (part, passage, _) in notes {
-        validate_note_anchor_on_view(dec, part, *passage)?;
+    for note in notes {
+        validate_note_anchor_on_view(dec, &note.part, note.passage)?;
     }
     if let Some(qdoc) = &dec.questions {
         for (qid, val) in answers {
@@ -1506,27 +1748,17 @@ fn validate_decide_batch_against_view(
             }
         }
     }
-    if let Some(opt_name) = option {
-        if !dec.menu.is_empty() {
-            let Some(entry) = dec.menu.iter().find(|e| e.option.as_str() == opt_name) else {
-                return Err(ProtocolError::invalid(
-                    "unknown_option",
-                    format!(
-                        "option `{opt_name}` is not offered on decision `{}`",
-                        dec.id.as_str()
-                    ),
-                ));
-            };
-            if !entry.offered {
-                return Err(ProtocolError::refused(
-                    "option_not_offered",
-                    entry
-                        .not_offered_reason
-                        .clone()
-                        .unwrap_or_else(|| format!("option `{opt_name}` is currently unavailable")),
-                ));
-            }
-        }
+    // An option the menu does not list goes on to the engine, which alone knows why it is not
+    // there: nobody named it so, or it has nothing to apply yet.
+    let mut menu = dec.menu.iter();
+    let chosen = menu.find(|entry| option == Some(entry.option.as_str()));
+    if let Some(entry) = chosen.filter(|entry| !entry.offered) {
+        let why =
+            (entry.not_offered_reason.as_ref()).map_or_else(String::new, |why| format!(": {why}"));
+        return Err(ProtocolError::refused(
+            "option_not_offered",
+            format!("option `{}` cannot be chosen{why}", entry.option),
+        ));
     }
     Ok(())
 }
@@ -1543,7 +1775,7 @@ fn validate_note_anchor_on_view(
         ));
     }
     let line_count: Option<usize> = match part {
-        Part::Plan | Part::Choices | Part::Findings | Part::Shown { .. } => None,
+        Part::Decision | Part::Plan | Part::Choices | Part::Findings | Part::Shown { .. } => None,
         Part::Task { task } => {
             let exists = dec
                 .plan
@@ -1893,6 +2125,7 @@ mod tests {
         DecisionView {
             id: DecisionId::from_parts(100, 1),
             run: RunId::from_parts(100, 2),
+            revision: 1,
             kind: DecisionKind::Gate,
             node: NodePath::parse("review").unwrap(),
             open: true,
@@ -1931,6 +2164,7 @@ mod tests {
             resolved_option: None,
             resolved_text: None,
             operation_inputs: BTreeMap::new(),
+            about_the_checks: false,
             launch_issues: Vec::new(),
             config_drift: None,
             stopped_on: None,
@@ -1945,55 +2179,55 @@ mod tests {
         // the flattened default `view.plan` / `view.proof_files` which hold `beta`) must pass
         // CLI preflight so the server's atomic `decision.note` batch validates them per-slot.
         let notes = vec![
-            (
-                Part::QualifiedShown {
+            PartNote {
+                part: Part::QualifiedShown {
                     index: 1,
                     inner: Box::new(Part::ProofFile {
                         task: TaskId::parse("alpha").unwrap(),
                         path: "tests/alpha.txt".into(),
                     }),
                 },
-                Some(Passage { start: 1, end: 2 }),
-                "revise alpha proof".into(),
-            ),
-            (
-                Part::QualifiedShown {
+                passage: Some(Passage { start: 1, end: 2 }),
+                text: "revise alpha proof".into(),
+            },
+            PartNote {
+                part: Part::QualifiedShown {
                     index: 1,
                     inner: Box::new(Part::Task {
                         task: TaskId::parse("alpha").unwrap(),
                     }),
                 },
-                None,
-                "revise alpha task".into(),
-            ),
+                passage: None,
+                text: "revise alpha task".into(),
+            },
         ];
         validate_decide_batch_against_view(&view, &notes, None, &BTreeMap::new())
             .expect("qualified shown anchors must pass CLI preflight");
 
         // Index 0 must still fail immediately.
-        let bad_index = vec![(
-            Part::QualifiedShown {
+        let bad_index = vec![PartNote {
+            part: Part::QualifiedShown {
                 index: 0,
                 inner: Box::new(Part::Plan),
             },
-            None,
-            "bad".into(),
-        )];
+            passage: None,
+            text: "bad".into(),
+        }];
         let err = validate_decide_batch_against_view(&view, &bad_index, None, &BTreeMap::new())
             .expect_err("index 0 must be rejected");
         assert_eq!(err.rule.as_deref(), Some("unknown_part"));
 
         // Passages on non-passage qualified parts must still fail immediately.
-        let bad_passage = vec![(
-            Part::QualifiedShown {
+        let bad_passage = vec![PartNote {
+            part: Part::QualifiedShown {
                 index: 1,
                 inner: Box::new(Part::Task {
                     task: TaskId::parse("alpha").unwrap(),
                 }),
             },
-            Some(Passage { start: 1, end: 1 }),
-            "bad passage".into(),
-        )];
+            passage: Some(Passage { start: 1, end: 1 }),
+            text: "bad passage".into(),
+        }];
         let err = validate_decide_batch_against_view(&view, &bad_passage, None, &BTreeMap::new())
             .expect_err("passage on qualified task part must be rejected");
         assert_eq!(err.rule.as_deref(), Some("passage_not_accepted"));

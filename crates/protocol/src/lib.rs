@@ -8,11 +8,15 @@
 //! - `error`: Closed [`error::ErrorCode`] enum and structured [`error::ProtocolError`].
 //! - `rpc`: Line-framed JSON-RPC 2.0 types and defensive [`rpc::parse_frame`] parser.
 //! - `views`: Folded [`views::RunView`], [`views::DecisionView`], notes, round diffs, and graph views.
+//! - `thread`: The run told from top to bottom, [`thread::RunThread`], with the plan and the changes it opens.
+//! - `side_chat`: A person's own questions about a run, [`side_chat::SideChat`], and what they cite.
 //! - `methods`: Closed [`methods::Method`] enum, [`methods::Role`], [`methods::Capability`], and [`methods::methods_document`].
 
 pub mod error;
 pub mod methods;
 pub mod rpc;
+pub mod side_chat;
+pub mod thread;
 pub mod views;
 
 /// Re-exported JSON value type so transport-free clients need no extra direct crate dependency.

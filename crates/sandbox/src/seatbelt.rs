@@ -25,9 +25,9 @@ use std::path::{Path, PathBuf};
 
 use crate::confinement::{
     canonicalize_best_effort, canonicalize_parent_preserving_leaf, intermediate_ancestors,
-    intermediate_ancestors_preserving_leaf, is_leaf_glob, verify_declared_paths,
-    verify_no_nested_writable_link, verify_no_protected_symlink_escapes, Confinement, Network,
-    ProxyEndpoint, SandboxError, WrappedCommand,
+    intermediate_ancestors_preserving_leaf, is_leaf_glob, open_nofollow_regular_file,
+    verify_declared_paths, verify_no_nested_writable_link, verify_no_protected_symlink_escapes,
+    Confinement, Network, ProxyEndpoint, SandboxError, WrappedCommand,
 };
 use yunta_domain::launch::SandboxBackend;
 
@@ -39,6 +39,22 @@ pub const SANDBOX_EXEC_BIN: &str = "/usr/bin/sandbox-exec";
 const DENIED_HOST_LOOPBACK_PORTS: &[u16] = &[
     22, 80, 443, 2375, 2376, 3306, 5432, 6379, 8000, 8080, 8443, 9200, 11434, 27017,
 ];
+
+/// What macOS keeps in `/var` for its own programs, readable where a box hides the rest of
+/// `/var`: the time zone, which developer tools `git` and `python3` stand for, and which shell
+/// `sh` is. Without them `git` does not run, and macOS asks the person at the screen to install
+/// the tools they have. All are links and tables of the system.
+const SYSTEM_PLACES: [&str; 3] = [
+    "/private/var/db/timezone",
+    "/private/var/db/xcode_select_link",
+    "/private/var/select",
+];
+
+/// The list where the developer tools of macOS note which program each of them is: its file in the
+/// person's temporary directory, and the variable that puts it in another place. Every box has its
+/// own. `git` prints an error each time it has something to note and cannot, and the person's list
+/// is not for a box to write: whatever it names is what `git` runs outside.
+const TOOLS_FOUND: &str = "xcrun_db";
 
 /// Renders the exact Seatbelt Scheme profile for `confinement`.
 pub fn render_profile(confinement: &Confinement) -> String {
@@ -291,6 +307,11 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
     for glob in &temporary_globs {
         push_glob(&mut read_rules, ReadRuleKind::Allow, glob);
     }
+    let mut system_places = SYSTEM_PLACES.map(PathBuf::from).to_vec();
+    system_places.retain(|place| canon_unreadable.iter().any(|root| place.starts_with(root)));
+    for place in &system_places {
+        push_subpath(&mut read_rules, ReadRuleKind::Allow, place.clone());
+    }
     for u in &canon_unreadable {
         push_subpath(&mut read_rules, ReadRuleKind::Deny, u.clone());
     }
@@ -375,6 +396,9 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
     for r in &canon_readable {
         collect_ancestors(r, &mut traversal_ancestors);
     }
+    for place in &system_places {
+        collect_ancestors(place, &mut traversal_ancestors);
+    }
     for w in &canon_writable {
         collect_ancestors(w, &mut traversal_ancestors);
     }
@@ -448,16 +472,39 @@ pub(crate) fn wrap_with_alias(
     wrapped_args.push(profile);
     wrapped_args.push(program.to_string_lossy().into_owned());
     wrapped_args.extend(args.iter().cloned());
+    let mut env = confinement.env.clone();
+    if let Some(scratch) = &confinement.session_dir {
+        let own = own_list_of_tools(scratch, &std::env::temp_dir());
+        env.insert(TOOLS_FOUND.to_string(), own.to_string_lossy().into_owned());
+    }
 
     Ok(WrappedCommand {
         cache: None,
         program: bin,
         args: wrapped_args,
-        env: confinement.env.clone(),
+        env,
         cwd: canonicalize_best_effort(&confinement.tree),
         backend: SandboxBackend::Seatbelt,
         cleanup_markers: Vec::new(),
     })
+}
+
+/// The list of developer tools of the box that writes in `scratch`. It starts as the one of the
+/// person, in `temporary`, so that no tool asks Xcode again where it is. What is in its place
+/// already stays, whatever it is: a command of the box left it there, or reads it now.
+fn own_list_of_tools(scratch: &Path, temporary: &Path) -> PathBuf {
+    let own = scratch.join(TOOLS_FOUND);
+    let starts = || -> std::io::Result<()> {
+        // A link in its place could bring any file of the person into the box.
+        let mut known = open_nofollow_regular_file(&temporary.join(TOOLS_FOUND))?;
+        let mut list = tempfile::NamedTempFile::new_in(scratch)?;
+        std::io::copy(&mut known, &mut list)?;
+        list.persist_noclobber(&own)?;
+        Ok(())
+    };
+    // best-effort: the tools write the list that is missing.
+    let _ = starts();
+    own
 }
 
 fn escape_scheme(path: &Path) -> String {
@@ -1121,5 +1168,33 @@ mod tests {
         assert!(!ipc_profile.contains("(deny network-outbound (remote ip \"localhost:8080\"))"));
         assert!(ipc_profile.contains("(deny network-outbound (remote ip \"localhost:5432\"))"));
         assert!(ipc_profile.contains("(deny network-outbound (remote ip \"localhost:19000\"))"));
+    }
+
+    /// The daemon copies the person's list of developer tools into a box. A command that ran before
+    /// can leave a link to a file of the person at either end of the copy.
+    #[cfg(unix)]
+    #[test]
+    fn the_list_of_tools_of_a_box_follows_no_link() {
+        use std::os::unix::fs::symlink;
+        let [scratch, person] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let theirs = person.path().join(TOOLS_FOUND);
+        std::fs::write(&theirs, "git").unwrap();
+        let own = own_list_of_tools(scratch.path(), person.path());
+        assert!(own.starts_with(scratch.path()));
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), "git");
+
+        let notes = person.path().join("notes");
+        std::fs::write(&notes, "private").unwrap();
+        std::fs::remove_file(&own).unwrap();
+        symlink(&notes, &own).unwrap();
+        own_list_of_tools(scratch.path(), person.path());
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "private");
+
+        for list in [&own, &theirs] {
+            std::fs::remove_file(list).unwrap();
+        }
+        symlink(&notes, &theirs).unwrap();
+        own_list_of_tools(scratch.path(), person.path());
+        assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
     }
 }

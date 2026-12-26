@@ -31,6 +31,26 @@ use crate::traits::{
 
 use yunta_domain::cluster::worker_project;
 
+/// The tables whose rows go with their run, by their `run_id`. A table that holds one and is not
+/// here outlives the run on purpose, with its reason in the test that reads the schema.
+const DELETED_WITH_RUN: &[&str] = &[
+    "events",
+    "runs",
+    "run_snapshots",
+    "run_voice",
+    "side_chat",
+    "decisions",
+    "decision_runs",
+    "run_open_findings",
+    "run_starters",
+    "worker_leases",
+    "worker_queue",
+    "active_branches",
+    "active_worktrees",
+    "opened_places",
+    "gateway_run_usage",
+];
+
 fn active_worker_slots(
     tx: &rusqlite::Transaction<'_>,
 ) -> Result<BTreeMap<String, u32>, StoreError> {
@@ -436,38 +456,21 @@ impl SqliteStore {
                 continue;
             };
             crate::traits::check_deletable(run_id, &status, allow_stopped)?;
-            tx.prepare_cached("DELETE FROM events WHERE run_id = ?1")?
-                .execute([rid])?;
-            tx.prepare_cached("DELETE FROM runs WHERE run_id = ?1")?
-                .execute([rid])?;
-            tx.prepare_cached("DELETE FROM run_snapshots WHERE run_id = ?1")?
-                .execute([rid])?;
-            tx.prepare_cached("DELETE FROM decisions WHERE run_id = ?1")?
-                .execute([rid])?;
-            tx.prepare_cached("DELETE FROM decision_runs WHERE run_id = ?1")?
-                .execute([rid])?;
-            tx.prepare_cached("DELETE FROM run_open_findings WHERE run_id = ?1")?
-                .execute([rid])?;
-            tx.prepare_cached("DELETE FROM run_starters WHERE run_id = ?1")?
-                .execute([rid])?;
-            tx.prepare_cached("DELETE FROM worker_leases WHERE run_id = ?1")?
-                .execute([rid])?;
-            tx.prepare_cached("DELETE FROM worker_queue WHERE run_id = ?1")?
-                .execute([rid])?;
-            tx.prepare_cached("DELETE FROM active_branches WHERE run_id = ?1")?
-                .execute([rid])?;
-            tx.prepare_cached("DELETE FROM active_worktrees WHERE run_id = ?1")?
-                .execute([rid])?;
+            tx.prepare_cached(
+                "DELETE FROM gateway_run_usage
+                 WHERE run_id IN (SELECT ledger FROM side_chat WHERE run_id = ?1)",
+            )?
+            .execute([rid])?;
+            for table in DELETED_WITH_RUN {
+                tx.prepare_cached(&format!("DELETE FROM {table} WHERE run_id = ?1"))?
+                    .execute([rid])?;
+            }
             tx.prepare_cached(
                 "DELETE FROM object_refs
                  WHERE (owner_kind = 'run' OR owner_kind = 'worker_upload') AND owner_id = ?1",
             )?
             .execute([rid])?;
             tx.prepare_cached("DELETE FROM incidents WHERE active_run_id = ?1")?
-                .execute([rid])?;
-            tx.prepare_cached("DELETE FROM opened_places WHERE run_id = ?1")?
-                .execute([rid])?;
-            tx.prepare_cached("DELETE FROM gateway_run_usage WHERE run_id = ?1")?
                 .execute([rid])?;
             tx.prepare_cached("UPDATE schedule_firings SET run_id = NULL WHERE run_id = ?1")?
                 .execute([rid])?;
@@ -4908,7 +4911,7 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
             }
         }
         EventBody::RunStopped { .. }
-        | EventBody::RunCorrectionLinked { .. }
+        | EventBody::RunFollows { .. }
         | EventBody::RunResumed { .. }
         | EventBody::RunClosed
         | EventBody::GrantRecorded { .. }
@@ -4998,6 +5001,24 @@ mod tests {
     use yunta_domain::document::DocumentKind;
     use yunta_domain::event::{DecisionOption, DecisionResolutionHow};
     use yunta_domain::id::{OptionId, OutputName};
+
+    /// Reached by: `crates/store/src/migrations.rs`
+    #[test]
+    fn deleting_a_run_covers_every_table_that_names_one() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let conn = store.lock().unwrap();
+        let tables: Vec<String> = conn
+            .prepare(
+                "SELECT t.name FROM sqlite_schema t JOIN pragma_table_info(t.name) c
+                 WHERE t.type = 'table' AND c.name = 'run_id'",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        crate::traits::assert_every_table_of_a_run_is_deleted(&tables, DELETED_WITH_RUN);
+    }
 
     #[test]
     fn metrics_count_matching_rows_in_each_scope_and_return_zero_for_empty_windows() {
@@ -5737,17 +5758,26 @@ mod tests {
         }
     }
 
-    /// A store written when a run's snapshot keyed grants by cap name (projection version 1)
-    /// rebuilds its snapshots when it opens, so a run loads from its snapshot again instead of
-    /// replaying its whole log on every read.
+    /// A store of an earlier release rebuilds its snapshots when it opens, so a run loads from its
+    /// snapshot again instead of replaying its whole log on every read.
     #[test]
-    fn a_store_whose_snapshots_keyed_grants_by_cap_rebuilds_them_when_it_opens() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("grants.db");
-        let run = RunId::from_parts(1_760_000_000_001, 9);
-        {
+    fn a_store_of_an_earlier_release_rebuilds_its_snapshots_when_it_opens() {
+        /// What the release that wrote a projection version kept in another way.
+        type WroteIt = fn(&mut serde_json::Value);
+        let earlier: [(u32, WroteIt); 2] = [
+            (1, |state| {
+                state["grants"] = serde_json::json!({ "session_tokens": 5 });
+            }),
+            (2, |state| {
+                let step = state["nodes"]["check"].as_object_mut().unwrap();
+                step.remove("stopped").unwrap();
+            }),
+        ];
+        for (version, wrote_it) in earlier {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("earlier.db");
+            let run = RunId::from_parts(1_760_000_000_001, 9);
             let store = SqliteStore::open(&db_path).unwrap();
-            let at = Timestamp::from_millis(1_760_000_000_000);
             for (seq, body) in [
                 EventBody::RunCreated {
                     target: None,
@@ -5775,6 +5805,14 @@ mod tests {
                     amount: 5,
                     node: None,
                 },
+                EventBody::NodeStarted {
+                    node: NodePath::parse("check").unwrap(),
+                    visit: 1,
+                    base_commit: "abc".to_string(),
+                    reads: Vec::new(),
+                    owed_by_route: None,
+                    run_changed_digest: None,
+                },
             ]
             .into_iter()
             .enumerate()
@@ -5783,42 +5821,36 @@ mod tests {
                     .append(&Event {
                         run: run.clone(),
                         seq: Seq::new(u64::try_from(seq).unwrap() + 1).unwrap(),
-                        at,
+                        at: Timestamp::from_millis(1_760_000_000_000),
                         actor: Actor::engine(),
                         body,
                     })
                     .unwrap();
             }
-            let state = store
-                .events_for_run(&run)
-                .unwrap()
-                .iter()
-                .fold(RunState::default(), fold);
-            let mut old = serde_json::to_value(&state).unwrap();
-            old["grants"] = serde_json::json!({ "session_tokens": 5 });
+            let log = store.events_for_run(&run).unwrap();
+            let state = log.iter().fold(RunState::default(), fold);
+            drop(store);
+
+            let mut kept = serde_json::to_value(&state).unwrap();
+            wrote_it(&mut kept);
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute(
                 "INSERT INTO run_snapshots (run_id, seq, state_json, snapshot_version)
-                 VALUES (?1, 2, ?2, 1)
+                 VALUES (?1, 3, ?2, ?3)
                  ON CONFLICT(run_id) DO UPDATE SET
                    seq = excluded.seq,
                    state_json = excluded.state_json,
                    snapshot_version = excluded.snapshot_version",
-                params![run.as_str(), old.to_string()],
+                params![run.as_str(), kept.to_string(), version],
             )
             .unwrap();
-            write_projection_version(&conn, 1).unwrap();
-        }
+            write_projection_version(&conn, version).unwrap();
+            drop(conn);
 
-        let reopened = SqliteStore::open(&db_path).unwrap();
-        let loaded = reopened
-            .load_run_snapshot(&run)
-            .unwrap()
-            .expect("the snapshot is rebuilt when the store opens");
-        assert_eq!(
-            loaded.granted(yunta_domain::event::CapKind::SessionTokens, None),
-            5
-        );
+            let reopened = SqliteStore::open(&db_path).unwrap();
+            let loaded = reopened.load_run_snapshot(&run).unwrap();
+            assert_eq!(loaded, Some(state), "written at version {version}");
+        }
     }
 
     #[test]

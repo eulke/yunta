@@ -576,6 +576,7 @@ nodes:
             &local_admin,
             "run.preflight",
             json!(RunPreflightParams {
+                follows: None,
                 run: RunRequest {
                     workspace: None,
                     work_item: None,
@@ -805,6 +806,7 @@ nodes:
             &local_admin,
             "run.preflight",
             json!(RunPreflightParams {
+                follows: None,
                 run: RunRequest {
                     workspace: None,
                     work_item: None,
@@ -1194,6 +1196,8 @@ async fn a_remote_reader_keeps_literal_gateway_origins_and_no_launch_issue_detai
     let decision_params = json!(yunta_protocol::methods::DecisionGetParams {
         run_id: run_id.clone(),
         decision_id: decision.clone(),
+        text: None,
+        notes: Vec::new(),
     });
 
     let remote_events = read(remote.clone(), "run.events", events_params.clone()).await;

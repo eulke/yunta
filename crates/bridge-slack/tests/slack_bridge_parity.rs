@@ -209,6 +209,8 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
             &DecisionGetParams {
                 run_id: run_b.id.clone(),
                 decision_id: dec_b.clone(),
+                text: None,
+                notes: Vec::new(),
             },
         )
         .await
@@ -446,8 +448,8 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
     srv_b.stop().await;
 }
 
-/// How long a test waits for an answer, a private message or a run before it fails. Each comes in
-/// well under a second, so only one that never comes reaches it on a loaded machine.
+/// How long a test waits for an answer or a private message before it fails. Each comes in well
+/// under a second, so only one that never comes reaches it on a loaded machine.
 const WAIT_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The thread of `C_PAR` the run belongs to.
@@ -467,13 +469,7 @@ async fn until(
     what: &str,
     wanted: impl Fn(&RunView) -> bool,
 ) {
-    within(what, async {
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(25));
-        while !wanted(&engine.get_run(run).unwrap()) {
-            tick.tick().await;
-        }
-    })
-    .await;
+    yunta_testkit::parity::until(what, || wanted(&engine.get_run(run).unwrap())).await;
 }
 
 /// A run whose first step waits for an answer because its account is out of quota, and the bridge
@@ -2231,6 +2227,7 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
                 answers: BTreeMap::new(),
                 model: None,
                 expected_revision: None,
+                notes: Vec::new(),
                 delegated_actor: None,
             },
         )
@@ -2256,6 +2253,8 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
             &DecisionGetParams {
                 run_id: run_b.id.clone(),
                 decision_id: dec_b.clone(),
+                text: None,
+                notes: Vec::new(),
             },
         )
         .await

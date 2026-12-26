@@ -34,6 +34,7 @@ use yunta_domain::knowledge::{KnowledgeMode, KnowledgeSourceKind, KnowledgeSourc
 use yunta_domain::outline::{RouteStopMark, RunOutline};
 use yunta_domain::workflow::OutputType;
 use yunta_engine::engine::{Clock, Engine};
+use yunta_engine::notes::AnswerDraft;
 use yunta_engine::tools::session_handler::{
     CarriedNoteInfo, CommandEvalOutcome, SessionRunToolHandler, SessionToolRuntime,
     SessionToolState,
@@ -43,7 +44,7 @@ use yunta_forge::port::InMemoryForge;
 use yunta_protocol::methods::{
     DecisionNoteParams, DecisionResolveParams, RunRequest, RunResumeParams, SessionMessageParams,
 };
-use yunta_protocol::views::{ExpectedRevision, WorkflowPlace};
+use yunta_protocol::views::{ExpectedRevision, WorkflowPlace, WrittenAmount};
 use yunta_providers::port::{DefaultPolicyBroker, PermissionDecision, PolicyBroker};
 use yunta_store::blobs::LocalBlobStore;
 use yunta_store::traits::BlobStore;
@@ -1486,6 +1487,7 @@ nodes:
         option: OptionId::parse("rebind").unwrap(),
         text: None,
         answers: BTreeMap::new(),
+        notes: Vec::new(),
         model: None,
         delegated_actor: None,
         expected_revision: None,
@@ -1495,7 +1497,18 @@ nodes:
         .await
         .unwrap_err();
     assert_eq!(unchanged.rule.as_deref(), Some("rebind_unchanged"));
-    assert!(engine2.get_decision(&waiting.id, &decision).unwrap().open);
+    let view = engine2.get_decision(&waiting.id, &decision).unwrap();
+    assert!(view.open);
+    let listed: Vec<&str> = view
+        .menu
+        .iter()
+        .map(|entry| entry.option.as_str())
+        .collect();
+    assert_eq!(
+        listed,
+        ["retry", "stop"],
+        "nobody has anything to apply yet"
+    );
 
     // A workflow edited since the start is named among what a live run keeps.
     let wf_path = proj_for_drift.join(".yunta/workflows/handover.yaml");
@@ -1535,6 +1548,7 @@ nodes:
                 option: OptionId::parse("retry").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -1636,6 +1650,7 @@ nodes:
                 run_id: run_id.clone(),
                 session_id: Some(session_id),
                 message: Some("use constant-time comparison".to_string()),
+                idempotency_key: None,
                 delegated_actor: None,
             },
             true,
@@ -1836,6 +1851,7 @@ nodes:
                 option: OptionId::parse("ship").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -2478,6 +2494,7 @@ nodes:
             option: OptionId::parse("approve").unwrap(),
             text: None,
             answers: BTreeMap::new(),
+            notes: Vec::new(),
             model: None,
             delegated_actor: None,
             expected_revision: None,
@@ -2567,6 +2584,7 @@ nodes:
                         .unwrap(),
                         text: None,
                         answers: BTreeMap::new(),
+                        notes: Vec::new(),
                         model: None,
                         delegated_actor: None,
                         expected_revision: Some(waiting.revision),
@@ -2587,7 +2605,6 @@ nodes:
                             grant_tokens: None,
                             runner_override: None,
                             model: None,
-                            return_after_commit: false,
                             delegated_actor: None,
                         },
                         Actor::person("alice", Surface::Web),
@@ -2683,6 +2700,7 @@ nodes:
                 option: OptionId::parse("approve").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: Some(repairing.revision),
@@ -3174,6 +3192,7 @@ nodes:
                 run_id: run1.id.clone(),
                 session_id: None,
                 message: Some("Check this".into()),
+                idempotency_key: None,
                 delegated_actor: None,
             },
             false,
@@ -3191,6 +3210,7 @@ nodes:
                 option: OptionId::parse("stop").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -3289,6 +3309,7 @@ nodes:
                 option: OptionId::parse("full").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -3782,6 +3803,7 @@ nodes:
                 option: OptionId::parse("approve").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -3832,6 +3854,7 @@ nodes:
                     option: OptionId::parse("redo").unwrap(),
                     text: None,
                     answers: BTreeMap::new(),
+                    notes: Vec::new(),
                     model: None,
                     delegated_actor: None,
                     expected_revision: Some(at_ship.revision),
@@ -3872,6 +3895,7 @@ nodes:
                 option: OptionId::parse("approve").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -4612,6 +4636,7 @@ nodes:
                 option: OptionId::parse("deny").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -4640,6 +4665,7 @@ nodes:
                 option: OptionId::parse("approve").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -4914,6 +4940,7 @@ nodes:
                 option: OptionId::parse("quick").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -5436,6 +5463,7 @@ nodes:
                 option: OptionId::parse("deny").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -5468,6 +5496,7 @@ nodes:
                 option: OptionId::parse("approve").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -5973,6 +6002,7 @@ nodes:
                     option: OptionId::parse("stop").unwrap(),
                     text: None,
                     answers: BTreeMap::new(),
+                    notes: Vec::new(),
                     model: None,
                     delegated_actor: None,
                     expected_revision: None,
@@ -6006,7 +6036,6 @@ nodes:
                     runner_override: None,
                     model: None,
                     grant_tokens: None,
-                    return_after_commit: false,
                     delegated_actor: None,
                 },
                 Actor::person("alice", Surface::Cli),
@@ -6062,6 +6091,7 @@ nodes:
                     option: OptionId::parse("pr").unwrap(),
                     text: None,
                     answers: BTreeMap::new(),
+                    notes: Vec::new(),
                     model: None,
                     delegated_actor: None,
                     expected_revision: None,
@@ -6122,6 +6152,7 @@ nodes:
                     option: OptionId::parse("pr").unwrap(),
                     text: None,
                     answers: BTreeMap::new(),
+                    notes: Vec::new(),
                     model: None,
                     delegated_actor: None,
                     expected_revision: None,
@@ -7393,16 +7424,16 @@ nodes:
     let view = engine.get_decision(&run.id, &decision).unwrap();
     assert_eq!(
         view.question,
-        "sort stopped: 800 weighted tokens, over its cap of 500"
+        "sort stopped: 800 weighted tokens, over its limit of 500"
     );
-    let menu: Vec<(&str, Option<&str>)> = view
+    let menu: Vec<(&str, &str)> = view
         .menu
         .iter()
-        .map(|e| (e.option.as_str(), e.label.as_deref()))
+        .map(|e| (e.option.as_str(), e.label.as_str()))
         .collect();
     assert_eq!(
         menu,
-        [("grant", Some("grant this node 300 more")), ("stop", None)]
+        [("grant", "Grant 300 more tokens"), ("stop", "Stop run")]
     );
     let proposal = view.menu[0].grant.as_ref().unwrap();
     assert_eq!(
@@ -7432,6 +7463,7 @@ nodes:
         option: OptionId::parse("grant").unwrap(),
         text: text.map(str::to_string),
         answers: BTreeMap::new(),
+        notes: Vec::new(),
         model: None,
         delegated_actor: None,
         expected_revision: None,
@@ -7566,11 +7598,19 @@ async fn a_memory_grant_typed_as_a_size_applies_its_bytes_and_none_applies_the_p
     let view = engine.get_decision(&run.id, &first).unwrap();
     assert_eq!(
         view.question,
-        "draft stopped: 2049MiB of memory, over its cap of 2GiB"
+        "draft stopped: 2049MiB of memory, over its limit of 2GiB"
     );
     let entry = &view.menu[0];
-    assert_eq!(entry.label.as_deref(), Some("grant this node 512MiB more"));
+    assert_eq!(entry.label, "Grant 512MiB more");
     assert_eq!(entry.grant.as_ref().unwrap().amount, "512MiB");
+    let would = |text| what_an_amount_would_do(&engine, &run.id, &first, text);
+    assert_eq!(would("  "), None);
+    assert_eq!(
+        would(" 1GiB "),
+        Some(WrittenAmount::Grants {
+            label: "Grant 1GiB more".to_string()
+        })
+    );
 
     let grant = |decision: DecisionId, text: Option<&str>| DecisionResolveParams {
         run_id: run.id.clone(),
@@ -7578,6 +7618,7 @@ async fn a_memory_grant_typed_as_a_size_applies_its_bytes_and_none_applies_the_p
         option: OptionId::parse("grant").unwrap(),
         text: text.map(str::to_string),
         answers: BTreeMap::new(),
+        notes: Vec::new(),
         model: None,
         delegated_actor: None,
         expected_revision: None,
@@ -7590,6 +7631,12 @@ async fn a_memory_grant_typed_as_a_size_applies_its_bytes_and_none_applies_the_p
     assert_eq!(
         refused.fix,
         "`lots` is not a size; give a size such as 512MiB, or none to grant the proposed 512MiB"
+    );
+    assert_eq!(
+        would("lots"),
+        Some(WrittenAmount::Refused {
+            reason: refused.fix
+        })
     );
     assert_eq!(
         engine.get_run(&run.id).unwrap().revision,
@@ -7678,10 +7725,32 @@ fn answer(
         option: OptionId::parse(option).unwrap(),
         text: text.map(str::to_string),
         answers: BTreeMap::new(),
+        notes: Vec::new(),
         model: None,
         delegated_actor: None,
         expected_revision: None,
     }
+}
+
+/// What a cap decision says that `text` would do as the amount of its grant, before anybody
+/// answers. The option keeps the name of the grant it proposes.
+fn what_an_amount_would_do(
+    engine: &Engine,
+    run: &yunta_domain::id::RunId,
+    decision: &DecisionId,
+    text: &str,
+) -> Option<WrittenAmount> {
+    let draft = AnswerDraft {
+        text: Some(text.to_string()),
+        ..AnswerDraft::default()
+    };
+    let read = |draft: &AnswerDraft| {
+        let view = engine.get_decision_for_reader(run, decision, draft, false);
+        grant_entry(view.unwrap())
+    };
+    let entry = read(&draft);
+    assert_eq!(entry.label, read(&AnswerDraft::default()).label);
+    entry.grant.unwrap().written
 }
 
 /// The `grant` entry of a decision's menu.
@@ -7896,7 +7965,7 @@ async fn a_tokens_grant_proposes_only_what_the_organization_ceiling_leaves() {
         offer(&entry),
         (
             true,
-            Some("grant the run 20,000 more".to_string()),
+            "Grant the run 20,000 more tokens".to_string(),
             Some((CapKind::Tokens, "20000".to_string()))
         )
     );
@@ -7911,9 +7980,24 @@ async fn a_tokens_grant_proposes_only_what_the_organization_ceiling_leaves() {
         offer(&entry),
         (
             true,
-            Some("grant the run 10,000 more".to_string()),
+            "Grant the run 10,000 more tokens".to_string(),
             Some((CapKind::Tokens, "10000".to_string()))
         )
+    );
+    let would = |text| what_an_amount_would_do(&engine, &bounded, &decision, text);
+    assert_eq!(
+        would("2,500"),
+        Some(WrittenAmount::Grants {
+            label: "Grant the run 2,500 more tokens".to_string()
+        })
+    );
+    let over = answer(&bounded, &decision, "grant", Some("10,001"));
+    let refused = engine.resolve_decision(&over, actor.clone()).await;
+    assert_eq!(
+        would("10,001"),
+        Some(WrittenAmount::Refused {
+            reason: refused.unwrap_err().fix
+        })
     );
     let after = engine
         .resolve_decision(&answer(&bounded, &decision, "grant", None), actor.clone())
@@ -7981,7 +8065,7 @@ fn rebind_entry(
     remote: bool,
 ) -> (bool, Option<String>) {
     let view = engine
-        .get_decision_for_reader(run, decision, remote)
+        .get_decision_for_reader(run, decision, &AnswerDraft::default(), remote)
         .unwrap();
     let entry = view
         .menu
@@ -8982,6 +9066,7 @@ nodes:
                 option: OptionId::parse("stop").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -9599,6 +9684,7 @@ nodes:
                 option: OptionId::parse("grant").unwrap(),
                 text: Some("2000".into()),
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: Some(run2.revision),
@@ -9661,6 +9747,7 @@ nodes:
                     run_id,
                     session_id: Some(session_id),
                     message: Some("Preserve the second instruction".into()),
+                    idempotency_key: None,
                     delegated_actor: None,
                 },
                 false,
@@ -9690,6 +9777,7 @@ nodes:
                 option: OptionId::parse("grant").unwrap(),
                 text: Some("2000".into()),
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: Some(pending.revision),
@@ -10074,6 +10162,7 @@ nodes:
                     option: yunta_domain::id::OptionId::parse("stop").unwrap(),
                     text: None,
                     answers: BTreeMap::new(),
+                    notes: Vec::new(),
                     model: None,
                     delegated_actor: None,
                     expected_revision: None,
@@ -10092,7 +10181,6 @@ nodes:
                     runner_override: runner.map(|name| RunnerName::parse(name).unwrap()),
                     model: None,
                     grant_tokens: None,
-                    return_after_commit: false,
                     delegated_actor: None,
                 },
                 Actor::person("alice", Surface::Cli),
@@ -10375,6 +10463,7 @@ nodes:
             option: yunta_domain::id::OptionId::parse("retry").unwrap(),
             text: None,
             answers: BTreeMap::new(),
+            notes: Vec::new(),
             model: Some(ModelPick {
                 model: model.to_owned(),
                 ..ModelPick::default()
@@ -10634,7 +10723,7 @@ nodes:
         let decision = engine.get_decision(&run.id, id).unwrap();
         assert_eq!(
             decision.question,
-            "review stopped: 100 weighted tokens, over its cap of 90"
+            "review stopped: 100 weighted tokens, over its limit of 90"
         );
         let grant = decision
             .menu
@@ -10720,6 +10809,7 @@ nodes:
             option: yunta_domain::id::OptionId::parse("grant").unwrap(),
             expected_revision: Some(run.revision),
             text: Some("105222".into()),
+            notes: Vec::new(),
             delegated_actor: None,
             answers: BTreeMap::new(),
             model: None,
@@ -10763,6 +10853,7 @@ nodes:
             option: yunta_domain::id::OptionId::parse("grant").unwrap(),
             expected_revision: Some(run.revision),
             text: Some("fifty".into()),
+            notes: Vec::new(),
             delegated_actor: None,
             answers: BTreeMap::new(),
             model: None,

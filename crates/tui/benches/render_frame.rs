@@ -1,8 +1,8 @@
-//! Deterministic 200-row frame-render + diff latency benchmark for `yunta-tui`.
+//! How long a frame takes with a lot on it: composed whole and compared with the one before.
 //!
-//! Verifies that full native Ratatui frame composition and buffer diffing across
-//! a 200-row workload stay comfortably under the `5 ms` (`5_000 us`) p95 budget
-//! at `120x35`, `80x24`, and `60x24`.
+//! Two loads, each at `120x35`, `80x24` and `60x24`: a list of [`LISTED_RUNS`] runs, and the
+//! window of one run that went on for days, while its agent talks and somebody scrolls it. Each
+//! stays under [`P95_BUDGET_US`] in a release build.
 
 use std::time::Instant;
 
@@ -11,82 +11,236 @@ use ratatui::Terminal;
 use surco_tty::{KeyCode, KeyEvent};
 use yunta_domain::id::RunId;
 use yunta_tui::views::render_frame;
-use yunta_tui::{seeded_app, ScreenId, TuiTheme};
+use yunta_tui::{seeded_app, ScreenId, TuiApp, TuiTheme};
 
-/// Number of runs populated in the workload list (`200` rows).
-const BENCH_ROW_COUNT: u64 = 200;
+type Outcome = Result<(), Box<dyn std::error::Error>>;
 
-/// Number of warmup frames rendered before recording timings.
+/// The runs of the list: more than a person starts in a week.
+const LISTED_RUNS: u64 = 200;
+
+/// Frames painted before anything is timed, so that what is painted once is not counted.
 const WARMUP_FRAMES: usize = 10;
 
-/// Number of measured frames per terminal viewport.
+/// Frames timed at each size: enough for the slowest twentieth to be more than an accident.
 const MEASURED_FRAMES: usize = 200;
 
-/// Maximum permitted p95 frame time in microseconds (`5 ms = 5_000 us`) in release builds.
+/// The longest the slowest twentieth of the frames may take, in microseconds. A key held down
+/// repeats every 30 ms, and a frame leaves most of that to the terminal.
 const P95_BUDGET_US: u128 = 5_000;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut app = seeded_app();
-    app.show_all_runs = true;
-    let template = app
-        .runs
-        .first()
-        .cloned()
-        .ok_or("seeded_app must provide at least one template run")?;
-    app.runs.clear();
-    for idx in 1..=BENCH_ROW_COUNT {
-        let mut run = template.clone();
-        run.id = RunId::from_parts(1_700_000_000_000 + idx, u128::from(idx));
-        run.workflow = format!("workflow-{idx:03}");
-        run.request = Some(format!(
-            "Benchmark task #{idx}: verify framing and wide glyph 確認"
-        ));
-        app.runs.push(run);
-    }
+const SIZES: [(u16, u16); 3] = [(120, 35), (80, 24), (60, 24)];
+
+fn main() -> Outcome {
+    measure("a list of runs", &listed_runs()?, |app, frame| {
+        let key = if frame % 2 == 0 { 'j' } else { 'k' };
+        app.handle_key(KeyEvent::plain(KeyCode::Char(key)), false);
+    })?;
+    #[cfg(unix)]
+    long_run::measured()?;
+    Ok(())
+}
+
+/// Times `app` at every size, with `goes_on` before each frame.
+fn measure(what: &str, app: &TuiApp, mut goes_on: impl FnMut(&mut TuiApp, usize)) -> Outcome {
     let theme = TuiTheme::plain_unicode();
-    let enforce_budget = !cfg!(debug_assertions);
-
-    for (cols, rows) in [(120_u16, 35_u16), (80_u16, 24_u16), (60_u16, 24_u16)] {
-        app.screen = ScreenId::Runs;
-        let backend = TestBackend::new(cols, rows);
-        let mut terminal = Terminal::new(backend)?;
-
-        for _ in 0..WARMUP_FRAMES {
-            app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
-            terminal.draw(|f| render_frame(f, &mut app, &theme))?;
-        }
-
+    for (cols, rows) in SIZES {
+        let mut app = app.clone();
+        app.on_resize(cols, rows);
+        let mut terminal = Terminal::new(TestBackend::new(cols, rows))?;
         let mut samples_us = Vec::with_capacity(MEASURED_FRAMES);
-        for i in 0..MEASURED_FRAMES {
-            if i % 2 == 0 {
-                app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
-            } else {
-                app.handle_key(KeyEvent::plain(KeyCode::Char('k')), false);
-            }
+        for frame in 0..WARMUP_FRAMES + MEASURED_FRAMES {
+            goes_on(&mut app, frame);
             let start = Instant::now();
             terminal.draw(|f| render_frame(f, &mut app, &theme))?;
-            samples_us.push(start.elapsed().as_micros());
+            if frame >= WARMUP_FRAMES {
+                samples_us.push(start.elapsed().as_micros());
+            }
         }
-
         samples_us.sort_unstable();
-        let p50 = samples_us
-            .get(samples_us.len() / 2)
-            .copied()
-            .unwrap_or_default();
-        let p95 = samples_us
-            .get((samples_us.len() * 95) / 100)
-            .copied()
-            .unwrap_or_default();
+        let part = |hundredths: usize| {
+            let at = samples_us.len() * hundredths / 100;
+            samples_us.get(at).copied().unwrap_or_default()
+        };
+        let (p50, p95) = (part(50), part(95));
         let max = samples_us.last().copied().unwrap_or_default();
         println!(
-            "render_frame {cols}x{rows} ({BENCH_ROW_COUNT} rows, {MEASURED_FRAMES} frames): p50={p50}us p95={p95}us max={max}us"
+            "{what} {cols}x{rows}, {MEASURED_FRAMES} frames: p50={p50}us p95={p95}us max={max}us"
         );
-        if enforce_budget && p95 >= P95_BUDGET_US {
-            return Err(format!(
-                "p95 frame time {p95}us exceeded budget {P95_BUDGET_US}us at {cols}x{rows}"
-            )
-            .into());
+        if !cfg!(debug_assertions) && p95 >= P95_BUDGET_US {
+            return Err(
+                format!("{what} {cols}x{rows}: p95 {p95}us, over {P95_BUDGET_US}us").into(),
+            );
         }
     }
     Ok(())
+}
+
+fn listed_runs() -> Result<TuiApp, Box<dyn std::error::Error>> {
+    let mut app = seeded_app();
+    app.show_all_runs = true;
+    app.screen = ScreenId::Runs;
+    let first = app
+        .runs
+        .first()
+        .cloned()
+        .ok_or("the seeded app has no run")?;
+    app.runs = (1..=LISTED_RUNS)
+        .map(|at| {
+            let mut run = first.clone();
+            run.id = RunId::from_parts(1_700_000_000_000 + at, u128::from(at));
+            run.workflow = format!("workflow-{at:03}");
+            run.request = Some(format!("Task #{at}: verify framing and wide glyph 確認"));
+            run
+        })
+        .collect();
+    Ok(app)
+}
+
+#[cfg(unix)]
+mod long_run {
+    use serde_json::json;
+    use surco_tty::{KeyCode, KeyEvent};
+    use yunta_domain::id::SessionId;
+    use yunta_protocol::methods::Role;
+    use yunta_protocol::thread::{StepState, ThreadEntry, ThreadEntryBody};
+    use yunta_protocol::views::{Page, VoiceMessage};
+    use yunta_render::run_window::Call;
+    use yunta_testkit::run_thread::RecordedRun;
+    use yunta_tui::{Effect, InitialView, News, RunCall, TuiApp};
+
+    use super::{measure, Outcome};
+
+    /// The entries of its thread.
+    const ENTRIES: usize = 300;
+
+    /// What the agent at work said and did: a turn of some hours.
+    const SAID: u64 = 2_000;
+
+    /// The files it changed.
+    const FILES: usize = 200;
+
+    pub(super) fn measured() -> Outcome {
+        let long = Long::new()?;
+        let app = long.open();
+        // A key that scrolls, and between two of them something the agent said.
+        measure("a run of 300 entries, scrolled", &app, |app, frame| {
+            let key = if frame % 40 < 20 {
+                KeyCode::PageUp
+            } else {
+                KeyCode::PageDown
+            };
+            app.handle_key(KeyEvent::plain(key), false);
+        })?;
+        let mut said = SAID;
+        measure(
+            "a run of 300 entries, as its agent talks",
+            &app,
+            |app, _| {
+                said += 1;
+                app.apply_news(News::VoiceReceived(long.message(said)));
+            },
+        )
+    }
+
+    struct Long {
+        run: RecordedRun,
+        works: SessionId,
+        first: VoiceMessage,
+    }
+
+    impl Long {
+        fn new() -> Result<Self, String> {
+            let mut run = RecordedRun::in_state("building")?;
+            let ship = RecordedRun::in_state("ship")?;
+            let is_working = |entry: &&ThreadEntry| matches!(&entry.body, ThreadEntryBody::Step { state, .. } if *state == StepState::Working);
+            let entries = &run.thread.entries;
+            let working = entries
+                .iter()
+                .find(is_working)
+                .cloned()
+                .ok_or("nobody works")?;
+            let ended: Vec<ThreadEntry> = (entries.iter())
+                .filter(|entry| !is_working(entry))
+                .chain(&ship.thread.entries)
+                .cloned()
+                .collect();
+            run.thread.entries = (0..ENTRIES - 1)
+                .zip(ended.iter().cycle())
+                .map(|(at, entry)| {
+                    let mut entry = entry.clone();
+                    entry.id = format!("{}:{at}", entry.id);
+                    if let ThreadEntryBody::Changes { files, .. } = &mut entry.body {
+                        let first = files.first().cloned();
+                        files.extend(first.into_iter().cycle().take(FILES).enumerate().map(
+                            |(at, mut file)| {
+                                file.path = format!("src/module_{at}/file.rs");
+                                file
+                            },
+                        ));
+                    }
+                    entry
+                })
+                .chain([working.clone()])
+                .collect();
+            let ThreadEntryBody::Step { sessions, .. } = &working.body else {
+                return Err("a step is not a step".to_string());
+            };
+            let works = sessions
+                .first()
+                .cloned()
+                .ok_or("nobody works in the step")?;
+            let said = run.voice.get(&works).and_then(|said| said.first());
+            let first = said.cloned().ok_or("the agent said nothing")?;
+            Ok(Self { run, works, first })
+        }
+
+        /// What it says in its turn `seq`, which nothing joins to the turn before.
+        fn message(&self, seq: u64) -> VoiceMessage {
+            VoiceMessage {
+                seq,
+                first_seq: seq,
+                turn: u32::try_from(seq).ok(),
+                text: format!(
+                    "Turn {seq}. `Attempt::factor` shifts by the number of the attempt, which is \
+                     why the wait stops being a number at 64."
+                ),
+                ..self.first.clone()
+            }
+        }
+
+        fn open(&self) -> TuiApp {
+            let mut app = TuiApp::with_initial_view(InitialView::Run(self.run.run.id.clone()));
+            app.connected_role = Some(Role::Approver);
+            app.connection.connected = true;
+            let mut asked = app.bootstrap();
+            while let Some(effect) = asked.pop() {
+                let Effect::Run { run_id, call } = effect else {
+                    continue;
+                };
+                if let Some(answer) = self.answer(&call) {
+                    asked.extend(app.apply_news(News::RunAnswered {
+                        run_id,
+                        call,
+                        answer: Ok(answer),
+                    }));
+                }
+            }
+            app
+        }
+
+        fn answer(&self, call: &RunCall) -> Option<serde_json::Value> {
+            let RunCall::Window(call) = call else {
+                return None;
+            };
+            match &**call {
+                Call::ReadRun(_) => Some(json!(self.run.run)),
+                Call::ReadThread(_) => Some(json!(self.run.thread)),
+                Call::ReadVoice(asked) if asked.session_id == self.works => Some(json!(Page {
+                    items: (1..=SAID).map(|seq| self.message(seq)).collect::<Vec<_>>(),
+                    next_cursor: None,
+                })),
+                _ => None,
+            }
+        }
+    }
 }

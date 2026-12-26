@@ -181,6 +181,7 @@ jobs:
         cargo test -p yunta-store --test postgres_s3_contract --locked
         cargo test -p yunta-server --test factory_services_contract --locked
         cargo test -p yunta-server --test factory_platform_contract postgres_event_append_p95_under_15ms --locked
+        cargo test -p yunta-engine --test side_chat postgres_ --locked
         '
   test-macos:
     runs-on: macos-latest

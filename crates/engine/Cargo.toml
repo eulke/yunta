@@ -57,6 +57,8 @@ nix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 rcgen.workspace = true
+# `test-util`: a test moves the clock that says when words are due, instead of waiting for it.
+tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls.workspace = true
 yunta-testkit.workspace = true
 

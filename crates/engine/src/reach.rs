@@ -331,7 +331,7 @@ pub(crate) fn seats(
 
 /// The session of a step nobody names a runner for: on the first one `config` defines, or on the
 /// default CLI.
-fn default_seat(config: &RunConfig) -> Option<Seat> {
+pub(crate) fn default_seat(config: &RunConfig) -> Option<Seat> {
     let first = config.runners.keys().next().cloned();
     let default_cli = || RunnerName::parse(KnownCli::DEFAULT.profile().id).ok();
     first.or_else(default_cli).map(Seat::alone)

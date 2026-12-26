@@ -203,6 +203,119 @@ fn extract_b_path_from_git_header(rest: &str) -> Option<String> {
     rest.split_whitespace().nth(1).and_then(clean_diff_path)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDiff {
+    pub path: String,
+    /// The path it had before, for a file that moved.
+    pub previous_path: Option<String>,
+    pub added: usize,
+    pub removed: usize,
+    /// In the order of the diff. Empty for a binary file, and for one that only moved.
+    pub lines: Vec<DiffLine>,
+    /// How many more lines the diff has than `lines` holds.
+    pub cut: usize,
+}
+
+impl FileDiff {
+    /// Whether it has the line `number` of the file as the change leaves it or, with `removed`,
+    /// a line it takes out that had that number.
+    #[must_use]
+    pub fn shows(&self, number: usize, removed: bool) -> bool {
+        self.lines.iter().any(|line| match line {
+            DiffLine::Context { new, .. } | DiffLine::Added { new, .. } => {
+                !removed && *new == number
+            }
+            DiffLine::Removed { old, .. } => removed && *old == number,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffLine {
+    Context {
+        old: usize,
+        new: usize,
+        text: String,
+    },
+    Added {
+        new: usize,
+        text: String,
+    },
+    Removed {
+        old: usize,
+        text: String,
+    },
+}
+
+impl DiffLine {
+    /// `None` for what is not a line of the file, as the note that it does not end in a newline.
+    fn of(line: &unidiff::Line) -> Option<Self> {
+        let text = || line.value.clone();
+        match (line.source_line_no, line.target_line_no) {
+            (Some(old), Some(new)) => Some(Self::Context {
+                old,
+                new,
+                text: text(),
+            }),
+            (None, Some(new)) => Some(Self::Added { new, text: text() }),
+            (Some(old), None) => Some(Self::Removed { old, text: text() }),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Reads a git diff file by file, in its order, with at most `most_lines` lines of each file.
+/// The counts are of the whole file whatever is cut.
+pub fn parse_unified_diff(unified: &str, most_lines: usize) -> Vec<FileDiff> {
+    let mut files = Vec::new();
+    for section in split_git_diff_sections(unified) {
+        let previous_path = section
+            .lines()
+            .take_while(|line| !line.starts_with("@@ "))
+            .find_map(|line| line.strip_prefix("rename from "))
+            .and_then(unquote_diff_path);
+        let patched = parse_section_patchset(&section)
+            .into_iter()
+            .flat_map(|patch| patch.files().to_vec())
+            .filter_map(|file| {
+                let path = clean_diff_path(&file.target_file)
+                    .or_else(|| clean_diff_path(&file.source_file))?;
+                let mut diff = FileDiff {
+                    path,
+                    previous_path: previous_path.clone(),
+                    added: file.added(),
+                    removed: file.removed(),
+                    lines: Vec::new(),
+                    cut: 0,
+                };
+                let lines = file.hunks().iter().flat_map(unidiff::Hunk::lines);
+                for line in lines.filter_map(DiffLine::of) {
+                    if diff.lines.len() < most_lines {
+                        diff.lines.push(line);
+                    } else {
+                        diff.cut += 1;
+                    }
+                }
+                Some(diff)
+            });
+        let before = files.len();
+        files.extend(patched);
+        if files.len() == before {
+            files.extend(
+                extract_hunkless_section_path(&section).map(|path| FileDiff {
+                    path,
+                    previous_path,
+                    added: 0,
+                    removed: 0,
+                    lines: Vec::new(),
+                    cut: 0,
+                }),
+            );
+        }
+    }
+    files
+}
+
 /// Splits a unified git diff into per-file `(path, file_diff)` entries, preserving
 /// filenames with spaces, quotes, and UTF-8 characters.
 pub fn parse_unified_diff_files(unified: &str) -> Vec<(String, String)> {
@@ -268,6 +381,89 @@ pub fn parse_unified_diff_lines(unified: &str) -> BTreeMap<String, Vec<(usize, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Written the way git writes them: a file that is gone, one that moved with an edit, one
+    /// that only moved, a binary one, and an SQL comment taken out, which reads as a header.
+    #[test]
+    fn each_file_of_a_diff_keeps_both_sides() {
+        let diff = concat!(
+            "diff --git a/gone.rs b/gone.rs\n",
+            "deleted file mode 100644\n",
+            "index 1111111..0000000\n",
+            "--- a/gone.rs\n",
+            "+++ /dev/null\n",
+            "@@ -1,2 +0,0 @@\n",
+            "-one\n",
+            "-two\n",
+            "diff --git a/old name.sql b/new name.sql\n",
+            "similarity index 80%\n",
+            "rename from old name.sql\n",
+            "rename to new name.sql\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/old name.sql\n",
+            "+++ b/new name.sql\n",
+            "@@ -4,3 +4,3 @@ create\n",
+            " select\n",
+            "--- all of it\n",
+            "+-- half of it\n",
+            " from\n",
+            "\\ No newline at end of file\n",
+            "diff --git a/a.txt b/b.txt\n",
+            "similarity index 100%\n",
+            "rename from a.txt\n",
+            "rename to b.txt\n",
+            "diff --git a/logo.png b/logo.png\n",
+            "index 1111111..2222222 100644\n",
+            "Binary files a/logo.png and b/logo.png differ\n",
+        );
+        let file = |path: &str, previous: Option<&str>, added, removed, lines, cut| FileDiff {
+            path: path.into(),
+            previous_path: previous.map(Into::into),
+            added,
+            removed,
+            lines,
+            cut,
+        };
+        let context = |old, new, text: &str| DiffLine::Context {
+            old,
+            new,
+            text: text.into(),
+        };
+        let removed = |old, text: &str| DiffLine::Removed {
+            old,
+            text: text.into(),
+        };
+        assert_eq!(
+            parse_unified_diff(diff, 3),
+            [
+                file(
+                    "gone.rs",
+                    None,
+                    0,
+                    2,
+                    vec![removed(1, "one"), removed(2, "two")],
+                    0
+                ),
+                file(
+                    "new name.sql",
+                    Some("old name.sql"),
+                    1,
+                    1,
+                    vec![
+                        context(4, 4, "select"),
+                        removed(5, "-- all of it"),
+                        DiffLine::Added {
+                            new: 5,
+                            text: "-- half of it".into(),
+                        },
+                    ],
+                    1,
+                ),
+                file("b.txt", Some("a.txt"), 0, 0, vec![], 0),
+                file("logo.png", None, 0, 0, vec![], 0),
+            ]
+        );
+    }
 
     #[test]
     fn parses_paths_with_spaces_quotes_and_c_quoted_utf8() {

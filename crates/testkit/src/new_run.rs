@@ -529,6 +529,7 @@ impl NewRunScript {
             target: None,
             workflow: run.workflow.clone(),
             base_sha: Some(BASE_SHA.to_string()),
+            follows: None,
             warnings: verdict.warnings,
             issues: verdict.issues,
             project_initialized: true,

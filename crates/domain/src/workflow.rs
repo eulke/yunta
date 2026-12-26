@@ -372,7 +372,8 @@ pub struct AgentNode {
 impl AgentNode {
     /// Distinct names are stable roles. Repeated profiles require positional
     /// seats so both sessions have independent evidence after replay.
-    fn review_seats(&self) -> Vec<Seat> {
+    #[must_use]
+    pub fn review_seats(&self) -> Vec<Seat> {
         let names: std::collections::BTreeSet<_> = self.runners.iter().collect();
         let repeats = names.len() < self.runners.len();
         let role = |(at, runner): (usize, &RunnerName)| {

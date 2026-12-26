@@ -77,6 +77,15 @@ impl ProviderDeclaration {
         self.builtin.map_or(&[], |cli| cli.profile().personal)
     }
 
+    /// Whether `entry` is where the person's login is, and not what else the CLI keeps.
+    #[must_use]
+    pub fn is_login(&self, entry: &str) -> bool {
+        KEYCHAIN_PATHS.contains(&entry)
+            || self
+                .builtin
+                .is_some_and(|cli| cli.profile().login_paths.contains(&entry))
+    }
+
     /// Returns the `$HOME`-relative directory paths from [`Self::state`] that should exist
     /// on the host before launching Linux `bwrap` so writable bind mounts do not vanish into
     /// ephemeral `--tmpfs $HOME`. Maps file state entries (such as `.claude/.credentials.json`)

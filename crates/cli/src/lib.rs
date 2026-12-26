@@ -428,6 +428,13 @@ impl yunta_tui::TuiTransport for HttpRpcTransport {
         Some(self.transport_events_tx.subscribe())
     }
 
+    fn reconnect(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            // best-effort: the open stream goes on trying by itself, and a closed one opens again.
+            let _ = self.get_or_connect_wss().await;
+        })
+    }
+
     fn connected_role(&self) -> Option<Role> {
         self.connected_role()
     }
@@ -455,6 +462,8 @@ pub struct SocketRpcTransport {
     auto_spawn_idle_exit: String,
     project_root: Option<PathBuf>,
     client: tokio::sync::Mutex<Option<yunta_client::socket::UnixSocketClient>>,
+    /// Connections for calls that wait, free between two of them.
+    waiting: Mutex<Vec<yunta_client::socket::UnixSocketClient>>,
     role: Arc<Mutex<Option<Role>>>,
     subscribed_topics: Mutex<BTreeSet<String>>,
     notifications_tx: broadcast::Sender<RpcNotification>,
@@ -483,6 +492,7 @@ impl SocketRpcTransport {
             auto_spawn_idle_exit: default_auto_spawn_idle_exit(),
             project_root: None,
             client: tokio::sync::Mutex::new(None),
+            waiting: Mutex::new(Vec::new()),
             role: Arc::new(Mutex::new(None)),
             subscribed_topics: Mutex::new(BTreeSet::new()),
             notifications_tx,
@@ -568,6 +578,14 @@ impl SocketRpcTransport {
         &self,
         force_reconnect: bool,
     ) -> Result<yunta_client::socket::UnixSocketClient, ProtocolError> {
+        self.connect(force_reconnect, self.auto_start).await
+    }
+
+    async fn connect(
+        &self,
+        force_reconnect: bool,
+        auto_start: bool,
+    ) -> Result<yunta_client::socket::UnixSocketClient, ProtocolError> {
         let mut guard = self.client.lock().await;
         let was_connected = guard.is_some();
         if !force_reconnect {
@@ -586,7 +604,7 @@ impl SocketRpcTransport {
             client_name: "yunta".to_string(),
             client_version: env!("CARGO_PKG_VERSION").to_string(),
             surface: self.surface,
-            auto_start: self.auto_start,
+            auto_start,
             auto_spawn_idle_exit: self.auto_spawn_idle_exit.clone(),
             daemon_exe,
             expected_build_id: Some(self.client_build_id.clone()),
@@ -717,7 +735,35 @@ impl SocketRpcTransport {
         Ok(fresh)
     }
 
+    /// Calls on a connection nothing else uses. A caller that gives up closes it, and the daemon
+    /// is left with nobody to answer.
+    async fn call_apart(&self, method: Method, params: Value) -> Result<Value, ProtocolError> {
+        let free = self.waiting.lock().ok().and_then(|mut free| free.pop());
+        let apart = match free.filter(|client| !client.is_closed()) {
+            Some(client) => client,
+            None => {
+                self.get_or_connect(false).await?;
+                yunta_client::socket::UnixSocketClient::connect_with_project_root(
+                    &self.socket_path,
+                    "yunta",
+                    env!("CARGO_PKG_VERSION"),
+                    self.surface,
+                    self.project_root.as_deref(),
+                )
+                .await?
+            }
+        };
+        let answered = apart.call_raw(method.name(), params).await;
+        if let Ok(mut free) = self.waiting.lock() {
+            free.push(apart);
+        }
+        answered
+    }
+
     async fn call_inner(&self, method: Method, params: Value) -> Result<Value, ProtocolError> {
+        if yunta_client::socket::holds_its_connection(method, &params) {
+            return self.call_apart(method, params).await;
+        }
         let client = self.get_or_connect(false).await?;
         match client.call_raw(method.name(), params.clone()).await {
             Ok(val) => Ok(val),
@@ -875,6 +921,13 @@ impl yunta_tui::TuiTransport for SocketRpcTransport {
 
     fn transport_events(&self) -> Option<broadcast::Receiver<yunta_tui::TransportEvent>> {
         Some(self.transport_events_tx.subscribe())
+    }
+
+    fn reconnect(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            // best-effort: a daemon that is not there is looked for again.
+            let _ = self.connect(false, false).await;
+        })
     }
 
     fn connected_role(&self) -> Option<Role> {

@@ -3,9 +3,9 @@
 //!
 //! `yunta_domain::relay` joins the sessions of a run into conversations and says who answers in
 //! each. Here [`Thread`] puts what was said in order, with a [`Relay`] wherever another model
-//! comes in, and [`step_agents`] gives the figure of each seat of a step. [`Shown::all`] adds how
-//! far the line along a stretch goes beside each thing, and [`Beside`] says all of it for a screen
-//! that has the entries of a whole run as they came.
+//! comes in, and [`step_agents`] gives the figure of whoever works in a step. A screen shows a
+//! conversation in rows, one for each visit of its step: [`Shown::in_a_row`] gives what one of them
+//! has, with how far the line along a stretch goes beside each thing.
 //!
 //! No screen looks for the author of an answer by its number: two sessions of one conversation
 //! repeat a `seq`, so a [`Said`] names its entry by its place in what the screen gave.
@@ -17,9 +17,9 @@ use std::collections::BTreeMap;
 
 use yunta_domain::config::{provider_name, KnownCli};
 use yunta_domain::id::{ProviderId, SessionId};
-use yunta_domain::relay::{conversations, label_of, label_of_session, Conversation, Figure, Turn};
+use yunta_domain::relay::{conversations, label_of_session, Conversation, Figure, Turn};
 use yunta_domain::session_model::{RelayCause, StandInView, TookOverView};
-use yunta_protocol::views::{NodeRouteView, SessionView, VoiceMessage};
+use yunta_protocol::views::{NodeRouteView, SeatView, SessionView, VoiceMessage};
 
 /// Something of a session that a screen shows, as the screen has it.
 #[derive(Debug, Clone, Copy)]
@@ -117,6 +117,9 @@ impl Said {
     }
 }
 
+/// What opens the list of [`Relay::list_of`].
+pub const CHOOSE_WHO_TAKES_OVER: &str = "Choose who takes over";
+
 /// How far the line along a stretch goes beside one thing of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Along {
@@ -137,9 +140,32 @@ pub enum Shown {
 }
 
 impl Shown {
-    /// `lines`, which a screen shows one after the other. `goes_on` is the one of their thread.
+    /// What a row shows of `conversation`, where the row has the sessions that `has` says and
+    /// `entries` is what they said. Where the first of it is of a stretch that began in an earlier
+    /// row, the relay of that stretch comes first.
     #[must_use]
-    pub fn all(lines: Vec<ThreadLine>, goes_on: bool) -> Vec<Self> {
+    pub fn in_a_row(
+        conversation: &Conversation<'_, SessionView>,
+        entries: &[Entry<'_>],
+        has: impl Fn(&SessionId) -> bool,
+    ) -> Vec<Self> {
+        let Thread { lines, goes_on } = Thread::of(conversation, entries);
+        let first = lines.iter().find_map(|line| match line {
+            ThreadLine::Relay(_) => None,
+            ThreadLine::Said(said) => Some(said.relay),
+        });
+        let began = first.flatten();
+        let lines = lines.into_iter().enumerate();
+        let lines = lines.filter(|(place, line)| match line {
+            ThreadLine::Relay(relay) => has(&relay.session) || Some(*place) == began,
+            ThreadLine::Said(_) => true,
+        });
+        let lines = lines.map(|(_, line)| line).collect();
+        Self::all(lines, goes_on && has(&conversation.last().id))
+    }
+
+    /// `lines`, one after the other. `goes_on` says whether the stretch of the last one does.
+    fn all(lines: Vec<ThreadLine>, goes_on: bool) -> Vec<Self> {
         let is_along = |line: &ThreadLine| match line {
             ThreadLine::Relay(_) => true,
             ThreadLine::Said(said) => said.along(),
@@ -277,85 +303,6 @@ impl Thread {
             goes_on: conversation.last().active && !now.is_pick(),
         }
     }
-
-    /// The last `count` entries that a screen `shows`, with the relays among them. Where the first
-    /// of them is of a stretch that began before, the relay of that stretch comes first.
-    #[must_use]
-    pub fn last(self, count: usize, shows: impl Fn(&Said) -> bool) -> Vec<ThreadLine> {
-        let shown = self.lines.iter().enumerate().rev();
-        let mut shown = shown.filter_map(|(place, line)| match line {
-            ThreadLine::Said(said) if shows(said) => Some((place, said.relay)),
-            ThreadLine::Said(_) | ThreadLine::Relay(_) => None,
-        });
-        // With fewer than `count`, everything since the beginning is among them.
-        let (from, relay) = shown.nth(count.saturating_sub(1)).unwrap_or((0, None));
-        let lines = self.lines.into_iter().enumerate();
-        let last = lines.filter(|(place, line)| match line {
-            ThreadLine::Relay(_) => *place >= from || Some(*place) == relay,
-            ThreadLine::Said(said) => *place >= from && shows(said),
-        });
-        last.map(|(_, line)| line).collect()
-    }
-}
-
-/// What goes beside the entries of a whole run, on a screen that has them as they came and not by
-/// conversation.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Beside {
-    entries: BTreeMap<usize, BesideEntry>,
-    /// Where another model came in and has said nothing yet.
-    pub at_the_end: Vec<(Relay, Along)>,
-}
-
-/// What goes beside one entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BesideEntry {
-    /// The relays that go before it, with how far the line goes under each.
-    pub relays: Vec<(Relay, Along)>,
-    /// The role and the visit that its conversation is of.
-    pub role: String,
-    pub visit: String,
-    /// Who wrote it, when it is an answer.
-    pub author: Option<Author>,
-    pub along: Option<Along>,
-}
-
-impl Beside {
-    #[must_use]
-    pub fn of(sessions: &[SessionView], entries: &[Entry<'_>]) -> Self {
-        let mut beside = Self::default();
-        for conversation in conversations(sessions) {
-            let (role, visit) = (role_of(&conversation), visit_of(&conversation));
-            let Thread { lines, goes_on } = Thread::of(&conversation, entries);
-            let mut waiting = Vec::new();
-            for line in Shown::all(lines, goes_on) {
-                match line {
-                    Shown::Relay(relay, along) => waiting.push((relay, along)),
-                    Shown::Said(said, along) => {
-                        let entry = BesideEntry {
-                            relays: std::mem::take(&mut waiting),
-                            role: role.to_owned(),
-                            visit: visit.clone(),
-                            author: said.author,
-                            along,
-                        };
-                        beside.entries.insert(said.at, entry);
-                    }
-                }
-            }
-            // One that ended says nothing more, and its answers can be gone from the screen.
-            if conversation.last().active {
-                beside.at_the_end.extend(waiting);
-            }
-        }
-        beside
-    }
-
-    /// What goes beside the entry `at`. `None` for one of no session that the run has.
-    #[must_use]
-    pub fn entry(&self, at: usize) -> Option<&BesideEntry> {
-        self.entries.get(&at)
-    }
 }
 
 fn steps_of<'a>(
@@ -486,13 +433,11 @@ fn leads<'a>(
 
 /// The CLI of `session`, which `runner` leads, went on with `stand_in`.
 fn swap(session: &SessionView, runner: &str, stand_in: &StandInView, is_back: bool) -> Relay {
-    let from = (stand_in.from.as_str(), session.cli);
-    let to = (stand_in.model_name.as_str(), session.cli);
     let is_flagged = stand_in.because == Some(RelayCause::Flagged);
     Relay {
         session: session.id.clone(),
         nth: 0,
-        figure: Figure::relay(from, to, label_of(stand_in.because)),
+        figure: Figure::of_stand_in(stand_in, session.cli),
         sentence: stand_in.sentence(&cli_name(session), is_back),
         list_of: (is_flagged && session.distinct.is_none()).then(|| runner.to_owned()),
     }
@@ -576,53 +521,59 @@ pub fn conversation_of<'a>(
     all.find(|conversation| conversation.has(id))
 }
 
-/// Who has one seat of a step.
+/// Who works in a step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepAgent {
-    /// Which reviewer it is. Absent when the step has one session.
+    /// Which reviewer it is, or which task it is at. Absent where the whole step reads the same.
     pub role: Option<String>,
     pub figure: Figure,
 }
 
-/// Who runs the step `node` of a run with `sessions`: for each seat its last conversation, when that
-/// one is of this visit, else what the seat starts with. A run whose steps say no seats has its
-/// conversations alone.
+/// Who runs the step `node` of a run with `sessions`: the conversations that are of this visit, or
+/// what a seat starts with until one is. Reviewers are told apart always, and tasks once they do
+/// not read the same.
 ///
 /// A conversation can begin on an earlier visit: the answer to a question and a restart of the
 /// daemon each open a visit of their own.
 #[must_use]
 pub fn step_agents(sessions: &[SessionView], node: &NodeRouteView) -> Vec<StepAgent> {
-    let conversations = conversations(sessions);
-    let of_step = || sessions.iter().rev().filter(|it| it.node == node.path);
-    let ran = |role: Option<&str>| {
-        let mut last = of_step().filter_map(|session| {
-            let mut all = conversations.iter();
-            all.find(|conversation| conversation.has(&session.id))
-        });
-        let last = last.find(|it| role.is_none_or(|role| role_of(it) == role))?;
-        (last.last().visit == node.visits).then(|| last.figure())
+    let mut ran = conversations(sessions);
+    ran.retain(|it| it.last().node == node.path && it.last().visit == node.visits);
+    let agent = |role: Option<&str>, figure| StepAgent {
+        role: role.map(str::to_owned),
+        figure,
     };
-    if node.seats.is_empty() {
-        let alone = ran(None).map(|figure| StepAgent { role: None, figure });
-        return alone.into_iter().collect();
+    let starts = |seat: &SeatView| Figure::model(&seat.model, seat.cli);
+    if node.seats.len() > 1 {
+        let agents = node.seats.iter().map(|seat| {
+            // One that had to start again works in the last of its conversations.
+            let own = ran.iter().rfind(|it| role_of(it) == seat.role.as_str());
+            let figure = own.map_or_else(|| starts(seat), Conversation::figure);
+            agent(Some(seat.role.as_str()), figure)
+        });
+        return agents.collect();
     }
-    let is_alone = node.seats.len() == 1;
-    let agents = node.seats.iter().map(|seat| {
-        let role = (!is_alone).then(|| seat.role.as_str());
-        let starts = || Figure::model(&seat.model, seat.cli);
-        StepAgent {
-            role: role.map(str::to_owned),
-            figure: ran(role).unwrap_or_else(starts),
-        }
+    let mut figures = ran.iter().map(Conversation::figure);
+    let Some(first) = figures.next() else {
+        let seats = node.seats.iter();
+        return seats.map(|seat| agent(None, starts(seat))).collect();
+    };
+    if figures.all(|figure| figure == first) {
+        return vec![agent(None, first)];
+    }
+    let each = ran.iter().map(|it| {
+        let accounting = it.first().accounting.as_ref();
+        let task = accounting.and_then(|it| it.task.as_deref());
+        agent(Some(task.unwrap_or(role_of(it))), it.figure())
     });
-    agents.collect()
+    each.collect()
 }
 
 #[cfg(test)]
 mod tests {
     use serde::Deserialize;
     use serde_json::{json, Value};
-    use yunta_domain::relay::Part;
+    use yunta_domain::relay::{label_of, Part};
     use yunta_domain::session_model::StandInView;
 
     use super::*;
@@ -827,169 +778,113 @@ mod tests {
         }
     }
 
-    /// A screen that has the entries of a whole run as they came reads of each one what its
-    /// conversation says.
-    ///
-    /// Reached by: `crates/testkit/data/relay.json`
-    #[test]
-    fn beside_a_run_an_entry_says_what_it_says_in_its_conversation() {
-        for of in cases().conversations {
-            let sessions: Vec<_> = of.sessions.iter().map(session).collect();
-            let ids: Vec<_> = of.entries.iter().map(|entry| id(entry.session)).collect();
-            let entries = entries_of(&of.entries, &ids);
-            let beside = Beside::of(&sessions, &entries);
-            let mut in_order: Vec<Value> = Vec::new();
-            for reads in of.reads {
-                in_order.extend(reads.thread.into_iter().filter(Value::is_string));
-            }
-            let place = |said: &Value| {
-                let said = said.as_str().unwrap_or_default();
-                let at = said.split(' ').next().unwrap_or_default();
-                at.parse::<usize>().expect("an entry has its place")
+    /// What a row shows, in the words of a case: each relay by its models and each thing said by
+    /// its place, with how far the line goes beside it.
+    fn row(sessions: &[SessionView], entries: &[Entry<'_>], has: &[u8]) -> Vec<String> {
+        let conversations = conversations(sessions);
+        let has = |id: &SessionId| has.contains(&number(id));
+        let shown = Shown::in_a_row(&conversations[0], entries, has).into_iter();
+        let line = |shown| {
+            let (words, along) = match shown {
+                Shown::Relay(relay, along) => (
+                    format!("{} #{}", relay.figure.names(), relay.nth),
+                    Some(along),
+                ),
+                Shown::Said(said, along) => (said.at.to_string(), along),
             };
-            in_order.sort_by_key(place);
-            let said = (0..entries.len() + 1).filter_map(|at| {
-                let BesideEntry { author, along, .. } = beside.entry(at)?;
-                let said = Said {
-                    at,
-                    author: author.clone(),
-                    relay: along.map(|_| 0),
-                };
-                Some(line(&ThreadLine::Said(said)))
-            });
-            assert_eq!(said.collect::<Vec<_>>(), in_order, "{}", of.case);
-        }
-    }
-
-    /// The last things said keep the relay of the stretch they belong to, though what came right
-    /// after it is not among them.
-    ///
-    /// Reached by: `crates/desktop/src/views/talk.rs`
-    #[test]
-    fn the_last_entries_keep_the_relay_of_their_stretch() {
-        let opus = json!({ "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "down" });
-        let sessions = [session(&json!({ "id": 1, "stand_in": opus }))];
-        let stand_in = sessions[0].stand_in.as_ref();
-        let entries = [None, stand_in, stand_in, stand_in].into_iter().zip(0_u8..);
-        let entries = entries.map(|(by, at)| Entry {
-            at: usize::from(at),
-            session: &sessions[0].id,
-            seq: u64::from(at),
-            // The last one is a tool call, which the screen says elsewhere.
-            writer: (at < 3).then(|| Writer::of_answer(by)),
-        });
-        let entries: Vec<_> = entries.collect();
-        let last = |count| {
-            let conversation = Conversation::of(&sessions[0]);
-            let last =
-                Thread::of(&conversation, &entries).last(count, |said| said.author.is_some());
-            let place = |line: &ThreadLine| match line {
-                ThreadLine::Relay(_) => "relay".to_owned(),
-                ThreadLine::Said(said) => said.at.to_string(),
+            let along = match along {
+                None => "",
+                Some(Along::Through) => " ┆",
+                Some(Along::Ends) => " ┴",
+                Some(Along::GoesOn) => " …",
             };
-            last.iter().map(place).collect::<Vec<_>>()
+            format!("{words}{along}")
         };
-        assert_eq!(last(1), ["relay", "2"]);
-        assert_eq!(last(2), ["relay", "1", "2"]);
-        assert_eq!(last(3), ["0", "relay", "1", "2"]);
+        shown.map(line).collect()
     }
 
-    /// Where the CLI of a session that took over goes on with another model for one answer, what
-    /// that session says after it is still of the stretch that the takeover began.
+    /// A line goes along everything of a stretch, a tool call too, to where another model comes in
+    /// or to the last thing of it, and each relay of a session has a number of its own.
     ///
-    /// Reached by: `crates/desktop/src/views/talk.rs`
-    #[test]
-    fn an_answer_after_a_swap_keeps_the_relay_of_its_own_session() {
-        let sol =
-            json!({ "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" });
-        let sessions = [
-            session(&json!({ "id": 1, "is_over": true })),
-            session(&json!({
-                "id": 2,
-                "goes_on_from": 1,
-                "provider": "codex",
-                "model_name": "GPT 6.3 Astra",
-                "took_over": { "from": "Opus 5.6", "because": "out_of_quota" },
-                "earlier_stand_ins": [sol],
-            })),
-        ];
-        let entries = [sessions[1].earlier_stand_ins.first(), None];
-        let entries = entries.into_iter().enumerate().map(|(at, by)| Entry {
-            at,
-            session: &sessions[1].id,
-            seq: at as u64,
-            writer: Some(Writer::of_answer(by)),
-        });
-        let entries: Vec<_> = entries.collect();
-        let conversations = conversations(&sessions);
-        let last = Thread::of(&conversations[0], &entries).last(1, |_| true);
-        let figure = |line: &ThreadLine| match line {
-            ThreadLine::Relay(relay) => relay.figure.names(),
-            ThreadLine::Said(said) => said.at.to_string(),
-        };
-        assert_eq!(
-            last.iter().map(figure).collect::<Vec<_>>(),
-            ["Opus 5.6 → GPT 6.3 Astra", "1"]
-        );
-    }
-
-    /// A screen that has what a run said as it came tells each relay of a session from the others,
-    /// and says how far the line along a stretch goes: past everything of it, a tool call too, to
-    /// where another model comes in or to the last thing of it.
-    ///
-    /// Reached by: `crates/desktop/src/views/session_view.rs`, `crates/desktop/src/views/talk.rs`
+    /// Reached by: `crates/render/src/run_window/listening.rs`
     #[test]
     fn a_line_goes_along_its_stretch() {
         let opus = json!({ "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" });
-        let sessions = [
-            session(&json!({ "id": 1, "earlier_stand_ins": [opus] })),
-            session(&json!({ "id": 2, "node": "review", "stand_in": opus })),
-        ];
-        let (stands_in, [first, other]) = (sessions[1].stand_in.as_ref(), &sessions);
+        let sessions = [session(&json!({ "id": 1, "stand_in": opus }))];
         let own = Some(Writer::OwnModel);
-        let by_opus = Some(Writer::of_answer(stands_in));
-        let entries = [
-            (first, own),
-            (first, by_opus),
-            (other, own),
-            (first, None),
-            (first, own),
-            (first, by_opus),
-            (first, own),
-        ];
-        let entries = entries
-            .into_iter()
-            .enumerate()
-            .map(|(at, (of, writer))| Entry {
-                at,
-                session: &of.id,
-                seq: at as u64,
-                writer,
-            });
-        let beside = Beside::of(&sessions, &entries.collect::<Vec<_>>());
-        let relays = |relays: &[(Relay, Along)]| {
-            let which =
-                |(relay, along): &(Relay, Along)| (number(&relay.session), relay.nth, *along);
-            relays.iter().map(which).collect::<Vec<_>>()
-        };
-        let ends = Some(Along::Ends);
-        let seen = (0..7).map(|at| {
-            let entry = beside.entry(at).expect("it is of a session of the run");
-            (relays(&entry.relays), entry.along)
+        let by_opus = Some(Writer::of_answer(sessions[0].stand_in.as_ref()));
+        let writers = [own, by_opus, None, own, by_opus];
+        let entries = writers.into_iter().enumerate().map(|(at, writer)| Entry {
+            at,
+            session: &sessions[0].id,
+            seq: at as u64,
+            writer,
         });
         assert_eq!(
-            seen.collect::<Vec<_>>(),
+            row(&sessions, &entries.collect::<Vec<_>>(), &[1]),
             [
-                (Vec::new(), None),
-                (vec![(1, 0, Along::Through)], Some(Along::Through)),
-                (Vec::new(), None),
-                (Vec::new(), ends),
-                (Vec::new(), None),
-                (vec![(1, 1, Along::Through)], ends),
-                (Vec::new(), None),
+                "0",
+                "Opus 5.6 → Opus 4.8 #0 ┆",
+                "1 ┆",
+                "2 ┴",
+                "3",
+                "Opus 5.6 → Opus 4.8 #1 ┆",
+                "4 …",
             ]
         );
-        assert_eq!(relays(&beside.at_the_end), [(2, 0, Along::GoesOn)]);
+    }
+
+    /// The row of a later visit begins with the relay that its first answer is of, which is the
+    /// one of its session and not of what the CLI did with one answer. The line of an earlier row
+    /// ends with it.
+    ///
+    /// Reached by: `crates/render/src/run_window/listening.rs`
+    #[test]
+    fn a_row_begins_with_the_relay_of_its_stretch() {
+        let sol =
+            json!({ "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" });
+        let astra = |id: u8, more: Value| {
+            let mut of = json!({
+                "id": id,
+                "goes_on_from": id - 1,
+                "provider": "codex",
+                "model_name": "GPT 6.3 Astra",
+            });
+            let more = more.as_object().cloned().unwrap_or_default();
+            of.as_object_mut().expect("a session").extend(more);
+            session(&of)
+        };
+        let sessions = [
+            session(&json!({ "id": 1, "is_over": true })),
+            astra(
+                2,
+                json!({
+                    "took_over": { "from": "Opus 5.6", "because": "out_of_quota" },
+                    "earlier_stand_ins": [sol],
+                    "is_over": true,
+                }),
+            ),
+            astra(3, json!({})),
+        ];
+        let said = |of: usize, places: &[usize]| {
+            let entries = places.iter().map(|at| Entry {
+                at: *at,
+                session: &sessions[of].id,
+                seq: *at as u64,
+                writer: Some(Writer::OwnModel),
+            });
+            entries.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            row(&sessions, &said(1, &[0, 1]), &[1, 2]),
+            ["Opus 5.6 → GPT 6.3 Astra #0 ┆", "0 ┆", "1 ┴"]
+        );
+        assert_eq!(
+            row(&sessions, &said(2, &[0]), &[3]),
+            ["Opus 5.6 → GPT 6.3 Astra #0 ┆", "0 …"]
+        );
+        // Nothing of it is said yet, so there is nothing to sign.
+        assert!(row(&sessions, &[], &[3]).is_empty());
     }
 
     /// A worker sends its own events, so a link can say anything.

@@ -614,6 +614,7 @@ async fn launch_refusal(engine: &Engine) -> Vec<Said> {
                 option: OptionId::parse("go").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -812,6 +813,7 @@ async fn preflight(fx: &Fixture, req: &RunRequest, mode: PreflightMode) -> Prefl
             &fx.disp,
             "run.preflight",
             json!(RunPreflightParams {
+                follows: None,
                 run: req.clone(),
                 mode,
             }),
@@ -1002,6 +1004,7 @@ async fn run_start_is_refused_by_the_launch_report_and_starts_no_run() {
             &fx.disp,
             "run.preflight",
             json!(RunPreflightParams {
+                follows: None,
                 run: first.clone(),
                 mode: PreflightMode::Launch,
             }),

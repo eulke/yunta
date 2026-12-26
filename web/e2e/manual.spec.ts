@@ -194,16 +194,16 @@ test("recovery search supports punctuation, keyboard dismissal and the current p
 }) => {
   await page.goto(new URL("guides/desktop.html", home).href);
   const search = page.getByRole("searchbox");
-  await search.fill("Retry-After");
+  await search.fill("X-Forwarded-Proto");
   const top = page.locator("#results a").first();
-  await expect(top).toContainText("Retry-After");
+  await expect(top).toContainText("X-Forwarded-Proto");
   await search.press("Escape");
   await expect(search).toBeFocused();
   await expect(page.locator("#results")).toBeHidden();
-  await search.fill("stale confirmation");
-  await expect(top).toHaveAttribute("href", /desktop\.html#pick-up-a-review/);
+  await search.fill("confirmation last line");
+  await expect(top).toHaveAttribute("href", /desktop\.html#follow-and-answer-a-run/);
   await search.press("Enter");
-  await expect(page.locator("#pick-up-a-review")).toBeFocused();
+  await expect(page.locator("#follow-and-answer-a-run")).toBeFocused();
   await expect(page.locator("#results")).toBeHidden();
 });
 

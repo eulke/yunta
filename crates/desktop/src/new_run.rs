@@ -35,7 +35,7 @@ use crate::workspace::{
 };
 use crate::workspaces_model::{effective_project_access, max_effective_project_access};
 
-/// Where a New run screen starts its run, and which stopped run it corrects.
+/// Where a New run screen starts its run, and which earlier run it follows.
 ///
 /// A project can appear in several workspaces of one daemon, and a daemon can serve a project
 /// that is in none.
@@ -44,7 +44,7 @@ pub struct NewRunPlace {
     pub daemon: String,
     pub workspace: Option<String>,
     pub project: Option<String>,
-    pub corrects: Option<RunId>,
+    pub follows: Option<RunId>,
 }
 
 impl NewRunPlace {
@@ -150,7 +150,7 @@ impl DesktopStore {
                 daemon: self.active_daemon.id.clone(),
                 workspace: self.workspace_picker.selected.clone(),
                 project: self.workspace_picker.project.clone(),
-                corrects: None,
+                follows: None,
             })
     }
 
@@ -164,7 +164,7 @@ impl DesktopStore {
     /// The stopped run the New run screen corrects.
     #[must_use]
     pub fn corrected_run(&self) -> Option<&RunId> {
-        self.new_runs.correcting.as_ref()?.corrects.as_ref()
+        self.new_runs.correcting.as_ref()?.follows.as_ref()
     }
 
     /// Where the screen last sent the focus, and how many times it did.
@@ -245,10 +245,8 @@ impl DesktopStore {
         } else if self.new_runs.correcting.is_some() {
             let stands = self
                 .corrected_source()
-                .is_some_and(|source| self.can_prepare_correction(source));
-            (!stands).then_some(
-                "Check that the original is still stopped and you can run in its workspace.",
-            )
+                .is_some_and(|source| self.can_follow(source));
+            (!stands).then_some("Check that the original ended and you can run in its workspace.")
         } else {
             self.why_not_in_project()
         };
@@ -295,12 +293,13 @@ impl DesktopStore {
         self.runs.iter().find(|run| run.id == *id)
     }
 
-    /// Whether this person can correct `source`. A new run needs launch access in the recorded
+    /// Whether this person can start a run that follows `source`: the correction of a stopped one,
+    /// or what comes after one that finished. A new run needs launch access in the recorded
     /// workspace itself, even when another workspace grants control over an existing run of the
     /// same project.
     #[must_use]
-    pub fn can_prepare_correction(&self, source: &RunView) -> bool {
-        if source.status != RunStatus::Stopped
+    pub fn can_follow(&self, source: &RunView) -> bool {
+        if !matches!(source.status, RunStatus::Stopped | RunStatus::Finished)
             || !self.can_control_run(&source.id)
             || self.active_daemon.is_preview
         {
@@ -374,7 +373,7 @@ impl DesktopStore {
         }
         let mut screen = match self.new_runs.screens.remove(&place) {
             Some(screen) => screen,
-            None if place.corrects.is_none() => NewRunScreen::new(NewRun::new(place.target())),
+            None if place.follows.is_none() => NewRunScreen::new(NewRun::new(place.target())),
             None => return None,
         };
         let granted = self.start_access() == StartAccess::Granted;
@@ -543,7 +542,7 @@ impl DesktopStore {
         let waited = screen.run.is_open();
         let new = screen.run.not_shown(warnings);
         screen.run.started();
-        if place.corrects.is_some() {
+        if place.follows.is_some() {
             self.new_runs.screens.remove(place);
             self.new_runs.correcting.take_if(|at| at == place);
             self.new_run_place_changed();
@@ -597,7 +596,7 @@ impl DesktopStore {
             project: target
                 .map(|target| target.project_id.clone())
                 .or_else(|| stopped.project.clone()),
-            corrects: Some(source.clone()),
+            follows: Some(source.clone()),
         };
         if !self.new_runs.screens.contains_key(&place) {
             // The seed differs at each call, and a stopped run can be corrected more than once.
@@ -605,7 +604,7 @@ impl DesktopStore {
                 "correct-{source}-{:016x}",
                 RandomState::new().hash_one(source)
             );
-            let run = NewRun::correcting(place.target(), stopped, key);
+            let run = NewRun::following(place.target(), stopped, key);
             self.new_runs
                 .screens
                 .insert(place.clone(), NewRunScreen::new(run));
@@ -649,7 +648,7 @@ impl DesktopStore {
         let Some(view) = self.runs.iter().find(|held| held.id == *run) else {
             return;
         };
-        let tab = EditorTab::session(view);
+        let tab = EditorTab::run(view);
         self.new_runs.became = Some((run.clone(), now));
         for torn in self.torn_off_tabs.values_mut() {
             if is_new_run(&torn.tab) {
@@ -664,7 +663,6 @@ impl DesktopStore {
         if session.active_tab().is_some_and(is_new_run) {
             session.close_tab(session.active_tab_index);
             self.switch_session(run.as_str());
-            // A run that already waits for a decision has the review of it in front.
             self.active_session_mut().open_or_focus_tab(tab);
         }
     }

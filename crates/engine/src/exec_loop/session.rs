@@ -260,6 +260,7 @@ fn undelivered_messages(
                 session,
                 text,
                 interrupt,
+                ..
             } if roles.get(session) == Some(&role) => {
                 messages.push((text.clone(), *interrupt));
             }
@@ -1082,6 +1083,9 @@ pub(crate) struct OpenTaskSession {
     session_token_cap: u64,
     requested_effort: Option<String>,
     voice_seq: u64,
+    voice: crate::voice::VoiceKeeper,
+    /// When what the session said and nobody wrote is due in the store.
+    voice_due: Option<tokio::time::Instant>,
     last_response_text: String,
     last_green_criteria: Vec<String>,
     last_red_criteria: Vec<String>,
@@ -1234,6 +1238,32 @@ impl OpenTaskSession {
                 self.checks.login_changed(),
             )
             .await
+    }
+
+    fn say(&mut self, engine: &Engine, frame: VoiceMessage) {
+        engine.emit_voice(frame.clone());
+        let rows = self.voice.hear(frame);
+        self.keep_voice(engine, rows);
+    }
+
+    fn keep_unwritten_voice(&mut self, engine: &Engine) {
+        let rows = self.voice.unwritten();
+        self.keep_voice(engine, rows);
+    }
+
+    /// A store that refuses `rows` stops no agent: they wait for the next write, and the log says
+    /// so.
+    fn keep_voice(&mut self, engine: &Engine, rows: Vec<VoiceMessage>) {
+        if !rows.is_empty() {
+            if let Err(err) = crate::voice::keep(&engine.store_arc(), &rows) {
+                tracing::warn!(run_id = %self.inv.run_id, session_id = %self.session_id, "cannot keep what the agent said: {err}");
+                self.voice.keep_waiting(rows);
+            }
+            self.voice_due = None;
+        }
+        if self.voice_due.is_none() && self.voice.has_unwritten() {
+            self.voice_due = Some(tokio::time::Instant::now() + crate::voice::KEEP_EVERY);
+        }
     }
 
     /// Drives provider turns starting from `initial_prompt` until closing judgment passes,
@@ -1406,6 +1436,7 @@ impl OpenTaskSession {
             let mut received_total = false;
             let mut turn_stop: Option<ProviderStopReason> = None;
             let mut tools = super::tool_calls::LiveTools::default();
+            let mut stream_error = None;
 
             loop {
                 let ev = if let Some(left) = buffered.as_mut() {
@@ -1448,6 +1479,15 @@ impl OpenTaskSession {
                             });
                             break;
                         }
+                        () = async {
+                            match self.voice_due {
+                                Some(due) => tokio::time::sleep_until(due).await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            self.keep_unwritten_voice(engine);
+                            continue;
+                        }
                         incoming = self.session.events.recv() => match incoming {
                             Some(ev) => ev,
                             None => break,
@@ -1467,16 +1507,19 @@ impl OpenTaskSession {
                 match ev {
                     SessionEvent::Voice { delta } => {
                         self.voice_seq = self.voice_seq.saturating_add(1);
-                        engine.emit_voice(VoiceMessage {
+                        let frame = VoiceMessage {
                             run_id: self.inv.run_id.clone(),
                             session_id: self.session_id.clone(),
                             seq: self.voice_seq,
+                            first_seq: self.voice_seq,
+                            at: engine.now(),
                             tool_call: None,
                             turn: Some(self.turn_ordinal),
                             kind: "voice".to_string(),
                             text: self.redactor.redact(&delta),
                             stand_in: self.model.stand_in_view().map(Box::new),
-                        });
+                        };
+                        self.say(engine, frame);
                     }
                     SessionEvent::ToolActivity {
                         call_id,
@@ -1495,12 +1538,14 @@ impl OpenTaskSession {
                             &mut metrics,
                             tokio::time::Instant::now(),
                         );
-                        engine.emit_voice(update.frame(
+                        let frame = update.frame(
                             &self.inv.run_id,
                             &self.session_id,
                             self.turn_ordinal,
                             self.voice_seq,
-                        ));
+                            engine.now(),
+                        );
+                        self.say(engine, frame);
                     }
                     SessionEvent::Usage(u) => {
                         cost_reported |= u.cost_usd.is_some_and(|cost| cost > 0.0);
@@ -1509,8 +1554,17 @@ impl OpenTaskSession {
                         self.session_usage.weighted_tokens = previous_turns
                             .weighted_tokens
                             .saturating_add(turn_usage.weighted_tokens);
-                        let breach =
-                            self.check_token_caps(engine, &active, turn_usage.weighted_tokens)?;
+                        let breach = match self.check_token_caps(
+                            engine,
+                            &active,
+                            turn_usage.weighted_tokens,
+                        ) {
+                            Ok(breach) => breach,
+                            Err(err) => {
+                                stream_error = Some(err);
+                                break;
+                            }
+                        };
                         if terminal_fail.is_none() {
                             if let Some(cap_fail) = breach {
                                 // best-effort: signal interrupt to provider when token cap is reached.
@@ -1534,7 +1588,13 @@ impl OpenTaskSession {
                         }
                     }
                     SessionEvent::Model { report, decision } => {
-                        turned_down = self.hears_model(engine, report, &decision)?;
+                        match self.hears_model(engine, report, &decision) {
+                            Ok(heard) => turned_down = heard,
+                            Err(err) => {
+                                stream_error = Some(err);
+                                break;
+                            }
+                        }
                         if turned_down.is_some() {
                             had_failed = terminal_fail.is_some();
                             // best-effort: end a turn that nothing more is taken of.
@@ -1573,8 +1633,17 @@ impl OpenTaskSession {
                                 .weighted_tokens
                                 .saturating_add(u.weighted_tokens);
                         }
-                        let breach =
-                            self.check_token_caps(engine, &active, turn_usage.weighted_tokens)?;
+                        let breach = match self.check_token_caps(
+                            engine,
+                            &active,
+                            turn_usage.weighted_tokens,
+                        ) {
+                            Ok(breach) => breach,
+                            Err(err) => {
+                                stream_error = Some(err);
+                                break;
+                            }
+                        };
                         if terminal_fail.is_none() {
                             if let Some(cap_fail) = breach {
                                 terminal_fail = Some(cap_fail);
@@ -1603,12 +1672,19 @@ impl OpenTaskSession {
 
             for update in tools.unfinished() {
                 self.voice_seq = self.voice_seq.saturating_add(1);
-                engine.emit_voice(update.frame(
+                let frame = update.frame(
                     &self.inv.run_id,
                     &self.session_id,
                     self.turn_ordinal,
                     self.voice_seq,
-                ));
+                    engine.now(),
+                );
+                self.say(engine, frame);
+            }
+            // Whatever ended the turn, before anything below returns.
+            self.keep_unwritten_voice(engine);
+            if let Some(err) = stream_error {
+                return Err(err);
             }
 
             // What waits behind the end of the turn can still name its model, or how the process
@@ -3918,6 +3994,7 @@ async fn run_assigned_session(
                 mcp_socket: Some(tool_server.socket_path().to_path_buf()),
                 yunta_binary: helper_bin,
                 skills: inv.skills.clone(),
+                reading_tools: Vec::new(),
                 resume_handle: resume_handle.clone(),
                 policy: Arc::clone(&policy) as Arc<dyn PolicyBroker>,
                 redactor: session_redactor.clone(),
@@ -4151,6 +4228,8 @@ async fn run_assigned_session(
                 model,
                 policy,
                 writes_tree,
+                voice: crate::voice::VoiceKeeper::new(session_redactor.clone()),
+                voice_due: None,
                 redactor: session_redactor,
                 session,
                 checks,
@@ -4515,6 +4594,7 @@ mod tests {
                     session: session.clone(),
                     text: message.clone(),
                     interrupt: true,
+                    idempotency_key: None,
                 },
             ),
             event(
@@ -4619,6 +4699,7 @@ mod tests {
                     session: session.clone(),
                     text: instruction.clone(),
                     interrupt: true,
+                    idempotency_key: None,
                 },
             ),
         ];

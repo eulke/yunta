@@ -31,17 +31,19 @@ use crate::tools::SessionGate;
 
 /// A model that a CLI moved to by itself and that does not go on with the work of the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct TurnedDown {
+pub(crate) struct TurnedDown {
     /// Its ID. What the turn used counts for it.
-    pub(super) model: String,
+    pub(crate) model: String,
     /// Why the session ends.
-    pub(super) cause: SessionFailureCause,
-    /// What happened, in whole sentences.
-    pub(super) detail: String,
+    pub(crate) cause: SessionFailureCause,
+    /// What happened, as the log of a run says it.
+    pub(crate) detail: String,
+    /// The same for a person, with no code in it.
+    pub(crate) words: String,
 }
 
 /// The policy of one session, which its driver asks.
-pub(super) struct SessionPolicy {
+pub(crate) struct SessionPolicy {
     files_and_commands: Arc<DefaultPolicyBroker>,
     gate: SessionGate,
     /// What the provider offered as the session opened.
@@ -61,7 +63,7 @@ struct Heard {
 impl SessionPolicy {
     /// The policy of a session that is asked to run `asked`. It closes `gate`, which its tools
     /// hold too.
-    pub(super) fn new(
+    pub(crate) fn new(
         files_and_commands: Arc<DefaultPolicyBroker>,
         gate: SessionGate,
         asked: ExactModel,
@@ -84,7 +86,7 @@ impl SessionPolicy {
 
     /// The model that the session does not go on with, once there is one: its CLI moved to it, or
     /// the organization has forbidden since the one that was there.
-    pub(super) fn turned_down(&self) -> Option<TurnedDown> {
+    pub(crate) fn turned_down(&self) -> Option<TurnedDown> {
         self.judge(&mut self.heard())
     }
 
@@ -105,7 +107,7 @@ impl SessionPolicy {
     /// `report` of a session whose own model is `own`, as the log keeps it: with the name that its
     /// provider's list has for the model, and the level that model runs at when the CLI does not
     /// say it.
-    pub(super) fn said_of(&self, own: &ExactModel, report: ModelReport) -> ModelSaid {
+    pub(crate) fn said_of(&self, own: &ExactModel, report: ModelReport) -> ModelSaid {
         let listed = self.offered.known_as(&report.model);
         let level = || listed?.effort_for(own.effort.as_deref()).map(str::to_owned);
         ModelSaid {
@@ -127,16 +129,21 @@ impl SessionPolicy {
         let runs = &session.stand_in()?.model;
         let stand_in = session.stand_in_view()?;
         let moved = stand_in.sentence(&provider_name(&runs.provider, runs.cli), false);
-        let turned_down = |cause, detail| TurnedDown {
+        let turned_down = |cause, detail, words| TurnedDown {
             model: runs.id.clone(),
             cause,
             detail,
+            words,
         };
         // First, so that a forbidden model a flagged request leads to counts as flagged.
         let is_flagged = stand_in.because == Some(RelayCause::Flagged);
         if is_flagged && self.when_flagged == WhenFlagged::HandsOver {
             let detail = format!("flagged_request: {moved}");
-            return Some(turned_down(SessionFailureCause::FlaggedRequest, detail));
+            return Some(turned_down(
+                SessionFailureCause::FlaggedRequest,
+                detail,
+                moved,
+            ));
         }
         let organization = self.organization.lock().ok()?.clone()?;
         let listed = self.offered.known_as(&runs.id);
@@ -144,10 +151,11 @@ impl SessionPolicy {
         let provider = runs.provider.as_str();
         let refused = organization.check_provider_and_model(provider, runs.cli, Some(id));
         let (rule, message) = refused.err()?;
-        let detail = format!("[{rule}] {moved} {}", capital(&message));
+        let words = format!("{moved} {}", capital(&message));
+        let detail = format!("[{rule}] {words}");
         let said = format!("disallowed_model: {detail}");
         let cause = SessionFailureCause::DisallowedModel { stand_in, detail };
-        Some(turned_down(cause, said))
+        Some(turned_down(cause, said, words))
     }
 
     /// What `answer` says, unless the session takes nothing more of what its CLI asks.
@@ -167,6 +175,10 @@ impl PolicyBroker for SessionPolicy {
         heard.model.hears(&said);
         self.judge(&mut heard);
         self.while_open(|| PermissionDecision::Allow)
+    }
+
+    fn authorize_read(&self, path: &Path) -> PermissionDecision {
+        self.while_open(|| self.files_and_commands.authorize_read(path))
     }
 
     fn authorize_write(&self, path: &Path) -> PermissionDecision {

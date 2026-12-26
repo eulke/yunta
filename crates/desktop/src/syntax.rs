@@ -1,4 +1,4 @@
-//! Tree-sitter syntax highlighter and unified/split diff alignment engine.
+//! Tree-sitter syntax highlighter and the unified diff of two texts.
 //!
 //! Uses `tree-sitter` and `tree-sitter-highlight` with MIT-licensed grammars
 //! (Rust, TypeScript/TSX, YAML, JSON, Python, Go, Bash, TOML) mapped 1:1 to
@@ -376,7 +376,7 @@ fn push_chunk_by_lines(lines: &mut Vec<Vec<SyntaxSpan>>, chunk: &str, role: Opti
     }
 }
 
-/// Kind of row in a unified or split code diff.
+/// Kind of row in a code diff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffLineKind {
     Context,
@@ -393,112 +393,6 @@ pub struct DiffRow {
     pub new_line: Option<usize>,
     pub raw_text: String,
     pub spans: Vec<SyntaxSpan>,
-}
-
-/// One paired cell in a side-by-side split diff row.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SplitDiffCell {
-    pub kind: DiffLineKind,
-    pub line_no: Option<usize>,
-    pub raw_text: String,
-    pub spans: Vec<SyntaxSpan>,
-}
-
-/// One virtualizable row in a side-by-side split diff buffer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SplitDiffRow {
-    pub left: Option<SplitDiffCell>,
-    pub right: Option<SplitDiffCell>,
-    pub header: Option<String>,
-}
-
-/// Converts protocol `diff_files` `(line_no, line_text)` entries into syntax-highlighted [`DiffRow`]s.
-///
-/// Automatically distinguishes unified-diff streams (containing `@@` hunk headers) from raw
-/// daemon `(target_line_no, source_line)` streams so raw lines beginning with `-` or `+`
-/// (such as YAML lists, Markdown bullets, or SQL comments) are preserved verbatim.
-#[must_use]
-pub fn build_diff_rows_from_decision_lines(
-    path: &str,
-    entries: &[(usize, String)],
-) -> Vec<DiffRow> {
-    let lang = LanguageId::from_path(path);
-    let mut cleaned_code = String::new();
-    let mut meta: Vec<(DiffLineKind, Option<usize>, Option<usize>, String)> =
-        Vec::with_capacity(entries.len());
-
-    let looks_unified = entries.iter().any(|(_, raw)| raw.starts_with("@@"));
-
-    if !looks_unified {
-        for (line_no, raw) in entries {
-            let n = Some(*line_no);
-            meta.push((DiffLineKind::Context, n, n, raw.clone()));
-            cleaned_code.push_str(raw);
-            cleaned_code.push('\n');
-        }
-    } else {
-        let mut old_cursor = 1usize;
-        let mut new_cursor = 1usize;
-
-        for (line_no, raw) in entries {
-            if raw.starts_with("@@") {
-                if let Some((o, n)) = parse_hunk_header_starts(raw) {
-                    old_cursor = o;
-                    new_cursor = n;
-                }
-                meta.push((DiffLineKind::HunkHeader, None, None, raw.clone()));
-                cleaned_code.push('\n');
-            } else if let Some(rest) = raw.strip_prefix('+') {
-                let n = if *line_no > 0 { *line_no } else { new_cursor };
-                new_cursor = n.saturating_add(1);
-                meta.push((DiffLineKind::Added, None, Some(n), rest.to_string()));
-                cleaned_code.push_str(rest);
-                cleaned_code.push('\n');
-            } else if let Some(rest) = raw.strip_prefix('-') {
-                let o = if *line_no > 0 { *line_no } else { old_cursor };
-                old_cursor = o.saturating_add(1);
-                meta.push((DiffLineKind::Removed, Some(o), None, rest.to_string()));
-                cleaned_code.push_str(rest);
-                cleaned_code.push('\n');
-            } else {
-                let rest = raw.strip_prefix(' ').unwrap_or(raw);
-                let n = if *line_no > 0 { *line_no } else { new_cursor };
-                let o = old_cursor;
-                old_cursor = o.saturating_add(1);
-                new_cursor = n.saturating_add(1);
-                meta.push((DiffLineKind::Context, Some(o), Some(n), rest.to_string()));
-                cleaned_code.push_str(rest);
-                cleaned_code.push('\n');
-            }
-        }
-    }
-
-    let highlighted = highlight_lines_for_language(lang, &cleaned_code);
-    meta.into_iter()
-        .enumerate()
-        .map(|(idx, (kind, old_line, new_line, raw_text))| {
-            let spans = if kind == DiffLineKind::HunkHeader {
-                vec![SyntaxSpan {
-                    text: raw_text.clone(),
-                    role: Some(Syntax::Comment),
-                }]
-            } else {
-                highlighted.get(idx).cloned().unwrap_or_else(|| {
-                    vec![SyntaxSpan {
-                        text: raw_text.clone(),
-                        role: None,
-                    }]
-                })
-            };
-            DiffRow {
-                kind,
-                old_line,
-                new_line,
-                raw_text,
-                spans,
-            }
-        })
-        .collect()
 }
 
 /// Computes a syntax-highlighted unified diff between `before` and `after` strings (used for
@@ -662,98 +556,6 @@ fn linear_diff_rows(
     rows
 }
 
-/// Converts unified [`DiffRow`]s into paired side-by-side [`SplitDiffRow`]s, aligning adjacent
-/// removed/added blocks onto matching horizontal rows.
-#[must_use]
-pub fn to_split_rows(rows: &[DiffRow]) -> Vec<SplitDiffRow> {
-    let mut out = Vec::with_capacity(rows.len());
-    let mut idx = 0usize;
-    while idx < rows.len() {
-        let Some(row) = rows.get(idx) else {
-            break;
-        };
-        match row.kind {
-            DiffLineKind::HunkHeader => {
-                out.push(SplitDiffRow {
-                    left: None,
-                    right: None,
-                    header: Some(row.raw_text.clone()),
-                });
-                idx += 1;
-            }
-            DiffLineKind::Context => {
-                out.push(SplitDiffRow {
-                    left: Some(SplitDiffCell {
-                        kind: DiffLineKind::Context,
-                        line_no: row.old_line,
-                        raw_text: row.raw_text.clone(),
-                        spans: row.spans.clone(),
-                    }),
-                    right: Some(SplitDiffCell {
-                        kind: DiffLineKind::Context,
-                        line_no: row.new_line,
-                        raw_text: row.raw_text.clone(),
-                        spans: row.spans.clone(),
-                    }),
-                    header: None,
-                });
-                idx += 1;
-            }
-            DiffLineKind::Removed | DiffLineKind::Added => {
-                let mut removed = Vec::new();
-                let mut added = Vec::new();
-                while let Some(cur) = rows.get(idx) {
-                    match cur.kind {
-                        DiffLineKind::Removed => {
-                            removed.push(SplitDiffCell {
-                                kind: DiffLineKind::Removed,
-                                line_no: cur.old_line,
-                                raw_text: cur.raw_text.clone(),
-                                spans: cur.spans.clone(),
-                            });
-                            idx += 1;
-                        }
-                        DiffLineKind::Added => {
-                            added.push(SplitDiffCell {
-                                kind: DiffLineKind::Added,
-                                line_no: cur.new_line,
-                                raw_text: cur.raw_text.clone(),
-                                spans: cur.spans.clone(),
-                            });
-                            idx += 1;
-                        }
-                        _ => break,
-                    }
-                }
-                let pairs = removed.len().max(added.len());
-                for p in 0..pairs {
-                    out.push(SplitDiffRow {
-                        left: removed.get(p).cloned(),
-                        right: added.get(p).cloned(),
-                        header: None,
-                    });
-                }
-            }
-        }
-    }
-    out
-}
-
-fn parse_hunk_header_starts(header: &str) -> Option<(usize, usize)> {
-    let mut old_start = None;
-    let mut new_start = None;
-    for token in header.split_whitespace() {
-        if let Some(rest) = token.strip_prefix('-') {
-            let num = rest.split(',').next()?;
-            old_start = num.parse::<usize>().ok();
-        } else if let Some(rest) = token.strip_prefix('+') {
-            let num = rest.split(',').next()?;
-            new_start = num.parse::<usize>().ok();
-        }
-    }
-    Some((old_start?, new_start?))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -793,23 +595,11 @@ mod tests {
     }
 
     #[test]
-    fn unified_and_split_diff_align_removed_and_added_hunks() {
+    fn a_changed_line_is_removed_and_added() {
         let before = "fn cap() -> u64 {\n    60\n}\n";
         let after = "fn cap() -> u64 {\n    // bounded\n    30\n}\n";
         let unified = build_unified_diff("src/retry.rs", before, after);
         assert!(unified.iter().any(|r| r.kind == DiffLineKind::Removed));
         assert!(unified.iter().any(|r| r.kind == DiffLineKind::Added));
-
-        let split = to_split_rows(&unified);
-        let paired = split.iter().any(|row| {
-            row.left
-                .as_ref()
-                .is_some_and(|c| c.kind == DiffLineKind::Removed)
-                && row
-                    .right
-                    .as_ref()
-                    .is_some_and(|c| c.kind == DiffLineKind::Added)
-        });
-        assert!(paired, "adjacent remove/add block should pair side-by-side");
     }
 }

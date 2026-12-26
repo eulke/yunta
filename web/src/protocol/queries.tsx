@@ -1,5 +1,6 @@
 import {
   focusManager,
+  keepPreviousData,
   onlineManager,
   useMutation,
   useQueries,
@@ -11,7 +12,6 @@ import {
   useCallback,
   useContext,
   useEffect,
-  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -29,10 +29,6 @@ import type {
   ConfigCheckParams,
   ConfigSaveParams,
   DecisionGetParams,
-  DecisionMarkOpenedParams,
-  DecisionNoteParams,
-  DecisionResolveParams,
-  DecisionView,
   InitiativeDefineParams,
   KnowledgeGetParams,
   KnowledgeSearchParams,
@@ -59,13 +55,10 @@ import type {
   RunRequest,
   RunResumeParams,
   RunView,
-  SessionMessageParams,
   SubscriptionEvent,
-  VoiceMessage,
   WorkflowCheckParams,
   WorkflowPlace,
   WorkflowSaveParams,
-  WorkItem,
   Workspace,
   WorkspacePreviewParams,
 } from "./generated";
@@ -77,8 +70,6 @@ export type WorkspaceAutomation = NonNullable<Workspace["automations"]>[number];
 export type WorkspaceWorkflowItem = MethodResult<"workspace.workflows">["items"][number];
 export type WorkDiagnoseParams = MethodParams<"work.diagnose">;
 export type WorkDiagnoseSuggestion = MethodResult<"work.diagnose">["suggestions"][number];
-export type WorkItemHistoryEntry = NonNullable<WorkItem["history"]>[number];
-export type WorkItemRunRef = NonNullable<WorkItem["runs"]>[number];
 
 export const queryKeys = {
   initialize: ["initialize"] as const,
@@ -88,8 +79,11 @@ export const queryKeys = {
   runEvents: (runId: string) => ["runEvents", runId] as const,
   runReceipt: (runId: string) => ["runReceipt", runId] as const,
   runVerify: (runId: string) => ["runVerify", runId] as const,
+  runPlan: (runId: string, document: string, proofs: string) =>
+    ["runPlan", runId, document, proofs] as const,
+  runChanges: (runId: string, path: string, head: string) =>
+    ["runChanges", runId, path, head] as const,
   decision: (runId: string, decisionId: string) => ["decision", runId, decisionId] as const,
-  openedPlaces: (decisionId: string) => ["openedPlaces", decisionId] as const,
   workflows: ["workflows"] as const,
   workflowsFor: (project?: string | null) =>
     project ? (["workflows", { project }] as const) : (["workflows"] as const),
@@ -166,57 +160,13 @@ export const queryKeys = {
   learningSignals: ["learningSignals"] as const,
 };
 
-const MAX_VOICE_MESSAGES_PER_RUN = 1_000;
-
-class VoiceBufferStore {
-  private readonly buffers = new Map<string, VoiceMessage[]>();
-  private readonly listeners = new Set<() => void>();
-  private readonly empty: VoiceMessage[] = [];
-
-  subscribe = (listener: () => void): (() => void) => {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  };
-
-  get(runId: string): readonly VoiceMessage[] {
-    return this.buffers.get(runId) ?? this.empty;
-  }
-
-  push(runId: string, msg: VoiceMessage): void {
-    const existing = this.buffers.get(runId) ?? [];
-    if (existing.some((item) => item.session_id === msg.session_id && item.seq === msg.seq)) {
-      return;
-    }
-    const next = [...existing, msg];
-    if (next.length > MAX_VOICE_MESSAGES_PER_RUN) {
-      next.splice(0, next.length - MAX_VOICE_MESSAGES_PER_RUN);
-    }
-    this.buffers.set(runId, next);
-    for (const listener of this.listeners) {
-      listener();
-    }
-  }
-
-  clear(runId: string): void {
-    if (!this.buffers.delete(runId)) {
-      return;
-    }
-    for (const listener of this.listeners) {
-      listener();
-    }
-  }
-}
-
-export const voiceBufferStore = new VoiceBufferStore();
-
 export interface RealtimeContextValue {
   connectionState: WsConnectionState;
   authError: YuntaRpcError | null;
   clearAuthError: () => void;
   subscribeTopic: (topic: string, sinceRevision?: number) => () => void;
-  recordRunRevision: (runId: string, revision: number) => void;
+  /** Calls `listener` with every event the daemon pushes, until the function it returns is called. */
+  onEvent: (listener: (event: SubscriptionEvent) => void) => () => void;
 }
 
 const RealtimeContext = createContext<RealtimeContextValue | null>(null);
@@ -285,8 +235,9 @@ function invalidateAllRealtimeCaches(
   void queryClient.invalidateQueries({ queryKey: ["runEvents"] });
   void queryClient.invalidateQueries({ queryKey: ["runReceipt"] });
   void queryClient.invalidateQueries({ queryKey: ["runVerify"] });
+  void queryClient.invalidateQueries({ queryKey: ["runPlan"] });
+  void queryClient.invalidateQueries({ queryKey: ["runChanges"] });
   void queryClient.invalidateQueries({ queryKey: ["decision"] });
-  void queryClient.invalidateQueries({ queryKey: ["openedPlaces"] });
   void queryClient.invalidateQueries({ queryKey: ["workflowGraph"] });
   void queryClient.invalidateQueries({ queryKey: ["workflowSource"] });
   void queryClient.invalidateQueries({ queryKey: ["preflight"] });
@@ -341,8 +292,18 @@ export function RealtimeProvider({
     setWsEnabled(Boolean(initState.data) && !authError);
   }, [initState.data, authError]);
 
+  const [listeners] = useState(() => new Set<(event: SubscriptionEvent) => void>());
+  const onEvent = useCallback(
+    (listener: (event: SubscriptionEvent) => void) => {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    },
+    [listeners],
+  );
+
   const handleEvent = useCallback(
     (event: SubscriptionEvent, revisionGap: boolean) => {
+      for (const listener of listeners) listener(event);
       switch (event.kind) {
         case "run_changed": {
           const { run_id, snapshot } = event.change;
@@ -389,10 +350,6 @@ export function RealtimeProvider({
           void queryClient.invalidateQueries({ queryKey: queryKeys.daemonStatus });
           break;
         }
-        case "run_voice": {
-          voiceBufferStore.push(event.run_id, event.message);
-          break;
-        }
         case "merge_queue_changed": {
           const scopedProject = event.project_id?.trim() || null;
           if (scopedProject) {
@@ -415,7 +372,6 @@ export function RealtimeProvider({
           break;
         }
         case "run_deleted": {
-          voiceBufferStore.clear(event.run_id);
           for (const query of queryClient.getQueryCache().findAll({ queryKey: ["runs"] })) {
             const old = query.state.data as
               | { items: RunView[]; next_cursor?: string | null }
@@ -432,6 +388,8 @@ export function RealtimeProvider({
           queryClient.removeQueries({ queryKey: queryKeys.runEvents(event.run_id) });
           queryClient.removeQueries({ queryKey: queryKeys.runReceipt(event.run_id) });
           queryClient.removeQueries({ queryKey: queryKeys.runVerify(event.run_id) });
+          queryClient.removeQueries({ queryKey: ["runPlan", event.run_id] });
+          queryClient.removeQueries({ queryKey: ["runChanges", event.run_id] });
           queryClient.removeQueries({ queryKey: ["decision", event.run_id], type: "inactive" });
           void queryClient.invalidateQueries({
             queryKey: queryKeys.run(event.run_id),
@@ -455,7 +413,7 @@ export function RealtimeProvider({
         }
       }
     },
-    [queryClient],
+    [queryClient, listeners],
   );
 
   // Keep one persistent YuntaWsStream so child components registering per-run
@@ -528,10 +486,6 @@ export function RealtimeProvider({
     return stream.subscribeTopic(topic, sinceRevision);
   }, []);
 
-  const recordRunRevision = useCallback((runId: string, revision: number) => {
-    streamRef.current?.recordRunRevision(runId, revision);
-  }, []);
-
   const clearAuthError = useCallback(() => {
     setAuthError(null);
     void queryClient.invalidateQueries();
@@ -544,7 +498,7 @@ export function RealtimeProvider({
         authError,
         clearAuthError,
         subscribeTopic,
-        recordRunRevision,
+        onEvent,
       }}
     >
       {children}
@@ -586,80 +540,6 @@ export function useMaintenanceState(enabled = true) {
     maintenanceReason,
     workspaceReady: authenticated && !maintenanceReason,
   };
-}
-
-export function useRunTopicSubscription(
-  runId: string | undefined,
-  includeVoice = false,
-  sinceRevision?: number,
-): void {
-  const { subscribeTopic, recordRunRevision } = useRealtime();
-  const latestRevisionRef = useRef(sinceRevision);
-  latestRevisionRef.current = sinceRevision;
-
-  useEffect(() => {
-    if (!runId || sinceRevision === undefined) {
-      return;
-    }
-    recordRunRevision(runId, sinceRevision);
-  }, [runId, sinceRevision, recordRunRevision]);
-
-  useEffect(() => {
-    if (!runId) {
-      return;
-    }
-    const unsubRun = subscribeTopic(`run:${runId}`, latestRevisionRef.current);
-    const unsubVoice = includeVoice ? subscribeTopic(`run:${runId}/voice`) : () => {};
-    return () => {
-      unsubRun();
-      unsubVoice();
-    };
-  }, [runId, includeVoice, subscribeTopic]);
-}
-
-// Keep raw frames for replay deduplication and use the first sequence as the stable row key. A row
-// has one author, so the words of a model that took over begin another one.
-function voiceRows(frames: readonly VoiceMessage[]): VoiceMessage[] {
-  const rows: VoiceMessage[] = [];
-  let previous: VoiceMessage | undefined;
-  for (const frame of frames) {
-    const row = rows.at(-1);
-    if (
-      row &&
-      previous?.kind === "voice" &&
-      frame.kind === "voice" &&
-      frame.run_id === previous.run_id &&
-      frame.session_id === previous.session_id &&
-      (frame.turn ?? null) === (previous.turn ?? null) &&
-      sameAuthor(frame.stand_in, previous.stand_in) &&
-      frame.seq === previous.seq + 1
-    ) {
-      row.text += frame.text;
-    } else {
-      rows.push({ ...frame });
-    }
-    previous = frame;
-  }
-  return rows;
-}
-
-function sameAuthor(one: VoiceMessage["stand_in"], other: VoiceMessage["stand_in"]): boolean {
-  if (!one || !other) return !one && !other;
-  return (
-    one.model_name === other.model_name &&
-    (one.effort ?? null) === (other.effort ?? null) &&
-    one.from === other.from &&
-    (one.because ?? null) === (other.because ?? null)
-  );
-}
-
-export function useVoiceMessages(runId: string): readonly VoiceMessage[] {
-  const frames = useSyncExternalStore(
-    voiceBufferStore.subscribe,
-    () => voiceBufferStore.get(runId),
-    () => voiceBufferStore.get(runId),
-  );
-  return useMemo(() => voiceRows(frames), [frames]);
 }
 
 export function useInitialize(enabled = true) {
@@ -717,6 +597,29 @@ export function useRunEvents(runId: string, enabled = true) {
   });
 }
 
+/**
+ * A plan the run holds, by its digest. The document never changes under it, and what is known of
+ * its proofs does: `proofs` is how they stand, so another state of them reads it again.
+ */
+export function useRunPlan(runId: string, document: string, proofs: string) {
+  return useQuery({
+    queryKey: queryKeys.runPlan(runId, document, proofs),
+    queryFn: () => yuntaClient.call("run.plan", { run_id: runId, document }),
+    staleTime: 5_000,
+    placeholderData: keepPreviousData,
+  });
+}
+
+/** What the run changed in `path` up to its commit `head`. */
+export function useRunChanges(runId: string, path: string, head: string) {
+  return useQuery({
+    queryKey: queryKeys.runChanges(runId, path, head),
+    queryFn: () => yuntaClient.call("run.changes", { run_id: runId, path }),
+    staleTime: 5_000,
+    placeholderData: keepPreviousData,
+  });
+}
+
 export function useRunReceipt(runId: string, enabled = true) {
   return useQuery({
     queryKey: queryKeys.runReceipt(runId),
@@ -761,31 +664,6 @@ export function watchWindowFocus(): void {
       window.removeEventListener("visibilitychange", listener);
       window.removeEventListener("focus", listener);
     };
-  });
-}
-
-export function useOpenedPlaces(decisionId: string, enabled: boolean) {
-  return useQuery({
-    queryKey: queryKeys.openedPlaces(decisionId),
-    queryFn: ({ signal }) => yuntaClient.getOpenedPlaces(decisionId, { signal }),
-    enabled: enabled && decisionId.length > 0,
-    staleTime: 0,
-    retry: false,
-  });
-}
-
-export function useRecordOpenedPlace() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (params: DecisionMarkOpenedParams) =>
-      yuntaClient.call("decision.mark_opened", params),
-    onSuccess: (ack, vars) => {
-      if (ack.ok) {
-        queryClient.setQueryData<string[]>(queryKeys.openedPlaces(vars.decision_id), (prev) =>
-          Array.from(new Set([...(prev ?? []), vars.place])),
-        );
-      }
-    },
   });
 }
 
@@ -1538,51 +1416,6 @@ export function useRunMutations() {
         if (!vars.dry_run) {
           invalidateRuns();
         }
-      },
-    }),
-    steerSession: useMutation({
-      mutationFn: (params: SessionMessageParams) => yuntaClient.call("session.steer", params),
-    }),
-    interruptSession: useMutation({
-      mutationFn: (params: SessionMessageParams) => yuntaClient.call("session.interrupt", params),
-    }),
-  };
-}
-
-export function useDecisionMutations() {
-  const qc = useQueryClient();
-  return {
-    addNote: useMutation({
-      mutationFn: (params: DecisionNoteParams) => yuntaClient.call("decision.note", params),
-      onSuccess: (decision) => {
-        qc.setQueryData(queryKeys.decision(decision.run, decision.id), decision);
-        void qc.invalidateQueries({ queryKey: queryKeys.run(decision.run) });
-      },
-    }),
-    resolveDecision: useMutation({
-      mutationFn: (params: DecisionResolveParams) =>
-        yuntaClient.call("decision.resolve", {
-          ...params,
-          return_after_commit: true,
-          supports_criterion_scopes: true,
-        }),
-      onSuccess: ({ run }, vars) => {
-        qc.setQueryData<RunView>(queryKeys.run(run.id), (old) =>
-          old && old.revision > run.revision ? old : run,
-        );
-        const resolved = run.decisions.find((item) => item.id === vars.decision_id && !item.open);
-        if (resolved) {
-          qc.setQueryData<DecisionView>(queryKeys.decision(vars.run_id, vars.decision_id), (old) =>
-            old
-              ? { ...old, open: false, resolved_option: resolved.resolved_option ?? vars.option }
-              : old,
-          );
-        }
-        void qc.invalidateQueries({ queryKey: ["runs"] });
-      },
-      onSettled: (_data, _error, vars) => {
-        void qc.invalidateQueries({ queryKey: queryKeys.run(vars.run_id) });
-        void qc.invalidateQueries({ queryKey: queryKeys.decision(vars.run_id, vars.decision_id) });
       },
     }),
   };

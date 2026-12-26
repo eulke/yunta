@@ -32,15 +32,21 @@ pub enum PullRequestState {
 }
 
 impl PullRequestState {
-    /// Maps a forge PR state to the option name expected by an `external: pull_request` gate.
-    pub fn gate_option_name(self) -> Option<&'static str> {
+    /// The state as the log and the view of a run name it.
+    pub const fn name(self) -> &'static str {
         match self {
-            Self::Open => None,
-            Self::Approved => Some("approved"),
-            Self::ChangesRequested => Some("changes_requested"),
-            Self::Merged => Some("merged"),
-            Self::Closed => Some("closed"),
+            Self::Open => "open",
+            Self::Approved => "approved",
+            Self::ChangesRequested => "changes_requested",
+            Self::Merged => "merged",
+            Self::Closed => "closed",
         }
+    }
+
+    /// The option of an `external: pull_request` gate this state answers. An open pull request
+    /// answers none.
+    pub fn gate_option_name(self) -> Option<&'static str> {
+        (self != Self::Open).then(|| self.name())
     }
 }
 

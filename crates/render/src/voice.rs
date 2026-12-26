@@ -1,14 +1,37 @@
-//! Native clients share live tool summaries. A missing result is not a success.
+//! The calls of an agent in words, for the pages and for the window of a run. A call nobody said
+//! the end of is no success.
 
 use yunta_protocol::views::ToolCallView;
 
-#[must_use]
-pub fn status(kind: &str) -> &'static str {
-    match kind {
-        "tool_finished" => "finished",
-        "tool_error" => "failed",
-        "tool_started" => "running",
-        _ => "incomplete",
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallStatus {
+    Running,
+    Finished,
+    Failed,
+    /// Its turn is over and nobody said how it ended.
+    Incomplete,
+}
+
+impl CallStatus {
+    /// By the kind of the frame that carries the call.
+    #[must_use]
+    pub fn of(kind: &str) -> Self {
+        match kind {
+            "tool_finished" => Self::Finished,
+            "tool_error" => Self::Failed,
+            "tool_started" => Self::Running,
+            _ => Self::Incomplete,
+        }
+    }
+
+    #[must_use]
+    pub const fn words(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Finished => "finished",
+            Self::Failed => "failed",
+            Self::Incomplete => "incomplete",
+        }
     }
 }
 
@@ -52,32 +75,6 @@ pub fn preview(tool: &ToolCallView) -> String {
         .to_owned()
 }
 
-#[must_use]
-pub fn details(tool: &ToolCallView, status: &str) -> String {
-    let mut lines = vec![tool.name.clone()];
-    if let Some(command) = &tool.command {
-        lines.push(format!("Command\n{command}"));
-    }
-    if let Some(args) = &tool.arguments {
-        lines.push(format!("Arguments\n{args}"));
-    }
-    if let Some(code) = tool.exit_code {
-        lines.push(format!("Exit code {code}"));
-    }
-    let label = if status == "failed" {
-        "Error"
-    } else {
-        "Result"
-    };
-    let result = tool.result.as_deref().unwrap_or(match status {
-        "running" => "Waiting for the tool…",
-        "incomplete" => "No final status received.",
-        _ => "No output provided.",
-    });
-    lines.push(format!("{label}\n{result}"));
-    lines.join("\n\n")
-}
-
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Group {
     pub count: usize,
@@ -87,31 +84,31 @@ pub struct Group {
 }
 
 impl Group {
-    pub fn add(&mut self, status: &str) {
+    pub fn add(&mut self, status: CallStatus) {
         self.count += 1;
         match status {
-            "failed" => self.failed += 1,
-            "running" => self.running += 1,
-            "finished" => {}
-            _ => self.incomplete += 1,
+            CallStatus::Failed => self.failed += 1,
+            CallStatus::Running => self.running += 1,
+            CallStatus::Finished => {}
+            CallStatus::Incomplete => self.incomplete += 1,
         }
     }
 
     #[must_use]
     pub fn summary(self) -> String {
         let mut summary = format!("{} tools", self.count);
-        for (n, label) in [
-            (self.failed, "failed"),
-            (self.running, "running"),
-            (self.incomplete, "incomplete"),
+        for (n, status) in [
+            (self.failed, CallStatus::Failed),
+            (self.running, CallStatus::Running),
+            (self.incomplete, CallStatus::Incomplete),
             (
                 self.count
                     .saturating_sub(self.failed + self.running + self.incomplete),
-                "finished",
+                CallStatus::Finished,
             ),
         ] {
             if n > 0 {
-                summary.push_str(&format!(" · {n} {label}"));
+                summary.push_str(&format!(" · {n} {}", status.words()));
             }
         }
         summary

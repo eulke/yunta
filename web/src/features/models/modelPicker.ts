@@ -277,8 +277,18 @@ export class ModelLists {
     }
   }
 
+  /** The connection dropped with a question on its way, which never gets its answer. */
+  connectionDropped(): void {
+    this.asked = null;
+  }
+
   isChecking(): boolean {
     return this.asked !== null;
+  }
+
+  /** Whether the first answer is on its way: nothing here comes from the daemon yet. */
+  waitsForTheFirst(): boolean {
+    return this.lists === null && this.asked !== null;
   }
 
   /** The providers, in the order the daemon gives them. */

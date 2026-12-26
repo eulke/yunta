@@ -34,17 +34,20 @@ use std::ops::Range;
 use ratatui::layout::Position;
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers};
 use yunta_domain::event::RunStatus;
-use yunta_domain::id::RunId;
+use yunta_domain::id::{NodePath, RunId};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
-    ModelRefresh, PreflightMode, RunPreflightParams, RunRequest, RunStartParams, RunStartResult,
+    ModelRefresh, PreflightMode, RunIdParams, RunPreflightParams, RunRequest, RunStartParams,
+    RunStartResult,
 };
+use yunta_protocol::thread::{Addressee, AddresseeKind, Outlook, RunThread};
 use yunta_protocol::views::{ProjectView, RunView};
 use yunta_render::new_run::{ListedProject, PillKind, Question};
-use yunta_testkit::model_picker::{CaseLists, ListChange};
+use yunta_render::run_window::Call;
+use yunta_testkit::model_picker::{CaseLists, ListChange, ShownList};
 use yunta_testkit::new_run::{
-    NewRunScript, ScriptCase, ShownModels, ShownPill, ShownPillState, ShownRun, ShownStepModels,
-    ShownStepRow, Step, Verdict, REQUEST_FIELD,
+    NewRunScript, ScriptCase, ShownPill, ShownPillState, ShownRun, ShownStepModels, ShownStepRow,
+    Step, Verdict, REQUEST_FIELD,
 };
 
 use super::*;
@@ -52,7 +55,7 @@ use crate::intent::{Effect, NewRunId, News};
 use crate::state::{seeded_app, ScreenId};
 use crate::views::buffer_to_plain_lines;
 use crate::views::tests::painted::{
-    dock_in_text, in_text, read_footer, same, Grid, Ink, Outcome, PaintedPicker, PaintedPopup,
+    dock_in_text, lists, read_footer, same, Grid, Ink, Outcome, PaintedPicker, PaintedPopup,
     PressesPicker, Watched, MOST_KEYS,
 };
 
@@ -66,6 +69,9 @@ const SMALL: (u16, u16) = (60, 24);
 
 /// The rows of a grid where nothing of the script scrolls.
 const TALL: u16 = 120;
+
+/// What the empty box of a started run says.
+const PROMPT: &str = "Message builder…";
 
 /// The project the terminal is opened in, which the script knows nothing of.
 const OPENED_PROJECT: &str = "storefront";
@@ -121,13 +127,18 @@ fn run_cases(
     whole: (u16, u16),
     theme: &TuiTheme,
 ) {
-    let failed: Vec<String> = cases
-        .iter()
-        .filter_map(|case| {
-            let why = run(script, case, size, whole, theme).err()?;
-            Some(format!("{}: {why}", case.name))
-        })
-        .collect();
+    // A screen of its own for each case, so they run at once.
+    let failed: Vec<String> = std::thread::scope(|scope| {
+        let running: Vec<_> = cases
+            .iter()
+            .map(|case| scope.spawn(move || (&case.name, run(script, case, size, whole, theme))))
+            .collect();
+        let ended = running.into_iter().filter_map(|one| {
+            let (name, ended) = one.join().expect("a case ends");
+            Some(format!("{name}: {}", ended.err()?))
+        });
+        ended.collect()
+    });
     assert!(
         failed.is_empty(),
         "{} of {} cases fail at {size:?}:\n{}",
@@ -467,8 +478,8 @@ impl<'a> Driver<'a> {
 
     fn go_to_runs(&mut self) -> Outcome {
         for _ in 0..MOST_KEYS {
-            let seen = self.paint();
-            if seen.rows.first().is_some_and(|row| row.contains("/ Runs")) {
+            self.paint();
+            if self.app.screen == ScreenId::Runs {
                 return Ok(());
             }
             self.press(KeyCode::Esc);
@@ -644,29 +655,78 @@ impl<'a> Driver<'a> {
                     params: Box::default(),
                 };
                 self.tell(start.decode_response(answer.map_err(|error| error.to_string())?));
-                return self.page_warns_of(says);
+                let run = self.started(&request);
+                let builder = Addressee {
+                    to: AddresseeKind::NextAgent {
+                        node: NodePath::parse("build").expect("the step has a path"),
+                    },
+                    label: "builder".into(),
+                    prompt: PROMPT.into(),
+                    note: None,
+                    external: false,
+                };
+                self.reads_the_run(&run, vec![builder]);
+                return self.window_warns_of(says);
             }
             observed => return self.observe(observed),
         }
         Ok(())
     }
 
-    /// Whether the page of the run warns of `says` and of nothing else.
-    fn page_warns_of(&mut self, says: &[String]) -> Outcome {
-        let edge = self.theme.border_set().top_left;
+    /// Whether the window of the run warns of `says` and of nothing else, over the text of its box.
+    fn window_warns_of(&mut self, says: &[String]) -> Outcome {
+        let border = self.theme.border_set();
+        let within = |row: String| {
+            let row = row.trim().trim_start_matches(border.vertical_left);
+            row.trim_end_matches(border.vertical_right)
+                .trim()
+                .to_owned()
+        };
         let rows = self.paint_on((WIDE.0, TALL)).rows.into_iter();
-        let said = rows
-            .skip_while(|row| !row.starts_with("warning: "))
-            .take_while(|row| !row.starts_with(edge));
-        let said: Vec<String> = said.collect();
-        let said: Vec<&str> = said.iter().flat_map(|row| row.split_whitespace()).collect();
-        let said = said.join(" ");
-        let said = said
-            .split("warning: ")
-            .skip(1)
-            .map(|words| words.trim_end());
+        let the_box = rows.skip_while(|row| !row.trim_start().starts_with(border.top_left));
+        let words = the_box.skip(1).map(within).filter(|row| !row.is_empty());
+        let prompt = self.plain(PROMPT);
+        let over: Vec<String> = words.take_while(|row| *row != prompt).collect();
         let says: Vec<String> = says.iter().map(|words| self.plain(words)).collect();
-        same(&said.map(str::to_string).collect(), &says)
+        same(&over.join(" "), &says.join(" "))
+    }
+
+    /// The daemon answers what the window of `run` reads.
+    fn reads_the_run(&mut self, run: &RunView, takes: Vec<Addressee>) {
+        let this_run = RunIdParams {
+            run_id: run.id.clone(),
+        };
+        let thread = RunThread {
+            run: run.id.clone(),
+            revision: run.revision,
+            outlook: Outlook {
+                text: String::new(),
+                at: None,
+            },
+            moment: String::new(),
+            entries: Vec::new(),
+            addressees: takes,
+        };
+        for (call, answer) in [
+            (Call::ReadRun(this_run.clone()), serde_json::json!(run)),
+            (Call::ReadThread(this_run), serde_json::json!(thread)),
+        ] {
+            self.tell_window(run, call, Ok(answer));
+        }
+    }
+
+    fn tell_window(
+        &mut self,
+        run: &RunView,
+        call: Call,
+        answer: Result<serde_json::Value, ProtocolError>,
+    ) {
+        self.tell(News::RunAnswered {
+            run_id: run.id.clone(),
+            call: call.into(),
+            answer,
+        });
+        self.paint();
     }
 
     fn choose(&mut self, field: &str, value: &str) -> Outcome {
@@ -715,7 +775,7 @@ impl<'a> Driver<'a> {
             Step::StartSent(sent) => match self.sent.pop_front() {
                 Some(Request::Start(params)) => {
                     same(
-                        &(params.return_after_commit, &params.corrects),
+                        &(params.return_after_commit, &params.follows),
                         &(true, &None),
                     )?;
                     same(&params.run, &self.script.request(sent))
@@ -816,24 +876,17 @@ impl<'a> Driver<'a> {
             Step::ModelsShow(stated) => {
                 let seen = self.models()?;
                 let by_step = self.paint_on((WIDE.0, TALL)).keys.contains("c by step");
-                let shown = ShownModels {
-                    title: seen.title,
-                    goes_back: seen.goes_back,
-                    // While a person writes, the key is a letter.
-                    by_step: by_step || (stated.by_step && self.paint().cursor.is_some()),
-                    sections: seen.sections,
-                    no_match: seen.no_match,
+                // While a person writes, the key is a letter.
+                let by_step = by_step || (stated.by_step && self.paint().cursor.is_some());
+                same(
+                    &(seen.title.as_str(), seen.goes_back, by_step),
+                    &(stated.title.as_str(), stated.goes_back, stated.by_step),
+                )?;
+                let listed = ShownList {
+                    sections: stated.sections.clone(),
+                    no_match: stated.no_match.clone(),
                 };
-                let sections = stated.sections.iter();
-                let stated = ShownModels {
-                    sections: sections.map(|each| in_text(each, self.theme)).collect(),
-                    no_match: stated
-                        .no_match
-                        .as_ref()
-                        .map(|words| self.theme.words(words)),
-                    ..stated.clone()
-                };
-                same(&shown, &stated)
+                lists(seen, &listed, self.theme)
             }
             Step::PickedModelIs { provider, model } => {
                 self.models()?;

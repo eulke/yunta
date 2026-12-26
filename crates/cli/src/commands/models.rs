@@ -103,11 +103,7 @@ pub(super) async fn goes_on_with_another(
         let _asks_next = next.models_listed(refresh, lists(ctx, refresh).await);
         next.providers_read(&providers(ctx).await);
     }
-    let was = stopped.model.as_ref();
-    let another = next.pick().filter(|pick| {
-        was.is_none_or(|was| pick.provider.as_ref() != Some(&was.provider) || pick.model != was.id)
-    });
-    let written = another.and_then(|pick| {
+    let written = next.pick().and_then(|pick| {
         let written = format!("{}/{}", pick.provider?, pick.model);
         Some(shlex::try_quote(&written).ok()?.into_owned())
     });

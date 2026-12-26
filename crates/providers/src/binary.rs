@@ -16,15 +16,33 @@ use yunta_sandbox::host_paths::HostPaths;
 /// 256-byte prefix matches typical kernel interpreter line limits so shebang inspection never scans full binaries.
 const MAX_SHEBANG_BYTES: usize = 256;
 
+/// Where Homebrew installs on Apple silicon and on Linux. On an Intel Mac it is `/usr/local`,
+/// which no read mode hides.
+const HOMEBREW_PREFIXES: [&str; 2] = ["/opt/homebrew", "/home/linuxbrew/.linuxbrew"];
+
+/// What a program installed by Homebrew runs from. The rest of `etc`, and `var`, hold the
+/// settings and the data of the services of this machine.
+const HOMEBREW_SOFTWARE: [&str; 8] = [
+    "Caskroom",
+    "Cellar",
+    "bin",
+    "etc/ca-certificates",
+    "etc/openssl@3",
+    "lib",
+    "opt",
+    "share",
+];
+
 /// Resolved provider binary preserving the `PATH` launch path for shim managers alongside
-/// its canonical target and tight `$HOME`-resident toolchain directories (never `$HOME` itself).
+/// its canonical target and its tight toolchain directories (never `$HOME` itself).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedProviderBinary {
     /// Located executable path to invoke so shim managers (such as Volta and mise) observe the expected `argv[0]`.
     pub launch_path: PathBuf,
     /// Canonicalized target path after symlink resolution, added to OS confinement read grants.
     pub canonical_path: PathBuf,
-    /// Tight `$HOME`-resident toolchain directories needed to read the executable and its interpreter.
+    /// Tight toolchain directories, in `$HOME` or outside the system's own, needed to read the
+    /// executable and its interpreter.
     pub readable_toolchain_dirs: Vec<PathBuf>,
 }
 
@@ -73,8 +91,8 @@ impl ResolvedProviderBinary {
 }
 
 /// Resolves `program` against `path_var`, preserving the located `launch_path` for shim managers
-/// (Volta, mise, asdf) while collecting its canonical symlink target and tight `$HOME`-resident
-/// toolchain directories (such as `~/.local/bin`, `~/.cargo/bin`, `~/.nvm/versions/node/<ver>`).
+/// (Volta, mise, asdf) while collecting its canonical symlink target and its tight toolchain
+/// directories (such as `~/.local/bin`, `~/.nvm/versions/node/<ver>` or `/opt/<package>`).
 #[must_use]
 pub fn resolve_provider_binary(
     program: &Path,
@@ -86,16 +104,19 @@ pub fn resolve_provider_binary(
     let canon_home = canonicalize_best_effort(home);
 
     let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
-    collect_home_toolchain_dir(&located, home, &canon_home, &mut dirs);
-    collect_home_toolchain_dir(&canonical, home, &canon_home, &mut dirs);
+    let mut collect = |program: &Path| {
+        collect_home_toolchain_dir(program, home, &canon_home, &mut dirs);
+        collect_package_dirs(program, &mut dirs);
+    };
+    collect(&located);
+    collect(&canonical);
 
     // If the executable is a script with `#!/usr/bin/env <interp>` or `#!<abs_path>`, also
-    // allow reading the resolved interpreter's `$HOME` toolchain directory (for example nvm node).
+    // allow reading the resolved interpreter's toolchain directory (for example nvm node).
     if let Some(interp) = read_shebang_interpreter(&canonical) {
         if let Some(interp_path) = locate_binary(Path::new(&interp), path_var) {
-            let interp_canon = canonicalize_best_effort(&interp_path);
-            collect_home_toolchain_dir(&interp_path, home, &canon_home, &mut dirs);
-            collect_home_toolchain_dir(&interp_canon, home, &canon_home, &mut dirs);
+            collect(&interp_path);
+            collect(&canonicalize_best_effort(&interp_path));
         }
     }
 
@@ -182,6 +203,32 @@ fn read_shebang_interpreter(path: &Path) -> Option<String> {
         }
     } else {
         Some(first.to_string())
+    }
+}
+
+/// What a program outside the home needs beside itself where a read mode hides `/opt` or `/home`:
+/// the software of the Homebrew it is in, or its own package.
+fn collect_package_dirs(program: &Path, out: &mut BTreeSet<PathBuf>) {
+    if program
+        .components()
+        .any(|part| part == Component::ParentDir)
+    {
+        return;
+    }
+    let brewed = HOMEBREW_PREFIXES
+        .iter()
+        .find(|prefix| program.starts_with(prefix));
+    if let Some(prefix) = brewed {
+        out.extend(
+            HOMEBREW_SOFTWARE
+                .iter()
+                .map(|part| Path::new(prefix).join(part)),
+        );
+    } else if let Ok(inside) = program.strip_prefix("/opt") {
+        let mut parts = inside.components();
+        if let (Some(package), Some(_)) = (parts.next(), parts.next()) {
+            out.insert(Path::new("/opt").join(package));
+        }
     }
 }
 
@@ -353,6 +400,34 @@ fn collect_home_toolchain_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `etc` and `var` of Homebrew hold what the services of the machine keep.
+    #[test]
+    fn a_program_outside_the_home_opens_its_software_and_no_service() {
+        let opened = |program: &str| {
+            let mut dirs = BTreeSet::new();
+            collect_package_dirs(Path::new(program), &mut dirs);
+            dirs
+        };
+        for prefix in HOMEBREW_PREFIXES.map(Path::new) {
+            let dirs = opened(&prefix.join("bin/claude").to_string_lossy());
+            assert!(dirs.contains(&prefix.join("Cellar")), "{dirs:?}");
+            for service in ["", "etc", "etc/redis.conf", "var", "var/postgresql@18/base"] {
+                let place = prefix.join(service);
+                let shown = dirs.iter().any(|dir| place.starts_with(dir));
+                assert!(!shown, "{place:?} in {dirs:?}");
+            }
+        }
+        let node = PathBuf::from("/opt/node-v26");
+        assert_eq!(opened("/opt/node-v26/bin/node"), BTreeSet::from([node]));
+        for alone in [
+            "/opt/claude",
+            "/usr/local/bin/claude",
+            "/opt/../srv/bin/claude",
+        ] {
+            assert!(opened(alone).is_empty(), "{alone}");
+        }
+    }
 
     #[cfg(unix)]
     #[test]

@@ -698,6 +698,8 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
                 number: 1,
                 url: "https://example.invalid/pr/1".into(),
                 receipt: Digest::of_bytes(b"receipt"),
+                head_branch: "yunta/fix".into(),
+                base_branch: "main".into(),
             },
         })
         .unwrap();
@@ -1143,6 +1145,7 @@ async fn pr_push_recovers_lease_before_pr_opened_and_refuses_foreign_tip() {
                 option: OptionId::parse("retry").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -1246,6 +1249,7 @@ async fn pr_push_recovers_lease_before_pr_opened_and_refuses_foreign_tip() {
                 option: OptionId::parse("retry").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -1346,6 +1350,7 @@ async fn pr_push_recovers_lease_before_pr_opened_and_refuses_foreign_tip() {
                 option: OptionId::parse("retry").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,

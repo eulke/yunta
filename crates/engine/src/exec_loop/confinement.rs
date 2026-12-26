@@ -1259,6 +1259,44 @@ pub fn apply_env_endpoints(
     }
 }
 
+/// The directories at the top of the file system that the operating system runs from: without
+/// them no confined tool or shell starts. macOS keeps `/etc`, `/tmp` and `/var` in `/private`.
+const SYSTEM_ROOTS: [&str; 20] = [
+    "Applications",
+    "Library",
+    "System",
+    "bin",
+    "boot",
+    "dev",
+    "etc",
+    "gnu",
+    "lib",
+    "lib32",
+    "lib64",
+    "libx32",
+    "nix",
+    "private",
+    "proc",
+    "run",
+    "sbin",
+    "snap",
+    "sys",
+    "usr",
+];
+
+/// Every other directory at the top of the file system: homes, mounted disks, what services
+/// keep, and whatever a machine has there that no list foresees.
+fn roots_of_people_and_services() -> Vec<PathBuf> {
+    let entries = std::fs::read_dir("/").into_iter().flatten().flatten();
+    entries
+        .filter(|entry| {
+            let name = entry.file_name();
+            !SYSTEM_ROOTS.iter().any(|root| name == *root) && entry.path().is_dir()
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
 fn build_read_boundaries(
     config: &Config,
     host_paths: &HostPaths,
@@ -1325,21 +1363,11 @@ fn build_read_boundaries(
                 .iter()
                 .map(|r| canonicalize_best_effort(r))
                 .collect();
-            // In strict `allowlist` mode, mask non-system top-level user/data filesystem roots
-            // outside `permissions.read.allow` (keeping runtime system dirs like `/usr`, `/bin`,
-            // `/lib`, `/System` intact so confined tools and shells can still execute). Skip a
-            // synthetic root when a trusted `read.allow` entry explicitly targets that exact root.
-            for root in [
-                "/home", "/Users", "/root", "/var", "/opt", "/srv", "/mnt", "/media", "/tmp",
-            ] {
-                let p = Path::new(root);
-                if p.exists() {
-                    let canon_p = canonicalize_best_effort(p);
-                    if !canon_readable_exact.iter().any(|r| r == &canon_p)
-                        && !unreadable.iter().any(|existing| existing == p)
-                    {
-                        unreadable.push(p.to_path_buf());
-                    }
+            // Skip a root when a trusted `read.allow` entry explicitly targets that exact root.
+            for root in roots_of_people_and_services() {
+                let canon_root = canonicalize_best_effort(&root);
+                if !canon_readable_exact.contains(&canon_root) && !unreadable.contains(&root) {
+                    unreadable.push(root);
                 }
             }
             for deny in &config.host.read.deny {
@@ -2370,6 +2398,38 @@ mod tests {
                     "mode={mode:?}: bwrap ~/.cargo/credentials.toml mask must follow ~/.cargo ro-bind"
                 );
             }
+        }
+    }
+
+    /// `allowlist` holds on a machine that keeps its files where no list would look for them.
+    #[cfg(unix)]
+    #[test]
+    fn allowlist_leaves_only_what_the_system_runs_from() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.host.read.mode = ReadMode::Allowlist;
+        let (unreadable, _) = build_read_boundaries(
+            &config,
+            &yunta_testkit::host::host_paths(root.path().join("home")),
+            &root.path().join("data"),
+            &root.path().join("repo"),
+            &root.path().join("tree"),
+        );
+        for place in [
+            "/Users", "/Volumes", "/cores", "/data", "/home", "/media", "/mnt", "/opt", "/root",
+            "/srv", "/tmp", "/var",
+        ] {
+            let place = Path::new(place);
+            assert_eq!(
+                unreadable.contains(&place.into()),
+                place.is_dir(),
+                "{place:?}"
+            );
+        }
+        for system in [
+            "/Library", "/System", "/bin", "/dev", "/etc", "/lib", "/private", "/sbin", "/usr",
+        ] {
+            assert!(!unreadable.contains(&PathBuf::from(system)), "{system}");
         }
     }
 

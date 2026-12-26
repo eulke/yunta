@@ -1,40 +1,44 @@
-export type DiffLineKind = "context" | "added" | "removed" | "hunk";
+import type { ChangedLine } from "../protocol/generated";
+import type { CodeReader, Fold } from "./codeReader";
 
+/** A stretch of the text of a line, by character. */
 export interface InlineRange {
   start: number;
   end: number;
 }
 
-export interface UnifiedDiffRow {
-  kind: DiffLineKind;
-  lineNo: number;
-  text: string;
-  emphasis?: InlineRange;
+/** One line of code as a screen shows it: of a file, of what a run changed, of what a plan writes. */
+export interface CodeRow {
+  /** `hunk` is a line of a diff that names a place and is no code. */
+  readonly kind: "context" | "added" | "removed" | "hunk";
+  /** The number a person points at it by. */
+  readonly number: number;
+  /**
+   * `number` counts the lines of the base, where the ones a run took out are. Another line can have
+   * the same number.
+   */
+  readonly base: boolean;
+  /** Its number at the base, for a line both sides have. */
+  readonly old: number | null;
+  readonly text: string;
+  /** What tells it from the line it took the place of. */
+  readonly emphasis?: InlineRange;
 }
 
-export interface SplitDiffRow {
-  left: UnifiedDiffRow | null;
-  right: UnifiedDiffRow | null;
+/** Rows that rest folded until a person opens them. */
+export interface CodeFold {
+  readonly id: string;
+  readonly says: string;
+  readonly rows: readonly CodeRow[];
 }
 
-export interface FoldedProofBlock {
-  kind: "fold";
-  id: string;
-  signature: string;
-  startLine: number;
-  endLine: number;
-  lineCount: number;
-  lines: Array<{ lineNo: number; text: string }>;
+export type CodeEntry = CodeRow | CodeFold;
+
+export function isFold(entry: CodeEntry): entry is CodeFold {
+  return "rows" in entry;
 }
 
-export interface ProofCodeLine {
-  kind: "line";
-  lineNo: number;
-  text: string;
-}
-
-export type ProofDisplayEntry = ProofCodeLine | FoldedProofBlock;
-
+/** What parts two lines where one took the place of the other. */
 export function computeIntralineRanges(
   removed: string,
   added: string,
@@ -57,258 +61,146 @@ export function computeIntralineRanges(
   }
   const remEnd = removed.length - suffix;
   const addEnd = added.length - suffix;
-  const out: { removedRange?: InlineRange; addedRange?: InlineRange } = {};
-  if (remEnd > prefix) {
-    out.removedRange = { start: prefix, end: remEnd };
-  }
-  if (addEnd > prefix) {
-    out.addedRange = { start: prefix, end: addEnd };
-  }
-  return out;
+  return {
+    ...(remEnd > prefix ? { removedRange: { start: prefix, end: remEnd } } : {}),
+    ...(addEnd > prefix ? { addedRange: { start: prefix, end: addEnd } } : {}),
+  };
 }
-
-const UNIFIED_HUNK_HEADER_RE = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/;
 
 /**
- * Splits file text into 1-based numbered lines matching `yunta_domain::document::split_lines`:
- * empty string produces zero lines, a single trailing `\n` is stripped so POSIX files do not
- * emit a phantom blank final line, and trailing `\r` is trimmed.
+ * Splits text into lines as `yunta_domain::document::split_lines` does, whose numbers a note names:
+ * no text is no line, the line break that ends a file adds none, and a `\r` before one is part of it.
  */
-export function splitNumberedLines(text: string): Array<[number, string]> {
-  if (text.length === 0) {
-    return [];
-  }
-  const trimmed = text.endsWith("\n") ? text.slice(0, -1) : text;
-  return trimmed
-    .split("\n")
-    .map((line, i) => [i + 1, line.endsWith("\r") ? line.slice(0, -1) : line]);
+function splitLines(text: string): string[] {
+  if (text.length === 0) return [];
+  const lines = (text.endsWith("\n") ? text.slice(0, -1) : text).split("\n");
+  return lines.map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
 }
 
-export function looksLikeUnifiedDiff(lines: ReadonlyArray<[number, string]>): boolean {
-  let hasMinusHeader = false;
-  let hasPlusHeader = false;
-  for (const [, text] of lines) {
-    if (UNIFIED_HUNK_HEADER_RE.test(text)) {
-      return true;
-    }
-    if (text.startsWith("--- ")) {
-      hasMinusHeader = true;
-    } else if (text.startsWith("+++ ")) {
-      hasPlusHeader = true;
-    }
-  }
-  return hasMinusHeader && hasPlusHeader;
+export function rowsOfText(text: string): CodeRow[] {
+  return splitLines(text).map((line, at) => row("context", at + 1, line));
 }
 
-export function buildUnifiedDiffRows(
-  numberedLines: ReadonlyArray<[number, string]>,
-  allowDiffDetection = true,
-): UnifiedDiffRow[] {
-  const isDiff = allowDiffDetection && looksLikeUnifiedDiff(numberedLines);
-  const rows: UnifiedDiffRow[] = [];
-
-  for (const [lineNo, raw] of numberedLines) {
-    if (!isDiff) {
-      rows.push({
-        kind: "context",
-        lineNo,
-        text: raw,
-      });
-      continue;
-    }
-
-    if (UNIFIED_HUNK_HEADER_RE.test(raw) || raw.startsWith("+++ ") || raw.startsWith("--- ")) {
-      rows.push({ kind: "hunk", lineNo, text: raw });
-      continue;
-    }
-    if (raw.startsWith("+")) {
-      rows.push({
-        kind: "added",
-        lineNo,
-        text: raw.slice(1),
-      });
-      continue;
-    }
-    if (raw.startsWith("-")) {
-      rows.push({
-        kind: "removed",
-        lineNo,
-        text: raw.slice(1),
-      });
-      continue;
-    }
-    const content = raw.startsWith(" ") ? raw.slice(1) : raw;
-    rows.push({
-      kind: "context",
-      lineNo,
-      text: content,
-    });
-  }
-
-  // Pair consecutive removed/added runs for offset-based intraline emphasis.
-  let idx = 0;
-  while (idx < rows.length) {
-    if (rows[idx]?.kind !== "removed") {
-      idx++;
-      continue;
-    }
-    const remStart = idx;
-    while (idx < rows.length && rows[idx]?.kind === "removed") {
-      idx++;
-    }
-    const addStart = idx;
-    while (idx < rows.length && rows[idx]?.kind === "added") {
-      idx++;
-    }
-    const pairCount = Math.min(addStart - remStart, idx - addStart);
-    for (let k = 0; k < pairCount; k++) {
-      const remRow = rows[remStart + k];
-      const addRow = rows[addStart + k];
-      if (remRow && addRow) {
-        const { removedRange, addedRange } = computeIntralineRanges(remRow.text, addRow.text);
-        if (removedRange) remRow.emphasis = removedRange;
-        if (addedRange) addRow.emphasis = addedRange;
-      }
-    }
-  }
-
-  return rows;
+function row(kind: CodeRow["kind"], number: number, text: string): CodeRow {
+  return { kind, number, base: false, old: null, text };
 }
-
-export function buildSplitDiffRows(unified: readonly UnifiedDiffRow[]): SplitDiffRow[] {
-  const split: SplitDiffRow[] = [];
-  let idx = 0;
-  while (idx < unified.length) {
-    const row = unified[idx];
-    if (!row) {
-      break;
-    }
-    if (row.kind === "hunk" || row.kind === "context") {
-      split.push({ left: row, right: row });
-      idx++;
-      continue;
-    }
-    if (row.kind === "removed") {
-      const removed: UnifiedDiffRow[] = [];
-      while (idx < unified.length && unified[idx]?.kind === "removed") {
-        const item = unified[idx];
-        if (item) removed.push(item);
-        idx++;
-      }
-      const added: UnifiedDiffRow[] = [];
-      while (idx < unified.length && unified[idx]?.kind === "added") {
-        const item = unified[idx];
-        if (item) added.push(item);
-        idx++;
-      }
-      const maxLen = Math.max(removed.length, added.length);
-      for (let k = 0; k < maxLen; k++) {
-        split.push({
-          left: removed[k] ?? null,
-          right: added[k] ?? null,
-        });
-      }
-      continue;
-    }
-    split.push({ left: null, right: row });
-    idx++;
-  }
-  return split;
-}
-
-const TEST_ATTR_RE =
-  /^\s*(#\[(?:tokio::)?test\b|#\[cfg\(test\)\]|def test_|func Test|it\(|test\(|describe\()/;
-const HELPER_FN_RE =
-  /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn\s+[a-zA-Z0-9_]+|function\s+[a-zA-Z0-9_]+|def\s+[a-zA-Z0-9_]+|func\s+[a-zA-Z0-9_]+)/;
 
 /**
- * Folds non-test helper functions in proof files to a single unnumbered summary row
- * while keeping exact 1-based original line numbers on every visible line.
- * Any folded helper overlapping an active note or anchor line range opens automatically.
+ * The lines of the code a plan proposes, which can be a patch. They keep the number they have in
+ * that text, since it is what a note on them names.
  */
-export function foldProofFileLines(
-  source: string,
-  pinnedLineRanges: ReadonlyArray<{ start: number; end: number }>,
-  expandedFoldIds: ReadonlySet<string>,
-): ProofDisplayEntry[] {
-  if (source.length === 0) {
-    return [];
+export function rowsOfPlannedCode(code: string, reader: CodeReader): CodeRow[] {
+  return withEmphasis(
+    reader.plannedLines(code).map(({ kind, text }, at) => row(kind, at + 1, text)),
+  );
+}
+
+export function rowsOfChange(lines: readonly ChangedLine[]): CodeRow[] {
+  return withEmphasis(
+    lines.map(({ kind, old, new: now, text }) => ({
+      kind,
+      number: (kind === "removed" ? old : now) ?? 0,
+      base: kind === "removed",
+      old: old ?? null,
+      text,
+    })),
+  );
+}
+
+/** The runs of rows of one kind, in order. */
+function runsOf(rows: readonly CodeRow[]): CodeRow[][] {
+  const runs: CodeRow[][] = [];
+  for (const one of rows) {
+    const last = runs.at(-1);
+    if (last?.[0]?.kind === one.kind) last.push(one);
+    else runs.push([one]);
   }
-  const rawLines = source.split("\n");
-  const entries: ProofDisplayEntry[] = [];
-  let i = 0;
-  let prevWasTestAttr = false;
+  return runs;
+}
 
-  while (i < rawLines.length) {
-    const text = rawLines[i] ?? "";
-    const lineNo = i + 1;
+function withEmphasis(rows: readonly CodeRow[]): CodeRow[] {
+  const runs = runsOf(rows);
+  return runs.flatMap((run, at) => {
+    const [before, after] = [runs[at - 1], runs[at + 1]];
+    if (run[0]?.kind === "removed" && after?.[0]?.kind === "added") {
+      return run.map((one, i) => {
+        const other = after[i];
+        const range = other && computeIntralineRanges(one.text, other.text).removedRange;
+        return range ? { ...one, emphasis: range } : one;
+      });
+    }
+    if (run[0]?.kind === "added" && before?.[0]?.kind === "removed") {
+      return run.map((one, i) => {
+        const other = before[i];
+        const range = other && computeIntralineRanges(other.text, one.text).addedRange;
+        return range ? { ...one, emphasis: range } : one;
+      });
+    }
+    return run;
+  });
+}
 
-    if (TEST_ATTR_RE.test(text)) {
-      prevWasTestAttr = true;
-      entries.push({ kind: "line", lineNo, text });
-      i++;
+/** A row of a change side by side: what the base has, and what took its place. */
+export interface CodePair {
+  readonly left: CodeRow | null;
+  readonly right: CodeRow | null;
+}
+
+export function sideBySide(rows: readonly CodeRow[]): CodePair[] {
+  const runs = runsOf(rows);
+  const pairs: CodePair[] = [];
+  for (let at = 0; at < runs.length; at++) {
+    const run = runs[at] ?? [];
+    if (run[0]?.kind !== "removed" && run[0]?.kind !== "added") {
+      pairs.push(...run.map((one) => ({ left: one, right: one })));
       continue;
     }
-
-    const isHelperStart = !prevWasTestAttr && HELPER_FN_RE.test(text) && !/\btest_/i.test(text);
-    if (text.trim().length > 0 && !text.trim().startsWith("#[")) {
-      prevWasTestAttr = false;
+    const removed = run[0].kind === "removed" ? run : [];
+    const next = runs[at + 1];
+    const added = run[0].kind === "added" ? run : next?.[0]?.kind === "added" ? next : [];
+    if (removed.length > 0 && added.length > 0) at++;
+    for (let i = 0; i < Math.max(removed.length, added.length); i++) {
+      pairs.push({ left: removed[i] ?? null, right: added[i] ?? null });
     }
-
-    if (isHelperStart && text.includes("{")) {
-      let depth = 0;
-      let j = i;
-      let sawBrace = false;
-      while (j < rawLines.length) {
-        const candidate = rawLines[j] ?? "";
-        for (const ch of candidate) {
-          if (ch === "{") {
-            depth++;
-            sawBrace = true;
-          } else if (ch === "}") {
-            depth--;
-          }
-        }
-        if (sawBrace && depth <= 0) {
-          break;
-        }
-        j++;
-      }
-
-      const endIdx = Math.min(j, rawLines.length - 1);
-      const spanLen = endIdx - i + 1;
-      if (sawBrace && depth === 0 && spanLen >= 4) {
-        const startLine = i + 1;
-        const endLine = endIdx + 1;
-        const foldId = `fold-${startLine}-${endLine}`;
-        const overlapsPinned = pinnedLineRanges.some(
-          (r) => r.start <= endLine && r.end >= startLine,
-        );
-        if (!overlapsPinned && !expandedFoldIds.has(foldId)) {
-          const lines: Array<{ lineNo: number; text: string }> = [];
-          for (let k = i; k <= endIdx; k++) {
-            lines.push({ lineNo: k + 1, text: rawLines[k] ?? "" });
-          }
-          const sigMatch = /^([^{]*)/.exec(text);
-          const signature = (sigMatch?.[1] ?? text).trim();
-          entries.push({
-            kind: "fold",
-            id: foldId,
-            signature,
-            startLine,
-            endLine,
-            lineCount: spanLen,
-            lines,
-          });
-          i = endIdx + 1;
-          continue;
-        }
-      }
-    }
-
-    entries.push({ kind: "line", lineNo, text });
-    i++;
   }
+  return pairs;
+}
 
-  return entries;
+/** `rows` with `folds` in the place of the ones they hide. A fold counts the rows from 1. */
+export function foldRows(rows: readonly CodeRow[], folds: readonly Fold[]): readonly CodeEntry[] {
+  const entries: CodeEntry[][] = [];
+  let at = 0;
+  for (const { first, last, says } of folds) {
+    const hidden = rows.slice(first - 1, last);
+    const id = `${hidden[0]?.number}-${hidden.at(-1)?.number}`;
+    entries.push(rows.slice(at, first - 1), [{ id, says, rows: hidden }]);
+    at = last;
+  }
+  entries.push(rows.slice(at));
+  return entries.flat();
+}
+
+/** The code a person reads: a proof, what a plan writes, or what the run changed in a file. */
+export type Code =
+  | { readonly kind: "proof" | "planned"; readonly text: string }
+  | { readonly kind: "change"; readonly lines: readonly ChangedLine[] };
+
+/** The lines of a piece of code, and what of them rests folded while others stay in sight. */
+export interface ReadCode {
+  readonly rows: readonly CodeRow[];
+  readonly folds: (inSight: readonly number[]) => readonly Fold[];
+}
+
+export function readCode(path: string, code: Code, reader: CodeReader): ReadCode {
+  if (code.kind === "proof") {
+    const { text } = code;
+    return {
+      rows: rowsOfText(text),
+      folds: (inSight) => reader.foldsOfProof(path, text, inSight),
+    };
+  }
+  const rows =
+    code.kind === "change" ? rowsOfChange(code.lines) : rowsOfPlannedCode(code.text, reader);
+  const changed = rows.flatMap(({ kind }, at) => (kind === "context" ? [] : [at + 1]));
+  return { rows, folds: (inSight) => reader.foldsOfChange(rows.length, changed, inSight) };
 }

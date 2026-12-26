@@ -1,0 +1,210 @@
+import { Link, useLocation } from "@tanstack/react-router";
+import { ArrowLeft, Ellipsis, MessageCircleQuestion } from "lucide-react";
+import { DropdownMenu } from "radix-ui";
+import { useEffect, useRef, useState } from "react";
+import { RouteRail } from "../../components/RouteRail";
+import { copyText } from "../../lib/ui-helpers";
+import { useRunScreen } from "./runScreen";
+import { type MenuAct, RESUME_FROM_CHECKPOINT, type Standing } from "./runWindow";
+import { useClock, useWindow } from "./useLiveRun";
+
+const TONES: Record<Standing, string> = {
+  Running: "accent",
+  "Needs you": "caution",
+  "Waiting for an approver": "plain",
+  Stopped: "bad",
+  Delivered: "good",
+  "Finished without changes": "plain",
+  Closed: "plain",
+};
+
+/** What the run is doing, whether it needs the reader, and everything that opens from it. */
+export function Header({
+  leads,
+  onPick,
+}: {
+  /** Whether an item of the menu leads somewhere from here. */
+  leads: (item: MenuAct) => boolean;
+  onPick: (item: MenuAct) => void;
+}) {
+  const { live, open, openChat, goTo } = useRunScreen();
+  const now = useClock(live);
+  const model = useWindow(live);
+  const header = model.header(now);
+  // Where the thread goes says why there is none.
+  const lines = header?.lines.filter(({ text }) => text !== model.untold?.text) ?? [];
+  const back = useLocation({ select: ({ state }) => state.runList });
+  const moment = model.thread?.moment;
+  return (
+    <header className="run-head">
+      <div className="run-col">
+        <div className="run-title">
+          <Link
+            to="/work"
+            search={back?.filters ?? {}}
+            state={{ returnRow: back?.id }}
+            className="run-back"
+            aria-label="Runs"
+            title="Runs"
+          >
+            <ArrowLeft aria-hidden />
+          </Link>
+          <h1>{header?.title ?? "Run"}</h1>
+        </div>
+        {header ? (
+          <>
+            <div className="run-meta">
+              <Status standing={header.standing} calm={header.calm} />
+              <button
+                type="button"
+                className="run-link run-opens-record"
+                onClick={() => open({ kind: "record", section: "events" })}
+              >
+                Record
+              </button>
+              {model.sideChatIsOpen ? null : (
+                <button
+                  type="button"
+                  id={SIDE_CHAT_BUTTON}
+                  className="run-opens-chat"
+                  onClick={openChat}
+                >
+                  <MessageCircleQuestion aria-hidden />
+                  Side chat
+                </button>
+              )}
+              <Menu items={header.menu.filter(({ does }) => leads(does))} onPick={onPick} />
+            </div>
+            <RouteRail
+              stops={model.run?.route.stops ?? []}
+              way={{ entryOf: (step) => model.entryOf(step), goTo }}
+            />
+            {lines.map(({ tone, text }, at) => (
+              <p key={text} className="run-line run-notice" data-tone={tone}>
+                <span>{text}</span>
+                {header.offersCheckpoint && at === lines.length - 1 ? (
+                  <button
+                    type="button"
+                    className="run-link"
+                    onClick={() => live.act({ kind: "resume_from_checkpoint" })}
+                  >
+                    {RESUME_FROM_CHECKPOINT}
+                  </button>
+                ) : null}
+              </p>
+            ))}
+          </>
+        ) : null}
+        {/* The one thing the window says aloud while the run goes on by itself. */}
+        <p className="sr-only" aria-live="polite">
+          {moment}
+        </p>
+      </div>
+    </header>
+  );
+}
+
+/** The id of the button that opens the side chat, which takes the focus back from it. */
+export const SIDE_CHAT_BUTTON = "run-side-chat-button";
+
+export function Status({ standing, calm }: { standing: Standing; calm: string }) {
+  return (
+    <>
+      <span className="run-status" data-tone={TONES[standing]}>
+        {standing}
+      </span>
+      {calm ? <span className="run-calm">{calm}</span> : null}
+    </>
+  );
+}
+
+function Menu({
+  items,
+  onPick,
+}: {
+  items: readonly { readonly does: MenuAct; readonly label: string }[];
+  onPick: (item: MenuAct) => void;
+}) {
+  const [isOpen, setIsOpen] = useState(false);
+  return (
+    <DropdownMenu.Root open={isOpen} onOpenChange={setIsOpen}>
+      <DropdownMenu.Trigger asChild>
+        <button type="button" className="run-menu-button" aria-label="More actions">
+          <Ellipsis aria-hidden />
+        </button>
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content
+          align="end"
+          sideOffset={6}
+          collisionPadding={8}
+          className="run-menu"
+          // What was picked gives the focus: the confirmation it opened, or the button again.
+          onCloseAutoFocus={(event) => {
+            if (document.activeElement && document.activeElement !== document.body) {
+              event.preventDefault();
+            }
+          }}
+        >
+          {items.map(({ does, label }) => {
+            const copies = COPIES[does];
+            return copies ? (
+              <CopyItem key={does} label={label} copies={copies} onDone={() => setIsOpen(false)} />
+            ) : (
+              <DropdownMenu.Item key={does} onSelect={() => onPick(does)}>
+                {label}
+              </DropdownMenu.Item>
+            );
+          })}
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+  );
+}
+
+/** What an item copies, and what it says where the browser does not let it. */
+interface Copies {
+  readonly text: (run: string) => string;
+  readonly elsewhere: string;
+}
+
+const COPIES: Partial<Record<MenuAct, Copies>> = {
+  copy_link: { text: () => window.location.href, elsewhere: "Copy it from the address bar" },
+  copy_run_id: { text: (run) => run, elsewhere: "Copy it from Record › Details" },
+};
+const COPIED = "Copied";
+/** Long enough to read `Copied` before the menu goes. */
+const COPIED_MS = 1_000;
+
+/** An item that copies. The menu stays until it says what came of it. */
+function CopyItem({
+  label,
+  copies,
+  onDone,
+}: {
+  label: string;
+  copies: Copies;
+  onDone: () => void;
+}) {
+  const { live } = useRunScreen();
+  const [came, setCame] = useState<string | null>(null);
+  const done = useRef(onDone);
+  done.current = onDone;
+  useEffect(() => {
+    if (came !== COPIED) return;
+    const timer = setTimeout(() => done.current(), COPIED_MS);
+    return () => clearTimeout(timer);
+  }, [came]);
+  return (
+    <DropdownMenu.Item
+      onSelect={(event) => {
+        event.preventDefault();
+        void copyText(copies.text(live.model.id)).then((copied) =>
+          setCame(copied ? COPIED : copies.elsewhere),
+        );
+      }}
+    >
+      <span aria-live="polite">{came ?? label}</span>
+    </DropdownMenu.Item>
+  );
+}

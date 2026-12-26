@@ -48,16 +48,14 @@ pub(crate) enum Part {
     Fallbacks,
 }
 
-/// A person chooses who takes over from a runner, from the conversation where another model came in
-/// for it.
+/// A person chooses who takes over from a runner, from the window of a run where another model came
+/// in for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ChoosingTakeover {
     /// The layer they choose in.
     scope: SettingsScope,
     /// The runner whose list opens once that layer has it on display. `None` when it has opened.
     waits_for: Option<String>,
-    /// The screen they came from.
-    from: ScreenId,
 }
 
 /// The runners of one layer, with where the keys are.
@@ -253,10 +251,8 @@ impl TuiApp {
     /// display. The one of a project that is not open here is out of reach, so its runners are
     /// chosen for the person.
     pub(crate) fn choose_who_takes_over(&mut self, runner: String) -> UpdateOutcome {
-        let project = self
-            .active_run
-            .as_ref()
-            .and_then(|run| run.project.as_deref());
+        let run = self.shown_run();
+        let project = run.as_ref().and_then(|run| run.project.as_deref());
         let opened = self.new_runs.opened_name();
         let is_another = project.zip(opened).is_some_and(|(of, opened)| of != opened);
         let scope = if is_another {
@@ -267,7 +263,6 @@ impl TuiApp {
         self.choosing_takeover = Some(ChoosingTakeover {
             scope,
             waits_for: Some(runner),
-            from: self.screen,
         });
         self.open_settings_scope(scope)
     }
@@ -303,13 +298,15 @@ impl TuiApp {
         Vec::new()
     }
 
-    /// The conversation a person came to Settings from, to go back to it.
-    pub(crate) fn back_from_choosing(&mut self) -> Option<ScreenId> {
+    /// Takes a person who came to Settings from the window of a run back to it. What they saved
+    /// can change what the run offers, so it is read again.
+    pub(crate) fn back_from_choosing(&mut self) -> Option<Vec<Effect>> {
         let choosing = self.choosing_takeover.take()?;
+        self.screen = ScreenId::Run;
         if self.config_state(choosing.scope).dirty {
-            self.notice = Some("Draft preserved. Save it in Settings to use it.".into());
+            self.tell_the_shown_run("Draft preserved. Save it in Settings to use it.");
         }
-        Some(choosing.from)
+        Some(self.come_back_to_the_run())
     }
 
     /// Goes to the part of the selected runner at the left or at the right. Says whether a runner

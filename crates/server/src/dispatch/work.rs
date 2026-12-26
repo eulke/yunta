@@ -711,10 +711,10 @@ impl Dispatcher {
         )
         .hex()
         .to_string();
-        // Ordinary retries must match persisted signatures. A correction also binds its
-        // source. When to return the response has no bearing on either request.
-        let signed = match &params.corrects {
-            Some(source) => serde_json::to_vec(&(&*req, source)),
+        // Ordinary retries must match persisted signatures. A run that follows another also binds
+        // that one. When to return the response has no bearing on either request.
+        let signed = match &params.follows {
+            Some(earlier) => serde_json::to_vec(&(&*req, earlier)),
             None => serde_json::to_vec(req),
         }
         .map_err(storage_error)?;

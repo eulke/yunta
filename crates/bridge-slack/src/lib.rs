@@ -949,6 +949,8 @@ async fn prepare_slack_public_event(
                     &DecisionGetParams {
                         run_id: ev.run_id.clone(),
                         decision_id: dec_id.clone(),
+                        text: None,
+                        notes: Vec::new(),
                     },
                 )
                 .await?;
@@ -983,11 +985,14 @@ async fn prepare_slack_public_event(
             card.plain_fallback = format!("{revision}\n{}", card.plain_fallback);
             card.blocks.insert(0, markdown_section_block(revision));
             if dec.kind == yunta_domain::event::DecisionKind::Failure {
-                let detail = yunta_render::views::failure_summary(&run, Some(&dec.node))
-                    .unwrap_or_else(|| {
-                        "Diagnostic unavailable. Inspect this step in Yunta.".into()
-                    });
-                let headline = format!("Step failed · {detail}");
+                let checks = yunta_render::views::checks_failed(&dec.node, dec.about_the_checks);
+                let headline = checks.unwrap_or_else(|| {
+                    let detail = yunta_render::views::failure_summary(&run, Some(&dec.node))
+                        .unwrap_or_else(|| {
+                            "Diagnostic unavailable. Inspect this step in Yunta.".into()
+                        });
+                    format!("Step failed · {detail}")
+                });
                 card.plain_fallback = format!("{headline}\n{}", card.plain_fallback);
                 card.blocks.insert(0, markdown_section_block(headline));
             }
@@ -2996,6 +3001,8 @@ async fn handle_slack_message_shortcut(
             &DecisionGetParams {
                 run_id: run_id.clone(),
                 decision_id: decision_id.clone(),
+                text: None,
+                notes: Vec::new(),
             },
         )
         .await
@@ -3191,6 +3198,8 @@ async fn open_slack_confirmation_modal(
             &DecisionGetParams {
                 run_id: run_id.clone(),
                 decision_id: decision_id.clone(),
+                text: None,
+                notes: Vec::new(),
             },
         )
         .await
@@ -3419,6 +3428,8 @@ async fn handle_slack_view_submission(
             &DecisionGetParams {
                 run_id: pending.run_id.clone(),
                 decision_id: pending.decision_id.clone(),
+                text: None,
+                notes: Vec::new(),
             },
         )
         .await
@@ -3471,6 +3482,7 @@ async fn handle_slack_view_submission(
         option: pending.answer.option.clone(),
         text: modal_note.or(pending.answer.text.clone()),
         answers: BTreeMap::new(),
+        notes: Vec::new(),
         model: pending.answer.model.clone(),
         delegated_actor: Some(delegated),
         expected_revision: Some(pending.review_rev),
@@ -3678,7 +3690,7 @@ mod tests {
                 pull_request: None,
                 receipt: None,
                 failures: Vec::new(),
-                corrects: None,
+                follows: None,
                 worker_recovery: None,
                 work_item_fingerprint: Some("slack:C-REC:1700000000.000100".into()),
                 project: None,
@@ -3850,7 +3862,7 @@ mod tests {
                 pull_request: None,
                 receipt: None,
                 failures: Vec::new(),
-                corrects: None,
+                follows: None,
                 worker_recovery: None,
                 work_item_fingerprint: Some(fp.into()),
                 project: None,
@@ -4547,7 +4559,7 @@ mod tests {
                 pull_request: None,
                 receipt: None,
                 failures: Vec::new(),
-                corrects: None,
+                follows: None,
                 worker_recovery: None,
                 work_item_fingerprint: Some(fp.into()),
                 project: None,
@@ -4856,7 +4868,7 @@ mod tests {
                 pull_request: None,
                 receipt: None,
                 failures: Vec::new(),
-                corrects: None,
+                follows: None,
                 worker_recovery: None,
                 work_item_fingerprint: Some(fp.into()),
                 project: None,
@@ -6120,7 +6132,7 @@ mod tests {
                 pull_request: None,
                 receipt: None,
                 failures: Vec::new(),
-                corrects: None,
+                follows: None,
                 worker_recovery: None,
                 work_item_fingerprint: fp.map(ToString::to_string),
                 project: None,
@@ -6376,7 +6388,7 @@ mod tests {
                 pull_request: None,
                 receipt: None,
                 failures: Vec::new(),
-                corrects: None,
+                follows: None,
                 worker_recovery: None,
                 work_item_fingerprint: fp.map(ToString::to_string),
                 project: None,

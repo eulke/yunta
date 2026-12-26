@@ -244,6 +244,15 @@ impl<'a, S: SessionRecord> Conversation<'a, S> {
         said
     }
 
+    /// It as each of its sessions left it: with the first alone, then with the first two, and so
+    /// on.
+    pub fn as_it_grew(&self) -> impl Iterator<Item = Self> + '_ {
+        (0..=self.rest.len()).map(|count| Self {
+            first: self.first,
+            rest: self.rest.iter().take(count).copied().collect(),
+        })
+    }
+
     pub fn turns(&self) -> impl Iterator<Item = Turn<'a, S>> + '_ {
         let first = Turn {
             session: self.first,
@@ -465,6 +474,13 @@ impl Figure {
         Self::change(&speaker(from, cli), &speaker(to, next_cli)).labeled(Some(label.into()))
     }
 
+    /// The relay to `stand_in`, which `cli` put in the place of another of its models.
+    #[must_use]
+    pub fn of_stand_in(stand_in: &StandInView, cli: Option<KnownCli>) -> Self {
+        let (from, to) = (&stand_in.from, &stand_in.model_name);
+        Self::relay((from, cli), (to, cli), label_of(stand_in.because))
+    }
+
     /// The model `words` of `cli` alone, as something says it already with its level.
     #[must_use]
     pub fn model(words: &str, cli: Option<KnownCli>) -> Self {
@@ -520,6 +536,12 @@ impl Figure {
 
     fn labeled(self, label: Option<Cow<'static, str>>) -> Self {
         Self { label, ..self }
+    }
+
+    /// Whether another model than the one a person picked answered too.
+    #[must_use]
+    pub const fn is_relayed(&self) -> bool {
+        !self.rest.is_empty()
     }
 
     /// Its models in order, each with how it follows the one before.

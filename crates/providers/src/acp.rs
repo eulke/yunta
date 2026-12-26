@@ -7,7 +7,7 @@
 //! cannot escape OS confinement through the daemon.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -1061,7 +1061,18 @@ async fn evaluate_acp_permission(
             (Some(cmd.to_string()), policy.authorize_command(cmd))
         }
         acp_schema::ToolKind::Read | acp_schema::ToolKind::Search => {
-            (None, PermissionDecision::Allow)
+            let named = req.tool_call.fields.locations.as_deref().unwrap_or(&[]);
+            // An agent that does not say where it reads may read anywhere.
+            let anywhere = named.is_empty().then(|| Path::new("/"));
+            let mut places = named
+                .iter()
+                .map(|place| place.path.as_path())
+                .chain(anywhere);
+            let refused = places.find_map(|place| match policy.authorize_read(place) {
+                PermissionDecision::Allow => None,
+                refused => Some((Some(place.to_string_lossy().into_owned()), refused)),
+            });
+            refused.unwrap_or((None, PermissionDecision::Allow))
         }
         acp_schema::ToolKind::Fetch | acp_schema::ToolKind::SwitchMode => (
             None,
@@ -1133,20 +1144,15 @@ async fn evaluate_acp_permission(
 /// Returns `true` only when an ACP `ToolKind::Other` tool call names a Yunta-owned
 /// MCP tool identifier (never approving `Fetch`, `SwitchMode`, or free-form titles).
 fn is_yunta_mcp_acp_title(kind: acp_schema::ToolKind, title: &str) -> bool {
-    if !matches!(kind, acp_schema::ToolKind::Other) {
-        return false;
-    }
-    let suffix = title
-        .strip_prefix("mcp__yunta__")
-        .or_else(|| title.strip_prefix("mcp_yunta_"))
-        .or_else(|| title.strip_prefix("Run mcp_yunta_"))
-        .or_else(|| title.strip_prefix("yunta:"));
-    suffix.is_some_and(|tool| {
-        !tool.is_empty()
-            && tool
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-    })
+    matches!(kind, acp_schema::ToolKind::Other) && yunta_tool(title).is_some()
+}
+
+/// The tool of Yunta's own server that `title` names, in the ways these CLIs write it.
+fn yunta_tool(title: &str) -> Option<&str> {
+    let ways = ["mcp__yunta__", "mcp_yunta_", "Run mcp_yunta_", "yunta:"];
+    let tool = ways.iter().find_map(|way| title.strip_prefix(way))?;
+    let is_in_a_name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
+    (!tool.is_empty() && tool.bytes().all(is_in_a_name)).then_some(tool)
 }
 
 fn tool_kind_label(kind: acp_schema::ToolKind) -> &'static str {
@@ -1227,7 +1233,8 @@ fn tool_activity(
     SessionEvent::ToolActivity {
         call_id,
         tool: title
-            .and_then(|s| crate::activity::preview(s, redactor))
+            .map(|title| yunta_tool(title).unwrap_or(title))
+            .and_then(|title| crate::activity::preview(title, redactor))
             .unwrap_or_default(),
         phase,
         details: Box::new(details),
@@ -1638,6 +1645,7 @@ impl AcpOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::port::DefaultPolicyBroker;
 
     fn select(id: &str, category: &str, value: &str) -> acp_schema::SessionConfigOption {
         let one = json!({"id": id, "name": id, "category": category, "type": "select",
@@ -1878,6 +1886,52 @@ mod tests {
             !fs_enabled && !terminal_enabled,
             "ACP client must advertise zero fs/terminal capabilities: {caps:?}"
         );
+    }
+
+    /// An agent names the places it reads. A read that names none could be of anything.
+    ///
+    /// Reached by: `crates/providers/src/port.rs`
+    #[tokio::test]
+    async fn a_session_that_reads_some_places_is_refused_every_other() {
+        let [desk, elsewhere] = [(); 2].map(|()| tempfile::TempDir::new().unwrap());
+        let broker = || {
+            let tree = desk.path().to_path_buf();
+            DefaultPolicyBroker::new(tree, &[], vec![], false).unwrap()
+        };
+        let anywhere: Arc<dyn PolicyBroker> = Arc::new(broker());
+        let some = broker().with_reads_only_in([desk.path().to_path_buf()]);
+        let some: Arc<dyn PolicyBroker> = Arc::new(some);
+        let answer = async |policy: &Arc<dyn PolicyBroker>, places: &[&Path]| {
+            let places: Vec<Value> = places.iter().map(|path| json!({ "path": path })).collect();
+            let asked = serde_json::from_value(json!({
+                "sessionId": "s-1",
+                "toolCall": {
+                    "toolCallId": "r-1", "title": "read", "kind": "read", "locations": places,
+                },
+                "options": [],
+            }));
+            let (tx, mut told) = mpsc::channel(1);
+            let (redactor, writes) = (SecretRedactor::default(), Arc::default());
+            evaluate_acp_permission(&asked.unwrap(), policy, &redactor, &writes, &tx).await;
+            match told.recv().await {
+                Some(SessionEvent::Permission { decision, .. }) => decision,
+                other => panic!("{other:?}"),
+            }
+        };
+
+        let inside = desk.path().join("record.txt");
+        let outside = elsewhere.path().join("token");
+        let allowed = answer(&some, &[&inside]).await;
+        assert_eq!(allowed, PermissionDecision::Allow);
+        for places in [&[outside.as_path()][..], &[&inside, &outside], &[]] {
+            let refused = answer(&some, places).await;
+            assert!(
+                matches!(refused, PermissionDecision::Deny { .. }),
+                "{places:?}"
+            );
+            let allowed = answer(&anywhere, places).await;
+            assert_eq!(allowed, PermissionDecision::Allow, "{places:?}");
+        }
     }
 
     #[test]

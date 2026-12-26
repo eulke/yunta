@@ -12,16 +12,14 @@
 //!   and ASCII/Unicode glyph fallback into Ratatui `Style` values.
 //! - [`intent`]: protocol-only [`Effect`] enum, daemon [`News`], live `SubscriptionEvent`
 //!   decoding via `ClientCore`, grapheme-safe text buffer, and `nucleo-matcher` fuzzy ranking.
-//! - [`plan_review_state`]: pure Plan Review Desk state machine with passage-keyed unsent
-//!   note drafts, per-criterion proof targets, and reflow-safe 2-step `CONFIRM` gating.
+//! - [`run_calls`]: what the window of a run asks the daemon for.
 //! - [`settings`]: CLI and TUI choices and readable field values.
 //! - [`state`]: deterministic [`TuiApp`] state machine testable headlessly against
 //!   `ratatui::backend::TestBackend`.
 //! - [`editor`]: foreground `$VISUAL`/`$EDITOR` controller with span-accurate YAML diagnostics.
 //! - [`secondary_state`]: state models for Health, Knowledge, Migrations, command palette, and editor recovery.
-//! - [`views`]: Ratatui screen renderers (`Inbox`, `Work`, `RunMap`, `LiveSession`,
-//!   `PlanReview`, `NewRun`, `Health`, `Knowledge`, `Packs`, `Providers`, `Daemon`,
-//!   `Migrations`, `Settings`, `EditorDiagnostics`, plus `:` palette and `?` keymap overlays).
+//! - [`views`]: Ratatui screen renderers, one for each [`ScreenId`], plus the `:` palette and `?`
+//!   keymap overlays.
 //! - [`runtime`]: live terminal host (`run_tui`, `run_tui_with_initial_view`) and
 //!   [`DaemonPerformer`] subscription pump.
 
@@ -30,7 +28,7 @@ pub mod editor;
 pub mod geometry;
 mod inbox;
 pub mod intent;
-pub mod plan_review_state;
+pub mod run_calls;
 pub mod runtime;
 pub mod secondary_state;
 pub mod settings;
@@ -39,10 +37,8 @@ pub mod theme;
 pub mod views;
 
 pub use editor::{EditorOutcome, EditorRequest, EditorSpanDiagnostic, EditorTarget};
-pub use intent::{
-    decode_push_notification, Effect, News, NoteAnchorKey, PushOutcome, SettingsScope,
-};
-pub use plan_review_state::{ConfirmState, PlanPlace, PlanPlaceKind, PlanReviewState};
+pub use intent::{decode_push_notification, Effect, News, PushOutcome, SettingsScope};
+pub use run_calls::RunCall;
 pub use runtime::{
     execute_effect, run_tui, run_tui_with_initial_view, run_tui_with_options, DaemonPerformer,
     TransportEvent, TuiError, TuiTransport,
@@ -51,18 +47,14 @@ pub use secondary_state::{
     EditorRecoveryState, HealthMetricRow, HealthState, KnowledgeState, KnowledgeTab,
     MigrationConfirmState, MigrationsState, PaletteAction, PaletteItem, PaletteState,
 };
-pub use state::{seeded_app, InitialView, RunDetailTab, ScreenId, TuiApp, TuiExit, WorkTab};
+pub use state::{seeded_app, InitialView, ScreenId, TuiApp, TuiExit, WorkTab};
 pub use theme::TuiTheme;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use surco_tty::{KeyCode, KeyEvent};
-    use yunta_domain::document::{Part, Passage, QuestionItem, QuestionType, QuestionsDocument};
-    use yunta_domain::id::TaskId;
     use yunta_protocol::error::{ErrorCode, ProtocolError};
-    use yunta_protocol::methods::DecisionResolveResult;
-    use yunta_protocol::views::{NoteView, RunView, RunnerChangeView};
 
     use crate::geometry::display_width;
     use crate::views::{buffer_to_plain_lines, render_app_to_buffer, render_app_to_text};
@@ -274,10 +266,9 @@ mod tests {
         runs[0].decisions[1].expires_at = Some(Timestamp::from_millis(100));
         runs[0].revision += 1;
         app.apply_news(News::RunsLoaded(runs));
-        let selected = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-        assert!(
-            matches!(selected.effects.as_slice(), [Effect::GetDecision { decision_id, .. }] if decision_id == &second.id)
-        );
+        let inbox = app.inbox();
+        let selected = inbox.rows[inbox.selected].decision;
+        assert_eq!(selected.map(|decision| &decision.id), Some(&second.id));
         app.handle_key(KeyEvent::plain(KeyCode::Char('/')), false);
         app.handle_paste("publish");
         app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
@@ -292,65 +283,6 @@ mod tests {
             view.contains("Read only") && view.contains("Nothing needs your action"),
             "{view}"
         );
-    }
-
-    /// Selecting a file follows its actual line, including when an earlier file fills the pane.
-    /// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/views/plan_review.rs`, `crates/tui/src/plan_review_state.rs`
-    #[test]
-    fn review_files_proof_and_confirmation_keep_the_queue_context() {
-        let mut app = seeded_app();
-        app.screen = ScreenId::Inbox;
-        let mut review = app.plan_review.take().unwrap();
-        let task = &mut review.decision.plan.as_mut().unwrap().tasks[0];
-        let mut second = task.changes[0].clone();
-        task.changes[0].code = Some("line of code\n".repeat(70));
-        second.at = "src/other.rs".into();
-        second.code = Some("fn selected_file() {}".into());
-        task.changes = vec![task.changes[0].clone(), second];
-        let key = |c| KeyEvent::plain(KeyCode::Char(c));
-        let esc = KeyEvent::plain(KeyCode::Esc);
-        let enter = KeyEvent::plain(KeyCode::Enter);
-        app.handle_key(key('/'), false);
-        app.handle_paste("fragua");
-        app.handle_key(enter, false);
-        app.handle_key(enter, false);
-        app.apply_news(News::DecisionLoaded {
-            decision: review.decision,
-            revision: Some(4),
-        });
-        assert_eq!(app.screen, ScreenId::PlanReview);
-        for c in ['w', 'w'] {
-            app.handle_key(key(c), false);
-        }
-        for (width, height) in [(60, 24), (120, 35)] {
-            let text =
-                assert_exact_grid_geometry(&mut app, width, height, &TuiTheme::plain_unicode());
-            assert!(
-                text.contains("fn selected_file") && text.contains("Line 1  src/other.rs"),
-                "{text}"
-            );
-        }
-        let old_cursor = app.plan_review.as_ref().unwrap().target_cursor;
-        app.handle_key(key('p'), false);
-        app.handle_key(key('w'), false);
-        let pr = app.plan_review.as_ref().unwrap();
-        assert!(
-            pr.show_proof
-                && matches!(
-                    pr.note_targets()[pr.target_cursor].part,
-                    Part::ProofFile { .. }
-                )
-        );
-        app.handle_key(key('p'), false);
-        assert_eq!(app.plan_review.as_ref().unwrap().target_cursor, old_cursor);
-        let action = app.handle_key(key('a'), false);
-        assert!(action.effects.is_empty());
-        assert!(app.plan_review.as_ref().unwrap().confirm.is_some());
-        app.handle_key(esc, false);
-        app.handle_key(esc, false);
-        assert_eq!(app.screen, ScreenId::Inbox);
-        assert_eq!(app.run_filter.as_str(), "fragua");
-        assert_eq!(app.inbox().rows.len(), 1);
     }
 
     /// A practice preview has no effects until a focused local operator confirms.
@@ -390,17 +322,20 @@ mod tests {
     /// Editing a search and cancelling it restores focus. Delayed reads stay in the background.
     /// Reached by: `crates/tui/src/inbox.rs`, `crates/tui/src/state.rs`
     #[test]
-    fn inbox_undo_restores_the_case_and_ignores_a_late_review() {
+    fn inbox_undo_restores_the_case_and_ignores_a_late_answer() {
         let mut app = seeded_app();
         app.screen = ScreenId::Inbox;
-        let decision = app.plan_review.take().unwrap().decision;
-        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        let asked = press_code(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, ScreenId::Run);
+        press_code(&mut app, KeyCode::Esc);
         app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
         let selected = app.inbox_selection.clone();
-        app.apply_news(News::DecisionLoaded {
-            decision,
-            revision: Some(4),
-        });
+        let run = app.runs[0].clone();
+        for effect in asked {
+            if effect.method() == yunta_protocol::methods::Method::RunGet {
+                app.apply_news(effect.decode_response(serde_json::json!(run)));
+            }
+        }
         assert_eq!(app.screen, ScreenId::Inbox);
         app.handle_key(KeyEvent::plain(KeyCode::Char('/')), false);
         app.handle_paste("no-such-workflow");
@@ -450,12 +385,11 @@ mod tests {
     }
 
     #[test]
-    fn run_target_is_searchable_and_shows_scope_and_audited_paths_at_small_sizes() {
+    fn a_run_is_found_by_its_target_and_shows_it_at_a_small_size() {
         let mut app = seeded_app();
         let target = billing_target();
         let run = app.runs.first_mut().unwrap();
         run.target = Some(target);
-        app.active_run = Some(run.clone());
         app.screen = ScreenId::Inbox;
         for query in ["billing", "acme/api", "PAY-42"] {
             app.run_filter.set(query);
@@ -466,25 +400,6 @@ mod tests {
                 text.contains("billing/api") && text.contains("approve-plan"),
                 "{text}"
             );
-        }
-        app.screen = ScreenId::PlanReview;
-        let review = assert_exact_grid_geometry(&mut app, 60, 24, &TuiTheme::plain_unicode());
-        assert!(
-            review.contains("billing/api") && review.contains("PAY-42"),
-            "{review}"
-        );
-        app.screen = ScreenId::RunMap;
-        app.run_detail_tab = RunDetailTab::Receipt;
-        for theme in [TuiTheme::plain_ascii(), TuiTheme::plain_unicode()] {
-            let text = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
-            assert!(text.contains("billing / api (acme/api) [PAY-42]"), "{text}");
-            assert!(text.contains("Read context: docs/**"), "{text}");
-            assert!(text.contains("Write scope: src/**"), "{text}");
-            assert!(text.contains("Protected: .yunta, secrets/**"), "{text}");
-            assert!(text.contains("Delivery: guard:check"), "{text}");
-            assert!(text.contains("not delivered"), "{text}");
-            assert!(text.contains("src/invoice.rs"), "{text}");
-            assert!(text.contains("secrets/key.pem"), "{text}");
         }
     }
 
@@ -531,23 +446,11 @@ mod tests {
             let new_run = assert_exact_grid_geometry(&mut app, cols, rows, &theme);
             assert!(new_run.contains("New run") && new_run.contains("fragua"));
 
-            // Back to Runs -> RunMap
             app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
             app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
             app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-            assert_eq!(app.screen, ScreenId::RunMap);
+            assert_eq!(app.screen, ScreenId::Run);
             assert_exact_grid_geometry(&mut app, cols, rows, &theme);
-
-            // LiveSession
-            app.handle_key(KeyEvent::plain(KeyCode::Char('v')), false);
-            assert_eq!(app.screen, ScreenId::LiveSession);
-            assert_exact_grid_geometry(&mut app, cols, rows, &theme);
-
-            // PlanReview (both wide rail and narrow horizontal strip)
-            app.screen = ScreenId::PlanReview;
-            let pr_txt = assert_exact_grid_geometry(&mut app, cols, rows, &theme);
-            assert!(pr_txt.contains("Plan review"));
-            assert!(pr_txt.contains("the change"));
         }
     }
 
@@ -555,14 +458,13 @@ mod tests {
     fn ascii_and_monochrome_fallback_render_cleanly_without_any_non_ascii_glyphs() {
         let mut app = seeded_app();
         let ascii_theme = TuiTheme::plain_ascii();
+        press_code(&mut app, KeyCode::Enter);
 
         for screen in [
+            ScreenId::Run,
             ScreenId::Runs,
             ScreenId::Inbox,
             ScreenId::NewRun,
-            ScreenId::RunMap,
-            ScreenId::LiveSession,
-            ScreenId::PlanReview,
             ScreenId::Health,
             ScreenId::Knowledge,
             ScreenId::Packs,
@@ -580,79 +482,20 @@ mod tests {
             );
         }
 
-        let mut failed = reviewing_its_run(live_change_view("failure"));
-        failed.active_run = Some(failed.runs[0].clone());
-        for screen in [ScreenId::PlanReview, ScreenId::Runs, ScreenId::Settings] {
-            failed.screen = screen;
-            failed.notice = Some("Draft updated · w saves this layer.".into());
-            let txt = assert_exact_grid_geometry(&mut failed, 80, 24, &ascii_theme);
+        for screen in [ScreenId::Run, ScreenId::Runs, ScreenId::Settings] {
+            app.screen = screen;
+            app.notice = Some("Draft updated · w saves this layer.".into());
+            let txt = assert_exact_grid_geometry(&mut app, 80, 24, &ascii_theme);
             assert!(txt.is_ascii(), "{screen:?} with a notice:\n{txt}");
         }
     }
 
     #[test]
-    fn unbroken_token_note_wrap_preserves_every_character_and_pan_slides_long_code() {
+    fn a_decision_somebody_else_answers_leaves_the_lists_of_what_needs_you() {
         let mut app = seeded_app();
-        app.screen = ScreenId::PlanReview;
-        let long_token = "https://tracker.internal.example/issues/RETRY-504-VERY-LONG-UNBROKEN-IDENTIFIER-0123456789";
-        if let Some(pr) = &mut app.plan_review {
-            pr.jump_to_place(PlanPlaceKind::Task(0));
-            if let Some(task) = pr.decision.plan.as_ref().and_then(|p| p.tasks.first()) {
-                if let Some(ch) = task.changes.first() {
-                    pr.decision.notes.push(NoteView {
-                        index: pr.decision.notes.len() + 1,
-                        part: Part::Change {
-                            task: task.id.clone(),
-                            path: ch.at.clone(),
-                        },
-                        passage: Passage::new(1, 1).ok(),
-                        quoted_lines: Vec::new(),
-                        text: format!("See {long_token}"),
-                        author: "person".to_string(),
-                        state: yunta_protocol::views::NoteState::Pending,
-                        answers: Vec::new(),
-                        passage_status: None,
-                    });
-                }
-            }
-        }
-
-        let theme = TuiTheme::plain_unicode();
-        let rendered = render_app_to_text(&mut app, 60, 24, &theme);
-        let compact: String = rendered
-            .lines()
-            .map(|l| l.trim_matches(|c: char| c == '│' || c == ' '))
-            .collect();
-        assert!(
-            compact.contains("RETRY-504-VERY-LONG-UNBROKEN-IDENTIFIER-0123456789"),
-            "long unbroken token must be wrapped across lines rather than truncated:\n{rendered}"
-        );
-
-        app.handle_key(KeyEvent::plain(KeyCode::Char('l')), false);
-        let panned = render_app_to_text(&mut app, 80, 24, &theme);
-        assert!(panned.contains("pan +8"));
-        app.handle_key(KeyEvent::plain(KeyCode::Char('0')), false);
-        let reset = render_app_to_text(&mut app, 80, 24, &theme);
-        assert!(!reset.contains("pan +8"));
-    }
-
-    #[test]
-    fn inbox_permission_loss_disarms_a_review_even_at_the_same_revision() {
-        let mut app = seeded_app();
-        app.screen = ScreenId::PlanReview;
-        app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
-        assert!(app.plan_review.as_ref().unwrap().confirm.is_some());
         let mut snapshot = app.runs.clone();
         snapshot[0].decisions[0].can_resolve = Some(false);
         app.apply_news(News::RunsLoaded(snapshot));
-        assert!(app.plan_review.as_ref().unwrap().confirm.is_none());
-        let view = render_app_to_text(&mut app, 60, 24, &TuiTheme::plain_unicode());
-        assert!(view.contains("Read only"), "{view}");
-        app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
-        assert!(app
-            .handle_key(KeyEvent::plain(KeyCode::Enter), false)
-            .effects
-            .is_empty());
         app.screen = ScreenId::Inbox;
         let inbox = render_app_to_text(&mut app, 60, 24, &TuiTheme::plain_unicode());
         assert!(inbox.contains("Nothing needs your action"), "{inbox}");
@@ -704,25 +547,6 @@ mod tests {
             text.contains("Needs you: 1") && text.contains("Attempt 2 failed  Exit 7"),
             "{text}"
         );
-        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-        let mut review = app.plan_review.as_ref().unwrap().decision.clone();
-        review.kind = DecisionKind::Failure;
-        app.apply_news(News::DecisionLoaded {
-            decision: review,
-            revision: Some(run.revision),
-        });
-        let text = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
-        assert!(
-            text.contains("Failure review")
-                && text.contains("Attempt 1 failed")
-                && text.contains("Attempt 2 failed"),
-            "{text}"
-        );
-        let detail = assert_exact_grid_geometry(&mut app, 110, 44, &theme);
-        assert!(
-            detail.contains(&format!(".yunta/workflows/{}.yaml", run.workflow)),
-            "{detail}"
-        );
         run.revision += 1;
         run.status = RunStatus::Stopped;
         run.stop_reason = Some(StopReason::Person);
@@ -740,273 +564,6 @@ mod tests {
         });
         app.apply_news(News::RunUpdated(run));
         assert_eq!(app.inbox().needs_you, 1);
-    }
-
-    #[test]
-    fn moving_between_open_decisions_keeps_private_notes_at_the_original_passage() {
-        let mut app = seeded_app();
-        app.screen = ScreenId::PlanReview;
-        let first = app.plan_review.as_ref().unwrap().decision.clone();
-        let mut second = first.clone();
-        second.id = yunta_domain::id::DecisionId::from_parts(1_800_000_000_000, 42);
-        let mut other = app.runs[0].decisions[0].clone();
-        other.id = second.id.clone();
-        app.runs[0].decisions.push(other);
-        app.handle_key(KeyEvent::plain(KeyCode::Char('n')), false);
-        app.handle_paste("Private first draft");
-        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
-        for (decision, expected) in [(second, ""), (first, "Private first draft")] {
-            app.pending_open_decision = Some(decision.id.clone());
-            app.apply_news(News::DecisionLoaded {
-                decision,
-                revision: Some(4),
-            });
-            app.handle_key(KeyEvent::plain(KeyCode::Char('n')), false);
-            let note = app
-                .plan_review
-                .as_ref()
-                .unwrap()
-                .note_draft
-                .as_ref()
-                .unwrap();
-            assert_eq!(note.buffer.as_str(), expected);
-            app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
-        }
-    }
-
-    /// Loading an open review records its first place only for someone who can answer.
-    /// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/inbox.rs`
-    #[test]
-    fn opening_a_review_marks_the_first_place_only_for_an_eligible_reviewer() {
-        use yunta_protocol::methods::Role;
-
-        for (role, open, expected) in [
-            (Role::Approver, true, 1),
-            (Role::Viewer, true, 0),
-            (Role::Approver, false, 0),
-        ] {
-            let mut app = seeded_app();
-            app.apply_news(News::ConnectedRole(Some(role)));
-            let mut review = app.plan_review.take().unwrap();
-            review.decision.open = open;
-            app.screen = ScreenId::PlanReview;
-            let effects = app.apply_news(News::DecisionLoaded {
-                decision: review.decision,
-                revision: Some(review.review_rev),
-            });
-            let marks = effects
-                .iter()
-                .filter(|effect| matches!(effect, Effect::MarkDecisionOpened { .. }))
-                .count();
-            assert_eq!(marks, expected, "{role:?}, open={open}");
-        }
-    }
-
-    #[test]
-    fn review_retains_feedback_per_option_and_disarms_on_permission_loss() {
-        let mut app = seeded_app();
-        app.screen = ScreenId::PlanReview;
-        app.handle_key(KeyEvent::plain(KeyCode::Char('2')), false);
-        app.handle_paste("Please test the limit");
-        app.apply_news(News::ConnectedRole(Some(
-            yunta_protocol::methods::Role::Viewer,
-        )));
-        assert!(app.plan_review.as_ref().unwrap().confirm.is_none());
-        app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
-        assert!(app
-            .handle_key(KeyEvent::plain(KeyCode::Enter), false)
-            .effects
-            .is_empty());
-        let text = render_app_to_text(&mut app, 60, 24, &TuiTheme::plain_unicode());
-        assert!(text.contains("Read only"), "{text}");
-        app.apply_news(News::ConnectedRole(Some(
-            yunta_protocol::methods::Role::Approver,
-        )));
-        let review = app.plan_review.as_ref().unwrap();
-        app.apply_news(News::DecisionLoaded {
-            decision: review.decision.clone(),
-            revision: Some(review.review_rev + 1),
-        });
-        app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
-        assert!(
-            !render_app_to_text(&mut app, 80, 24, &TuiTheme::plain_unicode())
-                .contains("Please test")
-        );
-        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
-        app.handle_key(KeyEvent::plain(KeyCode::Char('2')), false);
-        let text = render_app_to_text(&mut app, 80, 24, &TuiTheme::plain_unicode());
-        assert!(text.contains("Please test the limit"), "{text}");
-    }
-
-    #[test]
-    fn confirm_reflow_resets_read_all_and_enforces_viewport_focus_and_non_repeat_guards() {
-        let mut app = seeded_app();
-        app.screen = ScreenId::PlanReview;
-        app.on_resize(120, 35);
-        // Arm option 1 (`approve`), adding explicit multi-line consequences so 60x24 reflow is non-vacuous.
-        app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
-        assert!(app
-            .plan_review
-            .as_ref()
-            .and_then(|p| p.confirm.as_ref())
-            .is_some());
-        if let Some(confirm) = app.plan_review.as_mut().and_then(|p| p.confirm.as_mut()) {
-            confirm.consequences.push(
-                "Consequence line 1: approves all tasks and executes every declared step across the worktree.".to_string(),
-            );
-            confirm.consequences.push(
-                "Consequence line 2: opens a tracked pull request and records all pending review notes.".to_string(),
-            );
-            confirm.reflow(120, 35);
-        }
-
-        // Shrink viewport to 60x24: unconditionally overflows and resets read_all=false.
-        app.on_resize(60, 24);
-        let theme = TuiTheme::plain_unicode();
-        let text = assert_exact_grid_geometry(&mut app, 60, 24, &theme);
-        assert!(
-            !app.plan_review
-                .as_ref()
-                .and_then(|p| p.confirm.as_ref())
-                .unwrap()
-                .read_all,
-            "narrow reflow must unconditionally reset read_all to false"
-        );
-        assert!(text.contains("Read remaining consequences"));
-        let blocked = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-        assert!(
-            blocked.effects.is_empty(),
-            "Enter must block until read_all"
-        );
-
-        while app
-            .plan_review
-            .as_ref()
-            .and_then(|p| p.confirm.as_ref())
-            .is_some_and(|c| !c.read_all)
-        {
-            app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
-        }
-
-        // Undersized viewport (< 60x24) blocks Enter even when read_all is true.
-        app.on_resize(59, 24);
-        let tiny = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-        assert!(tiny.effects.is_empty(), "Enter must block when < 60x24");
-        app.on_resize(60, 24);
-        while app
-            .plan_review
-            .as_ref()
-            .and_then(|p| p.confirm.as_ref())
-            .is_some_and(|c| !c.read_all)
-        {
-            app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
-        }
-
-        // Repeat Enter is blocked.
-        let rep = app.handle_key(KeyEvent::plain(KeyCode::Enter), true);
-        assert!(rep.effects.is_empty());
-
-        // Unfocused terminal Enter is blocked.
-        app.on_focus(false);
-        let unfocus = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-        assert!(unfocus.effects.is_empty());
-
-        // Focused non-repeat Enter emits ResolveDecision once.
-        app.on_focus(true);
-        let ok = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-        assert!(
-            ok.effects
-                .iter()
-                .any(|e| matches!(e, Effect::ResolveDecision { .. })),
-            "expected ResolveDecision effect on valid confirm"
-        );
-    }
-
-    #[test]
-    fn live_run_updated_disarms_armed_confirm_and_background_decision_does_not_hijack_screen() {
-        let mut app = seeded_app();
-        app.screen = ScreenId::PlanReview;
-        app.on_resize(120, 35);
-
-        // Arm option 1.
-        app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
-        assert!(app
-            .plan_review
-            .as_ref()
-            .and_then(|p| p.confirm.as_ref())
-            .is_some());
-
-        // Live push advances the open run revision -> MUST disarm armed CONFIRM immediately!
-        let mut updated = app.runs[0].clone();
-        updated.revision += 1;
-        let follow = app.apply_news(News::RunUpdated(updated));
-        assert!(
-            app.plan_review
-                .as_ref()
-                .and_then(|p| p.confirm.as_ref())
-                .is_none(),
-            "RunUpdated with higher revision must immediately disarm armed CONFIRM"
-        );
-        assert!(follow
-            .iter()
-            .any(|e| matches!(e, Effect::GetDecision { .. })));
-
-        // Operator leaves PlanReview for Runs -> background DecisionLoaded MUST NOT yank screen back!
-        app.handle_key(KeyEvent::plain(KeyCode::Char('q')), false);
-        app.handle_key(KeyEvent::plain(KeyCode::Char('q')), false);
-        assert_eq!(app.screen, ScreenId::Runs);
-        let dec = app.plan_review.as_ref().unwrap().decision.clone();
-        let _ = app.apply_news(News::DecisionLoaded {
-            decision: dec,
-            revision: Some(4),
-        });
-        assert_eq!(
-            app.screen,
-            ScreenId::Runs,
-            "background DecisionLoaded must never yank operator away from active screen"
-        );
-    }
-
-    #[test]
-    fn optional_questions_do_not_block_arming_while_required_questions_do() {
-        let mut app = seeded_app();
-        app.screen = ScreenId::PlanReview;
-        if let Some(pr) = &mut app.plan_review {
-            pr.decision.questions = Some(QuestionsDocument {
-                questions: vec![
-                    QuestionItem {
-                        id: TaskId::parse("opt-note").unwrap(),
-                        text: "Any optional comment?".into(),
-                        kind: QuestionType::Text,
-                        values: Vec::new(),
-                        assumes: None,
-                        required: false,
-                    },
-                    QuestionItem {
-                        id: TaskId::parse("req-flag").unwrap(),
-                        text: "Enable strict mode?".into(),
-                        kind: QuestionType::Bool,
-                        values: Vec::new(),
-                        assumes: None,
-                        required: true,
-                    },
-                ],
-            });
-            // Missing required question blocks arm_option(1).
-            assert!(!pr.arm_option(1));
-            assert!(pr
-                .validation_error
-                .as_deref()
-                .is_some_and(|e| e.contains("req-flag")));
-
-            // Answering ONLY the required question unblocks arm_option(1) even with optional blank!
-            pr.question_answers
-                .insert("req-flag".to_string(), "true".to_string());
-            assert!(
-                pr.arm_option(1),
-                "unanswered optional question must not block arm_option"
-            );
-        }
     }
 
     #[test]
@@ -1058,46 +615,6 @@ mod tests {
     }
 
     #[test]
-    fn initial_view_opens_run_map_or_plan_review_directly() {
-        let seeded = seeded_app();
-        let run = seeded.runs[0].clone();
-        let mut dec = seeded
-            .plan_review
-            .clone()
-            .expect("seeded plan review")
-            .decision;
-        let run_id = run.id.clone();
-        dec.run = run_id.clone();
-
-        // InitialView::Run
-        let mut run_app = TuiApp::with_initial_view(InitialView::Run(run_id.clone()));
-        assert_eq!(run_app.screen, ScreenId::RunMap);
-        let boot = run_app.bootstrap();
-        assert!(boot
-            .iter()
-            .any(|e| matches!(e, Effect::GetRun { run_id: id } if id == &run_id)));
-        let _ = run_app.apply_news(News::RunLoaded(run.clone()));
-        assert_eq!(run_app.screen, ScreenId::RunMap);
-        assert_eq!(run_app.active_run.as_ref().map(|r| &r.id), Some(&run_id));
-
-        // InitialView::Decide
-        let mut dec_app = TuiApp::with_initial_view(InitialView::Decide(run_id.clone()));
-        let boot_dec = dec_app.bootstrap();
-        assert!(boot_dec
-            .iter()
-            .any(|e| matches!(e, Effect::GetRun { run_id: id } if id == &run_id)));
-        let after_run = dec_app.apply_news(News::RunLoaded(run));
-        assert!(after_run
-            .iter()
-            .any(|e| matches!(e, Effect::GetDecision { .. })));
-        let _ = dec_app.apply_news(News::DecisionLoaded {
-            decision: dec,
-            revision: Some(4),
-        });
-        assert_eq!(dec_app.screen, ScreenId::PlanReview);
-    }
-
-    #[test]
     fn stale_revision_snapshot_is_ignored_and_surfaces_feedback() {
         let mut app = seeded_app();
         let mut stale = app.runs[0].clone();
@@ -1111,74 +628,6 @@ mod tests {
                 .as_deref()
                 .is_some_and(|m| m.contains("stale")),
             "expected stale revision notice in connection state"
-        );
-    }
-
-    #[test]
-    fn questions_viewport_tracks_focus_and_resets_choice_page_on_jump() {
-        let mut app = seeded_app();
-        app.screen = ScreenId::PlanReview;
-        let many_values: Vec<String> = (1..=12).map(|n| format!("opt-{n:02}")).collect();
-        let mut questions = Vec::new();
-        questions.push(QuestionItem {
-            id: TaskId::parse("q-01").unwrap(),
-            text: "First large choice question".into(),
-            kind: QuestionType::Choice,
-            values: many_values,
-            assumes: Some("opt-01".into()),
-            required: false,
-        });
-        for n in 2..=11 {
-            questions.push(QuestionItem {
-                id: TaskId::parse(format!("q-{n:02}")).unwrap(),
-                text: format!("Intermediate question number {n}"),
-                kind: QuestionType::Bool,
-                values: Vec::new(),
-                assumes: Some("true".into()),
-                required: false,
-            });
-        }
-        questions.push(QuestionItem {
-            id: TaskId::parse("q-12").unwrap(),
-            text: "Final twelfth required choice question".into(),
-            kind: QuestionType::Choice,
-            values: vec!["alpha".into(), "beta".into()],
-            assumes: None,
-            required: true,
-        });
-        if let Some(pr) = &mut app.plan_review {
-            pr.decision.questions = Some(QuestionsDocument { questions });
-            pr.jump_to_place(PlanPlaceKind::Questions);
-            // Advance choice_page on question #1 (> 9 values) to page 2.
-            assert!(pr.step_choice_page(1));
-            assert_eq!(pr.choice_page, 1);
-        }
-
-        let theme = TuiTheme::plain_unicode();
-        // Arming option 1 jumps to the unanswered required question #12 and resets choice_page.
-        if let Some(pr) = &mut app.plan_review {
-            assert!(!pr.arm_option(1));
-            assert_eq!(pr.selected_question, 11);
-            assert_eq!(pr.choice_page, 0);
-        }
-        let jumped = assert_exact_grid_geometry(&mut app, 80, 24, &theme);
-        assert!(
-            jumped.contains("Final twelfth required choice question"),
-            "focused question #12 must be visible in 80x24 viewport after arm_option jump:\n{jumped}"
-        );
-        assert!(
-            jumped.contains("[1] alpha") && jumped.contains("[2] beta"),
-            "choice options for question #12 must render from page 1:\n{jumped}"
-        );
-
-        // Moving back up with `k` all the way to question #1 keeps question #1 visible.
-        for _ in 0..11 {
-            app.handle_key(KeyEvent::plain(KeyCode::Char('k')), false);
-        }
-        let top = assert_exact_grid_geometry(&mut app, 80, 24, &theme);
-        assert!(
-            top.contains("First large choice question"),
-            "scrolling back up with k must bring question #1 back into viewport:\n{top}"
         );
     }
 
@@ -1404,8 +853,6 @@ nodes:
                 ScreenId::Runs,
                 ScreenId::Inbox,
                 ScreenId::NewRun,
-                ScreenId::RunMap,
-                ScreenId::PlanReview,
                 ScreenId::Health,
                 ScreenId::Knowledge,
                 ScreenId::Packs,
@@ -1437,190 +884,6 @@ nodes:
         // Unbroken hard wrap preserves intentional consecutive spaces.
         let wrapped = crate::geometry::hard_wrap_tokens("left  right", 20);
         assert_eq!(wrapped, vec!["left  right".to_string()]);
-    }
-
-    #[test]
-    fn confirm_widening_resets_scroll_and_focus_guard_blocks_startup_and_explicit_focus_loss() {
-        // 1. Fresh app starts with unconfirmed focus: immediate Enter cannot confirm.
-        let mut app = seeded_app();
-        app.screen = ScreenId::PlanReview;
-        app.on_resize(60, 24);
-        if let Some(pr) = &mut app.plan_review {
-            assert!(pr.arm_option(1));
-            if let Some(c) = &mut pr.confirm {
-                c.consequences.push(
-                    "Extra line one to force multi-page overflow inside a 60x24 viewport."
-                        .to_string(),
-                );
-                c.consequences.push(
-                    "Extra line two to guarantee scrolling is required before commit.".to_string(),
-                );
-                c.consequences.push(
-                    "Extra line three to keep overflow active even after moderate widening."
-                        .to_string(),
-                );
-                c.reflow(60, 24);
-            }
-        }
-        assert!(
-            !app.terminal_focused,
-            "fresh TuiApp must start with unconfirmed focus"
-        );
-
-        // Scroll to bottom so read_all becomes true, then explicitly mark FocusLost.
-        while app
-            .plan_review
-            .as_ref()
-            .and_then(|p| p.confirm.as_ref())
-            .is_some_and(|c| !c.read_all)
-        {
-            app.handle_key(KeyEvent::plain(KeyCode::Down), false);
-        }
-        app.on_focus(false);
-        // Pressing another non-Enter key after FocusLost MUST NOT restore focus!
-        app.handle_key(KeyEvent::plain(KeyCode::Up), false);
-        app.handle_key(KeyEvent::plain(KeyCode::Down), false);
-        assert!(
-            !app.terminal_focused && app.focus_explicitly_lost,
-            "keys after explicit FocusLost must not restore focus"
-        );
-        let blocked = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-        assert!(blocked.effects.is_empty());
-
-        // 2. Widening from 60x24 -> 80x24 resets footer_scroll to 0 and resets read_all when still overflowing.
-        app.on_focus(true);
-        app.on_resize(80, 24);
-        let confirm = app
-            .plan_review
-            .as_ref()
-            .and_then(|p| p.confirm.as_ref())
-            .expect("confirm armed");
-        assert_eq!(confirm.footer_scroll, 0, "resize must reset footer_scroll");
-        if confirm.remaining_lines() > 0 {
-            assert!(
-                !confirm.read_all,
-                "resize with remaining overflow must require reading from top again"
-            );
-        }
-
-        // 3. Resyncing connection state disarms confirmation and blocks commit.
-        let _ = app.apply_news(News::ConnectionChanged {
-            connected: true,
-            resyncing: true,
-            detail: Some("catching up".into()),
-        });
-        assert!(
-            app.plan_review
-                .as_ref()
-                .and_then(|p| p.confirm.as_ref())
-                .is_none(),
-            "resyncing must disarm armed CONFIRM"
-        );
-    }
-
-    #[test]
-    fn passage_note_draft_stays_immutable_on_shrink_and_matches_exact_submitted_anchor() {
-        let mut app = seeded_app();
-        app.screen = ScreenId::PlanReview;
-        let pr = app.plan_review.as_mut().expect("seeded plan review");
-        if let Some(plan) = &mut pr.decision.plan {
-            if let Some(task) = plan.tasks.first_mut() {
-                if let Some(ch) = task.changes.first_mut() {
-                    ch.code = Some("line 1\nline 2\nline 3\nline 4".to_string());
-                }
-            }
-        }
-        pr.jump_to_place(PlanPlaceKind::Task(0));
-        // Move cursor onto the first Part::Change target that has line-level passages.
-        for _ in 0..8 {
-            pr.begin_note();
-            if pr.note_draft.as_ref().is_some_and(|d| d.max_line.is_some()) {
-                break;
-            }
-            pr.cancel_note_keep_draft();
-            pr.move_target_cursor(1);
-        }
-        pr.stretch_note_span(2);
-        let original_passage = pr.note_draft.as_ref().map(|d| (d.line, d.span_len));
-        assert!(
-            original_passage.is_some_and(|(line, span)| line.is_some() && span > 1),
-            "expected multi-line passage draft, got {original_passage:?}"
-        );
-        if let Some(d) = &mut pr.note_draft {
-            d.buffer.insert_paste("Keep exact line range");
-        }
-
-        // Refresh shrinks the underlying target to 1 line: draft anchor MUST stay immutable and mark invalidated.
-        let mut shrunk = pr.decision.clone();
-        if let Some(plan) = &mut shrunk.plan {
-            if let Some(task) = plan.tasks.first_mut() {
-                if let Some(ch) = task.changes.first_mut() {
-                    ch.code = Some("single line only".to_string());
-                }
-            }
-        }
-        pr.refresh_preserving_draft(shrunk, pr.review_rev + 1);
-        let draft = pr.note_draft.as_ref().expect("draft preserved");
-        assert_eq!(
-            Some((draft.line, draft.span_len)),
-            original_passage,
-            "draft passage must never silently shrink onto wrong lines"
-        );
-        assert!(
-            draft.anchor_invalidated,
-            "shrunk passage must mark draft invalidated"
-        );
-        let mut sub_seq = 0u64;
-        assert!(
-            pr.submit_note(&mut sub_seq).is_none(),
-            "submit_note must refuse submitting an invalidated anchor"
-        );
-
-        // Saving a note for anchor A must NOT delete an active draft opened on anchor B.
-        pr.cancel_note_keep_draft();
-        pr.jump_to_place(PlanPlaceKind::TheChange);
-        pr.begin_note();
-        if let Some(d) = &mut pr.note_draft {
-            d.buffer.insert_paste("Note A");
-        }
-        let eff_a = pr.submit_note(&mut sub_seq);
-        assert!(eff_a.is_some());
-        // Before NoteSaved arrives, operator starts drafting on a different target (anchor B on Task(0)).
-        pr.cancel_note_keep_draft();
-        pr.jump_to_place(PlanPlaceKind::Task(0));
-        pr.begin_note();
-        assert_ne!(
-            pr.note_draft.as_ref().map(|d| &d.part),
-            Some(&Part::Plan),
-            "anchor B must be on a distinct part from anchor A"
-        );
-        if let Some(d) = &mut pr.note_draft {
-            d.buffer.insert_paste("Draft B still in progress");
-        }
-        let dec_clone = pr.decision.clone();
-        pr.apply_note_saved(dec_clone, pr.review_rev + 1, 1);
-        assert_eq!(
-            pr.note_draft.as_ref().map(|d| d.buffer.as_str()),
-            Some("Draft B still in progress"),
-            "late NoteSaved for anchor A must not clear active draft for anchor B"
-        );
-        // Submit B (submission_id = 2), then append a single trailing space while save #2 is in flight ->
-        // exact non-trimmed matching must preserve even whitespace-only post-submission edits!
-        let eff_b = pr.submit_note(&mut sub_seq).expect("submit B");
-        let sub_b = match eff_b {
-            Effect::AddNote { submission_id, .. } => submission_id,
-            other => panic!("expected AddNote, got {other:?}"),
-        };
-        if let Some(d) = &mut pr.note_draft {
-            d.buffer.insert_paste(" ");
-        }
-        let dec_clone2 = pr.decision.clone();
-        pr.apply_note_saved(dec_clone2, pr.review_rev + 1, sub_b);
-        assert_eq!(
-            pr.note_draft.as_ref().map(|d| d.buffer.as_str()),
-            Some("Draft B still in progress "),
-            "late NoteSaved must never clobber whitespace-only edits made while save was in flight"
-        );
     }
 
     #[test]
@@ -1819,8 +1082,11 @@ nodes:
             "Settings buffer must not be dirtied before daemon check succeeds"
         );
 
-        // 5. Palette paste while on PlanReview pastes into palette query, not PlanReview!
-        app.screen = ScreenId::PlanReview;
+        // 5. A paste while the palette is open over a run goes to the palette, not to the run.
+        app.project_config.saving = false;
+        app.screen = ScreenId::Runs;
+        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert_eq!(app.screen, ScreenId::Run);
         app.handle_key(KeyEvent::plain(KeyCode::Char(':')), false);
         assert!(app.palette.open);
         let pasted = app.handle_paste("health");
@@ -1829,7 +1095,7 @@ nodes:
     }
 
     #[test]
-    fn conflict_reload_editor_save_failure_and_stale_snapshot_guards_hold() {
+    fn a_conflict_a_failed_save_and_a_resync_keep_what_was_edited() {
         // 1. Conflict -> `r` reload -> non-blank Ready-to-Save view -> `w` saves directly and `e` sets `save_unchanged`.
         let mut app = seeded_app();
         app.editor_recovery = Some(crate::secondary_state::EditorRecoveryState {
@@ -1897,87 +1163,8 @@ nodes:
             .and_then(|r| r.editor_error.as_deref())
             .is_some_and(|e| e.contains("connection lost")));
 
-        // 3. Stale DecisionLoaded (rev 4) arriving after rev-5 RunUpdated never inflates review_rev to 5.
+        // 3. A list of runs does not end a resync; the connection that caught up does.
         let mut app2 = seeded_app();
-        app2.screen = ScreenId::PlanReview;
-        let mut live_run = app2.runs[0].clone();
-        live_run.revision = 5;
-        let _ = app2.apply_news(News::RunUpdated(live_run));
-        let stale_dec = app2.plan_review.as_ref().unwrap().decision.clone();
-        let follow = app2.apply_news(News::DecisionLoaded {
-            decision: stale_dec,
-            revision: Some(4),
-        });
-        assert_eq!(app2.plan_review.as_ref().unwrap().review_rev, 4);
-        assert!(follow
-            .iter()
-            .any(|e| matches!(e, Effect::GetDecision { .. })));
-
-        // 4. Late NoteSaved for a different decision never replaces active PlanReview!
-        let mut other_dec = app2.plan_review.as_ref().unwrap().decision.clone();
-        let active_id = other_dec.id.clone();
-        other_dec.id = yunta_domain::id::DecisionId::from_parts(1_700_000_009_999, 99);
-        let _ = app2.apply_news(News::NoteSaved {
-            decision: other_dec,
-            revision: Some(4),
-            submission_id: 99,
-        });
-        assert_eq!(app2.plan_review.as_ref().unwrap().decision.id, active_id);
-
-        // 5. Fast-moving RunUpdated bursts cap in-flight graph fetches to one per run,
-        //    keep the cached graph visible (never blanking out), and stale WorkflowGraphLoaded
-        //    updates the displayed graph without inflating its revision and triggers one follow-up.
-        let run_id = app2.runs[0].id.clone();
-        app2.active_run = Some(app2.runs[0].clone());
-        let mut r6 = app2.runs[0].clone();
-        r6.revision = 6;
-        let _ = app2.apply_news(News::RunUpdated(r6));
-        assert!(app2.run_graphs.contains_key(&run_id));
-        assert!(app2.in_flight_run_graphs.contains(&run_id));
-        // A second rapid RunUpdated while a fetch is already in flight must NOT pile up requests!
-        let mut r7 = app2.runs[0].clone();
-        r7.revision = 7;
-        let burst_follow = app2.apply_news(News::RunUpdated(r7));
-        assert!(
-            !burst_follow
-                .iter()
-                .any(|e| matches!(e, Effect::GetWorkflowGraph { .. })),
-            "fast RunUpdated must not spawn duplicate in-flight GetWorkflowGraph requests"
-        );
-        assert!(app2.run_graphs.contains_key(&run_id));
-        let graph_follow = app2.apply_news(News::WorkflowGraphLoaded {
-            run_id: run_id.clone(),
-            graph: yunta_protocol::views::WorkflowGraphView {
-                workflow: "fragua".into(),
-                nodes: Vec::new(),
-                edges: Vec::new(),
-            },
-            revision: Some(5),
-        });
-        assert_eq!(app2.run_graph_revisions.get(&run_id), Some(&5));
-        assert!(app2.run_graphs.contains_key(&run_id));
-        assert_eq!(
-            graph_follow
-                .iter()
-                .filter(|e| matches!(e, Effect::GetWorkflowGraph { run_id: r, .. } if r == &run_id))
-                .count(),
-            1
-        );
-        // Settled reply at live revision 7 clears in-flight state and emits zero follow-ups.
-        let settled_follow = app2.apply_news(News::WorkflowGraphLoaded {
-            run_id: run_id.clone(),
-            graph: yunta_protocol::views::WorkflowGraphView {
-                workflow: "fragua".into(),
-                nodes: Vec::new(),
-                edges: Vec::new(),
-            },
-            revision: Some(7),
-        });
-        assert_eq!(app2.run_graph_revisions.get(&run_id), Some(&7));
-        assert!(!app2.in_flight_run_graphs.contains(&run_id));
-        assert!(settled_follow.is_empty());
-
-        // 6. RunsLoaded does NOT clear resyncing; ConnectionChanged { resyncing: false } clears it.
         app2.connection.resyncing = true;
         let runs_clone = app2.runs.clone();
         let _ = app2.apply_news(News::RunsLoaded(runs_clone));
@@ -1988,168 +1175,10 @@ nodes:
             detail: None,
         });
         assert!(!app2.connection.resyncing);
-
-        // 7. Unverified DecisionLoaded / NoteSaved (`revision: None`) fails closed without
-        //    substituting live_run_rev, and older NoteSaved never rolls review_rev backward.
-        let dec_current = app2.plan_review.as_ref().unwrap().decision.clone();
-        let _ = app2.apply_news(News::DecisionLoaded {
-            decision: dec_current.clone(),
-            revision: Some(7),
-        });
-        assert_eq!(app2.plan_review.as_ref().unwrap().review_rev, 7);
-        assert!(app2.plan_review.as_ref().unwrap().review_rev_verified);
-
-        let mut old_dec = dec_current.clone();
-        old_dec.notes.clear();
-        let older_note_effs = app2.apply_news(News::NoteSaved {
-            decision: old_dec,
-            revision: Some(5),
-            submission_id: 42,
-        });
-        assert_eq!(
-            app2.plan_review.as_ref().unwrap().review_rev,
-            7,
-            "late NoteSaved with older revision must never roll review_rev backward"
-        );
-        assert!(older_note_effs
-            .iter()
-            .any(|e| matches!(e, Effect::GetDecision { .. })));
-
-        let unverified_dec_effs = app2.apply_news(News::DecisionLoaded {
-            decision: dec_current.clone(),
-            revision: None,
-        });
-        assert!(!app2.plan_review.as_ref().unwrap().review_rev_verified);
-        assert!(
-            !app2.plan_review.as_mut().unwrap().arm_option(1),
-            "unverified revision must block arming confirmation"
-        );
-        assert!(unverified_dec_effs
-            .iter()
-            .any(|e| matches!(e, Effect::GetDecision { .. })));
-
-        // Unverified WorkflowGraphLoaded (`revision: None`) never stamps live_rev or overwrites verified graph.
-        let unverified_graph = yunta_protocol::views::WorkflowGraphView {
-            workflow: "stale-unverified".into(),
-            nodes: Vec::new(),
-            edges: Vec::new(),
-        };
-        let _ = app2.apply_news(News::WorkflowGraphLoaded {
-            run_id: run_id.clone(),
-            graph: unverified_graph,
-            revision: None,
-        });
-        assert_eq!(app2.run_graph_revisions.get(&run_id), Some(&7));
-        assert_eq!(
-            app2.run_graphs.get(&run_id).map(|g| g.workflow.as_str()),
-            Some("fragua")
-        );
-
-        // 8. TuiApp-wide submission_id stays strictly monotonic across PlanReviewState recreations.
-        app2.next_note_submission_id = 0;
-        let _ = app2.apply_news(News::DecisionLoaded {
-            decision: dec_current.clone(),
-            revision: Some(7),
-        });
-        if let Some(pr) = app2.plan_review.as_mut() {
-            pr.begin_note();
-            if let Some(d) = pr.note_draft.as_mut() {
-                d.buffer.insert_paste("First visit");
-            }
-            let e1 = pr.submit_note(&mut app2.next_note_submission_id).unwrap();
-            assert!(matches!(
-                e1,
-                Effect::AddNote {
-                    submission_id: 1,
-                    ..
-                }
-            ));
-        }
-        // Recreate PlanReviewState (e.g. switched decisions and returned).
-        app2.plan_review = Some(PlanReviewState::new(dec_current, 7, app2.viewport));
-        if let Some(pr) = app2.plan_review.as_mut() {
-            pr.begin_note();
-            if let Some(d) = pr.note_draft.as_mut() {
-                d.buffer.insert_paste("Second visit");
-            }
-            let e2 = pr.submit_note(&mut app2.next_note_submission_id).unwrap();
-            assert!(
-                matches!(
-                    e2,
-                    Effect::AddNote {
-                        submission_id: 2,
-                        ..
-                    }
-                ),
-                "app-wide monotonic counter must not reset to 1 across PlanReviewState recreation"
-            );
-        }
-
-        // 9. Late older `DecisionLoaded` or `NoteSaved` MUST NOT roll back `review_rev` even
-        //    after an intervening `revision: None` unverified reply cleared `review_rev_verified`.
-        let mut dec_newest = yunta_render::stories::sample_plan_review_decision();
-        dec_newest.run = run_id.clone();
-        dec_newest.question = "Newest question rev 10".into();
-        let mut dec_older = dec_newest.clone();
-        dec_older.question = "Stale question rev 8".into();
-
-        let _ = app2.apply_news(News::DecisionLoaded {
-            decision: dec_newest.clone(),
-            revision: Some(10),
-        });
-        assert_eq!(app2.plan_review.as_ref().unwrap().review_rev, 10);
-        assert!(app2.plan_review.as_ref().unwrap().review_rev_verified);
-
-        let _ = app2.apply_news(News::DecisionLoaded {
-            decision: dec_newest.clone(),
-            revision: None,
-        });
-        assert!(!app2.plan_review.as_ref().unwrap().review_rev_verified);
-        assert_eq!(app2.plan_review.as_ref().unwrap().review_rev, 10);
-
-        let rollback_dec = app2.apply_news(News::DecisionLoaded {
-            decision: dec_older.clone(),
-            revision: Some(8),
-        });
-        assert!(
-            rollback_dec
-                .iter()
-                .any(|e| matches!(e, Effect::GetDecision { .. })),
-            "late older DecisionLoaded after None must trigger fresh GetDecision"
-        );
-        assert_eq!(
-            app2.plan_review.as_ref().unwrap().review_rev,
-            10,
-            "late older DecisionLoaded must never roll review_rev backward while unverified"
-        );
-        assert!(!app2.plan_review.as_ref().unwrap().review_rev_verified);
-        assert_eq!(
-            app2.plan_review.as_ref().unwrap().decision.question,
-            "Newest question rev 10"
-        );
-
-        let rollback_note = app2.apply_news(News::NoteSaved {
-            decision: dec_older,
-            revision: Some(8),
-            submission_id: 99,
-        });
-        assert!(
-            rollback_note
-                .iter()
-                .any(|e| matches!(e, Effect::GetDecision { .. }))
-                || app2.plan_review.as_ref().unwrap().read_owed,
-            "late older NoteSaved after None must read the decision again, now or once the read in flight lands"
-        );
-        assert_eq!(
-            app2.plan_review.as_ref().unwrap().review_rev,
-            10,
-            "late older NoteSaved must never roll review_rev backward while unverified"
-        );
-        assert!(!app2.plan_review.as_ref().unwrap().review_rev_verified);
     }
 
     #[test]
-    fn settings_refresh_retries_resync_and_verified_refresh_clears_press_refresh_hint() {
+    fn settings_refresh_retries_a_resync() {
         let mut app = seeded_app();
         app.screen = ScreenId::Settings;
         app.connection.resyncing = true;
@@ -2161,41 +1190,6 @@ nodes:
                 .any(|e| matches!(e, Effect::ListRuns { all: true })),
             "pressing `r` on Settings while resyncing must trigger ListRuns resync: {:?}",
             out.effects
-        );
-
-        let mut pr_app = seeded_app();
-        let run_id = pr_app.runs[0].id.clone();
-        let mut dec = yunta_render::stories::sample_plan_review_decision();
-        dec.run = run_id;
-        let _ = pr_app.apply_news(News::DecisionLoaded {
-            decision: dec.clone(),
-            revision: Some(5),
-        });
-        // Exhaust automatic unverified retries -> surfaces `ReviewUnverifiedPressRefresh`.
-        for _ in 0..3 {
-            let _ = pr_app.apply_news(News::DecisionLoaded {
-                decision: dec.clone(),
-                revision: None,
-            });
-        }
-        assert!(
-            pr_app
-                .plan_review
-                .as_ref()
-                .unwrap()
-                .validation_error
-                .is_some(),
-            "exhausted retries should display press-r refresh guidance"
-        );
-        // Verified refresh clears the stale press-r message immediately.
-        let _ = pr_app.apply_news(News::DecisionLoaded {
-            decision: dec,
-            revision: Some(6),
-        });
-        assert_eq!(
-            pr_app.plan_review.as_ref().unwrap().validation_error,
-            None,
-            "verified DecisionLoaded must clear stale ReviewUnverifiedPressRefresh hint"
         );
     }
 
@@ -3191,1054 +2185,6 @@ nodes:
             prov_txt.contains("forbidden by policy (policy_host_denied)")
                 && prov_txt.contains("fix: ask an administrator"),
             "TUI Providers screen must render the provider's launch issue:\n{prov_txt}"
-        );
-    }
-
-    #[test]
-    fn tui_plan_review_renders_quoted_operation_inputs_gates_long_confirm_and_omits_when_absent() {
-        use std::collections::BTreeMap;
-        use yunta_domain::event::DecisionKind;
-        use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId};
-        use yunta_protocol::views::{DecisionMenuEntry, DecisionView};
-
-        let long_tail = "TUI_TAIL_MARKER_77";
-        let long_val = format!("TUI_HEAD_{}_{long_tail}", "q".repeat(260));
-        let mut inputs = BTreeMap::new();
-        inputs.insert("order-id".to_string(), "42".to_string());
-        inputs.insert(
-            "note".to_string(),
-            "line1\n\x1b[31mspoof\x1b[0m\u{202e}x".to_string(),
-        );
-        inputs.insert("memo".to_string(), long_val);
-
-        let dec = DecisionView {
-            id: DecisionId::example(),
-            run: RunId::example(),
-            kind: DecisionKind::Gate,
-            node: NodePath::parse("untrusted-entry").unwrap(),
-            open: true,
-            question: "Approve untrusted external input before opening any agent session?".into(),
-            menu: vec![
-                DecisionMenuEntry {
-                    option: OptionId::parse("approve").unwrap(),
-                    offered: true,
-                    not_offered_reason: None,
-                    to_node: None,
-                    next_round: None,
-                    max_rounds: None,
-                    next_nodes: Vec::new(),
-                    next_task_count: None,
-                    settles_findings: BTreeMap::new(),
-                    note_routing: Vec::new(),
-                    recommended: false,
-                    label: None,
-                    grant: None,
-                },
-                DecisionMenuEntry {
-                    option: OptionId::parse("deny").unwrap(),
-                    offered: true,
-                    not_offered_reason: None,
-                    to_node: None,
-                    next_round: None,
-                    max_rounds: None,
-                    next_nodes: Vec::new(),
-                    next_task_count: None,
-                    settles_findings: BTreeMap::new(),
-                    note_routing: Vec::new(),
-                    recommended: false,
-                    label: None,
-                    grant: None,
-                },
-            ],
-            recommendation: None,
-            plan: None,
-            questions: None,
-            document_deliverers: BTreeMap::new(),
-            base_criteria: Vec::new(),
-            proof_files: BTreeMap::new(),
-            diff_files: BTreeMap::new(),
-            findings: Vec::new(),
-            notes: Vec::new(),
-            previous_round: None,
-            resolved_option: None,
-            resolved_text: None,
-            operation_inputs: inputs,
-            launch_issues: Vec::new(),
-            config_drift: None,
-            stopped_on: None,
-        };
-
-        let mut app = seeded_app();
-        app.screen = ScreenId::PlanReview;
-        app.plan_review = Some(PlanReviewState::new(dec.clone(), 1, (100, 32)));
-        let uni = TuiTheme::plain_unicode();
-        let rendered = assert_exact_grid_geometry(&mut app, 100, 32, &uni);
-        let joined: String = rendered.lines().map(str::trim).collect();
-        assert!(
-            rendered.contains("Operation inputs (untrusted)"),
-            "TUI must show Operation inputs heading:\n{rendered}"
-        );
-        assert!(
-            rendered.contains("operation inputs"),
-            "TUI place title should reflect operation inputs:\n{rendered}"
-        );
-        assert!(
-            !rendered.contains('\x1b') && !rendered.contains('\u{202e}'),
-            "raw control/bidi bytes must not appear:\n{rendered}"
-        );
-        assert!(
-            joined.contains("order-id = \"42\""),
-            "exact quoted order-id must render:\n{rendered}"
-        );
-        assert!(
-            joined.contains("\\u{1b}[31mspoof\\u{1b}[0m") && joined.contains("\\u{202e}x"),
-            "escaped control/bidi characters must be visible rather than silently stripped:\n{rendered}"
-        );
-        assert!(
-            joined.contains(long_tail),
-            "long operation input value must wrap without clipping:\n{rendered}"
-        );
-
-        let pr = app.plan_review.as_mut().unwrap();
-        assert!(pr.arm_option(1));
-        assert!(
-            !pr.confirm.as_ref().unwrap().read_all,
-            "long operation input disclosures must require scrolling before confirmation"
-        );
-        assert!(pr.commit_confirm(false, true, true).is_none());
-
-        let mut mutated = dec.clone();
-        mutated
-            .operation_inputs
-            .insert("order-id".to_string(), "999".to_string());
-        pr.refresh_preserving_draft(mutated, 1);
-        assert!(
-            pr.confirm.is_none(),
-            "changing operation_inputs on refresh must disarm armed confirmation"
-        );
-
-        let mut empty_dec = dec;
-        empty_dec.operation_inputs.clear();
-        app.plan_review = Some(PlanReviewState::new(empty_dec, 1, (100, 32)));
-        let empty_rendered = assert_exact_grid_geometry(&mut app, 100, 32, &uni);
-        assert!(
-            !empty_rendered.contains("Operation inputs"),
-            "empty operation_inputs must not render section in TUI:\n{empty_rendered}"
-        );
-    }
-
-    /// The live-change decisions every screen paints, with the lines a person must read.
-    fn live_change_fixture() -> serde_json::Value {
-        serde_json::from_str(include_str!(
-            "../../testkit/data/live_change_decisions.json"
-        ))
-        .expect("the live-change fixture parses")
-    }
-
-    fn live_change_view(case: &str) -> yunta_protocol::views::DecisionView {
-        serde_json::from_value(live_change_fixture()[case]["view"].clone())
-            .expect("the fixture view is a decision view")
-    }
-
-    fn live_change_lines(case: &str, key: &str) -> Vec<String> {
-        serde_json::from_value(live_change_fixture()[case][key].clone())
-            .expect("the fixture lines are text")
-    }
-
-    /// Plan Review open on `view`, verified at revision 4, in a 160x40 terminal.
-    fn reviewing(view: yunta_protocol::views::DecisionView) -> TuiApp {
-        let mut app = seeded_app();
-        app.on_resize(160, 40);
-        app.plan_review = Some(PlanReviewState::new(view, 4, app.viewport));
-        app.screen = ScreenId::PlanReview;
-        // What arrives with it brings the session it stopped on display.
-        let _ = app.apply_news(News::ProvidersLoaded(app.providers.clone()));
-        app
-    }
-
-    /// Plan Review open on `view` as a decision of the seeded waiting run, the run on display.
-    fn reviewing_its_run(mut view: yunta_protocol::views::DecisionView) -> TuiApp {
-        let run = seeded_app().runs[0].id.clone();
-        view.run = run;
-        reviewing(view)
-    }
-
-    fn paint(app: &mut TuiApp) -> String {
-        render_app_to_text(app, 160, 40, &TuiTheme::plain_unicode())
-    }
-
-    fn armed(app: &TuiApp) -> Option<&ConfirmState> {
-        app.plan_review.as_ref().and_then(|p| p.confirm.as_ref())
-    }
-
-    fn press(app: &mut TuiApp, key: char) -> Vec<Effect> {
-        app.handle_key(KeyEvent::plain(KeyCode::Char(key)), false)
-            .effects
-    }
-
-    fn type_into_field(app: &mut TuiApp, text: &str) {
-        app.handle_key(
-            KeyEvent::new(KeyCode::Char('u'), surco_tty::KeyModifiers::CONTROL),
-            false,
-        );
-        for c in text.chars() {
-            press(app, c);
-        }
-    }
-
-    /// Scrolls the armed footer until every consequence was read, then presses Enter.
-    fn confirm_after_reading(app: &mut TuiApp) -> Vec<Effect> {
-        for _ in 0..64 {
-            if armed(app).is_none_or(|c| c.read_all) {
-                break;
-            }
-            app.handle_key(KeyEvent::plain(KeyCode::Down), false);
-        }
-        app.handle_key(KeyEvent::plain(KeyCode::Enter), false)
-            .effects
-    }
-
-    fn resolved_option(effects: &[Effect]) -> (&str, Option<&str>) {
-        match effects {
-            [Effect::ResolveDecision { option, text, .. }] => (option.as_str(), text.as_deref()),
-            other => panic!("expected one decision.resolve, got {other:?}"),
-        }
-    }
-
-    /// Both fixture views paint every line the fixture names, the drift block stands between the
-    /// question and the options, the menu reads the labels without ids (a digit chooses here),
-    /// and the grant's confirmation says its label and starts its field with the proposal.
-    #[test]
-    fn plan_review_paints_the_live_change_fixture_in_the_views_words() {
-        for case in ["failure", "cap"] {
-            let mut app = reviewing(live_change_view(case));
-            let text = paint(&mut app);
-            for line in live_change_lines(case, "lines") {
-                assert!(
-                    text.contains(&line),
-                    "{case}: {line:?} is not on the screen:\n{text}"
-                );
-            }
-        }
-
-        let failure = live_change_view("failure");
-        let drift = failure
-            .config_drift
-            .clone()
-            .expect("the failure view carries a drift");
-        let mut app = reviewing(failure.clone());
-        let text = paint(&mut app);
-        let row_of = |needle: &str| {
-            text.lines()
-                .position(|row| row.contains(needle))
-                .unwrap_or_else(|| panic!("{needle:?} is not on the screen:\n{text}"))
-        };
-        assert!(row_of(&drift.heading) < row_of("1. retry as it was"));
-        assert!(text.contains("2. apply the new runner from here"));
-        assert!(
-            !text.contains("(retry)") && !text.contains("(rebind)"),
-            "a digit chooses on this screen, so the menu reads the label alone:\n{text}"
-        );
-
-        let mut app = reviewing(live_change_view("cap"));
-        press(&mut app, '1');
-        let text = paint(&mut app);
-        assert!(
-            text.contains("Confirm [1] grant this node 7m 30s more"),
-            "{text}"
-        );
-        assert!(
-            text.contains("grant this node 7m 30s more: 7m 30s"),
-            "{text}"
-        );
-    }
-
-    /// A failed step says its question once: the header has the first line of it, and the page
-    /// starts with the rest and the model the retry goes on with. While the run is on display the
-    /// header says the run, so the page has the whole question.
-    #[test]
-    fn a_failed_step_says_its_question_once_and_first() {
-        let failure = live_change_view("failure");
-        let mut asked = failure.question.lines();
-        let (happened, ask) = (asked.next().unwrap(), asked.next().unwrap());
-        assert_eq!(asked.next(), None);
-        for run_is_open in [false, true] {
-            let mut app = if run_is_open {
-                let mut app = reviewing_its_run(failure.clone());
-                app.active_run = Some(app.runs[0].clone());
-                app
-            } else {
-                reviewing(failure.clone())
-            };
-            let text = paint(&mut app);
-            let rows: Vec<&str> = text.lines().collect();
-            let row_of = |words: &str| {
-                let at = rows.iter().enumerate();
-                let mut at = at.filter(|(_, row)| row.contains(words)).map(|(at, _)| at);
-                let first = at.next();
-                assert_eq!(at.next(), None, "{words:?} is there twice:\n{text}");
-                first.unwrap_or_else(|| panic!("{words:?} is not there:\n{text}"))
-            };
-            let page = row_of("failed step");
-            let expected: &[&str] = if run_is_open {
-                &[happened, ask, "Goes on with Opus 5.6 · High"]
-            } else {
-                assert!(row_of(happened) < page, "the header says it:\n{text}");
-                &[ask, "Goes on with Opus 5.6 · High"]
-            };
-            for (at, words) in expected.iter().enumerate() {
-                assert_eq!(row_of(words), page + 1 + at, "{words:?}:\n{text}");
-            }
-            assert!(row_of("Command output unavailable") > row_of("Goes on with"));
-        }
-    }
-
-    /// The screen holds none of the engine's sentences: a heading, a sentence, a label, a
-    /// proposal and a missing `from` it has never seen read as the view gives them.
-    #[test]
-    fn plan_review_paints_words_it_has_never_seen_as_the_view_gives_them() {
-        let mut failure = live_change_view("failure");
-        let drift = failure.config_drift.as_mut().expect("drift");
-        drift.heading = "Zq heading no screen holds:".into();
-        drift.kept = Some("Zq sentence no screen holds.".into());
-        drift.runners[0].from = None;
-        failure.menu[1].label = Some("zq label no screen holds".into());
-        let mut app = reviewing(failure);
-        let text = paint(&mut app);
-        for words in [
-            "Zq heading no screen holds:",
-            "Zq sentence no screen holds.",
-            "2. zq label no screen holds",
-            "runners.builder  (not in this run) -> Gemini Neon on Antigravity",
-        ] {
-            assert!(
-                text.contains(words),
-                "{words:?} is not on the screen:\n{text}"
-            );
-        }
-
-        let mut cap = live_change_view("cap");
-        cap.menu[0].label = Some("zq raise it".into());
-        cap.menu[0].grant.as_mut().expect("grant").amount = "zq 3 fortnights".into();
-        let mut app = reviewing(cap);
-        assert!(paint(&mut app).contains("1. zq raise it"));
-        press(&mut app, '1');
-        let text = paint(&mut app);
-        assert!(text.contains("Confirm [1] zq raise it"), "{text}");
-        assert!(text.contains("zq raise it: zq 3 fortnights"), "{text}");
-    }
-
-    /// The field is sent as the person left it, trimmed; an empty field sends no text, which
-    /// applies the proposal. The screen judges no number and no unit.
-    #[test]
-    fn a_grant_sends_its_field_as_left_trimmed_and_no_text_when_empty() {
-        let cap = live_change_view("cap");
-        for (typed, sent) in [
-            (None, Some("7m 30s")),
-            (Some(" 10m "), Some("10m")),
-            (Some("lots"), Some("lots")),
-            (Some(""), None),
-        ] {
-            let mut app = reviewing(cap.clone());
-            press(&mut app, '1');
-            assert_eq!(armed(&app).map(|c| c.answer_text.as_str()), Some("7m 30s"));
-            if let Some(typed) = typed {
-                type_into_field(&mut app, typed);
-            }
-            let effects = confirm_after_reading(&mut app);
-            assert_eq!(
-                resolved_option(&effects),
-                ("grant", sent),
-                "typed {typed:?}"
-            );
-        }
-    }
-
-    /// A refused amount comes back at its field with the engine's words and the person's text;
-    /// a refused `rebind` shows its words at the decision. Both decisions stay open.
-    #[test]
-    fn a_refusal_shows_the_engines_words_at_the_decision_and_keeps_what_was_typed() {
-        let cap = live_change_view("cap");
-        let mut app = reviewing(cap.clone());
-        press(&mut app, '1');
-        type_into_field(&mut app, "lots");
-        assert_eq!(
-            resolved_option(&confirm_after_reading(&mut app)),
-            ("grant", Some("lots"))
-        );
-        let words = "zq cannot read `lots` as a wall time, or none to grant the proposed 7m 30s";
-        let _ = app.apply_news(News::DecisionResolveFailed {
-            run_id: cap.run.clone(),
-            decision_id: cap.id.clone(),
-            error: ProtocolError::new(ErrorCode::Invalid, Some("grant_amount"), words),
-        });
-        let back = armed(&app).expect("the refused confirmation comes back");
-        assert_eq!(back.answer_text.as_str(), "lots");
-        let text = paint(&mut app);
-        assert!(text.contains(words), "{text}");
-        assert!(text.contains("grant this node 7m 30s more: lots"), "{text}");
-        assert_eq!(app.screen, ScreenId::PlanReview);
-        assert!(app.last_error.is_none());
-        type_into_field(&mut app, "10m");
-        assert_eq!(
-            resolved_option(&confirm_after_reading(&mut app)),
-            ("grant", Some("10m"))
-        );
-
-        let failure = live_change_view("failure");
-        let mut app = reviewing(failure.clone());
-        press(&mut app, '2');
-        assert_eq!(
-            resolved_option(&confirm_after_reading(&mut app)),
-            ("rebind", None)
-        );
-        let words = "zq the organization forbids provider antigravity; ask an administrator";
-        let _ = app.apply_news(News::DecisionResolveFailed {
-            run_id: failure.run.clone(),
-            decision_id: failure.id.clone(),
-            error: ProtocolError::new(ErrorCode::Refused, Some("runner_forbidden"), words),
-        });
-        assert_eq!(armed(&app).map(|c| c.entry.option.as_str()), Some("rebind"));
-        let text = paint(&mut app);
-        assert!(text.contains(words), "{text}");
-        assert_eq!(app.screen, ScreenId::PlanReview);
-        assert!(app.plan_review.as_ref().is_some_and(|p| p.decision.open));
-    }
-
-    /// Asking for a withheld option reads the decision once; the fresh view arms it when it
-    /// offers it, and says again why when it still withholds it, without reading again.
-    #[test]
-    fn a_withheld_rebind_asked_for_reads_the_decision_once_and_arms_when_offered() {
-        let offered = live_change_view("failure");
-        let reason = "zq runners.builder still names claude / opus; edit it to apply another";
-        let mut withheld = offered.clone();
-        withheld.config_drift = None;
-        withheld.menu[1].offered = false;
-        withheld.menu[1].not_offered_reason = Some(reason.into());
-        let read = Effect::GetDecision {
-            run_id: withheld.run.clone(),
-            decision_id: withheld.id.clone(),
-        };
-
-        let mut app = reviewing(withheld.clone());
-        assert_eq!(press(&mut app, '2'), vec![read.clone()]);
-        assert!(armed(&app).is_none());
-        assert!(paint(&mut app).contains(reason));
-        let follow = app.apply_news(News::DecisionLoaded {
-            decision: offered.clone(),
-            revision: Some(5),
-        });
-        assert!(!follow.contains(&read), "one read per ask: {follow:?}");
-        assert_eq!(armed(&app).map(|c| c.entry.option.as_str()), Some("rebind"));
-        let text = paint(&mut app);
-        assert!(
-            text.contains("Confirm [2] apply the new runner from here"),
-            "{text}"
-        );
-
-        let mut app = reviewing(withheld.clone());
-        assert_eq!(press(&mut app, '2'), vec![read.clone()]);
-        let follow = app.apply_news(News::DecisionLoaded {
-            decision: withheld,
-            revision: Some(5),
-        });
-        assert!(!follow.contains(&read), "one read per ask: {follow:?}");
-        assert!(armed(&app).is_none());
-        assert!(paint(&mut app).contains(reason));
-    }
-
-    /// No event tells a screen that a person edited a file: regaining focus reads the decision
-    /// again, and the change it brings paints. Off Plan Review, offline or unfocused, nothing.
-    #[test]
-    fn regaining_focus_reads_the_decision_again_and_paints_the_change() {
-        let fresh = live_change_view("failure");
-        let mut stale = fresh.clone();
-        stale.config_drift = None;
-        stale.menu[1].offered = false;
-        let read = Effect::GetDecision {
-            run_id: stale.run.clone(),
-            decision_id: stale.id.clone(),
-        };
-        let mut app = reviewing(stale);
-        assert!(app.on_focus(false).is_empty());
-        assert_eq!(app.on_focus(true), vec![read]);
-        let _ = app.apply_news(News::DecisionLoaded {
-            decision: fresh.clone(),
-            revision: Some(4),
-        });
-        let text = paint(&mut app);
-        for line in live_change_lines("failure", "lines") {
-            assert!(
-                text.contains(&line),
-                "{line:?} is not on the screen:\n{text}"
-            );
-        }
-
-        app.connection.connected = false;
-        assert!(app.on_focus(true).is_empty());
-        app.connection.connected = true;
-        app.screen = ScreenId::RunMap;
-        assert!(app.on_focus(true).is_empty());
-    }
-
-    /// After an answer the run screen says what the engine applied, which the answer's result
-    /// carries: each `applied` row of a `rebind`, even where the configuration changed again
-    /// after the decision was read, else the sentence of a `grant`, else the plain
-    /// acknowledgement.
-    #[test]
-    fn after_an_answer_the_screen_says_what_the_engine_applied() {
-        use yunta_protocol::methods::DecisionResolveResult;
-        use yunta_protocol::views::{DecisionView, RunnerChangeView};
-
-        let answer = |view: &DecisionView,
-                      key: char,
-                      sent: &str,
-                      rebound: Vec<RunnerChangeView>,
-                      granted: Option<String>| {
-            let mut app = reviewing(view.clone());
-            app.active_run = None;
-            press(&mut app, key);
-            assert_eq!(resolved_option(&confirm_after_reading(&mut app)).0, sent);
-            let mut run = app.runs[0].clone();
-            run.id = view.run.clone();
-            run.decisions.clear();
-            run.revision = 5;
-            let _ = app.apply_news(News::DecisionResolved {
-                decision_id: view.id.clone(),
-                resolved: DecisionResolveResult {
-                    run,
-                    rebound,
-                    granted,
-                    picked: None,
-                    warnings: Vec::new(),
-                },
-            });
-            assert_eq!(app.screen, ScreenId::RunMap);
-            app
-        };
-
-        let failure = live_change_view("failure");
-        let shown = failure.config_drift.clone().expect("drift").runners;
-        let mut app = answer(&failure, '2', "rebind", shown, None);
-        let applied = live_change_lines("failure", "after_rebind");
-        let text = paint(&mut app);
-        for line in &applied {
-            assert!(
-                text.contains(line.as_str()),
-                "{line:?} is not on the screen:\n{text}"
-            );
-        }
-
-        let edited_again = RunnerChangeView {
-            runner: yunta_domain::id::RunnerName::parse("builder").unwrap(),
-            from: Some("Latest Opus on Claude Code".into()),
-            to: "zq a model the decision never showed".into(),
-        };
-        let mut app = answer(&failure, '2', "rebind", vec![edited_again], None);
-        let text = paint(&mut app);
-        assert!(
-            text.contains(
-                "applied runners.builder  Latest Opus on Claude Code -> zq a model the decision never showed"
-            ),
-            "{text}"
-        );
-        assert!(!text.contains("Gemini Neon on Antigravity"), "{text}");
-
-        let cap = live_change_view("cap");
-        let granted = live_change_lines("cap", "after_grant");
-        let mut app = answer(&cap, '1', "grant", Vec::new(), granted.first().cloned());
-        let text = paint(&mut app);
-        for line in &granted {
-            assert!(
-                text.contains(line.as_str()),
-                "{line:?} is not on the screen:\n{text}"
-            );
-        }
-
-        let mut app = answer(&failure, '1', "retry", Vec::new(), None);
-        assert!(paint(&mut app).contains("Decision recorded."));
-    }
-
-    /// The quick grant raises the run's token budget by a fixed amount the engine reads; its
-    /// key hints and its result line say it in the engine's sentence.
-    #[test]
-    fn the_quick_grant_says_what_it_raises_in_the_engines_sentence() {
-        use yunta_domain::event::CapKind;
-
-        let hint = yunta_domain::grant::offer(CapKind::Tokens, 500_000, None);
-        let mut app = seeded_app();
-        assert_eq!(app.screen, ScreenId::Runs);
-        press(&mut app, ' ');
-        let text = paint(&mut app);
-        assert!(text.contains(&format!("g  {hint}")), "{text}");
-        match press(&mut app, 'g').as_slice() {
-            [Effect::GrantRun {
-                cap: CapKind::Tokens,
-                amount,
-                ..
-            }] => assert_eq!(CapKind::Tokens.notation().parse(amount), Ok(500_000)),
-            other => panic!("expected one run.grant, got {other:?}"),
-        }
-
-        let mut app = seeded_app();
-        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-        assert_eq!(app.screen, ScreenId::RunMap);
-        press(&mut app, '?');
-        assert!(paint(&mut app).contains(&hint));
-
-        let granted = "zq granted the run a sentence the engine wrote";
-        let run = app.runs[0].clone();
-        let _ = app.apply_news(News::RunGranted(yunta_protocol::methods::RunGrantResult {
-            run,
-            granted: granted.into(),
-        }));
-        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
-        assert!(!app.show_help);
-        assert!(
-            paint(&mut app).contains(granted),
-            "the run screen says what `g` did"
-        );
-    }
-
-    /// A resumed run runs on its screen as soon as the resume is recorded, with the model the
-    /// person picked and what to know of it under its header, and stays as it was when they gave
-    /// it nothing.
-    ///
-    /// Reached by: `crates/tui/src/intent.rs`, `crates/tui/src/state.rs`, `crates/render/src/plan.rs`
-    #[test]
-    fn a_resumed_run_says_what_it_goes_on_with() {
-        use serde_json::json;
-        use yunta_domain::event::RunStatus;
-
-        let warning =
-            "Claude Code does not list `claude-haiku-9-9`. Yunta passes it as you wrote it.";
-        let haiku = json!({
-            "provider": "claude", "cli": "claude", "id": "claude-haiku-9-9",
-            "name": "Haiku 9.9", "effort": "high",
-        });
-        let mut app = seeded_app();
-        app.on_resize(160, 40);
-        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-        assert_eq!(app.screen, ScreenId::RunMap);
-        let mut run = app.active_run.clone().unwrap();
-        let resume = Effect::ResumeRun {
-            run_id: run.id.clone(),
-            model: None,
-        };
-        assert_eq!(resume.to_rpc_params()["return_after_commit"], true);
-
-        run.decisions.clear();
-        run.status = RunStatus::Running;
-        run.revision += 1;
-        let _ = app.apply_news(resume.decode_response(json!({ "run": run })));
-        assert_eq!(app.active_run.as_ref(), Some(&run));
-        assert_eq!(app.run_message, None);
-
-        run.revision += 1;
-        let answer = json!({ "run": run, "picked": haiku, "warnings": [warning] });
-        let _ = app.apply_news(resume.decode_response(answer));
-        assert_eq!(app.active_run.as_ref(), Some(&run));
-        let text = paint(&mut app);
-        assert!(text.contains("goes on with Haiku 9.9 · High"), "{text}");
-        // A terminal has no typeface for the code the backticks mark.
-        let warning = format!("warning: {}", warning.replace('`', ""));
-        assert!(text.contains(&warning), "{text}");
-    }
-
-    fn runner_change(runner: &str, from: Option<&str>, to: &str) -> RunnerChangeView {
-        RunnerChangeView {
-            runner: yunta_domain::id::RunnerName::parse(runner).unwrap(),
-            from: from.map(String::from),
-            to: to.into(),
-        }
-    }
-
-    /// The run as the engine answers a resolution of its decision: it no longer waits on it.
-    fn answered_run(app: &TuiApp) -> RunView {
-        let mut run = app.runs[0].clone();
-        run.decisions.clear();
-        run.revision = 5;
-        run
-    }
-
-    /// Every line a resolution applied reads on the run screen in the engine's order: each
-    /// runner `rebind` applied and the sentence of what `grant` raised, all of them.
-    ///
-    /// Reached by: `crates/render/src/plan.rs`
-    #[test]
-    fn after_an_answer_the_run_screen_says_every_line_it_applied() {
-        let failure = live_change_view("failure");
-        let mut app = reviewing_its_run(failure.clone());
-        press(&mut app, '2');
-        assert_eq!(
-            resolved_option(&confirm_after_reading(&mut app)).0,
-            "rebind"
-        );
-        let run = answered_run(&app);
-        let _ = app.apply_news(News::DecisionResolved {
-            decision_id: failure.id.clone(),
-            resolved: DecisionResolveResult {
-                run,
-                rebound: vec![
-                    runner_change("builder", Some("Latest Opus on Claude Code"), "zq on Codex"),
-                    runner_change("reviewer", None, "zq-1 on zq"),
-                ],
-                granted: Some("zq granted node sort 7m 30s more of wall time".into()),
-                picked: None,
-                warnings: Vec::new(),
-            },
-        });
-        assert_eq!(app.screen, ScreenId::RunMap);
-        let text = paint(&mut app);
-        for line in [
-            "applied runners.builder  Latest Opus on Claude Code -> zq on Codex",
-            "applied runners.reviewer  (not in this run) -> zq-1 on zq",
-            "zq granted node sort 7m 30s more of wall time",
-        ] {
-            assert!(
-                text.contains(line),
-                "{line:?} is not on the screen:\n{text}"
-            );
-        }
-    }
-
-    /// The message under a run header takes the rows its lines need on the smallest screen the
-    /// terminal UI paints, up to its share of that screen, and a message that still does not
-    /// fit says how many rows it leaves out instead of dropping them unsaid.
-    #[test]
-    fn a_long_message_about_a_run_reads_in_full_or_says_what_it_leaves_out() {
-        let screen_after_applying = |runners: usize| {
-            let failure = live_change_view("failure");
-            let mut app = reviewing_its_run(failure.clone());
-            press(&mut app, '2');
-            assert_eq!(
-                resolved_option(&confirm_after_reading(&mut app)).0,
-                "rebind"
-            );
-            let run = answered_run(&app);
-            let _ = app.apply_news(News::DecisionResolved {
-                decision_id: failure.id.clone(),
-                resolved: DecisionResolveResult {
-                    run,
-                    rebound: (1..=runners)
-                        .map(|n| {
-                            runner_change(&format!("seat{n}"), Some("Latest Opus"), "zq-1 on zq")
-                        })
-                        .collect(),
-                    granted: None,
-                    picked: None,
-                    warnings: Vec::new(),
-                },
-            });
-            render_app_to_text(&mut app, 60, 24, &TuiTheme::plain_unicode())
-        };
-
-        let fits = screen_after_applying(7);
-        for n in 1..=7 {
-            let row = format!("applied runners.seat{n}  Latest Opus -> zq-1 on zq");
-            assert!(fits.contains(&row), "{row:?} is not on the screen:\n{fits}");
-        }
-
-        let cut = screen_after_applying(10);
-        assert!(
-            cut.contains("runners.seat7 ") && !cut.contains("runners.seat8 "),
-            "the screen does not stop at its share:\n{cut}"
-        );
-        assert!(
-            cut.contains("3 more rows"),
-            "the screen does not say what it leaves out:\n{cut}"
-        );
-    }
-
-    /// A refused resolution reads the decision again. The refusal's words stay at the field with
-    /// what was typed while the fresh view still offers the option; when it no longer does, the
-    /// confirmation closes and the words stay on the message line.
-    #[test]
-    fn a_refused_resolution_reads_the_decision_again_and_keeps_only_an_offer_that_holds() {
-        let failure = live_change_view("failure");
-        let read = Effect::GetDecision {
-            run_id: failure.run.clone(),
-            decision_id: failure.id.clone(),
-        };
-        let mut app = reviewing(failure.clone());
-        press(&mut app, '2');
-        assert_eq!(
-            resolved_option(&confirm_after_reading(&mut app)).0,
-            "rebind"
-        );
-        let words = "zq runners.builder names Latest Opus again, so there is nothing to rebind";
-        let follow = app.apply_news(News::DecisionResolveFailed {
-            run_id: failure.run.clone(),
-            decision_id: failure.id.clone(),
-            error: ProtocolError::new(ErrorCode::Refused, Some("rebind_unchanged"), words),
-        });
-        assert_eq!(follow, vec![read], "a refusal reads the decision again");
-        let mut withheld = failure.clone();
-        withheld.config_drift = None;
-        withheld.menu[1].offered = false;
-        withheld.menu[1].not_offered_reason = Some("zq nothing to apply".into());
-        let _ = app.apply_news(News::DecisionLoaded {
-            decision: withheld,
-            revision: Some(4),
-        });
-        assert!(armed(&app).is_none(), "the fresh view withholds rebind");
-        let text = paint(&mut app);
-        assert!(text.contains(words), "{text}");
-        assert!(!text.contains("-> Gemini Neon on Antigravity"), "{text}");
-        assert!(app
-            .handle_key(KeyEvent::plain(KeyCode::Enter), false)
-            .effects
-            .is_empty());
-
-        let cap = live_change_view("cap");
-        let read = Effect::GetDecision {
-            run_id: cap.run.clone(),
-            decision_id: cap.id.clone(),
-        };
-        let mut app = reviewing(cap.clone());
-        press(&mut app, '1');
-        type_into_field(&mut app, "lots");
-        assert_eq!(
-            resolved_option(&confirm_after_reading(&mut app)),
-            ("grant", Some("lots"))
-        );
-        let words = "zq cannot read `lots` as a wall time";
-        let follow = app.apply_news(News::DecisionResolveFailed {
-            run_id: cap.run.clone(),
-            decision_id: cap.id.clone(),
-            error: ProtocolError::new(ErrorCode::Invalid, Some("grant_amount"), words),
-        });
-        assert_eq!(follow, vec![read]);
-        let _ = app.apply_news(News::DecisionLoaded {
-            decision: cap,
-            revision: Some(4),
-        });
-        assert_eq!(armed(&app).map(|c| c.answer_text.as_str()), Some("lots"));
-        let text = paint(&mut app);
-        assert!(text.contains(words), "{text}");
-        assert!(text.contains("grant this node 7m 30s more: lots"), "{text}");
-    }
-
-    /// A refusal that arrives after the person left Plan Review shows where the person is: under
-    /// the run's header on its screens, on the cockpit's message line on the runs list.
-    #[test]
-    fn a_refusal_after_leaving_plan_review_shows_on_the_screen_on_display() {
-        let failure = live_change_view("failure");
-        let words = "zq the organization forbids provider antigravity";
-        for (leave, on) in [
-            (&[KeyCode::Char('q')][..], ScreenId::RunMap),
-            (&[KeyCode::Char('q'), KeyCode::Esc][..], ScreenId::Runs),
-        ] {
-            let mut app = reviewing_its_run(failure.clone());
-            press(&mut app, '2');
-            assert_eq!(
-                resolved_option(&confirm_after_reading(&mut app)).0,
-                "rebind"
-            );
-            for key in leave {
-                app.handle_key(KeyEvent::plain(*key), false);
-            }
-            assert_eq!(app.screen, on);
-            let decision = app.plan_review.as_ref().expect("review").decision.clone();
-            let _ = app.apply_news(News::DecisionResolveFailed {
-                run_id: decision.run,
-                decision_id: decision.id,
-                error: ProtocolError::new(ErrorCode::Refused, Some("runner_forbidden"), words),
-            });
-            let text = paint(&mut app);
-            assert!(text.contains(words), "{on:?}:\n{text}");
-        }
-    }
-
-    /// A message about a run shows under that run's header only, and goes when the person leaves
-    /// its screens. A message about no run keeps its place in the cockpit header.
-    #[test]
-    fn a_message_about_a_run_shows_only_under_that_run_until_the_person_leaves() {
-        let mut app = seeded_app();
-        app.on_resize(160, 40);
-        let (a, b) = (app.runs[0].clone(), app.runs[1].clone());
-        let open = |app: &mut TuiApp, run: &RunView| {
-            app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
-            app.selected_run_id = Some(run.id.clone());
-            app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
-            assert_eq!(app.screen, ScreenId::RunMap);
-            assert_eq!(app.active_run.as_ref().map(|r| &r.id), Some(&run.id));
-        };
-        let granted = |app: &mut TuiApp, run: &RunView, words: &str| {
-            let _ = app.apply_news(News::RunGranted(yunta_protocol::methods::RunGrantResult {
-                run: run.clone(),
-                granted: words.into(),
-            }));
-        };
-
-        open(&mut app, &a);
-        granted(&mut app, &a, "zq granted run a more");
-        assert!(paint(&mut app).contains("zq granted run a more"));
-        open(&mut app, &b);
-        assert!(!paint(&mut app).contains("zq granted run a more"));
-        open(&mut app, &a);
-        assert!(
-            !paint(&mut app).contains("zq granted run a more"),
-            "a message does not outlive leaving its run's screens"
-        );
-
-        open(&mut app, &b);
-        granted(&mut app, &a, "zq granted run a while b shows");
-        assert!(!paint(&mut app).contains("zq granted run a while b shows"));
-
-        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
-        app.notice = Some("zq a notice about no run".into());
-        assert!(paint(&mut app).contains("zq a notice about no run"));
-        open(&mut app, &a);
-        assert!(!paint(&mut app).contains("zq a notice about no run"));
-        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
-        assert!(paint(&mut app).contains("zq a notice about no run"));
-    }
-
-    /// A press on a withheld option whose read fails is forgotten, and a fresh read never arms the
-    /// asked option over a confirmation the person armed meanwhile.
-    #[test]
-    fn a_withheld_ask_is_forgotten_when_its_read_fails_or_the_person_armed_another() {
-        let offered = live_change_view("failure");
-        let mut withheld = offered.clone();
-        withheld.config_drift = None;
-        withheld.menu[1].offered = false;
-        withheld.menu[1].not_offered_reason = Some("zq nothing to apply".into());
-
-        let mut app = reviewing(withheld.clone());
-        assert_eq!(press(&mut app, '2').len(), 1);
-        let _ = app.apply_news(News::DecisionReadFailed {
-            decision_id: withheld.id.clone(),
-            error: ProtocolError::new(ErrorCode::Unavailable, None, "zq the daemon hiccuped"),
-        });
-        let _ = app.on_focus(true);
-        let _ = app.apply_news(News::DecisionLoaded {
-            decision: offered.clone(),
-            revision: Some(4),
-        });
-        assert!(armed(&app).is_none(), "nobody asked again");
-
-        let mut app = reviewing(withheld);
-        assert_eq!(press(&mut app, '2').len(), 1);
-        press(&mut app, '1');
-        assert_eq!(armed(&app).map(|c| c.entry.option.as_str()), Some("retry"));
-        let _ = app.apply_news(News::DecisionLoaded {
-            decision: offered,
-            revision: Some(4),
-        });
-        assert_ne!(armed(&app).map(|c| c.entry.option.as_str()), Some("rebind"));
-    }
-
-    /// The footer that asks to read the remaining consequences names keys that scroll in the
-    /// state the person is in: `j` and `k` type into a field that holds text.
-    ///
-    /// Reached by: `crates/render/src/plan.rs`
-    #[test]
-    fn the_confirmation_footer_names_keys_that_scroll_in_the_state_the_person_is_in() {
-        let paint_small =
-            |app: &mut TuiApp| render_app_to_text(app, 60, 24, &TuiTheme::plain_unicode());
-        let asks = |text: &str| {
-            text.lines()
-                .find(|row| row.contains("Read remaining consequences"))
-                .map(str::to_string)
-        };
-        let mut cap = live_change_view("cap");
-        for n in 0..2 {
-            cap.findings.push(yunta_protocol::views::FindingView {
-                id: format!("f{n}"),
-                severity: yunta_domain::document::FindingSeverity::Major,
-                summary: "zq an open finding long enough to wrap in a narrow footer".into(),
-                location: None,
-                settled: false,
-                proposed_criterion: None,
-                answer: None,
-            });
-        }
-        let mut app = reviewing(cap);
-        app.on_resize(60, 24);
-        press(&mut app, '1');
-        let text = paint_small(&mut app);
-        let footer = asks(&text).expect("the consequences overflow a 24-row footer");
-        assert!(
-            !footer.contains("j/k"),
-            "the field holds the proposal:\n{text}"
-        );
-        assert!(footer.contains("Up/Down"), "{text}");
-        let before = armed(&app).map(ConfirmState::remaining_lines);
-        app.handle_key(KeyEvent::plain(KeyCode::Down), false);
-        assert!(armed(&app).map(ConfirmState::remaining_lines) < before);
-        assert_eq!(armed(&app).map(|c| c.answer_text.as_str()), Some("7m 30s"));
-
-        type_into_field(&mut app, "");
-        app.handle_key(KeyEvent::plain(KeyCode::Up), false);
-        let text = paint_small(&mut app);
-        let footer = asks(&text).expect("unread consequences remain");
-        assert!(footer.contains("j/k"), "{text}");
-        let before = armed(&app).map(ConfirmState::remaining_lines);
-        press(&mut app, 'j');
-        assert!(armed(&app).map(ConfirmState::remaining_lines) < before);
-        assert_eq!(armed(&app).map(|c| c.answer_text.as_str()), Some(""));
-    }
-
-    /// Whatever order the replies land in, the screen ends on a read asked after the person came
-    /// back: a focus while another read is in flight, or while the stream resyncs, reads again
-    /// once that read landed or the stream caught up.
-    #[test]
-    fn a_read_owed_while_another_is_in_flight_or_the_stream_resyncs_runs_when_it_catches_up() {
-        let fresh = live_change_view("failure");
-        let mut stale = fresh.clone();
-        stale.config_drift = None;
-        stale.menu[1].offered = false;
-        stale.menu[1].not_offered_reason = Some("zq nothing to apply".into());
-        let drift_row = "runners.builder  Latest Opus on Claude Code -> Gemini Neon on Antigravity";
-        // Each read returns what the decision says when the daemon serves it: before the edit, or
-        // after. Two reads in flight land newest first.
-        let reads_in = |effects: Vec<Effect>, view: &yunta_protocol::views::DecisionView| {
-            effects
-                .into_iter()
-                .filter(|e| matches!(e, Effect::GetDecision { .. }))
-                .map(|_| view.clone())
-                .collect::<Vec<_>>()
-        };
-
-        let mut app = reviewing(stale.clone());
-        let mut in_flight = reads_in(press(&mut app, '2'), &stale);
-        in_flight.extend(reads_in(app.on_focus(true), &fresh));
-        while let Some(view) = in_flight.pop() {
-            let follow = app.apply_news(News::DecisionLoaded {
-                decision: view,
-                revision: Some(4),
-            });
-            in_flight.extend(reads_in(follow, &fresh));
-        }
-        let text = paint(&mut app);
-        assert!(
-            text.contains(drift_row),
-            "the edit is on the screen:\n{text}"
-        );
-
-        let mut app = reviewing(stale);
-        app.connection.resyncing = true;
-        let mut in_flight = reads_in(app.on_focus(true), &fresh);
-        in_flight.extend(reads_in(
-            app.apply_news(News::ConnectionChanged {
-                connected: true,
-                resyncing: false,
-                detail: None,
-            }),
-            &fresh,
-        ));
-        while let Some(view) = in_flight.pop() {
-            let follow = app.apply_news(News::DecisionLoaded {
-                decision: view,
-                revision: Some(4),
-            });
-            in_flight.extend(reads_in(follow, &fresh));
-        }
-        let text = paint(&mut app);
-        assert!(
-            text.contains(drift_row),
-            "the edit is on the screen:\n{text}"
         );
     }
 }

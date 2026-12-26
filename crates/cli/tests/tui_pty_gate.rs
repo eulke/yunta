@@ -5,14 +5,20 @@
 //! 1. Full grid rendering at `120x35`, `80x24`, and `60x24` with CJK/wide glyphs,
 //!    `/` filter, `?` help overlay, `:` `nucleo-matcher` palette, and `Health`
 //!    Braille sparklines + `Enter` bucket inspection.
-//! 2. Resize reflow (`120x35 -> 60x24`) mid-`CONFIRM` never implicitly submits.
+//! 2. A terminal that shrinks (`120x35 -> 60x24`) or loses the focus while something waits to be
+//!    signed never signs it.
 //! 3. Foreground `$EDITOR` roundtrip (invalid YAML diagnostics -> reopen at error
 //!    line -> comment-preserving CAS save on disk) with zero stolen keystrokes.
 //! 4. Real POSIX `Ctrl+Z` (`SIGTSTP`) suspend and `SIGCONT` resume restoring
 //!    raw mode, alternate screen, and keyboard responsiveness. The shell owns
 //!    teardown after `fg` so no input races the terminal mode change.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
 
 #[cfg(unix)]
 mod unix_pty_gate {
@@ -26,7 +32,7 @@ mod unix_pty_gate {
 
     use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
     use tempfile::TempDir;
-    use yunta_domain::event::{Actor, Surface};
+    use yunta_domain::event::{Actor, EventBody, Surface};
     use yunta_domain::id::Timestamp;
     use yunta_engine::engine::{Clock, Engine};
     use yunta_forge::port::InMemoryForge;
@@ -38,8 +44,28 @@ mod unix_pty_gate {
     /// Maximum wait for a PTY screen transition before failing the test.
     const PTY_WAIT_SECS: u64 = 12;
 
+    /// How long a key has to change the screen, in seconds. One that changes nothing costs it whole.
+    const MOVE_SECS: u64 = 2;
+
+    /// The most times a key is pressed on the way to something.
+    const MOST_KEYS: usize = 60;
+
     /// Read timeout slice when draining PTY output chunks via channel (zero `sleep` calls).
     const PTY_POLL_MS: u64 = 40;
+
+    /// The program, already launched once. macOS reads a whole program before its first launch after
+    /// a build, which takes longer than any screen may, so nobody's wait has that in it.
+    fn launched_program(home: &Path) -> &'static str {
+        let bin = env!("CARGO_BIN_EXE_yunta");
+        let launch = std::process::Command::new(bin)
+            .arg("--version")
+            .env("HOME", home)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .status();
+        assert!(launch.expect("launch yunta").success());
+        bin
+    }
 
     fn fixed_clock() -> Clock {
         Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
@@ -177,8 +203,10 @@ nodes:
                 })
                 .expect("openpty");
 
-            let bin = env!("CARGO_BIN_EXE_yunta");
-            let mut cmd = CommandBuilder::new(bin);
+            // The child never reads the real home; a test that seeds one passes its own `HOME`.
+            let home = sock.parent().unwrap_or(cwd).join("home");
+            std::fs::create_dir_all(&home).expect("create the child's home");
+            let mut cmd = CommandBuilder::new(launched_program(&home));
             cmd.cwd(cwd);
             cmd.arg("--socket");
             cmd.arg(sock);
@@ -193,9 +221,6 @@ nodes:
             cmd.env_remove("CI");
             cmd.env_remove("GITHUB_ACTIONS");
             cmd.env_remove("YUNTA_NO_TUI");
-            // The child never reads the real home; a test that seeds one passes its own `HOME`.
-            let home = sock.parent().unwrap_or(cwd).join("home");
-            std::fs::create_dir_all(&home).expect("create the child's home");
             cmd.env("HOME", &home);
             for (k, v) in extra_env {
                 cmd.env(k, v);
@@ -298,6 +323,108 @@ nodes:
                 let step = Duration::from_millis(PTY_POLL_MS).min(deadline - now);
                 let _ = self.pump_once(step);
             }
+        }
+
+        /// Presses `key` and waits for what it changes, so that what is read next is of after it.
+        fn moves(&mut self, key: &[u8]) {
+            let before = self.screen_text();
+            self.send(key);
+            let deadline = Instant::now() + Duration::from_secs(MOVE_SECS);
+            while self.screen_text() == before && Instant::now() < deadline {
+                self.pump_once(Duration::from_millis(PTY_POLL_MS));
+            }
+            self.drain_quiet(Duration::from_millis(PTY_POLL_MS));
+        }
+
+        /// Presses `key` until the cursor is on the row that says `words`.
+        fn goes_to(&mut self, words: &str, key: &[u8]) {
+            let on = |text: &str| {
+                text.lines()
+                    .any(|row| row.contains('▸') && row.contains(words))
+            };
+            for _ in 0..MOST_KEYS {
+                if on(&self.screen_text()) {
+                    return;
+                }
+                self.moves(key);
+            }
+            panic!(
+                "the cursor does not come to {words:?}:\n{}",
+                self.screen_text()
+            );
+        }
+
+        /// Presses Tab until Enter would do what `does` says, and presses it.
+        fn takes(&mut self, does: &str) {
+            let sought = format!("Enter {does}");
+            for _ in 0..MOST_KEYS {
+                if self.screen_text().contains(&sought) {
+                    self.send(b"\r");
+                    return;
+                }
+                self.moves(b"\t");
+            }
+            panic!(
+                "Tab comes to nothing where Enter is {does:?}:\n{}",
+                self.screen_text()
+            );
+        }
+
+        /// Presses Enter as an act of its own: a key between two of them tells them from one held
+        /// down.
+        fn presses_enter(&mut self) {
+            self.send(b"\x1b[A");
+            self.send(b"\r");
+        }
+
+        /// Signs what is being confirmed, once it is ready and was read to its end, saying that it
+        /// goes without the places nobody opened.
+        fn signs(&mut self, confirm: &str) {
+            let ready = format!("Enter {confirm}");
+            self.wait_for("a confirmation", |scr| scr.contents().contains("Confirm: "));
+            loop {
+                self.wait_for("that it can be signed", |scr| {
+                    let txt = scr.contents();
+                    txt.contains(&ready)
+                        || txt.contains("Enter Read on")
+                        || txt.contains("Enter Read again")
+                        || txt.contains("Space Check")
+                });
+                // What is read again is not agreed to yet.
+                if self.screen_text().contains("Space Check") {
+                    self.moves(b" ");
+                    continue;
+                }
+                if self.screen_text().contains(&ready) {
+                    self.presses_enter();
+                    return;
+                }
+                self.presses_enter();
+                self.drain_quiet(Duration::from_millis(PTY_POLL_MS));
+            }
+        }
+
+        /// Stops writing in the box, which keeps its text. The digits answer again after it.
+        fn stops_writing(&mut self) {
+            // Read apart from the next key, or the two are one key with Alt.
+            self.send(b"\x1b");
+            self.wait_for("the box is not written in", |scr| {
+                !scr.contents().contains("Esc Back to reading")
+            });
+        }
+
+        /// Presses Esc until the run is closed. The first ones close what is open in it.
+        fn leaves_the_run(&mut self) {
+            for _ in 0..MOST_KEYS {
+                // `yunta / Runs / 000020` is a run, and every list has one name less.
+                let screen = self.screen_text();
+                let place = screen.lines().next().unwrap_or_default();
+                if place.matches(" / ").count() < 2 {
+                    return;
+                }
+                self.moves(b"\x1b");
+            }
+            panic!("Esc does not leave the run:\n{}", self.screen_text());
         }
 
         fn assert_cooked_termios_restored(&self) {
@@ -592,15 +719,14 @@ nodes:
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pty_plan_review_resize_reflow_preserves_open_gate() {
+    async fn pty_an_answer_is_signed_only_by_somebody_who_read_it_all() {
         let tmp = TempDir::new().unwrap();
         let (daemon, engine, proj, run_id) = setup_seeded_daemon(tmp.path()).await;
         let parsed_run = yunta_domain::id::RunId::parse(&run_id).unwrap();
         let initial_run = engine.get_run(&parsed_run).unwrap();
         let dec_id = initial_run.decisions[0].id.clone();
 
-        // Seed anchored + line-ranged notes so option consequences strictly exceed the
-        // 3-row 60x24 CONFIRM footer and force real `Read remaining consequences` overflow.
+        // With so many notes to send, what is signed has more rows than a box of 60x24 shows.
         for (part, passage, text) in [
             (
                 yunta_domain::document::Part::Plan,
@@ -642,6 +768,8 @@ nodes:
 
         let sock = daemon.socket_path().to_path_buf();
         let run_id_c = run_id.clone();
+        let engine_c = Arc::clone(&engine);
+        let run_c = parsed_run.clone();
 
         let editor = tmp.path().join("note-editor.sh");
         std::fs::write(
@@ -664,109 +792,108 @@ printf '%s' "$TEXT" >> "$1"
                 &["decide", &run_id_c],
                 &[("VISUAL", editor.to_str().unwrap())],
             );
-            pty.wait_for("Plan Review Desk auto-opened", |scr| {
-                scr.contents().contains("Plan review") && scr.contents().contains("plan-gate")
+            pty.wait_for("the run opens at its decision", |scr| {
+                let txt = scr.contents();
+                txt.contains("Needs you")
+                    && txt.contains("Apply requested change")
+                    && txt.contains("Verify task scope touches only target file")
             });
 
-            // Navigate to Task place, step cursor past Task(0) and Change header(1) onto line 1
-            // (`1| // updated` of `README.md`), and leave a live line-addressed note (`jj` -> `n` -> Enter).
-            pty.send(b"]");
-            pty.wait_for("switched to task place", |scr| {
+            // The task opens beside the thread, and a line of its change is quoted in the box.
+            pty.goes_to("Apply requested change", b"\t");
+            pty.send(b"\r");
+            pty.wait_for("the task beside the thread", |scr| {
                 let txt = scr.contents();
-                txt.contains("Apply requested change") && txt.contains("File: README.md")
+                txt.contains("Update target file") && txt.contains("// updated")
             });
-            pty.send(b"jj");
-            pty.send(b"nLive PTY \x05");
+            pty.goes_to("// updated", b"j");
+            pty.send(b"n");
+            pty.wait_for("the line quoted in the box", |scr| {
+                scr.contents().contains("Enter ") && scr.contents().contains("Ctrl+N New line")
+            });
+            pty.send(b"Live PTY \x05");
             pty.wait_for("foreground editor receives cooked stdin", |scr| {
                 !scr.alternate_screen() && scr.contents().contains("NOTE_EDITOR_READY")
             });
             pty.send(b"line note\r");
-            pty.wait_for("note stays private on the same line", |scr| {
-                let txt = scr.contents();
-                scr.alternate_screen()
-                    && txt.contains("Live PTY line note")
-                    && txt.contains("4 notes")
-            });
-            pty.send(b"\x1b");
-            pty.wait_for("cancel retains the draft without sending", |scr| {
-                let txt = scr.contents();
-                !txt.contains("Live PTY line note") && txt.contains("4 notes")
-            });
-            pty.send(b"n\r");
-            pty.wait_for("line-addressed note saved confirmation", |scr| {
-                let txt = scr.contents();
-                txt.contains("Live PTY line note") && txt.contains("5 notes")
-            });
-
-            // Arm option 2 (`adjust`, carrying all 5 notes to `plan`), clearing repeat guard via non-Enter key `2`.
-            pty.send(b"2");
-            pty.wait_for("armed CONFIRM footer", |scr| {
-                scr.contents().contains("CONFIRM")
-            });
-            // Shrink PTY mid-CONFIRM 120x35 -> 60x24 and explicitly verify unread overflow warning!
-            pty.resize(60, 24);
-            pty.wait_for("unread consequence warning after resize reflow", |scr| {
-                scr.size() == (NonZeroU16::new(24).unwrap(), NonZeroU16::new(60).unwrap())
-                    && scr.contents().contains("Read remaining consequences")
-            });
-
-            // 1. Pressing Enter while unread after resize (is_repeat == false) MUST NOT commit!
-            pty.send(b"\r");
-            // Drain until PTY output goes quiet so a complete frame is rendered and any
-            // accidental commit would have already cleared the Plan Review screen.
-            pty.drain_quiet(Duration::from_millis(120));
-            assert!(
-                pty.screen_text().contains("Read remaining consequences"),
-                "Enter must remain blocked while consequences are unread:\n{}",
-                pty.screen_text()
-            );
-
-            // 2. Scroll down (`j`) until EVERY consequence line is read and green Enter hint appears!
-            for _ in 0..20 {
-                if pty.screen_text().contains("Enter confirm decision") {
-                    break;
-                }
-                pty.send(b"j");
-                let _ = pty.pump_once(Duration::from_millis(30));
-            }
-            pty.wait_for("all consequences read", |scr| {
-                scr.contents().contains("Enter confirm decision")
-            });
-
-            // 3. Send CSI O (FocusLost), explicitly wait for `"Terminal unfocused"`, then press Enter -> MUST NOT commit!
-            pty.send(b"\x1b[O");
-            pty.wait_for("Terminal unfocused warning", |scr| {
-                scr.contents().contains("Terminal unfocused")
-            });
-            pty.send(b"\r");
-            pty.drain_quiet(Duration::from_millis(120));
-            assert!(
-                pty.screen_text().contains("Terminal unfocused"),
-                "Enter must remain blocked while terminal is unfocused:\n{}",
-                pty.screen_text()
-            );
-
-            // 4. Send CSI I (FocusGained) -> green Enter hint returns -> clear repeat guard (`k`, `j`) -> press Enter -> COMMITS!
-            pty.send(b"\x1b[I");
-            pty.wait_for("focused confirm ready after CSI I", |scr| {
-                scr.contents().contains("Enter confirm decision")
-            });
-            // Toggle scroll up/down to guarantee `last_enter_at = None` (non-repeat Enter) while staying at bottom.
-            pty.send(b"kj");
-            pty.wait_for("bottom confirm ready", |scr| {
-                scr.contents().contains("Enter confirm decision")
-            });
-            pty.send(b"\r");
             pty.wait_for(
-                "confirmed decision recorded and returned to RunMap",
+                "the words are back in the box, for nobody else yet",
                 |scr| {
                     let txt = scr.contents();
-                    txt.contains("Decision recorded") || !txt.contains("Plan review")
+                    scr.alternate_screen()
+                        && txt.contains("Live PTY line note")
+                        && txt.contains("Keep note")
                 },
             );
+            pty.takes("Keep note");
+            pty.wait_for("the note is kept on its line", |scr| {
+                let txt = scr.contents();
+                txt.contains("Live PTY line note") && !txt.contains("Keep note")
+            });
 
-            pty.send(b"q");
-            pty.wait_for("returned to Runs", |scr| scr.contents().contains("Runs"));
+            // `2` sends the plan back with the notes, and asks once more.
+            pty.stops_writing();
+            pty.send(b"2");
+            pty.wait_for("what follows from it", |scr| {
+                let txt = scr.contents();
+                txt.contains("Confirm: Adjust") && txt.contains("Goes back to plan")
+            });
+            // The terminal shrinks while it waits to be signed, and what is below is not read.
+            pty.resize(60, 24);
+            pty.wait_for("there is more to read on 60x24", |scr| {
+                scr.size() == (NonZeroU16::new(24).unwrap(), NonZeroU16::new(60).unwrap())
+                    && scr.contents().contains("Enter Read on")
+            });
+            let answered = || {
+                let events = engine_c.events_for_run(&run_c).unwrap();
+                let mut events = events.iter();
+                events.any(|event| matches!(event.body, EventBody::DecisionResolved { .. }))
+            };
+
+            // Enter reads on, a page at a time, and signs nothing on its way.
+            pty.moves(b" ");
+            for _ in 0..MOST_KEYS {
+                pty.wait_for("what Enter does", |scr| {
+                    let txt = scr.contents();
+                    txt.contains("Enter Read on") || txt.contains("Enter Adjust")
+                });
+                if pty.screen_text().contains("Enter Adjust") {
+                    break;
+                }
+                assert!(
+                    !answered(),
+                    "it signed what nobody read:\n{}",
+                    pty.screen_text()
+                );
+                pty.moves(b"\r");
+            }
+            assert!(
+                pty.screen_text().contains("Enter Adjust"),
+                "Enter does not reach its end:\n{}",
+                pty.screen_text()
+            );
+
+            // Without the focus (CSI O) Enter may be meant for another window.
+            pty.send(b"\x1b[O");
+            pty.send(b"\r");
+            pty.wait_for("why nothing was signed", |scr| {
+                scr.contents().contains("may not have the focus")
+            });
+            assert!(!answered(), "{}", pty.screen_text());
+
+            // With it (CSI I) the decision is read again and Enter signs.
+            pty.send(b"\x1b[I");
+            pty.wait_for("ready to sign", |scr| {
+                let txt = scr.contents();
+                txt.contains("Enter Adjust") && !txt.contains("Arming")
+            });
+            pty.presses_enter();
+            pty.wait_for("the thread has the answer", |scr| {
+                let txt = scr.contents();
+                !txt.contains("Confirm: ") && txt.contains("Round 2. No task changed.")
+            });
+
+            pty.leaves_the_run();
             pty.send(b"q");
             pty.wait_exit_ok();
         })
@@ -988,9 +1115,13 @@ fi
                 })
                 .expect("openpty");
 
+            let home = sock.parent().unwrap_or(&proj).join("home");
+            std::fs::create_dir_all(&home).expect("create the child's home");
+            let bin = launched_program(&home);
             let mut cmd = CommandBuilder::new("/bin/sh");
             cmd.arg("-im");
             cmd.cwd(&proj);
+            cmd.env("HOME", &home);
             cmd.env("LC_ALL", "C");
             cmd.env("PS1", "YUNTA_SH> ");
             cmd.env("TERM", "xterm-256color");
@@ -1036,7 +1167,6 @@ fi
             });
 
             // Launch compiled `yunta` from the interactive shell with CI unset so TUI auto-opens on CI runners too.
-            let bin = env!("CARGO_BIN_EXE_yunta");
             let launch = format!(
                 "unset CI GITHUB_ACTIONS YUNTA_NO_TUI NO_COLOR; '{}' --socket '{}'\r",
                 bin,
@@ -1228,7 +1358,7 @@ fi
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pty_plan_review_structured_questions_block_then_commit() {
+    async fn pty_the_questions_of_an_agent_are_answered_in_the_thread() {
         let tmp = TempDir::new().unwrap();
         let proj = tmp.path().join("proj");
         let person = tmp.path().join("person");
@@ -1309,66 +1439,44 @@ fi
         tokio::task::spawn_blocking(move || {
             let mut pty =
                 LivePtyHarness::spawn(&sock_c, &proj, 120, 35, &["decide", &run_id_c], &[]);
-            pty.wait_for("Plan Review with questions place loaded", |scr| {
+            pty.wait_for("the questions stand in the thread", |scr| {
                 let txt = scr.contents();
-                txt.contains("Plan review") && txt.contains("questions (3)")
+                txt.contains("Needs you") && txt.contains("Questions 2 of 3")
             });
 
-            // 1. Pressing `1` before answering required Q3 (`Target release note`) must block inline
-            //    (no CONFIRM) and auto-focus Q3.
+            // An answer without what is required signs nothing, and says what is left.
             pty.send(b"1");
-            pty.wait_for("required-question validation error blocks arming", |scr| {
+            pty.wait_for("what has to be answered first", |scr| {
                 let txt = scr.contents();
-                txt.contains("Answer required question")
-                    && !txt.contains("CONFIRM")
-                    && txt.contains("Press a or Space to type an answer.")
+                txt.contains("Answer 1 required question first") && !txt.contains("Enter Send")
             });
 
-            // 2. Answer Q3 (Text: `a` + text + Enter), step up to Q2 (Choice: `2` -> `1`),
-            //    and step up to Q1 (Bool: `n` -> `y`).
-            pty.send(b"aReady for canary\r");
-            pty.wait_for("Text question answered", |scr| {
-                scr.contents().contains("Ready for canary")
+            // One that is written, and two that are chosen.
+            pty.takes("To the question");
+            pty.wait_for("the question that is left", |scr| {
+                scr.contents().contains("Enter Write the answer")
             });
-            pty.send(b"k");
-            pty.send(b"2");
-            pty.wait_for("Choice question selected lenient", |scr| {
-                scr.contents().contains("[answered: lenient]")
+            pty.moves(b"\r");
+            pty.send(b"Ready for canary\r");
+            pty.wait_for("the written answer", |scr| {
+                let txt = scr.contents();
+                txt.contains("Ready for canary") && txt.contains("Questions 3 of 3")
             });
+            // The agent assumed the other two, and the person takes another of one.
+            pty.goes_to("▸( ) lenient", b"\t");
+            pty.takes("Choose");
+            pty.wait_for("a choice", |scr| {
+                scr.contents().contains("( ) strict ▸(●) lenient")
+            });
+
             pty.send(b"1");
-            pty.wait_for("Choice question answered strict", |scr| {
-                scr.contents().contains("[answered: strict]")
-            });
-            pty.send(b"k");
-            pty.send(b"n");
-            pty.wait_for("Bool question toggled false", |scr| {
-                scr.contents().contains("[answered: false]")
-            });
-            pty.send(b"y");
-            pty.wait_for("Bool question answered true", |scr| {
-                scr.contents().contains("[answered: true]")
+            pty.signs("Send answers");
+            pty.wait_for("the thread has the answers", |scr| {
+                let txt = scr.contents();
+                !txt.contains("Confirm: ") && txt.contains("3 answers · you answered")
             });
 
-            // 3. Focus decision bar (`d`), arm `1` (`answer`), verify answered count in CONFIRM footer, commit!
-            pty.send(b"d");
-            pty.send(b"1");
-            pty.wait_for("CONFIRM footer shows answered count", |scr| {
-                let txt = scr.contents();
-                txt.contains("CONFIRM") && txt.contains("Answered 3 of 3 questions.")
-            });
-            pty.send(b"\x1b[B");
-            pty.wait_for("final answer visible before commit", |scr| {
-                let txt = scr.contents();
-                txt.contains("= Ready for canary") && !txt.contains("Read remaining consequences")
-            });
-            pty.send(b"\r");
-            pty.wait_for("decision resolved and exited Plan Review", |scr| {
-                let txt = scr.contents();
-                txt.contains("Decision recorded") || !txt.contains("Plan review")
-            });
-
-            pty.send(b"q");
-            pty.wait_for("returned to Runs", |scr| scr.contents().contains("Runs"));
+            pty.leaves_the_run();
             pty.send(b"q");
             pty.wait_exit_ok();
         })
@@ -1391,7 +1499,7 @@ fi
             "expected Bool answer persisted in resolved payload:\n{payload}"
         );
         assert!(
-            payload.contains("q-choice") && payload.contains("strict"),
+            payload.contains("q-choice") && payload.contains("lenient"),
             "expected Choice answer persisted in resolved payload:\n{payload}"
         );
         assert!(
@@ -1402,7 +1510,7 @@ fi
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pty_run_map_streams_live_push_and_voice_without_keypress() {
+    async fn pty_a_run_moves_and_talks_with_no_key_pressed() {
         let tmp = TempDir::new().unwrap();
         let proj = tmp.path().join("proj");
         let person = tmp.path().join("person");
@@ -1446,16 +1554,18 @@ fi
             .unwrap(),
         );
         let trace = yunta_testkit::agent_double::TestProviderTrace::new();
+        let read = Arc::new(tokio::sync::Notify::new());
         engine.set_provider_factory(yunta_testkit::agent_double::ProtocolTestProvider::factory(
-            yunta_testkit::agent_double::ProtocolTestMode::WaitForSteerOrInterrupt,
+            yunta_testkit::agent_double::ProtocolTestMode::WaitThenTalk {
+                read: Arc::clone(&read),
+            },
             trace,
         ));
         let dispatcher =
             Arc::new(Dispatcher::new(engine.clone(), sock.clone(), "alice".to_string()).unwrap());
         let daemon = LocalDaemon::bind(sock, dispatcher).await.unwrap();
 
-        // Start the run in a background task because `WaitForSteerOrInterrupt` intentionally
-        // holds turn 1 open while streaming live voice until steered/interrupted.
+        // The run starts in a task of its own: its agent works until somebody interrupts it.
         let engine_start = Arc::clone(&engine);
         let run_task = tokio::spawn(async move {
             engine_start
@@ -1499,15 +1609,15 @@ fi
         .expect("run did not open active session");
 
         // Channel handshake so the async test triggers daemon mutations ONLY while the PTY
-        // is already sitting idle on RunMap (and then Voice) with zero keypresses!
-        let (stage1_tx, stage1_rx) = tokio::sync::oneshot::channel::<u64>();
+        // is already sitting idle on the run, with zero keypresses!
+        let (stage1_tx, stage1_rx) = tokio::sync::oneshot::channel::<()>();
         let (stage2_tx, stage2_rx) = tokio::sync::oneshot::channel::<()>();
         let engine_mut = Arc::clone(&engine);
         let run_mut = parsed_run.clone();
         let driver = tokio::spawn(async move {
-            let initial_rev = stage1_rx.await.expect("stage 1 initial rev");
-            // Mutation 1 (while PTY is idle on RunMap DAG): grant tokens -> increments run rev!
-            let granted = engine_mut
+            stage1_rx.await.expect("the run is on display");
+            // Its first agent works. A limit raised meanwhile moves the run and says so in it.
+            engine_mut
                 .grant_run(
                     &yunta_protocol::methods::RunGrantParams {
                         run_id: run_mut.clone(),
@@ -1519,18 +1629,15 @@ fi
                     Actor::person("alice", Surface::Cli),
                 )
                 .unwrap();
-            assert!(
-                granted.run.revision > initial_rev,
-                "grant_run must advance revision beyond {initial_rev}"
-            );
-            // Wait until PTY switches to Voice tab, then steer + interrupt so turn 2 streams live voice!
-            stage2_rx.await.expect("stage 2 voice tab ready");
+            // Then its words interrupt the agent, whose second turn talks.
+            stage2_rx.await.expect("the limit was read");
             let _ = engine_mut
                 .steer_session(
                     &yunta_protocol::methods::SessionMessageParams {
                         run_id: run_mut.clone(),
                         session_id: None,
                         message: Some("Finish plan now".to_string()),
+                        idempotency_key: None,
                         delegated_actor: None,
                     },
                     false,
@@ -1543,6 +1650,7 @@ fi
                         run_id: run_mut.clone(),
                         session_id: None,
                         message: None,
+                        idempotency_key: None,
                         delegated_actor: None,
                     },
                     true,
@@ -1558,52 +1666,25 @@ fi
                 let txt = scr.contents();
                 scr.alternate_screen() && txt.contains("Runs") && txt.contains("gated")
             });
-            // An active session opens directly from Inbox. The map remains one key away.
             pty.send(b"\r");
-            pty.wait_for("live session opened from Inbox", |scr| {
-                scr.contents().contains("LiveSession")
-            });
-            pty.send(b"\x1b");
-            pty.wait_for("back to Inbox", |scr| scr.contents().contains("Inbox"));
-            pty.send(b"m");
-            pty.wait_for("RunMap opened for active run", |scr| {
+            pty.wait_for("the run with its agent at work", |scr| {
                 let txt = scr.contents();
-                txt.contains("RunMap") && txt.contains("rev ")
+                txt.contains("Live push run") && txt.contains("Running")
             });
-
-            // Extract current `rev N` from the RunMap header before triggering daemon mutation.
-            let initial_rev: u64 = pty
-                .screen_text()
-                .split("rev ")
-                .nth(1)
-                .and_then(|s| {
-                    s.chars()
-                        .take_while(|c| c.is_ascii_digit())
-                        .collect::<String>()
-                        .parse()
-                        .ok()
-                })
-                .expect("parse initial rev from RunMap header");
-            let expected_next_rev = initial_rev + 1;
-            let _ = stage1_tx.send(initial_rev);
-
-            // ZERO keypresses: wait for live `run:<id>` push notification to advance header `rev`.
-            pty.wait_for("live RunMap push incremented rev without keypress", |scr| {
-                let txt = scr.contents();
-                (expected_next_rev..=expected_next_rev + 10)
-                    .any(|r| txt.contains(&format!("rev {r}")))
+            let _ = stage1_tx.send(());
+            pty.wait_for("the limit somebody raised", |scr| {
+                (scr.contents()).contains("You granted the run 10,000 more tokens")
             });
-
-            // Switch to Voice tab (`2`) and trigger turn 2; ZERO keypresses while waiting for streamed voice!
-            pty.send(b"2");
-            pty.wait_for("Voice tab active", |scr| scr.contents().contains("Voice"));
             let _ = stage2_tx.send(());
-            pty.wait_for("live voice chunk streamed without keypress", |scr| {
+            pty.wait_for("what the agent says", |scr| {
                 scr.contents().contains("executing turn")
             });
+            read.notify_one();
+            pty.wait_for("the plan that waits for an answer", |scr| {
+                scr.contents().contains("Decision on plan-gate")
+            });
 
-            pty.send(b"\x1b");
-            pty.wait_for("returned to Runs", |scr| scr.contents().contains("Runs"));
+            pty.leaves_the_run();
             pty.send(b"q");
             pty.wait_exit_ok();
         })
@@ -1613,14 +1694,6 @@ fi
         driver.await.unwrap();
         let _ = run_task.await.unwrap();
         daemon.stop().await;
-    }
-
-    /// Whether the run map's header names a run of `workflow` in `status`, with either separator
-    /// the theme paints.
-    fn run_map_header_says(screen: &str, workflow: &str, status: &str) -> bool {
-        ["·", "|"]
-            .iter()
-            .any(|sep| screen.contains(&format!("{workflow} {sep} {status} {sep} rev ")))
     }
 
     struct ColdDaemonCleanupGuard {
@@ -1740,17 +1813,19 @@ fi
                 "installed pack workflow launched on cold-started daemon",
                 |scr| {
                     let txt = scr.contents();
-                    txt.contains("RunMap") && txt.contains("demo/pack-check")
+                    txt.contains("Side chat") && txt.contains("demo/pack-check")
                 },
             );
-            pty.wait_for("the pack run finishes on its open run map", |scr| {
+            pty.wait_for("the pack run finishes in its window", |scr| {
                 let txt = scr.contents();
-                txt.contains("RunMap") && run_map_header_says(&txt, "demo/pack-check", "finished")
+                txt.contains("demo/pack-check") && txt.contains("Finished without changes")
             });
 
-            // Return to Runs (`Esc`), press `a` to show finished runs, and confirm `demo/pack-check` appears.
-            pty.send(b"\x1b");
-            pty.wait_for("returned to Runs", |scr| scr.contents().contains("Runs"));
+            // Leave the run, go to Runs (`1`), press `a` to show finished runs, and confirm
+            // `demo/pack-check` appears.
+            pty.leaves_the_run();
+            pty.send(b"1");
+            pty.wait_for("the list of runs", |scr| scr.contents().contains("Runs"));
             pty.send(b"a");
             pty.wait_for("finished pack run listed in Runs", |scr| {
                 let txt = scr.contents();
@@ -1887,20 +1962,12 @@ nodes:
             });
 
             pty.send(b"\x13");
-            pty.wait_for("the run opens on its conversation, ready to write", |scr| {
+            pty.wait_for("the run opens in its window and finishes there", |scr| {
                 let txt = scr.contents();
-                txt.contains("STEER") && txt.contains("[2] Voice") && txt.contains("onboard")
-            });
-            pty.wait_for("the auto-model run finishes where the person is", |scr| {
-                run_map_header_says(&scr.contents(), "onboard", "finished")
+                txt.contains("onboard") && txt.contains("Finished without changes")
             });
 
-            pty.send(b"\x1b");
-            pty.wait_for("Esc closes the message box", |scr| {
-                scr.contents().contains("RunMap")
-            });
-            pty.send(b"\x1b");
-            pty.wait_for("returned to Runs", |scr| scr.contents().contains("Runs"));
+            pty.leaves_the_run();
             pty.send(b"q");
             pty.wait_exit_ok();
         })
@@ -2116,14 +2183,14 @@ nodes:
     const NO_BUILDER: &str =
         "version: 1\nproject:\n  base: main\nrunners:\n  spare:\n    provider: claude\n    model: opus\n";
 
-    /// The whole stumble on the real binary: a spent quota stops the run on a failure decision
-    /// whose `rebind` is withheld. The person edits the project's configuration in another window
-    /// and drops the runner by mistake: asking for `rebind` reads the decision again and says why
-    /// as the file stands, which the screen did not hold. They fix the file and come back:
-    /// regaining focus reads the decision again, the drift shows, `rebind` is chosen and
-    /// confirmed, the run screen says what it applied, and the run finishes on the new runner.
+    /// The whole stumble on the real binary: a spent quota stops the run on a failure decision,
+    /// which lists no `rebind` while there is nothing to apply. The person edits the project's
+    /// configuration in another window and drops the runner by mistake: coming back reads the
+    /// decision again, and the option says why nobody can take it. They fix the file and come
+    /// back: the drift shows, `rebind` is chosen and confirmed, the run finishes on the new
+    /// runner, and its thread keeps what the answer changed.
     ///
-    /// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/plan_review_state.rs`, `crates/tui/src/views/plan_review.rs`, `crates/tui/src/views/run_map.rs`, `crates/tui/src/runtime.rs`, `crates/engine/src/engine.rs`, `crates/domain/src/drift.rs`, `crates/render/src/plan.rs`
+    /// Reached by: `crates/tui/src/state.rs`, `crates/tui/src/state/run.rs`, `crates/tui/src/state/run/opened.rs`, `crates/tui/src/views/run/writing_box.rs`, `crates/render/src/run_window/deciding.rs`, `crates/tui/src/runtime.rs`, `crates/engine/src/engine.rs`, `crates/domain/src/drift.rs`, `crates/render/src/plan.rs`
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pty_rebind_after_a_spent_quota_reads_the_edit_on_focus_and_finishes_the_run() {
         use yunta_domain::event::{ActorKind, EventBody, RunStatus};
@@ -2227,63 +2294,50 @@ nodes:
         tokio::task::spawn_blocking(move || {
             let mut pty =
                 LivePtyHarness::spawn(&sock, &proj, 140, 40, &["decide", run_c.as_str()], &[]);
-            pty.wait_for("the failure decision with rebind withheld", |scr| {
+            pty.wait_for("the failure decision, with nothing to apply yet", |scr| {
                 let txt = scr.contents();
                 txt.contains("Claude Code ran out of quota")
                     && txt.contains("The draft step was using")
-                    && txt.contains("1. retry")
-                    && txt.contains("2. apply the new runner from here [unavailable")
+                    && txt.contains("Stop run")
+                    && !txt.contains("Apply the new runner from here")
             });
 
-            // Asked for while withheld, after an edit that dropped the runner: the screen holds
-            // the reason of the file as it was, so only the decision read again can give this one.
-            // Waiting for it also puts that read behind the edit that follows.
-            std::fs::write(proj.join(".yunta/config.yaml"), NO_BUILDER).unwrap();
-            pty.send(b"2");
-            pty.wait_for("why rebind is withheld as the file stands", |scr| {
-                scr.contents().contains("no longer defines runner")
+            // A person edits the configuration in another window. Coming back reads the decision
+            // again.
+            let edits_and_comes_back = |pty: &mut LivePtyHarness, config: &str| {
+                std::fs::write(proj.join(".yunta/config.yaml"), config).unwrap();
+                pty.send(b"\x1b[O");
+                pty.send(b"\x1b[I");
+            };
+            edits_and_comes_back(&mut pty, NO_BUILDER);
+            pty.wait_for("why the new runner cannot be applied", |scr| {
+                let txt = scr.contents();
+                txt.contains("Apply the new runner from here")
+                    && txt.contains("no longer defines runner")
             });
-
-            // Fixed in another window; coming back reads the decision again.
-            std::fs::write(proj.join(".yunta/config.yaml"), CODEX_BUILDER).unwrap();
-            pty.send(b"\x1b[O");
-            pty.send(b"\x1b[I");
-            pty.wait_for("the drift read again on focus", |scr| {
+            edits_and_comes_back(&mut pty, CODEX_BUILDER);
+            pty.wait_for("what the configuration changed", |scr| {
                 let txt = scr.contents();
                 txt.contains("Your .yunta/config.yaml changed since this run started:")
                     && txt
                         .contains("runners.builder  Latest Opus on Claude Code -> GPT 5.4 on Codex")
-                    && txt.contains("1. retry as it was")
-                    && !txt.contains("[unavailable")
+                    && !txt.contains("no longer defines runner")
             });
 
             pty.send(b"2");
-            pty.wait_for("rebind armed under its label", |scr| {
-                scr.contents()
-                    .contains("Confirm [2] apply the new runner from here")
-            });
-            for _ in 0..20 {
-                if pty.screen_text().contains("Enter confirm decision") {
-                    break;
-                }
-                pty.send(b"j");
-                let _ = pty.pump_once(Duration::from_millis(PTY_POLL_MS));
-            }
-            pty.wait_for("every consequence read", |scr| {
-                scr.contents().contains("Enter confirm decision")
-            });
-            pty.send(b"\r");
-            pty.wait_for("the run screen says what rebind applied", |scr| {
-                scr.contents().contains(
-                    "applied runners.builder  Latest Opus on Claude Code -> GPT 5.4 on Codex",
-                )
-            });
+            pty.signs("Apply the new runner from here");
             pty.wait_for("the run finishes on the new runner", |_| {
                 engine_c.get_run(&run_c).unwrap().status == RunStatus::Finished
             });
+            pty.wait_for(
+                "the window says who goes on with what, and who chose it",
+                |scr| {
+                    let txt = scr.contents();
+                    txt.contains("builder goes on with GPT 5.4 · you chose it")
+                },
+            );
 
-            pty.send(b"q");
-            pty.wait_for("returned to Runs", |scr| scr.contents().contains("Runs"));
+            pty.leaves_the_run();
             pty.send(b"q");
             pty.wait_exit_ok();
         })

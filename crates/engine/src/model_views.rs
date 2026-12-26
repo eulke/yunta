@@ -12,15 +12,17 @@
 //! from the text of the CLI.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use yunta_domain::config::{provider_name, HostConfig, KnownCli, LoadsPolicy, RunnerConfig};
 use yunta_domain::event::{
     DecisionKind, Event, EventBody, Failure, SessionFailureCause, StopReason,
 };
 use yunta_domain::fold::{fold, RunState};
-use yunta_domain::id::{Digest, NodePath, OutputName, ProviderId, RunnerName, SessionId};
+use yunta_domain::id::{Digest, NodePath, OutputName, ProviderId, RunnerName, SessionId, TaskId};
 use yunta_domain::model::{name_of, same_model, ExactModel, ModelRule, ProviderModels};
-use yunta_domain::session_model::{RelayCause, SessionModel, TookOverView};
+use yunta_domain::relay::{conversations, Figure, SessionFacts, SessionRecord};
+use yunta_domain::session_model::{RelayCause, SessionModel, StandInView, TookOverView};
 use yunta_domain::workflow::{Node, Seat, WorkflowDefaults};
 use yunta_protocol::views::{Distinct, DistinctFrom, SeatView, StoppedSessionView};
 
@@ -197,6 +199,78 @@ pub(crate) fn sessions_that_went_on(events: &[Event]) -> BTreeMap<SessionId, Wen
         (session.clone(), WentOn { from, took_over })
     });
     went_on.collect()
+}
+
+/// Who does the work of a session, as people read it: `builder · Opus 5.6 → GPT 6.3 Astra`.
+#[derive(Debug, Clone)]
+pub(crate) struct Worker {
+    /// Which reviewer it is, or the runner that its conversation began with.
+    pub(crate) role: String,
+    /// Who answers, from the first session of its conversation to this one.
+    pub(crate) figure: Figure,
+}
+
+impl fmt::Display for Worker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} · {}", self.role, self.figure.names())
+    }
+}
+
+/// A session of a log, as a relay reads it.
+struct Recorded<'e> {
+    ran: Ran<'e>,
+    went_on: Option<WentOn>,
+    stand_in: Option<StandInView>,
+    earlier_stand_ins: Vec<StandInView>,
+}
+
+impl SessionRecord for Recorded<'_> {
+    fn facts(&self) -> SessionFacts<'_> {
+        let own = self.ran.model.own();
+        let went_on = self.went_on.as_ref();
+        SessionFacts {
+            id: self.ran.session,
+            goes_on_from: went_on.map(|it| &it.from),
+            node: self.ran.work.step,
+            task: self.ran.work.task.map(TaskId::as_str),
+            role: self.ran.work.role.map(RunnerName::as_str),
+            provider: own.provider.as_str(),
+            cli: own.cli,
+            model: &own.id,
+            model_name: &own.name,
+            effort: own.effort.as_deref(),
+            took_over: went_on.and_then(|it| it.took_over.as_ref()),
+            stand_in: self.stand_in.as_ref(),
+            earlier_stand_ins: &self.earlier_stand_ins,
+        }
+    }
+}
+
+/// Who does the work of each session of `events`.
+pub(crate) fn workers(events: &[Event]) -> BTreeMap<SessionId, Worker> {
+    let mut went_on = sessions_that_went_on(events);
+    let recorded = sessions(events).into_iter().map(|ran| Recorded {
+        went_on: went_on.remove(ran.session),
+        stand_in: ran.model.stand_in_view(),
+        earlier_stand_ins: ran.model.earlier_views(),
+        ran,
+    });
+    let recorded: Vec<_> = recorded.collect();
+    let mut workers = BTreeMap::new();
+    for conversation in conversations(&recorded) {
+        let first = &conversation.first().ran;
+        let runner = first.work.role.or(first.runner);
+        let provider = first.model.own().provider.as_str();
+        let role = runner.map_or(provider, RunnerName::as_str);
+        for so_far in conversation.as_it_grew() {
+            let worker = Worker {
+                role: role.to_owned(),
+                figure: so_far.figure(),
+            };
+            workers.insert(so_far.last().ran.session.clone(), worker);
+        }
+    }
+    workers
 }
 
 /// Which model of `lost`, a session that `cause` ended, could not go on. When its CLI tried to go
@@ -659,15 +733,29 @@ pub(crate) fn reviews_alike(events: &[Event], step: &NodePath) -> Option<String>
     red.contains(&alike).then_some(alike)
 }
 
-/// What a person reads when `step` failed last in `events` on `cause` and nobody was left to go
-/// on: what could not, then what the step was using and why nothing took over. When it is a
-/// fallback, why the step was on it comes first. `None` when no session says so, and for a cause
-/// that says all there is by itself.
+/// What a person reads when a step failed and nobody was left to go on with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NobodyLeft {
+    /// What could not go on: `Claude Code ran out of quota`.
+    pub(crate) what: String,
+    /// What the step was using, why nothing took over and what a person can do.
+    pub(crate) step: String,
+}
+
+impl fmt::Display for NobodyLeft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}\n{}", self.what, self.step)
+    }
+}
+
+/// Why `step` failed last in `events` on `cause` with nobody left to go on. For a fallback, why
+/// the step was on it comes first. `None` when no session says so, and for a cause that says all
+/// there is by itself.
 pub(crate) fn nobody_left(
     events: &[Event],
     step: &NodePath,
     cause: &SessionFailureCause,
-) -> Option<String> {
+) -> Option<NobodyLeft> {
     let way_on = match cause {
         SessionFailureCause::QuotaExhausted => "Wait and retry, or go on with another model.",
         SessionFailureCause::FlaggedRequest => "Go on with another model.",
@@ -720,7 +808,10 @@ pub(crate) fn nobody_left(
     } else {
         format!("was using {model}")
     };
-    Some(format!("{what}\nThe {step} step {was}. {way_on}"))
+    Some(NobodyLeft {
+        what,
+        step: format!("The {step} step {was}. {way_on}"),
+    })
 }
 
 #[cfg(test)]

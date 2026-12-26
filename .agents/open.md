@@ -25,10 +25,30 @@ Paths: `crates/providers/src/port.rs`, `crates/domain/src/event.rs`
 
 `classify_provider_error` reads those causes from the words of the CLI's error, and `SessionFailureCause::ContextExhausted` has no producer. A refused model comes from each CLI's own protocol, with the words as a fallback, and a request flagged as unsafe from the protocol of Claude Code alone. The other causes follow once their driver reads one; the variant no driver produces is deleted.
 
+### A stop leaves the command of a step running
+Paths: `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/judge.rs`
+
+`stop_run` closes the run's live sessions, and nothing tells `execute_run_command`, so the command of a `command` step goes on to its end while the run reads `stopped`, and a resume waits for it. The command ends with its run once a stop reaches whatever a drive is running.
+
+### A run resumed right after its stop can fail a step
+Paths: `crates/engine/src/exec_loop/session.rs`, `crates/domain/src/fold.rs`
+
+A drive learns of a stop by reading `stopped` in the folded state. When the run is resumed before the stopped drive reads it, that drive takes the session the stop closed for a broken one, and its step waits for an answer with an `infra` failure; `Retry` goes on. The drive tells the two apart once the state counts the stops and the drive compares that count with the one it began with.
+
+### A run stopped by a provider's rate limit waits for a person
+Paths: `crates/domain/src/fold.rs`, `crates/engine/src/engine.rs`
+
+`run_stopped` records when the limit lifts and the fold keeps it as a `come_back` deadline, but nothing appends `deadline_reached` for it, so the run goes on only when somebody resumes it. The daemon resumes it once its tick covers that deadline as it covers the expiry of a gate.
+
 ### `ProxyConfig::private_hosts` is always empty
 Paths: `crates/sandbox/src/proxy.rs`, `crates/engine/src/exec_loop/confinement.rs`
 
 The session proxy builds it empty, and private gateways pass as pinned endpoints instead. The field and its branch are deleted, with the proxy tests that fill it.
+
+### A confined command on macOS can signal processes outside its box
+Paths: `crates/sandbox/src/seatbelt.rs`
+
+The Seatbelt profile says nothing of signals, so a command of a session can end any process of the daemon's account, the daemon included. On Linux `bwrap` gives each session its own processes. The profile lets a process signal only its own box once a test shows that each CLI still ends what it starts.
 
 ### `bwrap` is found on the daemon's own `PATH`
 Paths: `crates/sandbox/src/bwrap.rs`
@@ -50,11 +70,6 @@ Paths: `crates/domain/src/drift.rs`, `crates/engine/src/reach.rs`
 
 The runner of a node that names none is the first runner by name. A fallback that `rebind` adds under a name that sorts first becomes that runner. The default runner is a declared choice, frozen with the run.
 
-### Screens offer different answers
-Paths: `crates/tui/src/state.rs`, `web/src/features/work/WorkPage.tsx`
-
-A grant outside a decision takes any cap in the CLI and the web app, only the token budget in the terminal UI, and nothing in the desktop app. Every screen offers the same answers and reports what the engine applied.
-
 ### The shared scripts skip Windows
 Paths: `crates/tui/src/views/new_run.rs`, `crates/tui/src/views/model_picker.rs`, `crates/desktop/tests/desktop_contract.rs`, `crates/testkit/Cargo.toml`
 
@@ -69,6 +84,11 @@ Nothing calls `set_ceiling_policy`, so a policy has one layer and `OrgPolicy::cl
 Paths: `crates/sandbox/src/process.rs`, `crates/server/src/dispatch.rs`
 
 `sweep_marked_processes` runs only when a launch ends, so the processes of a daemon that crashed keep running on macOS. A panic in `drive_detached` records nothing in the run's log. A daemon sweeps the marks it finds at start, and a panicked drive records the run's stop.
+
+### A secret a document quotes is hidden in some answers only
+Paths: `crates/server/src/dispatch.rs`, `crates/engine/src/projection.rs`
+
+`run.thread`, `run.plan`, `run.changes` and `run.voice` replace the secrets the daemon knows. `decision.get` and `run.events` return a plan, a proof file or a diff as its author wrote it, so a secret quoted there reaches whoever may read the run. The secret is replaced once, when the document enters the log, and every answer reads it replaced.
 
 ### `read.allow` under `read.mode: open` is dropped without a word
 Paths: `crates/engine/src/exec_loop/confinement.rs`, `crates/providers/src/launch/resolve.rs`

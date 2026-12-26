@@ -56,7 +56,6 @@ impl MainWindow {
         self.store.update(cx, |s, cx| {
             if compact {
                 s.left_dock_open = false;
-                s.right_dock_open = false;
             }
             s.needs_project_picker = false;
             s.bottom_dock_maximized = false;
@@ -165,21 +164,6 @@ impl MainWindow {
         let was_hidden = std::mem::take(&mut self.focus_mode);
         self.store.update(cx, |s, cx| {
             s.left_dock_open = was_hidden || !s.left_dock_open;
-            if self.was_compact && s.left_dock_open {
-                s.right_dock_open = false;
-            }
-            s.persist_geometry();
-            cx.notify();
-        });
-    }
-
-    pub(super) fn toggle_agent(&mut self, cx: &mut Context<Self>) {
-        let was_hidden = std::mem::take(&mut self.focus_mode);
-        self.store.update(cx, |s, cx| {
-            s.right_dock_open = was_hidden || !s.right_dock_open;
-            if self.was_compact && s.right_dock_open {
-                s.left_dock_open = false;
-            }
             s.persist_geometry();
             cx.notify();
         });
@@ -514,19 +498,6 @@ impl MainWindow {
                                 cx.notify();
                             })
                         })),
-                )
-            })
-            .when(active.is_some(), |row| {
-                row.child(
-                    div()
-                        .id("status-agent")
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(t.scaled(5.))
-                        .child(Icon::Activity.draw(t, 14., t.ink_body()))
-                        .child("Agent")
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_agent(cx))),
                 )
             })
             .when(current.is_some() && !inbox, |row| {

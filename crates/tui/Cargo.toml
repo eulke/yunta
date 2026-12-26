@@ -33,6 +33,8 @@ nix.workspace = true
 
 [dev-dependencies]
 surco-test.workspace = true
+# `test-util`: a test moves the clock that says when to look for the daemon again.
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 yunta-testkit.workspace = true

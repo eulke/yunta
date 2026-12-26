@@ -1,0 +1,759 @@
+// @vitest-environment jsdom
+// What the window of a run does on a page besides what its script says: where the thread stands
+// while the run goes on, what opens beside it, where the focus goes, what its keys do, and what a
+// person wrote is still there after. `RunWindow.script.test.tsx` runs the script on the same page.
+//
+// Reached by: `web/src/routes/router.tsx`, `web/src/lib/settleAfterPress.ts`.
+
+import { act, cleanup, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { RouteStop, ThreadEntry } from "../../protocol/generated";
+import {
+  type Asked,
+  Layout,
+  offScreen,
+  onScreen,
+  passes,
+  ROW,
+  RUN_ADDRESS,
+  RunDaemon,
+  renderRunApp,
+  settle,
+} from "./runWindowApp";
+import { named, SCRIPT } from "./runWindowScript";
+
+const CAP_AGENT = "01J000000000000000000S0CAP";
+const SCOPE = "01J000000000000000000SC0PE";
+/** How much of the pane stays over an entry the thread goes to. */
+const GAP = 14;
+/** Long enough for the next frame of the page, in milliseconds. */
+const FRAME = 20;
+
+/** A daemon that lost the workflow of the run, so that it knows the run and cannot tell it. */
+class ForgetfulDaemon extends RunDaemon {
+  protected override answerRead(asked: Asked): void {
+    if (asked.method !== "run.thread") super.answerRead(asked);
+    else asked.refuse({ code: "refused", fix: "Its workflow is gone. `yunta status` shows it." });
+  }
+}
+
+let layout: Layout;
+
+/** Opens the run at `moment`, with a pane that shows one entry unless a test says more. */
+async function open(
+  moment: string,
+  { byHand = false, at = RUN_ADDRESS, pane = ROW, daemon = new RunDaemon(moment) } = {},
+) {
+  onScreen({ byHand });
+  layout = new Layout(pane);
+  const app = renderRunApp(daemon, at);
+  await settle();
+  daemon.chatIsRead();
+  await settle();
+  return { daemon, ...app, user: userEvent.setup({ delay: null }) };
+}
+
+type Opened = Awaited<ReturnType<typeof open>>;
+
+/** The run goes on to `moment`, and the page paints it. */
+async function moves({ daemon }: Opened, moment: string) {
+  await act(async () => daemon.moves(moment));
+  await settle();
+}
+
+/** One more fact at the end of the thread, `count` times. */
+async function arrive({ daemon }: Opened, count = 1) {
+  const { at } = daemon;
+  for (let time = 0; time < count; time += 1) {
+    at.run.revision += 1;
+    at.thread.revision = at.run.revision;
+    at.thread.entries.push({
+      id: `arrived:${at.run.revision}`,
+      at: SCRIPT.now,
+      body: { kind: "fact", text: `Revision ${at.run.revision}`, tone: "neutral" },
+    } as ThreadEntry);
+  }
+  await act(async () => daemon.says(at));
+  await settle();
+  await layout.changed();
+  return `arrived:${at.run.revision}`;
+}
+
+const thread = () => screen.getByRole("region", { name: "Thread" });
+const message = () => document.getElementById("run-message") as HTMLTextAreaElement;
+const button = (name: string | RegExp) => screen.getByRole("button", { name });
+const evidence = () => document.querySelector<HTMLElement>(".run-side");
+const sideChat = () => screen.queryByRole("complementary", { name: "Side chat" });
+const confirmation = () => document.getElementById("run-confirmation");
+
+/** How much of the thread is under what the pane shows, in pixels. */
+function underTheFold(): number {
+  const { scrollHeight, scrollTop, clientHeight } = thread();
+  return scrollHeight - scrollTop - clientHeight;
+}
+
+async function scrollTo(top: number) {
+  await act(async () => {
+    thread().scrollTop = top;
+    thread().dispatchEvent(new Event("scroll"));
+  });
+}
+
+beforeEach(() => vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true));
+afterEach(() => {
+  cleanup();
+  offScreen();
+});
+
+describe("the thread under the person who reads", () => {
+  it("follows what arrives while they are at its end", async () => {
+    const app = await open("building", { pane: ROW * 1.5 });
+    expect(underTheFold()).toBe(0);
+    await arrive(app);
+    expect(underTheFold()).toBe(0);
+  });
+
+  it("shows the first line of what arrives taller than the pane, and stays there", async () => {
+    const app = await open("building");
+    layout.heights.set(`entry-arrived:${app.daemon.at.run.revision + 1}`, ROW * 3);
+    const tall = await arrive(app);
+    expect(Layout.under(tall)).toBe(GAP);
+    await arrive(app);
+    expect(Layout.under(tall)).toBe(GAP);
+    expect(button("1 new")).toBeTruthy();
+  });
+
+  it("stays where they read when something arrives, says how much, and goes there", async () => {
+    const app = await open("building", { pane: ROW * 1.5 });
+    await scrollTo(ROW * 1.5);
+    const before = Layout.under("step:plan:1");
+    await arrive(app, 2);
+    expect(Layout.under("step:plan:1")).toBe(before);
+    await app.user.click(button("2 new"));
+    expect(underTheFold()).toBe(0);
+    expect(screen.queryByRole("button", { name: /new$/ })).toBeNull();
+    await arrive(app);
+    expect(underTheFold()).toBe(0);
+  });
+
+  it("goes to its end with what they send, and follows what comes of it", async () => {
+    const app = await open("building", { pane: ROW * 1.5 });
+    await scrollTo(ROW * 1.5);
+    await arrive(app);
+    expect(underTheFold()).toBeGreaterThan(ROW);
+    await app.user.type(message(), "Keep the constant private.");
+    expect(underTheFold()).toBeGreaterThan(ROW);
+    await app.user.click(button("Send"));
+    await layout.changed();
+    expect(underTheFold()).toBe(0);
+    expect(thread().textContent).toContain("Keep the constant private.");
+    await arrive(app);
+    expect(underTheFold()).toBe(0);
+  });
+
+  it("stays where they read when they ask the side chat", async () => {
+    const app = await open("building", { pane: ROW * 1.5 });
+    await scrollTo(ROW * 1.5);
+    const before = Layout.under("step:plan:1");
+    await app.user.type(message(), "Is it on track?");
+    await app.user.click(button("Ask in side chat"));
+    await layout.changed();
+    expect(Layout.under("step:plan:1")).toBe(before);
+  });
+
+  it("stays where they read when something over it grows or the box takes more room", async () => {
+    await open("building");
+    await scrollTo(ROW * 1.5);
+    const before = Layout.under("step:plan:1");
+    layout.heights.set("entry-request", ROW * 2);
+    await layout.changed();
+    expect(Layout.under("step:plan:1")).toBe(before);
+    layout.pane = ROW / 2;
+    await layout.changed();
+    expect(Layout.under("step:plan:1")).toBe(before);
+  });
+
+  it("stays where they read when the thread gets shorter than what they see, and after", async () => {
+    const app = await open("building");
+    const last = await arrive(app);
+    await scrollTo(ROW * 1.5);
+    const before = Layout.under("step:plan:1");
+    let { nextElementSibling: after } = document.getElementById("entry-step:plan:1") as Element;
+    for (; after; after = after.nextElementSibling) layout.heights.set(after.id, 0);
+    await layout.changed();
+    expect(Layout.under("step:plan:1")).toBe(before);
+    layout.heights.set(`entry-${last}`, ROW * 4);
+    await layout.changed();
+    expect(Layout.under("step:plan:1")).toBe(before);
+    await arrive(app);
+    expect(Layout.under("step:plan:1")).toBe(before);
+  });
+
+  it("keeps open the step they read when it ends, until they go back to the end", async () => {
+    const app = await open("planning");
+    const step = () =>
+      document
+        .querySelector("#entry-step\\:plan\\:1 [aria-expanded]")
+        ?.getAttribute("aria-expanded");
+    expect(step()).toBe("true");
+    layout.heights.set("entry-step:plan:1", ROW * 3);
+    await layout.changed();
+    await scrollTo(ROW);
+    await moves(app, "plan_gate");
+    await layout.changed();
+    expect(step()).toBe("true");
+    await app.user.click(button(/new$/));
+    await arrive(app);
+    expect(step()).toBe("false");
+  });
+
+  it("closes the step that ends while they follow it", async () => {
+    const app = await open("planning");
+    const row = () => document.querySelector("#entry-step\\:plan\\:1 [aria-expanded]");
+    expect(row()?.getAttribute("aria-expanded")).toBe("true");
+    await moves(app, "plan_gate");
+    expect(row()?.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("stays under the hand that closes the last row", async () => {
+    const app = await open("planning");
+    layout.heights.set("entry-step:plan:1", ROW * 3);
+    await layout.changed();
+    const row = within(thread()).getByRole("button", { name: /plan/ });
+    await scrollTo(ROW * 1.5);
+    const before = Layout.under("step:plan:1");
+    const closes = () => layout.heights.set("entry-step:plan:1", ROW / 4);
+    document.addEventListener("click", closes, { once: true });
+    await app.user.click(row);
+    await passes(FRAME);
+    await layout.changed();
+    expect(row.getAttribute("aria-expanded")).toBe("false");
+    expect(Layout.under("step:plan:1")).toBe(before);
+  });
+
+  it("stays under the hand that opens a row", async () => {
+    const app = await open("building");
+    await scrollTo(ROW * 0.5);
+    const row = within(thread()).getByRole("button", { name: /^done plan|plan/ });
+    const before = Layout.under("step:plan:1");
+    layout.heights.set("entry-step:plan:1", ROW * 2);
+    await app.user.click(row);
+    await layout.changed();
+    expect(row.getAttribute("aria-expanded")).toBe("true");
+    expect(Layout.under("step:plan:1")).toBe(before);
+  });
+
+  it("stays while they answer: neither the confirmation nor an answer to it moves it", async () => {
+    const app = await open("plan_gate");
+    const before = Layout.under("plan:plan:1");
+    await app.user.click(button(/^Approve plan/));
+    await settle();
+    expect(confirmation()).toBeTruthy();
+    expect(Layout.under("plan:plan:1")).toBe(before);
+    await app.user.click(button("Back"));
+    expect(Layout.under("plan:plan:1")).toBe(before);
+  });
+
+  it("goes to the step a stop of the rail names, opens it and gives it the focus", async () => {
+    const app = await open("building");
+    const stops: RouteStop[] = [
+      { node: "plan", label: "plan", kind: "agent", mark: "done" },
+      { node: "ship", label: "ship", kind: "gate", mark: "ahead" },
+    ];
+    app.daemon.at.run.route.stops = stops;
+    await arrive(app);
+    const rail = screen.getByRole("list", { name: "Steps" });
+    expect(within(rail).getAllByRole("button")).toHaveLength(1);
+    await app.user.click(within(rail).getByRole("button", { name: /plan/ }));
+    const entry = document.getElementById("entry-step:plan:1");
+    expect(document.activeElement).toBe(entry);
+    expect(Layout.under("step:plan:1")).toBe(GAP);
+    expect(entry?.querySelector("[aria-expanded]")?.getAttribute("aria-expanded")).toBe("true");
+  });
+});
+
+describe("what an address opens", () => {
+  it("is the decision it names, in the box and at its place of the thread", async () => {
+    await open("failed_and_scope_asked", { at: `${RUN_ADDRESS}/decisions/${SCOPE}` });
+    expect(screen.getByRole("heading", { name: "Let overflow write src/clock.rs?" })).toBeTruthy();
+    expect(Layout.under("decision:scope")).toBeLessThanOrEqual(GAP);
+  });
+
+  it("is another decision when another address comes, on the same page", async () => {
+    const app = await open("failed_and_scope_asked");
+    const failure = "tests failed. How should the run go on?";
+    expect(screen.getByRole("heading", { name: failure })).toBeTruthy();
+    await app.user.type(message(), "Count them too.");
+    await act(() => app.router.navigate({ to: `${RUN_ADDRESS}/decisions/${SCOPE}` as never }));
+    await settle();
+    expect(screen.getByRole("heading", { name: "Let overflow write src/clock.rs?" })).toBeTruthy();
+    // What was written for the failure stays with the failure.
+    expect(message().value).toBe("");
+  });
+
+  it.each([
+    ["place=task:cap", "Cap the delay at one minute"],
+    ["place=file:src/retry.rs&lines=8", "src/retry.rs"],
+    ["place=choice:where", "Where does the cap live?"],
+    ["record=usage", "Record"],
+    ["record=receipt", "Record"],
+  ])("is the evidence %s names", async (search, title) => {
+    await open("plan_gate", { at: `${RUN_ADDRESS}?${search}` });
+    expect(within(evidence() as HTMLElement).getByRole("heading", { level: 2 }).textContent).toBe(
+      title,
+    );
+  });
+
+  it("follows what the person opens and closes, so a reload shows the same", async () => {
+    const app = await open("plan_gate");
+    await app.user.click(button(/Cap the delay at one minute/));
+    await settle();
+    expect(app.router.state.location.search).toMatchObject({ place: "task:cap" });
+    await app.user.click(within(evidence() as HTMLElement).getByRole("button", { name: "Close" }));
+    await settle();
+    expect(app.router.state.location.search).toEqual({});
+  });
+});
+
+describe("where the focus goes", () => {
+  it("is the evidence that opens, and its opener when it closes", async () => {
+    const app = await open("plan_gate");
+    const opener = button(/Cap the delay at one minute/);
+    await app.user.click(opener);
+    expect(document.activeElement?.id).toBe("run-close-evidence");
+    await app.user.keyboard("{Escape}");
+    expect(evidence()).toBeNull();
+    expect(document.activeElement).toBe(opener);
+  });
+
+  it("is the confirmation that opens, and the text it came from when it closes", async () => {
+    const app = await open("plan_gate");
+    await app.user.click(button(/^Approve plan/));
+    expect(document.activeElement).toBe(confirmation());
+    await app.user.keyboard("{Escape}");
+    expect(confirmation()).toBeNull();
+    expect(document.activeElement).toBe(message());
+  });
+
+  it("is nobody's to take when the daemon answers", async () => {
+    const app = await open("plan_gate");
+    const opener = button(/Cap the delay at one minute/);
+    opener.focus();
+    await moves(app, "plan_gate_noted_by_leo");
+    await moves(app, "before_building");
+    expect(document.activeElement?.tagName).not.toBe("TEXTAREA");
+  });
+});
+
+describe("the picker of the model a stopped run goes on with", () => {
+  const pill = () => screen.getByRole("button", { name: /^Model: /, hidden: true });
+  const picker = () => screen.queryByRole("dialog", { name: "Model" });
+
+  it.each(["stopped", "out_of_quota"])("is not there for who only reads, at %s", async (moment) => {
+    const daemon = new RunDaemon(moment, "viewer");
+    // The daemon names nobody to write to for a person who may neither answer nor start a run.
+    daemon.at.thread.addressees = [];
+    await open(moment, { daemon });
+    expect(document.querySelector(".run-foot")?.textContent).toMatch(/^You can read this run\./);
+    const goesOn = /^(Model: |Resume|Retry|Continue)/;
+    expect(screen.queryByRole("button", { name: goesOn, hidden: true })).toBeNull();
+  });
+
+  it("closes first with Escape, and gives the focus back to its pill", async () => {
+    const app = await open("stopped");
+    await app.user.click(button("Record"));
+    expect(evidence()).toBeTruthy();
+    await app.user.click(pill());
+    expect(picker()?.contains(document.activeElement)).toBe(true);
+    await app.user.keyboard("{Escape}");
+    await settle();
+    expect([picker(), evidence() !== null]).toEqual([null, true]);
+    expect(document.activeElement).toBe(pill());
+    await app.user.keyboard("{Escape}");
+    expect(evidence()).toBeNull();
+  });
+
+  it("leads to another model with the keyboard alone, and stays open while a pick adds a button", async () => {
+    const app = await open("stopped");
+    const press = async (keys: string) => {
+      await app.user.keyboard(keys);
+      await settle();
+    };
+    const goesOn = () => screen.queryByRole("button", { name: "Continue", hidden: true });
+    pill().focus();
+    await press("{Enter}");
+    const opened = picker();
+    expect([opened !== null, goesOn()]).toEqual([true, null]);
+    await press("{ArrowDown}");
+    expect(goesOn()).toBeTruthy();
+    expect(picker(), "it is the same one").toBe(opened);
+    expect(document.activeElement?.getAttribute("aria-checked")).toBe("true");
+    await press("{Enter}");
+    expect(picker()).toBeNull();
+    expect(document.activeElement).toBe(pill());
+    await app.user.tab();
+    expect(document.activeElement).toBe(goesOn());
+    await press("{Enter}");
+    expect(confirmation()).toBeTruthy();
+    expect(app.daemon.sent, "nothing goes out before it is signed").toEqual([]);
+  });
+
+  it("closes when the person presses anywhere else in the box, and that press lands", async () => {
+    const app = await open("stopped");
+    await app.user.click(pill());
+    expect(picker()).toBeTruthy();
+    await app.user.click(message());
+    await settle();
+    expect(picker()).toBeNull();
+    expect(document.activeElement).toBe(message());
+    await app.user.click(pill());
+    await app.user.click(button("Resume"));
+    await settle();
+    expect([picker(), confirmation() !== null]).toEqual([null, true]);
+    expect(document.activeElement).toBe(confirmation());
+  });
+});
+
+describe("one thing at a time where the page is narrow", () => {
+  it("closes the side chat when the evidence opens, and both when a place is quoted", async () => {
+    const app = await open("plan_gate", { byHand: true });
+    await app.user.click(button("Side chat"));
+    await settle();
+    expect(sideChat()).toBeTruthy();
+    await act(() => app.router.navigate({ to: RUN_ADDRESS as never, search: {} as never }));
+    await app.user.click(
+      within(sideChat() as HTMLElement).getByRole("button", { name: /Go to run/ }),
+    );
+    await app.user.click(button(/Cap the delay at one minute/));
+    expect([evidence() !== null, sideChat()]).toEqual([true, null]);
+    const [quote] = within(evidence() as HTMLElement).getAllByRole("button", { name: /^Quote in/ });
+    await app.user.click(quote as HTMLElement);
+    expect(evidence()).toBeNull();
+    expect(document.activeElement).toBe(message());
+  });
+
+  it("brings the box into sight for the key that goes to it", async () => {
+    const app = await open("plan_gate", { byHand: true });
+    const { keyboard } = app.user;
+    document.body.focus();
+    await keyboard("[[");
+    expect(evidence()).toBeTruthy();
+    await keyboard("c");
+    expect(evidence()).toBeNull();
+    expect(document.activeElement).toBe(message());
+    await app.user.click(button(/^Approve plan/));
+    await keyboard("[[c");
+    expect(evidence()).toBeNull();
+    expect(document.activeElement).toBe(confirmation());
+  });
+});
+
+describe("the keys", () => {
+  it("walk the places of the decision, open the record and the side chat, and go to the box", async () => {
+    const app = await open("plan_gate");
+    const { keyboard } = app.user;
+    const shown = () => evidence()?.querySelector("h2")?.textContent;
+    document.body.focus();
+    await keyboard("j");
+    expect(shown()).toBe("Cap the delay at one minute");
+    await keyboard("j");
+    expect(shown()).toBe("Stop the overflow at attempt 64");
+    await keyboard("k");
+    expect(shown()).toBe("Cap the delay at one minute");
+    await settle();
+    await keyboard("n");
+    expect(shown()).toBe("The rest of the plan");
+    await keyboard("[[");
+    expect(shown()).toBe("Record");
+    await keyboard("[[");
+    expect(shown()).toBeUndefined();
+    await keyboard("c");
+    expect(document.activeElement).toBe(message());
+    (document.activeElement as HTMLElement).blur();
+    await keyboard("a");
+    expect(document.activeElement?.id).toBe("run-question");
+  });
+
+  it("are letters while a person writes, and nothing while they compose one", async () => {
+    const app = await open("plan_gate");
+    await app.user.click(message());
+    await app.user.keyboard("jknca[[");
+    expect(message().value).toBe("jknca[");
+    expect([evidence(), sideChat()]).toEqual([null, null]);
+    message().blur();
+    const composes = new KeyboardEvent("keydown", { key: "j", bubbles: true, isComposing: true });
+    await act(async () => document.body.dispatchEvent(composes));
+    expect(evidence()).toBeNull();
+  });
+
+  it("press the main button with ⌘ Enter, once however long they are held", async () => {
+    const app = await open("building");
+    await app.user.type(message(), "Keep it private.");
+    const held = (repeat: boolean) =>
+      new KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true, repeat });
+    await act(async () => {
+      message().dispatchEvent(held(false));
+      message().dispatchEvent(held(true));
+    });
+    expect(app.daemon.sent.map(({ method }) => method)).toEqual(["session.steer"]);
+  });
+
+  it("sign nothing while they are held from before the confirmation could be read", async () => {
+    const app = await open("failed");
+    const press = (at: Element, init: KeyboardEventInit) =>
+      act(async () => {
+        const event = new KeyboardEvent("keydown", {
+          key: "Enter",
+          bubbles: true,
+          cancelable: true,
+          ...init,
+        });
+        // A browser presses the button that has the focus unless the page says no.
+        const goesOn = at.dispatchEvent(event);
+        if (goesOn && at instanceof HTMLButtonElement) at.click();
+      });
+    await press(document.body, { metaKey: true });
+    expect(confirmation()).toBeTruthy();
+    await passes(1_000);
+    await press(document.body, { metaKey: true, repeat: true });
+    const sign = within(confirmation() as HTMLElement).getByRole("button", { name: /^Retry/ });
+    await press(sign, { repeat: true });
+    expect(app.daemon.sent).toEqual([]);
+    await press(sign, {});
+    expect(app.daemon.sent.map(({ method }) => method)).toEqual(["decision.resolve"]);
+  });
+
+  it("close the innermost thing first with Escape", async () => {
+    const app = await open("plan_gate");
+    await app.user.click(button("Side chat"));
+    await settle();
+    await app.user.click(button(/Cap the delay at one minute/));
+    await app.user.keyboard("{Escape}");
+    expect([evidence(), sideChat() !== null]).toEqual([null, true]);
+    await app.user.click(within(sideChat() as HTMLElement).getByRole("textbox"));
+    await app.user.keyboard("{Escape}");
+    expect(sideChat()).toBeNull();
+  });
+});
+
+describe("no act by accident", () => {
+  it("signs what does not fit only after its last line was in sight", async () => {
+    const app = await open("failed");
+    const heights = { scrollHeight: 900, clientHeight: 300 };
+    for (const [name, height] of Object.entries(heights)) {
+      const others = Object.getOwnPropertyDescriptor(Element.prototype, name)?.get;
+      vi.spyOn(Element.prototype, name as "scrollHeight", "get").mockImplementation(function (
+        this: Element,
+      ) {
+        return this.classList.contains("run-to-sign") ? height : others?.call(this);
+      });
+    }
+    await app.user.click(button(/^Retry/));
+    await passes(1_000);
+    const sign = () =>
+      within(confirmation() as HTMLElement).getByRole("button", { name: /^Retry/ });
+    expect(sign().getAttribute("aria-disabled")).toBe("true");
+    expect(screen.getByText("Read to the last line before you sign.")).toBeTruthy();
+    await app.user.click(sign());
+    expect(app.daemon.sent).toEqual([]);
+
+    const words = document.querySelector(".run-to-sign") as HTMLElement;
+    await act(async () => {
+      words.scrollTop = 600;
+      words.dispatchEvent(new Event("scroll"));
+    });
+    await app.user.click(sign());
+    expect(app.daemon.sent.map(({ method }) => method)).toEqual(["decision.resolve"]);
+  });
+
+  it("holds an answer of the daemon back until the press ends, so the press lands", async () => {
+    const app = await open("plan_gate");
+    const approve = button(/^Approve plan/);
+    await app.user.pointer({ keys: "[MouseLeft>]", target: approve });
+    await moves(app, "before_building");
+    expect(button(/^Approve plan/)).toBe(approve);
+    await app.user.pointer({ keys: "[/MouseLeft]" });
+    await settle();
+    expect(screen.queryByRole("button", { name: /^Approve plan/ })).toBeNull();
+    expect(app.daemon.sent).toEqual([]);
+  });
+});
+
+describe("what a person wrote", () => {
+  it("is there after they go elsewhere, and after a reload", async () => {
+    const app = await open("plan_gate");
+    await app.user.type(message(), "Name the constant.");
+    await app.user.click(screen.getByRole("link", { name: "Go elsewhere" }));
+    await settle();
+    await app.user.click(screen.getByRole("link", { name: "Open the run" }));
+    await settle();
+    expect(message().value).toBe("Name the constant.");
+    cleanup();
+    renderRunApp(app.daemon, RUN_ADDRESS);
+    await settle();
+    expect(message().value).toBe("Name the constant.");
+  });
+
+  it("is lost by itself when another version of Yunta kept it as this one does not read it", async () => {
+    const app = await open("plan_gate");
+    await app.user.type(message(), "Name the constant.");
+    cleanup();
+    for (const key of Object.keys(window.sessionStorage)) {
+      window.sessionStorage.setItem(key, JSON.stringify({ drafts: {} }));
+    }
+    renderRunApp(app.daemon, RUN_ADDRESS);
+    await settle();
+    expect(message().value).toBe("");
+  });
+
+  it("is not in the window of another run", async () => {
+    const app = await open("plan_gate");
+    await app.user.type(message(), "Name the constant.");
+    await act(() => app.router.navigate({ to: "/runs/01J00000000000000000RETRY2" as never }));
+    await settle();
+    expect(message().value).toBe("");
+  });
+
+  it("stays when the connection drops, says why nothing is sent, and goes on after", async () => {
+    const app = await open("building");
+    await app.user.type(message(), "Keep it private.");
+    await act(async () => app.daemon.loses());
+    await settle();
+    expect(screen.getByText(/^Disconnected/, { selector: ".run-why *" })).toBeTruthy();
+    expect(message().value).toBe("Keep it private.");
+    app.daemon.at = { ...app.daemon.at, run: { ...app.daemon.at.run, revision: 99 } };
+    await passes(5_000);
+    await settle();
+    expect(screen.queryByText(/^Disconnected/)).toBeNull();
+    await app.user.click(button(/^Send/));
+    expect(app.daemon.sent.map(({ method }) => method)).toEqual(["session.steer"]);
+  });
+});
+
+describe("what goes on by itself", () => {
+  it("paints only the row of the agent that speaks", async () => {
+    const app = await open("building");
+    const touched = new Set<Element>();
+    const watch = new MutationObserver((changes) => {
+      for (const { target } of changes) {
+        const at = target instanceof Element ? target : target.parentElement;
+        if (at) touched.add(at.closest(".run-entry") ?? at);
+      }
+    });
+    watch.observe(document.body, { subtree: true, childList: true, characterData: true });
+    const [page] = named(SCRIPT.voices, Object.keys(SCRIPT.voices)[1] ?? "").items;
+    if (!page) throw new Error("the script has no voice");
+    await act(async () => {
+      app.daemon.push({
+        kind: "run_voice",
+        topic: `run:${app.daemon.at.run.id}/voice`,
+        run_id: app.daemon.at.run.id,
+        message: { ...page, session_id: CAP_AGENT, seq: 900 },
+      } as never);
+    });
+    for (const change of watch.takeRecords()) {
+      const at = change.target instanceof Element ? change.target : change.target.parentElement;
+      if (at) touched.add(at.closest(".run-entry") ?? at);
+    }
+    watch.disconnect();
+    expect([...touched].map(({ id }) => id)).toEqual(["entry-step:build:cap"]);
+  });
+
+  it("says each moment aloud once", async () => {
+    const app = await open("building");
+    const aloud = () => document.querySelector(".run-head [aria-live]");
+    const said: string[] = [];
+    const watch = new MutationObserver(() => said.push(aloud()?.textContent ?? ""));
+    watch.observe(aloud() as Element, { subtree: true, childList: true, characterData: true });
+    await moves(app, "building_on");
+    await passes(5_000);
+    await moves(app, "ship_gate");
+    await passes(5_000);
+    expect(said).toEqual(["The change is ready for you"]);
+  });
+
+  it("says where the thread goes why there is none, and offers no box to write in", async () => {
+    await open("ship_gate", { daemon: new ForgetfulDaemon("ship_gate") });
+    expect(thread().textContent).toBe(
+      "Could not read the run. Its workflow is gone. yunta status shows it.",
+    );
+    expect(screen.getAllByText(/Its workflow is gone/)).toHaveLength(1);
+    expect(document.getElementById("run-message")).toBeNull();
+    expect(button("Side chat")).toBeTruthy();
+    expect(button("Record")).toBeTruthy();
+  });
+
+  it("says once why nobody reads a message yet", async () => {
+    await open("before_building");
+    const why = "builder has not started yet";
+    expect(screen.getAllByText(why, { ignore: "[hidden]" })).toHaveLength(1);
+  });
+
+  it("tells how to recover from a failure while it waits, and stops once it is answered", async () => {
+    const opened = await open("failed");
+    expect(screen.getByText("How to recover")).toBeTruthy();
+
+    const at = structuredClone(opened.daemon.at);
+    for (const { body } of at.thread.entries) {
+      if (body.kind === "decision" && body.decision_kind === "failure") {
+        body.state = { kind: "answered", answer: "Retry the checks", by: "you", notes: [] };
+      }
+    }
+    at.run.decisions = [];
+    at.run.revision += 1;
+    at.thread.revision = at.run.revision;
+    opened.daemon.at = at;
+    await act(async () => opened.daemon.says(at));
+    await settle();
+
+    expect(screen.getByRole("region", { name: /failed/ })).toBeTruthy();
+    expect(screen.queryByText("How to recover")).toBeNull();
+  });
+
+  it.each([
+    ["Copy link", "Copy it from the address bar"],
+    ["Copy run id", "Copy it from Record › Details"],
+  ])("says in the menu that %s did it, or where to copy it from", async (item, elsewhere) => {
+    const { user } = await open("building");
+    const menu = async () => {
+      await user.click(button("More actions"));
+      return screen.getByRole("menuitem", { name: item });
+    };
+    await user.click(await menu());
+    expect(await screen.findByRole("menuitem", { name: "Copied" })).toBeTruthy();
+    expect(await navigator.clipboard.readText()).toBe(
+      item === "Copy link" ? window.location.href : SCRIPT.run.id,
+    );
+    await user.keyboard("{Escape}");
+
+    vi.spyOn(navigator, "clipboard", "get").mockReturnValue(undefined as never);
+    await user.click(await menu());
+    expect(await screen.findByRole("menuitem", { name: elsewhere })).toBeTruthy();
+  });
+
+  it.each([
+    ["the project has it", "fragua", true],
+    ["it comes from a pack, and the project is not the default one", "fragua/quick", false],
+    ["the project lost it", "gone", false],
+  ])("offers the editor when it can open the workflow: %s", async (_, workflow, opens) => {
+    const daemon = new RunDaemon("building");
+    daemon.at.run.workflow = workflow;
+    const { user, router } = await open("building", { daemon });
+    await user.click(button("More actions"));
+    const item = screen.queryByRole("menuitem", { name: "Open workflow" });
+    expect(item !== null).toBe(opens);
+    if (!item) return;
+    await user.click(item);
+    expect(router.state.location.pathname).toBe("/editor/fragua");
+  });
+
+  it("neither opens the side chat nor counts in it", async () => {
+    const app = await open("building");
+    const before = button("Side chat").textContent;
+    await moves(app, "ship_gate");
+    await moves(app, "delivered");
+    expect(sideChat()).toBeNull();
+    expect(button("Side chat").textContent).toBe(before);
+  });
+});

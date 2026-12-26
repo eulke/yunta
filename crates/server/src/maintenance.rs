@@ -48,14 +48,15 @@ use yunta_store::migrations::{
 
 use crate::auth::{AuthContext, TokenStore, WebSessionStore, WEB_TOKEN_TTL_MS};
 use crate::dispatch::{
-    authorize_subscription_topic, build_initial_subscription_frames,
-    validate_local_project_root_path, ActiveClientGuard, Dispatcher, LocalProjectContext,
+    build_initial_subscription_frames, validate_local_project_root_path, ActiveClientGuard,
+    Dispatcher, LocalProjectContext,
 };
 use crate::gateway::GatewayConfig;
 use crate::http::RemoteServer;
 use crate::oidc::OidcVerifier;
 use crate::outbox::WebhookWorkerConfig;
 use crate::policy::{inspect_persisted_policy_bundle, PolicyAttachError, PolicyManager};
+use crate::topic::Topic;
 
 /// Broadcast buffer size for live subscription notifications shared across daemon transitions.
 const SHARED_BROADCAST_CAPACITY: usize = 256;
@@ -1250,7 +1251,7 @@ impl DaemonService {
             }
             "subscribe" => {
                 let p: SubscribeParams = parse_params(params)?;
-                authorize_subscription_topic(auth, &p.topic)?;
+                auth.authorize(Topic::parse(&p.topic)?.read_by())?;
                 to_val(SubscribeResult {
                     subscription_id: format!("sub-{}", p.topic),
                     topic: p.topic,

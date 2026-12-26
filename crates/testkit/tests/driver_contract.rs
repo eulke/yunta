@@ -390,6 +390,7 @@ mod unix_driver_contract {
                     content: "Follow contract rules.".to_string(),
                     loads: SkillLoadMode::Run,
                 }],
+                reading_tools: Vec::new(),
                 resume_handle,
                 policy: Arc::clone(&self.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
                 redactor: SecretRedactor::new(secrets.iter().map(|s| (*s).to_string())),
@@ -1317,6 +1318,7 @@ echo '{"type":"result","subtype":"success","usage":{"input_tokens":20859,"cache_
                 mcp_socket: Some(h.server.socket_path().to_path_buf()),
                 yunta_binary: Some(yunta_bin),
                 skills: Vec::new(),
+                reading_tools: Vec::new(),
                 resume_handle: None,
                 policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
                 redactor: SecretRedactor::new(std::iter::empty::<String>()),
@@ -1435,6 +1437,7 @@ done
             mcp_socket: Some(h.server.socket_path().to_path_buf()),
             yunta_binary: Some(yunta_bin.clone()),
             skills: Vec::new(),
+            reading_tools: Vec::new(),
             resume_handle: Some("old-acp-session".to_string()),
             policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
             redactor: SecretRedactor::new(std::iter::empty::<String>()),
@@ -1536,6 +1539,7 @@ done
             mcp_socket: Some(h.server.socket_path().to_path_buf()),
             yunta_binary: None,
             skills: Vec::new(),
+            reading_tools: Vec::new(),
             resume_handle: Some("expired-thread-7".to_string()),
             policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
             redactor: SecretRedactor::new(std::iter::empty::<String>()),
@@ -1748,6 +1752,7 @@ done
             mcp_socket: None,
             yunta_binary: Some(yunta_bin),
             skills: Vec::new(),
+            reading_tools: Vec::new(),
             resume_handle: None,
             policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
             redactor: SecretRedactor::new(std::iter::empty::<String>()),
@@ -1889,6 +1894,7 @@ done
             mcp_socket: None,
             yunta_binary: Some(yunta_bin),
             skills: Vec::new(),
+            reading_tools: Vec::new(),
             resume_handle: None,
             policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
             redactor: SecretRedactor::new(std::iter::empty::<String>()),
@@ -2018,6 +2024,7 @@ while IFS= read -r _; do :; done
             mcp_socket: None,
             yunta_binary: Some(yunta_bin),
             skills: Vec::new(),
+            reading_tools: Vec::new(),
             resume_handle: None,
             policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
             redactor: SecretRedactor::new(std::iter::empty::<String>()),
@@ -2169,6 +2176,7 @@ done
                 mcp_socket: None,
                 yunta_binary: Some(yunta_bin),
                 skills: Vec::new(),
+                reading_tools: Vec::new(),
                 resume_handle: None,
                 policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
                 redactor: SecretRedactor::new(std::iter::empty::<String>()),
@@ -2334,6 +2342,7 @@ done
                 mcp_socket: None,
                 yunta_binary: Some(yunta_bin),
                 skills: Vec::new(),
+                reading_tools: Vec::new(),
                 resume_handle: None,
                 policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
                 redactor: SecretRedactor::new(std::iter::empty::<String>()),
@@ -2744,6 +2753,10 @@ done
                 self.is_over.store(true, Ordering::SeqCst);
             }
             self.until_then(PermissionDecision::Allow)
+        }
+
+        fn authorize_read(&self, path: &Path) -> PermissionDecision {
+            self.until_then(self.rules.authorize_read(path))
         }
 
         fn authorize_write(&self, path: &Path) -> PermissionDecision {

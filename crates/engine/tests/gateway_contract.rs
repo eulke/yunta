@@ -333,7 +333,6 @@ nodes:
             grant_tokens: None,
             runner_override: Some(RunnerName::parse("totally-unknown").unwrap()),
             model: None,
-            return_after_commit: false,
             delegated_actor: None,
         })
         .expect_err("unknown runner override must fail validate_resume_run");
@@ -346,7 +345,6 @@ nodes:
             grant_tokens: None,
             runner_override: Some(RunnerName::parse("claude").unwrap()),
             model: None,
-            return_after_commit: false,
             delegated_actor: None,
         })
         .expect_err("ambiguous bare CLI runner override must fail validate_resume_run");
@@ -648,7 +646,6 @@ async fn resume_run_validates_gateways_even_without_runner_override_or_org_polic
                 grant_tokens: None,
                 runner_override: None,
                 model: None,
-                return_after_commit: false,
                 delegated_actor: None,
             },
             yunta_domain::event::Actor::engine(),

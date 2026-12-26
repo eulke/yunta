@@ -242,6 +242,38 @@ pub fn next_for_call(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
     next_inner(state, plan, true)
 }
 
+/// The steps of `plan` a run goes on with as soon as nobody holds it: their conditions hold and
+/// what they wait for is settled. Not [`next`], which starts nothing while a decision is open.
+#[must_use]
+pub fn ready_steps(state: &RunState, plan: &CheckedWorkflow) -> Vec<NodeId> {
+    let walk = resolve_walk(state, plan);
+    let progress = walk_progress(state, plan, &walk.active);
+    let steps = plan.topo_order.iter();
+    steps
+        .filter(|id| is_ready(id, state, &progress))
+        .cloned()
+        .collect()
+}
+
+/// Whether every step of `plan` that runs has run, so that only its last checks are left. Not
+/// [`next`], which says nothing while a decision is open.
+#[must_use]
+pub fn is_walked(state: &RunState, plan: &CheckedWorkflow) -> bool {
+    let walk = resolve_walk(state, plan);
+    let progress = walk_progress(state, plan, &walk.active);
+    let mut visits = state.nodes.values();
+    walk.unresolved.is_empty()
+        && !progress.values().any(|visit| matches!(visit, Visit::Ready))
+        && !visits
+            .any(|visit| visit.in_flight || visit.owed_by_route || visit.last_failed.is_some())
+}
+
+fn is_ready(id: &NodeId, state: &RunState, progress: &BTreeMap<NodeId, Visit>) -> bool {
+    let visit = state.nodes.get(&NodePath::from_node(id));
+    matches!(progress.get(id), Some(Visit::Ready))
+        && !visit.is_some_and(|visit| visit.in_flight || visit.last_failed.is_some())
+}
+
 /// Projects a parent [`RunState`] into the child-relative view for an active `call` frame
 /// at `call_path` so the same deterministic scheduler can drive nested sub-workflows.
 pub fn project_call_state(
@@ -313,7 +345,7 @@ pub fn project_call_state(
 
     RunState {
         run_id: root_state.run_id.clone(),
-        corrects: root_state.corrects.clone(),
+        follows: root_state.follows.clone(),
         project: root_state.project.clone(),
         target: root_state.target.clone(),
         workflow: Some(frame.workflow.clone()),
@@ -342,6 +374,8 @@ pub fn project_call_state(
         grants,
         open_findings: root_state.open_findings.clone(),
         delivery_judgments: frame.delivery_judgments.clone(),
+        // They are the run's own. What fails inside a call shows at the call.
+        red_checks: None,
         allocations: root_state.allocations.clone(),
         partial_usage: root_state.partial_usage.clone(),
         expired_decisions,
@@ -675,51 +709,6 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
                                     && !plan.ignore_given_gates
                                     && g.approvers.is_empty()
                                     && !asks_always(g, state, plan);
-                                let mut reopen_menu = Vec::with_capacity(g.options.len());
-                                for (idx, opt_item) in g.options.iter().enumerate() {
-                                    let is_earlier = idx < pos;
-                                    let is_from = idx == pos;
-                                    let requires_ok = option_requires_ok(opt_item, &env);
-                                    let fits_ok = match &opt_item.fits {
-                                        None => true,
-                                        Some((_, le, _)) => {
-                                            !matches!(eval_fits(le, &env), Ok(FitsOutcome::False))
-                                        }
-                                    };
-                                    let offered = idx > pos
-                                        && requires_ok
-                                        && fits_ok
-                                        && opt_item.to.is_none();
-                                    let withheld_reason = if is_earlier {
-                                        Some(
-                                            "earlier option cannot be reopened backward"
-                                                .to_string(),
-                                        )
-                                    } else if is_from {
-                                        Some("standing option no longer fits".to_string())
-                                    } else if !requires_ok {
-                                        Some("requires expression is unmet".to_string())
-                                    } else if !fits_ok {
-                                        Some("fits expression is false".to_string())
-                                    } else if opt_item.to.is_some() {
-                                        Some(
-                                            "route option not offered on fits reopening"
-                                                .to_string(),
-                                        )
-                                    } else {
-                                        None
-                                    };
-                                    reopen_menu.push(DecisionOption {
-                                        id: opt_item.id.clone(),
-                                        label: opt_item.label.clone(),
-                                        offered,
-                                        withheld_reason,
-                                        to: opt_item
-                                            .to
-                                            .as_ref()
-                                            .map(|(_, t)| NodePath::from_node(t)),
-                                    });
-                                }
                                 return vec![Step::ReopenGate {
                                     step: StepId::derive(
                                         &NodePath::from_node(&nid),
@@ -731,7 +720,7 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
                                     gate: gid.clone(),
                                     from: standing.clone(),
                                     to: later.id.clone(),
-                                    menu: reopen_menu,
+                                    menu: reopened_menu(g, pos, &env),
                                     auto_by_fit,
                                 }];
                             }
@@ -805,17 +794,10 @@ fn next_inner(state: &RunState, plan: &CheckedWorkflow, is_subworkflow: bool) ->
         let Some(node) = plan.workflow.nodes.get(nid) else {
             continue;
         };
-        if !matches!(progress.get(nid), Some(Visit::Ready)) {
+        if !is_ready(nid, state, &progress) {
             continue;
         }
         let path = NodePath::from_node(nid);
-        if state
-            .nodes
-            .get(&path)
-            .is_some_and(|s| s.in_flight || s.last_failed.is_some())
-        {
-            continue;
-        }
 
         if let Some(step) = judgment_before(nid, &node.kind, state, plan) {
             return vec![step];
@@ -1597,7 +1579,7 @@ fn open_failure_decision_step(
         let proposal = GrantProposal::for_cap(*cap, *used, *allowed, path);
         menu.extend(option("grant", proposal.label()));
     } else {
-        menu.extend(option("retry", format!("Retry `{}`", path.as_str())));
+        menu.extend(option("retry", "Retry step".to_string()));
         if node.runs_session() {
             menu.extend(option("rebind", crate::drift::REBIND_LABEL.to_string()));
         }
@@ -1938,21 +1920,96 @@ pub(crate) fn standing_given_answer<'a>(
     plan: &CheckedWorkflow,
 ) -> Option<&'a crate::workflow::GateOption> {
     let given = given_answer(nid, state, plan)?;
-    let menu: Vec<DecisionOption> = gate
-        .options
-        .iter()
-        .map(|option| DecisionOption {
-            id: option.id.clone(),
-            label: option.label.clone(),
-            offered: true,
-            withheld_reason: None,
-            to: option.to.as_ref().map(|(_, to)| NodePath::from_node(to)),
-        })
+    let menu: Vec<DecisionOption> = (gate.options.iter())
+        .map(|option| menu_entry(option, None))
         .collect();
     if why_a_person_answers(nid, gate, given, &menu, state, plan).is_some() {
         return None;
     }
     gate.options.iter().find(|option| option.id == *given)
+}
+
+/// What a person can answer at `gate` at this point of the run, and why an option cannot be chosen
+/// now. The reason goes after the option's name, as in ``Revise plan: `plan` was sent back twice,
+/// the most this gate allows``.
+///
+/// An option that sends work back to a step this run does not go through is left out. A workflow
+/// has one per path it can take, and the ones of the paths not taken answer nothing here.
+fn gate_menu(
+    gate: &crate::workflow::GateNode,
+    state: &RunState,
+    active_walk: &BTreeSet<NodeId>,
+    plan: &CheckedWorkflow,
+    env: &MapValueEnv,
+) -> Vec<DecisionOption> {
+    let is_reachable = |target: &NodeId| {
+        let standby = || (plan.workflow.nodes.get(target)).is_some_and(|node| node.common.standby);
+        active_walk.contains(target) || standby()
+    };
+    let options = gate.options.iter().filter(|option| {
+        let to = option.to.as_ref();
+        to.is_none_or(|(_, target)| is_reachable(target))
+    });
+    let menu = options.map(|option| {
+        let rounds = |target: &NodeId| {
+            let node = state.nodes.get(&NodePath::from_node(target));
+            node.map_or(0, |node| node.route_rounds)
+        };
+        let used_up = || {
+            let ((_, target), most) = option.to.as_ref().zip(option.max)?;
+            (rounds(target) >= most).then(|| {
+                let times = match most {
+                    1 => "once".to_string(),
+                    2 => "twice".to_string(),
+                    most => format!("{most} times"),
+                };
+                format!("`{target}` was sent back {times}, the most this gate allows")
+            })
+        };
+        menu_entry(option, unmet_requirement(option, env).or_else(used_up))
+    });
+    menu.collect()
+}
+
+/// What a person can answer when the option at `standing` no longer fits: one after it, because the
+/// run does not take back what it did, that goes on, because there is nothing to send back.
+fn reopened_menu(
+    gate: &crate::workflow::GateNode,
+    standing: usize,
+    env: &MapValueEnv,
+) -> Vec<DecisionOption> {
+    let options = gate.options.iter().enumerate();
+    let menu = options
+        .filter(|(_, option)| option.to.is_none())
+        .map(|(at, option)| {
+            let unfit = || {
+                let (_, fits, source) = option.fits.as_ref()?;
+                matches!(eval_fits(fits, env), Ok(FitsOutcome::False))
+                    .then(|| format!("it fits only when `{source}`"))
+            };
+            let why_not = if at < standing {
+                Some("the run has gone past it".to_string())
+            } else {
+                unmet_requirement(option, env).or_else(unfit)
+            };
+            menu_entry(option, why_not)
+        });
+    menu.collect()
+}
+
+fn unmet_requirement(option: &crate::workflow::GateOption, env: &MapValueEnv) -> Option<String> {
+    let (_, _, source) = option.requires.as_ref()?;
+    (!option_requires_ok(option, env)).then(|| format!("it requires `{source}`"))
+}
+
+fn menu_entry(option: &crate::workflow::GateOption, why_not: Option<String>) -> DecisionOption {
+    DecisionOption {
+        id: option.id.clone(),
+        label: option.label.clone(),
+        offered: why_not.is_none(),
+        withheld_reason: why_not,
+        to: (option.to.as_ref()).map(|(_, target)| NodePath::from_node(target)),
+    }
 }
 
 fn step_for_node(
@@ -1987,43 +2044,7 @@ fn step_for_node(
             visit,
         },
         NodeKind::Gate(g) => {
-            let mut menu = Vec::new();
-            for opt in &g.options {
-                let mut offered = true;
-                let mut withheld = None;
-                if !option_requires_ok(opt, env) {
-                    offered = false;
-                    withheld = Some("requires expression is unmet".to_string());
-                }
-                if offered {
-                    if let Some((_, target)) = &opt.to {
-                        let t_node = plan.workflow.nodes.get(target);
-                        let in_walk_or_standby = active_walk.contains(target)
-                            || t_node.is_some_and(|n| n.common.standby);
-                        if !in_walk_or_standby {
-                            offered = false;
-                            withheld = Some(format!("target `{target}` is outside the walk"));
-                        } else if let Some(cap) = opt.max {
-                            let used = state
-                                .nodes
-                                .get(&NodePath::from_node(target))
-                                .map_or(0, |s| s.route_rounds);
-                            if used >= cap {
-                                offered = false;
-                                withheld = Some(format!("round cap ({cap}) exhausted"));
-                            }
-                        }
-                    }
-                }
-                menu.push(DecisionOption {
-                    id: opt.id.clone(),
-                    label: opt.label.clone(),
-                    offered,
-                    withheld_reason: withheld,
-                    to: opt.to.as_ref().map(|(_, t)| NodePath::from_node(t)),
-                });
-            }
-
+            let menu = gate_menu(g, state, active_walk, plan, env);
             if !menu.iter().any(|choice| choice.offered) {
                 // A gate with no possible answer cannot resume. Offer only an
                 // explicit stop, never a fabricated approval or a futile retry.
@@ -2630,7 +2651,7 @@ nodes:
             matches!(steps.as_slice(), [Step::OpenFailureDecision { node, menu, .. }]
                 if node == &publish
                     && menu.iter().map(|o| (o.id.as_str(), o.label.as_str())).collect::<Vec<_>>()
-                        == [("grant", "grant this node 1 more"), ("stop", "Stop run")]),
+                        == [("grant", "Grant 1 more visit"), ("stop", "Stop run")]),
             "{steps:?}"
         );
         let elsewhere = fold(state.clone(), &grant(4, &build));
@@ -3876,6 +3897,81 @@ nodes:
         );
     }
 
+    fn offered(menu: &[DecisionOption]) -> Vec<(&str, Option<&str>)> {
+        let entries = menu.iter();
+        entries
+            .map(|entry| {
+                assert_eq!(entry.offered, entry.withheld_reason.is_none());
+                (entry.id.as_str(), entry.withheld_reason.as_deref())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_gate_offers_the_ways_back_of_the_path_the_run_took() {
+        let workflow = parse_workflow(
+            r#"
+version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  depth:
+    kind: gate
+    options: [{id: quick, label: Quick}, {id: thorough, label: Thorough}]
+  change: {kind: command, script: "true", when: 'gates.depth == "quick"'}
+  plan: {kind: command, script: "true", when: 'gates.depth == "thorough"'}
+  ship:
+    kind: gate
+    after: [change, plan]
+    options:
+      - {id: ship, label: Ship}
+      - {id: adjust, label: Revise plan, to: plan, max: 2}
+      - {id: adjust-change, label: Revise quick change, to: change, max: 1}
+"#,
+        )
+        .unwrap();
+        let plan = check_workflow(workflow, &test_cfg(), &CheckContext::default()).unwrap();
+        for (depth, step, way_back, rounds, used_up) in [
+            (
+                "thorough",
+                "plan",
+                "adjust",
+                2,
+                "`plan` was sent back twice, the most this gate allows",
+            ),
+            (
+                "quick",
+                "change",
+                "adjust-change",
+                1,
+                "`change` was sent back once, the most this gate allows",
+            ),
+        ] {
+            let mut state = replay(&[mk_ev(1, base_created())]);
+            let depth = OptionId::parse(depth).unwrap();
+            state.gates.insert(GateId::parse("depth").unwrap(), depth);
+            for (at, name) in [(2, "depth"), (4, step)] {
+                state.nodes.insert(
+                    NodePath::parse(name).unwrap(),
+                    crate::fold::NodeVisitState {
+                        visits: 1,
+                        last_started_seq: Some(at),
+                        last_finished_seq: Some(at + 1),
+                        ..Default::default()
+                    },
+                );
+            }
+            for (rounds, why_not) in [(0, None), (rounds, Some(used_up))] {
+                let sent_back = state.nodes.get_mut(&NodePath::parse(step).unwrap());
+                sent_back.unwrap().route_rounds = rounds;
+                let steps = next(&state, &plan);
+                let [Step::OpenGate { menu, .. }] = steps.as_slice() else {
+                    panic!("{steps:?}")
+                };
+                assert_eq!(offered(menu), [("ship", None), (way_back, why_not)]);
+            }
+        }
+    }
+
     #[test]
     fn given_choice_preserves_required_recommendation_reads() {
         let workflow = parse_workflow(
@@ -4243,20 +4339,17 @@ nodes:
             !auto_by_fit,
             "workflow.defaults.ask: always must prevent automatic fit promotion"
         );
-        let by_id: BTreeMap<&str, &DecisionOption> =
-            menu.iter().map(|o| (o.id.as_str(), o)).collect();
-        assert!(
-            !by_id["quick"].offered,
-            "earlier option `quick` must NOT be offered on backward reopen even when its fits is true"
-        );
-        assert!(!by_id["direct"].offered, "standing option must be withheld");
-        assert!(
-            !by_id["gated"].offered,
-            "later option with false `requires` must be withheld"
-        );
-        assert!(
-            by_id["thorough"].offered,
-            "eligible later option `thorough` must be offered"
+        assert_eq!(
+            offered(menu),
+            [
+                ("quick", Some("the run has gone past it")),
+                (
+                    "direct",
+                    Some("it fits only when `count(nodes.plan.tasks) <= 3`")
+                ),
+                ("gated", Some("it requires `nodes.sort.ready == true`")),
+                ("thorough", None),
+            ]
         );
     }
 }

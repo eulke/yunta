@@ -18,7 +18,7 @@ cd intro-demo
 yunta open <run-id>
 ```
 
-Choose **Check again** in the browser. The check runs again and opens a new decision on the same run. Choose **Accept**, then [verify the receipt](#verify-the-receipt). To stay in the terminal, use these commands.
+Choose **Check again** in the browser and confirm. The check runs again and opens a new decision on the same run. Choose **Accept** and confirm, then [verify the receipt](#verify-the-receipt). To stay in the terminal, use these commands.
 
 ```sh
 yunta decide <run-id> repeat
@@ -40,13 +40,13 @@ Copy the full ID of this run as `<failed-run-id>`. The check exits with code `7`
 ```sh
 yunta status <failed-run-id>
 yunta decide <failed-run-id> stop
-printf '%s\\n' 'Example receipt' > receipt.txt
+printf '%s\n' 'Example receipt' > receipt.txt
 git add receipt.txt
 git -c user.name=Practice -c user.email=practice@example.invalid commit -m "Add receipt"
-yunta run check-receipt --corrects <failed-run-id>
+yunta run check-receipt --follows <failed-run-id>
 ```
 
-The new run links to the stopped run. Keep both IDs. [Verify the receipt](#verify-the-receipt) with the new ID. Use `yunta status <failed-run-id>` to see the original attempts.
+The new run links to the stopped run. In the browser, **Start over** on the stopped run does the same. Keep both IDs. [Verify the receipt](#verify-the-receipt) with the new ID. Use `yunta status <failed-run-id>` to see the original attempts.
 
 ## Build the workflow by hand
 
@@ -115,7 +115,7 @@ yunta decide <run-id> --json
 yunta decide <run-id> accept
 ```
 
-To try the loop-back route first, resolve with `repeat` instead of `accept`, inspect the reopened decision, and then accept. You can also open the same waiting decision visually in the browser with `yunta open <run-id>`.
+To try the loop-back route first, resolve with `repeat` instead of `accept`, read the decision that replaces it, and then accept. `yunta open <run-id>` opens the same decision in the browser.
 
 ## Verify the receipt
 
@@ -128,4 +128,4 @@ yunta verify <run-id> --json
 
 Look for `"ok": true`. Verification confirms the event log and receipt digest match without re-running the shell command.
 
-[Connect a provider and test suite](guides/configure.md) · [Build the multi-phase backoff workflow](guides/writing-workflows.md) · [Review changes in the browser](guides/web.md)
+[Connect a provider and test suite](guides/configure.md) · [Build the multi-phase backoff workflow](guides/writing-workflows.md) · [Answer a decision in the browser](guides/web.md#answer-a-decision)

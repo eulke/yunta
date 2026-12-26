@@ -4,21 +4,20 @@
 //! Its map:
 //!
 //! - `actions`: Native GPUI actions, cross-platform keybindings, and OS menu bars.
-//! - `clock`: The time of day the screens read, one a test can stand still.
+//! - `clock`: The time of day the screens read, which a test can drive.
 //! - `connection`: Shared multi-window daemon client (`Unix` + authenticated `WSS` push) with epoch fencing.
 //! - `geometry`: Atomic persistence for window bounds, dock widths, zoom, theme, and session tabs.
 //! - `inbox` selects actionable decisions and stops, tracks return focus and binds receipt checks to a delivery.
 //! - `new_run`: the New run screens the app holds, one per daemon, workspace and project, and one per correction.
-//! - `next_model`: The model a stopped session goes on with, shared by every window that shows it.
 //! - `preview`: Deterministic offline seeded preview dataset used only with `--preview`.
-//! - `relays`: The changes of model of the runs on screen: which ones a person opened, and which ones happened while they were there.
+//! - `run_window`: the windows of the runs, one per run and daemon, and what lies open in each.
 //! - `syntax`: Tree-sitter multi-language syntax highlighter and unified/split diff engine mapped to `surco-tokens`.
 //! - `terminal`: Embedded `cfg(unix)` worktree PTY terminal (`portable-pty` + `vt100`) and remote/Windows fallback.
 //! - `theme`: Direct `surco-tokens` to GPUI color, typography, shadow, spacing, syntax, and ANSI palette mapper.
 //! - `tray`: Main-thread OS system tray (`tray-icon` + `ksni`) and non-destructive [`NotificationService`].
-//! - `views`: IME `TextInput`, virtualized Agent voice stream, Raycast `Cmd+K` switcher, Layer 2 confirmation sheet, 7-place Plan Review & Diff desk, 120fps Workflow Canvas, and on-demand control-plane views.
+//! - `views`: IME `TextInput`, the New run screen, the window of a run, Raycast `Cmd+K` switcher, 120fps Workflow Canvas, and on-demand control-plane views.
 //! - `windows` owns the navigation rail, resizable docks and detached windows.
-//! - `workspace`: Shared reactive `DesktopStore` preserving continuity, canonical tear-offs, and confirmation safety gates.
+//! - `workspace`: Shared reactive `DesktopStore` preserving continuity and canonical tear-offs.
 //! - `workspaces_model`: Wire models, validation, delegated permission evaluation, and UI state for workspace administration and the Work Items inbox.
 
 pub mod actions;
@@ -27,9 +26,8 @@ pub mod connection;
 pub mod geometry;
 pub mod inbox;
 pub mod new_run;
-pub mod next_model;
 pub mod preview;
-pub(crate) mod relays;
+pub mod run_window;
 pub mod syntax;
 pub mod terminal;
 pub mod theme;
@@ -63,8 +61,8 @@ pub use windows::{FrameStats, MainWindow, TearOffWindow};
 pub use workspace::{
     ArmedMigrationConfirmation, ConfigScope, ConfirmationBlockReason, DaemonOption, DesktopStore,
     DiffViewMode, EditorTab, FactorySection, FocusedPane, OperationalState, PaletteCommand,
-    PaletteGroup, PaletteItem, PaletteTarget, PlanPlace, SessionContinuity, TabKind,
-    TearOffToggleOutcome, WindowOrigin, WorkSubtab,
+    PaletteGroup, PaletteItem, PaletteTarget, SessionContinuity, TabKind, TearOffToggleOutcome,
+    WindowOrigin, WorkSubtab,
 };
 pub use workspaces_model::{
     effective_project_access, format_operation_inputs_for_display, operation_contract,
@@ -325,7 +323,12 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
                                         .is_some_and(|notice| !targets.contains(notice))
                                 {
                                     store_tray.update(cx, |s, cx| {
-                                        s.inbox.notice = fresh.first().cloned();
+                                        // A run on show says itself what it asks.
+                                        let shown = s.runs_on_show();
+                                        let mut elsewhere = fresh.iter();
+                                        s.inbox.notice = elsewhere
+                                            .find(|target| !shown.contains(target.run()))
+                                            .cloned();
                                         cx.notify();
                                     });
                                 }

@@ -5,8 +5,11 @@
 use super::workspaces::{denied, manager, permitted, Catalog};
 use super::*;
 use yunta_domain::workspaces::Access;
+use yunta_engine::engine::Engine;
+use yunta_engine::side_chat::{Person, Reader};
+use yunta_engine::thread::RunReader;
 use yunta_protocol::methods::{Method, Role};
-use yunta_protocol::views::SubscriptionEvent;
+use yunta_protocol::views::{DecisionView, SubscriptionEvent};
 
 impl Catalog {
     pub fn restricted(&self, auth: &AuthContext) -> bool {
@@ -30,15 +33,14 @@ impl Catalog {
             };
         }
         let rpc = Method::parse(method).ok_or_else(denied)?;
-        let level = match rpc.min_role() {
-            Role::Viewer => Access::Read,
-            Role::Runner
-                if rpc != Method::RunResume
-                    || params.get("grant_tokens").is_none_or(Value::is_null) =>
+        let level = match access_of(rpc) {
+            Access::Run
+                if rpc == Method::RunResume
+                    && !params.get("grant_tokens").is_none_or(Value::is_null) =>
             {
-                Access::Run
+                Access::Approve
             }
-            _ => Access::Approve,
+            level => level,
         };
         let run_id = params.get("run_id").and_then(Value::as_str);
         match method {
@@ -169,7 +171,92 @@ impl Catalog {
     }
 }
 
+fn access_of(method: Method) -> Access {
+    match method.min_role() {
+        Role::Viewer => Access::Read,
+        Role::Runner => Access::Run,
+        _ => Access::Approve,
+    }
+}
+
 impl Dispatcher {
+    /// Whether whoever calls could call `method` on this run, by the rules that request meets.
+    /// A relay carries what other people do and does nothing of its own.
+    pub(super) fn may(&self, c: &Catalog, auth: &AuthContext, run: &RunId, method: Method) -> bool {
+        auth.role != Role::BridgeRelay
+            && auth.authorize(method).is_ok()
+            && self.run_accessible(c, auth, run, access_of(method))
+    }
+
+    /// Whether whoever calls may answer the decisions of this run, before what each gate says of
+    /// its own approvers.
+    pub(super) fn may_answer(&self, c: &Catalog, auth: &AuthContext, run: &RunId) -> bool {
+        self.may(c, auth, run, Method::DecisionResolve)
+            && self
+                .resolve_run_starter(run)
+                .and_then(|starter| {
+                    self.policy
+                        .check_decision_approver(starter.as_deref(), &auth.actor_id)
+                })
+                .is_ok()
+    }
+
+    pub(super) fn run_reader(&self, c: &Catalog, auth: &AuthContext, run: &RunId) -> RunReader {
+        RunReader {
+            actor: auth.actor_id.clone(),
+            names: self.names_of(auth),
+            groups: auth.groups.clone(),
+            remote: auth.remote,
+            may_answer: self.may_answer(c, auth, run),
+            may_message: self.may(c, auth, run, Method::SessionSteer),
+            may_start: self.may(c, auth, run, Method::RunStart),
+        }
+    }
+
+    /// Whose side chat a request reads: whoever this daemon authenticated, never somebody the
+    /// request names.
+    pub(super) fn side_chat_reader(&self, c: &Catalog, auth: &AuthContext, run: &RunId) -> Reader {
+        Reader {
+            person: if auth.remote {
+                Person::Named(auth.actor_id.trim().to_string())
+            } else {
+                Person::Local
+            },
+            of_run: self.run_reader(c, auth, run),
+            can_ask: self.may(c, auth, run, Method::SideChatAsk),
+        }
+    }
+
+    /// A decision as whoever calls reads it: projected again from events redacted for somebody on
+    /// another machine.
+    pub(super) fn decision_for_reader(
+        &self,
+        auth: &AuthContext,
+        eng: &Engine,
+        mut view: DecisionView,
+    ) -> Result<DecisionView, ProtocolError> {
+        if auth.remote {
+            let nothing_drafted = yunta_engine::notes::AnswerDraft::default();
+            view = eng.get_decision_for_reader(&view.run, &view.id, &nothing_drafted, true)?;
+        }
+        self.mark_own_notes(auth, &mut view);
+        Ok(view)
+    }
+
+    pub(super) fn mark_own_notes(&self, auth: &AuthContext, decision: &mut DecisionView) {
+        let names = self.names_of(auth);
+        let before = decision.previous_round.iter_mut();
+        let before = before.flat_map(|round| &mut round.notes);
+        for note in decision.notes.iter_mut().chain(before) {
+            note.mine = names.contains(&note.author);
+        }
+    }
+
+    /// Every name the log may hold what whoever calls did under.
+    fn names_of(&self, auth: &AuthContext) -> BTreeSet<String> {
+        [auth.actor_id.clone(), self.canonical_actor_key(auth)].into()
+    }
+
     pub(super) fn run_visible(&self, c: &Catalog, auth: &AuthContext, id: &RunId) -> bool {
         self.run_accessible(c, auth, id, Access::Read)
     }

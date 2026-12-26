@@ -14,8 +14,8 @@ use surco_core::{
 use surco_tokens::Tone;
 use yunta_domain::document::{DocumentKind, Receipt};
 use yunta_domain::event::{
-    CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, RunOutcome, RunStatus,
-    StopReason,
+    CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, RunFollows, RunOutcome,
+    RunStatus, StopReason,
 };
 use yunta_domain::id::{Digest, NodePath, ProviderId, RunId, RunnerName};
 use yunta_domain::model::{at_effort, name_of, ExactModel, Model, ModelFamily};
@@ -70,6 +70,14 @@ pub fn failure_summary(run: &RunView, node: Option<&NodePath>) -> Option<String>
         parts.push(format!("retry scheduled after {delay} ms"));
     }
     Some(parts.join(" · "))
+}
+
+/// What a list says of a decision about the checks that failed before the step `node`:
+/// `Checks failed before ship`. The step never started, so the run has no failure of it. `None`
+/// for any other decision.
+#[must_use]
+pub fn checks_failed(node: &NodePath, about_the_checks: bool) -> Option<String> {
+    about_the_checks.then(|| format!("Checks failed before {node}"))
 }
 
 fn short_repository_id(id: &yunta_domain::id::ProjectId) -> &str {
@@ -278,10 +286,10 @@ pub fn render_run_status(run: &RunView) -> Document {
     if let Some(branch) = &run.branch {
         facts.push(kv_code("branch", branch));
     }
-    if let Some(original) = &run.corrects {
-        facts.push(kv_code("corrects", original.as_str()));
-    }
-    if let Some(detail) = failure_summary(run, None) {
+    append_followed_run(&mut facts, run.follows.as_ref());
+    let mut open = run.decisions.iter().filter(|held| held.open);
+    let checks = open.find_map(|held| checks_failed(&held.node, held.about_the_checks));
+    if let Some(detail) = checks.or_else(|| failure_summary(run, None)) {
         facts.push(kv("last failure", detail));
     }
     if let Some(reason) = &run.stop_reason {
@@ -1030,9 +1038,31 @@ fn format_workflow_input_line(input: &WorkflowInputView) -> String {
     }
 }
 
+/// Whose change a run holds besides its own, said beside the run it follows: `its change`, or the
+/// run that made it when the followed one passed it on.
+#[must_use]
+pub fn whose_change(follows: &RunFollows) -> Option<String> {
+    let by = follows.includes.as_ref()?;
+    Some(if *by == follows.run {
+        "its change".to_string()
+    } else {
+        format!("the change of {}", by.short_id())
+    })
+}
+
+/// The earlier run a run or a request follows, and whose change it starts from.
+fn append_followed_run(facts: &mut Vec<KeyValueRow>, follows: Option<&RunFollows>) {
+    let Some(follows) = follows else {
+        return;
+    };
+    facts.push(kv_code("follows", follows.run.as_str()));
+    facts.extend(whose_change(follows).map(|change| kv("includes", change)));
+}
+
 fn preflight_header(report: &PreflightReport) -> Document {
     let mut rows = vec![kv("status", report.status())];
     rows.extend(report.base_sha.as_ref().map(|sha| kv_code("base", sha)));
+    append_followed_run(&mut rows, report.follows.as_ref());
     if let Some(target) = &report.target {
         append_target_facts(&mut rows, target, None);
     }
@@ -1306,6 +1336,9 @@ pub fn render_receipt_pr_document(
     events: &[Event],
 ) -> Document {
     let mut doc = titled_doc("Yunta Delivery Receipt");
+    if let Some(includes) = yunta_domain::event::included_change(events) {
+        doc = doc.with(note(format!("{includes}.")));
+    }
 
     if !receipt.accepted_without_evidence.is_empty() {
         let rows: Vec<TableRow> = receipt
@@ -2330,7 +2363,7 @@ mod tests {
             pull_request: None,
             receipt: None,
             failures: Vec::new(),
-            corrects: None,
+            follows: None,
             worker_recovery: None,
             work_item_fingerprint: None,
         };

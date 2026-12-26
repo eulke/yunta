@@ -19,7 +19,7 @@ use ratatui::style::Modifier;
 use ratatui::Terminal;
 use surco_term::GlyphSet;
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers};
-use yunta_testkit::model_picker::{ShownDock, ShownFold, ShownRow, ShownSection};
+use yunta_testkit::model_picker::{ShownDock, ShownFold, ShownList, ShownRow, ShownSection, Step};
 
 use crate::state::new_run::PICKER_SIDE;
 use crate::state::TuiApp;
@@ -533,8 +533,27 @@ impl PaintedPicker {
     }
 }
 
+/// Whether the models `seen` lists are the `stated` ones.
+pub(in crate::views) fn lists(
+    seen: PaintedPicker,
+    stated: &ShownList,
+    theme: &TuiTheme,
+) -> Outcome {
+    let shown = ShownList {
+        sections: seen.sections,
+        no_match: seen.no_match,
+    };
+    let sections = stated.sections.iter();
+    let no_match = stated.no_match.as_ref();
+    let stated = ShownList {
+        sections: sections.map(|each| in_text(each, theme)).collect(),
+        no_match: no_match.map(|words| theme.words(words)),
+    };
+    same(&shown, &stated)
+}
+
 /// `section` as this terminal paints it.
-pub(in crate::views) fn in_text(section: &ShownSection, theme: &TuiTheme) -> ShownSection {
+fn in_text(section: &ShownSection, theme: &TuiTheme) -> ShownSection {
     let words = |words: &Option<String>| words.as_ref().map(|words| theme.words(words));
     let rows = |rows: &[ShownRow]| {
         let row = |row: &ShownRow| ShownRow {
@@ -742,6 +761,49 @@ pub(in crate::views) trait PressesPicker {
             KeyCode::Right
         };
         self.until(key, |seen| seen.dock.level.as_ref() == Some(&level))
+    }
+
+    /// Takes a step of the pickers outside New run that is about the open picker alone. Gives
+    /// whether it was one: the others are about the place that opened it.
+    fn take_in_picker(&mut self, step: &Step, theme: &TuiTheme) -> Result<bool, String> {
+        match step {
+            Step::PickModel { provider, model } => self.pick(provider, &theme.words(model))?,
+            Step::NextModel {} => self.step_model(KeyCode::Down, KeyCode::Up)?,
+            Step::PreviousModel {} => self.step_model(KeyCode::Up, KeyCode::Down)?,
+            Step::SearchModels { text } => {
+                self.go_to_search()?;
+                self.write(text);
+            }
+            Step::EnterInSearch {} => {
+                self.go_to_search()?;
+                self.press(KeyCode::Enter);
+            }
+            Step::FoldOlder { provider } => self.fold(provider)?,
+            Step::TakeEffort { level } => self.take_effort(level)?,
+            Step::RaiseEffort {} => self.press(KeyCode::Right),
+            Step::LowerEffort {} => self.press(KeyCode::Left),
+            Step::LookForModels {} => {
+                self.leave_search()?;
+                self.press(KeyCode::Char('r'));
+            }
+            Step::ModelsOpen { open } => same(&self.seen_picker().is_some(), open)?,
+            Step::ModelsShow(stated) => lists(self.models()?, stated, theme)?,
+            Step::PickedModelIs { provider, model } => {
+                self.models()?;
+                let picked = self.seen_picker().and_then(|models| models.picked());
+                same(&picked, &Some((provider.clone(), model.clone())))?;
+            }
+            Step::DockShows(stated) => {
+                same(&self.models()?.dock, &dock_in_text(stated, theme))?;
+            }
+            Step::ModelsFooterSays { scope, checked } => {
+                let seen = self.models()?;
+                let stated = (scope.clone(), theme.words(checked));
+                same(&(seen.scope, seen.checked), &stated)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     /// Walks with `key` to the action that gives the model's own effort back, and takes it.

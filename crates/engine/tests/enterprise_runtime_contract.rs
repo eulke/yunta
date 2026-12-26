@@ -1988,6 +1988,7 @@ async fn pass_gate(
                 option: yunta_domain::id::OptionId::parse("go").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -2003,7 +2004,6 @@ fn resume_params(run_id: &RunId) -> yunta_protocol::methods::RunResumeParams {
         runner_override: None,
         model: None,
         grant_tokens: None,
-        return_after_commit: false,
         delegated_actor: None,
     }
 }
@@ -2128,6 +2128,7 @@ async fn retry(
                 option: yunta_domain::id::OptionId::parse("retry").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -2554,6 +2555,7 @@ async fn a_refused_launch_opens_the_failure_decision_and_retries(
                 option: yunta_domain::id::OptionId::parse("retry").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -2845,8 +2847,8 @@ async fn a_step_shows_the_runner_a_request_puts_in_its_place() {
     }
 }
 
-/// The stops of a run follow it: a gate that waits, a step whose launch is refused and waits for a
-/// person, and every step done once the retry finishes.
+/// The stops of a run follow it: a gate that waits, a step whose launch is refused, which is
+/// failed until a person answers, and every step done once the retry finishes.
 ///
 /// Reached by: `crates/domain/src/outline.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
@@ -2880,8 +2882,8 @@ async fn the_stops_of_a_run_move_as_it_goes() {
     assert_eq!(
         stops(),
         vec![
-            at("entry: Go", RouteStopMark::Done),
-            at("work", RouteStopMark::Waiting)
+            at("entry", RouteStopMark::Done),
+            at("work", RouteStopMark::Failed)
         ]
     );
 
@@ -2901,6 +2903,7 @@ async fn the_stops_of_a_run_move_as_it_goes() {
                 option: yunta_domain::id::OptionId::parse("retry").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -2912,7 +2915,7 @@ async fn the_stops_of_a_run_move_as_it_goes() {
     assert_eq!(
         stops(),
         vec![
-            at("entry: Go", RouteStopMark::Done),
+            at("entry", RouteStopMark::Done),
             at("work", RouteStopMark::Done)
         ]
     );
@@ -3352,6 +3355,7 @@ async fn a_refused_launch_fails_its_step_and_retries(
                 option: yunta_domain::id::OptionId::parse(option).unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,

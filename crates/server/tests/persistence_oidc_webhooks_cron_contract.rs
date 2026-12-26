@@ -500,6 +500,7 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
             option: OptionId::parse("go").unwrap(),
             text: None,
             answers: BTreeMap::new(),
+            notes: Vec::new(),
             model: None,
             delegated_actor: None,
             expected_revision: None,
@@ -519,6 +520,7 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
             option: OptionId::parse("go").unwrap(),
             text: None,
             answers: BTreeMap::new(),
+            notes: Vec::new(),
             model: None,
             delegated_actor: None,
             expected_revision: None,
@@ -1674,6 +1676,7 @@ async fn cron_scheduler_yaml_catchup_and_overlap_queue_end_to_end() {
             option: OptionId::parse("go").unwrap(),
             text: None,
             answers: BTreeMap::new(),
+            notes: Vec::new(),
             model: None,
             delegated_actor: None,
             expected_revision: None,
@@ -1880,7 +1883,6 @@ runners:
             runner_override: Some(RunnerName::parse("denied-r").unwrap()),
             model: None,
             grant_tokens: None,
-            return_after_commit: false,
             delegated_actor: None,
         }),
     )
@@ -1903,7 +1905,6 @@ runners:
             runner_override: None,
             model: None,
             grant_tokens: None,
-            return_after_commit: false,
             delegated_actor: None,
         }),
     )
@@ -2648,7 +2649,6 @@ limits:
             runner_override: None,
             model: None,
             grant_tokens: None,
-            return_after_commit: false,
             delegated_actor: None,
         }),
     )
@@ -2770,6 +2770,7 @@ async fn delegated_actor_rejects_non_bridge_roles_and_namespaces_replay_after_ma
             option: OptionId::parse("go").unwrap(),
             text: None,
             answers: BTreeMap::new(),
+            notes: Vec::new(),
             model: None,
             delegated_actor: Some(DelegatedActor {
                 provider: "github".into(),
@@ -2861,6 +2862,7 @@ async fn delegated_actor_rejects_non_bridge_roles_and_namespaces_replay_after_ma
             option: OptionId::parse("go").unwrap(),
             text: None,
             answers: BTreeMap::new(),
+            notes: Vec::new(),
             model: None,
             delegated_actor: Some(DelegatedActor {
                 provider: "jira".into(),

@@ -340,6 +340,8 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
             &DecisionGetParams {
                 run_id: run_b.id.clone(),
                 decision_id: dec_b.clone(),
+                text: None,
+                notes: Vec::new(),
             },
         )
         .await
@@ -659,6 +661,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
                 option: yunta_domain::id::OptionId::parse("approve").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                notes: Vec::new(),
                 model: None,
                 delegated_actor: None,
                 expected_revision: None,
@@ -1273,6 +1276,8 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
                 number: 42,
                 url: pr42_url,
                 receipt: yunta_domain::id::Digest::of_bytes(b"seeded-pr-42"),
+                head_branch: "yunta/fix".into(),
+                base_branch: "main".into(),
             },
         })
         .unwrap();
@@ -1402,7 +1407,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
 #[tokio::test]
 async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_byte() {
     use yunta_protocol::methods::{DecisionResolveParams, DecisionResolveResult, RunActionParams};
-    use yunta_testkit::parity::{assert_canonical_event_logs_match, CanonicalizeOptions};
+    use yunta_testkit::parity::{assert_canonical_event_logs_match, until, CanonicalizeOptions};
 
     let (_tmp_a, forge_a, disp_a) = setup_repo();
     let (_tmp_b, forge_b, disp_b) = setup_repo();
@@ -1489,6 +1494,7 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
                 answers: BTreeMap::new(),
                 model: None,
                 expected_revision: None,
+                notes: Vec::new(),
                 delegated_actor: None,
             },
         )
@@ -1633,16 +1639,12 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
         .await
         .unwrap();
     assert_eq!(decide_resp.status().as_u16(), 200);
-
-    let asks_at_the_pull_request =
-        |run: &RunView| run.decisions.iter().any(|d| d.open && d.id != dec_b);
-    until(
-        disp_b.engine(),
-        &run_b.id,
-        "the run waiting for its pull request",
-        asks_at_the_pull_request,
-    )
+    until("the approved run waiting for its pull request", || {
+        let run = disp_b.engine().get_run(&run_b.id).unwrap();
+        run.pull_request.is_some() && run.status == yunta_domain::event::RunStatus::Waiting
+    })
     .await;
+
     forge_b.set_state(1, PullRequestState::Approved).unwrap();
     let pr_url = disp_b
         .engine()
@@ -1720,13 +1722,7 @@ async fn until(
     what: &str,
     wanted: impl Fn(&RunView) -> bool,
 ) {
-    within(what, async {
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(25));
-        while !wanted(&engine.get_run(run).unwrap()) {
-            tick.tick().await;
-        }
-    })
-    .await;
+    yunta_testkit::parity::until(what, || wanted(&engine.get_run(run).unwrap())).await;
 }
 
 /// A run whose first step waits for an answer because its account is out of quota, and the bridge

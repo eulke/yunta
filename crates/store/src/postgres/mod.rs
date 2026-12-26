@@ -13,6 +13,8 @@
 //! - `webhooks_schedules`: PostgreSQL cron schedules, overlap queues, webhooks, and outbox delivery retries.
 //! - `learning_metrics`: PostgreSQL learning signals/proposals, flaky tests, and aggregate metrics summaries.
 //! - `merge_initiatives`: PostgreSQL merge queue, tracked pull requests, and multi-repository initiatives.
+//! - `side_chat`: PostgreSQL persistence for what people asked about a run on the side.
+//! - `voice`: PostgreSQL persistence for what the agents of a run said and did.
 
 pub mod leader;
 pub mod learning_metrics;
@@ -20,7 +22,9 @@ pub mod merge_initiatives;
 pub mod migrations;
 pub mod pubsub;
 pub mod server_state;
+pub mod side_chat;
 pub mod tokens_audit;
+pub mod voice;
 pub mod webhooks_schedules;
 pub mod workers;
 
@@ -77,6 +81,25 @@ pub const POSTGRES_PUBLIC_EVENTS_LOCK_KEY: i64 = 0x5955_4E54_415F_5045;
 
 /// Advisory transaction lock key serializing `learning_events.signal_seq` order across pods (`"YUNTA_LE"`).
 pub const POSTGRES_LEARNING_EVENTS_LOCK_KEY: i64 = 0x5955_4E54_415F_4C45;
+
+/// The tables whose rows go with their run, by their `run_id`. A table that holds one and is not
+/// here outlives the run on purpose, with its reason in the test that reads the schema.
+const DELETED_WITH_RUN: &[&str] = &[
+    "events",
+    "runs",
+    "run_snapshots",
+    "run_voice",
+    "side_chat",
+    "decisions",
+    "decision_runs",
+    "run_starters",
+    "worker_leases",
+    "worker_queue",
+    "active_branches",
+    "active_worktrees",
+    "opened_places",
+    "gateway_run_usage",
+];
 
 /// Callback executing a real `pg_dump` backup from a crate permitted to spawn subprocesses.
 pub type PgDumpExecutor =
@@ -640,36 +663,21 @@ impl PostgresStore {
                     continue;
                 };
                 crate::traits::check_deletable(run_id, row.get(0), allow_stopped)?;
-                tx.execute("DELETE FROM events WHERE run_id = $1", &[&rid])
+                tx.execute(
+                    "DELETE FROM gateway_run_usage
+                     WHERE run_id IN (SELECT ledger FROM side_chat WHERE run_id = $1)",
+                    &[&rid],
+                )
+                .await
+                .map_err(pg_err)?;
+                for table in DELETED_WITH_RUN {
+                    tx.execute(
+                        &format!("DELETE FROM {table} WHERE run_id = $1"),
+                        &[&rid],
+                    )
                     .await
                     .map_err(pg_err)?;
-                tx.execute("DELETE FROM runs WHERE run_id = $1", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
-                tx.execute("DELETE FROM run_snapshots WHERE run_id = $1", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
-                tx.execute("DELETE FROM decisions WHERE run_id = $1", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
-                tx.execute("DELETE FROM decision_runs WHERE run_id = $1", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
-                tx.execute("DELETE FROM run_starters WHERE run_id = $1", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
-                tx.execute("DELETE FROM worker_leases WHERE run_id = $1", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
-                tx.execute("DELETE FROM worker_queue WHERE run_id = $1", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
-                tx.execute("DELETE FROM active_branches WHERE run_id = $1", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
-                tx.execute("DELETE FROM active_worktrees WHERE run_id = $1", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
+                }
                 tx.execute(
                     "DELETE FROM object_refs
                      WHERE (owner_kind = 'run' OR owner_kind = 'worker_upload') AND owner_id = $1",
@@ -681,12 +689,6 @@ impl PostgresStore {
                     .await
                     .map_err(pg_err)?;
                 tx.execute("DELETE FROM incidents WHERE active_run_id = $1", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
-                tx.execute("DELETE FROM opened_places WHERE run_id = $1", &[&rid])
-                    .await
-                    .map_err(pg_err)?;
-                tx.execute("DELETE FROM gateway_run_usage WHERE run_id = $1", &[&rid])
                     .await
                     .map_err(pg_err)?;
                 tx.execute(
@@ -3503,6 +3505,37 @@ async fn claim_relay_key(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// Reached by: `crates/store/src/postgres/migrations.rs`, `crates/store/src/migrations.rs`
+    #[test]
+    fn deleting_a_run_covers_every_table_that_names_one() {
+        let Ok(dsn) = std::env::var("YUNTA_TEST_POSTGRES_URL") else {
+            return;
+        };
+        let schema = format!("yunta_run_tables_{}", std::process::id());
+        let store = PostgresStore::connect(PostgresConfig {
+            dsn,
+            schema: schema.clone(),
+            ..PostgresConfig::default()
+        })
+        .unwrap();
+        let pool = store.pool();
+        let tables: Vec<String> = store
+            .block_on(async move {
+                let client = get_client(&pool).await?;
+                let rows = client
+                    .query(
+                        "SELECT table_name::TEXT FROM information_schema.columns
+                         WHERE table_schema = $1 AND column_name = 'run_id'",
+                        &[&schema],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                Ok(rows.iter().map(|row| row.get(0)).collect())
+            })
+            .unwrap();
+        crate::traits::assert_every_table_of_a_run_is_deleted(&tables, DELETED_WITH_RUN);
+    }
 
     #[test]
     fn postgres_config_strips_password_from_pg_dump_spec_and_validates_schema() {

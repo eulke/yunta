@@ -39,7 +39,7 @@ interface SaidOfSession {
   model_name?: string;
   is_over?: boolean;
 }
-interface Entry {
+interface Heard {
   session: number;
   seq: number;
   is_tool?: boolean;
@@ -47,7 +47,7 @@ interface Entry {
 }
 interface Cases {
   causes: Record<RelayCause, [label: string, words: string]>;
-  conversations: { case: string; sessions: SaidOfSession[]; entries: Entry[]; reads: unknown[] }[];
+  conversations: { case: string; sessions: SaidOfSession[]; entries: Heard[]; reads: unknown[] }[];
   links: { case: string; sessions: SaidOfSession[]; conversations: number[][] }[];
   steps: {
     case: string;
@@ -89,16 +89,16 @@ function partsOf({ parts }: Figure): string[] {
 // Reached by: `crates/testkit/data/relay.json`, `crates/render/src/relay.rs`,
 // `crates/domain/src/relay.rs`
 describe("who answers in a run", () => {
-  it.each(cases.conversations)("a conversation: $case", ({ sessions, entries, reads }) => {
-    const frames = entries.map(({ session, is_tool, ...entry }, at) => ({
-      ...entry,
+  it.each(cases.conversations)("a conversation: $case", ({ sessions, entries: heard, reads }) => {
+    const entries = heard.map(({ session, seq, is_tool, stand_in = "own" as const }, at) => ({
       at,
-      session_id: String(session),
-      kind: is_tool ? "tool_finished" : "voice",
+      session: String(session),
+      seq,
+      writer: is_tool ? null : stand_in,
     }));
     const read = conversations(sessions.map(sessionOf)).map((conversation) => {
       const figure = figureOf(conversation);
-      const { lines, goesOn } = threadOf(conversation, frames);
+      const { lines, goesOn } = threadOf(conversation, entries);
       return {
         name: nameOf(conversation),
         sessions: conversation.map(({ session }) => Number(session.id)),
@@ -115,9 +115,9 @@ describe("who answers in a run", () => {
               list_of: line.listOf,
             };
           }
-          const { frame, author, along } = line;
+          const { entry, author, relay } = line;
           const wrote = author ? ` ${author.name}${author.isPick ? " (pick)" : ""}` : "";
-          return `${frame.at}${along ? " ┆" : ""}${wrote}`;
+          return `${entry.at}${relay === null ? "" : " ┆"}${wrote}`;
         }),
         goes_on: goesOn,
       };

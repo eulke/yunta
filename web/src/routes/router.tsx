@@ -9,13 +9,12 @@ import {
 import { lazy, Suspense } from "react";
 import { AppShell } from "../components/AppShell";
 import { EmptyState, LoadingSkeleton } from "../components/StateNotice";
-import type { DecisionSearchParams } from "../features/decision/DecisionDeskPage";
 import type { EditorSearchParams } from "../features/editor/WorkflowStudioPage";
 import type { HealthSearchParams } from "../features/health/HealthPage";
 import { InboxPage } from "../features/inbox/InboxPage";
 import type { KnowledgeSearchParams, KnowledgeTab } from "../features/knowledge/KnowledgePage";
 import type { NewRunSearch } from "../features/new-run/NewRunPage";
-import type { RunDetailTab } from "../features/runs/RunDetailPage";
+import { type EvidenceSearch, RECORD_SECTIONS } from "../features/runs/evidence/evidence";
 import { RunPage } from "../features/runs/runPage";
 import type { SettingsScope, SettingsSearchParams } from "../features/settings/SettingsPage";
 import type { RunStatusFilter, WorkSearchParams, WorkTab } from "../features/work/WorkPage";
@@ -27,11 +26,6 @@ import type { WorkspaceSearchParams, WorkspaceTab } from "../features/workspace/
 const LazyWorkPage = lazy(async () => {
   const mod = await import("../features/work/WorkPage");
   return { default: mod.WorkPage };
-});
-
-const LazyDecisionDeskPage = lazy(async () => {
-  const mod = await import("../features/decision/DecisionDeskPage");
-  return { default: mod.DecisionDeskPage };
 });
 
 const LazyNewRunPage = lazy(async () => {
@@ -221,8 +215,8 @@ const newRunRoute = createRoute({
   path: "/new",
   validateSearch: (search: Record<string, unknown>): NewRunSearch => {
     const workflow = coerceStringParam(search.workflow);
-    const corrects = coerceStringParam(search.corrects);
-    return { ...(workflow ? { workflow } : {}), ...(corrects ? { corrects } : {}) };
+    const follows = coerceStringParam(search.follows);
+    return { ...(workflow ? { workflow } : {}), ...(follows ? { follows } : {}) };
   },
   component: function NewRunRouteView() {
     return (
@@ -241,73 +235,58 @@ const runsIndexRoute = createRoute({
   },
 });
 
-const runDetailRoute = createRoute({
+/** What opens beside the thread of a run, as its address says it. */
+function evidenceSearch(search: Record<string, unknown>): EvidenceSearch {
+  const place = coerceStringParam(search.place);
+  const lines = coerceStringParam(search.lines);
+  const block = coerceStringParam(search.in);
+  const document = coerceStringParam(search.of);
+  const record = RECORD_SECTIONS.find((section) => section === search.record);
+  return {
+    ...(place ? { place } : {}),
+    ...(lines ? { lines } : {}),
+    ...(block ? { in: block } : {}),
+    ...(document ? { of: document } : {}),
+    ...(record ? { record } : {}),
+  };
+}
+
+const runRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/runs/$runId",
-  validateSearch: (search: Record<string, unknown>): { tab?: RunDetailTab } => {
-    if (
-      search.tab === "map" ||
-      search.tab === "logs" ||
-      search.tab === "receipt" ||
-      search.tab === "events"
-    ) {
-      return { tab: search.tab };
-    }
-    return {};
-  },
-  component: function RunDetailRouteView() {
-    const { runId } = runDetailRoute.useParams();
-    const { tab } = runDetailRoute.useSearch();
-    return (
-      <Suspense
-        fallback={
-          <main className="mx-auto w-full max-w-5xl px-4 py-8">
-            <LoadingSkeleton rows={4} label="Loading run detail" />
-          </main>
-        }
-      >
-        <RunPage key={runId} runId={runId} tab={tab} />
-      </Suspense>
-    );
+  validateSearch: evidenceSearch,
+  component: function RunRouteView() {
+    const { runId } = runRoute.useParams();
+    return <RunOnScreen runId={runId} decisionId={null} search={runRoute.useSearch()} />;
   },
 });
 
-const decisionDeskRoute = createRoute({
+/** The window of the run, starting at one of its decisions. */
+const decisionRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/runs/$runId/decisions/$decisionId",
-  validateSearch: (search: Record<string, unknown>): DecisionSearchParams => {
-    const out: DecisionSearchParams = {};
-    const place = coerceStringParam(search.place);
-    if (place) {
-      out.place = place;
-    }
-    const lines = coerceStringParam(search.lines);
-    if (lines) {
-      out.lines = lines;
-    }
-    return out;
-  },
-  component: function DecisionDeskRouteView() {
-    const { runId, decisionId } = decisionDeskRoute.useParams();
-    const search = decisionDeskRoute.useSearch();
-    return (
-      <Suspense
-        fallback={
-          <main className="mx-auto w-full max-w-4xl px-4 py-8">
-            <LoadingSkeleton rows={4} label="Loading decision desk" />
-          </main>
-        }
-      >
-        <LazyDecisionDeskPage
-          key={`${runId}:${decisionId}`}
-          runId={runId}
-          decisionId={decisionId}
-          search={search}
-        />
-      </Suspense>
-    );
+  validateSearch: evidenceSearch,
+  component: function DecisionRouteView() {
+    const { runId, decisionId } = decisionRoute.useParams();
+    return <RunOnScreen runId={runId} decisionId={decisionId} search={decisionRoute.useSearch()} />;
   },
 });
+
+function RunOnScreen({
+  runId,
+  decisionId,
+  search,
+}: {
+  runId: string;
+  decisionId: string | null;
+  search: EvidenceSearch;
+}) {
+  return (
+    <Suspense fallback={<RouteFallback label="Loading run" />}>
+      <RunPage key={runId} runId={runId} decisionId={decisionId} search={search} />
+    </Suspense>
+  );
+}
 
 const healthRoute = createRoute({
   getParentRoute: () => rootRoute,
@@ -500,8 +479,8 @@ const routeTree = rootRoute.addChildren([
   workRoute,
   newRunRoute,
   runsIndexRoute,
-  runDetailRoute,
-  decisionDeskRoute,
+  runRoute,
+  decisionRoute,
   healthRoute,
   knowledgeRoute,
   editorRoute,

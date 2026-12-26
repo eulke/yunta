@@ -142,10 +142,7 @@ pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> 
         .filter(|entry| decision.open && entry.offered && !brief.needs_answers)
         .map(|entry| SlackButton {
             action_id: format!("yunta:decide:{}:{}", decision.id, entry.option),
-            label: truncate_slack_label(
-                yunta_render::plan::option_label(entry),
-                SLACK_LABEL_MAX_CHARS,
-            ),
+            label: truncate_slack_label(&entry.label, SLACK_LABEL_MAX_CHARS),
             value: format!("{}:{}:{}", decision.run, decision.id, entry.option),
         })
         .collect();
@@ -457,6 +454,7 @@ mod tests {
             notes.push(NoteView {
                 index: idx + 1,
                 author: "alice".to_string(),
+                mine: false,
                 part: part.clone(),
                 passage: None,
                 quoted_lines: Vec::new(),
@@ -483,6 +481,7 @@ mod tests {
         let decision = DecisionView {
             id: DecisionId::example(),
             run: RunId::example(),
+            revision: 1,
             kind: DecisionKind::Gate,
             node: NodePath::parse("approve").expect("node"),
             open: true,
@@ -499,7 +498,7 @@ mod tests {
                 settles_findings,
                 note_routing,
                 recommended: false,
-                label: None,
+                label: "Approve".to_string(),
                 grant: None,
             }],
             recommendation: None,
@@ -513,6 +512,7 @@ mod tests {
                 id: "F-1".into(),
                 severity: FindingSeverity::Major,
                 summary: "Unverified TLS certificate pinning".into(),
+                detail: None,
                 location: Some("src/lib.rs:1".into()),
                 settled: false,
                 proposed_criterion: None,
@@ -523,6 +523,7 @@ mod tests {
             resolved_option: None,
             resolved_text: None,
             operation_inputs: Default::default(),
+            about_the_checks: false,
             launch_issues: Vec::new(),
             config_drift: None,
             stopped_on: None,
@@ -572,6 +573,7 @@ mod tests {
             notes.push(NoteView {
                 index: idx + 1,
                 author: "alice".to_string(),
+                mine: false,
                 part: part.clone(),
                 passage: None,
                 quoted_lines: Vec::new(),
@@ -598,6 +600,7 @@ mod tests {
         let decision = DecisionView {
             id: DecisionId::example(),
             run: RunId::example(),
+            revision: 1,
             kind: DecisionKind::Gate,
             node: NodePath::parse("approve").expect("node"),
             open: true,
@@ -614,7 +617,7 @@ mod tests {
                 settles_findings,
                 note_routing,
                 recommended: false,
-                label: None,
+                label: "Approve".to_string(),
                 grant: None,
             }],
             recommendation: None,
@@ -628,6 +631,7 @@ mod tests {
                 id: "F-BLOCK".into(),
                 severity: FindingSeverity::Blocking,
                 summary: "Missing signature replay defense".into(),
+                detail: None,
                 location: Some("src/auth.rs:1".into()),
                 settled: false,
                 proposed_criterion: None,
@@ -638,6 +642,7 @@ mod tests {
             resolved_option: None,
             resolved_text: None,
             operation_inputs: Default::default(),
+            about_the_checks: false,
             launch_issues: Vec::new(),
             config_drift: None,
             stopped_on: None,
@@ -693,7 +698,7 @@ mod tests {
         for line in [
             "Document fallback when HOME is unset",
             "implement",
-            "round 2 of 3",
+            "1 more time after this",
             "Required answers: 1",
             "proof",
         ] {
@@ -718,6 +723,7 @@ mod tests {
         let decision = DecisionView {
             id: DecisionId::example(),
             run: RunId::example(),
+            revision: 1,
             kind: DecisionKind::Gate,
             node: NodePath::parse("approve").expect("node"),
             open: true,
@@ -734,7 +740,7 @@ mod tests {
                 settles_findings: BTreeMap::new(),
                 note_routing: Vec::new(),
                 recommended: false,
-                label: None,
+                label: "Approve".to_string(),
                 grant: None,
             }],
             recommendation: None,
@@ -753,6 +759,7 @@ mod tests {
                 "order-id".to_string(),
                 "SECRET_OPERATION_INPUT_99".to_string(),
             )]),
+            about_the_checks: false,
             launch_issues: Vec::new(),
             config_drift: None,
             stopped_on: None,

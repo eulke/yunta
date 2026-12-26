@@ -152,6 +152,15 @@
       ],
       "type": "object"
     },
+    "KnownCli": {
+      "description": "Known built-in provider CLI identifier.",
+      "enum": [
+        "claude",
+        "codex",
+        "antigravity"
+      ],
+      "type": "string"
+    },
     "LaunchGateway": {
       "description": "Where a launch's model traffic went instead of the CLI's public hosts. Carries what a reader\nneeds to redact it for a remote caller without a config lookup.",
       "properties": {
@@ -230,6 +239,17 @@
     "ReceiptSession": {
       "description": "Provider and confinement summary recorded per session in a [`Receipt`].",
       "properties": {
+        "cli": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KnownCli"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The CLI of `provider`. Absent for an agent Yunta knows nothing about."
+        },
         "earlier_stand_ins": {
           "description": "The others that answered part of the session.",
           "items": {

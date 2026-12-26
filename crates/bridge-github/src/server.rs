@@ -1463,7 +1463,7 @@ mod tests {
         for line in [
             "Document fallback when HOME is unset",
             "implement",
-            "round 2 of 3",
+            "1 more time after this",
             "Required answers: 1",
             "proof",
         ] {
@@ -1491,7 +1491,7 @@ mod tests {
     fn review_distinguishes_unmet_checks_and_new_heads() {
         let mut run = make_github_run_view(&RunId::example(), RunStatus::Waiting, 42);
         let decision: yunta_protocol::views::DecisionView = serde_json::from_value(json!({
-            "id": yunta_domain::id::DecisionId::example(), "run": run.id,
+            "id": yunta_domain::id::DecisionId::example(), "run": run.id, "revision": run.revision,
             "node": "check", "kind":"failure", "open":true,
             "question":"private command output", "menu":[]
         }))
@@ -1600,7 +1600,7 @@ mod tests {
             pull_request: None,
             receipt: None,
             failures: Vec::new(),
-            corrects: None,
+            follows: None,
             worker_recovery: None,
             work_item_fingerprint: Some(format!("github:acme/app#{issue}")),
             project: None,
@@ -1887,6 +1887,8 @@ mod tests {
             head_branch: "yunta/pr-42".into(),
             base_branch: "main".into(),
             state: "open".into(),
+            merge_commit: None,
+            stale: false,
         });
         *list_items.lock().await = vec![
             serde_json::to_value(make_github_run_view(

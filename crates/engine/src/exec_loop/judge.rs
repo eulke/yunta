@@ -49,7 +49,6 @@ use crate::exec_loop::{
     next_temp_nonce, short_run_id, DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::model_views::{models_run, sessions_that_went_on};
-use crate::notes::parse_unified_diff_lines;
 use crate::refusal::LaunchFailure;
 use crate::tools::validate::path_in_scope_list;
 use crate::workflows::sha256_hex;
@@ -863,9 +862,10 @@ pub fn execute_open_gate(engine: &Engine, req: OpenGateRequest<'_>) -> Result<bo
                 .ok()
                 .filter(|d| !d.trim().is_empty())
                 .and_then(|unified| {
-                    let parsed = parse_unified_diff_lines(&unified);
-                    let raw = serde_json::to_vec(&parsed).ok()?;
-                    engine.blobs().put(&raw, MAX_STORED_OUTPUT_BYTES).ok()
+                    engine
+                        .blobs()
+                        .put(unified.as_bytes(), MAX_STORED_OUTPUT_BYTES)
+                        .ok()
                 })
         } else {
             None
@@ -1486,11 +1486,8 @@ pub async fn execute_delivery_judge(
 /// The node a delivery judgment's failure is reported on: the delivery point, or the call (or
 /// `delivery`) when the point is no node path.
 fn delivery_node(delivery_point: &str, call_path: Option<&NodePath>) -> NodePath {
-    NodePath::parse(delivery_point).unwrap_or_else(|_| {
-        call_path
-            .cloned()
-            .unwrap_or_else(|| NodePath::parse("delivery").unwrap_or_else(|_| NodePath::example()))
-    })
+    NodePath::parse(delivery_point)
+        .unwrap_or_else(|_| call_path.cloned().unwrap_or_else(NodePath::delivery))
 }
 
 /// Opens the failure decision of a delivery judgment on `node`: retry judges the delivery again,
@@ -1511,7 +1508,7 @@ fn open_delivery_failure_decision(
             menu: vec![
                 DecisionOption {
                     id: OptionId::parse("retry").unwrap_or_else(|_| OptionId::example()),
-                    label: "Retry delivery judgment".to_string(),
+                    label: "Retry the checks".to_string(),
                     offered: true,
                     withheld_reason: None,
                     to: None,
@@ -1944,6 +1941,8 @@ pub async fn execute_open_pull_request(
             url: pr.url.clone(),
             number: pr.number,
             receipt: pr_receipt,
+            head_branch: pr.head_branch,
+            base_branch: pr.base_branch,
         },
     )?;
 
@@ -2253,6 +2252,9 @@ fn render_receipt_markdown(
     events: &[Event],
 ) -> String {
     let mut out = String::new();
+    if let Some(includes) = yunta_domain::event::included_change(events) {
+        out.push_str(&format!("{includes}.\n\n"));
+    }
     if !receipt.pending_usage.is_empty() {
         out.push_str("### Unsettled provider usage\n\n");
         for (start, pending) in &receipt.pending_usage {

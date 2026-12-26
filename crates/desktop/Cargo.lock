@@ -8784,6 +8784,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "jiff 1.1.1",
  "nix 0.28.0",
  "notify-rust",
  "nucleo-matcher",
@@ -8895,12 +8896,10 @@ name = "yunta-render"
 version = "0.2.0"
 dependencies = [
  "dot-writer",
- "proc-macro2",
  "serde",
  "serde_json",
  "surco-core",
  "surco-tokens",
- "syn 2.0.119",
  "yunta-domain",
  "yunta-protocol",
 ]

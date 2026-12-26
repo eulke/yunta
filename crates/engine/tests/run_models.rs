@@ -235,6 +235,7 @@ async fn answer(
         option: OptionId::parse(option).unwrap(),
         text: None,
         answers: BTreeMap::new(),
+        notes: Vec::new(),
         model: model.map(|text| text.parse().unwrap()),
         delegated_actor: None,
         expected_revision: None,
@@ -251,6 +252,7 @@ async fn answer_the_questions(engine: &Engine, run: &RunView) -> RunView {
         decision_id: question.id.clone(),
         option: OptionId::parse("answer").unwrap(),
         text: None,
+        notes: Vec::new(),
         answers: BTreeMap::from([
             ("q-bool".to_owned(), true.into()),
             ("q-choice".to_owned(), "strict".into()),
@@ -274,7 +276,6 @@ async fn resume(
         runner_override: runner.map(|name| RunnerName::parse(name).unwrap()),
         model: model.map(|text| text.parse().unwrap()),
         grant_tokens: None,
-        return_after_commit: false,
         delegated_actor: None,
     };
     engine.resume_run(&params, alice()).await
@@ -893,7 +894,7 @@ async fn a_session_says_which_reviewer_it_is_as_it_opens() {
         let EventBody::SessionOpened { session, .. } = &event.body else {
             continue;
         };
-        let so_far = project_run_view(&run.id, &all[..=at], None, None);
+        let so_far = project_run_view(&run.id, &all[..=at], None, None, &|_| None);
         let opened = so_far.sessions.into_iter().find(|it| it.id == *session);
         roles.push(opened.unwrap().accounting.unwrap().review_role);
     }
@@ -2036,6 +2037,7 @@ async fn an_answer_sent_again_with_another_model_is_another_answer() {
         option: OptionId::parse("retry").unwrap(),
         text: None,
         answers: BTreeMap::new(),
+        notes: Vec::new(),
         model: model.map(|text| text.parse().unwrap()),
         delegated_actor: None,
         expected_revision: None,
@@ -3248,6 +3250,7 @@ async fn what_the_person_said_goes_to_the_next_one_once_and_in_order() {
                 run_id: run_id.clone(),
                 session_id: Some(session_id.clone()),
                 message: Some(message.to_owned()),
+                idempotency_key: None,
                 delegated_actor: None,
             };
             for message in messages {

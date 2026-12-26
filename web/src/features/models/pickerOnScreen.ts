@@ -78,14 +78,19 @@ export class ScriptedLists {
   }
 }
 
-/** Answers as the daemon of `scriptCase`, on a machine where `stops` keep sessions from starting. */
-export function answerCase(
-  { lists: own }: PickerCase,
-  { stops }: Pick<SettingsPlace, "stops">,
-): ScriptedLists {
-  const lists = new ScriptedLists(own?.by_step, (changes) =>
+/** What `provider.models` answers in one case. */
+export function listsOf({ lists: own }: PickerCase): ScriptedLists {
+  return new ScriptedLists(own?.by_step, (changes) =>
     changedLists(PICKER_SCRIPT.lists, PICKER_SCRIPT.now, own?.changes, changes),
   );
+}
+
+/** Answers as the daemon of `scriptCase`, on a machine where `stops` keep sessions from starting. */
+export function answerCase(
+  scriptCase: PickerCase,
+  { stops }: Pick<SettingsPlace, "stops">,
+): ScriptedLists {
+  const lists = listsOf(scriptCase);
   const answers: Record<string, (params: Record<string, unknown>) => unknown> = {
     "provider.models": lists.call,
     "provider.status": () => statusesOf(stops),

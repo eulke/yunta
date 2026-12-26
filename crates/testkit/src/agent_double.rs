@@ -84,6 +84,10 @@ pub enum ProtocolTestMode {
     TurnEndedUsageOnly { input: u64, output: u64 },
     /// Block on turn 1 until [`SessionControl::send`] delivers a steer message or [`SessionControl::interrupt`] fires.
     WaitForSteerOrInterrupt,
+    /// Block on turn 1 like [`Self::WaitForSteerOrInterrupt`], and stay at work on the turn after
+    /// it, once it has spoken, until the test raises `read`: a step that ends folds what its agent
+    /// said, so a test that reads the words needs the agent still working.
+    WaitThenTalk { read: Arc<Notify> },
     /// On the first turn of the first session, write `contents` over the login file the
     /// session's built home links, as a CLI does when it logs in as another account or rewrites
     /// its tokens, then fulfill like [`Self::AutoFulfill`].
@@ -448,7 +452,10 @@ impl ProviderRuntime for ProtocolTestProvider {
                                 .await;
                             continue;
                         }
-                        ProtocolTestMode::WaitForSteerOrInterrupt if turn_num == 1 => {
+                        ProtocolTestMode::WaitForSteerOrInterrupt
+                        | ProtocolTestMode::WaitThenTalk { .. }
+                            if turn_num == 1 =>
+                        {
                             // best-effort: notify receiver if test session is still open.
                             let _ = events_tx
                                 .send(SessionEvent::Voice {
@@ -525,6 +532,9 @@ impl ProviderRuntime for ProtocolTestProvider {
                             delta: format!("executing turn {}\n", turn.id),
                         })
                         .await;
+                    if let ProtocolTestMode::WaitThenTalk { read } = &mode {
+                        read.notified().await;
+                    }
 
                     let contract_prompt = if turn.prompt.contains("### Declared Outputs")
                         || turn.prompt.contains("### Carried Person Notes")

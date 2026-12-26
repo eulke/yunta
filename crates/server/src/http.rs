@@ -1590,7 +1590,25 @@ async fn handle_rpc(
     };
 
     let resp = match parse_frame(&body) {
-        Ok(RpcFrame::Request(req)) => state.service.handle_with_auth(req, surface, &auth).await,
+        Ok(RpcFrame::Request(req)) => {
+            // In a task of its own: the server drops what runs here when the caller hangs up, and
+            // what the daemon was doing for it would end halfway.
+            let service = Arc::clone(&state.service);
+            let id = req.id.clone();
+            tokio::spawn(async move { service.handle_with_auth(req, surface, &auth).await })
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::error!(%error, "A request ended before its answer");
+                    RpcResponse::err(
+                        id,
+                        ProtocolError::new(
+                            ErrorCode::Internal,
+                            Some("request_ended"),
+                            "The daemon could not finish this request",
+                        ),
+                    )
+                })
+        }
         Ok(_) => RpcResponse::err(
             RpcId::Null,
             ProtocolError::invalid("expected_request", "POST /rpc expects a JSON-RPC request"),

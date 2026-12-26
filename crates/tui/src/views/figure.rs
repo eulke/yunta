@@ -5,7 +5,7 @@
 //! stopped. Weight says who answers where a terminal has no color: that model stands out and the
 //! other one steps back.
 
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use yunta_domain::relay::{Figure, Joint};
 
@@ -14,7 +14,7 @@ use crate::geometry::{display_width, keep_end};
 use crate::theme::TuiTheme;
 
 /// Something that stays whole in a row that wraps.
-pub(super) type Item = Vec<Span<'static>>;
+type Item = Vec<Span<'static>>;
 
 /// How the models of a figure stand among the words around them.
 #[derive(Debug, Clone, Copy)]
@@ -34,31 +34,10 @@ impl Inks {
             quiet: theme.muted(),
         }
     }
-
-    /// Nobody answers yet.
-    pub(super) fn waiting(theme: &TuiTheme) -> Self {
-        let quiet = theme.muted();
-        Self {
-            alone: quiet,
-            answers: quiet,
-            quiet,
-        }
-    }
-
-    /// In the row the keys are on.
-    pub(super) fn selected(theme: &TuiTheme) -> Self {
-        let on = theme.selected();
-        let quiet = on.remove_modifier(Modifier::BOLD);
-        Self {
-            alone: quiet,
-            answers: on,
-            quiet,
-        }
-    }
 }
 
 /// The models of `figure`, each no wider than `width`.
-pub(super) fn models(figure: &Figure, width: usize, inks: Inks, theme: &TuiTheme) -> Vec<Item> {
+fn models(figure: &Figure, width: usize, inks: Inks, theme: &TuiTheme) -> Vec<Item> {
     let parts: Vec<_> = figure.parts().collect();
     let joint_of = |at: usize| parts.get(at).and_then(|(joint, _)| *joint);
     let sign = |joint: Option<Joint>, wanted: Joint| {
@@ -96,15 +75,28 @@ pub(super) fn rows(
     flow(items.map(|item| (item, false)), 1, width).lines
 }
 
-/// `figure` in one row of `width` cells: whole, or with the model that answers alone where they do
-/// not all fit, because that is what a short row is read for.
-pub(super) fn in_a_row(figure: &Figure, width: usize, inks: Inks, theme: &TuiTheme) -> Item {
-    let mut whole = rows(figure, width, inks, theme);
-    if whole.len() == 1 {
-        return whole.remove(0).spans;
+/// `figure` with why it changed and then `sign`, in rows of `width` cells. Why is in the last row
+/// of the models where it fits whole.
+pub(super) fn explained(
+    figure: &Figure,
+    sign: Span<'static>,
+    width: usize,
+    inks: Inks,
+    theme: &TuiTheme,
+) -> Vec<Line<'static>> {
+    let mut rows = rows(figure, width, inks, theme);
+    let label = figure
+        .label()
+        .map(|label| Span::styled(format!("{label} "), inks.quiet));
+    let why: Vec<Span<'static>> = label.into_iter().chain([sign]).collect();
+    let cells: usize = why.iter().map(Span::width).sum();
+    let between = Span::styled(format!(" {} ", theme.sep()), inks.quiet);
+    match rows.last_mut() {
+        Some(last) if last.width() + between.width() + cells <= width => {
+            last.push_span(between);
+            last.extend(why);
+        }
+        _ => rows.push(Line::from(why)),
     }
-    let answers = figure.parts().find(|(_, part)| !part.muted);
-    let answers = answers.map_or_else(String::new, |(_, part)| theme.words(&part.words()));
-    let name = keep_end(&answers, width, theme.ellipsis());
-    vec![Span::styled(name, inks.answers)]
+    rows
 }

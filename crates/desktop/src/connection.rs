@@ -10,8 +10,10 @@
 //! - Every pushed notification is tagged with its transport `generation` (`u64`) so
 //!   runtime daemon switches discard stale in-flight RPCs and buffered push frames.
 
+mod link;
 mod models;
 mod new_run;
+mod run_window;
 mod workspaces_rpc;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,22 +29,19 @@ use tokio::sync::{broadcast, watch};
 use yunta_client::core::ClientCore;
 use yunta_client::http::HttpClient;
 use yunta_client::ws::WssClient;
-use yunta_domain::event::{RunStatus, Surface};
-use yunta_domain::id::{DecisionId, OptionId, RunId};
+use yunta_domain::event::Surface;
+use yunta_domain::id::{DecisionId, RunId};
 use yunta_domain::metrics::MetricsSummaryView;
-use yunta_domain::model::ModelPick;
 use yunta_domain::workspaces::WorkspaceListResult;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    AckResult, ConfigGetParams, ConfigSaveParams, DecisionGetParams, DecisionMarkOpenedParams,
-    DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, InitiativeIdParams,
+    ConfigGetParams, ConfigSaveParams, DecisionGetParams, InitializeResult, InitiativeIdParams,
     InitiativeListResult, KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult,
     KnowledgeSyncParams, LearningDismissParams, LearningProposalsResult, MergeQueueEvictParams,
     MergeQueueItemIdParams, MergeQueueStatusParams, MergeQueueStatusView, Method, PackParams,
     PolicyStatusView, ProjectInitParams, ProjectParams, ProviderProbeParams, ProviderProbeResult,
-    Role, RunActionParams, RunDeleteParams, RunDeleteResult, RunIdParams, RunListParams,
-    RunResumeParams, RunResumeResult, SessionMessageParams, WorkflowCheckParams, WorkflowGetParams,
-    WorkflowListParams, WorkflowSaveParams, WorkflowSaveResult,
+    Role, RunIdParams, RunListParams, WorkflowCheckParams, WorkflowGetParams, WorkflowListParams,
+    WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
@@ -51,12 +50,11 @@ use yunta_protocol::views::{
     PackSummary, Page, ProjectInitView, ProviderStatusView, RunView, RunViewSurface,
     SubscriptionEvent, WorkflowCheckView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
-use yunta_render::plan::{applied_lines, goes_on_lines, option_label};
 
 use crate::workspace::{
     read_only_role_notice, ConfigScope, ConfigScopeEditorState, ConnectionState, DaemonOption,
-    DecisionWords, DesktopStore, FactorySection, OperationalState, ProviderProbe, StatusNotice,
-    TabKind, WindowOrigin, WorkflowEditorState,
+    DesktopStore, FactorySection, OperationalState, ProviderProbe, StatusNotice, TabKind,
+    WindowOrigin, WorkflowEditorState,
 };
 #[cfg(unix)]
 use crate::workspace::{FocusedPane, TerminalLaunchRequest};
@@ -174,6 +172,18 @@ pub trait DesktopTransport: Send + Sync {
         None
     }
 
+    /// Hears of each connection that drops, by the generation it was of. `None` where none stays
+    /// open between two calls.
+    fn losses(&self) -> Option<broadcast::Receiver<u64>> {
+        None
+    }
+
+    /// Reaches the daemon of `generation` again if it is there, and says whether it did. Starts
+    /// none: a person who stopped theirs has it stopped.
+    fn reconnect(&self, _generation: u64) -> BoxFuture<'_, bool> {
+        Box::pin(async { false })
+    }
+
     /// Returns the active transport generation epoch.
     fn current_generation(&self) -> u64 {
         0
@@ -238,6 +248,17 @@ pub trait DesktopTransport: Send + Sync {
         })
     }
 
+    /// Invokes a read that is answered once something happens, on a connection of its own: on the
+    /// shared one, every other call would wait behind it. Whoever drops it hangs up.
+    fn invoke_waiting<'a>(
+        &'a self,
+        expected_gen: u64,
+        method: Method,
+        params: Value,
+    ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
+        self.invoke_for_generation(expected_gen, method, params)
+    }
+
     /// Updates the preferred local `project_root` advertised during Unix daemon handshakes.
     fn set_project_root(&self, _root: Option<PathBuf>) {}
 
@@ -298,6 +319,7 @@ pub struct TargetDesktopTransport {
     connected_role: RwLock<Option<Role>>,
     handoff_notice: RwLock<Option<(u64, String)>>,
     notifications_tx: broadcast::Sender<EpochNotification>,
+    in_use: link::InUse,
     generation: Arc<AtomicU64>,
     gen_tx: tokio::sync::watch::Sender<u64>,
 }
@@ -344,6 +366,7 @@ impl TargetDesktopTransport {
             connected_role: RwLock::new(None),
             handoff_notice: RwLock::new(None),
             notifications_tx,
+            in_use: link::InUse::default(),
             generation: Arc::new(AtomicU64::new(0)),
             gen_tx,
         }
@@ -381,6 +404,16 @@ impl TargetDesktopTransport {
     #[must_use]
     pub fn active_target(&self) -> DaemonTarget {
         self.active_snapshot().1
+    }
+
+    /// Keeps who a remote server says this person is.
+    fn connected_to(&self, expected_gen: u64, server: &InitializeResult) {
+        if self.generation.load(Ordering::Acquire) != expected_gen {
+            return;
+        }
+        if let Ok(mut role) = self.connected_role.write() {
+            *role = Some(server.role);
+        }
     }
 
     fn spawn_notification_forwarder(
@@ -446,6 +479,7 @@ impl TargetDesktopTransport {
                 {
                     return Ok(existing.clone());
                 }
+                self.in_use.lets_go();
                 *slot = None;
             }
         }
@@ -538,6 +572,7 @@ impl TargetDesktopTransport {
         }
 
         self.spawn_notification_forwarder(expected_gen, client.subscribe_notifications());
+        (self.in_use).follow(expected_gen, client.subscribe_closed(), |closed| closed);
 
         let topics: Vec<String> = self
             .subscribed_topics
@@ -639,13 +674,12 @@ impl TargetDesktopTransport {
             client.close();
             return Err(Box::new(daemon_switched_err("during remote handshake")));
         }
-        if let Ok(mut guard) = self.connected_role.write() {
-            if self.generation.load(Ordering::Acquire) == expected_gen {
-                *guard = Some(client.server_info().role);
-            }
-        }
+        self.connected_to(expected_gen, client.server_info());
 
         self.spawn_notification_forwarder(expected_gen, client.subscribe_notifications());
+        (self.in_use).follow(expected_gen, client.subscribe_connected(), |connected| {
+            !connected
+        });
 
         let topics: Vec<String> = self
             .subscribed_topics
@@ -743,11 +777,7 @@ impl TargetDesktopTransport {
         if self.generation.load(Ordering::Acquire) != expected_gen {
             return Err(Box::new(daemon_switched_err("during HTTP handshake")));
         }
-        if let Ok(mut guard) = self.connected_role.write() {
-            if self.generation.load(Ordering::Acquire) == expected_gen {
-                *guard = Some(client.server_info().role);
-            }
-        }
+        self.connected_to(expected_gen, client.server_info());
 
         let pooled = Arc::new(client);
         {
@@ -981,8 +1011,71 @@ impl DesktopTransport for TargetDesktopTransport {
         Some(self.notifications_tx.subscribe())
     }
 
+    fn losses(&self) -> Option<broadcast::Receiver<u64>> {
+        Some(self.in_use.losses())
+    }
+
+    fn reconnect(&self, generation: u64) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            let (current, target) = self.active_snapshot();
+            if current != generation {
+                return false;
+            }
+            match target {
+                #[cfg(unix)]
+                DaemonTarget::LocalSocket { path, .. } => {
+                    (self.unix_connection(generation, &path, false).await).is_ok()
+                }
+                DaemonTarget::RemoteHttp {
+                    endpoint, token, ..
+                } => {
+                    // It goes on trying by itself, at its own pace.
+                    let held = self.wss_connection(generation, &endpoint, &token).await;
+                    held.is_ok_and(|held| held.is_connected())
+                }
+                _ => false,
+            }
+        })
+    }
+
     fn current_generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    fn invoke_waiting<'a>(
+        &'a self,
+        expected_gen: u64,
+        method: Method,
+        params: Value,
+    ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
+        Box::pin(async move {
+            let (cur_gen, target) = self.active_snapshot();
+            if cur_gen != expected_gen {
+                return Err(daemon_switched_err("before target dispatch"));
+            }
+            match target {
+                #[cfg(unix)]
+                DaemonTarget::LocalSocket { path, .. } => {
+                    let client = yunta_client::socket::UnixSocketClient::connect(
+                        &path,
+                        "yunta-desktop",
+                        env!("CARGO_PKG_VERSION"),
+                        Surface::Desktop,
+                    )
+                    .await?;
+                    client.call_raw(method.name(), params).await
+                }
+                DaemonTarget::RemoteHttp {
+                    endpoint, token, ..
+                } => {
+                    // Every HTTP call is a request of its own, apart from the shared WebSocket.
+                    let http = (self.http_connection(expected_gen, &endpoint, &token).await)
+                        .map_err(|error| *error)?;
+                    http.call_raw(method.name(), params).await
+                }
+                target => (self.invoke_with_snapshot(expected_gen, target, method, params)).await,
+            }
+        })
     }
 
     fn connected_role(&self) -> Option<Role> {
@@ -1028,6 +1121,7 @@ impl DesktopTransport for TargetDesktopTransport {
             if let Ok(mut notice_guard) = self.handoff_notice.write() {
                 *notice_guard = None;
             }
+            self.in_use.lets_go();
             #[cfg(unix)]
             {
                 self.upgrade_checked_gen
@@ -1141,7 +1235,11 @@ pub struct DaemonConnection {
     worktree_scans: Arc<Mutex<BTreeMap<String, WorktreeScanState>>>,
     /// Whether a person holds a control of the New run box down, which keeps answers back.
     new_run_pressed: watch::Sender<bool>,
+    /// Whether a person holds a control of a run's window down, which keeps answers back.
+    run_pressed: bool,
+    run_calls: run_window::RunCalls,
     _maintenance_poll_task: Option<gpui::Task<()>>,
+    waits_for_the_daemon: Option<gpui::Task<()>>,
 }
 
 impl DaemonConnection {
@@ -1175,11 +1273,18 @@ impl DaemonConnection {
             loading_workflows: Arc::new(Mutex::new(BTreeSet::new())),
             worktree_scans: Arc::new(Mutex::new(BTreeMap::new())),
             new_run_pressed: watch::Sender::new(false),
+            run_pressed: false,
+            run_calls: run_window::RunCalls::default(),
             _maintenance_poll_task: None,
+            waits_for_the_daemon: None,
         };
-        cx.observe(&conn.store, |conn, _, cx| conn.attend_new_run(cx))
-            .detach();
+        cx.observe(&conn.store, |conn, _, cx| {
+            conn.attend_new_run(cx);
+            conn.attend_run_windows(cx);
+        })
+        .detach();
         conn.start_subscription_pump(cx);
+        conn.follow_the_link(cx);
         let skip_initial_refresh = {
             let s = conn.store.read(cx);
             s.active_daemon.is_preview || s.active_daemon.is_unconfigured()
@@ -1327,6 +1432,7 @@ impl DaemonConnection {
                     let mut refresh_init = false;
                     let mut refresh_worktree = false;
                     let mut resync_all = false;
+                    let mut heard = None;
                     let mut closed_tearoffs: Vec<gpui::AnyWindowHandle> = Vec::new();
                     store.update(cx, |s, cx| {
                         let answers = update.may_change_who_answers().cloned();
@@ -1334,6 +1440,13 @@ impl DaemonConnection {
                         match update {
                             PumpUpdate::Event { epoch, event } if epoch == active_epoch => {
                                 match *event {
+                                    SubscriptionEvent::RunVoice {
+                                        run_id, message, ..
+                                    } => {
+                                        // Only the window that shows the run paints for it.
+                                        heard = Some((run_id, message));
+                                        return;
+                                    }
                                     SubscriptionEvent::MergeQueueChanged { .. } => {
                                         refresh_mq = true;
                                         s.apply_subscription_event(*event);
@@ -1373,6 +1486,10 @@ impl DaemonConnection {
                         applied = true;
                         cx.notify();
                     });
+                    if let Some((run, message)) = heard {
+                        // best-effort: the connection lives as long as the app.
+                        let _ = entity.update(cx, |conn, cx| conn.heard_in_run(run, message, cx));
+                    }
                     if !closed_tearoffs.is_empty() {
                         cx.defer(move |cx| {
                             for handle in closed_tearoffs {
@@ -1385,6 +1502,7 @@ impl DaemonConnection {
                         // best-effort: sync active run watches and review docs without clobbering open control-plane tabs.
                         let _ = entity.update(cx, |conn, cx| {
                             if resync_all {
+                                conn.run_windows_lagged(cx);
                                 conn.refresh_all(cx);
                             } else {
                                 conn.sync_active_session_for_push(cx);
@@ -1632,6 +1750,7 @@ impl DaemonConnection {
             cx.update(|cx: &mut App| {
                 let mut synced_ready = false;
                 let mut in_maintenance = false;
+                let mut nobody_answers = false;
                 let plan_is_latest = plan_seq_ref.load(Ordering::Acquire) == req_plan_seq;
                 let closed_handles = store.update(cx, |s, cx| match result {
                     Ok(Ok(RefreshOutcome::Maintenance {
@@ -1641,9 +1760,6 @@ impl DaemonConnection {
                         role,
                         handoff_notice,
                     })) => {
-                        if s.connected_role != role {
-                            s.invalidate_review_arm();
-                        }
                         s.connection_state = ConnectionState::Connected;
                         s.latency_ms = Some(latency);
                         s.daemon_status = daemon_status;
@@ -1684,9 +1800,6 @@ impl DaemonConnection {
                         handoff_notice,
                     })) => {
                         let was_in_maintenance = s.maintenance_reason.is_some();
-                        if s.connected_role != role {
-                            s.invalidate_review_arm();
-                        }
                         s.connection_state = ConnectionState::Connected;
                         s.latency_ms = Some(latency);
                         s.daemon_status = daemon_status;
@@ -1734,10 +1847,10 @@ impl DaemonConnection {
                             s.connected_role = None;
                             handles
                         } else {
+                            nobody_answers = err.code == ErrorCode::Unavailable;
                             Vec::new()
                         };
                         let msg = err.to_string();
-                        s.invalidate_review_arm();
                         s.connection_state = ConnectionState::Disconnected(msg.clone());
                         s.operational_state = OperationalState::Error(msg.clone());
                         s.status_notice = Some(StatusNotice {
@@ -1749,7 +1862,6 @@ impl DaemonConnection {
                     }
                     Err(join_err) => {
                         let msg = format!("daemon task failed: {join_err}");
-                        s.invalidate_review_arm();
                         s.connection_state = ConnectionState::Disconnected(msg.clone());
                         s.operational_state = OperationalState::Error(msg.clone());
                         s.status_notice = Some(StatusNotice {
@@ -1781,8 +1893,11 @@ impl DaemonConnection {
                     });
                 } else {
                     // best-effort: cancel maintenance polling when daemon refresh fails.
-                    let _ = entity.update(cx, |conn, _| {
+                    let _ = entity.update(cx, |conn, cx| {
                         conn._maintenance_poll_task = None;
+                        if nobody_answers {
+                            conn.wait_for_the_daemon(cx);
+                        }
                     });
                 }
             });
@@ -1874,7 +1989,6 @@ impl DaemonConnection {
                     {
                         let msg = err.to_string();
                         store.update(cx, |s, cx| {
-                            s.invalidate_review_arm();
                             s.connection_state = ConnectionState::Disconnected(msg.clone());
                             s.operational_state = OperationalState::Error(msg.clone());
                             s.status_notice = Some(StatusNotice {
@@ -2001,12 +2115,6 @@ impl DaemonConnection {
                 .and_then(crate::workspace::SessionContinuity::active_tab)
                 .map(|t| &t.kind);
             let mut decs: Vec<(RunId, DecisionId)> = Vec::new();
-            let mut need = |run: &RunId, id: &DecisionId| {
-                let held = s.loaded_decisions.contains_key(id) && !s.stale_decisions.contains(id);
-                if !held && !decs.iter().any(|(_, needed)| needed == id) {
-                    decs.push((run.clone(), id.clone()));
-                }
-            };
             let reads = s.online()
                 && s.connected_role
                     .is_some_and(|role| role.can_invoke(Method::DecisionGet));
@@ -2020,29 +2128,9 @@ impl DaemonConnection {
                 )
             {
                 if let Some(crate::inbox::InboxTarget::Decision(run, id)) = s.priority_review() {
-                    need(&run, &id);
-                }
-            }
-            let session = s.active_session();
-            let shown = session
-                .and_then(crate::workspace::SessionContinuity::active_tab)
-                .into_iter()
-                .chain(session.and_then(|session| session.split_right_tab.as_ref()))
-                .chain(s.torn_off_tabs.values().map(|torn| &torn.tab));
-            for tab in shown {
-                match &tab.kind {
-                    TabKind::PlanReview {
-                        run_id,
-                        decision_id,
-                    } => need(run_id, decision_id),
-                    // The page of a run says what each decision that waits asks.
-                    TabKind::Session { run_id } if reads => {
-                        let waiting = s.open_decisions.get(run_id).into_iter().flatten();
-                        for decision in waiting.filter(|decision| decision.open) {
-                            need(run_id, &decision.id);
-                        }
+                    if !s.loaded_decisions.contains_key(&id) || s.stale_decisions.contains(&id) {
+                        decs.push((run, id));
                     }
-                    _ => {}
                 }
             }
             let missing_wf = match tab_kind {
@@ -2156,70 +2244,16 @@ impl DaemonConnection {
         .detach();
     }
 
-    /// Records that the operator inspected `place` on `(run_id, decision_id)` via
-    /// `Method::DecisionMarkOpened` so opened-place tracking persists across restarts and surfaces.
-    pub fn mark_decision_place_opened(
-        &self,
-        run_id: RunId,
-        decision_id: DecisionId,
-        place: String,
-        cx: &mut Context<Self>,
-    ) {
-        {
-            let s = self.store.read(cx);
-            if s.active_daemon.is_preview || s.active_daemon.is_unconfigured() {
-                return;
-            }
-        }
-        let transport = Arc::clone(&self.transport);
-        let epoch_ref = Arc::clone(&self.epoch);
-        let req_epoch = epoch_ref.load(Ordering::Acquire);
-        let expected_gen = transport.current_generation();
-        self.runtime.spawn(async move {
-            if epoch_ref.load(Ordering::Acquire) != req_epoch {
-                return;
-            }
-            // best-effort: opened-place persistence is advisory; local state already recorded it.
-            let _ = transport
-                .invoke_for_generation(
-                    expected_gen,
-                    Method::DecisionMarkOpened,
-                    json!(DecisionMarkOpenedParams {
-                        run_id,
-                        decision_id,
-                        place,
-                        delegated_actor: None,
-                    }),
-                )
-                .await;
-        });
-    }
-
     /// Subscribes to the live snapshot and the agents' voice of every run on show, and releases
     /// the ones that left. The voice of any other run is not worth its traffic.
     pub(crate) fn watch_shown_runs(&self, cx: &mut Context<Self>) {
-        let (mut shown, on_a_run) = {
-            let s = self.store.read(cx);
-            if s.active_daemon.is_preview {
-                return;
-            }
-            let torn_off = s
-                .torn_off_tabs
-                .values()
-                .filter_map(|torn| match &torn.tab.kind {
-                    TabKind::Session { run_id } => Some(run_id),
-                    _ => None,
-                });
-            let active = s.active_run().map(|run| &run.id);
-            let shown: BTreeSet<RunId> = active.into_iter().chain(torn_off).cloned().collect();
-            (shown, active.is_some())
-        };
+        let store = self.store.read(cx);
+        if store.active_daemon.is_preview {
+            return;
+        }
+        let shown = store.runs_on_show();
         let (left, came) = match self.watched_runs.lock() {
             Ok(mut watched) => {
-                if !on_a_run {
-                    // Whoever comes back to the last run finds its voice without a gap.
-                    shown.extend(watched.iter().cloned());
-                }
                 let left: Vec<RunId> = watched.difference(&shown).cloned().collect();
                 let came: Vec<RunId> = shown.difference(&watched).cloned().collect();
                 *watched = shown;
@@ -2292,6 +2326,8 @@ impl DaemonConnection {
                             json!(DecisionGetParams {
                                 run_id,
                                 decision_id,
+                                text: None,
+                                notes: Vec::new(),
                             }),
                         )
                         .await?;
@@ -2328,7 +2364,6 @@ impl DaemonConnection {
                             }
                         }
                         Ok(Err(err)) => {
-                            s.forget_withheld_ask(&dec_key);
                             if matches!(
                                 err.code,
                                 ErrorCode::Forbidden
@@ -2336,19 +2371,13 @@ impl DaemonConnection {
                                     | ErrorCode::NotFound
                             ) {
                                 s.loaded_decisions.remove(&dec_key);
-                                if s.armed_confirmation
-                                    .as_ref()
-                                    .is_some_and(|a| a.decision_id == dec_key)
-                                {
-                                    s.disarm_confirmation();
-                                }
                             }
                             s.status_notice = Some(StatusNotice {
                                 message: err.to_string(),
                                 is_error: true,
                             });
                         }
-                        Err(_) => s.forget_withheld_ask(&dec_key),
+                        Err(_) => {}
                     }
                     cx.notify();
                 });
@@ -2361,16 +2390,6 @@ impl DaemonConnection {
             });
         })
         .detach();
-    }
-
-    /// Reads again every open decision `origin` shows. A window calls it when it regains focus:
-    /// what a decision offers can change while it waits (a person edits the configuration
-    /// `rebind` applies in another window) and no event says so.
-    pub fn read_shown_decisions_again(&self, origin: WindowOrigin, cx: &mut Context<Self>) {
-        let shown = self.store.read(cx).open_decisions_shown_in(origin);
-        for (run_id, decision_id) in shown {
-            self.load_decision(run_id, decision_id, cx);
-        }
     }
 
     fn is_switching(&self) -> bool {
@@ -2409,33 +2428,6 @@ impl DaemonConnection {
         false
     }
 
-    /// A workspace grant can change after a menu opens but before the person confirms.
-    fn allow_run_action(&self, method: Method, run: &RunId, cx: &mut Context<Self>) -> bool {
-        if self.reject_if_read_only(method.name(), cx) {
-            return false;
-        }
-        let s = self.store.read(cx);
-        let allowed = if method == Method::RunDelete {
-            s.can_delete_run(run)
-        } else {
-            s.can_control_run(run)
-        };
-        if !allowed {
-            self.store.update(cx, |s, cx| {
-                s.status_notice = Some(StatusNotice {
-                    message: format!(
-                        "You need more access to use {} on r/{}. Check Workspaces.",
-                        method.name(),
-                        run.short_id()
-                    ),
-                    is_error: true,
-                });
-                cx.notify();
-            });
-        }
-        allowed
-    }
-
     fn require_admin(&self, action: &str, cx: &mut Context<Self>) -> bool {
         if self.reject_if_switching(action, cx) {
             return false;
@@ -2451,742 +2443,6 @@ impl DaemonConnection {
             cx.notify();
         });
         false
-    }
-
-    fn selected_agent(
-        &self,
-        run_id: &RunId,
-        cx: &mut Context<Self>,
-    ) -> Option<(yunta_domain::id::SessionId, u32)> {
-        let s = self.store.read(cx);
-        let target = s
-            .runs
-            .iter()
-            .find(|r| &r.id == run_id)
-            .and_then(|r| s.live_agent(r))
-            .map(|a| (a.id.clone(), a.visit));
-        let Some((id, visit)) = target else {
-            self.store.update(cx, |s, cx| {
-                s.status_notice = Some(StatusNotice {
-                    message: "Select an active agent in the run map. Your draft stays here.".into(),
-                    is_error: true,
-                });
-                cx.notify();
-            });
-            return None;
-        };
-        self.store.update(cx, |s, _| {
-            if let Some(state) = s.sessions.get_mut(run_id.as_str()) {
-                state.live_target = Some((id.clone(), visit));
-            }
-        });
-        Some((id, visit))
-    }
-
-    /// Sends an operator steer message to the active run session via `session.steer`.
-    pub fn steer_session(&self, run_id: RunId, message: String, cx: &mut Context<Self>) {
-        if message.trim().is_empty() || !self.allow_run_action(Method::SessionSteer, &run_id, cx) {
-            return;
-        }
-        let Some(target) = self.selected_agent(&run_id, cx) else {
-            return;
-        };
-        let session_id = target.0.clone();
-        let next_seq = self
-            .store
-            .read(cx)
-            .voice_streams
-            .get(&run_id)
-            .and_then(|v| v.last().map(|e| e.seq + 1))
-            .unwrap_or(1);
-        self.store.update(cx, |s, cx| {
-            let mut echo = crate::workspace::VoiceEntry::steer(next_seq, message.clone());
-            echo.source = Some(session_id.clone());
-            s.append_voice_entry(run_id.clone(), echo);
-            s.set_steer_draft(&run_id, String::new());
-            cx.notify();
-        });
-        if self.store.read(cx).active_daemon.is_preview {
-            return;
-        }
-        let transport = Arc::clone(&self.transport);
-        let runtime = self.runtime.clone();
-        let epoch_ref = Arc::clone(&self.epoch);
-        let req_epoch = epoch_ref.load(Ordering::Acquire);
-        let expected_gen = transport.current_generation();
-        let store = self.store.clone();
-        let run_id_for_rollback = run_id.clone();
-        let msg_for_rollback = message.clone();
-        cx.spawn(async move |_entity, cx| {
-            let res = runtime
-                .spawn(async move {
-                    let val = transport
-                        .invoke_for_generation(
-                            expected_gen,
-                            Method::SessionSteer,
-                            json!(SessionMessageParams {
-                                run_id,
-                                session_id: Some(session_id),
-                                message: Some(message),
-                                delegated_actor: None,
-                            }),
-                        )
-                        .await?;
-                    serde_json::from_value::<AckResult>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
-                })
-                .await;
-            if epoch_ref.load(Ordering::Acquire) != req_epoch {
-                return;
-            }
-            cx.update(|cx: &mut App| {
-                store.update(cx, |s, cx| {
-                    match res {
-                        Ok(Ok(ack)) if ack.ok => {
-                            if let Some(detail) = ack.detail.filter(|d| !d.trim().is_empty()) {
-                                s.status_notice = Some(StatusNotice {
-                                    message: detail,
-                                    is_error: false,
-                                });
-                            }
-                        }
-                        Ok(Ok(ack)) => {
-                            s.rollback_optimistic_steer(
-                                &run_id_for_rollback,
-                                &target,
-                                next_seq,
-                                &msg_for_rollback,
-                            );
-                            s.status_notice = Some(StatusNotice {
-                                message: ack
-                                    .detail
-                                    .unwrap_or_else(|| "Session steer was rejected".to_string()),
-                                is_error: true,
-                            });
-                        }
-                        Ok(Err(err)) => {
-                            s.rollback_optimistic_steer(
-                                &run_id_for_rollback,
-                                &target,
-                                next_seq,
-                                &msg_for_rollback,
-                            );
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
-                        }
-                        Err(join_err) => {
-                            s.rollback_optimistic_steer(
-                                &run_id_for_rollback,
-                                &target,
-                                next_seq,
-                                &msg_for_rollback,
-                            );
-                            s.status_notice = Some(StatusNotice {
-                                message: format!("session steer failed: {join_err}"),
-                                is_error: true,
-                            });
-                        }
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
-    }
-
-    /// Interrupts the active run's live session via `session.interrupt`.
-    pub fn interrupt_session(&self, run_id: RunId, cx: &mut Context<Self>) {
-        if !self.allow_run_action(Method::SessionInterrupt, &run_id, cx) {
-            return;
-        }
-        let Some((session_id, _)) = self.selected_agent(&run_id, cx) else {
-            return;
-        };
-        if self.store.read(cx).active_daemon.is_preview {
-            self.store.update(cx, |s, cx| {
-                s.status_notice = Some(StatusNotice {
-                    message: format!("Interrupted preview session r/{}", run_id.short_id()),
-                    is_error: false,
-                });
-                cx.notify();
-            });
-            return;
-        }
-        let transport = Arc::clone(&self.transport);
-        let runtime = self.runtime.clone();
-        let epoch_ref = Arc::clone(&self.epoch);
-        let req_epoch = epoch_ref.load(Ordering::Acquire);
-        let expected_gen = transport.current_generation();
-        let store = self.store.clone();
-        cx.spawn(async move |_entity, cx| {
-            let res = runtime
-                .spawn(async move {
-                    transport
-                        .invoke_for_generation(
-                            expected_gen,
-                            Method::SessionInterrupt,
-                            json!(SessionMessageParams {
-                                run_id,
-                                session_id: Some(session_id),
-                                message: None,
-                                delegated_actor: None,
-                            }),
-                        )
-                        .await
-                })
-                .await;
-            if epoch_ref.load(Ordering::Acquire) != req_epoch {
-                return;
-            }
-            cx.update(|cx: &mut App| {
-                store.update(cx, |s, cx| {
-                    s.status_notice = Some(match res {
-                        Ok(Ok(_)) => StatusNotice {
-                            message: "Session interrupt sent".to_string(),
-                            is_error: false,
-                        },
-                        Ok(Err(err)) => StatusNotice {
-                            message: err.to_string(),
-                            is_error: true,
-                        },
-                        Err(err) => StatusNotice {
-                            message: format!("interrupt failed: {err}"),
-                            is_error: true,
-                        },
-                    });
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
-    }
-
-    /// Invokes a run lifecycle mutation (`run.stop`, `run.resume`, `run.close`, `run.delete`).
-    pub fn run_lifecycle_action(&self, method: Method, run_id: RunId, cx: &mut Context<Self>) {
-        self.change_run(method, run_id, None, cx);
-    }
-
-    /// Resumes a stopped run with `model` from the step it stopped at on, or with the one it has.
-    pub(crate) fn resume_run(
-        &self,
-        run_id: RunId,
-        model: Option<ModelPick>,
-        cx: &mut Context<Self>,
-    ) {
-        self.change_run(Method::RunResume, run_id, model, cx);
-    }
-
-    fn change_run(
-        &self,
-        method: Method,
-        run_id: RunId,
-        model: Option<ModelPick>,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.allow_run_action(method, &run_id, cx) {
-            return;
-        }
-        if self.store.read(cx).active_daemon.is_preview {
-            let closed_handles = self.store.update(cx, |s, cx| {
-                let handles = if method == Method::RunDelete {
-                    s.apply_run_deleted(&run_id)
-                } else {
-                    Vec::new()
-                };
-                s.status_notice = Some(StatusNotice {
-                    message: format!(
-                        "Preview action `{}` on r/{}",
-                        method.name(),
-                        run_id.short_id()
-                    ),
-                    is_error: false,
-                });
-                cx.notify();
-                handles
-            });
-            if !closed_handles.is_empty() {
-                cx.defer(move |cx| {
-                    for handle in closed_handles {
-                        // best-effort: torn-off window may already have closed.
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
-                    }
-                });
-            }
-            return;
-        }
-        let force_delete = method == Method::RunDelete
-            && self
-                .store
-                .read(cx)
-                .runs
-                .iter()
-                .any(|r| r.id == run_id && r.status == RunStatus::Stopped);
-        let run_id_for_result = run_id.clone();
-        let params = match method {
-            Method::RunResume => json!(RunResumeParams {
-                run_id,
-                grant_tokens: None,
-                runner_override: None,
-                model,
-                return_after_commit: true,
-                delegated_actor: None,
-            }),
-            Method::RunDelete => json!(RunDeleteParams {
-                run_id,
-                force: force_delete,
-            }),
-            _ => json!(RunActionParams {
-                run_id,
-                delegated_actor: None,
-            }),
-        };
-        let transport = Arc::clone(&self.transport);
-        let runtime = self.runtime.clone();
-        let epoch_ref = Arc::clone(&self.epoch);
-        let switches_ref = Arc::clone(&self.active_switches);
-        let req_epoch = epoch_ref.load(Ordering::Acquire);
-        let expected_gen = transport.current_generation();
-        let store = self.store.clone();
-        cx.spawn(async move |_entity, cx| {
-            let epoch_check = Arc::clone(&epoch_ref);
-            let res = runtime
-                .spawn(async move {
-                    if switches_ref.load(Ordering::Acquire) > 0
-                        || epoch_check.load(Ordering::Acquire) != req_epoch
-                    {
-                        return Err(daemon_switched_err("before lifecycle action"));
-                    }
-                    transport
-                        .invoke_for_generation(expected_gen, method, params)
-                        .await
-                })
-                .await;
-            if epoch_ref.load(Ordering::Acquire) != req_epoch {
-                return;
-            }
-            cx.update(|cx: &mut App| {
-                let mut closed_handles: Vec<gpui::AnyWindowHandle> = Vec::new();
-                store.update(cx, |s, cx| {
-                    match res {
-                        Ok(Ok(val)) => {
-                            if method == Method::RunDelete {
-                                match serde_json::from_value::<RunDeleteResult>(val) {
-                                    Ok(del) if del.deleted => {
-                                        closed_handles = s.apply_run_deleted(&del.run_id);
-                                        s.status_notice = Some(StatusNotice {
-                                            message: format!(
-                                                "Deleted run r/{}",
-                                                del.run_id.short_id()
-                                            ),
-                                            is_error: false,
-                                        });
-                                    }
-                                    Ok(_) => {
-                                        s.status_notice = Some(StatusNotice {
-                                            message: format!(
-                                                "Run r/{} was not deleted",
-                                                run_id_for_result.short_id()
-                                            ),
-                                            is_error: true,
-                                        });
-                                    }
-                                    Err(err) => {
-                                        s.status_notice = Some(StatusNotice {
-                                            message: format!("failed decoding run.delete: {err}"),
-                                            is_error: true,
-                                        });
-                                    }
-                                }
-                            } else {
-                                let (updated, says) = if method == Method::RunResume {
-                                    let resumed =
-                                        serde_json::from_value::<RunResumeResult>(val).ok();
-                                    resumed.map_or((None, Vec::new()), |resumed| {
-                                        let picked = resumed.picked.as_ref();
-                                        let says = goes_on_lines(picked, &resumed.warnings);
-                                        (Some(resumed.run), says)
-                                    })
-                                } else {
-                                    (serde_json::from_value::<RunView>(val).ok(), Vec::new())
-                                };
-                                if let Some(updated) = updated {
-                                    s.apply_existing_run_update(updated);
-                                }
-                                let message = if says.is_empty() {
-                                    format!("Completed {}", method.name())
-                                } else {
-                                    says.join("; ")
-                                };
-                                s.status_notice = Some(StatusNotice {
-                                    message,
-                                    is_error: false,
-                                });
-                            }
-                        }
-                        Ok(Err(err)) => {
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
-                        }
-                        Err(join_err) => {
-                            s.status_notice = Some(StatusNotice {
-                                message: format!("{} failed: {join_err}", method.name()),
-                                is_error: true,
-                            });
-                        }
-                    }
-                    cx.notify();
-                });
-                for handle in closed_handles {
-                    // best-effort: torn-off window may already have closed.
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Resolves a decision after Layer 2 confirmation gates have been verified.
-    #[allow(clippy::too_many_arguments)]
-    pub fn resolve_decision(
-        &self,
-        run_id: RunId,
-        decision_id: DecisionId,
-        option: OptionId,
-        text: Option<String>,
-        answers: BTreeMap<String, Value>,
-        model: Option<ModelPick>,
-        expected_revision: Option<u64>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.reject_if_read_only("decision.resolve", cx) {
-            self.store.update(cx, |s, cx| {
-                s.cancel_submit_confirmation();
-                cx.notify();
-            });
-            return;
-        }
-        if self.store.read(cx).active_daemon.is_preview {
-            self.store.update(cx, |s, cx| {
-                s.disarm_confirmation();
-                if let Some(open) = s.open_decisions.get_mut(&run_id) {
-                    open.retain(|d| d.id != decision_id);
-                    if open.is_empty() {
-                        s.open_decisions.remove(&run_id);
-                    }
-                }
-                let mut words = option.to_string();
-                if let Some(dec) = s.loaded_decisions.get_mut(&decision_id) {
-                    if let Some(entry) = dec.menu.iter().find(|entry| entry.option == option) {
-                        words = option_label(entry).to_string();
-                    }
-                    dec.open = false;
-                    dec.resolved_option = Some(option.clone());
-                    dec.operation_inputs.clear();
-                }
-                if let Some(run) = s.runs.iter_mut().find(|r| r.id == run_id) {
-                    run.status = yunta_domain::event::RunStatus::Running;
-                    for d in &mut run.decisions {
-                        if d.id == decision_id {
-                            d.open = false;
-                            d.resolved_option = Some(option.clone());
-                        }
-                    }
-                }
-                s.say_about_decision(
-                    decision_id,
-                    DecisionWords::Said(vec![format!(
-                        "Signed `{words}` on r/{}",
-                        run_id.short_id()
-                    )]),
-                );
-                cx.notify();
-            });
-            return;
-        }
-        let transport = Arc::clone(&self.transport);
-        let runtime = self.runtime.clone();
-        let epoch_ref = Arc::clone(&self.epoch);
-        let req_epoch = epoch_ref.load(Ordering::Acquire);
-        let expected_gen = transport.current_generation();
-        let store = self.store.clone();
-        let opt_clone = option.clone();
-        let dec_id_clone = decision_id.clone();
-        let read_target = (run_id.clone(), decision_id.clone());
-        let short = run_id.short_id().to_string();
-        cx.spawn(async move |entity, cx| {
-            let res = runtime
-                .spawn(async move {
-                    transport
-                        .invoke_for_generation(
-                            expected_gen,
-                            Method::DecisionResolve,
-                            json!(yunta_protocol::methods::DecisionSubmission {
-                                return_after_commit: true,
-                                supports_criterion_scopes: true,
-                                answer: DecisionResolveParams {
-                                    run_id,
-                                    decision_id,
-                                    option,
-                                    text,
-                                    answers,
-                                    model,
-                                    delegated_actor: None,
-                                    expected_revision,
-                                }
-                            }),
-                        )
-                        .await
-                })
-                .await;
-            if epoch_ref.load(Ordering::Acquire) != req_epoch {
-                return;
-            }
-            cx.update(|cx: &mut App| {
-                let refresh = matches!(&res,Ok(Err(error)) if matches!(error.code,ErrorCode::Conflict | ErrorCode::Forbidden | ErrorCode::Unauthenticated));
-                let refused = store.update(cx, |s, cx| {
-                    let refused = match res {
-                        Ok(Ok(val)) => {
-                            s.disarm_confirmation();
-                            let mut words = opt_clone.to_string();
-                            if let Some(dec) = s.loaded_decisions.get_mut(&dec_id_clone) {
-                                if let Some(entry) =
-                                    dec.menu.iter().find(|entry| entry.option == opt_clone)
-                                {
-                                    words = option_label(entry).to_string();
-                                }
-                                dec.open = false;
-                                dec.resolved_option = Some(opt_clone);
-                                dec.operation_inputs.clear();
-                            }
-                            let resolved =
-                                serde_json::from_value::<DecisionResolveResult>(val).ok();
-                            let mut applied =
-                                resolved.as_ref().map(applied_lines).unwrap_or_default();
-                            if let Some(resolved) = resolved {
-                                s.apply_existing_run_update(resolved.run);
-                            }
-                            if applied.is_empty() {
-                                applied.push(format!("Signed `{words}` on r/{short}"));
-                            }
-                            s.say_about_decision(dec_id_clone, DecisionWords::Said(applied));
-                            false
-                        }
-                        Ok(Err(err)) => {
-                            if refresh {
-                                s.invalidate_review_arm();
-                                s.mark_decision_stale(dec_id_clone.clone());
-                            }
-                            // The engine's refusal shows in the confirmation it refused, else on
-                            // the decision's place.
-                            if !s.refuse_submitted_confirmation(&dec_id_clone, err.fix.clone()) {
-                                s.say_about_decision(dec_id_clone, DecisionWords::Refused(err.fix));
-                            }
-                            true
-                        }
-                        Err(_) => {
-                            s.cancel_submit_confirmation();
-                            false
-                        }
-                    };
-                    cx.notify();
-                    refused
-                });
-                if refresh {
-                    if let Some(connection) = entity.upgrade() {
-                        connection.update(cx, |conn, cx| {
-                            let notice = StatusNotice {
-                                message: "Decision or access changed. Review the current state before confirming again.".into(),
-                                is_error: true,
-                            };
-                            conn.refresh_all_with_notice(Some(notice), cx)
-                        });
-                    }
-                } else if refused {
-                    let (run_id, decision_id) = read_target;
-                    // best-effort: the connection is gone when its window closed meanwhile.
-                    let _ = entity.update(cx, |conn, cx| {
-                        conn.load_decision(run_id, decision_id, cx);
-                    });
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Attaches a note to a decision via `decision.note`, clearing `draft_key` strictly on RPC success.
-    pub fn add_decision_note(
-        &self,
-        params: DecisionNoteParams,
-        draft_key: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.add_decision_note_with_raw_draft(params, draft_key, None, cx);
-    }
-
-    /// Attaches a note with the submitting composer's exact raw draft text so a split pane
-    /// submitting its own text can never discard a newer draft written in another pane.
-    pub fn add_decision_note_with_raw_draft(
-        &self,
-        params: DecisionNoteParams,
-        draft_key: Option<String>,
-        raw_draft: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.reject_if_read_only("decision.note", cx) {
-            return;
-        }
-        let submitted_raw_draft = raw_draft.unwrap_or_else(|| {
-            draft_key
-                .as_ref()
-                .and_then(|key| {
-                    self.store
-                        .read(cx)
-                        .sessions
-                        .get(params.run_id.as_str())
-                        .and_then(|se| se.note_drafts.get(key))
-                        .cloned()
-                })
-                .unwrap_or_else(|| params.text.clone())
-        });
-        if self.store.read(cx).active_daemon.is_preview {
-            self.store.update(cx, |s, cx| {
-                if let Some(dec) = s.loaded_decisions.get_mut(&params.decision_id) {
-                    let next_idx = dec.notes.len() + 1;
-                    dec.notes.push(yunta_protocol::views::NoteView {
-                        index: next_idx,
-                        author: "operator".to_string(),
-                        part: params.part.clone(),
-                        passage: params.passage,
-                        quoted_lines: Vec::new(),
-                        text: params.text.clone(),
-                        state: yunta_protocol::views::NoteState::Pending,
-                        answers: Vec::new(),
-                        passage_status: None,
-                    });
-                }
-                if let Some(ref key) = draft_key {
-                    let matches_current = s
-                        .sessions
-                        .get(params.run_id.as_str())
-                        .and_then(|se| se.note_drafts.get(key))
-                        .is_some_and(|cur| cur == &submitted_raw_draft);
-                    if matches_current {
-                        s.remove_note_draft_for_run(&params.run_id, key);
-                    }
-                    s.committed_note_seq = s.committed_note_seq.saturating_add(1);
-                    s.last_committed_note = Some((
-                        params.run_id.clone(),
-                        params.decision_id.clone(),
-                        key.clone(),
-                        submitted_raw_draft.clone(),
-                        s.committed_note_seq,
-                    ));
-                }
-                s.invalidate_review_arm();
-                cx.notify();
-            });
-            return;
-        }
-        let transport = Arc::clone(&self.transport);
-        let runtime = self.runtime.clone();
-        let epoch_ref = Arc::clone(&self.epoch);
-        let req_epoch = epoch_ref.load(Ordering::Acquire);
-        let expected_gen = transport.current_generation();
-        let req_inval_seq = self
-            .store
-            .read(cx)
-            .decision_invalidation_seq(&params.decision_id);
-        let store = self.store.clone();
-        let run_id_for_draft = params.run_id.clone();
-        let dec_id_for_draft = params.decision_id.clone();
-        cx.spawn(async move |entity, cx| {
-            let res = runtime
-                .spawn(async move {
-                    let val = transport
-                        .invoke_for_generation(expected_gen, Method::DecisionNote, json!(params))
-                        .await?;
-                    serde_json::from_value::<DecisionView>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
-                })
-                .await;
-            if epoch_ref.load(Ordering::Acquire) != req_epoch {
-                return;
-            }
-            cx.update(|cx: &mut App| {
-                let mut needs_reload = false;
-                store.update(cx, |s, cx| {
-                    match res {
-                        Ok(Ok(updated_dec)) => {
-                            if updated_dec.run != run_id_for_draft
-                                || updated_dec.id != dec_id_for_draft
-                            {
-                                s.status_notice = Some(StatusNotice {
-                                    message: "decision.note returned mismatched decision payload"
-                                        .to_string(),
-                                    is_error: true,
-                                });
-                            } else {
-                                if s.runs.iter().any(|r| r.id == updated_dec.run) {
-                                    if s.decision_invalidation_seq(&dec_id_for_draft)
-                                        > req_inval_seq
-                                    {
-                                        // A newer push invalidated this decision mid-flight; do not
-                                        // clear staleness with an older note response.
-                                        needs_reload = true;
-                                    } else {
-                                        s.apply_decision_loaded(updated_dec);
-                                    }
-                                }
-                                if let Some(ref key) = draft_key {
-                                    let matches_current = s
-                                        .sessions
-                                        .get(run_id_for_draft.as_str())
-                                        .and_then(|se| se.note_drafts.get(key))
-                                        .is_some_and(|cur| cur == &submitted_raw_draft);
-                                    if matches_current {
-                                        s.remove_note_draft_for_run(&run_id_for_draft, key);
-                                    }
-                                    s.committed_note_seq = s.committed_note_seq.saturating_add(1);
-                                    s.last_committed_note = Some((
-                                        run_id_for_draft.clone(),
-                                        dec_id_for_draft.clone(),
-                                        key.clone(),
-                                        submitted_raw_draft.clone(),
-                                        s.committed_note_seq,
-                                    ));
-                                }
-                            }
-                        }
-                        Ok(Err(err)) => {
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
-                        }
-                        Err(join_err) => {
-                            s.status_notice = Some(StatusNotice {
-                                message: format!("decision.note failed: {join_err}"),
-                                is_error: true,
-                            });
-                        }
-                    }
-                    cx.notify();
-                });
-                if needs_reload {
-                    // best-effort: hydrate the newer decision revision after mid-flight push.
-                    let _ = entity.update(cx, |conn, cx| {
-                        conn.load_decision(run_id_for_draft, dec_id_for_draft, cx);
-                    });
-                }
-            });
-        })
-        .detach();
     }
 
     /// Validate the current receipt on its daemon. A response for a replaced digest
@@ -3960,12 +3216,10 @@ impl DaemonConnection {
         .detach();
     }
 
-    /// Switches to another daemon target at runtime with strict epoch fencing, closing
-    /// stale tear-off windows and immediately disarming any armed confirmation before the
-    /// transport switch begins.
+    /// Switches to another daemon target at runtime with strict epoch fencing, closing stale
+    /// tear-off windows before the transport switch begins. An act armed against the daemon a
+    /// person leaves is let go at once, so it never reaches the next one.
     pub fn switch_daemon(&mut self, target_id: String, cx: &mut Context<Self>) {
-        // Immediately disarm any pending confirmation synchronously so a confirmation armed
-        // against the previous daemon can never submit while switch_target is in flight.
         if let Ok(mut g) = self.worktree_scans.lock() {
             g.clear();
         }
@@ -3981,7 +3235,6 @@ impl DaemonConnection {
             .fetch_add(1, Ordering::AcqRel);
         self.initiative_check_seq.fetch_add(1, Ordering::AcqRel);
         self.store.update(cx, |s, cx| {
-            s.invalidate_review_arm();
             s.disarm_migration_confirmation();
             s.daemon_popover_open = false;
             s.context_menu_run = None;
@@ -4148,7 +3401,6 @@ impl DaemonConnection {
             .fetch_add(1, Ordering::AcqRel);
         self.initiative_check_seq.fetch_add(1, Ordering::AcqRel);
         self.store.update(cx, |s, cx| {
-            s.invalidate_review_arm();
             s.disarm_migration_confirmation();
             s.daemon_popover_open = false;
             s.context_menu_run = None;
@@ -5842,7 +5094,7 @@ impl DaemonConnection {
             cx.update(|cx: &mut App| {
                 store.update(cx, |s, cx| {
                     match res {
-                        Ok(Ok(list)) => s.providers_read(list),
+                        Ok(Ok(list)) => s.providers = list,
                         Ok(Err(err)) => {
                             s.status_notice = Some(StatusNotice {
                                 message: err.to_string(),

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gpui::{
     div, percentage, prelude::*, px, Animation, AnimationExt, AnyElement, BoxShadow, Div,
-    FontWeight, Hsla, MouseButton, Role, SharedString, Stateful, Transformation, Window,
+    FontWeight, Hsla, MouseButton, Pixels, Role, SharedString, Stateful, Transformation, Window,
 };
 
 use super::components::Icon;
@@ -15,6 +15,9 @@ use crate::theme::{rgba_to_hsla, DesktopTheme};
 
 /// The column of both screens: a line of it reads in one look.
 pub(crate) const COLUMN_WIDTH: f32 = 696.;
+
+/// How round the box is: rounder than the buttons it holds, so it reads as what holds them.
+const CORNER: f32 = 12.;
 
 /// The letters of what a person writes.
 pub(crate) const LETTER: f32 = 16.;
@@ -58,8 +61,14 @@ pub(crate) fn writing_box(
         } else {
             t.border_default()
         })
-        .rounded(t.scaled(12.))
+        .rounded(t.scaled(CORNER))
         .shadow(soft_shadow(t))
+}
+
+/// How round what fills the top of the box from side to side is, inside its border. The framework
+/// clips to a rectangle, so a fill with square corners shows past the box's round ones.
+pub(crate) fn inner_corner(t: &DesktopTheme) -> Pixels {
+    t.scaled(CORNER) - px(1.)
 }
 
 /// Lifts the box off the page without the weight of a panel that floats over it.
@@ -83,8 +92,6 @@ fn soft_shadow(t: &DesktopTheme) -> Vec<BoxShadow> {
 pub(crate) enum SendFace {
     /// The words, and the keys that do the same.
     Keys(SharedString),
-    /// The words, with an arrow.
-    Arrow(SharedString),
     /// The words while the answer is on its way.
     Busy(SharedString),
 }
@@ -102,7 +109,7 @@ pub(crate) fn send_button(
         t.control_primary_ink()
     };
     let words = match &face {
-        SendFace::Keys(words) | SendFace::Arrow(words) | SendFace::Busy(words) => words.clone(),
+        SendFace::Keys(words) | SendFace::Busy(words) => words.clone(),
     };
     div()
         .id(id)
@@ -149,7 +156,6 @@ pub(crate) fn send_button(
                     .opacity(0.84)
                     .child(SEND_KEYS),
             ),
-            SendFace::Arrow(words) => button.child(words).child(Icon::Up.draw(t, 16., ink)),
             SendFace::Busy(words) => button
                 .child(turning(Icon::Spinner, 16., ink, t))
                 .child(words),

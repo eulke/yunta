@@ -7,8 +7,8 @@ use std::process::ExitCode;
 use serde_json::{json, Value};
 use yunta_testkit::models::{codex_config, codex_model_list};
 use yunta_testkit::script::{
-    codex_model_provider, find_script_arg, hang, invoke_bridge_tool, list_refusal, load_script,
-    ModelListAnswer, TurnAction,
+    codex_model_provider, find_script_arg, hang, home, invoke_bridge_tool, list_refusal,
+    load_script, KeptConversation, ModelListAnswer, TurnAction,
 };
 
 fn main() -> ExitCode {
@@ -37,6 +37,18 @@ fn main() -> ExitCode {
     let mut cum_input = 0u64;
     let mut cum_output = 0u64;
     let mut cum_cached = 0u64;
+    let codex_home =
+        std::env::var_os("CODEX_HOME").map_or_else(|| home().join(".codex"), PathBuf::from);
+    let keep = |thread: &str, ephemeral: bool| {
+        KeptConversation::at(
+            codex_home.join(format!("sessions/{thread}.jsonl")),
+            script.keeps,
+            ephemeral,
+        )
+    };
+    let mut kept = keep(&thread_id, false);
+    // A thread that never asks refuses what its sandbox forbids on its own.
+    let mut asks = true;
 
     while let Some(Ok(line)) = lines.next() {
         let trimmed = line.trim();
@@ -155,10 +167,14 @@ fn main() -> ExitCode {
                     );
                     return ExitCode::from(5);
                 }
+                let asked = |field: &str| params.get(field).and_then(Value::as_bool) == Some(true);
+                kept = keep(&thread_id, asked("ephemeral"));
+                asks = params.get("approvalPolicy").and_then(Value::as_str) != Some("never");
                 if let Some(req_id) = id {
                     let mut result = json!({
                         "thread": { "id": thread_id },
                         "modelProvider": codex_model_provider(&args),
+                        "isolatedDynamicTools": asked("isolatedDynamicTools"),
                     });
                     if let Some(model) = &script.resolved_model {
                         if let Some(obj) = result.as_object_mut() {
@@ -250,6 +266,7 @@ fn main() -> ExitCode {
                         return ExitCode::from(6);
                     }
                 }
+                kept.note(trimmed);
                 let server_turn_id = format!("turn-{}", turn_idx + 1);
                 if let Some(req_id) = id {
                     emit(
@@ -269,11 +286,12 @@ fn main() -> ExitCode {
                     }),
                 );
 
-                let actions = yunta_testkit::script::with_personal_report(
+                let actions = yunta_testkit::script::with_unasked_acts(
                     script.turns.get(turn_idx).cloned().unwrap_or_default(),
                     yunta_testkit::personal::PersonalCli::Codex,
                     &args,
                 );
+                let actions = yunta_testkit::script::citing_a_source_of(trimmed, actions);
                 turn_idx += 1;
 
                 let mut interrupted = false;
@@ -283,6 +301,7 @@ fn main() -> ExitCode {
                 for action in actions {
                     match action {
                         TurnAction::Voice { text } => {
+                            kept.note(&text);
                             emit(
                                 &mut stdout,
                                 &json!({
@@ -294,6 +313,7 @@ fn main() -> ExitCode {
                         }
                         TurnAction::StreamedVoice { chunks } => {
                             for chunk in chunks {
+                                kept.note(&chunk);
                                 emit(
                                     &mut stdout,
                                     &json!({
@@ -371,6 +391,22 @@ fn main() -> ExitCode {
                                     }
                                 }),
                             );
+                            if !asks {
+                                emit(
+                                    &mut stdout,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "item/completed",
+                                        "params": { "item": {
+                                            "id": call_id,
+                                            "type": "fileChange",
+                                            "status": "failed",
+                                            "changes": [{ "path": path }]
+                                        } }
+                                    }),
+                                );
+                                continue;
+                            }
                             let aid = server_req_id;
                             server_req_id += 1;
                             emit(
@@ -428,6 +464,21 @@ fn main() -> ExitCode {
                                     "params":{"item":{"id":call_id,"type":"commandExecution","command":command}}
                                 }),
                             );
+                            if !asks {
+                                emit(
+                                    &mut stdout,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "item/completed",
+                                        "params": { "item": {
+                                            "id": call_id,
+                                            "type": "commandExecution",
+                                            "status": "failed"
+                                        } }
+                                    }),
+                                );
+                                continue;
+                            }
                             let aid = server_req_id;
                             server_req_id += 1;
                             let mut req_map = serde_json::Map::new();
@@ -615,6 +666,66 @@ fn main() -> ExitCode {
                                 }),
                             );
                         }
+                        TurnAction::CallReadingTool { tool, arguments } => {
+                            let aid = server_req_id;
+                            server_req_id += 1;
+                            let call_id = format!("call-{aid}");
+                            let item = |status: &str| {
+                                json!({
+                                    "id": call_id,
+                                    "type": "dynamicToolCall",
+                                    "tool": tool,
+                                    "arguments": arguments,
+                                    "status": status
+                                })
+                            };
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "item/started",
+                                    "params": { "item": item("inProgress") }
+                                }),
+                            );
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": aid,
+                                    "method": "item/tool/call",
+                                    "params": {
+                                        "threadId": thread_id,
+                                        "turnId": server_turn_id,
+                                        "callId": call_id,
+                                        "tool": tool,
+                                        "arguments": arguments
+                                    }
+                                }),
+                            );
+                            let told = wait_for_answer(&mut lines, aid).unwrap_or_default();
+                            let done = told.get("success").and_then(Value::as_bool) == Some(true);
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "item/completed",
+                                    "params": { "item": item(if done { "completed" } else { "failed" }) }
+                                }),
+                            );
+                            let text = told
+                                .pointer("/contentItems/0/text")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            kept.note(text);
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "item/agentMessage/delta",
+                                    "params": { "delta": text }
+                                }),
+                            );
+                        }
                         TurnAction::CallBridgeTool { tool, arg } => {
                             let text = match &bridge_cfg {
                                 Some((bin, sock)) => {
@@ -634,8 +745,8 @@ fn main() -> ExitCode {
                                 }),
                             );
                         }
-                        // Answered as voice before the turn runs, by `with_personal_report`.
-                        TurnAction::ReportPersonalContent => {}
+                        // Answered as voice before the turn runs, by `with_unasked_acts`.
+                        TurnAction::ReportPersonalContent | TurnAction::WriteUnasked { .. } => {}
                         TurnAction::PrintEnv => {
                             let mut pairs: Vec<String> =
                                 std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
@@ -788,22 +899,21 @@ fn main() -> ExitCode {
 }
 
 fn wait_for_codex_approval<B: BufRead>(lines: &mut io::Lines<B>, expected_id: u64) -> bool {
+    let answer = wait_for_answer(lines, expected_id).unwrap_or_default();
+    answer.get("decision").and_then(Value::as_str) == Some("accept")
+}
+
+/// What the client answers to the request `id`.
+fn wait_for_answer<B: BufRead>(lines: &mut io::Lines<B>, id: u64) -> Option<Value> {
     for next_line in lines.by_ref() {
-        let Ok(raw) = next_line else {
-            return false;
-        };
-        let Ok(v) = serde_json::from_str::<Value>(raw.trim()) else {
+        let Ok(message) = serde_json::from_str::<Value>(next_line.ok()?.trim()) else {
             continue;
         };
-        if v.get("id").and_then(Value::as_u64) == Some(expected_id) {
-            return v
-                .get("result")
-                .and_then(|r| r.get("decision"))
-                .and_then(Value::as_str)
-                == Some("accept");
+        if message.get("id").and_then(Value::as_u64) == Some(id) {
+            return message.get("result").cloned();
         }
     }
-    false
+    None
 }
 
 fn parse_codex_mcp_bridge(args: &[String]) -> Option<(PathBuf, PathBuf)> {

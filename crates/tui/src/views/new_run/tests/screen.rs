@@ -4,16 +4,18 @@
 use yunta_domain::event::DecisionKind;
 use yunta_domain::id::{DecisionId, NodePath, SessionId};
 use yunta_domain::launch::SandboxBackend;
-use yunta_domain::outline::{RouteStop, RouteStopMark};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::Role;
+use yunta_protocol::thread::{Addressee, AddresseeKind};
 use yunta_protocol::views::{
     DaemonStatusView, DecisionSummaryView, PreflightIssue, PreflightIssueKind, ProjectInitView,
     RemediationAction, RunTargetView, SessionView, WorkflowInputView,
 };
+use yunta_render::run_window::Press;
 
 use super::*;
-use crate::state::RunDetailTab;
+use crate::run_calls::RunCall;
+use crate::state::run::laid::Stop;
 
 const TEXT: &str = "Round refunds to the cent";
 
@@ -103,13 +105,69 @@ impl Driver<'_> {
         start.expect("a start was sent")
     }
 
-    /// Opens the correction of `stopped` from its own map.
-    fn corrects(&mut self, stopped: &RunView) {
+    /// Opens the window of `run`, which the daemon says can take the words of `takes`.
+    fn opens_the_window(&mut self, run: &RunView, takes: Vec<Addressee>) {
         self.go_to_runs().expect("Esc goes back to the runs");
-        self.app.runs = vec![stopped.clone()];
-        self.app.active_run = Some(stopped.clone());
-        self.app.screen = ScreenId::RunMap;
-        self.press(KeyCode::Char('C'));
+        self.app.runs = vec![run.clone()];
+        self.press(KeyCode::Enter);
+        assert_eq!(self.app.screen, ScreenId::Run);
+        self.reads_the_run(run, takes);
+    }
+
+    fn presses(&mut self, button: &Press) {
+        for _ in 0..MOST_KEYS {
+            let on = self.app.run_screens.shown().and_then(|run| run.on.clone());
+            if on == Some(Stop::Button(button.clone())) {
+                return self.press(KeyCode::Enter);
+            }
+            self.press(KeyCode::Tab);
+            self.paint();
+        }
+        panic!(
+            "the window has no {button:?}:\n{}",
+            self.paint().rows.join("\n")
+        );
+    }
+
+    /// Starts over from the window of `stopped` with `words`, which the daemon refuses: what the
+    /// start lacks is set up in New run.
+    fn prepares_correction(&mut self, stopped: &RunView, words: &str) {
+        self.opens_the_window(stopped, vec![next_run()]);
+        self.press(KeyCode::Char('m'));
+        self.write(words);
+        self.presses(&Press::StartOver);
+        self.paint();
+        // What is about to be confirmed is on screen for a moment before Enter takes it.
+        let arms = self
+            .app
+            .next_tick()
+            .expect("the window waits for the clock");
+        self.app.now = self
+            .app
+            .now
+            .saturating_add_millis(i64::try_from(arms.as_millis()).unwrap_or(1));
+        let effects = self.app.tick();
+        self.send(effects);
+        self.paint();
+        let outcome = self.app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        let start = outcome.effects.into_iter().find_map(|effect| match effect {
+            Effect::Run {
+                call: RunCall::Window(call),
+                ..
+            } => matches!(*call, Call::Start(_)).then_some(*call),
+            _ => None,
+        });
+        let start = start.expect("the window starts another run");
+        let refused = ProtocolError::new(ErrorCode::Invalid, None, "Say which runner reviews.");
+        self.tell_window(stopped, start, Err(refused));
+        self.press(KeyCode::Esc);
+        self.paint();
+        self.goes_on_correcting();
+    }
+
+    /// Goes back to New run from the window, whose text waits there.
+    fn goes_on_correcting(&mut self) {
+        self.presses(&Press::SetUpFollowUp);
         assert_eq!(self.app.screen, ScreenId::NewRun);
     }
 
@@ -159,6 +217,16 @@ impl Driver<'_> {
             trust: Default::default(),
             notices: Vec::new(),
         }));
+    }
+}
+
+fn next_run() -> Addressee {
+    Addressee {
+        to: AddresseeKind::NextRun { includes: None },
+        label: "Start over".into(),
+        prompt: "What should change?".into(),
+        note: None,
+        external: false,
     }
 }
 
@@ -234,8 +302,9 @@ fn picking_another_project_puts_a_person_in_its_text() {
     driver.does(Step::NothingSent {});
 }
 
+/// What a person writes before the agent is there goes to it, and to nobody after it.
 #[test]
-fn a_started_run_opens_its_conversation_ready_to_write_to_its_agent() {
+fn a_started_run_opens_its_window_ready_to_write_to_its_agent() {
     let (script, theme) = (load(), TuiTheme::plain_unicode());
     let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
     driver.writes(TEXT);
@@ -243,70 +312,63 @@ fn a_started_run_opens_its_conversation_ready_to_write_to_its_agent() {
     driver.press(KeyCode::Enter);
     assert!(driver.paint().keys.contains("STARTING"));
     let mut run = driver.run_starts(|_| {});
-    assert_eq!(driver.app.screen, ScreenId::RunMap);
-    assert_eq!(driver.app.run_detail_tab, RunDetailTab::Voice);
-    let seen = driver.paint();
-    assert_eq!(seen.rows.first().map(|row| row.trim()), Some(TEXT));
-    assert!(seen.cursor.is_some(), "the message box takes the keys");
-    for words in [
-        "Waiting for the first update from this agent.",
-        "To plan · reviewer",
-        "Message reviewer…",
-        // Where the run is stands out, so the gate that asks reads like every other stop ahead.
-        "tests ── ship ── pr",
-    ] {
-        assert!(driver.shows(words), "{words}");
-    }
+    assert_eq!(driver.app.screen, ScreenId::Run);
+    assert!(
+        driver.shows(TEXT),
+        "the window is there before its thread is"
+    );
 
-    // What is written before the agent is there goes to it, and to nobody after it.
+    let step = NodePath::parse("plan").expect("the step has a path");
+    let to = |to, label: &str| Addressee {
+        to,
+        label: label.into(),
+        prompt: "Message reviewer…".into(),
+        note: None,
+        external: false,
+    };
+    let waits = to(
+        AddresseeKind::NextAgent { node: step },
+        "To plan · reviewer",
+    );
+    driver.reads_the_run(&run, vec![waits]);
+    assert!(driver.paint().cursor.is_some(), "the text takes the keys");
+    assert!(driver.shows("Message reviewer…"));
     for letter in "Keep the API".chars() {
         driver.press(KeyCode::Char(letter));
     }
-    assert!(driver
-        .app
-        .handle_key(KeyEvent::plain(KeyCode::Enter), false)
-        .effects
-        .is_empty());
+    let enter = KeyEvent::plain(KeyCode::Enter);
+    let sent = driver.app.handle_key(enter, false).effects;
+    assert_eq!(sent, [], "nobody is there to take it");
+
     run.revision += 1;
     run.sessions = vec![agent_at("plan", 1)];
-    driver.tell(News::RunUpdated(run.clone()));
-    let sent = driver
-        .app
-        .handle_key(KeyEvent::plain(KeyCode::Enter), false);
-    let to = &run.sessions.first().expect("the run has an agent").id;
-    assert!(
-        matches!(
-            sent.effects.as_slice(),
-            [Effect::SteerSession { session_id, text, .. }]
-                if session_id == to && text == "Keep the API"
-        ),
-        "{:?}",
-        sent.effects
+    let session = run
+        .sessions
+        .first()
+        .expect("the run has an agent")
+        .id
+        .clone();
+    let works = to(
+        AddresseeKind::Session {
+            session: session.clone(),
+        },
+        "To plan · reviewer",
     );
-}
-
-#[test]
-fn an_empty_message_box_turns_to_the_next_agent_and_a_written_one_stays_with_its_own() {
-    let (script, theme) = (load(), TuiTheme::plain_unicode());
-    let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
-    driver.writes(TEXT);
-    driver.press(KeyCode::Enter);
-    let mut run = driver.run_starts(|run| run.sessions = vec![agent_at("plan", 1)]);
-    assert!(driver.shows("To plan · builder"));
-    let mut next = |driver: &mut Driver<'_>, visit: u32, step: &str| {
-        run.revision += 1;
-        run.sessions
-            .iter_mut()
-            .for_each(|agent| agent.active = false);
-        run.sessions.push(agent_at(step, visit));
-        driver.tell(News::RunUpdated(run.clone()));
-    };
-    next(&mut driver, 2, "implement");
-    assert!(driver.shows("To implement · builder · GPT 6.2 Sol · visit 2"));
-    driver.press(KeyCode::Char('x'));
-    next(&mut driver, 3, "review");
-    assert!(driver.shows("Visit ended · draft kept"));
-    assert!(!driver.shows("To review"));
+    driver.reads_the_run(&run, vec![works]);
+    let sent = driver.app.handle_key(enter, false).effects;
+    let steer = sent.iter().find_map(|effect| match effect {
+        Effect::Run {
+            call: RunCall::Window(call),
+            ..
+        } => match &**call {
+            Call::Steer(_, params) => Some(params),
+            _ => None,
+        },
+        _ => None,
+    });
+    let steer = steer.unwrap_or_else(|| panic!("{sent:?}"));
+    assert_eq!(steer.session_id, Some(session));
+    assert_eq!(steer.message.as_deref(), Some("Keep the API"));
 }
 
 /// A person who went elsewhere while the run started has no page of it to read, so what its start
@@ -375,10 +437,10 @@ fn a_start_in_flight_holds_on_every_way_back_until_it_fails() {
     assert_eq!(driver.start_sent().run.request.as_deref(), Some(TEXT));
 }
 
-/// A run whose first agent works only once a person decides, or that has none, opens on that
-/// decision.
+/// A run whose first agent works only once a person decides, or that has none, has its question in
+/// the box the window opens on.
 #[test]
-fn a_run_that_asks_before_any_agent_works_opens_the_decision_it_waits_for() {
+fn a_run_that_asks_before_any_agent_works_opens_on_what_it_asks() {
     let (script, theme) = (load(), TuiTheme::plain_unicode());
     for workflow in ["check", "acme/build"] {
         let mut driver = on_screen(&script, &theme, WIDE, workflow);
@@ -387,47 +449,32 @@ fn a_run_that_asks_before_any_agent_works_opens_the_decision_it_waits_for() {
             driver.writes(TEXT);
             driver.key(control('s'));
         }
+        let decision = DecisionId::from_parts(1_800_000_000_000, 9);
         let run = driver.run_starts(|run| {
-            let asks = |stop: &RouteStop| stop.mark != RouteStopMark::Asks;
-            run.route.stops.sort_by_key(asks);
+            run.status = RunStatus::Waiting;
+            run.decisions = vec![DecisionSummaryView {
+                can_resolve: None,
+                id: decision.clone(),
+                kind: DecisionKind::Gate,
+                node: NodePath::parse("review").expect("the gate has a path"),
+                open: true,
+                about_the_checks: false,
+                note_count: 0,
+                resolved_option: None,
+                expires_at: None,
+            }];
         });
-        opens_its_decision_once(&mut driver, run);
+        let asks = Addressee {
+            to: AddresseeKind::Decision { decision },
+            label: "Answer review".into(),
+            prompt: "What should change?".into(),
+            note: None,
+            external: false,
+        };
+        driver.reads_the_run(&run, vec![asks]);
+        assert!(driver.shows("What should change?"), "{workflow}");
+        assert!(driver.shows("review"), "{workflow}");
     }
-}
-
-fn opens_its_decision_once(driver: &mut Driver<'_>, mut run: RunView) {
-    assert_eq!(driver.app.screen, ScreenId::RunMap);
-    assert!(
-        driver.paint().cursor.is_none(),
-        "nobody reads a message yet"
-    );
-    let decision = DecisionId::from_parts(1_800_000_000_000, 9);
-    run.revision += 1;
-    run.status = RunStatus::Waiting;
-    run.decisions = vec![DecisionSummaryView {
-        can_resolve: None,
-        id: decision.clone(),
-        kind: DecisionKind::Gate,
-        node: NodePath::parse("review").expect("the gate has a path"),
-        open: true,
-        note_count: 0,
-        resolved_option: None,
-        expires_at: None,
-    }];
-    let effects = driver.app.apply_news(News::RunUpdated(run.clone()));
-    let opened = effects.iter().any(|effect| {
-        matches!(effect, Effect::GetDecision { decision_id, .. } if *decision_id == decision)
-    });
-    assert!(opened, "{effects:?}");
-
-    // Once: a person who went back to the map stays there.
-    driver.press(KeyCode::Esc);
-    run.revision += 1;
-    let effects = driver.app.apply_news(News::RunUpdated(run));
-    let again = effects
-        .iter()
-        .any(|effect| matches!(effect, Effect::GetDecision { .. }));
-    assert!(!again, "{effects:?}");
 }
 
 /// A start waits for no check, so the run says who its first agent is before a check does.
@@ -438,9 +485,11 @@ fn a_run_started_before_its_check_answers_opens_the_same() {
     driver.writes(TEXT);
     assert!(driver.app.new_runs.current().run.report().is_none());
     driver.press(KeyCode::Enter);
-    driver.run_starts(|_| {});
-    assert!(driver.shows("To tidy · reviewer"));
-    assert!(driver.shows("Message reviewer…"));
+    let run = driver.run_starts(|_| {});
+    assert_eq!(driver.app.screen, ScreenId::Run);
+    assert!(driver.shows(TEXT));
+    driver.press(KeyCode::Esc);
+    assert!(driver.app.runs.iter().any(|listed| listed.id == run.id));
 }
 
 // A correction.
@@ -475,8 +524,8 @@ fn a_correction_is_its_own_draft_and_every_try_of_it_is_one_run() {
         changed_paths: Vec::new(),
         rejected_paths: Vec::new(),
     });
-    driver.corrects(&stopped);
-    assert_eq!(driver.text(), TEXT);
+    driver.prepares_correction(&stopped, "Round them up");
+    assert_eq!(driver.text(), "Round them up");
     driver.writes("Round them down");
 
     // Its workflow is the stopped run's.
@@ -490,16 +539,17 @@ fn a_correction_is_its_own_draft_and_every_try_of_it_is_one_run() {
 
     // Going back is to the run it corrects, and another draft holds nothing of it.
     driver.press(KeyCode::Esc);
-    assert_eq!(driver.app.screen, ScreenId::RunMap);
+    assert_eq!(driver.app.screen, ScreenId::Run);
     driver.press(KeyCode::Esc);
     driver.press(KeyCode::Char('s'));
     assert_eq!(driver.text(), "The project's own draft");
 
-    driver.corrects(&stopped);
+    driver.opens_the_window(&stopped, vec![next_run()]);
+    driver.goes_on_correcting();
     assert_eq!(driver.text(), "Round them down");
     driver.starts_correcting();
     let first = driver.start_sent();
-    assert_eq!(first.corrects.as_ref(), Some(&stopped.id));
+    assert_eq!(first.follows.as_ref(), Some(&stopped.id));
     assert_eq!(first.run.project.as_deref(), Some("api"));
     assert_eq!(first.run.workspace.as_deref(), Some("billing"));
     assert_eq!(first.run.work_item, None, "the engine links it");
@@ -519,8 +569,10 @@ fn a_correction_is_its_own_draft_and_every_try_of_it_is_one_run() {
     assert_eq!(driver.start_sent().run.idempotency_key.as_ref(), Some(&key));
     driver.run_starts(|_| {});
 
-    driver.corrects(&stopped);
-    assert_eq!(driver.text(), TEXT, "a correction that started is over");
+    driver.opens_the_window(&stopped, vec![next_run()]);
+    driver.goes_on_correcting();
+    let over = "a correction that started is over";
+    assert_eq!(driver.text(), "Round them up", "{over}");
     driver.starts_correcting();
     assert_ne!(driver.start_sent().run.idempotency_key, Some(key));
 }
@@ -540,7 +592,7 @@ fn a_correction_that_does_not_start_says_why_where_the_person_is() {
     stopped.status = RunStatus::Stopped;
     let failure = |fix: &str| ProtocolError::new(ErrorCode::Unavailable, None, fix);
 
-    driver.corrects(&stopped);
+    driver.prepares_correction(&stopped, TEXT);
     driver.starts_correcting();
     assert!(driver.sent_no_start(), "its commit is the one that failed");
     let repeat = Focused::WayOut("Repeat on the same commit".into());
@@ -554,10 +606,10 @@ fn a_correction_that_does_not_start_says_why_where_the_person_is() {
         question,
         error: failure("Start the daemon again."),
     });
-    assert_eq!(driver.app.screen, ScreenId::RunMap);
+    assert_eq!(driver.app.screen, ScreenId::Run);
     assert!(driver.shows("Start the daemon again."));
 
-    driver.press(KeyCode::Char('C'));
+    driver.goes_on_correcting();
     let ways_out = driver.paint().ways_out;
     assert_eq!(ways_out.first().map(String::as_str), Some("Try again"));
     driver.starts_correcting();

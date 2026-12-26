@@ -336,6 +336,32 @@ impl HermeticGit {
         }
     }
 
+    /// Whether `repo` holds `commit`, which `rev-parse` alone does not say: a full SHA passes it
+    /// whether or not the object exists.
+    pub fn commit_exists(&self, repo: &Path, commit: &str) -> Result<bool, WorkspaceError> {
+        match self.rev_parse(repo, &format!("{commit}^{{commit}}")) {
+            Ok(_) => Ok(true),
+            Err(WorkspaceError::UnknownRevision(_)) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Both commits have to exist.
+    pub fn is_ancestor(
+        &self,
+        repo: &Path,
+        commit: &str,
+        descendant: &str,
+    ) -> Result<bool, WorkspaceError> {
+        validate_git_rev_arg(commit)?;
+        validate_git_rev_arg(descendant)?;
+        match self.run(repo, &["merge-base", "--is-ancestor", commit, descendant]) {
+            Ok(_) => Ok(true),
+            Err(WorkspaceError::GitFailed { code: Some(1), .. }) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Returns the current branch name, or `None` when HEAD is detached.
     pub fn current_branch(&self, repo: &Path) -> Result<Option<String>, WorkspaceError> {
         let out = self.run(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
@@ -463,7 +489,18 @@ impl HermeticGit {
     /// Lists strictly non-ignored untracked repository-relative file paths using NUL delimiters
     /// (`git ls-files --others --exclude-standard -z`).
     pub fn untracked_non_ignored(&self, repo: &Path) -> Result<Vec<String>, WorkspaceError> {
-        let out = self.run(repo, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+        self.listed(repo, &["--others"])
+    }
+
+    /// Lists every file of `tree` that git does not ignore, tracked or not. One that is tracked
+    /// stays in the list after somebody deletes it.
+    pub fn files(&self, tree: &Path) -> Result<Vec<String>, WorkspaceError> {
+        self.listed(tree, &["--cached", "--others"])
+    }
+
+    fn listed(&self, repo: &Path, which: &[&str]) -> Result<Vec<String>, WorkspaceError> {
+        let args = [&["ls-files"], which, &["--exclude-standard", "-z"]].concat();
+        let out = self.run(repo, &args)?;
         let mut paths: Vec<String> = out
             .stdout
             .split('\0')
@@ -1020,6 +1057,22 @@ impl HermeticGit {
         Ok(())
     }
 
+    /// Fetches `branch` of `remote` into its remote-tracking branch, whose name it returns. The
+    /// branches a person works on stay where they are.
+    pub fn fetch_branch_with_auth(
+        &self,
+        repo: &Path,
+        remote: &str,
+        branch: &str,
+        auth: &RemoteGitAuth,
+    ) -> Result<String, WorkspaceError> {
+        validate_branch_name(branch)?;
+        let tracking = tracking_branch(remote, branch);
+        let refspec = format!("+refs/heads/{branch}:{tracking}");
+        self.fetch_with_auth(repo, remote, &refspec, auth)?;
+        Ok(tracking)
+    }
+
     /// Resolves the remote's default branch from `refs/remotes/<remote>/HEAD` when available.
     #[must_use]
     pub fn default_remote_branch(&self, repo: &Path, remote: &str) -> Option<String> {
@@ -1454,6 +1507,12 @@ fn write_ephemeral_token_file(
     tmp.write_all(b"\n")?;
     tmp.flush()?;
     Ok(tmp.into_temp_path())
+}
+
+/// Where a repository keeps `branch` as it last read it from `remote`.
+#[must_use]
+pub fn tracking_branch(remote: &str, branch: &str) -> String {
+    format!("refs/remotes/{remote}/{branch}")
 }
 
 /// Validates a short local git branch name via [`yunta_domain::naming::is_valid_git_branch_ref`].

@@ -604,8 +604,9 @@ async fn studio_reads_and_saves_the_selected_project_for_multi_project_members()
 }
 
 /// A correction starts fresh work at the original destination. Retrying a key cannot
-/// swap or drop its source, even after restart.
-/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/work.rs`, `crates/server/src/dispatch/initiative_ops.rs`, `crates/engine/src/engine.rs`.
+/// swap or drop its source, even after restart, and the end of the source's ID names it as well
+/// as the whole.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/work.rs`, `crates/server/src/dispatch/initiative_ops.rs`, `crates/engine/src/engine.rs`, `crates/engine/src/follow.rs`.
 #[tokio::test]
 async fn workspace_correction_preserves_route_and_request_identity() {
     let (tmp, d, _) = fixture().await;
@@ -616,7 +617,7 @@ async fn workspace_correction_preserves_route_and_request_identity() {
     ).await;
     assert_eq!(original["status"], "waiting");
     let correction = json!({
-        "project":"shop", "workspace":"checkout", "workflow":"review", "corrects":original["id"],
+        "project":"shop", "workspace":"checkout", "workflow":"review", "follows":original["id"],
         "request":"Recheck the totals", "idempotency_key":"correct-totals"
     });
     assert_eq!(
@@ -625,9 +626,14 @@ async fn workspace_correction_preserves_route_and_request_identity() {
     );
     let stopped = rpc_ok(&d, &alice, "run.stop", json!({"run_id":original["id"]})).await;
     assert_eq!(stopped["status"], "stopped");
+    let source = original["id"].as_str().unwrap();
+    let mut by_short_id = correction.clone();
+    by_short_id["follows"] = json!(source[source.len() - 6..]);
+    let report = rpc_ok(&d, &alice, "run.preflight", by_short_id.clone()).await;
+    assert_eq!(report["follows"], json!({"run":source}));
     let corrected = rpc_ok(&d, &alice, "run.start", correction.clone()).await;
     assert_ne!(corrected["id"], original["id"]);
-    assert_eq!(corrected["corrects"], original["id"]);
+    assert_eq!(corrected["follows"], json!({"run":original["id"]}));
     assert_eq!(corrected["project"], "shop");
     assert_eq!(corrected["target"]["workspace"], "checkout");
     assert_ne!(
@@ -636,19 +642,16 @@ async fn workspace_correction_preserves_route_and_request_identity() {
     );
     drop(d);
     let d = open(&tmp);
-    let replay = rpc_ok(&d, &alice, "run.start", correction.clone()).await;
+    let replay = rpc_ok(&d, &alice, "run.start", by_short_id).await;
     assert_eq!(replay["id"], corrected["id"]);
-    assert_eq!(replay["corrects"], original["id"]);
+    assert_eq!(replay["follows"]["run"], original["id"]);
     let detail = rpc_ok(&d, &alice, "work.list", json!({"target":corrected["id"]})).await;
     let history = detail["items"][0]["history"].as_array().unwrap();
-    assert!(
-        history
-            .iter()
-            .any(|event| event["kind"] == "run_correction_linked"
-                && event["run_id"] == original["id"])
-    );
+    assert!(history
+        .iter()
+        .any(|event| event["kind"] == "run_follows" && event["run_id"] == original["id"]));
     let mut unlinked = correction.clone();
-    unlinked.as_object_mut().unwrap().remove("corrects");
+    unlinked.as_object_mut().unwrap().remove("follows");
     assert_eq!(
         rpc(&d, &alice, "run.start", unlinked).await,
         Err(ErrorCode::Conflict)
@@ -701,7 +704,7 @@ async fn workspace_correction_preserves_route_and_request_identity() {
         .await
         .error
         .unwrap();
-    assert_eq!(refusal.data.rule.as_deref(), Some("correction_source"));
+    assert_eq!(refusal.data.rule.as_deref(), Some("followed_run"));
     let items = rpc_ok(&d, &alice, "work.list", json!({})).await;
     assert_eq!(items["items"].as_array().unwrap().len(), 2);
     let original = rpc_ok(&d, &alice, "run.get", json!({"run_id":original["id"]})).await;
@@ -720,6 +723,11 @@ async fn workspace_decision_permissions_follow_live_project_grants() {
     })).await;
     let action =
         json!({"run_id":run["id"],"decision_id":run["decisions"][0]["id"],"option":"approve"});
+    let stranger = user("mallory", Role::Approver);
+    for method in ["run.get", "run.thread"] {
+        let refused = rpc(&d, &stranger, method, json!({"run_id":run["id"]})).await;
+        assert_eq!(refused, Err(ErrorCode::Forbidden), "{method}");
+    }
     for allowed in [false, true] {
         if allowed {
             workspace["members"][0]["access"] = json!("approve");
@@ -731,12 +739,81 @@ async fn workspace_decision_permissions_follow_live_project_grants() {
         assert_eq!(get["decisions"][0]["can_resolve"], allowed);
         assert_eq!(runs["items"][0]["decisions"][0]["can_resolve"], allowed);
         assert_eq!(decisions["items"][0]["can_resolve"], allowed);
+        let thread = rpc_ok(&d, &alice, "run.thread", json!({"run_id":run["id"]})).await;
+        let takes = thread["addressees"].as_array().unwrap();
+        let answers = takes.iter().any(|takes| takes["to"]["kind"] == "decision");
+        assert_eq!(answers, allowed, "{takes:?}");
         let result = rpc(&d, &alice, "decision.resolve", action.clone()).await;
         if allowed {
             assert!(result.is_ok());
         } else {
             assert_eq!(result, Err(ErrorCode::Forbidden));
         }
+    }
+}
+
+/// Whoever reads a decision is told which of its notes are theirs, by whatever name the log holds
+/// them, in the round that waits and in the one before.
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/projection.rs`.
+#[tokio::test]
+async fn a_decision_tells_each_reader_which_notes_are_theirs() {
+    let (tmp, d) = registered_repos().await;
+    let shop = tmp.path().join("shop");
+    std::fs::write(
+        shop.join(".yunta/workflows/rounds.yaml"),
+        r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  build: {kind: command, script: "true"}
+  approve:
+    kind: gate
+    after: [build]
+    ask: always
+    options: [{id: approve, label: Approve}, {id: again, label: Again, to: build}]
+"#,
+    )
+    .unwrap();
+    git_at("2040-01-01T00:00:00Z", &shop, &["add", "."]);
+    git_at("2040-01-01T00:00:00Z", &shop, &["commit", "-m", "rounds"]);
+    let start = json!({"project": "shop", "workflow": "rounds"});
+    let run = admin(&d, "run.start", start).await;
+    let open = &run["decisions"][0]["id"];
+    let note = |part: &str| json!({"run_id": run["id"], "decision_id": open, "part": {"kind": part}, "text": part});
+    let theirs = |notes: &Value| -> Vec<String> {
+        let notes = notes.as_array().unwrap().iter();
+        let theirs = notes.filter(|note| note["mine"] == true);
+        theirs
+            .map(|note| note["text"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let (ana, ben) = (user("ana", Role::Approver), user("ben", Role::Approver));
+    // The person of this machine writes under the name the daemon has for them.
+    let here = AuthContext::local_admin("whoever".to_owned());
+    let of_ana = rpc_ok(&d, &ana, "decision.note", note("plan")).await;
+    assert_eq!(theirs(&of_ana["notes"]), ["plan"]);
+    let two = json!({"batch": [note("risks"), note("findings")]});
+    let of_ben = rpc_ok(&d, &ben, "decision.note", two).await;
+    assert_eq!(theirs(&of_ben["notes"]), ["risks", "findings"]);
+    rpc_ok(&d, &here, "decision.note", note("choices")).await;
+
+    let again = json!({"run_id": run["id"], "decision_id": open, "option": "again"});
+    let second = rpc_ok(&d, &ana, "decision.resolve", again).await;
+    let second = second["run"]["decisions"].as_array().unwrap();
+    let second = &second.iter().find(|round| round["open"] == true).unwrap()["id"];
+    for (reader, wrote) in [
+        (&ana, vec!["plan"]),
+        (&ben, vec!["risks", "findings"]),
+        (&here, vec!["choices"]),
+        (&user("vera", Role::Viewer), vec![]),
+    ] {
+        let read = |decision: &Value| {
+            let which = json!({"run_id": run["id"], "decision_id": decision});
+            rpc_ok(&d, reader, "decision.get", which)
+        };
+        let (first, second) = (read(open).await, read(second).await);
+        assert_eq!(theirs(&first["notes"]), wrote);
+        assert_eq!(theirs(&second["previous_round"]["notes"]), wrote);
     }
 }
 

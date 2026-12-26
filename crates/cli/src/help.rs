@@ -78,8 +78,8 @@ pub(crate) const GROUPS: [(&str, &[&str]); 6] = [
     (
         "Runs and decisions",
         &[
-            "run", "list", "status", "decide", "say", "stop", "resume", "grant", "close", "delete",
-            "prune", "sync", "open", "tui",
+            "run", "list", "status", "read", "changes", "ask", "decide", "say", "stop", "resume",
+            "grant", "close", "delete", "prune", "sync", "open", "tui",
         ],
     ),
     (

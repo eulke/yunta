@@ -10,7 +10,7 @@ pub mod gateway;
 pub mod judge;
 pub mod prompt;
 pub mod session;
-mod session_policy;
+pub(crate) mod session_policy;
 pub mod tasks;
 mod tool_calls;
 pub(crate) mod witness;
@@ -942,6 +942,24 @@ pub(super) fn state_at(
     }
 }
 
+/// The workflow `path` belongs to, as the log recorded it up to the end of `history`.
+pub(crate) fn recorded_plan(
+    blobs: &impl yunta_store::traits::BlobStore,
+    workflow: &yunta_domain::workflow::Workflow,
+    path: &yunta_domain::id::NodePath,
+    state: &yunta_domain::fold::RunState,
+    history: &[Event],
+) -> Result<yunta_domain::check::CheckedWorkflow, String> {
+    let mut ctx = yunta_domain::check::CheckContext {
+        call_path_prefix: path.parent(),
+        call_depth: u32::try_from(path.depth().saturating_sub(1)).unwrap_or(u32::MAX),
+        ..Default::default()
+    };
+    crate::engine::Engine::restore_call_definitions(blobs, history, &mut ctx)?;
+    yunta_domain::check::recorded_plan(workflow, &state.config, &ctx)
+        .map_err(|_| format!("Cannot reconstruct the workflow of {path}"))
+}
+
 /// Resolve the same reads for presentation and delivery against the facts
 /// available when the decision opens, even after the candidate changes.
 pub(crate) fn gate_outputs(
@@ -968,18 +986,15 @@ pub(crate) fn gate_outputs(
     });
     let env = if conditional {
         let state = state_at(history, path.parent().as_ref())?;
-        Some(if let Some(plan) = checked {
-            yunta_domain::scheduler::value_env_from_state(&state, plan)
-        } else {
-            let mut ctx = yunta_domain::check::CheckContext {
-                call_path_prefix: path.parent(),
-                call_depth: u32::try_from(path.depth().saturating_sub(1)).unwrap_or(u32::MAX),
-                ..Default::default()
-            };
-            crate::engine::Engine::restore_call_definitions(blobs, history, &mut ctx)?;
-            yunta_domain::check::recorded_values(workflow, &state, &ctx)
-                .map_err(|_| format!("Cannot reconstruct gate inputs for {path}"))?
-        })
+        let recorded;
+        let plan = match checked {
+            Some(plan) => plan,
+            None => {
+                recorded = recorded_plan(blobs, workflow, path, &state, history)?;
+                &recorded
+            }
+        };
+        Some(yunta_domain::scheduler::value_env_from_state(&state, plan))
     } else {
         None
     };
@@ -1244,7 +1259,7 @@ pub(crate) struct LiveSessionHandle {
 /// protocol/UI parity without invoking external CLIs may install a custom double.
 pub type ProviderFactory = Arc<dyn Fn(ProviderKind) -> Box<dyn ProviderRuntime> + Send + Sync>;
 
-/// Callback receiving ephemeral live voice and tool-activity frames from running sessions.
+/// Callback receiving each voice and tool-activity frame of a running session as it happens.
 pub type VoiceSink = Arc<dyn Fn(VoiceMessage) + Send + Sync>;
 
 /// Callback notified whenever a durable run event is appended to the event log.

@@ -12,7 +12,9 @@ use yunta_domain::document::{
     FindingSeverity, PackManifest, Part, Passage, QuestionsDocument, Receipt, TasksDocument,
     TokenTotals,
 };
-use yunta_domain::event::{DecisionKind, FailureKind, RunOutcome, RunStatus, StopReason};
+use yunta_domain::event::{
+    DecisionKind, FailureKind, RunFollows, RunOutcome, RunStatus, StopReason,
+};
 use yunta_domain::id::{
     DecisionId, Digest, NodePath, OptionId, ProviderId, RunId, RunnerName, SessionId, Timestamp,
 };
@@ -25,7 +27,7 @@ use crate::methods::PreflightMode;
 
 pub use yunta_domain::event::{RunTarget as RunTargetView, Surface as RunViewSurface};
 pub use yunta_domain::outline::{
-    EarlyAnswer, EarlyDecision, RouteStop, RouteStopKind, RouteStopMark, RunOutline,
+    BaseStatus, EarlyAnswer, EarlyDecision, RouteStop, RouteStopKind, RouteStopMark, RunOutline,
 };
 
 /// Paged list response carrying an opaque continuation cursor.
@@ -74,9 +76,9 @@ pub struct RunView {
     /// Attempts in event order, including steps that recover on retry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failures: Vec<NodeFailureView>,
-    /// A stopped run explicitly selected when starting this correction.
+    /// The earlier run this one was started to follow, while it still exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub corrects: Option<RunId>,
+    pub follows: Option<RunFollows>,
     pub findings: Vec<FindingView>,
     pub sessions: Vec<SessionView>,
     pub usage: UsageView,
@@ -235,8 +237,6 @@ pub struct TaskView {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
-    #[serde(default)]
-    pub carried_notes: Vec<NoteView>,
 }
 
 /// Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).
@@ -249,6 +249,10 @@ pub struct DecisionSummaryView {
     pub kind: DecisionKind,
     pub node: NodePath,
     pub open: bool,
+    /// Whether the checks of a delivery failed and not the step at `node`, as
+    /// [`DecisionView::about_the_checks`] says it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub about_the_checks: bool,
     pub note_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_option: Option<OptionId>,
@@ -261,6 +265,9 @@ pub struct DecisionSummaryView {
 pub struct DecisionView {
     pub id: DecisionId,
     pub run: RunId,
+    /// The revision of the run this was read at. An answer that carries it as `expected_revision`
+    /// is recorded only while the run still stands there.
+    pub revision: u64,
     pub kind: DecisionKind,
     pub node: NodePath,
     pub open: bool,
@@ -293,6 +300,10 @@ pub struct DecisionView {
     /// Server-derived validated inputs for a published operation handoff, shown only to authorized owner approvers.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub operation_inputs: BTreeMap<String, String>,
+    /// Whether what failed is the checks of a delivery and not the step at `node`, which has not
+    /// started: a retry judges the same commit again. Never true of another kind.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub about_the_checks: bool,
     /// What stopped the launch of the node's last visit, each with its fix, written for the
     /// reader of this view. Empty unless the visit failed before its CLI started.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -391,6 +402,19 @@ pub struct GrantProposalView {
     /// The node whose cap rises. Absent for a grant to the whole run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<NodePath>,
+    /// What the `text` of a `decision.get` would do as the amount. Absent without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written: Option<WrittenAmount>,
+}
+
+/// What a text a person wrote would do as the amount of a grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WrittenAmount {
+    /// The name of the option with that amount: `Grant 7 more visits`.
+    Grants { label: String },
+    /// Why nothing can be granted with it: it is no amount, or more than the run may have.
+    Refused { reason: String },
 }
 
 impl From<&yunta_domain::grant::GrantProposal> for GrantProposalView {
@@ -399,6 +423,7 @@ impl From<&yunta_domain::grant::GrantProposal> for GrantProposalView {
             cap: proposal.cap,
             amount: proposal.cap.notation().write(proposal.amount),
             node: proposal.node.clone(),
+            written: None,
         }
     }
 }
@@ -460,7 +485,7 @@ pub struct BaseCriterionView {
     pub proves: String,
     pub command: String,
     pub is_guard: bool,
-    pub base_status: String,
+    pub base_status: BaseStatus,
     #[serde(default)]
     pub proof_files: Vec<String>,
 }
@@ -474,12 +499,18 @@ pub struct DecisionMenuEntry {
     pub not_offered_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_node: Option<NodePath>,
+    /// Which return to `to_node` taking it would be, from 1. Not the round of the plan that comes
+    /// back: the first return brings the second plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_round: Option<u32>,
+    /// The most returns its workflow allows. Absent when it sets no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rounds: Option<u32>,
+    /// The steps the run goes on with, when it does not send work back: the ones the answer lets
+    /// start. Empty when only the delivery is left, and when a call has to end to know them.
     #[serde(default)]
     pub next_nodes: Vec<NodePath>,
+    /// How many tasks the plan holds, when a step that builds it is next.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_task_count: Option<usize>,
     #[serde(default)]
@@ -487,14 +518,21 @@ pub struct DecisionMenuEntry {
     #[serde(default)]
     pub note_routing: Vec<NoteDestination>,
     pub recommended: bool,
-    /// The engine's words for an option whose words say more than its name: the amount and
-    /// scope a grant proposes, that a retry keeps the runner the run has. Absent for an option
-    /// every screen names by its id.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
+    /// What the option is called, in sentence case: as its workflow names it, or as the engine
+    /// does, with the amount and scope a grant proposes. The thread says the same once it is taken.
+    pub label: String,
     /// What a `grant` option proposes. Absent on every other option.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<GrantProposalView>,
+}
+
+impl DecisionMenuEntry {
+    /// How many more times it can send work back once it is taken. `None` when its workflow sets
+    /// no limit, and when it sends nothing back.
+    #[must_use]
+    pub fn returns_left(&self) -> Option<u32> {
+        Some(self.max_rounds?.saturating_sub(self.next_round?))
+    }
 }
 
 /// Where one person note goes if a given menu option is picked.
@@ -537,6 +575,9 @@ pub struct NoteAnswerView {
 pub struct NoteView {
     pub index: usize,
     pub author: String,
+    /// The reader wrote it, whichever of their names it is under.
+    #[serde(default)]
+    pub mine: bool,
     pub part: Part,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passage: Option<Passage>,
@@ -558,13 +599,14 @@ pub enum PartDiffState {
     Stands,
     Changed,
     Gone,
-    Settled,
 }
 
 /// Comparison between the current gate round and the round before it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RoundComparisonView {
     pub option_taken: OptionId,
+    /// The text of an answer that sent no work back. One that did is the first of `notes`, with
+    /// what the agent answered to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_text: Option<String>,
     pub notes: Vec<NoteView>,
@@ -577,6 +619,9 @@ pub struct FindingView {
     pub id: String,
     pub severity: FindingSeverity,
     pub summary: String,
+    /// What its reviewer says of it beyond the summary. Only the thread of the run has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
     pub settled: bool,
@@ -712,14 +757,23 @@ pub struct DeliveryView {
     pub command_ms: u64,
 }
 
-/// Pull request summary attached to a run.
+/// The pull request a run opened, as its log leaves it, and once the run ended as the forge last
+/// said, which can change with the revision the run had.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PullRequestView {
     pub number: u64,
     pub url: String,
     pub head_branch: String,
+    /// The branch it asks to merge into.
     pub base_branch: String,
+    /// `open`, `approved`, `changes_requested`, `merged` or `closed`.
     pub state: String,
+    /// The commit it left on `base_branch`, once the forge said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_commit: Option<String>,
+    /// The forge did not answer the last time it was asked, so `state` is what it said before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
 }
 
 /// Incremental change emitted on `run:<id>` subscriptions.
@@ -731,7 +785,7 @@ pub struct RunChange {
 }
 
 /// A self-contained update for one tool in a live turn. A late subscriber can
-/// receive the outcome after the start falls out of the ephemeral buffer.
+/// receive the outcome after the start falls out of the live buffer.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolCallView {
     /// First observed voice sequence in this session. Provider identifiers stay private.
@@ -750,12 +804,22 @@ pub struct ToolCallView {
     pub duration_ms: Option<u64>,
 }
 
-/// Ephemeral voice or tool-activity frame emitted on `run:<id>/voice`.
+/// Something an agent said, or a tool it used. `run:<id>/voice` carries it as it happens, one
+/// fragment per frame; `run.voice` returns it as kept, with the fragments of a stretch of prose
+/// joined and each tool call once, in its latest state. A client that has both applies the
+/// frames whose `seq` is above the last one kept.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VoiceMessage {
     pub run_id: RunId,
     pub session_id: SessionId,
+    /// Orders the frames of one session. On a kept message, the last frame it covers.
     pub seq: u64,
+    /// The first frame it covers, which names a kept message while it grows. A live frame covers
+    /// itself alone.
+    pub first_seq: u64,
+    /// When the engine heard it, by the engine's clock. On a kept stretch of prose, when its
+    /// first word was heard.
+    pub at: Timestamp,
     /// Session-local turn boundary for contiguous assistant text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<u32>,
@@ -818,21 +882,19 @@ impl VoiceCursor {
             && self.turn == other.turn
     }
 
+    /// The same stream and turn at another of its frames: a kept stretch of prose covers several.
+    #[must_use]
+    pub fn at_frame(&self, seq: u64) -> Self {
+        Self {
+            seq,
+            ..self.clone()
+        }
+    }
+
     /// A stale snapshot must not replace the most recent preview.
     #[must_use]
     pub fn sequence(&self) -> u64 {
         self.seq
-    }
-
-    /// A subscription snapshot can repeat a frame inside a displayed row.
-    #[must_use]
-    pub fn covers(&self, first_seq: u64, frame: &Self) -> bool {
-        self.same_stream(frame)
-            && if self.tool.is_some() {
-                self.seq == frame.seq
-            } else {
-                (first_seq..=self.seq).contains(&frame.seq)
-            }
     }
 
     /// Tools, missing frames, turn boundaries and another author interrupt consecutive prose.
@@ -860,7 +922,7 @@ pub enum SubscriptionEvent {
         topic: String,
         change: Box<RunChange>,
     },
-    /// Ephemeral agent voice or tool-activity frame on `run:<run_id>/voice`.
+    /// Something an agent said or did, on `run:<run_id>/voice`.
     RunVoice {
         topic: String,
         run_id: RunId,
@@ -1803,6 +1865,8 @@ pub struct PreflightReport {
     /// The commit the run would start from. `None` when the request's base names no commit, which
     /// an issue says.
     pub base_sha: Option<String>,
+    /// The earlier run the request follows, and whose change the run would start from.
+    pub follows: Option<RunFollows>,
     pub warnings: Vec<String>,
     pub issues: Vec<PreflightIssue>,
     pub project_initialized: bool,
@@ -1828,6 +1892,9 @@ struct PreflightReportJson {
     /// The commit the run would start from, absent when the request's base names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base_sha: Option<String>,
+    /// The earlier run the request follows, and whose change the run would start from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    follows: Option<RunFollows>,
     warnings: Vec<String>,
     issues: Vec<PreflightIssue>,
     #[serde(default)]
@@ -1846,6 +1913,7 @@ impl From<PreflightReport> for PreflightReportJson {
             target: report.target,
             workflow: report.workflow,
             base_sha: report.base_sha,
+            follows: report.follows,
             warnings: report.warnings,
             issues: report.issues,
             project_initialized: report.project_initialized,
@@ -1863,6 +1931,7 @@ impl From<PreflightReportJson> for PreflightReport {
             target: json.target,
             workflow: json.workflow,
             base_sha: json.base_sha,
+            follows: json.follows,
             warnings: json.warnings,
             issues: json.issues,
             project_initialized: json.project_initialized,
@@ -2006,6 +2075,8 @@ mod tests {
                 run_id: RunId::example(),
                 session_id: SessionId::example(),
                 seq: 1,
+                first_seq: 1,
+                at: Timestamp::example(),
                 tool_call: None,
                 turn: None,
                 kind: "voice".to_string(),
@@ -2052,6 +2123,7 @@ mod tests {
             target: None,
             workflow: "fix".into(),
             base_sha: Some("abc".into()),
+            follows: None,
             warnings: vec!["pinned starter model".into()],
             issues,
             project_initialized: true,

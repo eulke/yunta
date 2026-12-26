@@ -1621,22 +1621,22 @@ impl Dispatcher {
                         catalog_revision: None,
                     });
                 }
-                EventBody::RunCorrectionLinked { original }
-                    if run_view.corrects.as_ref() == Some(original)
-                        && self.run_belongs_to_project(original, &link.project) =>
+                EventBody::RunFollows { run: earlier, .. }
+                    if run_view.follows.is_some()
+                        && self.run_belongs_to_project(earlier, &link.project) =>
                 {
                     milestones.push(WorkHistoryEntry {
                         revision: record_revision,
                         status: WorkStatus::Running,
-                        kind: "run_correction_linked".to_string(),
+                        kind: "run_follows".to_string(),
                         at_ms,
                         actor: Some(ev.actor.id.clone()),
-                        summary: Some(format!("Corrects stopped run {}.", original.short_id())),
+                        summary: Some(format!("Follows run {}.", earlier.short_id())),
                         project: Some(link.project.clone()),
                         workflow: Some(link.workflow.clone()),
                         operation: None,
                         stage_id: link.stage_id.clone(),
-                        run_id: Some(original.clone()),
+                        run_id: Some(earlier.clone()),
                         initiative_id: None,
                         catalog_revision: None,
                     });

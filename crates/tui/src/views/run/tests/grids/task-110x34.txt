@@ -1,0 +1,34 @@
+ yunta / Runs / ECB43W                                                                              Connected
+      Cap webhook retry backoff at 30 seconds and cover the attempt 64 overflow
+      Running  Nothing for you until ship                                          r Record  a Side chat
+      ✓ plan ── ✓ spec ── ✓ approve-plan ── ● implement ── review ── tests ── ◆ ship ── pr
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+      Cap the delay at 30 seconds 1 of 4                                                       Esc Close
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+     ▸Its proof passes since commit 8b3e2f2.
+
+      What proves it
+      · Attempt 9 waits 30 seconds, not 512
+        grep -q 'min(MAX_RETRY_DELAY_MS)' src/retry.rs
+        Skipped before the work
+      · Attempts 0 to 4 keep the waits they have today
+        grep -q 'attempt.factor()' src/retry.rs
+        Nobody has judged it yet, and it has to keep passing
+
+      tests/caps_at_thirty_seconds.sh
+      1   #!/bin/sh
+      2   # caps_at_thirty_seconds
+      3   grep -q 'min(MAX_RETRY_DELAY_MS)' src/retry.rs || { echo 'attempt 9 waits 512 seconds, not 30'
+           >&2; exit 1; }
+
+      What it changes
+      src/retry.rs
+      Take the smaller of the doubled wait and one constant
+      1   const MAX_RETRY_DELAY_MS: u64 = 30_000;
+
+      Where it may write
+      · src/retry.rs
+      · tests/caps_at_thirty_seconds.sh
+
+      7 more below
+  n Quote in message  a Ask about this  ↑↓ Move  Esc Close  ? Keys

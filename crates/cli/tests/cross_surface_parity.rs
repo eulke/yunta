@@ -17,6 +17,9 @@
 )]
 
 #[cfg(unix)]
+mod at_a_terminal;
+
+#[cfg(unix)]
 mod unix_cross_surface_parity {
     use std::net::SocketAddr;
     use std::os::unix::fs::PermissionsExt;
@@ -24,7 +27,7 @@ mod unix_cross_surface_parity {
     use std::sync::Arc;
 
     use serde_json::{json, Value};
-    use surco_tty::{KeyCode, KeyEvent};
+    use surco_tty::KeyCode;
     use tempfile::TempDir;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpStream;
@@ -32,7 +35,7 @@ mod unix_cross_surface_parity {
     use yunta::SocketRpcTransport;
     use yunta_client::socket::{connect_local_daemon_with_handoff, LocalDaemonConnectOptions};
     use yunta_domain::document::Part;
-    use yunta_domain::event::{Event, EventBody, RunStatus, Surface};
+    use yunta_domain::event::{Event, EventBody, Surface};
     use yunta_domain::id::{DecisionId, OptionId, RunId, Timestamp};
     use yunta_engine::engine::{Clock, Engine};
     use yunta_forge::port::{InMemoryForge, PullRequestState};
@@ -49,8 +52,9 @@ mod unix_cross_surface_parity {
     use yunta_server::http::RemoteServer;
     use yunta_server::socket::LocalDaemon;
     use yunta_testkit::parity::{assert_canonical_event_logs_match, CanonicalizeOptions};
-    use yunta_tui::views::render_app_to_text;
-    use yunta_tui::{execute_effect, Effect, News, ScreenId, TuiApp, TuiTheme};
+    use yunta_tui::InitialView;
+
+    use crate::at_a_terminal::Person;
 
     fn fixed_clock() -> Clock {
         Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
@@ -172,61 +176,15 @@ nodes:
         items.iter().map(|s| (*s).to_string()).collect()
     }
 
-    async fn pump_tui_effects(app: &mut TuiApp, tx: &SocketRpcTransport, mut effects: Vec<Effect>) {
-        while !effects.is_empty() {
-            let batch = std::mem::take(&mut effects);
-            for eff in batch {
-                let news = execute_effect(tx, eff).await;
-                let follow = app.apply_news(news);
-                effects.extend(follow);
-            }
-        }
-    }
-
-    async fn send_tui_key(app: &mut TuiApp, tx: &SocketRpcTransport, code: KeyCode) {
-        let step = app.handle_key(KeyEvent::plain(code), false);
-        assert!(step.handled, "key {code:?} ignored on {:?}", app.screen);
-        pump_tui_effects(app, tx, step.effects).await;
-    }
-
     /// Starts the workflow on New run, which asks for nothing, with `note` for its agents: from
-    /// the workflow back to what offers the note. The run opens ready to write to its agent, and
-    /// `Esc` closes that box.
-    async fn start_tui_run_with_a_note(app: &mut TuiApp, tx: &SocketRpcTransport, note: &str) {
-        send_tui_key(app, tx, KeyCode::BackTab).await;
-        send_tui_key(app, tx, KeyCode::Enter).await;
-        for ch in note.chars() {
-            send_tui_key(app, tx, KeyCode::Char(ch)).await;
-        }
-        send_tui_key(app, tx, KeyCode::Enter).await;
-        assert_eq!(app.screen, ScreenId::RunMap);
-        send_tui_key(app, tx, KeyCode::Esc).await;
-        assert_eq!(app.screen, ScreenId::RunMap);
-    }
-
-    /// Reads the TUI's open run again, as a live TUI does on each push, until `settled` holds of
-    /// it. The TUI's start, like a decision's answer, answers before the daemon drives the run on.
-    async fn refresh_tui_run_until(
-        app: &mut TuiApp,
-        tx: &SocketRpcTransport,
-        what: &str,
-        settled: impl Fn(&RunView) -> bool,
-    ) {
-        let run_id = app.active_run.as_ref().expect("an open run").id.clone();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while app.active_run.as_ref().is_none_or(|run| !settled(run)) {
-                pump_tui_effects(
-                    app,
-                    tx,
-                    vec![Effect::GetRun {
-                        run_id: run_id.clone(),
-                    }],
-                )
-                .await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    /// the workflow back to what offers the note. The run opens in its window.
+    async fn starts_with_a_note(person: &mut Person, note: &str) {
+        person.reads(&["+ Add a note for the agents"]).await;
+        person.presses(KeyCode::BackTab);
+        person.presses(KeyCode::Enter);
+        person.types(note);
+        person.presses(KeyCode::Enter);
+        person.reads(&[note, "Side chat"]).await;
     }
 
     async fn send_http(addr: SocketAddr, raw_req: &str) -> (u16, String, Vec<u8>) {
@@ -304,18 +262,14 @@ nodes:
         let run: Value = serde_json::from_str(&start.stdout).unwrap();
         let run_id = run["id"].as_str().unwrap().to_string();
 
+        let noted = run_cli_with_transport(
+            &argv(&["--json", "decide", &run_id, "--note", "plan", "Looks sharp"]),
+            &tx,
+        )
+        .await;
+        assert_eq!(noted.exit_code, 0, "stderr: {}", noted.stderr);
         let decide = run_cli_with_transport(
-            &argv(&[
-                "--json",
-                "decide",
-                &run_id,
-                "go",
-                "--note",
-                "plan",
-                "Looks sharp",
-                "--text",
-                "Ship it",
-            ]),
+            &argv(&["--json", "decide", &run_id, "go", "--text", "Ship it"]),
             &tx,
         )
         .await;
@@ -338,138 +292,117 @@ nodes:
             .unwrap()
     }
 
-    async fn mcp_send_recv(
-        wr: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
-        rd: &mut BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
-        msg: Value,
-    ) -> Value {
-        wr.write_all(format!("{msg}\n").as_bytes()).await.unwrap();
-        wr.flush().await.unwrap();
-        let mut line = String::new();
-        let n = rd.read_line(&mut line).await.unwrap();
-        assert!(n > 0, "unexpected MCP EOF");
-        serde_json::from_str::<Value>(line.trim()).unwrap()
+    /// An MCP client on a server of its own over `daemon`.
+    struct McpClient {
+        requests: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        replies: BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        server: tokio::task::JoinHandle<()>,
+        asked: u64,
+    }
+
+    impl McpClient {
+        async fn connect(daemon: &LocalDaemon) -> Self {
+            let tx =
+                SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Mcp, false);
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (server_rd, server_wr) = tokio::io::split(server_io);
+            let (client_rd, requests) = tokio::io::split(client_io);
+            let server = tokio::spawn(async move {
+                let _ = McpServer::new(tx)
+                    .serve_transport(server_rd, server_wr)
+                    .await;
+            });
+            let mut client = Self {
+                requests,
+                replies: BufReader::new(client_rd),
+                server,
+                asked: 0,
+            };
+            client
+                .ask(
+                    "initialize",
+                    json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": { "name": "parity-mcp", "version": "0.1.0" }
+                    }),
+                )
+                .await;
+            client
+                .send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+                .await;
+            client
+        }
+
+        async fn send(&mut self, message: Value) {
+            self.requests
+                .write_all(format!("{message}\n").as_bytes())
+                .await
+                .unwrap();
+            self.requests.flush().await.unwrap();
+        }
+
+        async fn ask(&mut self, method: &str, params: Value) -> Value {
+            let id = self.asked;
+            self.asked += 1;
+            self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+                .await;
+            let mut line = String::new();
+            let n = self.replies.read_line(&mut line).await.unwrap();
+            assert!(n > 0, "unexpected MCP EOF");
+            serde_json::from_str::<Value>(line.trim()).unwrap()
+        }
+
+        async fn call(&mut self, tool: &str, arguments: Value) -> Value {
+            self.ask("tools/call", json!({"name": tool, "arguments": arguments}))
+                .await
+        }
+
+        async fn close(mut self) {
+            let _ = self.requests.shutdown().await;
+            drop(self.requests);
+            drop(self.replies);
+            let _ = self.server.await;
+        }
     }
 
     async fn drive_mcp(fix: &DaemonFixture) -> Vec<Event> {
-        let tx =
-            SocketRpcTransport::new(fix.daemon.socket_path().to_path_buf(), Surface::Mcp, false);
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let (server_rd, server_wr) = tokio::io::split(server_io);
-        let (client_rd, mut client_wr) = tokio::io::split(client_io);
-        let mut reader = BufReader::new(client_rd);
-        let task = tokio::spawn(async move {
-            let _ = McpServer::new(tx)
-                .serve_transport(server_rd, server_wr)
-                .await;
-        });
-
-        let _ = mcp_send_recv(
-            &mut client_wr,
-            &mut reader,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 0,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": {},
-                    "clientInfo": { "name": "parity-mcp", "version": "0.1.0" }
-                }
-            }),
-        )
-        .await;
-        client_wr
-            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
-            .await
-            .unwrap();
-        client_wr.flush().await.unwrap();
-
-        let started = mcp_send_recv(
-            &mut client_wr,
-            &mut reader,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": "run_start",
-                    "arguments": { "workflow": "parity", "request": "Ship parity" }
-                }
-            }),
-        )
-        .await;
+        let mut mcp = McpClient::connect(&fix.daemon).await;
+        let started = mcp
+            .call(
+                "run_start",
+                json!({ "workflow": "parity", "request": "Ship parity" }),
+            )
+            .await;
         assert_eq!(started["result"]["isError"], Value::Bool(false));
         let run_view = &started["result"]["structuredContent"];
         let run_id = run_view["id"].as_str().unwrap().to_string();
         let dec_id = run_view["decisions"][0]["id"].as_str().unwrap().to_string();
 
-        let noted = mcp_send_recv(
-            &mut client_wr,
-            &mut reader,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {
-                    "name": "decision_note",
-                    "arguments": {
-                        "run_id": run_id,
-                        "decision_id": dec_id,
-                        "part": { "kind": "plan" },
-                        "passage": null,
-                        "text": "Looks sharp"
-                    }
-                }
-            }),
-        )
-        .await;
+        let noted = mcp
+            .call(
+                "decision_note",
+                json!({
+                    "run_id": run_id,
+                    "decision_id": dec_id,
+                    "part": { "kind": "plan" },
+                    "passage": null,
+                    "text": "Looks sharp"
+                }),
+            )
+            .await;
         assert_eq!(noted["result"]["isError"], Value::Bool(false));
 
-        let step1 = mcp_send_recv(
-            &mut client_wr,
-            &mut reader,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": "decision_resolve",
-                    "arguments": {
-                        "run_id": run_id,
-                        "decision_id": dec_id,
-                        "option": "go",
-                        "text": "Ship it"
-                    }
-                }
-            }),
-        )
-        .await;
-        let token = step1["error"]["data"]["confirmation_token"]
-            .as_str()
-            .expect("MCP step-1 confirmation_token")
-            .to_string();
-
-        let resolved = mcp_send_recv(
-            &mut client_wr,
-            &mut reader,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "tools/call",
-                "params": {
-                    "name": "decision_resolve",
-                    "arguments": {
-                        "run_id": run_id,
-                        "decision_id": dec_id,
-                        "option": "go",
-                        "text": "Ship it",
-                        "confirmation_token": token
-                    }
-                }
-            }),
-        )
-        .await;
+        let mut answer = json!({
+            "run_id": run_id,
+            "decision_id": dec_id,
+            "option": "go",
+            "text": "Ship it"
+        });
+        let step1 = mcp.call("decision_resolve", answer.clone()).await;
+        answer["confirmation_token"] = step1["error"]["data"]["confirmation_token"].clone();
+        assert!(answer["confirmation_token"].is_string(), "{step1}");
+        let resolved = mcp.call("decision_resolve", answer).await;
         assert_eq!(resolved["result"]["isError"], Value::Bool(false));
         let pr_num = resolved["result"]["structuredContent"]["run"]["pull_request"]["number"]
             .as_u64()
@@ -478,107 +411,118 @@ nodes:
             .set_state(pr_num, PullRequestState::Approved)
             .unwrap();
 
-        let synced = mcp_send_recv(
-            &mut client_wr,
-            &mut reader,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 5,
-                "method": "tools/call",
-                "params": { "name": "run_sync", "arguments": { "run_id": run_id } }
-            }),
-        )
-        .await;
+        let synced = mcp.call("run_sync", json!({ "run_id": run_id })).await;
         assert_eq!(synced["result"]["isError"], Value::Bool(false));
-
-        let verified = mcp_send_recv(
-            &mut client_wr,
-            &mut reader,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 6,
-                "method": "tools/call",
-                "params": { "name": "run_verify", "arguments": { "run_id": run_id } }
-            }),
-        )
-        .await;
+        let verified = mcp.call("run_verify", json!({ "run_id": run_id })).await;
         assert_eq!(
             verified["result"]["structuredContent"]["ok"],
             Value::Bool(true)
         );
-
-        let _ = client_wr.shutdown().await;
-        drop(client_wr);
-        drop(reader);
-        let _ = task.await;
+        mcp.close().await;
 
         fix.engine
             .events_for_run(&RunId::parse(&run_id).unwrap())
             .unwrap()
     }
 
-    async fn drive_tui(fix: &DaemonFixture) -> Vec<Event> {
+    /// Whoever answers from a terminal or through an agent reads where the text and each note go,
+    /// and both record the notes with the answer.
+    /// Reached by: `crates/engine/src/projection.rs`, `crates/render/src/plan.rs`
+    #[tokio::test]
+    async fn an_answer_that_sends_work_back_says_where_its_words_go() {
+        let tmp = TempDir::new().unwrap();
+        let fix = setup_daemon(tmp.path(), "answer").await;
         let tx =
-            SocketRpcTransport::new(fix.daemon.socket_path().to_path_buf(), Surface::Tui, false);
-        let mut app = TuiApp::new();
-        let boot = app.bootstrap();
-        pump_tui_effects(&mut app, &tx, boot).await;
+            SocketRpcTransport::new(fix.daemon.socket_path().to_path_buf(), Surface::Cli, false);
+        let start =
+            run_cli_with_transport(&argv(&["--json", "run", "parity", "Ship it"]), &tx).await;
+        let run: Value = serde_json::from_str(&start.stdout).unwrap();
+        let run_id = run["id"].as_str().unwrap().to_string();
+        let recorded = || {
+            let id = RunId::parse(&run_id).unwrap();
+            fix.engine.events_for_run(&id).unwrap()
+        };
+        let destinations = ["Your text -> node `plan`.", "Note plan -> node `plan`."];
 
-        send_tui_key(&mut app, &tx, KeyCode::Char('s')).await;
-        assert_eq!(app.screen, ScreenId::NewRun);
-        start_tui_run_with_a_note(&mut app, &tx, "Ship parity").await;
-        let run_id = app.active_run.as_ref().unwrap().id.clone();
-        refresh_tui_run_until(&mut app, &tx, "the plan gate to open", |run| {
-            run.decisions.iter().any(|decision| decision.open)
-        })
-        .await;
-
-        send_tui_key(&mut app, &tx, KeyCode::Char('d')).await;
-        assert_eq!(app.screen, ScreenId::PlanReview);
-        send_tui_key(&mut app, &tx, KeyCode::Char('n')).await;
-        for ch in "Looks sharp".chars() {
-            send_tui_key(&mut app, &tx, KeyCode::Char(ch)).await;
-        }
-        send_tui_key(&mut app, &tx, KeyCode::Enter).await;
-
-        send_tui_key(&mut app, &tx, KeyCode::Char('1')).await;
-        while app
-            .plan_review
-            .as_ref()
-            .and_then(|p| p.confirm.as_ref())
-            .is_some_and(|c| !c.read_all)
-        {
-            send_tui_key(&mut app, &tx, KeyCode::Down).await;
-        }
-        for ch in "Ship it".chars() {
-            send_tui_key(&mut app, &tx, KeyCode::Char(ch)).await;
-        }
-        send_tui_key(&mut app, &tx, KeyCode::Enter).await;
-
-        // The decision response acknowledges the durable answer. Delivery
-        // follows on the driver, observed through the same refresh as a live TUI.
-        refresh_tui_run_until(
-            &mut app,
+        let answered = run_cli_with_transport(
+            &argv(&[
+                "decide",
+                &run_id,
+                "adjust",
+                "--text",
+                "Start from the tests.",
+                "--note",
+                "plan",
+                "Shorter summary.",
+            ]),
             &tx,
-            "delivery after decision acknowledgement",
-            |run| run.pull_request.is_some(),
         )
         .await;
-        let pr_num = app
-            .active_run
-            .as_ref()
-            .unwrap()
-            .pull_request
-            .as_ref()
-            .unwrap()
-            .number;
-        fix.forge
-            .set_state(pr_num, PullRequestState::Approved)
-            .unwrap();
-        assert_eq!(app.screen, ScreenId::RunMap);
-        send_tui_key(&mut app, &tx, KeyCode::Char('y')).await;
+        assert_eq!(answered.exit_code, 0, "{}", answered.stderr);
+        for line in destinations {
+            assert!(answered.stdout.contains(line), "{}", answered.stdout);
+        }
 
-        fix.engine.events_for_run(&run_id).unwrap()
+        let gate = fix.engine.get_run(&RunId::parse(&run_id).unwrap()).unwrap();
+        let gate = gate.decisions.iter().find(|d| d.open).unwrap().id.clone();
+        let mut mcp = McpClient::connect(&fix.daemon).await;
+        let mut answer = json!({
+            "run_id": run_id,
+            "decision_id": gate,
+            "option": "adjust",
+            "text": "Now the errors.",
+            "notes": [{ "part": { "kind": "plan" }, "text": "One more thing." }],
+        });
+        let before = recorded().len();
+        let preview = mcp.call("decision_resolve", answer.clone()).await;
+        let consequences = preview["error"]["data"]["consequences"].to_string();
+        for line in destinations
+            .into_iter()
+            .chain(["One more thing.", "Now the errors."])
+        {
+            assert!(consequences.contains(line), "{preview}");
+        }
+        assert_eq!(recorded().len(), before);
+
+        // Approval is of the words shown, so changed notes need another preview.
+        answer["confirmation_token"] = preview["error"]["data"]["confirmation_token"].clone();
+        let mut changed = answer.clone();
+        changed["notes"][0]["text"] = json!("Another thing.");
+        let refused = mcp.call("decision_resolve", changed).await;
+        assert_eq!(
+            refused["error"]["data"]["code"],
+            "confirmation_token_mismatch"
+        );
+        assert_eq!(recorded().len(), before);
+        let resolved = mcp.call("decision_resolve", answer).await;
+        assert_eq!(resolved["result"]["isError"], false, "{resolved}");
+        mcp.close().await;
+
+        let events = recorded();
+        for pair in events.windows(2) {
+            if let EventBody::DecisionResolved { .. } = pair[1].body {
+                assert!(matches!(pair[0].body, EventBody::DecisionNoted { .. }));
+            }
+        }
+    }
+
+    async fn drive_tui(fix: &DaemonFixture) -> Vec<Event> {
+        let mut person = Person::opens(fix.daemon.socket_path(), InitialView::Inbox);
+        person.presses(KeyCode::Char('s'));
+        starts_with_a_note(&mut person, "Ship parity").await;
+        person.reads(&["Needs you", "Apply requested change"]).await;
+        person.approves_with_a_note("Looks sharp", "Ship it").await;
+
+        // The decision response acknowledges the durable answer. Delivery follows on the driver.
+        person.reads(&["Opened pull request #"]).await;
+        let run = fix.engine.list_runs().unwrap().remove(0);
+        let opened = run.pull_request.expect("the run opened a pull request");
+        fix.forge
+            .set_state(opened.number, PullRequestState::Approved)
+            .unwrap();
+        person.presses(KeyCode::Char('y'));
+        person.reads(&["Delivered"]).await;
+        fix.engine.events_for_run(&run.id).unwrap()
     }
 
     async fn drive_web(fix: &DaemonFixture) -> Vec<Event> {
@@ -753,6 +697,7 @@ nodes:
                     answers: Default::default(),
                     model: None,
                     expected_revision: Some(started.revision + 1),
+                    notes: Vec::new(),
                     delegated_actor: None,
                 },
             )
@@ -1069,89 +1014,29 @@ nodes:
 
         // 2. MCP: `run_preflight` -> `project_init` -> `run_start`.
         let mcp_events = {
-            let tx = SocketRpcTransport::new(
-                mcp_fix.daemon.socket_path().to_path_buf(),
-                Surface::Mcp,
-                false,
-            );
-            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-            let (server_rd, server_wr) = tokio::io::split(server_io);
-            let (client_rd, mut client_wr) = tokio::io::split(client_io);
-            let mut reader = BufReader::new(client_rd);
-            let task = tokio::spawn(async move {
-                let _ = McpServer::new(tx)
-                    .serve_transport(server_rd, server_wr)
-                    .await;
-            });
-            let _ = mcp_send_recv(
-                &mut client_wr,
-                &mut reader,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 0,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2025-06-18",
-                        "capabilities": {},
-                        "clientInfo": { "name": "parity-mcp", "version": "0.1.0" }
-                    }
-                }),
-            )
-            .await;
-            client_wr
-                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
-                .await
-                .unwrap();
-            client_wr.flush().await.unwrap();
-
-            let pre = mcp_send_recv(
-                &mut client_wr,
-                &mut reader,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": { "name": "run_preflight", "arguments": { "workflow": "onboard" } }
-                }),
-            )
-            .await;
+            let mut mcp = McpClient::connect(&mcp_fix.daemon).await;
+            let pre = mcp
+                .call("run_preflight", json!({ "workflow": "onboard" }))
+                .await;
             let pre_report: PreflightReport =
                 serde_json::from_value(pre["result"]["structuredContent"].clone()).unwrap();
             assert_project_not_initialized_report("mcp", &pre_report);
 
-            let init_resp = mcp_send_recv(
-                &mut client_wr,
-                &mut reader,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/call",
-                    "params": { "name": "project_init", "arguments": { "force": false, "dry_run": false } }
-                }),
-            )
-            .await;
+            let init_resp = mcp
+                .call("project_init", json!({ "force": false, "dry_run": false }))
+                .await;
             assert_eq!(init_resp["result"]["isError"], Value::Bool(false));
 
-            let started = mcp_send_recv(
-                &mut client_wr,
-                &mut reader,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "run_start",
-                        "arguments": { "workflow": "onboard", "request": "Onboard parity" }
-                    }
-                }),
-            )
-            .await;
+            let started = mcp
+                .call(
+                    "run_start",
+                    json!({ "workflow": "onboard", "request": "Onboard parity" }),
+                )
+                .await;
             assert_eq!(started["result"]["isError"], Value::Bool(false));
             let run: RunView =
                 serde_json::from_value(started["result"]["structuredContent"].clone()).unwrap();
-            drop(client_wr);
-            drop(reader);
-            let _ = task.await;
+            mcp.close().await;
             let events = mcp_fix.engine.events_for_run(&run.id).unwrap();
             assert_auto_model_run_artifacts("mcp", &mcp_fix, &run.id, &events);
             events
@@ -1159,45 +1044,29 @@ nodes:
 
         // 3. TUI: New run says the project is not set up -> its way out + `Enter` init -> start.
         let tui_events = {
-            let tx = SocketRpcTransport::new(
-                tui_fix.daemon.socket_path().to_path_buf(),
-                Surface::Tui,
-                false,
-            );
-            let mut app = TuiApp::new();
-            app.on_focus(true);
-            let _ = app.apply_news(News::ConnectedRole(Some(Role::Admin)));
-            let boot = app.bootstrap();
-            pump_tui_effects(&mut app, &tx, boot).await;
-            send_tui_key(&mut app, &tx, KeyCode::Char('s')).await;
-            assert_eq!(app.screen, ScreenId::NewRun);
             const WAY_OUT: &str = "[ Initialize project config ]";
-            let shown =
-                |app: &mut TuiApp| render_app_to_text(app, 120, 35, &TuiTheme::plain_unicode());
-            let not_set_up = shown(&mut app);
-            assert!(
-                not_set_up.contains("Repository is not initialized")
-                    && not_set_up.contains(WAY_OUT),
-                "{not_set_up}"
-            );
+            let mut person = Person::opens(tui_fix.daemon.socket_path(), InitialView::Inbox);
+            person.presses(KeyCode::Char('s'));
+            person
+                .reads(&["Repository is not initialized", WAY_OUT])
+                .await;
 
-            // The way out is right before the workflow, which has the focus.
-            send_tui_key(&mut app, &tx, KeyCode::BackTab).await;
-            send_tui_key(&mut app, &tx, KeyCode::Enter).await;
-            assert!(app.lifecycle_confirm.is_some());
-            send_tui_key(&mut app, &tx, KeyCode::Enter).await;
-            let set_up = shown(&mut app);
-            assert!(
-                !set_up.contains("not initialized") && !set_up.contains(WAY_OUT),
-                "nothing stops a start once the project is set up:\n{set_up}"
-            );
+            // The way out is right before the workflow, which has the focus. It shows what it
+            // writes, and then writes it.
+            person.presses(KeyCode::BackTab);
+            person.presses(KeyCode::Enter);
+            person.reads(&["Enter confirm"]).await;
+            person.presses(KeyCode::Enter);
+            let set_up = |grid: &str| !grid.contains("not initialized") && !grid.contains(WAY_OUT);
+            person
+                .reads_until("that nothing stops a start", set_up)
+                .await;
 
-            start_tui_run_with_a_note(&mut app, &tx, "Onboard parity").await;
-            let run_id = app.active_run.as_ref().unwrap().id.clone();
-            refresh_tui_run_until(&mut app, &tx, "the run to settle", |run| {
-                run.status != RunStatus::Running
-            })
-            .await;
+            starts_with_a_note(&mut person, "Onboard parity").await;
+            person
+                .reads_until("the run to settle", |grid| !grid.contains("Running"))
+                .await;
+            let run_id = tui_fix.engine.list_runs().unwrap().remove(0).id;
             let events = tui_fix.engine.events_for_run(&run_id).unwrap();
             assert_auto_model_run_artifacts("tui", &tui_fix, &run_id, &events);
             events

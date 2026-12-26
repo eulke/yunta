@@ -284,13 +284,16 @@ pub enum SandboxError {
 
 /// Canonicalizes `path` through its longest existing ancestor so symlinked roots
 /// (such as `/var` -> `/private/var` on macOS) match OS kernel path checks even when
-/// the leaf path does not yet exist.
+/// the leaf path does not yet exist. Equal paths have one answer, however each is written.
 pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
+    // Linux finds no file under a name that ends in `/`, and no system under one that `./` makes
+    // too long. A link to that file would pass for a path that does not exist yet.
+    let path: PathBuf = path.components().collect();
+    if let Ok(canon) = std::fs::canonicalize(&path) {
         return canon;
     }
     let mut suffix = Vec::new();
-    let mut curr = path.to_path_buf();
+    let mut curr = path.clone();
     loop {
         if let Ok(canon) = std::fs::canonicalize(&curr) {
             let mut out = canon;
@@ -300,11 +303,11 @@ pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
             return normalize_lexical(&out);
         }
         let Some(name) = curr.file_name().map(std::ffi::OsStr::to_os_string) else {
-            return normalize_lexical(path);
+            return normalize_lexical(&path);
         };
         suffix.push(name);
         if !curr.pop() {
-            return normalize_lexical(path);
+            return normalize_lexical(&path);
         }
     }
 }
@@ -1164,6 +1167,21 @@ mod tests {
             normalize_lexical(Path::new("/a/../../etc/passwd")),
             PathBuf::from("/etc/passwd")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_leads_to_one_place_however_its_path_is_written() {
+        let td = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(td.path()).unwrap();
+        let (file, link) = (root.join("file"), root.join("link"));
+        std::fs::write(&file, "").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        // Longer than any path a system takes.
+        let long = root.join("./".repeat(4096)).join("link");
+        for written in [link.clone(), link.join(""), link.join("."), long] {
+            assert_eq!(canonicalize_best_effort(&written), file);
+        }
     }
 
     #[cfg(unix)]

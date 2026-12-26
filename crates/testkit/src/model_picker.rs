@@ -238,7 +238,8 @@ pub enum Step {
         #[serde(default)]
         model: Option<String>,
     },
-    /// What `run.resume`, or a `retry` of `decision.resolve`, carries when the person goes on.
+    /// The model `run.resume`, or a `retry` of `decision.resolve`, carries when the person goes
+    /// on: `None` when they keep the one the session had.
     PickSent {
         pick: Option<ModelPick>,
     },
