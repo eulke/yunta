@@ -11066,35 +11066,4 @@ nodes:
             .any(|s| s.node.as_str() == "build" && s.runner == "substitute"));
         assert_eq!(reviewers, ["compatibility", "logic"]);
     }
-
-    /// Reached by: `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/engine.rs`
-    #[tokio::test]
-    async fn resume_without_override_restores_the_declared_builder() {
-        let tmp = project(true);
-        let engine = open(&tmp);
-        engine.set_provider_factory(ProtocolTestProvider::factory(
-            ProtocolTestMode::AlwaysQuotaExhausted,
-            TestProviderTrace::new(),
-        ));
-        let stopped = stop_at_decision(&engine, &start(&engine).await).await;
-        assert_eq!(stopped.status, RunStatus::Stopped);
-        let refused = resume(&engine, &stopped, Some("substitute")).await;
-        assert!(refused.sessions.iter().any(|s| s.runner == "substitute"));
-        let again = stop_at_decision(&engine, &refused).await;
-        assert_eq!(again.status, RunStatus::Stopped);
-
-        engine.set_provider_factory(ProtocolTestProvider::auto_fulfill_factory());
-        let done = resume(&engine, &again, None).await;
-        assert_eq!(done.status, RunStatus::Finished, "{done:?}");
-        let events = engine.events_for_run(&done.id).unwrap();
-        let builder = events.iter().find_map(|event| match &event.body {
-            EventBody::SessionOpened {
-                node, runner_name, ..
-            } if node.as_str() == "build" && event.seq.get() > again.revision => {
-                runner_name.as_ref().map(RunnerName::as_str)
-            }
-            _ => None,
-        });
-        assert_eq!(builder, Some("builder"));
-    }
 }

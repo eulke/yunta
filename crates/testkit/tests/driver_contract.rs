@@ -13,7 +13,8 @@
 #[cfg(unix)]
 mod unix_driver_contract {
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, OnceLock};
 
     use tempfile::TempDir;
@@ -32,8 +33,8 @@ mod unix_driver_contract {
     };
     use yunta_providers::model_list::{list_models, NoList};
     use yunta_providers::port::{
-        DefaultPolicyBroker, ModelReport, PermissionDecision, Session, SessionEnd, SessionEvent,
-        SessionFailureCause, SessionSpec, StopReason, Turn, WhenFlagged,
+        DefaultPolicyBroker, ModelReport, PermissionDecision, PolicyBroker, Session, SessionEnd,
+        SessionEvent, SessionFailureCause, SessionSpec, StopReason, Turn, WhenFlagged,
     };
     use yunta_providers::skills::{SkillLoadMode, SkillSpec};
     use yunta_sandbox::ca_bundle::CaBundle;
@@ -67,9 +68,9 @@ mod unix_driver_contract {
                 return candidate;
             }
             let status = std::process::Command::new("cargo")
-                .args(["build", "--quiet", "--bin", "yunta"])
+                .args(["build", "--quiet", "-p", "yunta", "--bin", "yunta"])
                 .status()
-                .expect("cargo build --bin yunta");
+                .expect("cargo build -p yunta --bin yunta");
             assert!(status.success(), "building yunta binary must succeed");
             assert!(
                 candidate.is_file(),
@@ -2578,7 +2579,7 @@ done
     fn models_heard(events: &[SessionEvent]) -> Vec<&ModelReport> {
         let events = events.iter();
         let heard = events.filter_map(|event| match event {
-            SessionEvent::Model(report) => Some(report),
+            SessionEvent::Model { report, .. } => Some(report),
             _ => None,
         });
         heard.collect()
@@ -2691,8 +2692,11 @@ done
             session.control.send(turn("one")).await.unwrap();
             let (events, ..) = collect_until_turn_end(&mut session.events).await;
             assert_eq!(models_heard(&events).last(), Some(&&swap), "{case}");
-            let news = SessionEvent::Model(swap);
-            let at = events.iter().rposition(|event| *event == news).unwrap();
+            let is_news = |event: &SessionEvent| match event {
+                SessionEvent::Model { report, .. } => *report == swap,
+                _ => false,
+            };
+            let at = events.iter().rposition(is_news).unwrap();
             let words = |events: &[SessionEvent]| -> String {
                 let events = events.iter();
                 let words = events.filter_map(|event| match event {
@@ -2713,6 +2717,143 @@ done
                 expected.into_iter().collect::<Vec<_>>(),
                 "{case}"
             );
+            session.control.close().await.unwrap();
+        }
+    }
+
+    /// Lets the CLI do what `rules` say until it moves to `turns_down`, and nothing after that.
+    struct TurnsDown {
+        turns_down: &'static str,
+        rules: Arc<DefaultPolicyBroker>,
+        is_over: AtomicBool,
+    }
+
+    impl TurnsDown {
+        fn until_then(&self, says: PermissionDecision) -> PermissionDecision {
+            if self.is_over.load(Ordering::SeqCst) {
+                let reason = "over".to_owned();
+                return PermissionDecision::Deny { reason };
+            }
+            says
+        }
+    }
+
+    impl PolicyBroker for TurnsDown {
+        fn authorize_model(&self, report: &ModelReport) -> PermissionDecision {
+            if report.model == self.turns_down {
+                self.is_over.store(true, Ordering::SeqCst);
+            }
+            self.until_then(PermissionDecision::Allow)
+        }
+
+        fn authorize_write(&self, path: &Path) -> PermissionDecision {
+            self.until_then(self.rules.authorize_write(path))
+        }
+
+        fn authorize_command(&self, command: &str) -> PermissionDecision {
+            self.until_then(self.rules.authorize_command(command))
+        }
+
+        fn on_file_written(&self, path: &Path) {
+            self.rules.on_file_written(path);
+        }
+    }
+
+    /// A CLI asks to write and to run commands some milliseconds after it moves to another model,
+    /// before any interrupt can reach it. Its driver asks the policy about that model before it
+    /// reads on, so one that is turned down gets nothing approved.
+    ///
+    /// Reached by: `crates/providers/src/port.rs`, `crates/providers/src/claude.rs`, `crates/providers/src/codex.rs`, `crates/providers/src/acp.rs`
+    #[tokio::test]
+    async fn a_model_that_is_turned_down_gets_nothing_approved_by_any_driver() {
+        for (kind, own, other, trigger) in [
+            (
+                ProviderKind::Claude,
+                "claude-opus-9-9",
+                "claude-haiku-5-5",
+                None,
+            ),
+            (
+                ProviderKind::Claude,
+                "claude-opus-9-9",
+                "claude-haiku-5-5",
+                Some("model_not_found"),
+            ),
+            (ProviderKind::Codex, "gpt-6.3-astra", "gpt-6.2-sol", None),
+            (ProviderKind::Acp, "gemini-4-neon", "gemini-helium", None),
+        ] {
+            let case = format!("{kind:?} {trigger:?}");
+            let h = Harness::new().await;
+            let writes = |name: &str| TurnAction::RequestWrite {
+                call_id: format!("write-{name}"),
+                path: h.tree.join(name).to_string_lossy().into_owned(),
+                content: "written".to_owned(),
+                fail_after_allow: false,
+            };
+            let script = DoubleScript {
+                session_id: "turned-down".to_owned(),
+                resolved_model: Some(own.to_owned()),
+                turns: vec![vec![
+                    writes("src/before.rs"),
+                    TurnAction::SwapModel {
+                        to: other.to_owned(),
+                        trigger: trigger.map(str::to_owned),
+                    },
+                    writes("src/after.rs"),
+                    TurnAction::RequestCommand {
+                        call_id: "command".to_owned(),
+                        command: "echo hi".to_owned(),
+                        disable_sandbox: false,
+                    },
+                ]],
+                ..DoubleScript::default()
+            };
+            let mark = ProcessMark::new(
+                &h.data_dir,
+                &format!("dc-turned-down-{}-{}", kind.as_str(), std::process::id()),
+            );
+            let mut spec = h.session_spec(
+                kind,
+                &script,
+                &mark,
+                None,
+                &[],
+                &BTreeMap::new(),
+                Some(own.to_owned()),
+                None,
+            );
+            spec.policy = Arc::new(TurnsDown {
+                turns_down: other,
+                rules: Arc::clone(&h.policy),
+                is_over: AtomicBool::new(false),
+            });
+            let mut session = driver_for_kind(kind).open(spec).await.unwrap();
+            let turn = Turn {
+                id: "one".into(),
+                prompt: "go".into(),
+            };
+            session.control.send(turn).await.unwrap();
+            let (events, ..) = collect_until_turn_end(&mut session.events).await;
+            let is_allowed = |decision: &PermissionDecision| *decision == PermissionDecision::Allow;
+            let answers = events.iter().filter_map(|event| match event {
+                SessionEvent::Model { report, decision } if report.model == other => {
+                    Some(("model", is_allowed(decision)))
+                }
+                SessionEvent::Permission { decision, .. } => Some(("asked", is_allowed(decision))),
+                _ => None,
+            });
+            assert_eq!(
+                answers.collect::<Vec<_>>(),
+                [
+                    ("asked", true),
+                    ("model", false),
+                    ("asked", false),
+                    ("asked", false)
+                ],
+                "{case}"
+            );
+            assert!(h.tree.join("src/before.rs").exists(), "{case}");
+            assert!(!h.tree.join("src/after.rs").exists(), "{case}");
             session.control.close().await.unwrap();
         }
     }

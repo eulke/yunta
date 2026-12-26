@@ -180,6 +180,25 @@ impl RunToolHandler for KnowledgeRunToolHandler {
     }
 }
 
+/// Whether the CLI of a session still gets what it asks for. Whoever answers it holds the same
+/// gate, so its files, its commands and Yunta's own tools close at one moment, and for good.
+#[derive(Debug, Clone, Default)]
+pub struct SessionGate(Arc<AtomicBool>);
+
+impl SessionGate {
+    /// Why anything is refused once the gate closed.
+    pub const CLOSED: &str = "This session is over: its model does not go on with the work.";
+
+    pub fn close(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 /// Callback checking whether a content-addressed blob digest belongs to the active run.
 pub type RunBlobScopeFn = Arc<dyn Fn(&yunta_domain::id::Digest) -> bool + Send + Sync>;
 
@@ -193,7 +212,7 @@ struct RunToolMcpService<B: BlobStore + Send + Sync + 'static> {
     is_run_blob: Option<RunBlobScopeFn>,
     max_object_bytes: u64,
     inline_limit_bytes: usize,
-    over: Arc<AtomicBool>,
+    gate: SessionGate,
 }
 
 #[cfg(unix)]
@@ -208,7 +227,7 @@ impl<B: BlobStore + Send + Sync + 'static> Clone for RunToolMcpService<B> {
             is_run_blob: self.is_run_blob.clone(),
             max_object_bytes: self.max_object_bytes,
             inline_limit_bytes: self.inline_limit_bytes,
-            over: Arc::clone(&self.over),
+            gate: self.gate.clone(),
         }
     }
 }
@@ -243,14 +262,14 @@ impl<B: BlobStore + Send + Sync + 'static> ServerHandler for RunToolMcpService<B
         let is_run_blob = self.is_run_blob.clone();
         let max_object_bytes = self.max_object_bytes;
         let inline_limit_bytes = self.inline_limit_bytes;
-        let over = self.over.load(Ordering::SeqCst);
+        let is_closed = self.gate.is_closed();
         let name_owned = request.name.into_owned();
         let arguments = Value::Object(request.arguments.unwrap_or_default());
 
         async move {
             // Run handler on blocking thread pool so synchronous command/git checks never block Tokio workers.
             let payload = tokio::task::spawn_blocking(move || {
-                if over {
+                if is_closed {
                     return session_over();
                 }
                 dispatch_tool_call(
@@ -292,7 +311,7 @@ pub struct RunToolServer {
     #[cfg(unix)]
     shutdown: tokio::sync::watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<()>>,
-    over: Arc<AtomicBool>,
+    gate: SessionGate,
 }
 
 #[cfg(unix)]
@@ -380,7 +399,7 @@ impl RunToolServer {
         let listener = bind_unix_socket_atomic_0600(socket_path).await?;
 
         let tool_defs: Vec<Tool> = allowed_tools.iter().copied().map(rmcp_tool).collect();
-        let over = Arc::new(AtomicBool::new(false));
+        let gate = SessionGate::default();
         let service = RunToolMcpService {
             allowed_tools: Arc::new(allowed_tools),
             tool_defs: Arc::new(tool_defs),
@@ -390,7 +409,7 @@ impl RunToolServer {
             is_run_blob,
             max_object_bytes,
             inline_limit_bytes,
-            over: Arc::clone(&over),
+            gate: gate.clone(),
         };
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -431,7 +450,7 @@ impl RunToolServer {
             socket_path: socket_path.to_path_buf(),
             shutdown: shutdown_tx,
             task: Some(task),
-            over,
+            gate,
         })
     }
 
@@ -490,10 +509,12 @@ impl RunToolServer {
         ))
     }
 
-    /// Refuses every call from here on, because the session ended before its CLI hears of it.
-    /// Not a drop, which closes the connection: a CLI may take that for a failure to work around.
-    pub fn session_is_over(&self) {
-        self.over.store(true, Ordering::SeqCst);
+    /// What refuses every call once it closes, because the session ended before its CLI hears of
+    /// it. Not a drop, which ends the connection: a CLI may take that for a failure to work
+    /// around.
+    #[must_use]
+    pub fn gate(&self) -> SessionGate {
+        self.gate.clone()
     }
 
     /// Returns the Unix domain socket path where this server listens.
@@ -582,7 +603,7 @@ async fn bind_unix_socket_atomic_0600(
 fn session_over() -> String {
     let refused = ToolRefusal {
         rule: RuleId::SessionOver,
-        why: "This session is over: its model does not go on with the work.".to_string(),
+        why: SessionGate::CLOSED.to_string(),
         remedy: "Stop here. Nothing more of this session is taken.".to_string(),
     };
     serde_json::to_string(&json!({ "refused": refused })).unwrap_or_default()

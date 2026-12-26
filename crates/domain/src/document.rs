@@ -10,6 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::config::KnownCli;
 use crate::id::{
     CommandName, Digest, EnvName, FindingId, GateId, IdError, NodePath, OptionId, OutputName,
     PackRef, ProviderId, RunId, RunnerName, Seq, SessionId, TaskId, Timestamp,
@@ -1038,6 +1039,9 @@ pub struct ReceiptSession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<RunnerName>,
     pub provider: ProviderId,
+    /// The CLI of `provider`. Absent for an agent Yunta knows nothing about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<KnownCli>,
     pub model: String,
     /// What people call the model it was asked to run: `Opus 5.6`.
     pub model_name: String,

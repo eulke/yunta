@@ -208,7 +208,8 @@ impl ProviderRuntime for QuestionsTestDriver {
                         }
                         if matches!(mode, ResumeMode::SwapBeforeAsk) {
                             let haiku = ModelReport::of("claude-haiku-5-5");
-                            events_tx.send(SessionEvent::Model(haiku)).await.unwrap();
+                            let said = SessionEvent::model(spec.policy.as_ref(), haiku);
+                            events_tx.send(said).await.unwrap();
                         }
                         if let Some(sock) = &sock_path {
                             let stream = UnixStream::connect(sock)

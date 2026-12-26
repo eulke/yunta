@@ -318,7 +318,7 @@ impl RenderOnce for RelayRow {
             .items_center()
             .gap(t.scaled(5.))
             .group_hover(group.clone(), |label| label.text_color(t.ink_body()))
-            .children(relay.figure.label())
+            .children(relay.figure.label().map(ToOwned::to_owned))
             .child(Chevron {
                 id: SharedString::from(format!("{id}-chevron")).into(),
                 open: is_open,

@@ -31,6 +31,7 @@ use yunta_domain::relay::conversations;
 use yunta_domain::session_model::{ModelSaid, RelayCause, StandInView};
 use yunta_engine::engine::{Clock, Engine};
 use yunta_engine::projection::project_run_view;
+use yunta_engine::tools::SessionGate;
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
@@ -43,11 +44,12 @@ use yunta_protocol::views::{
 };
 use yunta_providers::declaration::ProviderKind;
 use yunta_providers::port::{
-    ModelReport, SessionEnd, SessionEvent, SessionFailureCause, ToolPhase, Usage,
+    ModelReport, PermissionDecision, SessionEnd, SessionEvent, SessionFailureCause, ToolPhase,
+    Usage,
 };
 use yunta_store::traits::EventStore;
 use yunta_testkit::agent_double::{
-    ProtocolTestMode, ProtocolTestProvider, SaidInTurn, TestProviderTrace, TurnWork,
+    says_model, ProtocolTestMode, ProtocolTestProvider, SaidInTurn, TestProviderTrace, TurnWork,
 };
 
 const RUNNERS: &str = "version: 1
@@ -923,12 +925,12 @@ fn saying(provider: &str, events: Vec<SessionEvent>) -> ProtocolTestMode {
 
 /// A CLI says that `model` answers, and nothing of the one before it.
 fn answers(model: &str) -> SessionEvent {
-    SessionEvent::Model(ModelReport::of(model))
+    says_model(ModelReport::of(model))
 }
 
 /// A CLI says that `to` goes on in the place of `from`.
 fn moves(from: &str, to: &str, because: Option<RelayCause>) -> SessionEvent {
-    SessionEvent::Model(ModelReport {
+    says_model(ModelReport {
         instead_of: Some(from.to_owned()),
         because,
         ..ModelReport::of(to)
@@ -1090,7 +1092,7 @@ async fn a_model_said_again_is_kept_once() {
 
 /// What a CLI says of its model can wait in the queue when its turn ends. It still tells who
 /// wrote that turn, and the organization still judges each model of it, even when the CLI is back
-/// on its own by then.
+/// on its own by then. What the turn used counts for the one that it does not allow.
 ///
 /// Reached by: `crates/engine/src/exec_loop/session.rs`
 #[tokio::test]
@@ -1113,7 +1115,7 @@ async fn a_model_said_at_the_end_of_a_turn_is_not_lost() {
     );
     assert_eq!(*spent.lock().unwrap(), [HAIKU]);
 
-    for (said, charged) in [(&[HAIKU][..], HAIKU), (&[HAIKU, OPUS], OPUS)] {
+    for said in [&[HAIKU][..], &[HAIKU, OPUS]] {
         let engine = project.engine(late(said));
         only(&engine, &[OPUS]);
         let spent = spend(&engine);
@@ -1121,7 +1123,7 @@ async fn a_model_said_at_the_end_of_a_turn_is_not_lost() {
         assert_eq!(run.status, RunStatus::Waiting, "{said:?}: {run:#?}");
         let asks = failure(&engine, &run).question;
         assert!(asks.contains("answered with Haiku 5.5"), "{said:?}: {asks}");
-        assert_eq!(*spent.lock().unwrap(), [charged], "what it used counts");
+        assert_eq!(*spent.lock().unwrap(), [HAIKU], "{said:?}");
     }
 }
 
@@ -1133,10 +1135,10 @@ fn only(engine: &Engine, models: &[&str]) {
     }));
 }
 
-/// A CLI that goes on with a model the organization does not allow stops there. The same model
-/// would meet the same end, so no route of the workflow starts it again: the fallback of the role
-/// goes on, or a person decides. The fallback says why the CLI moved, also when it was back on its
-/// own model by the time its session ended.
+/// A CLI that goes on with a model the organization does not allow stops there, and nothing says
+/// that this model answered. The same runner would meet the same end, so no route of the workflow
+/// starts it again: the fallback of the role goes on, or a person decides. The fallback says why
+/// the CLI moved, also when it was back on its own model by the time its session ended.
 ///
 /// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/model_views.rs`, `crates/domain/src/event.rs`, `crates/domain/src/policy.rs`
 #[tokio::test]
@@ -1180,6 +1182,7 @@ async fn a_model_the_organization_does_not_allow_stops_the_session_that_moved_to
         let run = start(&engine, "build", &[]).await;
         assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
         assert_eq!(ran(&run), ["build builder: Opus 5.6 high"]);
+        assert_eq!(others_of(&run.sessions[0]), [""; 0]);
         let asks = failure(&engine, &run);
         for part in ["[policy_model_denied]", went_on, rule] {
             assert!(asks.question.contains(part), "{part}: {}", asks.question);
@@ -1196,12 +1199,75 @@ async fn a_model_the_organization_does_not_allow_stops_the_session_that_moved_to
                 "build spare: GPT 6.3 Astra medium"
             ]
         );
+        assert_eq!(others_of(&run.sessions[0]), [""; 0]);
         let took = run.sessions[1].took_over.as_ref().expect("a takeover");
         assert_eq!(
             (took.from.as_str(), took.because),
             (took_from, took_because)
         );
     }
+}
+
+/// A CLI can say that another model answers as it opens, or between two turns. One that the
+/// organization does not allow gets no turn, so nothing of the work is told to it.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/session_policy.rs`
+#[tokio::test]
+async fn a_model_the_organization_does_not_allow_gets_no_turn() {
+    let as_it_opens = ProtocolTestMode::OpensOn {
+        provider: "claude".to_owned(),
+        model: HAIKU.to_owned(),
+    };
+    let between_two_turns = ProtocolTestMode::Saying {
+        provider: "claude".to_owned(),
+        turns: vec![SaidInTurn {
+            work: TurnWork::Nothing,
+            between_turns: vec![answers(HAIKU)],
+            ..SaidInTurn::default()
+        }],
+    };
+    for (mode, turns) in [(as_it_opens, 0), (between_two_turns, 1)] {
+        let case = format!("{mode:?}");
+        let project = Project::new(&[("build", &build_on("backed"))]);
+        let engine = project.engine(ProtocolTestMode::AutoFulfill);
+        only(&engine, &[OPUS, "codex/*"]);
+        let trace = TestProviderTrace::new();
+        let factory = ProtocolTestProvider::factory(mode, Arc::clone(&trace));
+        engine.set_provider_factory(factory);
+        let run = start(&engine, "build", &[]).await;
+        assert_eq!(run.status, RunStatus::Finished, "{case}: {run:#?}");
+        assert_eq!(
+            ran(&run),
+            [
+                "build backed: Opus 5.6 medium",
+                "build spare: GPT 6.3 Astra medium"
+            ],
+            "{case}"
+        );
+        assert_eq!(others_of(&run.sessions[0]), [""; 0], "{case}");
+        let told = trace.received_prompts.lock().unwrap();
+        let of_the_next = 1;
+        assert_eq!(told.len(), turns + of_the_next, "{case}: {told:?}");
+    }
+}
+
+/// A receipt says which CLI ran each session, also one of an account with a name of its own.
+///
+/// Reached by: `crates/engine/src/exec_loop/judge.rs`, `crates/domain/src/relay.rs`
+#[tokio::test]
+async fn a_receipt_has_the_cli_of_every_account() {
+    let project = Project::new(&[("build", &build_on("team"))]);
+    let team = "  team: { provider: team }\nproviders: { team: { cli: claude } }\n";
+    project.configure(&(RUNNERS.to_owned() + team));
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    let run = start(&engine, "build", &[]).await;
+    let receipt = engine.get_receipt(&run.id).unwrap();
+    let [conversation] = &conversations(&receipt.sessions)[..] else {
+        panic!("one conversation: {receipt:#?}");
+    };
+    let figure = conversation.figure();
+    let marks: Vec<_> = figure.parts().map(|(_, part)| part.cli).collect();
+    assert_eq!(marks, [Some(KnownCli::Claude)]);
 }
 
 /// What a model the organization does not allow left in the tree of a task is not a task done. The
@@ -2602,10 +2668,10 @@ async fn a_flagged_request_goes_to_the_next_one_of_the_line() {
 /// A CLI writes its first words some milliseconds after it says that it moved, before any interrupt
 /// can reach it. Nothing of a model that was turned down is taken from that notice on, whether its
 /// request goes to the next one or the organization does not allow it: no words or calls of it are
-/// shown, none of its words are told to the next session, and Yunta's own tools answer it that the
-/// session is over. What the turn used counts for that model.
+/// shown, none of its words are told to the next session, no file and no command is approved, and
+/// Yunta's own tools answer it that the session is over. What the turn used counts for that model.
 ///
-/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/tools/mod.rs`
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/session_policy.rs`, `crates/engine/src/tools/mod.rs`
 #[tokio::test]
 async fn nothing_of_a_model_that_was_turned_down_is_taken() {
     let project = Project::new(&[("build", &build_on("backed"))]);
@@ -2638,6 +2704,12 @@ async fn nothing_of_a_model_that_was_turned_down_is_taken() {
         let prompts = trace.received_prompts.lock().unwrap();
         let told = prompts.last().unwrap();
         assert!(!told.contains(TURNED_DOWN), "{because:?}: {told}");
+
+        let over = PermissionDecision::Deny {
+            reason: SessionGate::CLOSED.to_owned(),
+        };
+        let permissions = trace.permissions.lock().unwrap();
+        assert_eq!(*permissions, [over.clone(), over], "{because:?}");
 
         let answers = trace.tool_answers.lock().unwrap();
         let refused = answers.iter().map(|answer| {

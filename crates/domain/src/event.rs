@@ -21,7 +21,7 @@ use crate::id::{
     Timestamp, WorkerId, WorkflowName,
 };
 use crate::model::{ModelPick, PickedModel, RunModels, RunnerVersions};
-use crate::session_model::{ModelSaid, RelayCause};
+use crate::session_model::{ModelSaid, RelayCause, StandInView};
 
 /// Lifecycle state of a run derived by folding the event log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -283,9 +283,10 @@ pub enum SessionFailureCause {
     /// The model does not take a request that was flagged as unsafe, and the work goes to
     /// whoever comes after it.
     FlaggedRequest,
-    /// The CLI moved to a model the organization does not allow. `detail` says which one, in the
-    /// place of which, and the rule.
+    /// The CLI moved to `stand_in`, a model that the organization does not allow. `detail` says it
+    /// in whole sentences, with the rule.
     DisallowedModel {
+        stand_in: StandInView,
         detail: String,
     },
     /// The CLI's own words for why it stopped, as it said them, followed by what the egress
@@ -347,7 +348,7 @@ impl SessionFailureCause {
             Self::RefusedAuthentication => "the provider refused the credential".to_string(),
             Self::RefusedModel => "the provider refused the model".to_string(),
             Self::FlaggedRequest => format!("the model {}", RelayCause::Flagged.words()),
-            Self::DisallowedModel { detail } | Self::RefusedFinal { detail } => detail.clone(),
+            Self::DisallowedModel { detail, .. } | Self::RefusedFinal { detail } => detail.clone(),
             Self::Unreachable => "the provider could not be reached".to_string(),
             Self::QuotaExhausted => "the provider account's quota is exhausted".to_string(),
             Self::ContextExhausted => "the session's context window is exhausted".to_string(),

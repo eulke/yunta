@@ -297,12 +297,6 @@ impl SessionModel {
         &self.earlier
     }
 
-    /// The stand-in that runs, or the last one that did.
-    #[must_use]
-    pub fn last_stand_in(&self) -> Option<&StandIn> {
-        self.stand_in.as_ref().or(self.earlier.last())
-    }
-
     /// The stand-in that runs, as people read it. In a session that ended, the one that ran last.
     #[must_use]
     pub fn stand_in_view(&self) -> Option<StandInView> {

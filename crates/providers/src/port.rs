@@ -313,7 +313,12 @@ pub enum SessionEvent {
         message: String,
     },
     CapabilityDegraded(DegradedCapability),
-    Model(ModelReport),
+    /// The model that answers from here on, and whether it goes on with the work of the session.
+    /// [`SessionEvent::model`] makes it.
+    Model {
+        report: ModelReport,
+        decision: PermissionDecision,
+    },
     TurnEnded {
         turn_id: String,
         stop_reason: StopReason,
@@ -322,6 +327,16 @@ pub enum SessionEvent {
         response_text: String,
     },
     Ended(SessionEnd),
+}
+
+impl SessionEvent {
+    /// `report` of a session of `policy`, once that policy heard it. A driver makes it before it
+    /// reads on: what its CLI asks next can come before anybody reads this event.
+    #[must_use]
+    pub fn model(policy: &dyn PolicyBroker, report: ModelReport) -> Self {
+        let decision = policy.authorize_model(&report);
+        Self::Model { report, decision }
+    }
 }
 
 /// What a CLI says of the model that answers in its session from here on, as it says it. What it
@@ -380,13 +395,17 @@ pub(crate) fn name_at(message: &Value, pointer: &str) -> Option<String> {
 /// Broker queried by protocol drivers before approving file writes or shell commands,
 /// and notified only after a file write completes without error.
 pub trait PolicyBroker: Send + Sync {
+    /// Whether the model that `report` names goes on with the work of the session. After one that
+    /// does not, no write and no command is approved.
+    fn authorize_model(&self, report: &ModelReport) -> PermissionDecision;
     fn authorize_write(&self, path: &Path) -> PermissionDecision;
     fn authorize_command(&self, command: &str) -> PermissionDecision;
     fn on_file_written(&self, path: &Path);
 }
 
 /// Standard [`PolicyBroker`] enforcing `tree` containment, writable globs,
-/// protected path and glob carve-outs, and command allow/deny policy.
+/// protected path and glob carve-outs, and command allow/deny policy. It has nothing to say of
+/// models.
 pub struct DefaultPolicyBroker {
     tree: PathBuf,
     writable_patterns: Mutex<Vec<String>>,
@@ -478,6 +497,10 @@ impl DefaultPolicyBroker {
 }
 
 impl PolicyBroker for DefaultPolicyBroker {
+    fn authorize_model(&self, _report: &ModelReport) -> PermissionDecision {
+        PermissionDecision::Allow
+    }
+
     fn authorize_write(&self, path: &Path) -> PermissionDecision {
         let Ok(globs) = self.writable_globs.lock() else {
             return PermissionDecision::Deny {

@@ -439,7 +439,7 @@ async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
             if let Some(report) = model.hears(&val) {
                 crate::activity::end_prose(&tx, voice_redactor.finish()).await;
                 // best-effort: receiver may have dropped on session close.
-                let _ = tx.send(SessionEvent::Model(report)).await;
+                let _ = tx.send(SessionEvent::model(policy.as_ref(), report)).await;
             }
 
             match msg_type {

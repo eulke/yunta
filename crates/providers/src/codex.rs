@@ -481,7 +481,9 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                     if let Some(report) = report {
                         crate::activity::end_prose(&tx_bg, voice_redactor.finish()).await;
                         // best-effort: receiver may have dropped on session close.
-                        let _ = tx_bg.send(SessionEvent::Model(report)).await;
+                        let _ = tx_bg
+                            .send(SessionEvent::model(policy.as_ref(), report))
+                            .await;
                     }
                     match method.as_str() {
                         "item/agentMessage/delta" => {

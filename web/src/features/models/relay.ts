@@ -20,7 +20,7 @@ import type {
   TookOverView,
   VoiceMessage,
 } from "../../protocol/generated";
-import { knownCli, modelWords, providerName, saysDefault } from "./model";
+import { modelWords, providerName, saysDefault } from "./model";
 
 /** What a conversation reads of one of its sessions. */
 interface SessionFacts {
@@ -51,6 +51,7 @@ function factsOf(session: SessionRecord): SessionFacts {
     node: session.node,
     provider: session.provider,
     model: session.model,
+    cli: session.cli ?? null,
     name: session.model_name,
     tookOver: session.took_over ?? null,
     standIn: session.stand_in ?? null,
@@ -61,14 +62,12 @@ function factsOf(session: SessionRecord): SessionFacts {
         ...said,
         task: session.accounting?.task ?? null,
         role: session.accounting?.review_role ?? null,
-        cli: session.cli ?? null,
         effort: session.effort ?? null,
       }
     : {
         ...said,
         task: session.task ?? null,
         role: session.role ?? null,
-        cli: knownCli(session.provider),
         effort: null,
       };
 }
@@ -376,7 +375,7 @@ function ownTaker<T extends SessionRecord>(
   const [first, own] = [factsOf(conversation[0].session), factsOf(session)];
   const isBack = isPick && first.provider === own.provider && first.name === own.name;
   if (modelSince === 0 || !cameIn || isBack) return null;
-  return { ...asked(own), label: labelOfSession(factsOf(cameIn.session).tookOver) };
+  return { ...asked(own), label: labelOfSession(factsOf(cameIn.session).tookOver, first.name) };
 }
 
 /** Everyone but the first pick, in the order they came in, as many times as they did. */
@@ -406,11 +405,16 @@ export function labelOf({ because }: { because?: RelayCause | null | undefined }
 }
 
 /**
- * Why a session goes on with another model, beside it. Yunta says what each one took over from, so
- * one that says nothing is there because a person changed the model.
+ * Why a session goes on with another model, beside a figure that begins with `first`. Yunta says
+ * what each one took over from, so one that says nothing is there because a person changed the
+ * model.
  */
-function labelOfSession(tookOver: TookOverView | null | undefined): string {
-  return tookOver ? CAUSES[tookOver.because].label : "changed by a person";
+function labelOfSession(tookOver: TookOverView | null | undefined, first: string): string {
+  if (!tookOver) return "changed by a person";
+  const { from, because } = tookOver;
+  const { label } = CAUSES[because];
+  // Beside another name alone, it would read as if that one were not allowed.
+  return because === "not_allowed" && from !== first ? `${from} ${label}` : label;
 }
 
 /** `did not answer`, after the name of the model that stopped. */
@@ -507,7 +511,6 @@ export function threadOf<F extends Frame>(
     const { answers, frame } = step;
     if (answers) {
       const next = stretchOf(turn, answers);
-      if (next !== now && !frame && passesOver(steps[place + 1], answers)) return;
       if (answers !== "own" && next !== now) {
         const isBack = givesBack(steps.slice(place + 1), next);
         const runner = leads(conversation, turn);
@@ -587,15 +590,6 @@ function stretchOf(turn: Turn<SessionView>, writer: Writer): string {
   return JSON.stringify([writer.model_name, writer.from, writer.because ?? null]);
 }
 
-/**
- * Whether `step` gives the work to another session for the model that `writer` came in for, so
- * `writer`, which has said nothing, is no part of what a person follows.
- */
-function passesOver<F>(step: Step<F> | undefined, writer: Writer): boolean {
-  const tookOver = step?.takesOver && step.turn.session.took_over;
-  return writer !== "own" && tookOver?.from === writer.from;
-}
-
 /** Whether `stretch`, which `after` goes on with, ends where the session's own model is back. */
 function givesBack<F>(after: readonly Step<F>[], stretch: string): boolean {
   const end = after.find(
@@ -641,15 +635,24 @@ function swap(session: SessionView, runner: string, standIn: StandInView, isBack
 /** `next` goes on with the work of `before` on another model. */
 function takeover(role: string, before: SessionView, next: SessionView): Relay {
   const { took_over, model_name: to } = next;
-  const from = took_over?.from ?? before.stand_in?.model_name ?? before.model_name;
-  const why = took_over ? `${from} ${wordsOf(took_over.because)}.` : "A person changed the model.";
+  const answered = before.stand_in?.model_name ?? before.model_name;
+  // A CLI can try to move to a model that the organization does not allow, which does nothing.
+  const wasCut = took_over?.because === "not_allowed" && took_over.from !== answered;
+  const from = took_over && !wasCut ? took_over.from : answered;
   const on = from === to ? ` on ${cliName(next)}` : "";
+  let why = "A person changed the model.";
+  if (took_over) {
+    const words = wordsOf(took_over.because);
+    why = wasCut
+      ? `${cliName(before)} tried to move to ${took_over.from}, which ${words}.`
+      : `${from} ${words}.`;
+  }
   return {
     session: next.id,
     figure: relay(
       { name: from, cli: before.cli ?? null },
       { name: to, cli: next.cli ?? null },
-      labelOfSession(took_over),
+      labelOfSession(took_over, from),
     ),
     sentence: `${why} ${role} goes on with ${to}${on}, which gets the files as they are and a summary.`,
     listOf: null,

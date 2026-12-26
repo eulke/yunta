@@ -38,14 +38,11 @@ use yunta_domain::learning::{
     DEFAULT_LEARNING_REJECT_COOLDOWN_MS,
 };
 use yunta_domain::metrics::MetricsSummaryView;
-use yunta_domain::model::{
-    name_of, same_model, Candidate, ExactModel, Fallback, Model, ModelRule, RunModels,
-};
+use yunta_domain::model::{name_of, Candidate, ExactModel, Fallback, ModelRule, RunModels};
 use yunta_domain::naming::{resolve_workspace_names, ResolvedWorkspaceNames};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::rag::RagReplayKey;
 use yunta_domain::scheduler::{next, next_for_call, prefix_step, project_call_state, Step};
-use yunta_domain::session_model::ModelSaid;
 use yunta_domain::workflow::{parse_workflow, NodeKind, PromptSource, Workflow};
 use yunta_exec::command::run_confined_command;
 use yunta_forge::port::{ForgeFactory, ForgePort, StaticForgeFactory};
@@ -68,7 +65,6 @@ use yunta_protocol::views::{
     VerifyReport, VoiceMessage, WorkflowInputView,
 };
 use yunta_providers::declaration::ProviderDeclaration;
-use yunta_providers::port::ModelReport;
 use yunta_sandbox::compose::{
     ComposeBackend, ComposeEnvManager, ProvisionedEnvironment, TeardownReport,
 };
@@ -6045,53 +6041,13 @@ impl Engine {
     ) -> Option<String> {
         let model = runner.model.as_deref()?;
         let cli = runner.declaration.builtin;
-        let listed = || self.listed_model(config, &runner.provider_id, cli, model);
-        let name = runner.model_name.clone();
-        let name = name.or_else(|| listed().map(|listed| listed.name));
-        Some(name.unwrap_or_else(|| name_of(cli, model)))
-    }
-
-    /// `report` of a session that was asked to run `asked`, as the log keeps it: with the name
-    /// its provider's list has for the model, and the level that model runs at when the CLI does
-    /// not say it.
-    pub(crate) fn said_of_model(
-        &self,
-        config: &Config,
-        asked: &ExactModel,
-        report: ModelReport,
-    ) -> ModelSaid {
-        let listed = self.listed_model(config, &asked.provider, asked.cli, &report.model);
-        let level = || {
-            let listed = listed.as_ref()?;
-            listed
-                .effort_for(asked.effort.as_deref())
-                .map(str::to_owned)
+        let listed = || {
+            let offered = self.offered_models(config);
+            let offered = offered.of(&config.host, &runner.provider_id);
+            offered.known_as(model).map(|listed| listed.name.clone())
         };
-        ModelSaid {
-            effort: report.effort.clone().or_else(level),
-            model_name: listed.as_ref().map_or_else(
-                || name_of(asked.cli, &report.model),
-                |listed| listed.name.clone(),
-            ),
-            model: report.model,
-            instead_of: report.instead_of,
-            because: report.because,
-        }
-    }
-
-    /// The one that `id` is among the models `provider` of `config` offers, by any of the IDs a
-    /// model goes by.
-    pub(crate) fn listed_model(
-        &self,
-        config: &Config,
-        provider: &ProviderId,
-        cli: Option<KnownCli>,
-        id: &str,
-    ) -> Option<Model> {
-        let offered = self.offered_models(config).of(&config.host, provider);
-        let is_it = |model: &&Model| same_model(cli, &model.id, id) == Some(true);
-        let listed = offered.model(id).or(offered.models.iter().find(is_it));
-        listed.cloned()
+        let name = runner.model_name.clone().or_else(listed);
+        Some(name.unwrap_or_else(|| name_of(cli, model)))
     }
 
     /// Use the caller's scoped configuration so remote status omits personal runners.

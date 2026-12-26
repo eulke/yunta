@@ -68,16 +68,8 @@ impl SessionModels {
                 effort,
                 ..
             } => {
-                let unsaid = by_its_rule(provider, *cli, None, effort.clone());
-                let asked = if model == UNSAID {
-                    unsaid
-                } else {
-                    ExactModel {
-                        id: model.clone(),
-                        name: model_name.clone().unwrap_or_else(|| name_of(*cli, model)),
-                        ..unsaid
-                    }
-                };
+                let name = model_name.as_deref();
+                let asked = asked_model(provider, *cli, model, name, effort.clone());
                 self.0.insert(session.clone(), SessionModel::asked(asked));
             }
             EventBody::SessionModelResolved { session, said } => {
@@ -95,6 +87,26 @@ impl SessionModels {
 
     pub(crate) fn take(&mut self, session: &SessionId) -> Option<SessionModel> {
         self.0.remove(session)
+    }
+}
+
+/// The model that a session is asked to run, as its opening records it: `model` is [`UNSAID`]
+/// when it leaves it to its CLI.
+pub(crate) fn asked_model(
+    provider: &ProviderId,
+    cli: Option<KnownCli>,
+    model: &str,
+    name: Option<&str>,
+    effort: Option<String>,
+) -> ExactModel {
+    let unsaid = by_its_rule(provider, cli, None, effort);
+    if model == UNSAID {
+        return unsaid;
+    }
+    ExactModel {
+        id: model.to_owned(),
+        name: name.map_or_else(|| name_of(cli, model), str::to_owned),
+        ..unsaid
     }
 }
 
@@ -187,21 +199,22 @@ pub(crate) fn sessions_that_went_on(events: &[Event]) -> BTreeMap<SessionId, Wen
     went_on.collect()
 }
 
-/// Which model of `lost`, a session that `cause` ended, could not go on. When its CLI had moved
-/// to one the organization does not allow, what people need to know is why it moved.
+/// Which model of `lost`, a session that `cause` ended, could not go on. When its CLI tried to go
+/// on with one the organization does not allow, what people need to know is why it moved.
 fn could_not_go_on(lost: &SessionModel, cause: &SessionFailureCause) -> TookOverView {
-    let disallowed = matches!(cause, SessionFailureCause::DisallowedModel { .. });
-    let moved = lost.last_stand_in().filter(|_| disallowed);
-    if let Some((moved, why)) = moved.and_then(|moved| Some((moved, moved.because?))) {
-        return TookOverView {
-            from: moved.from.clone(),
-            because: why,
-        };
-    }
-    let lost = moved.map_or_else(|| lost.now(), |moved| &moved.model);
+    let ran = &lost.now().name;
+    let (from, because) = match cause {
+        SessionFailureCause::DisallowedModel { stand_in, .. } => {
+            let forbidden = (&stand_in.model_name, RelayCause::NotAllowed);
+            // One that ran until the organization forbade it is itself who could not go on.
+            let moved = stand_in.because.filter(|_| stand_in.model_name != *ran);
+            moved.map_or(forbidden, |because| (&stand_in.from, because))
+        }
+        _ => (ran, RelayCause::from(cause)),
+    };
     TookOverView {
-        from: lost.name.clone(),
-        because: RelayCause::from(cause),
+        from: from.clone(),
+        because,
     }
 }
 
@@ -712,6 +725,8 @@ pub(crate) fn nobody_left(
 
 #[cfg(test)]
 mod tests {
+    use yunta_domain::session_model::ModelSaid;
+
     use super::*;
 
     /// The reviewer whose CLI moved can still run its own model, and the other one already did,
@@ -752,6 +767,30 @@ mod tests {
             assert!(differ.alike.unwrap().contains(" both ran on Haiku 5.5"));
             assert_eq!(count(None).counted.len(), 2);
         }
+    }
+
+    /// An organization can forbid the model that a CLI had moved to a while before. That one is
+    /// who could not go on then, and not the one it came in for.
+    #[test]
+    fn a_model_that_ran_until_it_was_forbidden_is_who_could_not_go_on() {
+        let claude = ProviderId::parse("claude").unwrap();
+        let cli = Some(KnownCli::Claude);
+        let opus = asked_model(&claude, cli, "claude-opus-5-6", Some("Opus 5.6"), None);
+        let mut lost = SessionModel::asked(opus);
+        lost.hears(&ModelSaid {
+            model: "claude-haiku-5-5".to_owned(),
+            model_name: "Haiku 5.5".to_owned(),
+            effort: None,
+            instead_of: Some("claude-opus-5-6".to_owned()),
+            because: Some(RelayCause::Overloaded),
+        });
+        let cause = SessionFailureCause::DisallowedModel {
+            stand_in: lost.stand_in_view().unwrap(),
+            detail: String::new(),
+        };
+        let took_over = could_not_go_on(&lost, &cause);
+        let read = (took_over.from.as_str(), took_over.because);
+        assert_eq!(read, ("Haiku 5.5", RelayCause::NotAllowed));
     }
 
     #[test]

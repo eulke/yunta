@@ -650,6 +650,13 @@ impl ProviderModels {
         self.models.iter().find(|model| model.id == id)
     }
 
+    /// The model that `id` is, by any of the IDs a model goes by.
+    #[must_use]
+    pub fn known_as(&self, id: &str) -> Option<&Model> {
+        let is_it = |model: &&Model| same_model(self.cli, &model.id, id) == Some(true);
+        self.model(id).or_else(|| self.models.iter().find(is_it))
+    }
+
     /// The model `rule` stands for today. `None` when the provider does not list it.
     #[must_use]
     pub fn today(&self, rule: &ModelRule) -> Option<&Model> {

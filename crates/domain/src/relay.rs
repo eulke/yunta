@@ -14,6 +14,7 @@
 //! in `yunta_render::relay`. The web reads the same in `web/src/features/models/relay.ts`, and the
 //! cases of `crates/testkit/data/relay.json` hold both.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -58,7 +59,7 @@ impl SessionRecord for ReceiptSession {
             task: self.task.as_ref().map(|task| task.as_str()),
             role: self.role.as_ref().map(|role| role.as_str()),
             provider: self.provider.as_str(),
-            cli: KnownCli::lookup(self.provider.as_str()),
+            cli: self.cli,
             model: &self.model,
             model_name: &self.model_name,
             effort: None,
@@ -181,13 +182,13 @@ fn can_be(one: &SessionFacts<'_>, other: &SessionFacts<'_>) -> bool {
 }
 
 /// A model that wrote part of a conversation, or was asked to.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Speaker<'a> {
     name: &'a str,
     effort: Option<&'a str>,
     cli: Option<KnownCli>,
     /// Why it came in, beside it. Absent where nothing asks.
-    label: Option<&'static str>,
+    label: Option<Cow<'static, str>>,
 }
 
 impl<'a, S: SessionRecord> Conversation<'a, S> {
@@ -273,7 +274,7 @@ impl<'a, S: SessionRecord> Conversation<'a, S> {
                 .labeled(answers.label);
         }
         let others = self.others();
-        let label = others.last().and_then(|other| other.label);
+        let label = others.last().and_then(|other| other.label.clone());
         let mut figure = Figure::alone(Part::of(&pick, false));
         let mut named = BTreeSet::from([pick.name]);
         for other in others.iter().filter(|other| named.insert(other.name)) {
@@ -327,7 +328,10 @@ impl<'a, S: SessionRecord> Conversation<'a, S> {
         let is_back = turn.is_pick
             && (first.provider, first.model_name) == (session.provider, session.model_name);
         (turn.model_since > 0 && !is_back).then(|| Speaker {
-            label: Some(label_of_session(came_in.facts().took_over)),
+            label: Some(label_of_session(
+                came_in.facts().took_over,
+                first.model_name,
+            )),
             ..asked(&session)
         })
     }
@@ -347,7 +351,7 @@ fn put_there<'a>(session: &SessionFacts<'a>, stand_in: &'a StandInView) -> Speak
         name: &stand_in.model_name,
         effort: stand_in.effort.as_deref(),
         cli: session.cli,
-        label: Some(label_of(stand_in.because)),
+        label: Some(label_of(stand_in.because).into()),
     }
 }
 
@@ -357,11 +361,19 @@ pub fn label_of(because: Option<RelayCause>) -> &'static str {
     because.map_or("no reason given", RelayCause::label)
 }
 
-/// Why a session goes on with another model, beside it. Yunta says what each one took over from,
-/// so one that says nothing is there because a person changed the model.
+/// Why a session goes on with another model, beside a figure that begins with `first`. Yunta says
+/// what each one took over from, so one that says nothing is there because a person changed the
+/// model.
 #[must_use]
-pub fn label_of_session(took_over: Option<&TookOverView>) -> &'static str {
-    took_over.map_or("changed by a person", |it| it.because.label())
+pub fn label_of_session(took_over: Option<&TookOverView>, first: &str) -> Cow<'static, str> {
+    let Some(TookOverView { from, because }) = took_over else {
+        return "changed by a person".into();
+    };
+    // Beside another name alone, it would read as if that one were not allowed.
+    if *because == RelayCause::NotAllowed && from != first {
+        return format!("{from} {}", because.label()).into();
+    }
+    because.label().into()
 }
 
 /// Who answers, in the parts a screen draws: `Opus 5.6 → Opus 4.8`, `GPT 6.3 Astra + GPT 6.2 Sol`,
@@ -373,7 +385,7 @@ pub fn label_of_session(took_over: Option<&TookOverView>) -> &'static str {
 pub struct Figure {
     first: Part,
     rest: Vec<(Joint, Part)>,
-    label: Option<&'static str>,
+    label: Option<Cow<'static, str>>,
 }
 
 /// How a model of a figure follows the one before it.
@@ -442,7 +454,7 @@ impl Figure {
     pub fn relay(
         (from, cli): (&str, Option<KnownCli>),
         (to, next_cli): (&str, Option<KnownCli>),
-        label: &'static str,
+        label: impl Into<Cow<'static, str>>,
     ) -> Self {
         let speaker = |name, cli| Speaker {
             name,
@@ -450,7 +462,7 @@ impl Figure {
             cli,
             label: None,
         };
-        Self::change(&speaker(from, cli), &speaker(to, next_cli)).labeled(Some(label))
+        Self::change(&speaker(from, cli), &speaker(to, next_cli)).labeled(Some(label.into()))
     }
 
     /// The model `words` of `cli` alone, as something says it already with its level.
@@ -506,7 +518,7 @@ impl Figure {
         }
     }
 
-    fn labeled(self, label: Option<&'static str>) -> Self {
+    fn labeled(self, label: Option<Cow<'static, str>>) -> Self {
         Self { label, ..self }
     }
 
@@ -516,11 +528,11 @@ impl Figure {
         std::iter::once((None, &self.first)).chain(rest)
     }
 
-    /// Why the last of its models came in, in two or three words. Absent for a model that never
-    /// gave its place.
+    /// Why the last of its models came in, in a few words. Absent for a model that never gave its
+    /// place.
     #[must_use]
-    pub const fn label(&self) -> Option<&'static str> {
-        self.label
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
     }
 
     /// `Opus 5.6 → Opus 4.8`.
@@ -547,7 +559,7 @@ impl Figure {
 impl fmt::Display for Figure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.names())?;
-        match self.label {
+        match &self.label {
             Some(label) => write!(f, " ({label})"),
             None => Ok(()),
         }

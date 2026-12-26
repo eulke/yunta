@@ -286,20 +286,15 @@
       ]
     },
     {
-      "case": "the next of a role goes on before the one its CLI chose said anything",
+      "case": "the next of a role goes on, because its CLI tried to move to a model the organization does not allow",
       "sessions": [
-        {
-          "id": 1,
-          "provider": "codex",
-          "model_name": "GPT 6.3 Astra",
-          "stand_in": { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" },
-          "is_over": true
-        },
+        { "id": 1, "model_name": "Opus 5.6", "is_over": true },
         {
           "id": 2,
           "goes_on_from": 1,
-          "model_name": "Opus 5.6",
-          "took_over": { "from": "GPT 6.3 Astra", "because": "flagged" }
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "took_over": { "from": "Haiku 5.5", "because": "not_allowed" }
         }
       ],
       "entries": [
@@ -310,46 +305,46 @@
         {
           "name": "builder · build · visit 1",
           "sessions": [1, 2],
-          "plain": "GPT 6.3 Astra → Opus 5.6 (flagged request)",
-          "spoken": "GPT 6.3 Astra then Opus 5.6",
-          "parts": ["[codex] GPT 6.3 Astra (muted)", "then [claude] Opus 5.6"],
-          "head": ["[codex] GPT 6.3 Astra (muted)", "then [claude] Opus 5.6"],
+          "plain": "Opus 5.6 → GPT 6.3 Astra (Haiku 5.5 not allowed)",
+          "spoken": "Opus 5.6 then GPT 6.3 Astra",
+          "parts": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.3 Astra"],
+          "head": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.3 Astra"],
           "thread": [
-            "0 GPT 6.3 Astra (pick)",
+            "0 Opus 5.6 (pick)",
             {
               "session": 2,
-              "figure": "GPT 6.3 Astra → Opus 5.6 (flagged request)",
-              "sentence": "GPT 6.3 Astra does not take requests flagged as unsafe. builder goes on with Opus 5.6, which gets the files as they are and a summary.",
+              "figure": "Opus 5.6 → GPT 6.3 Astra (Haiku 5.5 not allowed)",
+              "sentence": "Claude Code tried to move to Haiku 5.5, which is not allowed by the organization. builder goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
               "list_of": null
             },
-            "1 ┆ Opus 5.6"
+            "1 ┆ GPT 6.3 Astra"
           ],
           "goes_on": true
         }
       ]
     },
     {
-      "case": "the next of a role goes on after the one its CLI chose said something",
+      "case": "the next of a role goes on, because the organization has forbidden the one that answered",
       "sessions": [
         {
           "id": 1,
-          "provider": "codex",
-          "model_name": "GPT 6.3 Astra",
-          "stand_in": { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" },
+          "model_name": "Opus 5.6",
+          "stand_in": { "model_name": "Haiku 5.5", "from": "Opus 5.6", "because": "overloaded" },
           "is_over": true
         },
         {
           "id": 2,
           "goes_on_from": 1,
-          "model_name": "Opus 5.6",
-          "took_over": { "from": "GPT 6.3 Astra", "because": "flagged" }
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "took_over": { "from": "Haiku 5.5", "because": "not_allowed" }
         }
       ],
       "entries": [
         {
           "session": 1,
           "seq": 1,
-          "stand_in": { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" }
+          "stand_in": { "model_name": "Haiku 5.5", "from": "Opus 5.6", "because": "overloaded" }
         },
         { "session": 2, "seq": 1 }
       ],
@@ -357,25 +352,25 @@
         {
           "name": "builder · build · visit 1",
           "sessions": [1, 2],
-          "plain": "GPT 6.3 Astra → Opus 5.6 (flagged request)",
-          "spoken": "GPT 6.3 Astra then Opus 5.6",
-          "parts": ["[codex] GPT 6.3 Astra (muted)", "then [claude] Opus 5.6"],
-          "head": ["[codex] GPT 6.3 Astra (muted)", "then [claude] Opus 5.6"],
+          "plain": "Opus 5.6 → GPT 6.3 Astra (Haiku 5.5 not allowed)",
+          "spoken": "Opus 5.6 then GPT 6.3 Astra",
+          "parts": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.3 Astra"],
+          "head": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.3 Astra"],
           "thread": [
             {
               "session": 1,
-              "figure": "GPT 6.3 Astra → GPT 6.2 Sol (flagged request)",
-              "sentence": "GPT 6.3 Astra does not take requests flagged as unsafe. Codex chose GPT 6.2 Sol.",
-              "list_of": "builder"
-            },
-            "0 ┆ GPT 6.2 Sol",
-            {
-              "session": 2,
-              "figure": "GPT 6.3 Astra → Opus 5.6 (flagged request)",
-              "sentence": "GPT 6.3 Astra does not take requests flagged as unsafe. builder goes on with Opus 5.6, which gets the files as they are and a summary.",
+              "figure": "Opus 5.6 → Haiku 5.5 (overloaded)",
+              "sentence": "Opus 5.6 is overloaded. Claude Code chose Haiku 5.5.",
               "list_of": null
             },
-            "1 ┆ Opus 5.6"
+            "0 ┆ Haiku 5.5",
+            {
+              "session": 2,
+              "figure": "Haiku 5.5 → GPT 6.3 Astra (not allowed)",
+              "sentence": "Haiku 5.5 is not allowed by the organization. builder goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
+              "list_of": null
+            },
+            "1 ┆ GPT 6.3 Astra"
           ],
           "goes_on": true
         }

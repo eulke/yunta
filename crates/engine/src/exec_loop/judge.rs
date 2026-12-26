@@ -2554,6 +2554,7 @@ fn build_and_store_receipt(
                         task: task.clone(),
                         role: review_role.clone(),
                         provider: own.provider.clone(),
+                        cli: own.cli,
                         model: own.id.clone(),
                         model_name: own.name.clone(),
                         goes_on_from: before.map(|before| before.from.clone()),

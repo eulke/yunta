@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use yunta_domain::config::{provider_name, KnownCli};
 use yunta_domain::id::{ProviderId, SessionId};
 use yunta_domain::relay::{conversations, label_of, label_of_session, Conversation, Figure, Turn};
-use yunta_domain::session_model::{RelayCause, StandInView};
+use yunta_domain::session_model::{RelayCause, StandInView, TookOverView};
 use yunta_protocol::views::{NodeRouteView, SessionView, VoiceMessage};
 
 /// Something of a session that a screen shows, as the screen has it.
@@ -242,9 +242,6 @@ impl Thread {
             };
             let next = answers.map_or(now, |writer| stretch_of(turn, writer));
             if let Some(Writer::StandIn(stand_in)) = answers.filter(|_| next != now) {
-                if at.is_none() && passes_over(steps.get(place + 1), stand_in) {
-                    continue;
-                }
                 let after = steps.iter().skip(place + 1);
                 let is_back = gives_back(after, next);
                 let runner = leads(conversation, turn);
@@ -441,16 +438,6 @@ const fn stretch_of<'a>(turn: &Turn<'a, SessionView>, writer: Writer<'a>) -> Str
     }
 }
 
-/// Whether `step` gives the work to another session for the model that `stand_in` came in for, so
-/// `stand_in`, which has said nothing, is no part of what a person follows.
-fn passes_over(step: Option<&Step<'_>>, stand_in: &StandInView) -> bool {
-    let Some(Step::TakesOver { turn, .. }) = step else {
-        return false;
-    };
-    let took_over = turn.session.took_over.as_ref();
-    took_over.is_some_and(|it| it.from == stand_in.from)
-}
-
 /// Whether `stretch`, which the steps `after` go on with, ends where the model it came in for
 /// answers again.
 fn gives_back<'a, 's>(after: impl Iterator<Item = &'s Step<'a>>, stretch: Stretch<'a>) -> bool
@@ -516,18 +503,26 @@ fn takeover(role: &str, before: &SessionView, next: &SessionView) -> Relay {
     let took_over = next.took_over.as_ref();
     let stand_in = before.stand_in.as_ref();
     let answered = stand_in.map_or(&before.model_name, |it| &it.model_name);
-    let from = took_over.map_or(answered, |it| &it.from);
+    // A CLI can try to move to a model that the organization does not allow, which does nothing.
+    let was_cut = |it: &&TookOverView| it.because == RelayCause::NotAllowed && it.from != *answered;
+    let cut = took_over.filter(was_cut);
+    let from = took_over.filter(|_| cut.is_none());
+    let from = from.map_or(answered, |it| &it.from);
     let to = &next.model_name;
     let on = if from == to {
         format!(" on {}", cli_name(next))
     } else {
         String::new()
     };
-    let why = match took_over {
-        Some(it) => format!("{from} {}.", it.because.words()),
-        None => "A person changed the model.".to_owned(),
+    let why = match (cut, took_over) {
+        (Some(it), _) => {
+            let (cli, words) = (cli_name(before), it.because.words());
+            format!("{cli} tried to move to {}, which {words}.", it.from)
+        }
+        (None, Some(it)) => format!("{from} {}.", it.because.words()),
+        (None, None) => "A person changed the model.".to_owned(),
     };
-    let label = label_of_session(took_over);
+    let label = label_of_session(took_over, from);
     Relay {
         session: next.id.clone(),
         nth: 0,

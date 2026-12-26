@@ -5,11 +5,8 @@
 //! the chain was refused, the visit fails with the last refusal and its failure decision asks the
 //! person.
 //!
-//! A CLI can move a session to another model by itself. While somebody comes next in the chain, a
-//! move for a flagged request turns that model down, as a policy that does not allow it does, and
-//! nothing of the turn is taken from the notice on ([`TurnedDown`]). The switch a driver turns off
-//! in its CLI ([`WhenFlagged::HandsOver`]) only spares that request: the rule is here, because not
-//! every CLI has one.
+//! A CLI can move a session to another model by itself. When [`SessionPolicy`] turns that model
+//! down, the session takes nothing of it and ends, and the next one of the chain goes on.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -20,7 +17,7 @@ use serde_json::Value;
 use yunta_contract::rules::{refusal, RuleId};
 use yunta_contract::tools::{tools_for_session, RunTool, SessionNodeKind, SessionToolContext};
 use yunta_domain::check::CheckedWorkflow;
-use yunta_domain::config::{provider_name, AskPolicy, Config, LoadsPolicy};
+use yunta_domain::config::{AskPolicy, Config, LoadsPolicy};
 use yunta_domain::document::{DocumentKind, SpecDocument, TaskItem, TasksDocument};
 use yunta_domain::event::{
     Actor, CapKind, Event, EventBody, Failure, SessionFailureCause as DomainSessionFailureCause,
@@ -31,8 +28,7 @@ use yunta_domain::id::{
     Digest, GateId, NodePath, OptionId, OutputName, RunId, SessionId, StepId, StepKind,
 };
 use yunta_domain::launch::{CredentialSource, LaunchIssue};
-use yunta_domain::model::capital;
-use yunta_domain::session_model::{ModelSaid, RelayCause, SessionModel};
+use yunta_domain::session_model::SessionModel;
 use yunta_domain::workflow::{Independence, NodeCriterion, NodeKind, OutputType, PermissionsMode};
 use yunta_exec::prompt::HandoverDigest;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -43,8 +39,9 @@ use yunta_providers::launch::{
     RunToken, StateAccess,
 };
 use yunta_providers::port::{
-    DefaultPolicyBroker, ModelReport, PolicyBroker, Session, SessionEnd, SessionEvent,
-    SessionFailureCause, SessionSpec, StopReason as ProviderStopReason, Turn, Usage, WhenFlagged,
+    DefaultPolicyBroker, ModelReport, PermissionDecision, PolicyBroker, Session, SessionEnd,
+    SessionEvent, SessionFailureCause, SessionSpec, StopReason as ProviderStopReason, Turn, Usage,
+    WhenFlagged,
 };
 use yunta_providers::skills::SkillSpec;
 use yunta_sandbox::hardlink::verify_no_hardlink_aliases;
@@ -71,13 +68,14 @@ use crate::exec_loop::prompt::{
     collect_resolved_parked_context, line_of_the_step, load_and_render_prompt, load_node_skills,
     resolve_context_reads, resolve_line, resolve_scope_patterns, ResolvedRunner,
 };
+use crate::exec_loop::session_policy::{SessionPolicy, TurnedDown};
 use crate::exec_loop::witness::{CertificateCheck, LoginChange, LoginWatch};
 use crate::exec_loop::{
     collect_approved_judge_paths, compute_run_changed_paths, effective_inline_limit,
     next_temp_nonce, short_run_id, LiveSessionHandle, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::model_picks::Reviewers;
-use crate::model_views::{reviews_done, reviews_of, Reviews, SessionModels, UNSAID};
+use crate::model_views::{asked_model, reviews_done, reviews_of, Reviews, UNSAID};
 use crate::reach::Place;
 use crate::refusal::LaunchFailure;
 use crate::session_links::{SessionLinks, Work};
@@ -1063,7 +1061,7 @@ pub(crate) struct OpenTaskSession {
     /// Whether the model it says is the one its provider runs by default in this run.
     runs_the_default: bool,
     model: SessionModel,
-    when_flagged: WhenFlagged,
+    policy: Arc<SessionPolicy>,
     writes_tree: bool,
     redactor: yunta_sandbox::env::SecretRedactor,
     session: Session,
@@ -1107,41 +1105,10 @@ enum SessionExit {
     Unexplained(DomainSessionFailureCause),
 }
 
-/// A model that a CLI moved to by itself and that does not go on with the work of the session.
-/// `detail` says what happened, in whole sentences.
-enum TurnedDown {
-    /// It would answer a request that was flagged as unsafe, and somebody comes next in the line.
-    /// The log does not say that it ran: it was cut before its first word.
-    Flagged { detail: String, model: String },
-    /// The organization does not allow it.
-    Disallowed { detail: String },
-}
-
-impl TurnedDown {
-    /// The same runner would meet it again, so only another one can go on.
-    fn exit(self) -> SessionExit {
-        match self {
-            Self::Flagged { detail, .. } => SessionExit::Handover {
-                detail: format!("flagged_request: {detail}"),
-                cause: DomainSessionFailureCause::FlaggedRequest,
-            },
-            Self::Disallowed { detail } => SessionExit::Handover {
-                detail: format!("disallowed_model: {detail}"),
-                cause: DomainSessionFailureCause::DisallowedModel { detail },
-            },
-        }
-    }
-
-    /// Whether `event` is still taken in the turn of this model: what the turn used and its end,
-    /// and for a model that the log keeps, what its CLI says of it.
-    fn takes(&self, event: &SessionEvent) -> bool {
-        match event {
-            SessionEvent::Usage(_) | SessionEvent::TurnEnded { .. } | SessionEvent::Ended(_) => {
-                true
-            }
-            SessionEvent::Model(_) => matches!(self, Self::Disallowed { .. }),
-            _ => false,
-        }
+impl SessionExit {
+    /// The same runner would meet that model again, so only another one can go on.
+    fn turned_down(TurnedDown { cause, detail, .. }: TurnedDown) -> Self {
+        Self::Handover { cause, detail }
     }
 }
 
@@ -1186,53 +1153,32 @@ impl OpenTaskSession {
         )
     }
 
-    /// Takes in what the CLI says of its model, and gives the model back when it does not go on
-    /// with the work. The log keeps what it said, and whatever asks what this session runs reads
-    /// it from there on.
+    /// Takes in what the CLI says of its model, and gives back the one that the policy of the
+    /// session, by its `decision`, turned down. The log keeps what the CLI said of any other, and
+    /// whatever asks what this session runs reads it from there on.
     fn hears_model(
         &mut self,
         engine: &Engine,
         report: ModelReport,
+        decision: &PermissionDecision,
     ) -> Result<Option<TurnedDown>, ProtocolError> {
-        let said = engine.said_of_model(&self.inv.launch_config, self.model.own(), report);
-        if !self.model.is_news(&said) {
-            return Ok(None);
+        if let PermissionDecision::Deny { .. } = decision {
+            return Ok(self.policy.turned_down());
         }
-        // First, so that a forbidden model a flagged request leads to counts as flagged.
-        if let Some(turned_down) = self.flagged_model(&said) {
-            return Ok(Some(turned_down));
+        let said = self.policy.said_of(self.model.own(), report);
+        if self.model.is_news(&said) {
+            engine.append_next_event(
+                &self.inv.run_id,
+                Actor::engine(),
+                EventBody::SessionModelResolved {
+                    session: self.session_id.clone(),
+                    said: said.clone(),
+                },
+            )?;
+            self.model.hears(&said);
+            self.observe_model(engine, true, &[]);
         }
-        engine.append_next_event(
-            &self.inv.run_id,
-            Actor::engine(),
-            EventBody::SessionModelResolved {
-                session: self.session_id.clone(),
-                said: said.clone(),
-            },
-        )?;
-        self.model.hears(&said);
-        self.observe_model(engine, true, &[]);
-        let disallowed = self.disallowed_model(engine);
-        Ok(disallowed.map(|detail| TurnedDown::Disallowed { detail }))
-    }
-
-    /// The model `said` moves this session to because of a flagged request, while such a request
-    /// goes to the next one of the line. It is asked of the session's model and not of `said`,
-    /// because a CLI gives the same reason with another ID of the model that already runs.
-    fn flagged_model(&self, said: &ModelSaid) -> Option<TurnedDown> {
-        if self.when_flagged != WhenFlagged::HandsOver {
-            return None;
-        }
-        let mut model = self.model.clone();
-        model.hears(said);
-        let flagged = Some(RelayCause::Flagged);
-        let ran = &model.stand_in().filter(|it| it.because == flagged)?.model;
-        Some(TurnedDown::Flagged {
-            detail: model
-                .stand_in_view()?
-                .sentence(&provider_name(&ran.provider, ran.cli), false),
-            model: ran.id.clone(),
-        })
+        Ok(None)
     }
 
     /// Keeps among what the provider runs the model of this session, once its CLI `named` it,
@@ -1247,22 +1193,6 @@ impl OpenTaskSession {
             self.runs_the_default,
             available,
         );
-    }
-
-    /// Why this session cannot go on: its CLI moved to a model that the organization does not
-    /// allow.
-    fn disallowed_model(&self, engine: &Engine) -> Option<String> {
-        let policy = engine.active_policy()?;
-        let runs = &self.model.stand_in()?.model;
-        let config = &self.inv.launch_config;
-        let listed = engine.listed_model(config, &runs.provider, runs.cli, &runs.id);
-        let id = listed.map_or_else(|| runs.id.clone(), |listed| listed.id);
-        let provider = runs.provider.as_str();
-        let refused = policy.check_provider_and_model(provider, runs.cli, Some(&id));
-        let (rule, message) = refused.err()?;
-        let cli = provider_name(&runs.provider, runs.cli);
-        let moved = self.model.stand_in_view()?.sentence(&cli, false);
-        Some(format!("[{rule}] {moved} {}", capital(&message)))
     }
 
     /// Whether it left the person a decision that whoever goes on with its work starts with.
@@ -1334,8 +1264,8 @@ impl OpenTaskSession {
                     return Ok(SessionExit::Visit(VisitOutcome::Parked));
                 }
             }
-            if let Some(detail) = self.disallowed_model(engine) {
-                return Ok(TurnedDown::Disallowed { detail }.exit());
+            if let Some(model) = self.policy.turned_down() {
+                return Ok(SessionExit::turned_down(model));
             }
             let project_id = self
                 .inv
@@ -1525,7 +1455,13 @@ impl OpenTaskSession {
                     }
                 };
                 // A CLI writes on until the interrupt reaches it.
-                if turned_down.as_ref().is_some_and(|model| !model.takes(&ev)) {
+                let is_of_the_end = matches!(
+                    ev,
+                    SessionEvent::Usage(_)
+                        | SessionEvent::TurnEnded { .. }
+                        | SessionEvent::Ended(_)
+                );
+                if turned_down.is_some() && !is_of_the_end {
                     continue;
                 }
                 match ev {
@@ -1597,13 +1533,10 @@ impl OpenTaskSession {
                             );
                         }
                     }
-                    SessionEvent::Model(report) => {
-                        let model = self.hears_model(engine, report)?;
-                        if turned_down.is_none() && model.is_some() {
-                            turned_down = model;
+                    SessionEvent::Model { report, decision } => {
+                        turned_down = self.hears_model(engine, report, &decision)?;
+                        if turned_down.is_some() {
                             had_failed = terminal_fail.is_some();
-                            // Before the interrupt, which a call of its tools can outrun.
-                            self.tool_server.session_is_over();
                             // best-effort: end a turn that nothing more is taken of.
                             let _ = self.session.control.interrupt().await;
                         }
@@ -1687,7 +1620,9 @@ impl OpenTaskSession {
                         terminal_fail.get_or_insert(cause);
                         break;
                     }
-                    SessionEvent::Model(report) => late_reports.push(report),
+                    SessionEvent::Model { report, decision } => {
+                        late_reports.push((report, decision));
+                    }
                     _ => {}
                 }
             }
@@ -1746,9 +1681,9 @@ impl OpenTaskSession {
                     return Ok(SessionExit::Visit(VisitOutcome::Parked));
                 }
                 if latest.status == yunta_domain::event::RunStatus::Stopped {
-                    for report in late_reports {
+                    for (report, decision) in late_reports {
                         // best-effort: a closing run can refuse one more event.
-                        let _ = self.hears_model(engine, report);
+                        let _ = self.hears_model(engine, report, &decision);
                     }
                     // best-effort: record final turn usage while run log is still non-final.
                     let _ = active.finish(
@@ -1773,23 +1708,18 @@ impl OpenTaskSession {
                     return Ok(SessionExit::Visit(VisitOutcome::Parked));
                 }
             }
-            for report in late_reports {
-                if matches!(turned_down, Some(TurnedDown::Flagged { .. })) {
+            for (report, decision) in late_reports {
+                if turned_down.is_some() {
                     break;
                 }
-                let model = self.hears_model(engine, report)?;
-                if turned_down.is_none() && model.is_some() {
-                    turned_down = model;
-                    had_failed = terminal_fail.is_some();
-                }
+                turned_down = self.hears_model(engine, report, &decision)?;
+                had_failed = terminal_fail.is_some();
             }
             if turned_down.is_none() && !last_words.is_empty() {
                 self.last_response_text = last_words;
             }
-            let ran = match &turned_down {
-                Some(TurnedDown::Flagged { model, .. }) => model,
-                _ => &self.model.now().id,
-            };
+            let ran = turned_down.as_ref().map(|it| &it.model);
+            let ran = ran.unwrap_or(&self.model.now().id);
             active.finish(
                 engine,
                 EventBody::TurnFinished {
@@ -1811,7 +1741,7 @@ impl OpenTaskSession {
             );
 
             if let Some(turned_down) = turned_down.filter(|_| !had_failed) {
-                return Ok(turned_down.exit());
+                return Ok(SessionExit::turned_down(turned_down));
             }
             if let Some(cause) = terminal_fail {
                 match cause {
@@ -3956,6 +3886,24 @@ async fn run_assigned_session(
             } else {
                 WhenFlagged::CliChooses
             };
+            let model = runner.model.clone().unwrap_or_else(|| UNSAID.to_owned());
+            let model_name = engine.name_of_asked_model(&inv.launch_config, runner);
+            let asked = asked_model(
+                &runner.provider_id,
+                runner.declaration.builtin,
+                &model,
+                model_name.as_deref(),
+                requested_effort.clone(),
+            );
+            let offered = engine.offered_models(&inv.launch_config);
+            let policy = Arc::new(SessionPolicy::new(
+                Arc::clone(&policy),
+                tool_server.gate(),
+                asked.clone(),
+                offered.of(&inv.launch_config.host, &runner.provider_id),
+                engine.runtime_handle().active_policy,
+                when_flagged,
+            ));
             let session_spec = SessionSpec {
                 when_flagged,
                 process_mark,
@@ -4080,35 +4028,26 @@ async fn run_assigned_session(
                 node: inv.node.clone(),
                 visit: inv.visit,
                 provider: runner.provider_id.clone(),
-                model: runner.model.clone().unwrap_or_else(|| UNSAID.to_owned()),
-                model_name: engine.name_of_asked_model(&inv.launch_config, runner),
+                model,
+                model_name,
                 cli: runner.declaration.builtin,
                 effort: requested_effort.clone(),
                 runner_name: yunta_domain::id::RunnerName::parse(&runner.name).ok(),
                 resume_handle: opened_handle,
                 launch: session_launch,
             }];
-            let mut models = SessionModels::default();
-            opening.iter().for_each(|body| models.read(body));
-            if let (Some(asked), Some(report)) =
-                (models.of(&session_id), session.control.opened_with())
-            {
-                let said = engine.said_of_model(&inv.launch_config, asked.own(), report);
-                let named = EventBody::SessionModelResolved {
+            let mut model = SessionModel::asked(asked);
+            let opened_with = session.control.opened_with();
+            let goes_on =
+                |report: &ModelReport| policy.authorize_model(report) == PermissionDecision::Allow;
+            if let Some(report) = opened_with.filter(goes_on) {
+                let said = policy.said_of(model.own(), report);
+                model.hears(&said);
+                opening.push(EventBody::SessionModelResolved {
                     session: session_id.clone(),
                     said,
-                };
-                models.read(&named);
-                opening.push(named);
+                });
             }
-            let model = models.take(&session_id);
-            let model = model.ok_or_else(|| {
-                ProtocolError::new(
-                    ErrorCode::Internal,
-                    None,
-                    "a session opened without a model",
-                )
-            })?;
             let observed_available_models = session.control.observed_available_models();
             let handshake_named_it = opening.len() > 1;
             let opening = opening.into_iter().map(|body| (Actor::engine(), body));
@@ -4210,7 +4149,7 @@ async fn run_assigned_session(
                 runs_the_default: runner.model.is_none()
                     && inv.loads == inv.state.config.default_loads,
                 model,
-                when_flagged,
+                policy,
                 writes_tree,
                 redactor: session_redactor,
                 session,

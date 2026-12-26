@@ -1319,7 +1319,7 @@ async fn handle_acp_update(
                         .unwrap_or_default();
                     crate::activity::end_prose(tx, tail).await;
                     // best-effort: receiver may have dropped on session close.
-                    let _ = tx.send(SessionEvent::Model(report)).await;
+                    let _ = tx.send(SessionEvent::model(policy.as_ref(), report)).await;
                 }
             }
             acp_schema::SessionUpdate::Notice(notice) => {

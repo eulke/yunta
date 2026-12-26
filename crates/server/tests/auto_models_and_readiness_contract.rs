@@ -958,8 +958,9 @@ impl ProviderRuntime for ModelAndResumeRecordingDriver {
             let mcp_socket = spec.mcp_socket.clone();
             tokio::spawn(async move {
                 // Names the model after the session opened, as the `init` of Claude Code does.
+                let named = ModelReport::of(resolved_model);
                 let _ = ev_tx
-                    .send(SessionEvent::Model(ModelReport::of(resolved_model)))
+                    .send(SessionEvent::model(spec.policy.as_ref(), named))
                     .await;
                 while let Some(turn) = turn_rx.recv().await {
                     let ord = turn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
