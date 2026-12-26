@@ -9,7 +9,7 @@ use ratatui::Frame;
 use surco_tokens::Tone;
 use yunta_domain::event::{DecisionKind, RunStatus};
 use yunta_protocol::methods::{Method, Role};
-use yunta_render::session_model::SessionModelWords;
+use yunta_render::relay::conversation_of;
 use yunta_render::views::{
     decision_kind_label, run_status_label, run_status_tone, stop_reason_label,
 };
@@ -670,17 +670,14 @@ fn render_inspector(
         add(verdict, digest.to_string(), Tone::Default);
     } else {
         if let Some(session) = run.sessions.iter().find(|s| s.active) {
-            let words = SessionModelWords::of(session);
             add(
                 "Session",
                 format!("{} / {}", session.node, session.runner),
                 Tone::Default,
             );
-            add("Model", theme.words(&words.pick).to_string(), Tone::Default);
-            for sentence in &words.others {
-                for chunk in hard_wrap_tokens(&theme.words(sentence), w) {
-                    add("", chunk, Tone::Muted);
-                }
+            if let Some(conversation) = conversation_of(&run.sessions, &session.id) {
+                let model = theme.words(&conversation.figure().names());
+                add("Model", model, Tone::Default);
             }
         }
         let cap = if run.usage.cap > 0 {

@@ -31,7 +31,7 @@ use yunta_render::model_picker::ModelLists;
 use yunta_render::plan::{
     applied_lines, format_plan_review_message, goes_on_lines, PlanReviewMessage,
 };
-use yunta_render::session_model::{AnswerAuthor, AnswerAuthors};
+use yunta_render::relay::{Beside, Entry, Relay};
 use yunta_render::views::ordered_runs;
 
 /// Maximum automatic follow-up `decision.get` retries when replies arrive with `revision: None`,
@@ -56,12 +56,10 @@ pub const MAX_VOICE_LINES: usize = 200;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum VoiceLine {
     Said(String),
-    /// Who wrote the answer below, when that is not the model of its session. `name` reads in
-    /// full ink and `why` muted. A line that goes on from the one above has no `name`.
-    By {
-        name: String,
-        why: String,
-    },
+    /// Who wrote the answer below, when that is not the model a person picked.
+    By(String),
+    /// Another model comes in here, and why.
+    Relay(String),
 }
 
 fn say(text: &str, width: usize, rows: &mut Vec<VoiceLine>) {
@@ -71,17 +69,11 @@ fn say(text: &str, width: usize, rows: &mut Vec<VoiceLine>) {
     }
 }
 
-fn written_by(author: &AnswerAuthor, width: usize) -> Vec<VoiceLine> {
-    let wrapped = crate::geometry::hard_wrap_tokens(&author.to_string(), width).into_iter();
-    let lines = wrapped.enumerate().map(|(at, line)| {
-        let (name, why) = match line.strip_prefix(author.name.as_str()) {
-            Some(why) if at == 0 => (author.name.clone(), why.to_owned()),
-            _ if at == 0 => (line, String::new()),
-            _ => (String::new(), line),
-        };
-        VoiceLine::By { name, why }
-    });
-    lines.collect()
+fn say_relays(relays: &[Relay], width: usize, rows: &mut Vec<VoiceLine>) {
+    for relay in relays {
+        let wrapped = crate::geometry::hard_wrap_tokens(&relay.sentence, width).into_iter();
+        rows.extend(wrapped.map(VoiceLine::Relay));
+    }
 }
 
 /// The weighted tokens `g` / `Space g` add to a run's budget: a fixed step that lets a stopped run
@@ -2090,17 +2082,27 @@ impl TuiApp {
     /// Join text before wrapping so a provider fragment never forces a line break.
     pub(crate) fn voice_lines(&self, width: usize) -> Vec<VoiceLine> {
         let mut rows = Vec::new();
-        let mut authors = AnswerAuthors::default();
+        let entries = self.voice.iter().enumerate();
+        let entries: Vec<_> = entries
+            .map(|(at, msg)| Entry::of_message(at, msg))
+            .collect();
+        let run = self.active_run.as_ref();
+        let beside = run.map(|run| Beside::of(&run.sessions, &entries));
+        let beside = beside.unwrap_or_default();
         let mut previous = None;
         let mut row = String::new();
-        let mut messages = self.voice.iter().peekable();
-        while let Some(msg) = messages.next() {
+        let mut messages = self.voice.iter().enumerate().peekable();
+        while let Some((at, msg)) = messages.next() {
             let cursor = msg.cursor();
+            let relays = beside.relays_before(at);
             if msg.tool_call.is_some() {
                 say(&row, width, &mut rows);
                 row.clear();
+                say_relays(relays, width, &mut rows);
                 let mut calls = vec![msg];
-                while let Some(next) = messages.next_if(|m| cursor.groups_with(&m.cursor())) {
+                while let Some((_, next)) =
+                    messages.next_if(|(_, m)| cursor.groups_with(&m.cursor()))
+                {
                     calls.push(next);
                 }
                 self.tool_lines(&calls, width, &mut rows);
@@ -2112,9 +2114,10 @@ impl TuiApp {
                 .is_some_and(|prev| cursor.continues_prose(prev))
             {
                 say(&row, width, &mut rows);
-                if msg.kind == "voice" {
-                    let author = authors.of_next(&msg.session_id, msg.stand_in.as_deref());
-                    rows.extend(author.into_iter().flat_map(|it| written_by(&it, width)));
+                say_relays(relays, width, &mut rows);
+                if let Some(author) = beside.other_author(at) {
+                    let name = crate::geometry::hard_wrap_tokens(&author.name, width);
+                    rows.extend(name.into_iter().map(VoiceLine::By));
                 }
                 row = format!("[#{} {}] ", msg.seq, msg.kind);
                 if let Some(run) = self.active_run.as_ref().filter(|r| r.sessions.len() > 1) {
@@ -2127,6 +2130,7 @@ impl TuiApp {
             previous = Some(cursor);
         }
         say(&row, width, &mut rows);
+        say_relays(&beside.at_the_end, width, &mut rows);
         rows
     }
 
@@ -6878,8 +6882,7 @@ mod voice_tests {
     fn voice(app: &TuiApp) -> Vec<String> {
         let lines = app.voice_lines(78).into_iter();
         let lines = lines.map(|line| match line {
-            VoiceLine::Said(text) => text,
-            VoiceLine::By { name, why } => name + &why,
+            VoiceLine::Said(text) | VoiceLine::By(text) | VoiceLine::Relay(text) => text,
         });
         lines.collect()
     }
@@ -6911,7 +6914,7 @@ mod voice_tests {
         ] {
             app.apply_news(News::VoiceReceived(VoiceMessage {
                 run_id: run.id.clone(),
-                session_id: yunta_domain::id::SessionId::example(),
+                session_id: run.sessions[0].id.clone(),
                 seq,
                 tool_call: None,
                 turn: Some(1),
@@ -6965,9 +6968,9 @@ mod voice_tests {
             voice(&app),
             [
                 format!("[#1 voice] {step} / visit 1  Fable wrote this"),
-                "Fable 5.2 ran out of quota. builder goes on with GPT 6.2 Sol, which gets the f"
+                "Fable 5.2 ran out of quota. builder goes on with GPT 6.2 Sol, which gets the "
                     .to_owned(),
-                "iles as they are and a summary.".to_owned(),
+                "files as they are and a summary.".to_owned(),
                 "GPT 6.2 Sol".to_owned(),
                 format!("[#1 voice] {step} / visit 1  Sol wrote this"),
             ]

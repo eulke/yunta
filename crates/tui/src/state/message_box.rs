@@ -13,7 +13,7 @@ use yunta_domain::id::{RunId, SessionId};
 use yunta_domain::outline::RouteStop;
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::SessionView;
-use yunta_render::session_model::SessionModelWords;
+use yunta_render::relay::{conversation_of, role_of};
 
 use super::{RunDetailTab, RunWords, TuiApp, UpdateOutcome};
 use crate::intent::{Effect, TextEditBuffer};
@@ -49,12 +49,10 @@ enum Addressee {
 pub(crate) struct Recipient {
     pub(crate) step: String,
     pub(crate) runner: Option<String>,
-    /// `Opus 5.6 · High`, once the run says it.
+    /// `Opus 5.6 · High`, once the run says it, or `Opus 5.6 → Opus 4.8` when another one answers.
     pub(crate) model: Option<String>,
     /// Which visit of the step this is, from 1.
     pub(crate) visit: u32,
-    /// A sentence for each model that took the place of that one.
-    pub(crate) others: Vec<String>,
 }
 
 impl MessageBox {
@@ -88,7 +86,6 @@ impl TuiApp {
             runner: first.only_runner().map(ToString::to_string),
             model: self.first_model(first),
             visit: 1,
-            others: Vec::new(),
         });
         self.message_box.open = true;
         self.run_detail_tab = RunDetailTab::Voice;
@@ -187,15 +184,14 @@ impl TuiApp {
         if self.awaits_first_agent() {
             return self.message_box.first.clone();
         }
-        self.draft_agent().map(|session| {
-            let SessionModelWords { pick, others } = SessionModelWords::of(session);
-            Recipient {
-                step: session.node.to_string(),
-                runner: Some(session.runner.clone()),
-                model: Some(pick),
-                visit: session.visit,
-                others,
-            }
+        let session = self.draft_agent()?;
+        let sessions = &self.active_run.as_ref()?.sessions;
+        let conversation = conversation_of(sessions, &session.id)?;
+        Some(Recipient {
+            step: session.node.to_string(),
+            runner: Some(role_of(&conversation).to_owned()),
+            model: Some(conversation.head().names()),
+            visit: session.visit,
         })
     }
 
