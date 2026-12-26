@@ -1691,7 +1691,8 @@ async fn unreadable_config_ingestion_fail_closed_cross_layer_effort_and_missing_
     std::fs::remove_dir_all(repo.join(".yunta/config.yaml")).unwrap();
 
     // 3. Cross-layer custom provider `cli: antigravity` in person config + invalid effort `max` on
-    //    a fallback-only runner in project config is caught by BOTH `config.check` AND `run.preflight`.
+    //    a fallback-only runner, and on a model of a list, in project config is caught by BOTH
+    //    `config.check` AND `run.preflight`.
     std::fs::write(
         person.join("config.yaml"),
         "version: 1\nproviders:\n  corp-agy:\n    cli: antigravity\n",
@@ -1703,7 +1704,7 @@ async fn unreadable_config_ingestion_fail_closed_cross_layer_effort_and_missing_
 runners:
   builder:
     provider: claude
-    fallback: [backup]
+    fallback: [backup, corp-agy/gemini-4-neon:max]
   backup:
     provider: corp-agy
     effort: max
@@ -1717,14 +1718,16 @@ runners:
     )
     .unwrap();
     assert!(!cross_chk.ok);
-    assert!(
-        cross_chk
-            .diagnostics
-            .iter()
-            .any(|d| d.rule == "invalid-effort" && d.message.contains("backup")),
-        "config.check must catch cross-layer invalid effort on fallback-only runner: {:?}",
-        cross_chk.diagnostics
-    );
+    for runner in ["`backup`", "`builder`"] {
+        assert!(
+            cross_chk
+                .diagnostics
+                .iter()
+                .any(|d| d.rule == "invalid-effort" && d.message.contains(runner)),
+            "config.check must catch the cross-layer invalid effort of {runner}: {:?}",
+            cross_chk.diagnostics
+        );
+    }
     let cross_pf: PreflightReport = serde_json::from_value(
         call_rpc(
             &disp,

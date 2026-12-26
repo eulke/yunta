@@ -4242,27 +4242,17 @@ impl Dispatcher {
                         }
                     }
                     if p.scope.is_none() || scope == yunta_domain::config::ConfigScope::Project {
-                        // Validate merged cross-layer runner efforts (for example a runner in
-                        // project config referencing a custom provider `cli:` declared in another
-                        // layer, including fallback-only runners).
-                        for (runner_name, runner) in &report.effective.run.runners {
-                            if let Some(ref effort) = runner.effort {
-                                if let Err((message, fix)) =
-                                    yunta_domain::config::validate_runner_effort(
-                                        runner.provider.as_str(),
-                                        report.effective.host.providers.get(&runner.provider),
-                                        effort,
-                                    )
-                                {
-                                    diagnostics.push(WorkflowDiagnosticView {
-                                        rule: "invalid-effort".to_string(),
-                                        message: format!("runner `{runner_name}`: {message}"),
-                                        fix,
-                                        line: None,
-                                        column: None,
-                                        length: None,
-                                    });
-                                }
+                        let effective = &report.effective;
+                        for (runner_name, runner) in &effective.run.runners {
+                            for (message, fix) in runner.level_mistakes(&effective.host.providers) {
+                                diagnostics.push(WorkflowDiagnosticView {
+                                    rule: "invalid-effort".to_string(),
+                                    message: format!("runner `{runner_name}`: {message}"),
+                                    fix,
+                                    line: None,
+                                    column: None,
+                                    length: None,
+                                });
                             }
                         }
                         if !matches!(

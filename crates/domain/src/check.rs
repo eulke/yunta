@@ -10,9 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use indexmap::IndexMap;
 use serde::Serialize;
 
-use crate::config::{
-    validate_fallback_effort, validate_runner_effort, AskPolicy, Config, HostConfig, RunConfig,
-};
+use crate::config::{AskPolicy, Config, HostConfig, RunConfig};
 use crate::document::{DocumentKind, PackManifest};
 use crate::event::FailureKind;
 use crate::expr::{
@@ -1759,15 +1757,7 @@ fn check_known_names<const WITH_CALLEES: bool>(
                 let Some(host) = host else {
                     continue;
                 };
-                let own = runner.effort.as_deref().and_then(|effort| {
-                    let provider = &runner.provider;
-                    let configured = host.providers.get(provider);
-                    validate_runner_effort(provider.as_str(), configured, effort).err()
-                });
-                let listed = runner.fallback_models().filter_map(|(model, _)| {
-                    validate_fallback_effort(model, host.providers.get(&model.provider)).err()
-                });
-                for (message, fix) in own.into_iter().chain(listed) {
+                for (message, fix) in runner.level_mistakes(&host.providers) {
                     d.push(CheckDiagnostic {
                         rule: CheckRule::KnownNames,
                         span,

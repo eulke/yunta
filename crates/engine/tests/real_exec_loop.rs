@@ -8058,6 +8058,37 @@ async fn rebind_to_a_provider_that_does_not_resolve_is_withheld_and_refused() {
     assert!(engine.get_decision(&run, &decision).unwrap().open);
 }
 
+/// `rebind` to a definition that asks a CLI for a level it lacks is withheld with the reason, as a
+/// start with that configuration is refused. The profile that says which CLI it is can be of
+/// another layer than the runner, so only the merged configuration tells.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/config.rs`
+#[tokio::test]
+async fn rebind_to_a_level_its_cli_lacks_is_withheld() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp.path().join("person")).unwrap();
+    std::fs::write(
+        tmp.path().join("person/config.yaml"),
+        "version: 1\nproviders:\n  corp-agy: { cli: antigravity }\n",
+    )
+    .unwrap();
+    let (engine, run, decision) = account_refused_run(&tmp).await;
+    for definition in [
+        "{ provider: corp-agy, effort: max }",
+        "{ provider: claude, model: opus, fallback: [corp-agy/gemini-4-neon:max] }",
+    ] {
+        std::fs::write(
+            tmp.path().join("repo/.yunta/config.yaml"),
+            format!("version: 1\nrunners:\n  primary: {definition}\n"),
+        )
+        .unwrap();
+        let (offered, reason) = rebind_entry(&engine, &run, &decision, false);
+        let reason = reason.unwrap_or_default();
+        assert!(!offered, "{definition}");
+        assert!(reason.contains("unsupported effort `max`"), "{reason}");
+    }
+}
+
 /// An answer is checked against the run as that answer leaves it. A waiting run whose runner's
 /// model the organization's policy forbids once it waits is repaired by `rebind` to an allowed
 /// model: `retry`, which keeps the forbidden model, is refused and records nothing, and `rebind`

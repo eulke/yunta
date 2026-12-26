@@ -541,6 +541,23 @@ impl RunnerConfig {
     pub fn known_cli(&self, config: &Config) -> Option<KnownCli> {
         config.host.cli_of(&self.provider)
     }
+
+    /// What is wrong with the levels that it and the models of its list ask for, each with its
+    /// fix. The profile that says which CLI a provider is can be of another layer, so a layer
+    /// alone does not tell: `providers` are the merged ones.
+    pub fn level_mistakes<'a>(
+        &'a self,
+        providers: &'a BTreeMap<ProviderId, ProviderConfig>,
+    ) -> impl Iterator<Item = (String, String)> + 'a {
+        let own = self.effort.as_deref().and_then(|level| {
+            let configured = providers.get(&self.provider);
+            validate_runner_effort(self.provider.as_str(), configured, level).err()
+        });
+        let listed = self.fallback_models().filter_map(|(model, _)| {
+            validate_fallback_effort(model, providers.get(&model.provider)).err()
+        });
+        own.into_iter().chain(listed)
+    }
 }
 
 /// Who a step can run with: a provider, the rule for its model, how much effort it asks for, and

@@ -11043,6 +11043,15 @@ impl Engine {
                 ));
             }
         }
+        for (runner, config) in change {
+            if let Some((message, fix)) = (config.level_mistakes(&candidate.host.providers)).next()
+            {
+                return Err(ProtocolError::refused(
+                    "rebind_invalid_effort",
+                    format!("runner `{runner}`: {message}; {fix}"),
+                ));
+            }
+        }
         let providers = self.providers(&candidate);
         let mut models = state.models.clone();
         for (runner, config) in change {
