@@ -344,6 +344,7 @@ impl NextModel {
             others: others.collect(),
             picked: None,
             tagged: was.map(|was| (ModelChoice::from(was), WAS_IN_USE)),
+            without: Vec::new(),
             now,
         }
     }

@@ -137,6 +137,7 @@ export type Step =
   | { step: "open_fallbacks"; runner: string }
   | { step: "close_fallbacks" }
   | { step: "add_fallback"; runner: string }
+  | { step: "another_model" }
   | { step: "move_fallback_up"; entry: string }
   | { step: "move_fallback_down"; entry: string }
   | { step: "remove_fallback"; entry: string }

@@ -612,8 +612,11 @@ fn stopped_sessions(
 }
 
 /// The cases about the runners of a layer, with the layer.
+/// The cases of the runners the table can run. The panel of what takes over from a runner has no
+/// row that opens the models.
 fn layers(script: &ModelPickerScript) -> impl Iterator<Item = (&PickerCase, &SettingsPlace)> {
     script.cases.iter().filter_map(|case| match &case.place {
+        Place::Settings(_) if case.opens_the_models_of_a_list() => None,
         Place::Settings(place) => Some((case, place)),
         Place::StoppedRun { .. } => None,
     })

@@ -463,7 +463,8 @@ impl TuiApp {
         let at = runners.at(list);
         let is_entry = at < entries;
         let sideways = matches!(key.code, KeyCode::Left | KeyCode::Right);
-        let moves = is_entry && (sideways || key.modifiers.contains(KeyModifiers::SHIFT));
+        let moves =
+            is_entry && list.moves && (sideways || key.modifiers.contains(KeyModifiers::SHIFT));
         let (at, action) = match key.code {
             KeyCode::Esc => (at, Some(RunnersAction::Close)),
             KeyCode::Up | KeyCode::Left if moves => (

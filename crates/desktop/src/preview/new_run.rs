@@ -12,8 +12,8 @@ use yunta_domain::outline::{
 };
 use yunta_protocol::methods::{PreflightMode, RunPreflightParams, RunRequest};
 use yunta_protocol::views::{
-    Distinct, ExecutionFallback, ExecutionPlan, ExecutionProvider, ExecutionRunner, ExecutionSeat, ExecutionStep,
-    PreflightIssue, PreflightIssueKind, PreflightReport, ProjectView, RunTargetView,
+    Distinct, ExecutionFallback, ExecutionPlan, ExecutionProvider, ExecutionRunner, ExecutionSeat,
+    ExecutionStep, PreflightIssue, PreflightIssueKind, PreflightReport, ProjectView, RunTargetView,
     WorkflowInputKind, WorkflowInputView, WorkflowPlace, WorkflowSummaryView,
 };
 

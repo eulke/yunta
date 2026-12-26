@@ -237,6 +237,12 @@
   font-size: 12px;
   color: var(--s-ink-muted);
 }
+/* A model has no name over it, so it reads as one. */
+.fallbacks .fallback-model {
+  font-size: inherit;
+  font-weight: 500;
+  color: var(--s-ink-primary);
+}
 .fallbacks em {
   font-style: normal;
   color: var(--s-tone-warning-fg);

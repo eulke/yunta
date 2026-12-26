@@ -1809,6 +1809,7 @@ impl NewRun {
             others: row.map(|row| self.others(row)).unwrap_or_default(),
             picked: self.picked_in(at),
             tagged: own.map(|own| (own, WORKFLOW_DEFAULT)),
+            without: Vec::new(),
             now,
         }
     }

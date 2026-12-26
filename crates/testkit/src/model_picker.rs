@@ -172,6 +172,9 @@ pub enum Step {
     AddFallback {
         runner: String,
     },
+    /// Opens the models the open list can take, or closes them. While they are open, the steps of
+    /// a picker are about them.
+    AnotherModel {},
     /// Moves `entry` one place up in the open list: a runner by its name, or a model by the name
     /// it has without its level.
     MoveFallbackUp {
@@ -414,6 +417,15 @@ pub struct ShownDock {
     /// The same when taking it does something: `Model default is High`.
     #[serde(default)]
     pub action: Option<String>,
+}
+
+impl ScriptCase {
+    /// Whether it opens the models a list of fallbacks can take, which the models of the screens
+    /// have and no screen draws.
+    #[must_use]
+    pub fn opens_the_models_of_a_list(&self) -> bool {
+        self.steps.contains(&Step::AnotherModel {})
+    }
 }
 
 impl ModelPickerScript {

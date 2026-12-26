@@ -2425,6 +2425,7 @@
             { "name": "triage", "problem": "There is no runner called triage." },
             { "name": "codex", "model": "Codex default · Medium" }
           ],
+          "moves": true,
           "add": "Then try",
           "others": [{ "name": "builder", "model": "Latest Opus · High" }],
           "foot": "In order, also when a request is flagged."
@@ -2679,6 +2680,208 @@
           "add": "Then try",
           "others": [{ "name": "triage", "model": "Latest Haiku · Medium" }],
           "foot": "In order, also when a request is flagged."
+        }
+      ]
+    },
+    {
+      "name": "another_model_takes_over",
+      "rule": "Another model opens the models of every provider, without the one of the runner and the ones its list has. Picking one adds it at the level of the runner and closes them.",
+      "place": {
+        "settings": {
+          "project": "payments-api",
+          "runners": {
+            "builder": {
+              "provider": "claude",
+              "model": "opus",
+              "effort": "high",
+              "fallback": ["codex/gpt-astra:low"]
+            }
+          }
+        }
+      },
+      "lists": { "changes": { "codex": { "refused": ["gpt-6.2-astra"] } } },
+      "steps": [
+        { "step": "open_fallbacks", "runner": "builder" },
+        { "step": "models_open", "open": false },
+        { "step": "another_model" },
+        { "step": "models_open", "open": true },
+        {
+          "step": "models_show",
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [{ "label": "Sonnet 5.6" }, { "label": "Haiku 5.5" }],
+              "older": { "label": "2 older versions" }
+            },
+            {
+              "provider": "Codex",
+              "rows": [{ "label": "GPT 6.2 Sol" }],
+              "refused": "1 not allowed by your organization"
+            },
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [{ "label": "Gemini 4 Neon" }, { "label": "Gemini Carbon" }],
+              "older": { "label": "1 older version" }
+            }
+          ]
+        },
+        { "step": "fold_older", "provider": "Claude Code" },
+        { "step": "pick_model", "provider": "Claude Code", "model": "Haiku 4.5" },
+        { "step": "models_open", "open": false },
+        {
+          "step": "edits_made",
+          "edits": [
+            {
+              "op": "set",
+              "path": ["runners", "builder", "fallback"],
+              "value": ["codex/gpt-astra:low", "claude/claude-haiku-4-5"]
+            }
+          ]
+        },
+        { "step": "another_model" },
+        { "step": "search_models", "text": "opus" },
+        {
+          "step": "models_show",
+          "sections": [{ "provider": "Claude Code", "rows": [{ "label": "Opus 5.5" }] }]
+        },
+        { "step": "search_models", "text": "gpt 6.3" },
+        { "step": "models_show", "no_match": "No model matches “gpt 6.3”." },
+        { "step": "enter_in_search" },
+        { "step": "models_open", "open": true },
+        { "step": "search_models", "text": "6.2" },
+        {
+          "step": "models_show",
+          "sections": [
+            {
+              "provider": "Codex",
+              "rows": [
+                { "label": "GPT 6.2 Sol" },
+                { "label": "GPT 6.2 Astra", "forbidden": "Not allowed by your organization" }
+              ]
+            }
+          ]
+        },
+        { "step": "enter_in_search" },
+        { "step": "models_open", "open": false },
+        {
+          "step": "edits_made",
+          "edits": [
+            {
+              "op": "set",
+              "path": ["runners", "builder", "fallback"],
+              "value": ["codex/gpt-astra:low", "claude/claude-haiku-4-5", "codex/gpt-6.2-sol"]
+            }
+          ]
+        },
+        {
+          "step": "fallbacks_show",
+          "title": "If builder can't run",
+          "entries": [
+            { "model": "Latest GPT Astra · Low" },
+            { "model": "Haiku 4.5" },
+            { "model": "GPT 6.2 Sol · High" }
+          ],
+          "moves": true,
+          "add": "Then try",
+          "foot": "In order, also when a request is flagged."
+        },
+        { "step": "another_model" },
+        {
+          "step": "models_show",
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [{ "label": "Sonnet 5.6" }, { "label": "Haiku 5.5" }],
+              "older": { "label": "1 older version" }
+            },
+            { "provider": "Codex", "refused": "1 not allowed by your organization" },
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [{ "label": "Gemini 4 Neon" }, { "label": "Gemini Carbon" }],
+              "older": { "label": "1 older version" }
+            }
+          ]
+        },
+        { "step": "another_model" },
+        { "step": "models_open", "open": false },
+        { "step": "close_fallbacks" },
+        {
+          "step": "runner_shows",
+          "name": "builder",
+          "model": "Latest Opus · High",
+          "provider": "Claude Code",
+          "today": "5.6",
+          "fallbacks": "Latest GPT Astra, Haiku 4.5, GPT 6.2 Sol"
+        }
+      ]
+    },
+    {
+      "name": "a_list_that_has_every_model_of_a_provider",
+      "rule": "A provider with nothing left to add is not there. One a runner has under the name of its profile is added under the name of its CLI.",
+      "place": {
+        "settings": {
+          "project": "payments-api",
+          "runners": {
+            "builder": {
+              "provider": "codex",
+              "model": "gpt-sol",
+              "fallback": ["codex/gpt-6.3-astra", "codex/gpt-6.2-astra"]
+            }
+          }
+        }
+      },
+      "lists": {
+        "changes": {
+          "claude": { "profile": "claude-corp" },
+          "antigravity": { "missing": true }
+        }
+      },
+      "steps": [
+        { "step": "open_fallbacks", "runner": "builder" },
+        { "step": "another_model" },
+        {
+          "step": "models_show",
+          "sections": [
+            {
+              "provider": "Claude Code (claude-corp)",
+              "rows": [
+                { "label": "Opus 5.6" },
+                { "label": "Sonnet 5.6" },
+                { "label": "Haiku 5.5" }
+              ],
+              "older": { "label": "2 older versions" }
+            },
+            {
+              "provider": "Antigravity",
+              "rows": [
+                {
+                  "label": "Antigravity default",
+                  "forbidden": "Antigravity doesn't say which version it is"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "step": "pick_model",
+          "provider": "Claude Code (claude-corp)",
+          "model": "Sonnet 5.6"
+        },
+        {
+          "step": "edits_made",
+          "edits": [
+            {
+              "op": "set",
+              "path": ["runners", "builder", "fallback"],
+              "value": [
+                "codex/gpt-6.3-astra",
+                "codex/gpt-6.2-astra",
+                "claude/claude-sonnet-5-6"
+              ]
+            }
+          ]
         }
       ]
     },

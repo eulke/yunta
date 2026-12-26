@@ -314,11 +314,16 @@ function shownFallback(row: HTMLElement): ShownFallback {
   }) as ShownFallback;
 }
 
-/** Every case of the runners, on a screen `width` pixels wide. */
+/**
+ * Every case of the runners the table can run, on a screen `width` pixels wide. The list of what
+ * takes over from a runner draws no row that opens the models, so a case that opens them there
+ * runs on the model of the table alone.
+ */
 export function runRunnersOn(width: number) {
   atTheMoment(now);
+  const opensModels = ({ steps }: PickerCase) => steps.some(({ step }) => step === "another_model");
   const settings = cases.flatMap((scriptCase) =>
-    "settings" in scriptCase.place
+    "settings" in scriptCase.place && !opensModels(scriptCase)
       ? [[scriptCase.name, scriptCase, scriptCase.place.settings] as const]
       : [],
   );

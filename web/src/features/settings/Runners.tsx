@@ -380,7 +380,7 @@ function Fallbacks({ view, act }: { view: FallbackList; act: Act }) {
     controls[0]?.focus();
     lands.current = [];
   });
-  const { title, entries, empty, add, others } = view;
+  const { title, entries, moves, empty, add, others } = view;
   const last = entries.length - 1;
   const take = (action: RunnersAction, ...controls: (string | undefined)[]) => {
     lands.current = controls.filter((which) => which !== undefined);
@@ -416,30 +416,34 @@ function Fallbacks({ view, act }: { view: FallbackList; act: Act }) {
               <li key={`${entry.name} ${countBefore(entries, at)}`}>
                 <span aria-hidden>{at + 1}</span>
                 <div>
-                  <b>{entry.name}</b>
+                  {entry.kind === "runner" ? <b>{entry.name}</b> : null}
                   {entry.model ? (
-                    <small>
+                    <small className={entry.kind === "model" ? "fallback-model" : undefined}>
                       <ProviderMark cli={entry.model.cli} /> {entry.model.label}
                     </small>
                   ) : null}
                   {entry.problem ? <em>{entry.problem}</em> : null}
                 </div>
-                {control(
-                  entry,
-                  "up",
-                  `Move ${entry.name} up`,
-                  <ArrowUp aria-hidden />,
-                  at > 0,
-                  () => take({ kind: "move_fallback_up", at }, `up ${entry.name}`),
-                )}
-                {control(
-                  entry,
-                  "down",
-                  `Move ${entry.name} down`,
-                  <ArrowDown aria-hidden />,
-                  at < last,
-                  () => take({ kind: "move_fallback_down", at }, `down ${entry.name}`),
-                )}
+                {moves ? (
+                  <>
+                    {control(
+                      entry,
+                      "up",
+                      `Move ${entry.name} up`,
+                      <ArrowUp aria-hidden />,
+                      at > 0,
+                      () => take({ kind: "move_fallback_up", at }, `up ${entry.name}`),
+                    )}
+                    {control(
+                      entry,
+                      "down",
+                      `Move ${entry.name} down`,
+                      <ArrowDown aria-hidden />,
+                      at < last,
+                      () => take({ kind: "move_fallback_down", at }, `down ${entry.name}`),
+                    )}
+                  </>
+                ) : null}
                 {control(entry, "remove", `Remove ${entry.name}`, <X aria-hidden />, true, () => {
                   const next = entries[at + 1] ?? entries[at - 1];
                   take(

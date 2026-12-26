@@ -12,7 +12,8 @@
 //!   `edits_made` compares the draft those edits leave with the one the stated edits leave.
 //! - In a wide window a runner's fallbacks have a column; in a narrow one they are under its model.
 //!   Its provider and what names it are not in its line: they are read where the terminal says
-//!   them, in the help of the line and in the question before it is removed.
+//!   them, in the help of the line and in the question before it is removed. Names without room
+//!   there end in an ellipsis, and the open list has them all.
 //! - `lead_says` reads what stands under the table while the keys are in it.
 //! - `can_save` presses `w` on a copy: a draft that can be saved is checked first.
 //! - `create_runner` is `+`, the key that adds one, on the runner being added.
@@ -79,7 +80,9 @@ fn the_pickers_run_the_whole_script_without_the_glyphs_of_a_rich_terminal() {
 
 fn run_script(size: (u16, u16), theme: &TuiTheme) {
     let script = ModelPickerScript::load().expect("the model picker script parses");
+    // The terminal's list of what takes over from a runner has no row that opens the models.
     let cases = script.cases.iter();
+    let cases = cases.filter(|case| !case.opens_the_models_of_a_list());
     let failed: Vec<String> = cases
         .filter_map(|case| {
             let why = run(&script, case, size, theme).err()?;
@@ -537,15 +540,15 @@ impl<'a> Driver<'a> {
             }
             Step::RunnersShow { runners } => {
                 let shown = self.table()?;
-                same(
-                    &shown,
-                    &runners.iter().map(|row| self.runner_in_text(row)).collect(),
-                )
+                let stated = runners.iter().enumerate();
+                let stated = stated.map(|(at, row)| self.runner_in_text(row, shown.get(at)));
+                same(&shown, &stated.collect())
             }
             Step::RunnerShows(stated) => {
                 let mut rows = self.table()?.into_iter();
                 let row = rows.find(|row| row.name == stated.name);
-                same(&row.ok_or("no such runner")?, &self.runner_in_text(stated))
+                let row = row.ok_or("no such runner")?;
+                same(&row, &self.runner_in_text(stated, Some(&row)))
             }
             Step::RuleShows(stated) => {
                 let seen = self.models()?;
@@ -676,10 +679,20 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
-    /// `row` as this terminal paints it.
-    fn runner_in_text(&self, row: &ShownRunner) -> ShownRunner {
+    /// `row` as this terminal paints it. A list of names without room ends as it does in `painted`,
+    /// when what is there is its start.
+    fn runner_in_text(&self, row: &ShownRunner, painted: Option<&ShownRunner>) -> ShownRunner {
+        let all = row.fallbacks.as_ref();
+        let is_cut = |shown: &&String| {
+            let start = shown.strip_suffix(self.theme.ellipsis());
+            start.is_some_and(|start| {
+                !start.is_empty() && all.is_some_and(|all| all.starts_with(start))
+            })
+        };
+        let cut = painted.and_then(|painted| painted.fallbacks.as_ref());
         ShownRunner {
             model: row.model.as_ref().map(|model| self.theme.words(model)),
+            fallbacks: cut.filter(is_cut).or(all).cloned(),
             ..row.clone()
         }
     }
