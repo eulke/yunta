@@ -431,7 +431,7 @@ impl OwnedIoRuntime {
             // best-effort: caller may have dropped wait receiver on cancellation.
             let _ = tx.send(fut.await);
         })?;
-        rx.recv().map_err(|_| {
+        yunta_blocking::run(|| rx.recv()).map_err(|_| {
             StoreError::Postgres("postgres I/O task terminated without reply".to_string())
         })?
     }
@@ -730,7 +730,7 @@ impl PostgresStore {
         Arc::clone(&self.failed_webhook_deliveries)
     }
 
-    /// Runs an async closure against the internal PostgreSQL pool without blocking the caller's runtime.
+    /// Waits for `fut`, which runs on this store's own runtime, while the caller's goes on.
     pub(crate) fn block_on<F, T>(&self, fut: F) -> Result<T, StoreError>
     where
         F: Future<Output = Result<T, StoreError>> + Send + 'static,
@@ -1516,7 +1516,7 @@ impl PostgresStore {
         parallel_runs: Option<u32>,
         relay_key: Option<String>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        if items.is_empty() {
+        if items.is_empty() && relay_key.is_none() {
             return Ok(Some(Vec::new()));
         }
         let pool = self.pool.clone();
@@ -1565,12 +1565,6 @@ impl PostgresStore {
                 }
             }
             claim_relay_key(&tx, relay_key.as_deref(), at).await?;
-            if let Some(limit) = parallel_runs {
-                crate::traits::check_run_admission(
-                    count_live_and_waiting_on_tx(&tx).await?.0,
-                    limit,
-                )?;
-            }
             let mut next_seq = current_last_seq.saturating_add(1);
             let mut finalized = false;
             let mut appended = Vec::with_capacity(items.len());
@@ -1591,6 +1585,9 @@ impl PostgresStore {
                 insert_event_and_projections_in_tx(&tx, &ev).await?;
                 appended.push(ev);
                 next_seq = next_seq.saturating_add(1);
+            }
+            if let Some(limit) = parallel_runs {
+                check_its_place(&tx, &run_clone, &status_s, limit).await?;
             }
             if let Some(ref wq_row) = enqueue_worker {
                 let active_lease = tx
@@ -3234,18 +3231,15 @@ async fn apply_prepared_ingest_pg(
         }
         return Ok((check, Vec::new()));
     }
-    if let EventBody::RunCreated { config, .. } = &item.created.body {
-        crate::traits::check_run_admission(
-            count_live_and_waiting_on_tx(tx).await?.0,
-            config.limits.parallel_runs,
-        )?;
-    }
     lock_run_xact(tx, item.created.run.as_str()).await?;
     insert_event_and_projections_in_tx(tx, &item.created).await?;
     let mut follow_committed = Vec::with_capacity(item.follow_events.len());
     for follow in item.follow_events {
         insert_event_and_projections_in_tx(tx, &follow).await?;
         follow_committed.push(follow);
+    }
+    if let EventBody::RunCreated { config, .. } = &item.created.body {
+        check_its_place(tx, &item.created.run, "", config.limits.parallel_runs).await?;
     }
     if let Some((at_ms, actor_id, method, detail_json)) = audit_row {
         let audit_stmt = tx
@@ -3417,6 +3411,37 @@ async fn count_live_and_waiting_on_tx(
     ))
 }
 
+/// Refuses what was just written when it set `run` going with every place of `parallel_runs` taken
+/// by others. A run that waits or stops needs none, and one that went on `before` keeps its own,
+/// also when the limit was lowered under the runs that go on. A run that stops takes no admission
+/// lock, so the count is of one moment: it may not be compared with an earlier one.
+async fn check_its_place(
+    tx: &deadpool_postgres::Transaction<'_>,
+    run: &RunId,
+    before: &str,
+    parallel_runs: u32,
+) -> Result<(), StoreError> {
+    if before == "running" {
+        return Ok(());
+    }
+    let stmt = tx
+        .prepare_cached(
+            "SELECT COALESCE(BOOL_OR(run_id = $1), FALSE), COUNT(*)
+             FROM runs WHERE status = 'running'",
+        )
+        .await
+        .map_err(pg_err)?;
+    let row = tx
+        .query_one(&stmt, &[&run.as_str()])
+        .await
+        .map_err(pg_err)?;
+    let (goes_on, going): (bool, i64) = (row.get(0), row.get(1));
+    if goes_on && going > i64::from(parallel_runs) {
+        return Err(StoreError::ParallelRuns);
+    }
+    Ok(())
+}
+
 async fn total_failed_webhooks_on_client(client: &Client) -> Result<u64, StoreError> {
     let row = client
         .query_one(
@@ -3505,6 +3530,22 @@ async fn claim_relay_key(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// One thread serves both tasks, and the read ends when the second has run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn others_go_on_while_the_database_answers() {
+        let io = OwnedIoRuntime::new().unwrap();
+        let (tell, told) = tokio::sync::oneshot::channel();
+        let read = tokio::spawn(async move {
+            io.block_on_io(async move {
+                tokio::time::timeout(std::time::Duration::from_secs(5), told)
+                    .await
+                    .map_err(|_| StoreError::Postgres("nobody else ran meanwhile".to_string()))
+            })
+        });
+        tokio::spawn(async move { tell.send(7) });
+        assert_eq!(read.await.unwrap().unwrap(), Ok(7));
+    }
 
     /// Reached by: `crates/store/src/postgres/migrations.rs`, `crates/store/src/migrations.rs`
     #[test]

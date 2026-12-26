@@ -14,7 +14,8 @@ use tokio_util::sync::CancellationToken;
 use yunta_domain::cluster::{DeploymentOutcome, DeploymentStatusRecord, LeaderRole};
 use yunta_domain::event::{Actor, Event, EventBody};
 use yunta_domain::id::{
-    Digest, NodePath, ProjectId, RunId, Seq, StepId, StepKind, Timestamp, WorkflowName,
+    DecisionId, Digest, NodePath, OptionId, ProjectId, RunId, Seq, StepId, StepKind, Timestamp,
+    WorkflowName,
 };
 use yunta_store::migrations::{sqlite_migrations, SCHEMA_VERSION};
 use yunta_store::postgres::pubsub::PG_CHANNEL_RUN_EVENTS;
@@ -23,7 +24,7 @@ use yunta_store::postgres::{
     PG_CHANNEL_WORKER_CONTROL,
 };
 use yunta_store::s3::{S3BlobStore, S3Config};
-use yunta_store::sqlite::{IncidentCheck, SqliteStore};
+use yunta_store::sqlite::{IncidentCheck, PreparedIngestItem, SqliteStore};
 use yunta_store::traits::{BlobStore, EventStore, ObjectRefOwner, StoreError};
 
 fn require_or_skip_env(name: &str) -> Option<String> {
@@ -636,24 +637,18 @@ fn postgres_suffix_lookup_and_atomic_run_deletion_parity() {
     assert!(live_refs.contains(&ingest_blob));
 }
 
+/// The ticket `key` with its `run`, where one run goes on at a time, and what that run does at once.
+fn ticket(key: &str, run: &RunId, at_once: &[(Actor, EventBody)]) -> PreparedIngestItem {
+    let mut created = run_created_event(run);
+    if let EventBody::RunCreated { config, .. } = &mut created.body {
+        config.limits.parallel_runs = 1;
+    }
+    let (now, project) = (created.at.as_millis(), "default".to_owned());
+    PreparedIngestItem::prepare(key.into(), now, 60_000, created, at_once, project).unwrap()
+}
+
 fn check_run_admission(store: &yunta_store::backend::ControlStore) {
-    use yunta_store::sqlite::{IncidentCheck, PreparedIngestItem};
-    let prepare = |key: &str, n| {
-        let id = RunId::from_parts(1_700_000_310_000, n);
-        let mut created = run_created_event(&id);
-        if let EventBody::RunCreated { config, .. } = &mut created.body {
-            config.limits.parallel_runs = 1;
-        }
-        PreparedIngestItem::prepare(
-            key.into(),
-            1_700_000_310_000,
-            60_000,
-            created,
-            &[],
-            "default".into(),
-        )
-        .unwrap()
-    };
+    let prepare = |key: &str, n| ticket(key, &RunId::from_parts(1_700_000_310_000, n), &[]);
     let outcomes = store
         .ingest_incident_and_create_run_batch(vec![
             prepare("first", 1),
@@ -735,7 +730,7 @@ fn check_run_admission(store: &yunta_store::backend::ControlStore) {
                         EventBody::RunResumed {
                             runner_override: None,
                             step: None,
-                            versions: std::collections::BTreeMap::new(),
+                            versions: BTreeMap::new(),
                         },
                     ),
                 ],
@@ -767,21 +762,225 @@ fn check_run_admission(store: &yunta_store::backend::ControlStore) {
 
 #[test]
 fn sqlite_run_admission() {
-    check_run_admission(&yunta_store::backend::ControlStore::open_in_memory().unwrap());
+    on_sqlite(check_run_admission);
 }
 
 #[test]
 fn postgres_run_admission() {
+    on_postgres("admission", check_run_admission);
+}
+
+/// A run takes one of the `parallel_runs` places when a batch sets it going. It needs none to go
+/// on, to go back to its question, to stop with the answer to it, or to come in with a question.
+fn check_who_takes_a_place(store: &yunta_store::backend::ControlStore) {
+    let runs = [1, 2, 3, 4].map(|nth| RunId::from_parts(1_700_000_320_000, nth));
+    let [asks, other, works, asks_first] = runs;
+    let writes = |run: &RunId, last_seq: u64, bodies: Vec<EventBody>| {
+        let batch = bodies.into_iter().map(|body| (Actor::engine(), body));
+        let at = Timestamp::from_millis(1_700_000_320_000);
+        store.append_admitted_batch(run, last_seq, at, batch.collect(), 1, None)
+    };
+    let created = |run: &RunId| vec![run_created_event(run).body];
+    let resumed = || EventBody::RunResumed {
+        runner_override: None,
+        step: None,
+        versions: BTreeMap::new(),
+    };
+    let opened = || EventBody::DecisionOpened {
+        decision: DecisionId::example(),
+        decision_kind: yunta_domain::event::DecisionKind::Gate,
+        node: NodePath::parse("approve").unwrap(),
+        menu: Vec::new(),
+        commit: None,
+        expires_at: None,
+        parked_session: None,
+        discarded_auto: None,
+        allowed_approvers: None,
+    };
+    let answered = || EventBody::DecisionResolved {
+        decision: DecisionId::example(),
+        option: OptionId::parse("go").unwrap(),
+        text: None,
+        how: yunta_domain::event::DecisionResolutionHow::Expiry,
+        checked_revision: None,
+    };
+    let stopped = EventBody::RunStopped {
+        reason: yunta_domain::event::StopReason::Person,
+    };
+    writes(&asks, 0, created(&asks)).unwrap();
+    let no_place = writes(&other, 0, created(&other));
+    assert!(matches!(no_place, Err(StoreError::ParallelRuns)));
+    writes(&asks, 1, vec![resumed()]).expect("the run has its place already");
+    writes(&asks, 2, vec![opened()]).unwrap();
+    writes(&other, 0, created(&other)).expect("a run that waits leaves its place");
+    writes(&asks, 3, vec![resumed()]).expect("the run goes back to its question");
+    let no_place = writes(&asks, 4, vec![answered()]);
+    assert!(matches!(no_place, Err(StoreError::ParallelRuns)));
+    assert_eq!(store.events_for_run(&asks).unwrap().len(), 4);
+    writes(&asks, 4, vec![answered(), stopped]).expect("the answer stops the run");
+
+    let tickets = vec![
+        ticket("works", &works, &[]),
+        ticket("asks first", &asks_first, &[(Actor::engine(), opened())]),
+    ];
+    let taken_in = store.ingest_incident_and_create_run_batch(tickets).unwrap();
+    assert!(matches!(
+        &taken_in[..],
+        [
+            Err(StoreError::ParallelRuns),
+            Ok((IncidentCheck::Accepted, _))
+        ]
+    ));
+}
+
+/// The delivery of a bridge is spent by the batch it brings, also by one that has nothing to
+/// write. A batch the store turns down leaves it for the next try.
+fn check_what_spends_a_delivery(store: &yunta_store::backend::ControlStore) {
+    let [goes_on, waits] = [1, 2].map(|nth| RunId::from_parts(1_700_000_330_000, nth));
+    let writes = |run: &RunId, last_seq: u64, bodies: Vec<EventBody>, delivery: Option<&str>| {
+        let batch = bodies.into_iter().map(|body| (Actor::engine(), body));
+        let at = Timestamp::from_millis(1_700_000_330_000);
+        let key = delivery.map(str::to_owned);
+        store.append_admitted_batch(run, last_seq, at, batch.collect(), 1, key)
+    };
+    let created = |run: &RunId| vec![run_created_event(run).body];
+    let is_spent = |delivery| {
+        let answered = writes(&goes_on, 1, Vec::new(), Some(delivery));
+        matches!(answered, Err(StoreError::DelegatedReplay))
+    };
+    writes(&goes_on, 0, created(&goes_on), None).unwrap();
+
+    let no_place = writes(&waits, 0, created(&waits), Some("turned down"));
+    assert!(matches!(no_place, Err(StoreError::ParallelRuns)));
+    let moved = writes(&goes_on, 9, Vec::new(), Some("turned down"));
+    assert!(matches!(moved, Err(StoreError::SequenceMismatch { .. })));
+    let nothing = writes(&goes_on, 1, Vec::new(), Some("turned down"));
+    assert_eq!(nothing.unwrap(), Some(Vec::new()));
+    assert!(is_spent("turned down"));
+
+    assert_eq!(store.events_for_run(&goes_on).unwrap().len(), 1);
+    assert!(store.events_for_run(&waits).unwrap().is_empty());
+}
+
+#[test]
+fn sqlite_a_delivery_is_spent_with_what_it_brings() {
+    on_sqlite(check_what_spends_a_delivery);
+}
+
+#[test]
+fn postgres_a_delivery_is_spent_with_what_it_brings() {
+    on_postgres("deliveries", check_what_spends_a_delivery);
+}
+
+/// Runs `check` on a store in memory.
+fn on_sqlite(check: impl Fn(&yunta_store::backend::ControlStore)) {
+    check(&yunta_store::backend::ControlStore::open_in_memory().unwrap());
+}
+
+/// Runs `check` on a PostgreSQL schema of its own when the environment names a server.
+fn on_postgres(schema: &str, check: impl Fn(&yunta_store::backend::ControlStore)) {
     let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
         return;
     };
-    let store = yunta_store::backend::ControlStore::connect_postgres(PostgresConfig {
+    let config = PostgresConfig {
         dsn,
-        schema: unique_test_schema("admission"),
+        schema: unique_test_schema(schema),
         ..PostgresConfig::default()
-    })
-    .unwrap();
-    check_run_admission(&store);
+    };
+    check(&yunta_store::backend::ControlStore::connect_postgres(config).unwrap());
+}
+
+#[test]
+fn sqlite_a_run_takes_a_place_when_it_sets_going() {
+    on_sqlite(check_who_takes_a_place);
+}
+
+#[test]
+fn postgres_a_run_takes_a_place_when_it_sets_going() {
+    on_postgres("places", check_who_takes_a_place);
+}
+
+/// A run that stops while another one is being set going leaves its place to that one only when the
+/// runs that go on fit the limit, and they fit no more when it was lowered since they began.
+#[test]
+fn postgres_a_run_that_stops_meanwhile_leaves_no_place_under_a_lowered_limit() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let config = PostgresConfig {
+        dsn,
+        schema: unique_test_schema("lowered"),
+        ..PostgresConfig::default()
+    };
+    let store = yunta_store::backend::ControlStore::connect_postgres(config.clone()).unwrap();
+    let runs = [1, 2, 3].map(|nth| RunId::from_parts(1_700_000_340_000, nth));
+    let [stops, goes_on, resumes] = &runs;
+    let writes = |run: &RunId, last_seq: u64, body: EventBody, parallel_runs: u32| {
+        let at = Timestamp::from_millis(1_700_000_340_000);
+        store.append_admitted_batch(
+            run,
+            last_seq,
+            at,
+            vec![(Actor::engine(), body)],
+            parallel_runs,
+            None,
+        )
+    };
+    writes(resumes, 0, run_created_event(resumes).body, 2).unwrap();
+    let by_a_person = yunta_domain::event::StopReason::Person;
+    let stopped = EventBody::RunStopped {
+        reason: by_a_person,
+    };
+    writes(resumes, 1, stopped, 2).unwrap();
+    for run in [stops, goes_on] {
+        writes(run, 0, run_created_event(run).body, 2).unwrap();
+    }
+
+    let connects = || async {
+        let (client, connection) = tokio_postgres::connect(&config.dsn, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let schema = format!("SET search_path TO {};", config.schema);
+        client.batch_execute(&schema).await.unwrap();
+        client
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let resumed = std::thread::scope(|scope| {
+        let resuming = runtime.block_on(async {
+            let (mut holds, others) = (connects().await, connects().await);
+            let row = holds.transaction().await.unwrap();
+            let holds_it = "SELECT pg_backend_pid() FROM runs WHERE run_id = $1 FOR UPDATE";
+            let held = row.query_one(holds_it, &[&resumes.as_str()]).await;
+            let holder: i32 = held.unwrap().get(0);
+            let resumed = EventBody::RunResumed {
+                runner_override: None,
+                step: None,
+                versions: BTreeMap::new(),
+            };
+            let resuming = scope.spawn(|| writes(resumes, 2, resumed, 1));
+
+            let waits = "SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))";
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while others.query(waits, &[&holder]).await.unwrap().is_empty() {}
+            })
+            .await
+            .expect("the resume comes to its row");
+            let stops_it = "UPDATE runs SET status = 'stopped' WHERE run_id = $1";
+            let there = others.execute(stops_it, &[&stops.as_str()]).await;
+            assert_eq!(there.unwrap(), 1);
+            row.rollback().await.unwrap();
+            resuming
+        });
+        resuming.join().unwrap()
+    });
+    assert!(
+        matches!(resumed, Err(StoreError::ParallelRuns)),
+        "{resumed:?}"
+    );
 }
 
 #[test]

@@ -579,20 +579,17 @@ impl ComposeEnvManager {
         }
     }
 
-    /// Tears down every currently tracked active environment stack (used on graceful daemon shutdown).
+    /// Tears down every currently tracked active environment stack, all at the same time (used on
+    /// graceful daemon shutdown).
     pub async fn release_all_async(&self) -> Vec<TeardownReport> {
         let stack_ids: Vec<String> = self
             .active
             .lock()
             .map(|guard| guard.keys().cloned().collect())
             .unwrap_or_default();
-        let mut reports = Vec::new();
-        for stack_id in stack_ids {
-            if let Ok(rep) = self.release_async(&stack_id).await {
-                reports.push(rep);
-            }
-        }
-        reports
+        let released = stack_ids.iter().map(|stack| self.release_async(stack));
+        let reports = futures_util::future::join_all(released).await;
+        reports.into_iter().flatten().collect()
     }
 
     /// Reaps orphaned Docker/Podman containers and networks carrying label `com.yunta.stack`

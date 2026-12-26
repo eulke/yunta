@@ -88,6 +88,8 @@ yunta resume <run-id>
 - **Steps with several reviewers:** `--runner` is refused with `runner_for_reviewers`, because each reviewer has a runner of its own. Pick a model for one of them, as `--model review@logic=codex/gpt-6.3-astra`.
 - **Runs with no step halfway:** `--runner` is refused with `runner_without_step` when the run waits at a gate or before a step, because no step is there to take. Pick a model for the step to come, as `--model build=codex/gpt-6.3-astra`.
 
+A run at work goes on as it is: `yunta resume` records nothing in it, and is refused (`run_not_stopped`) when it names another model or runner. Stop the run first.
+
 ### Multiple open decisions and binary Git conflicts
 
 - **Multiple open decisions:** Each answer resolves one decision. The box of the run then shows the next one, and `yunta decide <run-id> --json` lists those still open. Parallel tasks keep isolated worktrees while waiting.

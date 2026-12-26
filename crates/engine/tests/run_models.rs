@@ -86,6 +86,14 @@ nodes:
     outputs: { summary: text }
 "#;
 
+/// A gate, then a step on `builder`.
+const GATED: &str = r#"version: 1
+defaults: { runner: builder, on_failure: { "*": ask } }
+nodes:
+  approve: { kind: gate, options: [{ id: go }] }
+  build: { kind: agent, after: [approve], prompt: Build it, outputs: { summary: text } }
+"#;
+
 const LEVELS: [&str; 3] = ["low", "medium", "high"];
 
 /// A repository with [`RUNNERS`] and the workflows a test names.
@@ -271,19 +279,42 @@ async fn answer_the_questions(engine: &Engine, run: &RunView) -> RunView {
     engine.resolve_decision(&params, alice()).await.unwrap()
 }
 
+/// Answers the open gate of `run`, of [`GATED`], and drives it.
+async fn passes_its_gate(engine: &Engine, run: &RunView) -> RunView {
+    let mut waits = engine.get_run(&run.id).unwrap().decisions.into_iter();
+    let gate = waits.find(|asked| asked.open).unwrap();
+    assert_eq!(gate.kind, DecisionKind::Gate);
+    let go = DecisionResolveParams {
+        run_id: run.id.clone(),
+        decision_id: gate.id,
+        option: OptionId::parse("go").unwrap(),
+        text: None,
+        answers: BTreeMap::new(),
+        notes: Vec::new(),
+        model: None,
+        delegated_actor: None,
+        expected_revision: None,
+    };
+    engine.resolve_decision(&go, alice()).await.unwrap()
+}
+
+fn to_resume(run: &RunView, runner: Option<&str>, model: Option<&str>) -> RunResumeParams {
+    RunResumeParams {
+        run_id: run.id.clone(),
+        runner_override: runner.map(|name| RunnerName::parse(name).unwrap()),
+        model: model.map(|text| text.parse().unwrap()),
+        grant_tokens: None,
+        delegated_actor: None,
+    }
+}
+
 async fn resume(
     engine: &Engine,
     run: &RunView,
     runner: Option<&str>,
     model: Option<&str>,
 ) -> Result<RunView, ProtocolError> {
-    let params = RunResumeParams {
-        run_id: run.id.clone(),
-        runner_override: runner.map(|name| RunnerName::parse(name).unwrap()),
-        model: model.map(|text| text.parse().unwrap()),
-        grant_tokens: None,
-        delegated_actor: None,
-    };
+    let params = to_resume(run, runner, model);
     engine.resume_run(&params, alice()).await
 }
 
@@ -1960,6 +1991,20 @@ async fn a_resume_goes_on_with_another_model() {
     }
 }
 
+/// Starts `workflow`, whose sessions wait, and stops it in the middle of the first that speaks.
+async fn stopped_in_a_session(engine: &Engine, workflow: &str) -> RunView {
+    let (says, mut said) = tokio::sync::mpsc::channel(1);
+    engine.set_voice_sink(Arc::new(move |voice| drop(says.try_send(voice.run_id))));
+    let request = request(workflow, &[]);
+    let stop = async {
+        let run = said.recv().await.expect("a session that speaks");
+        engine.stop_run(&run, alice()).await.unwrap()
+    };
+    let (_, stopped) = tokio::join!(engine.start_run(&request, alice()), stop);
+    assert_eq!(stopped.status, RunStatus::Stopped, "{stopped:#?}");
+    stopped
+}
+
 /// A run a person stopped in the middle of a session names it too, and goes on with another
 /// model the same way.
 ///
@@ -1968,15 +2013,7 @@ async fn a_resume_goes_on_with_another_model() {
 async fn a_run_stopped_in_the_middle_of_a_session_goes_on_with_another_model() {
     let project = Project::new(&[("build", BUILD)]);
     let engine = project.engine(ProtocolTestMode::WaitForSteerOrInterrupt);
-    let (says, mut said) = tokio::sync::mpsc::channel(1);
-    engine.set_voice_sink(Arc::new(move |voice| drop(says.try_send(voice.run_id))));
-    let request = request("build", &[]);
-    let stop = async {
-        let run = said.recv().await.expect("a session that speaks");
-        engine.stop_run(&run, alice()).await.unwrap()
-    };
-    let (_, stopped) = tokio::join!(engine.start_run(&request, alice()), stop);
-    assert_eq!(stopped.status, RunStatus::Stopped, "{stopped:#?}");
+    let stopped = stopped_in_a_session(&engine, "build").await;
     let on = stopped
         .stopped_on
         .clone()
@@ -2001,6 +2038,77 @@ async fn a_run_stopped_in_the_middle_of_a_session_goes_on_with_another_model() {
             "build builder: Haiku 5.5 high"
         ]
     );
+}
+
+/// The same resume sent again, before the run did anything, is one resume. The run records it once
+/// and both get one answer, though the first one gave the run the versions it lacked of a runner,
+/// and though the run no longer says which step it stopped on.
+///
+/// Reached by: `crates/engine/src/live_models.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn the_same_resume_sent_again_is_one_resume() {
+    let beside_a_gate = BUILD.to_owned()
+        + "  approve: { kind: gate, options: [{ id: go }] }
+  polish: { kind: agent, after: [approve, build], prompt: Polish it, outputs: { summary: text } }
+";
+    let project = Project::new(&[("gated", &beside_a_gate)]);
+    for (runner, model, goes_on_with) in [
+        (Some("spare"), None, Some("GPT 6.3 Astra · Medium")),
+        (None, Some("claude-haiku-5-5"), Some("Haiku 5.5 · High")),
+        (None, None, None),
+    ] {
+        let engine = project.engine_before_codex_lists(ProtocolTestMode::WaitForSteerOrInterrupt);
+        let stopped = stopped_in_a_session(&engine, "gated").await;
+        offer(&engine, "codex", &[ASTRA, SOL]);
+        let params = to_resume(&stopped, runner, model);
+        let resumes = || engine.commit_resume(&params, alice(), None).unwrap();
+
+        let first = resumes();
+        let model = first.model.as_ref().map(ToString::to_string);
+        assert_eq!(model.as_deref(), goes_on_with);
+        let recorded = events(&engine, &stopped);
+        assert_eq!(resumes(), first);
+        assert_eq!(events(&engine, &stopped), recorded, "{params:?}");
+    }
+}
+
+/// A resume sent again once a newer version came out asks for that one, so it is another resume.
+/// A run that waits for an answer takes it, and one that goes on refuses it as it does any other
+/// model. Neither says a model that the run does not go on with.
+///
+/// Reached by: `crates/engine/src/live_models.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn a_resume_sent_again_after_a_new_version_is_another_one() {
+    let project = Project::new(&[("build", BUILD), ("gated", GATED)]);
+    let picks = |engine: &Engine, run: &RunView| {
+        let params = to_resume(run, None, Some("build=opus"));
+        let resumed = engine.commit_resume(&params, alice(), None)?;
+        Ok::<_, ProtocolError>(resumed.model.unwrap().id)
+    };
+    let newer = "claude-opus-5-7";
+
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    let waits = start(&engine, "gated", &[]).await;
+    assert_eq!(picks(&engine, &waits).unwrap(), OPUS);
+    let recorded = events(&engine, &waits);
+    assert_eq!(picks(&engine, &waits).unwrap(), OPUS);
+    assert_eq!(events(&engine, &waits), recorded);
+    offer(&engine, "claude", &[newer, OPUS]);
+    assert_eq!(picks(&engine, &waits).unwrap(), newer);
+    let run = passes_its_gate(&engine, &waits).await;
+    assert_eq!(
+        asked_of_the_clis(&engine, &run),
+        [format!("build: {newer}")]
+    );
+
+    let engine = project.engine(ProtocolTestMode::WaitForSteerOrInterrupt);
+    let goes_on = stopped_in_a_session(&engine, "build").await;
+    assert_eq!(picks(&engine, &goes_on).unwrap(), OPUS);
+    let recorded = events(&engine, &goes_on);
+    offer(&engine, "claude", &[newer, OPUS]);
+    let refused = picks(&engine, &goes_on).unwrap_err();
+    assert_eq!(refused.rule.as_deref(), Some("run_not_stopped"));
+    assert_eq!(events(&engine, &goes_on), recorded);
 }
 
 /// A run stopped while a failed step waits for its answer goes back to that question, so it says
@@ -2308,7 +2416,7 @@ async fn a_review_made_again_is_of_the_model_that_makes_it_again() {
     let work = request("reviewed", &[]);
     let (_, run) = tokio::join!(engine.start_run(&work, alice()), async {
         let run = once(&engine, is_due).await;
-        engine.shutdown_async().await;
+        engine.let_go_of_the_runs().await;
         run
     });
     drop(engine);
@@ -3648,13 +3756,7 @@ async fn a_runner_for_a_step_with_several_reviewers_is_refused() {
 /// Reached by: `crates/engine/src/live_models.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
 async fn a_runner_with_no_step_to_take_is_refused() {
-    let gated = r#"version: 1
-defaults: { runner: builder, on_failure: { "*": ask } }
-nodes:
-  approve: { kind: gate, options: [{ id: go }] }
-  build: { kind: agent, after: [approve], prompt: Build it, outputs: { summary: text } }
-"#;
-    let project = Project::new(&[("gated", gated)]);
+    let project = Project::new(&[("gated", GATED)]);
     let engine = project.engine(ProtocolTestMode::AutoFulfill);
     let run = start(&engine, "gated", &[]).await;
     let stopped = engine.stop_run(&run.id, alice()).await.unwrap();
@@ -3672,19 +3774,7 @@ nodes:
 
     let picked = Some("build=codex/gpt-6.3-astra");
     let run = resume(&engine, &stopped, None, picked).await.unwrap();
-    let gate = run.decisions.iter().find(|asked| asked.open).unwrap();
-    let go = DecisionResolveParams {
-        run_id: run.id.clone(),
-        decision_id: gate.id.clone(),
-        option: OptionId::parse("go").unwrap(),
-        text: None,
-        answers: BTreeMap::new(),
-        notes: Vec::new(),
-        model: None,
-        delegated_actor: None,
-        expected_revision: None,
-    };
-    let run = engine.resolve_decision(&go, alice()).await.unwrap();
+    let run = passes_its_gate(&engine, &run).await;
     assert_eq!(asked_of_the_clis(&engine, &run), ["build: gpt-6.3-astra"]);
 }
 
@@ -3794,7 +3884,7 @@ async fn stop_the_daemon_in(engine: &Engine, work: impl Future) -> RunId {
     engine.set_voice_sink(Arc::new(move |voice| drop(says.try_send(voice.run_id))));
     let shutdown = async {
         let run = said.recv().await.expect("a session that speaks");
-        engine.shutdown_async().await;
+        engine.let_go_of_the_runs().await;
         run
     };
     tokio::join!(work, shutdown).1

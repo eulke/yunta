@@ -110,6 +110,9 @@ impl RemoteGitAuth {
     }
 }
 
+/// How the file that holds a token while one `git` runs is named, before its random part.
+const TOKEN_FILE_PREFIX: &str = ".yunta-askpass-tok-";
+
 /// Hermetic `git` runner bound to an isolated scratch config directory.
 #[derive(Debug, Clone)]
 pub struct HermeticGit {
@@ -135,6 +138,22 @@ impl HermeticGit {
             askpass_path,
             path_env: path_var.to_string(),
         })
+    }
+
+    /// Removes the token files a daemon left when it ended with a `git` under way: the guard that
+    /// removes each one never dropped. The daemon calls it once at start, before it runs any `git`
+    /// with a token.
+    pub fn remove_tokens_left_by_a_crash(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.scratch_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(TOKEN_FILE_PREFIX) {
+                // best-effort: a file another process removed first has nothing left to remove.
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// Runs `git <args>` in `cwd` with zero ambient git configuration or hooks.
@@ -188,7 +207,7 @@ impl HermeticGit {
             "-z",
             &range,
         ]);
-        let output = cmd.output()?;
+        let output = yunta_blocking::run(|| cmd.output())?;
         if !output.status.success() {
             return Err(WorkspaceError::GitFailed {
                 args: format!("diff --no-renames --name-only -z {range}"),
@@ -295,7 +314,7 @@ impl HermeticGit {
         ])
         .args(args);
 
-        let output = cmd.output()?;
+        let output = yunta_blocking::run(|| cmd.output())?;
         drop(_token_file_guard);
         let mut stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -615,7 +634,7 @@ impl HermeticGit {
         let _ = self.run(repo, &["worktree", "remove", "--force", &target_s]);
         if target.exists() {
             // best-effort: clean up residual directory after worktree removal.
-            let _ = std::fs::remove_dir_all(target);
+            let _ = yunta_blocking::run(|| std::fs::remove_dir_all(target));
         }
         // best-effort: prune stale git worktree administrative entries.
         let _ = self.run(repo, &["worktree", "prune"]);
@@ -1209,6 +1228,10 @@ impl HermeticGit {
 
     /// Clones or copies a warm cache directory or file from `src` to `dst` using CoW/reflinks when supported.
     pub fn link_warm_cache(src: &Path, dst: &Path) -> Result<usize, WorkspaceError> {
+        yunta_blocking::run(|| Self::replace_with_a_copy(src, dst))
+    }
+
+    fn replace_with_a_copy(src: &Path, dst: &Path) -> Result<usize, WorkspaceError> {
         if !src.exists() {
             return Ok(0);
         }
@@ -1496,7 +1519,7 @@ fn write_ephemeral_token_file(
     token: &str,
 ) -> Result<tempfile::TempPath, WorkspaceError> {
     let mut builder = tempfile::Builder::new();
-    builder.prefix(".yunta-askpass-tok-");
+    builder.prefix(TOKEN_FILE_PREFIX);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1677,6 +1700,29 @@ fn count_files(path: &Path) -> usize {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// One thread serves both tasks, and `git` ends when the second has run.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn others_go_on_while_git_works() {
+        use std::os::unix::fs::PermissionsExt;
+        const ENDS_WHEN_TOLD: &str =
+            "#!/bin/sh\nfor _ in $(seq 100); do test -e told && exit 0; sleep 0.05; done; exit 1\n";
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, bin) = (tmp.path().join("repo"), tmp.path().join("bin"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let program = bin.join("git");
+        std::fs::write(&program, ENDS_WHEN_TOLD).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path_var = format!("{}:{}", bin.display(), yunta_testkit::host::path_var());
+        let git = HermeticGit::new(tmp.path().join("scratch"), &path_var).unwrap();
+
+        let told = repo.join("told");
+        let working = tokio::spawn(async move { git.run(&repo, &["status"]) });
+        tokio::spawn(async move { std::fs::write(told, "") });
+        working.await.unwrap().unwrap();
+    }
 
     #[test]
     fn incremental_bundle_succeeds_and_is_strictly_smaller_than_full_bundle() {
@@ -1996,7 +2042,7 @@ mod tests {
             .filter(|e| {
                 e.file_name()
                     .to_string_lossy()
-                    .starts_with(".yunta-askpass-tok-")
+                    .starts_with(TOKEN_FILE_PREFIX)
             })
             .collect();
         assert!(

@@ -189,7 +189,7 @@ pub struct SessionToolRuntime<B: BlobStore + Send + Sync + 'static> {
 /// Full 17-tool [`RunToolHandler`] wired into every real agent/tasks session.
 pub struct SessionRunToolHandler<B: BlobStore + Send + Sync + 'static> {
     rt: SessionToolRuntime<B>,
-    submissions: Mutex<()>,
+    submissions: yunta_blocking::Mutex<()>,
 }
 
 impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
@@ -197,7 +197,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
     pub fn new(rt: SessionToolRuntime<B>) -> Self {
         Self {
             rt,
-            submissions: Mutex::new(()),
+            submissions: yunta_blocking::Mutex::new(()),
         }
     }
 

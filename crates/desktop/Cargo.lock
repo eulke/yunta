@@ -8741,6 +8741,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "yunta-blocking"
+version = "0.2.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "yunta-client"
 version = "0.2.0"
 dependencies = [
@@ -8937,6 +8944,7 @@ dependencies = [
  "url",
  "walkdir",
  "which",
+ "yunta-blocking",
  "yunta-domain",
 ]
 

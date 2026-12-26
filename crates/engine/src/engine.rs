@@ -89,7 +89,7 @@ use crate::exec_loop::{
 use crate::follow::{self, FollowedRun, NoStartPoint};
 use crate::knowledge::KnowledgeRegistry;
 use crate::launch_check::LoopbackGateway;
-use crate::live_models::ToGoOn;
+use crate::live_models::{at_the_same_resume, ToGoOn};
 use crate::merge_queue::QueueJudgment;
 use crate::model_picks::{
     launches_judged, runner_warnings, what_stops, Asked, Problem, Providers, StartModels,
@@ -835,9 +835,6 @@ pub struct AdmittedWorkItem {
     pub to_drive: Option<RunId>,
 }
 
-/// Resolved per-stage input maps produced when an initiative stage unlocks downstream stages.
-pub type StageInputMap = BTreeMap<String, BTreeMap<String, String>>;
-
 /// Terminal outcome and metadata recorded when completing one initiative stage.
 #[derive(Debug, Clone)]
 pub struct StageCompletion {
@@ -929,10 +926,8 @@ const INFLIGHT_BLOB_GC_GRACE_SECS: u64 = 60;
 /// Milliseconds in one 24-hour day for organization retention ceilings.
 const RETENTION_DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 
-/// Reserved prefix for engine-internal idempotency keys (such as merge-repair child runs)
-/// so user-supplied `RunRequest.idempotency_key` values cannot collide with or pre-seed them.
-/// Prefix reserving internal run idempotency keys (merge-repair and scheduled firings)
-/// so external `run.start` callers cannot hijack or collide with internal admissions.
+/// What the idempotency key of a run that a schedule fires begins with. A caller's key never does,
+/// so no caller takes that run, nor has theirs taken for it.
 pub const INTERNAL_IDEMPOTENCY_PREFIX: &str = "__yunta_internal:";
 
 /// Refuses a request that names what only internal runs may: the merge-repair input or an
@@ -970,6 +965,10 @@ const MS_PER_SECOND: i64 = 1_000;
 
 /// Four attempts absorb racing checkpoints while bounding a contended worker transition.
 const MAX_WORKER_TRANSITION_RETRIES: usize = 4;
+
+/// How often a write looks at its run before it gives up. It looks again only when another write
+/// was recorded first, so as many as this can arrive at once and each of them gets its turn.
+const LOOKS_AT_A_RUN: usize = 64;
 
 /// Thirty seconds tolerates six missed heartbeats at the default worker cadence.
 pub const DEFAULT_WORKER_HEARTBEAT_TIMEOUT_MS: i64 = 30_000;
@@ -1728,13 +1727,13 @@ pub struct Engine {
     run_counts: Arc<RunStatusCounts>,
     blobs: Arc<BlobBackend>,
     in_flight_blobs: Arc<Mutex<BTreeMap<Digest, usize>>>,
-    gc_backup_lock: Arc<Mutex<()>>,
-    active_policy: Arc<Mutex<Option<OrgPolicy>>>,
+    gc_backup_lock: Arc<yunta_blocking::Mutex<()>>,
+    active_policy: Arc<yunta_blocking::Mutex<Option<OrgPolicy>>>,
     policy_generation: Arc<std::sync::atomic::AtomicU64>,
     config_cache: Mutex<(Option<CachedConfig>, Option<CachedConfig>)>,
     checked_wf_cache: Mutex<CheckedWfCache>,
     pub(crate) repository_cache: Mutex<Option<crate::target::CachedRepository>>,
-    adoption_levels: Arc<Mutex<BTreeMap<(String, String), u8>>>,
+    adoption_levels: Arc<yunta_blocking::Mutex<BTreeMap<(String, String), u8>>>,
     ingest_permits: Arc<tokio::sync::Semaphore>,
     ingest_queue: Arc<Mutex<IngestGroupQueue>>,
     spend_hook: Arc<Mutex<Option<SpendHook>>>,
@@ -1953,13 +1952,13 @@ impl Engine {
             run_counts,
             blobs,
             in_flight_blobs: Arc::new(Mutex::new(BTreeMap::new())),
-            gc_backup_lock: Arc::new(Mutex::new(())),
-            active_policy: Arc::new(Mutex::new(None)),
+            gc_backup_lock: Arc::new(yunta_blocking::Mutex::new(())),
+            active_policy: Arc::new(yunta_blocking::Mutex::new(None)),
             policy_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             config_cache: Mutex::new((None, None)),
             checked_wf_cache: Mutex::new(CheckedWfCache::default()),
             repository_cache: Mutex::new(None),
-            adoption_levels: Arc::new(Mutex::new(BTreeMap::new())),
+            adoption_levels: Arc::new(yunta_blocking::Mutex::new(BTreeMap::new())),
             ingest_permits: Arc::new(tokio::sync::Semaphore::new(INGEST_BLOCKING_PERMITS)),
             ingest_queue: Arc::new(Mutex::new(IngestGroupQueue::default())),
             spend_hook: Arc::new(Mutex::new(None)),
@@ -3136,11 +3135,11 @@ impl Engine {
         yunta_workspace::git::RemoteGitAuth::from_ambient(https_token, token_hosts)
     }
 
-    /// Gracefully marks the engine as shutting down (freezing in-flight run loops so no
-    /// spurious failure events or verdicts are appended during restart), concurrently
-    /// interrupts and closes all live provider sessions, tears down active Compose and
-    /// Kubernetes environments, stops the background forge worker, and checkpoints WAL.
-    pub async fn shutdown_async(&self) {
+    /// Marks the engine as shutting down, which freezes the runs under way so that nothing is
+    /// recorded as their failure, and closes every live provider session and side chat. Whoever
+    /// waits for a run is answered with the run as it stands, and the next daemon goes on with
+    /// it.
+    pub async fn let_go_of_the_runs(&self) {
         /// Per-session interrupt timeout in seconds before proceeding to force-close.
         const SESSION_INTERRUPT_TIMEOUT_SECS: u64 = 2;
         /// Per-session close timeout in seconds during graceful daemon shutdown.
@@ -3177,13 +3176,33 @@ impl Engine {
             .await;
         }))
         .await;
-        // best-effort: tear down active Compose environments provisioned by this engine.
-        let _ = self.compose_envs.release_all_async().await;
-        // best-effort: tear down active Kubernetes environments provisioned by this engine.
-        let _ = self.k8s_envs.release_all_async().await;
+    }
+
+    /// Takes down what an engine whose runs are let go holds outside its process: its Compose and
+    /// Kubernetes environments, the forge's worker and the journal of its store.
+    pub async fn tear_down(&self) {
+        /// 5 s: what is left of the 20 s a client waits for a daemon to stop when its runs, its
+        /// listeners and its forge take all the time they have.
+        const ENVIRONMENTS_GO_WITHIN: Duration = Duration::from_secs(5);
+        /// 2 s: the worker of a forge that answers ends at once. One that waits for a silent forge
+        /// ends when its own request gives up, which the locks of the store do not wait for.
+        const FORGE_ENDS_WITHIN: Duration = Duration::from_secs(2);
+
+        let gone = tokio::time::timeout(ENVIRONMENTS_GO_WITHIN, async {
+            tokio::join!(
+                self.compose_envs.release_all_async(),
+                self.k8s_envs.release_all_async()
+            )
+        });
+        if gone.await.is_err() {
+            tracing::warn!(
+                "Environments of this daemon outlive it: what runs them does not answer"
+            );
+        }
         let forge = Arc::clone(&self.forge);
+        let joined = tokio::task::spawn_blocking(move || forge.shutdown_blocking());
         // best-effort: join the background forge HTTP worker thread off the Tokio runtime.
-        let _ = tokio::task::spawn_blocking(move || forge.shutdown_blocking()).await;
+        let _ = tokio::time::timeout(FORGE_ENDS_WITHIN, joined).await;
         self.flush_storage();
     }
 
@@ -7768,39 +7787,30 @@ impl Engine {
         ))
     }
 
-    fn decision_admission(&self, state: &RunState, batch: &[(Actor, EventBody)]) -> Option<u32> {
-        (state.status == RunStatus::Waiting && state.open_decisions.len() == 1 &&
-        batch.iter().any(|(_,body)| matches!(body,EventBody::DecisionResolved{decision,..} if state.open_decisions.contains_key(decision)))
-        && !batch.iter().any(|(_,body)|matches!(body,EventBody::DecisionOpened{..} | EventBody::RunClosed)))
-            .then(||self.load_config().run.limits.parallel_runs)
-    }
-
     fn commit_automatic_decision(
         &self,
         run: &RunId,
         state: &RunState,
         batch: Vec<(Actor, EventBody)>,
-    ) -> Result<bool, ProtocolError> {
-        let admission = self.decision_admission(state, &batch);
+    ) -> Result<Written, ProtocolError> {
+        let parallel_runs = self.load_config().run.limits.parallel_runs;
         match self.store.append_decision_batch(
             run,
             state.last_seq,
             (self.clock)(),
             batch,
             None,
-            admission,
+            parallel_runs,
             None,
         ) {
             Ok(Some(_)) => {
                 self.emit_run_event(run);
-                Ok(true)
+                Ok(Written::Yes)
             }
-            Ok(None)
-            | Err(
-                StoreError::SequenceMismatch { .. }
-                | StoreError::RunFinalized { .. }
-                | StoreError::ParallelRuns,
-            ) => Ok(false),
+            Err(StoreError::SequenceMismatch { .. }) => Ok(Written::Overtaken),
+            Ok(None) | Err(StoreError::RunFinalized { .. } | StoreError::ParallelRuns) => {
+                Ok(Written::Nothing)
+            }
             Err(err) => Err(store_err(err)),
         }
     }
@@ -7811,7 +7821,7 @@ impl Engine {
         state: &RunState,
         open: &yunta_domain::fold::OpenDecision,
         option: Option<&OptionId>,
-    ) -> Result<bool, ProtocolError> {
+    ) -> Result<Written, ProtocolError> {
         let mut batch = Vec::new();
         if !open.expiry_spent {
             batch.push((
@@ -7838,7 +7848,7 @@ impl Engine {
             batch.extend(Self::gate_completion(state, open, option, "gate_expiry"));
         }
         if batch.is_empty() {
-            return Ok(false);
+            return Ok(Written::Nothing);
         }
         self.commit_automatic_decision(run, state, batch)
     }
@@ -8272,8 +8282,10 @@ impl Engine {
                         decision, option, ..
                     } => {
                         if let Some(open) = state.open_decisions.get(&decision) {
-                            if !self.commit_expiry(run_id, &state, open, Some(&option))? {
-                                return Ok(());
+                            match self.commit_expiry(run_id, &state, open, Some(&option))? {
+                                Written::Yes => {}
+                                Written::Overtaken => break_to_outer = true,
+                                Written::Nothing => return Ok(()),
                             }
                         }
                     }
@@ -8319,11 +8331,11 @@ impl Engine {
                                     how: DecisionResolutionHow::Fit,
                                 },
                             ));
-                        } else {
-                            waited = true;
                         }
-                        if !self.commit_automatic_decision(run_id, &state, batch)? {
-                            return Ok(());
+                        match self.commit_automatic_decision(run_id, &state, batch)? {
+                            Written::Yes => waited = !auto_by_fit,
+                            Written::Overtaken => break_to_outer = true,
+                            Written::Nothing => return Ok(()),
                         }
                     }
                     Step::RouteFailure {
@@ -9714,14 +9726,13 @@ impl Engine {
             } else {
                 None
             };
-            let admission = self.decision_admission(&state, &batch);
             let appended = self.store.append_decision_batch(
                 &params.run_id,
                 expected_rev,
                 at,
                 batch,
                 enqueue,
-                admission,
+                self.load_config().run.limits.parallel_runs,
                 relay_key,
             );
             match appended {
@@ -9923,13 +9934,27 @@ impl Engine {
                     format!("failed to query forge PR #{num}: {e}"),
                 )
             })?;
+        self.until_written(run_id, || {
+            let written = self.write_forge_answer(run_id, &pr, &asked_about)?;
+            Ok(written.done())
+        })
+    }
+
+    /// Writes what the forge answered about the pull request `pr` on the run as it stands now, for
+    /// the first gate it matches of the ones it was `asked_about`.
+    fn write_forge_answer(
+        &self,
+        run_id: &RunId,
+        pr: &yunta_forge::port::PullRequestRecord,
+        asked_about: &[DecisionId],
+    ) -> Result<Written, ProtocolError> {
         let (_, state) = self.existing_run(run_id)?;
         if state.status.is_final() {
-            self.keep_forge_answer(run_id, &pr)?;
-            return Ok(false);
+            self.keep_forge_answer(run_id, pr)?;
+            return Ok(Written::Nothing);
         }
         let Some(opt_name) = pr.state.gate_option_name() else {
-            return Ok(false);
+            return Ok(Written::Nothing);
         };
         let matching_gate = asked_about.iter().find_map(|gate| {
             let d = state.open_decisions.get(gate)?;
@@ -9940,7 +9965,7 @@ impl Engine {
             Some((d, &chosen.id))
         });
         let Some((dec, option)) = matching_gate else {
-            return Ok(false);
+            return Ok(Written::Nothing);
         };
         if deadline_passed(&state, dec, self.now().as_millis()) {
             let plan = self.checked_workflow_of_gate(run_id, &state, dec);
@@ -9948,6 +9973,10 @@ impl Engine {
                 .as_ref()
                 .and_then(|plan| yunta_domain::scheduler::expiry_option(dec, plan));
             if expires_to.is_some() {
+                // A stopped run takes what its deadline says once it goes on.
+                if state.status == RunStatus::Stopped {
+                    return Ok(Written::Nothing);
+                }
                 return self.commit_expiry(run_id, &state, dec, expires_to);
             }
         }
@@ -9957,7 +9986,7 @@ impl Engine {
             (
                 Actor::engine(),
                 EventBody::PullRequestChanged {
-                    number: num,
+                    number: pr.number,
                     state: opt_name.to_string(),
                     receipt: None,
                     reviewer: None,
@@ -10211,7 +10240,7 @@ impl Engine {
         let legacy_dir = self.data_dir.join("runs").join(run_id.as_str());
         if legacy_dir.exists() {
             // best-effort: remove ephemeral run session sockets and read-only mounts.
-            let _ = std::fs::remove_dir_all(&legacy_dir);
+            let _ = yunta_blocking::run(|| std::fs::remove_dir_all(&legacy_dir));
         }
         let short_dir = self
             .data_dir
@@ -10221,7 +10250,7 @@ impl Engine {
             return;
         }
         // best-effort: remove ephemeral run session sockets, read-only mounts and conversations.
-        let _ = std::fs::remove_dir_all(&short_dir);
+        let _ = yunta_blocking::run(|| std::fs::remove_dir_all(&short_dir));
     }
 
     fn kept_branches_excluding(
@@ -10287,17 +10316,35 @@ impl Engine {
         Ok((events, state))
     }
 
-    /// Records what `decide` makes of the run as it stands, under `admission` when that sets the
-    /// run going, and gives back what else `decide` answers. When something else is recorded
-    /// first, `decide` looks at the run again, so what it checked is true of the run it is written
-    /// on.
+    /// Has `look` look at the run and write on it, again each time something else is written
+    /// first, so what it decided is true of the run it is written on. Gives back what `look`
+    /// makes of the run it wrote on, and `look` makes nothing of one that moved meanwhile.
+    fn until_written<T>(
+        &self,
+        run_id: &RunId,
+        mut look: impl FnMut() -> Result<Option<T>, ProtocolError>,
+    ) -> Result<T, ProtocolError> {
+        for _ in 0..LOOKS_AT_A_RUN {
+            if let Some(made) = look()? {
+                return Ok(made);
+            }
+        }
+        Err(ProtocolError::new(
+            ErrorCode::Conflict,
+            Some("concurrent_run_event"),
+            format!("run `{run_id}` changes faster than this can be recorded on it; try again"),
+        ))
+    }
+
+    /// Records what `decide` makes of the run as it stands, nothing when it makes nothing of it,
+    /// under `admission` when that sets the run going, and gives back what else `decide` answers.
     fn record_checked<T>(
         &self,
         run_id: &RunId,
         admission: Option<&RunAdmission>,
         decide: impl Fn(&[Event], &RunState) -> Result<(Vec<(Actor, EventBody)>, T), ProtocolError>,
     ) -> Result<T, ProtocolError> {
-        loop {
+        self.until_written(run_id, || {
             let (events, state) = self.existing_run(run_id)?;
             let (batch, decided) = decide(&events, &state)?;
             let (seq, now) = (state.last_seq, (self.clock)());
@@ -10312,15 +10359,17 @@ impl Engine {
                 None => self.store.append_checked_batch(run_id, seq, now, batch),
             };
             match recorded {
-                Ok(Some(_)) => {
-                    self.emit_run_event(run_id);
-                    return Ok(decided);
+                Ok(Some(recorded)) => {
+                    if !recorded.is_empty() {
+                        self.emit_run_event(run_id);
+                    }
+                    Ok(Some(decided))
                 }
-                Ok(None) => return Err(ProtocolError::not_found("run", run_id.as_str())),
-                Err(StoreError::SequenceMismatch { .. }) => {}
-                Err(error) => return Err(store_err(error)),
+                Ok(None) => Err(ProtocolError::not_found("run", run_id.as_str())),
+                Err(StoreError::SequenceMismatch { .. }) => Ok(None),
+                Err(error) => Err(store_err(error)),
             }
-        }
+        })
     }
 
     pub(crate) fn load_existing_run_state(
@@ -11057,13 +11106,19 @@ impl Engine {
 
     /// What `params` gives the run of `events` and `state` to go on with, once policy, pack
     /// signatures, the runner override, the picked model and the token cap ceilings allow it.
+    /// `None` when the run goes on as it is, so there is nothing to record.
     fn checked_resume(
         &self,
         params: &RunResumeParams,
         events: &[Event],
         state: &RunState,
-    ) -> Result<ToGoOn, ProtocolError> {
+    ) -> Result<Option<ToGoOn>, ProtocolError> {
         let run_id = &params.run_id;
+        // Before the refusal that says to grant them instead, which would be refused in turn.
+        if let Some(amount) = params.grant_tokens {
+            self.check_grant(run_id, state, events, CapKind::Tokens, amount, None)?;
+        }
+        let sets_going = self.sets_going(params, events, state)?;
         let given = self.picks_of_a_resume(params, events, state)?;
         let launch_config = self.run_launch_config(state)?;
         if params.runner_override.is_none() {
@@ -11075,10 +11130,55 @@ impl Engine {
             let remote = self.is_remote_mode();
             validate_launches_against_policy(&launches, &launch_config, &org, remote)?;
         }
-        if let Some(amount) = params.grant_tokens {
-            self.check_grant(run_id, state, events, CapKind::Tokens, amount, None)?;
+        Ok(sets_going.then_some(given))
+    }
+
+    /// Whether `params` sets the run of `events` and `state` going, so its resume is recorded. A
+    /// run that already goes on takes a plain resume without a trace: sent twice, or sent by two
+    /// people at once, it counts once. It refuses a resume that would also raise a limit, which
+    /// would count again each time it is sent, or that would change who works, while they work.
+    pub(crate) fn sets_going(
+        &self,
+        params: &RunResumeParams,
+        events: &[Event],
+        state: &RunState,
+    ) -> Result<bool, ProtocolError> {
+        if !matches!(state.status, RunStatus::Running | RunStatus::Waiting) {
+            return Ok(true);
         }
-        Ok(given)
+        let run_id = &params.run_id;
+        let leased = self.store.get_worker_lease(run_id.as_str());
+        let at_work = self.is_driven(run_id) || leased.map_err(store_err)?.is_some();
+        if !at_work && yunta_domain::cluster::waits_for_a_worker(events) {
+            return Ok(true);
+        }
+        let raises_a_limit = params.grant_tokens.is_some();
+        let changes_who_works = params.runner_override.is_some() || params.model.is_some();
+        let sets_going = !at_work
+            && match state.status {
+                RunStatus::Waiting => changes_who_works && !raises_a_limit,
+                _ => state.has_work_under_way(),
+            };
+        if sets_going || !(raises_a_limit || changes_who_works) {
+            return Ok(sets_going);
+        }
+        let instead = if raises_a_limit {
+            format!("grant it more with `yunta grant {run_id}`")
+        } else {
+            "stop it first, and resume it with another runner or model".to_owned()
+        };
+        Err(ProtocolError::refused(
+            "run_not_stopped",
+            format!("run `{run_id}` is not stopped, so it goes on as it is; {instead}"),
+        ))
+    }
+
+    /// Whether this process drives the run, or is about to.
+    fn is_driven(&self, run_id: &RunId) -> bool {
+        let drivers = self.run_drivers.lock().unwrap_or_else(|e| e.into_inner());
+        drivers
+            .get(run_id)
+            .is_some_and(|driver| driver.strong_count() > 0)
     }
 
     /// Validates the grant's amount, its scope, the run and node it names, and the organization
@@ -11423,7 +11523,8 @@ impl Engine {
             let Some(open) = state.open_decisions.get(&row.decision) else {
                 continue;
             };
-            if !deadline_passed(&state, open, now_ms) {
+            let goes_on = matches!(state.status, RunStatus::Waiting | RunStatus::Running);
+            if !goes_on || !deadline_passed(&state, open, now_ms) {
                 continue;
             }
             let Some(plan) = self.checked_workflow_of_gate(&row.run, &state, open) else {
@@ -11431,11 +11532,12 @@ impl Engine {
             };
             let option = yunta_domain::scheduler::expiry_option(open, &plan);
             match self.commit_expiry(&row.run, &state, open, option) {
-                Ok(true) => expired.push(ExpiredDecision {
+                Ok(Written::Yes) => expired.push(ExpiredDecision {
                     run: row.run,
                     answered: option.is_some(),
                 }),
-                Ok(false) => {}
+                // The next round looks at the run again.
+                Ok(Written::Overtaken | Written::Nothing) => {}
                 Err(err) => tracing::warn!(run=%row.run,error=%err,"cannot apply gate expiry"),
             }
         }
@@ -11454,11 +11556,12 @@ impl Engine {
     }
 
     /// Records that a stopped run goes on, with the tokens, the runner or the model a person
-    /// gives it for its next sessions. The caller drives it. Not `decision.resolve`'s commit: a
-    /// resume sent again resumes again.
+    /// gives it for its next sessions. Records nothing for a run that goes on already, nor for the
+    /// same resume sent again before the run did anything. The caller drives it.
     ///
-    /// `relay_key` is the delivery of a bridge that brought it, spent with the events it records:
-    /// a resume that is refused, by the limit of active runs too, spends nothing.
+    /// `relay_key` is the delivery of a bridge that brought it, spent with what it records, also
+    /// when that is nothing: a resume that is refused, by the limit of active runs too, spends
+    /// nothing.
     pub fn commit_resume(
         &self,
         params: &RunResumeParams,
@@ -11469,26 +11572,25 @@ impl Engine {
             parallel_runs: self.load_config().run.limits.parallel_runs,
             relay_key,
         };
-        let recorded = self.record_checked(&params.run_id, Some(&admission), |events, state| {
+        let writes = |events: &[Event], state: &RunState| {
             let given = self.checked_resume(params, events, state)?;
-            let said = (given.model.clone(), given.warnings.clone());
-            let resumed = EventBody::RunResumed {
-                runner_override: params.runner_override.clone(),
-                step: given.place.as_ref().map(|place| place.path.clone()),
-                versions: given.versions.clone(),
+            Ok::<_, ProtocolError>(given.map(|given| {
+                let said = (given.model.clone(), given.warnings.clone());
+                (given.resumes(params), said)
+            }))
+        };
+        let recorded = self.record_checked(&params.run_id, Some(&admission), |events, state| {
+            if let Some((before, written)) = at_the_same_resume(params, events) {
+                let as_it_was = before.iter().fold(RunState::default(), fold);
+                if let Some((again, said)) = writes(before, &as_it_was)? {
+                    if written.iter().map(|event| &event.body).eq(&again) {
+                        return Ok((Vec::new(), said));
+                    }
+                }
+            }
+            let Some((batch, said)) = writes(events, state)? else {
+                return Ok(Default::default());
             };
-            let mut batch = Vec::new();
-            if let Some(amount) = params.grant_tokens {
-                batch.push(EventBody::GrantRecorded {
-                    cap: CapKind::Tokens,
-                    amount,
-                    node: None,
-                });
-            }
-            if let Some(asked) = &params.model {
-                batch.extend(given.recorded(asked));
-            }
-            batch.push(resumed);
             let batch = batch.into_iter().map(|body| (actor.clone(), body));
             Ok((batch.collect(), said))
         });
@@ -11624,6 +11726,30 @@ impl Engine {
             amount,
             ..offered.clone()
         })
+    }
+
+    /// Whether the merge queue judged `sha`, a commit of the pull request `number` of `run_id`. It
+    /// records that before it puts its own check on the commit.
+    pub fn merge_queue_judged(
+        &self,
+        run_id: &RunId,
+        number: u64,
+        sha: &str,
+    ) -> Result<bool, ProtocolError> {
+        use yunta_domain::merge_queue::MergeQueueEventKind;
+        let run = run_id.as_str();
+        let project = self.store.get_run_project(run).map_err(store_err)?;
+        let project = project.as_deref().unwrap_or("default");
+        let item = (self.store)
+            .find_merge_queue_item_for_run_strict(project, run, Some(number))
+            .map_err(store_err)?;
+        let Some(item) = item else {
+            return Ok(false);
+        };
+        let events = self.store.list_merge_queue_events(&item.item_id);
+        Ok(events.map_err(store_err)?.iter().any(|event| {
+            event.kind == MergeQueueEventKind::Rejudged && event.sha.as_deref() == Some(sha)
+        }))
     }
 
     /// Closes a run permanently without finishing, terminating live sessions, releasing
@@ -12697,13 +12823,7 @@ impl Engine {
         for _ in 0..MAX_WORKER_TRANSITION_RETRIES {
             let state = self.fold_run_state(run_id)?;
             if !matches!(state.status, RunStatus::Running | RunStatus::Waiting)
-                || self
-                    .run_drivers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(run_id)
-                    .and_then(|driver| driver.upgrade())
-                    .is_some()
+                || self.is_driven(run_id)
             {
                 return Ok(());
             }
@@ -12728,8 +12848,7 @@ impl Engine {
                     self.validate_run_continuation_or_fault(run_id, &state, &org)?;
                 }
 
-                if !state.active_sessions.is_empty() || state.nodes.values().any(|ns| ns.in_flight)
-                {
+                if state.has_work_under_way() {
                     vec![(
                         actor.clone(),
                         EventBody::RunResumed {
@@ -14088,26 +14207,25 @@ impl Engine {
                     let Ok(child_id) = RunId::parse(&child_id_str) else {
                         continue;
                     };
-                    let child_proj = self
-                        .store
-                        .get_run_project(child_id.as_str())
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| "default".to_string());
-                    if child_proj != cur_item.project_id {
-                        continue;
-                    }
-                    let Ok(child_state) = self.fold_run_state(&child_id) else {
-                        continue;
+                    let child_state = match self.load_existing_run_state(&child_id) {
+                        Ok(state) => {
+                            let project = self.store.get_run_project(child_id.as_str());
+                            let project = project.ok().flatten();
+                            let of_the_item = project.as_deref().unwrap_or("default")
+                                == cur_item.project_id
+                                && state.merge_repair_item_id.as_deref()
+                                    == Some(cur_item.item_id.as_str());
+                            let goes_on =
+                                matches!(state.status, RunStatus::Running | RunStatus::Waiting);
+                            if !of_the_item || goes_on {
+                                continue;
+                            }
+                            state
+                        }
+                        // A repair that was deleted delivers nothing.
+                        Err(error) if error.code == ErrorCode::NotFound => RunState::default(),
+                        Err(_) => continue,
                     };
-                    if child_state.merge_repair_item_id.as_deref()
-                        != Some(cur_item.item_id.as_str())
-                    {
-                        continue;
-                    }
-                    if matches!(child_state.status, RunStatus::Running | RunStatus::Waiting) {
-                        continue;
-                    }
                     let expected_sha = cur_item
                         .repair_expected_sha
                         .as_deref()
@@ -15376,13 +15494,8 @@ impl Engine {
                 models: Vec::new(),
                 base: Some(diff_base),
                 with_changes: false,
-                idempotency_key: Some(format!(
-                    "{INTERNAL_IDEMPOTENCY_PREFIX}merge-repair:{}:{}:{}:{}",
-                    item.item_id,
-                    item.pr_head_sha,
-                    cur_rev,
-                    item.repair_count + 1
-                )),
+                // Each round makes a run of its own, and the item's revision says which counts.
+                idempotency_key: None,
                 project: Some(item.project_id.clone()),
             };
             if !still_owned(cur_rev)? {
@@ -15399,11 +15512,7 @@ impl Engine {
                 )
                 .await;
             let repair = match admission {
-                Ok(Admission::Created(run_id)) => {
-                    // The caller drives it, whatever becomes of the item from here on.
-                    news.repair = Some(run_id.clone());
-                    run_id
-                }
+                Ok(Admission::Created(run_id)) => run_id,
                 Ok(Admission::AlreadyStarted(run)) => run.id,
                 Err(err)
                     if (err.code == ErrorCode::Refused
@@ -15461,21 +15570,26 @@ impl Engine {
                     return Err(err);
                 }
             };
-            if !still_owned(cur_rev)? {
-                return Ok(None);
-            }
             let mut repairing = item;
             repairing.state = yunta_domain::merge_queue::MergeQueueItemState::Repairing;
             repairing.repair_count = repairing.repair_count.saturating_add(1);
             repairing.repair_run_id = Some(repair.as_str().to_string());
             repairing.repair_expected_sha = Some(repairing.pr_head_sha.clone());
             repairing.updated_at_ms = crate::merge_queue::next_updated_at_ms(cur_rev, now);
-            if !store
-                .cas_upsert_merge_queue_item(&repairing, cur_rev, Some(expected_state))
-                .map_err(store_err)?
-            {
-                return Ok(None);
+            let bound = still_owned(cur_rev).and_then(|owned| {
+                let bind =
+                    || store.cas_upsert_merge_queue_item(&repairing, cur_rev, Some(expected_state));
+                Ok(owned && bind().map_err(store_err)?)
+            });
+            if !matches!(bound, Ok(true)) {
+                // The item moved while its repair was made. Nothing leads to that run any more,
+                // so it ends here instead of taking a place.
+                if let Err(error) = self.close_run(&repair, Actor::engine()).await {
+                    tracing::warn!(run = %repair, %error, "cannot close a repair nobody waits for");
+                }
+                return bound.map(|_| None);
             }
+            news.repair = Some(repair.clone());
             store
                 .append_merge_queue_event(
                     &repairing.item_id,
@@ -17375,28 +17489,56 @@ impl Engine {
         Ok(view)
     }
 
-    /// Starts an initiative, transitioning ready root stages to `Running`.
-    pub fn initiative_start(
+    /// Sets an initiative going, for the first time or again, and marks the stages that wait for
+    /// no other to start. One that failed tries its failed stages again and leaves the finished
+    /// ones alone, and one that goes on already stays as it is.
+    pub fn initiative_set_going(
         &self,
         id: &str,
     ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
+        use yunta_domain::initiative::{InitiativeStageStatus, InitiativeState};
+
         let now_ms = (self.clock)().as_millis();
         let store = &*self.store;
         let (spec, mut view) = store
             .get_initiative(id)
             .map_err(store_err)?
             .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
-        view.state = yunta_domain::initiative::InitiativeState::Running;
-        let ready = yunta_domain::initiative::ready_stage_ids(&spec, &view);
-        for stage_id in ready {
+        let what_happened = match view.state {
+            InitiativeState::Running => return Ok(view),
+            InitiativeState::Completed | InitiativeState::Aborted => {
+                return Err(ProtocolError::invalid(
+                    "initiative_not_resumable",
+                    "a completed or aborted initiative goes on no more; define it again to start it anew",
+                ));
+            }
+            InitiativeState::Defined => "initiative started",
+            InitiativeState::Paused => "initiative resumed",
+            InitiativeState::Failed => {
+                for rt in &mut view.stages {
+                    if rt.status == InitiativeStageStatus::Failed {
+                        rt.status = InitiativeStageStatus::Pending;
+                        rt.attempt = rt.attempt.saturating_add(1);
+                        rt.run_id = None;
+                        rt.work_item_id = None;
+                        rt.operation_status = None;
+                        rt.failure_reason = None;
+                        rt.outputs.clear();
+                    }
+                }
+                "initiative resumed"
+            }
+        };
+        view.state = InitiativeState::Running;
+        for stage_id in yunta_domain::initiative::ready_stage_ids(&spec, &view) {
             if let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) {
-                rt.status = yunta_domain::initiative::InitiativeStageStatus::Running;
+                rt.status = InitiativeStageStatus::Running;
             }
         }
         view.updated_at_ms = now_ms;
         store.upsert_initiative(&spec, &view).map_err(store_err)?;
         store
-            .append_initiative_event(id, now_ms, "initiative started")
+            .append_initiative_event(id, now_ms, what_happened)
             .map_err(store_err)?;
         Ok(view)
     }
@@ -17448,65 +17590,6 @@ impl Engine {
         Ok(view)
     }
 
-    /// Resumes a paused initiative or retries failed stages without duplicating completed stages.
-    pub fn initiative_resume(
-        &self,
-        id: &str,
-    ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
-        let now_ms = (self.clock)().as_millis();
-        let store = &*self.store;
-        let (spec, mut view) = store
-            .get_initiative(id)
-            .map_err(store_err)?
-            .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
-        match view.state {
-            yunta_domain::initiative::InitiativeState::Completed
-            | yunta_domain::initiative::InitiativeState::Aborted => {
-                return Err(ProtocolError::invalid(
-                    "initiative_not_resumable",
-                    "completed or aborted initiatives cannot be resumed",
-                ));
-            }
-            yunta_domain::initiative::InitiativeState::Failed => {
-                for rt in &mut view.stages {
-                    if rt.status == yunta_domain::initiative::InitiativeStageStatus::Failed {
-                        rt.status = yunta_domain::initiative::InitiativeStageStatus::Pending;
-                        rt.attempt = rt.attempt.saturating_add(1);
-                        rt.run_id = None;
-                        rt.work_item_id = None;
-                        rt.operation_status = None;
-                        rt.failure_reason = None;
-                        rt.outputs.clear();
-                    }
-                }
-                view.state = yunta_domain::initiative::InitiativeState::Running;
-                let ready = yunta_domain::initiative::ready_stage_ids(&spec, &view);
-                for stage_id in ready {
-                    if let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) {
-                        rt.status = yunta_domain::initiative::InitiativeStageStatus::Running;
-                    }
-                }
-            }
-            yunta_domain::initiative::InitiativeState::Paused
-            | yunta_domain::initiative::InitiativeState::Defined => {
-                view.state = yunta_domain::initiative::InitiativeState::Running;
-                let ready = yunta_domain::initiative::ready_stage_ids(&spec, &view);
-                for stage_id in ready {
-                    if let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) {
-                        rt.status = yunta_domain::initiative::InitiativeStageStatus::Running;
-                    }
-                }
-            }
-            yunta_domain::initiative::InitiativeState::Running => return Ok(view),
-        }
-        view.updated_at_ms = now_ms;
-        store.upsert_initiative(&spec, &view).map_err(store_err)?;
-        store
-            .append_initiative_event(id, now_ms, "initiative resumed")
-            .map_err(store_err)?;
-        Ok(view)
-    }
-
     /// Aborts an initiative and marks already-merged stages as `merged_needs_compensation`.
     pub fn initiative_abort(
         &self,
@@ -17537,41 +17620,15 @@ impl Engine {
         })
     }
 
-    /// Records completion of one initiative stage, propagates skips/readiness to downstream stages,
-    /// and resolves `${stages.<id>.* }` inputs for newly ready stages.
+    /// Records stage completion including safe declared outputs, operation status, and failure
+    /// detail, propagating skips and unlocking ready downstream stages. The initiative is over with
+    /// the last stage at work, and has failed when that leaves one failed or never started.
     pub fn initiative_complete_stage(
         &self,
         id: &str,
         stage_id: &str,
-        status: yunta_domain::initiative::InitiativeStageStatus,
-        pr_url: Option<String>,
-        head_sha: Option<String>,
-        merge_sha: Option<String>,
-    ) -> Result<(yunta_domain::initiative::InitiativeView, StageInputMap), ProtocolError> {
-        self.initiative_complete_stage_detailed(
-            id,
-            stage_id,
-            StageCompletion {
-                status,
-                expected_attempt: None,
-                pr_url,
-                head_sha,
-                merge_sha,
-                outputs: BTreeMap::new(),
-                operation_status: None,
-                failure_reason: None,
-            },
-        )
-    }
-
-    /// Records stage completion including safe declared outputs, operation status, and failure
-    /// detail, propagating skips and unlocking ready downstream stages.
-    pub fn initiative_complete_stage_detailed(
-        &self,
-        id: &str,
-        stage_id: &str,
         completion: StageCompletion,
-    ) -> Result<(yunta_domain::initiative::InitiativeView, StageInputMap), ProtocolError> {
+    ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
         let now_ms = (self.clock)().as_millis();
         let store = &*self.store;
         let (spec, mut view) = store
@@ -17609,7 +17666,7 @@ impl Engine {
         }
         if rt.status != yunta_domain::initiative::InitiativeStageStatus::Running {
             if rt.status == status {
-                return Ok((view, BTreeMap::new()));
+                return Ok(view);
             }
             return Err(ProtocolError::conflict(
                 "initiative_stage_state",
@@ -17626,46 +17683,37 @@ impl Engine {
             rt.operation_status = Some(op_status);
         }
         rt.failure_reason = failure_reason;
-        let mut rendered_inputs = BTreeMap::new();
-        if status == yunta_domain::initiative::InitiativeStageStatus::Failed {
-            let any_running = view
-                .stages
-                .iter()
-                .any(|s| s.status == yunta_domain::initiative::InitiativeStageStatus::Running);
-            if !any_running {
-                view.state = yunta_domain::initiative::InitiativeState::Failed;
-            }
-        } else {
+        if status != yunta_domain::initiative::InitiativeStageStatus::Failed {
             yunta_domain::initiative::propagate_no_changes_and_skips(&spec, &mut view);
             let ready = yunta_domain::initiative::ready_stage_ids(&spec, &view);
             for next_id in &ready {
-                if let Some(stage_spec) = spec.stages.iter().find(|s| s.id == *next_id) {
-                    let inputs = yunta_domain::initiative::render_stage_inputs(stage_spec, &view)
-                        .map_err(|e| ProtocolError::invalid("initiative_inputs", e))?;
-                    rendered_inputs.insert(next_id.clone(), inputs);
-                }
                 if let Some(rt) = view.stages.iter_mut().find(|s| s.id == *next_id) {
                     rt.status = yunta_domain::initiative::InitiativeStageStatus::Running;
                 }
             }
-            let all_terminal = view.stages.iter().all(|s| {
-                matches!(
-                    s.status,
-                    yunta_domain::initiative::InitiativeStageStatus::Succeeded
-                        | yunta_domain::initiative::InitiativeStageStatus::NoChanges
-                        | yunta_domain::initiative::InitiativeStageStatus::Skipped
-                )
-            });
-            if all_terminal {
-                view.state = yunta_domain::initiative::InitiativeState::Completed;
-            }
+        }
+        let is_done = |s: &yunta_domain::initiative::InitiativeStageRuntime| {
+            matches!(
+                s.status,
+                yunta_domain::initiative::InitiativeStageStatus::Succeeded
+                    | yunta_domain::initiative::InitiativeStageStatus::NoChanges
+                    | yunta_domain::initiative::InitiativeStageStatus::Skipped
+            )
+        };
+        let is_at_work = |s: &yunta_domain::initiative::InitiativeStageRuntime| {
+            s.status == yunta_domain::initiative::InitiativeStageStatus::Running
+        };
+        if view.stages.iter().all(is_done) {
+            view.state = yunta_domain::initiative::InitiativeState::Completed;
+        } else if !view.stages.iter().any(is_at_work) {
+            view.state = yunta_domain::initiative::InitiativeState::Failed;
         }
         view.updated_at_ms = now_ms;
         store.upsert_initiative(&spec, &view).map_err(store_err)?;
         store
             .append_initiative_event(id, now_ms, &format!("stage `{stage_id}` finished"))
             .map_err(store_err)?;
-        Ok((view, rendered_inputs))
+        Ok(view)
     }
 
     /// Validates a published operation's static contract definition against the owner workflow
@@ -19402,6 +19450,28 @@ pub enum Admission {
     AlreadyStarted(Box<RunView>),
 }
 
+/// What became of something the engine writes on a run, decided on the run as it stood.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Written {
+    Yes,
+    /// Something else was written first, so what was decided may not hold any more: whoever
+    /// decided looks at the run again.
+    Overtaken,
+    /// There was nothing to write, the run ended, or it finds no place to go on yet.
+    Nothing,
+}
+
+impl Written {
+    /// Whether it is on the run, once whoever decided it has no need to look again.
+    fn done(self) -> Option<bool> {
+        match self {
+            Self::Yes => Some(true),
+            Self::Nothing => Some(false),
+            Self::Overtaken => None,
+        }
+    }
+}
+
 /// What `params` grants in the cap's base unit, read from the text a person wrote in the cap's
 /// notation.
 fn amount_to_grant(params: &RunGrantParams) -> Result<u64, ProtocolError> {
@@ -19410,9 +19480,9 @@ fn amount_to_grant(params: &RunGrantParams) -> Result<u64, ProtocolError> {
 }
 
 /// Whether the deadline of `open` passed by `now_ms` and what it asks for is still to be done.
+/// A deadline passes for a stopped run too, which does what it asks for once it goes on.
 fn deadline_passed(state: &RunState, open: &yunta_domain::fold::OpenDecision, now_ms: i64) -> bool {
     open.expires_at.is_some_and(|at| at.as_millis() <= now_ms)
-        && matches!(state.status, RunStatus::Waiting | RunStatus::Running)
         && !state.has_unknown_event
         && (state.expired_decisions.contains(&open.decision)
             || state.deadlines.contains_key(&open.opened_at_seq))

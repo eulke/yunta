@@ -5,9 +5,30 @@ export type ToldOfRuns = ReadonlyMap<string, RunView | null>;
 
 const waiting = new Set<Map<string, RunView | null>>();
 
-/** The daemon says by itself how a run stands, or, with `null`, that it is deleted. */
+/**
+ * Whether `run` was read before `other`, a view of the same run. At one revision that shows only
+ * in its pull request, which goes on no further once it merged.
+ */
+export function isOlder(run: RunView, other: RunView): boolean {
+  const merged = (seen: RunView) => seen.pull_request?.state === "merged";
+  if (run.revision !== other.revision) return run.revision < other.revision;
+  return merged(other) && !merged(run);
+}
+
+/** The latest of a run as it was read just now and as it was `held`, if it was. */
+export function latest(run: RunView, held: RunView | undefined): RunView {
+  return held && isOlder(run, held) ? held : run;
+}
+
+/**
+ * The daemon says by itself how a run stands, or, with `null`, that it is deleted, which is the
+ * last it says of it. How a run stood can come after how it stands now.
+ */
 export function runIsTold(id: string, run: RunView | null): void {
-  for (const told of waiting) told.set(id, run);
+  for (const told of waiting) {
+    const held = told.get(id);
+    if (!(run && held && isOlder(run, held))) told.set(id, run);
+  }
 }
 
 /**

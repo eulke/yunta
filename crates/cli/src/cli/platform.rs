@@ -308,7 +308,7 @@ pub enum InitiativeAction {
         /// Path to the `InitiativeSpec` JSON file.
         spec: PathBuf,
     },
-    /// Start a defined initiative.
+    /// Start a defined initiative, or try the failed stages of one again.
     Start {
         /// Scope all stages to this workspace.
         #[arg(long)]
@@ -329,7 +329,7 @@ pub enum InitiativeAction {
         /// Initiative id.
         id: String,
     },
-    /// Resume a paused initiative.
+    /// Resume a paused initiative, or try the failed stages of one again.
     Resume {
         /// Initiative id.
         id: String,

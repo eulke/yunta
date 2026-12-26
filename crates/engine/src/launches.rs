@@ -87,7 +87,7 @@ impl Engine {
         &self,
         params: &RunResumeParams,
     ) -> Result<(Config, Vec<Candidate>), ProtocolError> {
-        let (events, state) = self.existing_run(&params.run_id)?;
+        let (events, state) = self.run_to_resume(params)?;
         let given = self.picks_of_a_resume(params, &events, &state)?;
         let config = self.run_launch_config(&state)?;
         let launches = self.launches_resumed(&params.run_id, &events, &state, &given, &config)?;
@@ -163,28 +163,28 @@ impl Engine {
     }
 
     /// [`Self::ask_for_models_of`] for what `params` gives a stopped run to go on with: a model,
-    /// or a runner and the ones that take over from it.
+    /// or a runner and the ones that take over from it. A run at work takes neither, so it is
+    /// refused before anyone is asked.
     pub async fn ask_for_models_of_a_resume(
         &self,
         params: &RunResumeParams,
         is_remote: bool,
     ) -> Result<(), ProtocolError> {
-        if let Some(pick) = &params.model {
-            let provider = pick.provider.as_ref();
-            return self
-                .ask_for_models_to_go_on(&params.run_id, provider, is_remote)
-                .await;
-        }
-        let Some(runner) = &params.runner_override else {
+        let (model, runner) = (&params.model, &params.runner_override);
+        if model.is_none() && runner.is_none() {
             return Ok(());
-        };
-        let run_id = &params.run_id;
-        let (events, state) = self.existing_run(run_id)?;
+        }
+        let (events, state) = self.run_to_resume(params)?;
+        self.sets_going(params, &events, &state)?;
         let config = self.run_launch_config(&state)?;
-        let listed = self.providers(&config);
-        let given = self.runner_to_go_on(run_id, &events, &state, runner, &config, &listed)?;
-        let launches = given.launches.into_iter();
-        let providers = launches.map(|each| each.provider).collect();
+        let mut providers = BTreeSet::new();
+        if let Some(pick) = model {
+            providers = providers_of(pick.provider.as_ref(), &config.host);
+        } else if let Some(runner) = runner {
+            let (id, listed) = (&params.run_id, self.providers(&config));
+            let given = self.runner_to_go_on(id, &events, &state, runner, &config, &listed)?;
+            providers.extend(given.launches.into_iter().map(|each| each.provider));
+        }
         self.ask_for_missing_models(&config, &providers, is_remote)
             .await;
         Ok(())

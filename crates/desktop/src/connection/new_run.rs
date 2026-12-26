@@ -263,22 +263,21 @@ impl DaemonConnection {
         let shown = self.store.update(cx, |s, cx| {
             cx.notify();
             let id = run.id.clone();
-            if here {
-                s.apply_run_update(run);
-            }
+            let is_gone = here && !s.take_awaited_run(run);
             let (waited, new) = s.new_run_started(place, warnings);
+            if is_gone {
+                return false;
+            }
             let began = RunPlace {
                 daemon: place.daemon.clone(),
                 run: id.clone(),
             };
             s.run_began_with(began, &new);
-            if !here {
-                return false;
-            }
-            if waited {
+            let shows = here && waited;
+            if shows {
                 s.show_run_for_new_run(&id, cx.background_executor().now());
             }
-            waited
+            shows
         });
         if shown {
             self.sync_active_session_data(cx);

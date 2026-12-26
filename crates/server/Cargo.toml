@@ -51,6 +51,7 @@ tracing-subscriber.workspace = true
 url.workspace = true
 which.workspace = true
 zeroize.workspace = true
+yunta-blocking.workspace = true
 yunta-domain.workspace = true
 yunta-engine.workspace = true
 yunta-forge.workspace = true

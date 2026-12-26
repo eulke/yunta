@@ -75,8 +75,7 @@ pub fn pg_dump_executor(path_var: String) -> PgDumpExecutor {
             if let Some(pw) = password {
                 cmd.env("PGPASSWORD", pw);
             }
-            let output = cmd
-                .output()
+            let output = yunta_blocking::run(|| cmd.output())
                 .map_err(|err| StoreError::Postgres(format!("failed to spawn pg_dump: {err}")))?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);

@@ -267,7 +267,7 @@ pub(crate) fn expand_protected_paths_with_judges(
     if has_globs {
         if let Ok(gs) = glob_builder.build() {
             let mut matched = BTreeSet::new();
-            collect_matching_paths(tree, &gs, &mut matched);
+            yunta_blocking::run(|| collect_matching_paths(tree, &gs, &mut matched));
             for path in matched {
                 if let Ok(rel) = path.strip_prefix(tree) {
                     let rel_s = rel.to_string_lossy().replace('\\', "/");
@@ -354,7 +354,7 @@ pub fn expand_protected_paths(tree: &Path, patterns: &[String]) -> Vec<PathBuf> 
 
     if has_globs {
         if let Ok(gs) = glob_builder.build() {
-            collect_matching_paths(tree, &gs, &mut out);
+            yunta_blocking::run(|| collect_matching_paths(tree, &gs, &mut out));
         }
     }
 

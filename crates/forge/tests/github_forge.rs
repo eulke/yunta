@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -451,6 +452,24 @@ fn handle_req(
             json!({"message": "Not Found"}).to_string(),
         ),
     }
+}
+
+/// One thread serves whoever asks and the GitHub that answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn others_go_on_while_github_answers() {
+    let state = Arc::new(Mutex::new(ServerState {
+        expected_token: "ghp_test_secret".to_string(),
+        pr_state: "open".to_string(),
+        ..ServerState::default()
+    }));
+    let base_url = spawn_fake_github(state).await;
+    let mut config =
+        GitHubForgeConfig::new("eulke", "yunta", "ghp_test_secret").with_api_base_url(base_url);
+    config.timeout = Duration::from_secs(5);
+    let forge = GitHubForge::new(config.with_retries(0, 1), reqwest::Client::builder()).unwrap();
+
+    let asked = tokio::spawn(async move { forge.get_pull_request(42) });
+    assert_eq!(asked.await.unwrap().unwrap().state, PullRequestState::Open);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

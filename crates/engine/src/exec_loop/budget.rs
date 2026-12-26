@@ -16,7 +16,7 @@ use yunta_sandbox::confinement::ResourceLimits;
 use crate::engine::Engine;
 
 #[derive(Default)]
-pub(crate) struct Budgets(Mutex<BTreeMap<RunId, Weak<Mutex<Ledger>>>>);
+pub(crate) struct Budgets(Mutex<BTreeMap<RunId, Weak<yunta_blocking::Mutex<Ledger>>>>);
 
 type Breach = (u64, u64);
 type LiveSnapshot = (Vec<Event>, BTreeMap<SessionId, u64>);
@@ -104,7 +104,7 @@ impl Ledger {
 }
 
 pub(super) struct ActiveTurn {
-    ledger: Arc<Mutex<Ledger>>,
+    ledger: Arc<yunta_blocking::Mutex<Ledger>>,
     id: SessionId,
     run: RunId,
     pub(super) start: u64,
@@ -112,13 +112,13 @@ pub(super) struct ActiveTurn {
 }
 
 impl Budgets {
-    fn ledger(&self, run: &RunId) -> Arc<Mutex<Ledger>> {
+    fn ledger(&self, run: &RunId) -> Arc<yunta_blocking::Mutex<Ledger>> {
         let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ledger) = all.get(run).and_then(Weak::upgrade) {
             return ledger;
         }
         all.retain(|_, v| v.strong_count() > 0);
-        let ledger = Arc::new(Mutex::new(Ledger::default()));
+        let ledger = Arc::new(yunta_blocking::Mutex::new(Ledger::default()));
         all.insert(run.clone(), Arc::downgrade(&ledger));
         ledger
     }

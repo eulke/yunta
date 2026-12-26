@@ -15,15 +15,20 @@ Paths: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
 
 `run.start` builds the launch report and `admit_run` then loads the configuration and the workflow again, so a file edited between the two is judged by the start's own checks alone: a fault only the launch check sees fails its node with `launch_refused` when it launches, instead of refusing the start. One read decides a start once the report and the admission take the same loaded configuration and workflow.
 
-### A control plane that loses the lead goes on driving its runs
+### Two control planes can drive one run
 Paths: `crates/server/src/cluster_runtime.rs`, `crates/engine/src/engine.rs`
 
-`run_drivers` says who drives a run inside one process. A control plane that loses the lead while it still runs stops its rounds and keeps the drives it has, and the one that takes the lead resumes the same `Running` runs (`resume_interrupted_runs`), so two agents can work on one step. A drive ends with the lead once the store fences its events by the term of the leader, as `lease_epoch` fences those of a worker.
+`run_drivers` says who drives a run inside one process. A control plane that loses the lead keeps the drives it has while the next one resumes the same `Running` runs (`resume_interrupted_runs`), and any of them drives a run it is asked to resume, so two agents can work on one step. A drive ends with the lead once the store fences its events by the term of the leader, as `lease_epoch` fences those of a worker.
 
 ### A retried start key lives only in memory
-Paths: `crates/engine/src/engine.rs`
+Paths: `crates/engine/src/engine.rs`, `crates/engine/src/merge_queue.rs`, `crates/server/src/dispatch/initiative_ops.rs`
 
-The `idempotency` map starts empty with each daemon, so a key retried after a restart starts a second run. The key outlives the daemon once a store keeps it with its run.
+The `idempotency` map starts empty with each daemon, so a key retried after a restart starts a second run. So does a daemon that ended between creating the run of a stage or of a merge repair and binding it to its stage or queue item. The key outlives the daemon once a store keeps it with its run.
+
+### Two workspaces that send one ticket share its first run
+Paths: `crates/server/src/dispatch/work.rs`
+
+A ticket that arrives again joins the run it started, whichever workspace sends it. When a second workspace of the same project sends it, `link_ingestion` refuses the link after the run took the ticket, so the audit gets an allowed row and a denied one. Each workspace gets a run of its own, or the second is refused before anything is recorded, once the product says which.
 
 ### Quota, credential and rate-limit causes come from the CLI's text
 Paths: `crates/providers/src/port.rs`, `crates/domain/src/event.rs`
@@ -76,9 +81,9 @@ Paths: `crates/domain/src/drift.rs`, `crates/engine/src/reach.rs`
 The runner of a node that names none is the first runner by name. A fallback that `rebind` adds under a name that sorts first becomes that runner. The default runner is a declared choice, frozen with the run.
 
 ### The shared scripts skip Windows
-Paths: `crates/tui/src/views/new_run.rs`, `crates/tui/src/views/model_picker.rs`, `crates/desktop/tests/desktop_contract.rs`, `crates/testkit/Cargo.toml`
+Paths: `crates/tui/src/views/new_run.rs`, `crates/tui/src/views/model_picker.rs`, `crates/tui/src/views/run.rs`, `crates/desktop/tests/desktop_contract.rs`, `crates/testkit/Cargo.toml`
 
-The terminal UI and the desktop app run the scripts of New run and of the model picker on Unix only, because `yunta-testkit`, which reads them, depends on crates that build there alone. Both run them on every target they ship for.
+The terminal UI and the desktop app run the scripts of New run, of the model picker and of a run's window on Unix only, because `yunta-testkit`, which reads them, depends on crates that build there alone. Both run them on every target they ship for.
 
 ### No second layer of the organization's policy exists
 Paths: `crates/server/src/policy.rs`, `crates/domain/src/policy.rs`

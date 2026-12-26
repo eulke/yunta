@@ -729,20 +729,17 @@ impl K8sEnvManager {
         Ok((elapsed_ms, remaining))
     }
 
-    /// Releases every active Kubernetes ephemeral namespace provisioned across all runs.
+    /// Releases every active Kubernetes ephemeral namespace provisioned across all runs, all at
+    /// the same time.
     pub async fn release_all_async(&self) -> usize {
         let stacks: Vec<String> = self
             .active
             .lock()
             .map(|g| g.keys().cloned().collect())
             .unwrap_or_default();
-        let mut released = 0usize;
-        for stack_id in stacks {
-            if self.release_async(&stack_id).await.is_ok() {
-                released = released.saturating_add(1);
-            }
-        }
-        released
+        let released = stacks.iter().map(|stack| self.release_async(stack));
+        let released = futures_util::future::join_all(released).await;
+        released.into_iter().flatten().count()
     }
 
     /// Releases every active Kubernetes ephemeral namespace provisioned for `run_id`

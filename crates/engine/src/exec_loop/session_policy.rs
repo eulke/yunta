@@ -57,7 +57,7 @@ pub(crate) struct SessionPolicy {
     offered: ProviderModels,
     /// Read before each turn and at each model that its CLI names, because an organization can
     /// change it while a run goes on.
-    organization: Arc<Mutex<Option<OrgPolicy>>>,
+    organization: Arc<yunta_blocking::Mutex<Option<OrgPolicy>>>,
     when_flagged: WhenFlagged,
     heard: Mutex<Heard>,
 }
@@ -76,7 +76,7 @@ impl SessionPolicy {
         gate: SessionGate,
         asked: ExactModel,
         offered: ProviderModels,
-        organization: Arc<Mutex<Option<OrgPolicy>>>,
+        organization: Arc<yunta_blocking::Mutex<Option<OrgPolicy>>>,
         when_flagged: WhenFlagged,
     ) -> Self {
         Self {
@@ -254,7 +254,10 @@ mod tests {
     }
 
     /// The policy of a session that is asked for `model`, under `organization`.
-    fn of_a_session(model: &str, organization: &Arc<Mutex<Option<OrgPolicy>>>) -> SessionPolicy {
+    fn of_a_session(
+        model: &str,
+        organization: &Arc<yunta_blocking::Mutex<Option<OrgPolicy>>>,
+    ) -> SessionPolicy {
         let levels = |all: &[&str]| Some(all.iter().map(ToString::to_string).collect());
         let listed = |id: &str, efforts| ListedModel {
             id: id.to_owned(),
@@ -318,7 +321,7 @@ mod tests {
     /// Reached by: `crates/domain/src/policy.rs`, `crates/domain/src/session_model.rs`
     #[test]
     fn a_model_that_runs_already_can_be_forbidden() {
-        let organization = Arc::new(Mutex::new(None));
+        let organization = Arc::new(yunta_blocking::Mutex::new(None));
         let policy = of_a_session(OPUS, &organization);
         let moves = ModelReport {
             instead_of: Some(OPUS.to_owned()),
@@ -358,7 +361,7 @@ mod tests {
             ("auto", Some("corp-large"), "claude/*", true),
         ] {
             let case = format!("{asked}, {named:?}, under {allowed}");
-            let organization = Arc::new(Mutex::new(None));
+            let organization = Arc::new(yunta_blocking::Mutex::new(None));
             let policy = of_a_session(asked, &organization);
             if let Some(named) = named {
                 let answers = policy.authorize_model(&ModelReport::of(named));

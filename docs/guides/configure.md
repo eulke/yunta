@@ -171,7 +171,7 @@ yunta check yunta/fix
 
 For GitHub delivery, verify the `origin` remote (or `forge.repo`), push access, and daemon credentials (`GITHUB_TOKEN` or `GH_TOKEN` in the daemon environment—keep tokens out of project `.yunta/config.yaml`):
 
-- **Safe remote Git transport:** Yunta resolves the default base branch and allowed merge methods from GitHub, disables HTTP redirects (`http.followRedirects=false`) so bearer tokens cannot leak, runs pushes and fetches hook-free, and authenticates HTTPS via a host-filtered ephemeral `0600` `GIT_ASKPASS` helper (or forwards `SSH_AUTH_SOCK` / `GIT_SSH_COMMAND` for SSH).
+- **Safe remote Git transport:** Yunta resolves the default base branch and allowed merge methods from GitHub, disables HTTP redirects (`http.followRedirects=false`) so bearer tokens cannot leak, runs pushes and fetches hook-free, and authenticates HTTPS through a host-filtered `GIT_ASKPASS` helper that reads the token from an ephemeral `0600` file, removed when that `git` ends, or when the next daemon starts if a crash left it (or forwards `SSH_AUTH_SOCK` / `GIT_SSH_COMMAND` for SSH).
 - **Non-destructive re-pushes:** Updates to an existing PR branch use `--force-with-lease` pinned to the last SHA Yunta pushed, stopping rather than overwriting external commits.
 
 Start the starter fix workflow with explicit human approval:

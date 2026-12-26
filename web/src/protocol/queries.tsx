@@ -21,7 +21,7 @@ import { resolveProjectAccess, resolveWorkspacePermissions } from "../lib/worksp
 import {
   extractConflictRevision,
   isUnauthenticatedError,
-  type YuntaRpcError,
+  YuntaRpcError,
   yuntaClient,
 } from "./client";
 import type {
@@ -62,7 +62,7 @@ import type {
   Workspace,
   WorkspacePreviewParams,
 } from "./generated";
-import { askAboutRuns, runIsTold } from "./toldRuns";
+import { askAboutRuns, isOlder, runIsTold } from "./toldRuns";
 import { type WsConnectionState, YuntaWsStream } from "./ws";
 
 export type OrganizationRecord = MethodResult<"organization.list">["items"][number];
@@ -181,7 +181,8 @@ function upsertRunInList(
   projectFilter?: string | null,
 ): RunPage {
   const idx = old.items.findIndex((item) => item.id === run.id);
-  if (idx >= 0 && (old.items[idx]?.revision ?? 0) > run.revision) return old;
+  const held = old.items[idx];
+  if (held && isOlder(run, held)) return old;
   const matchesProject = !projectFilter || (run.project ?? "default") === projectFilter;
   const isActive = run.status === "waiting" || run.status === "running" || run.status === "stopped";
   if (!matchesProject || (!includeAll && !isActive)) {
@@ -308,7 +309,7 @@ export function RealtimeProvider({
           const { run_id, snapshot } = event.change;
           runIsTold(run_id, snapshot);
           const prior = queryClient.getQueryData<RunView>(queryKeys.run(run_id));
-          if (prior && prior.revision > snapshot.revision) break;
+          if (prior && isOlder(snapshot, prior)) break;
           queryClient.setQueryData(queryKeys.run(run_id), snapshot);
           for (const query of queryClient.getQueryCache().findAll({ queryKey: ["runs"] })) {
             const keyParams = query.queryKey[1] as
@@ -583,8 +584,11 @@ export function useRun(runId: string, enabled = true) {
         () => yuntaClient.call("run.get", { run_id: runId }),
         (run, told) => {
           const since = told.get(runId);
+          if (since === null) {
+            throw new YuntaRpcError({ code: "not_found", fix: `Run ${runId} was deleted.` });
+          }
           // What is told at the same revision says that the run's pull request moved.
-          return since && since.revision >= run.revision ? since : run;
+          return since && !isOlder(since, run) ? since : run;
         },
       ),
     enabled: enabled && runId.length > 0,

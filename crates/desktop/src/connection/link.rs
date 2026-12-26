@@ -120,7 +120,10 @@ impl DaemonConnection {
             let looks = runtime.spawn(async move { looks.reconnect(generation).await });
             if looks.await.is_ok_and(|is_there| is_there) {
                 // best-effort: the connection lives as long as the app.
-                let _ = entity.update(cx, |conn, cx| conn.refresh_all(cx));
+                let _ = entity.update(cx, |conn, cx| {
+                    conn.store.update(cx, |s, _| s.forget_deletions());
+                    conn.refresh_all(cx);
+                });
                 return;
             }
         }));

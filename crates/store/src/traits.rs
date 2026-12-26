@@ -19,13 +19,6 @@ pub(crate) fn check_deletable(
     }
 }
 
-pub(crate) fn check_run_admission(active: usize, limit: u32) -> Result<(), StoreError> {
-    if active >= usize::try_from(limit).unwrap_or(usize::MAX) {
-        return Err(StoreError::ParallelRuns);
-    }
-    Ok(())
-}
-
 /// The worker protocol carries one final external usage receipt per session.
 /// It cannot authorize provider turns or settle allocations held by the driver.
 /// Both stores check the receipt under the lease and run lock, including prior

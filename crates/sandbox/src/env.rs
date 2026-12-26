@@ -618,10 +618,10 @@ pub fn resolve_secret_source(
             let Some((prog, args)) = argv.split_first() else {
                 return Err("secret `exec` command is empty".to_string());
             };
-            let output = std::process::Command::new(prog)
-                .args(args)
-                .stderr(std::process::Stdio::null())
-                .output()
+            let mut helper = std::process::Command::new(prog);
+            helper.args(args).stderr(std::process::Stdio::null());
+            // A password manager may wait for the person's fingerprint.
+            let output = yunta_blocking::run(|| helper.output())
                 .map_err(|e| format!("cannot execute secret helper `{prog}`: {e}"))?;
             if !output.status.success() {
                 return Err(format!(
@@ -1260,6 +1260,31 @@ mod tests {
                 "unexpected fifo error: {fifo_err}"
             );
         }
+    }
+
+    /// One thread serves both tasks, and the helper ends when the second has run.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn others_go_on_while_a_helper_waits_for_the_person() {
+        const ENDS_WHEN_TOLD: &str =
+            "for _ in $(seq 100); do test -e \"$0\" && echo token && exit; sleep 0.05; done; exit 1";
+        let tmp = tempfile::tempdir().unwrap();
+        let told = tmp.path().join("told");
+        let host_paths = HostPaths {
+            home: tmp.path().to_path_buf(),
+            path_var: String::new(),
+            system_root: tmp.path().join("system-root"),
+            administrator_uid: 0,
+        };
+        let helper = SecretSource::Exec(vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            ENDS_WHEN_TOLD.into(),
+            told.display().to_string(),
+        ]);
+        let secret = tokio::spawn(async move { resolve_secret_source(&helper, &host_paths) });
+        tokio::spawn(async move { std::fs::write(told, "") });
+        assert_eq!(secret.await.unwrap(), Ok("token".to_string()));
     }
 
     /// A failing helper's failure names the helper and its exit status and holds nothing the
