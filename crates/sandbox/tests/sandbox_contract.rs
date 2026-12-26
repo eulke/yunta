@@ -437,6 +437,8 @@ mod unix_contract {
         let tools = "xcode-select --print-path && git --version && date +%Z";
         let outside = std::process::Command::new("/bin/sh")
             .args(["-c", tools])
+            // The box finds the `git` of macOS before one that Homebrew installed.
+            .envs(conf.env.get_key_value("PATH"))
             .env_remove("TZ")
             .output()
             .unwrap();

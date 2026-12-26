@@ -2,7 +2,7 @@
 //! do in the terminal and in the desktop app.
 //!
 //! The lines a page holds are counted from 1, as a fold counts them. What each function gives is
-//! JSON: a list of [`Fold`]s, or of the lines of a plan's code.
+//! JSON: a list of [`code_folds::Fold`]s, or of the lines of a plan's code.
 
 use serde::Serialize;
 use wasm_bindgen::prelude::wasm_bindgen;

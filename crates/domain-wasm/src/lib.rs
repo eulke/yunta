@@ -1,7 +1,7 @@
 //! WebAssembly bindings exposing pure [`yunta_domain`] workflow parsing/checking,
 //! lossless comment-preserving [`WorkflowEdit`] mutations, and workspace naming previews
-//! to browser clients without pulling async runtimes or UI frameworks. [`folds`] exposes how
-//! the code a run shows folds.
+//! to browser clients without pulling async runtimes or UI frameworks. `folds` exposes how the
+//! code a run shows folds.
 
 mod folds;
 

@@ -2,8 +2,9 @@
 //! stands, what each criterion gave before the work, what the reviewers found, and what became of
 //! the round before.
 //!
-//! No layout and no color beyond a [`LineTone`]: each screen keeps how it draws and what is
-//! pressed. How the code in it folds is in `yunta_domain::code_folds`, which the browser reads too.
+//! No layout and no color beyond a [`LineTone`](super::LineTone): each screen keeps how it draws
+//! and what is pressed. How the code in it folds is in `yunta_domain::code_folds`, which the browser
+//! reads too.
 //!
 //! The web says the same from `web/src/features/runs/evidenceWords.ts`. What both say of every
 //! recorded run is in `crates/testkit/data/run_words.json`.
