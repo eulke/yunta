@@ -25,8 +25,8 @@ use crate::migrations::{
     PROJECTION_VERSION,
 };
 use crate::traits::{
-    every_place_taken, EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry, PublicEventRow,
-    RunSummary, StoreError,
+    EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry, PublicEventRow, RunSummary,
+    StoreError,
 };
 
 use yunta_domain::cluster::worker_project;
@@ -731,10 +731,6 @@ impl SqliteStore {
             }
         }
         claim_relay_key(&tx, relay_key.as_deref(), at)?;
-        let taken = match parallel_runs {
-            Some(limit) => every_place_taken(count_live_and_waiting_on_conn(&tx)?.0, limit),
-            None => None,
-        };
         let mut next_seq = current_last_seq.saturating_add(1);
         let mut finalized = false;
         let mut appended = Vec::with_capacity(items.len());
@@ -756,10 +752,8 @@ impl SqliteStore {
             appended.push(ev);
             next_seq = next_seq.saturating_add(1);
         }
-        if let Some(taken) = taken {
-            if count_live_and_waiting_on_conn(&tx)?.0 > taken {
-                return Err(StoreError::ParallelRuns);
-            }
+        if let Some(limit) = parallel_runs {
+            check_its_place(&tx, run, &status_s, limit)?;
         }
         if let Some(ref wq_row) = enqueue_worker {
             let active_lease: Option<i64> = tx
@@ -3829,6 +3823,29 @@ fn count_live_and_waiting_on_conn(conn: &Connection) -> Result<(usize, usize), S
     ))
 }
 
+/// Refuses what was just written when it set `run` going with every place of `parallel_runs` taken
+/// by others. A run that waits or stops needs none, and one that went on `before` keeps its own,
+/// also when the limit was lowered under the runs that go on.
+fn check_its_place(
+    tx: &Connection,
+    run: &RunId,
+    before: &str,
+    parallel_runs: u32,
+) -> Result<(), StoreError> {
+    if before == "running" {
+        return Ok(());
+    }
+    let (goes_on, going): (bool, i64) = tx
+        .prepare_cached(
+            "SELECT COALESCE(MAX(run_id = ?1), 0), COUNT(*) FROM runs WHERE status = 'running'",
+        )?
+        .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    if goes_on && going > i64::from(parallel_runs) {
+        return Err(StoreError::ParallelRuns);
+    }
+    Ok(())
+}
+
 fn configure_connection(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -4297,21 +4314,12 @@ fn apply_prepared_ingest_in_tx(
         item.cooldown_ms,
     )?;
     if res == IncidentCheck::Accepted {
-        let taken = match &item.created.body {
-            EventBody::RunCreated { config, .. } => {
-                let going = count_live_and_waiting_on_conn(tx)?.0;
-                every_place_taken(going, config.limits.parallel_runs)
-            }
-            _ => None,
-        };
         append_preserialized_checked_in_tx(tx, &item.created, &item.created_ser)?;
         for (ev, ser) in item.follow_events.iter().zip(item.follow_ser.iter()) {
             append_preserialized_in_tx(tx, ev, ser)?;
         }
-        if let Some(taken) = taken {
-            if count_live_and_waiting_on_conn(tx)?.0 > taken {
-                return Err(StoreError::ParallelRuns);
-            }
+        if let EventBody::RunCreated { config, .. } = &item.created.body {
+            check_its_place(tx, &item.created.run, "", config.limits.parallel_runs)?;
         }
         if let Some((at_ms, actor_id, method, detail_json)) = item.audit_row {
             tx.prepare_cached(

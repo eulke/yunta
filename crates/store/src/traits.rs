@@ -19,13 +19,6 @@ pub(crate) fn check_deletable(
     }
 }
 
-/// How many runs are `going` when they take every place `limit` gives. What is written next may
-/// then set no other one going, and is refused with [`StoreError::ParallelRuns`] if it did. A run
-/// that waits, or that goes on already, needs no place.
-pub(crate) fn every_place_taken(going: usize, limit: u32) -> Option<usize> {
-    (going >= usize::try_from(limit).unwrap_or(usize::MAX)).then_some(going)
-}
-
 /// The worker protocol carries one final external usage receipt per session.
 /// It cannot authorize provider turns or settle allocations held by the driver.
 /// Both stores check the receipt under the lease and run lock, including prior

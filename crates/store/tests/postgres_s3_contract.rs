@@ -855,6 +855,86 @@ fn postgres_a_run_takes_a_place_when_it_sets_going() {
     on_postgres("places", check_who_takes_a_place);
 }
 
+/// A run that stops while another one is being set going leaves its place to that one only when the
+/// runs that go on fit the limit, and they fit no more when it was lowered since they began.
+#[test]
+fn postgres_a_run_that_stops_meanwhile_leaves_no_place_under_a_lowered_limit() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let config = PostgresConfig {
+        dsn,
+        schema: unique_test_schema("lowered"),
+        ..PostgresConfig::default()
+    };
+    let store = yunta_store::backend::ControlStore::connect_postgres(config.clone()).unwrap();
+    let runs = [1, 2, 3].map(|nth| RunId::from_parts(1_700_000_340_000, nth));
+    let [stops, goes_on, resumes] = &runs;
+    let writes = |run: &RunId, last_seq: u64, body: EventBody, parallel_runs: u32| {
+        let at = Timestamp::from_millis(1_700_000_340_000);
+        store.append_admitted_batch(
+            run,
+            last_seq,
+            at,
+            vec![(Actor::engine(), body)],
+            parallel_runs,
+        )
+    };
+    writes(resumes, 0, run_created_event(resumes).body, 2).unwrap();
+    let by_a_person = yunta_domain::event::StopReason::Person;
+    let stopped = EventBody::RunStopped {
+        reason: by_a_person,
+    };
+    writes(resumes, 1, stopped, 2).unwrap();
+    for run in [stops, goes_on] {
+        writes(run, 0, run_created_event(run).body, 2).unwrap();
+    }
+
+    let connects = || async {
+        let (client, connection) = tokio_postgres::connect(&config.dsn, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let schema = format!("SET search_path TO {};", config.schema);
+        client.batch_execute(&schema).await.unwrap();
+        client
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let resumed = std::thread::scope(|scope| {
+        let resuming = runtime.block_on(async {
+            let (mut holds, others) = (connects().await, connects().await);
+            let row = holds.transaction().await.unwrap();
+            let holds_it = "SELECT pg_backend_pid() FROM runs WHERE run_id = $1 FOR UPDATE";
+            let held = row.query_one(holds_it, &[&resumes.as_str()]).await;
+            let holder: i32 = held.unwrap().get(0);
+            let resumed = EventBody::RunResumed {
+                runner_override: None,
+            };
+            let resuming = scope.spawn(|| writes(resumes, 2, resumed, 1));
+
+            let waits = "SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))";
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while others.query(waits, &[&holder]).await.unwrap().is_empty() {}
+            })
+            .await
+            .expect("the resume comes to its row");
+            let stops_it = "UPDATE runs SET status = 'stopped' WHERE run_id = $1";
+            let there = others.execute(stops_it, &[&stops.as_str()]).await;
+            assert_eq!(there.unwrap(), 1);
+            row.rollback().await.unwrap();
+            resuming
+        });
+        resuming.join().unwrap()
+    });
+    assert!(
+        matches!(resumed, Err(StoreError::ParallelRuns)),
+        "{resumed:?}"
+    );
+}
+
 #[test]
 fn postgres_claims_skip_corrupt_rows_and_never_inherit_completed_commands() {
     let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {

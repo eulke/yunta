@@ -58,8 +58,8 @@ use crate::sqlite::{
     deserialize_event_body, IncidentCheck, IngestItemOutcome, PreparedIngestItem, RunStatusCounts,
 };
 use crate::traits::{
-    every_place_taken, EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry, PublicEventRow,
-    RunSummary, StoreError,
+    EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry, PublicEventRow, RunSummary,
+    StoreError,
 };
 
 pub use crate::postgres::leader::{
@@ -1565,10 +1565,6 @@ impl PostgresStore {
                 }
             }
             claim_relay_key(&tx, relay_key.as_deref(), at).await?;
-            let taken = match parallel_runs {
-                Some(limit) => every_place_taken(count_live_and_waiting_on_tx(&tx).await?.0, limit),
-                None => None,
-            };
             let mut next_seq = current_last_seq.saturating_add(1);
             let mut finalized = false;
             let mut appended = Vec::with_capacity(items.len());
@@ -1590,10 +1586,8 @@ impl PostgresStore {
                 appended.push(ev);
                 next_seq = next_seq.saturating_add(1);
             }
-            if let Some(taken) = taken {
-                if count_live_and_waiting_on_tx(&tx).await?.0 > taken {
-                    return Err(StoreError::ParallelRuns);
-                }
+            if let Some(limit) = parallel_runs {
+                check_its_place(&tx, &run_clone, &status_s, limit).await?;
             }
             if let Some(ref wq_row) = enqueue_worker {
                 let active_lease = tx
@@ -3237,13 +3231,6 @@ async fn apply_prepared_ingest_pg(
         }
         return Ok((check, Vec::new()));
     }
-    let taken = match &item.created.body {
-        EventBody::RunCreated { config, .. } => {
-            let going = count_live_and_waiting_on_tx(tx).await?.0;
-            every_place_taken(going, config.limits.parallel_runs)
-        }
-        _ => None,
-    };
     lock_run_xact(tx, item.created.run.as_str()).await?;
     insert_event_and_projections_in_tx(tx, &item.created).await?;
     let mut follow_committed = Vec::with_capacity(item.follow_events.len());
@@ -3251,10 +3238,8 @@ async fn apply_prepared_ingest_pg(
         insert_event_and_projections_in_tx(tx, &follow).await?;
         follow_committed.push(follow);
     }
-    if let Some(taken) = taken {
-        if count_live_and_waiting_on_tx(tx).await?.0 > taken {
-            return Err(StoreError::ParallelRuns);
-        }
+    if let EventBody::RunCreated { config, .. } = &item.created.body {
+        check_its_place(tx, &item.created.run, "", config.limits.parallel_runs).await?;
     }
     if let Some((at_ms, actor_id, method, detail_json)) = audit_row {
         let audit_stmt = tx
@@ -3424,6 +3409,37 @@ async fn count_live_and_waiting_on_tx(
         usize::try_from(running).unwrap_or(0),
         usize::try_from(waiting).unwrap_or(0),
     ))
+}
+
+/// Refuses what was just written when it set `run` going with every place of `parallel_runs` taken
+/// by others. A run that waits or stops needs none, and one that went on `before` keeps its own,
+/// also when the limit was lowered under the runs that go on. A run that stops takes no admission
+/// lock, so the count is of one moment: it may not be compared with an earlier one.
+async fn check_its_place(
+    tx: &deadpool_postgres::Transaction<'_>,
+    run: &RunId,
+    before: &str,
+    parallel_runs: u32,
+) -> Result<(), StoreError> {
+    if before == "running" {
+        return Ok(());
+    }
+    let stmt = tx
+        .prepare_cached(
+            "SELECT COALESCE(BOOL_OR(run_id = $1), FALSE), COUNT(*)
+             FROM runs WHERE status = 'running'",
+        )
+        .await
+        .map_err(pg_err)?;
+    let row = tx
+        .query_one(&stmt, &[&run.as_str()])
+        .await
+        .map_err(pg_err)?;
+    let (goes_on, going): (bool, i64) = (row.get(0), row.get(1));
+    if goes_on && going > i64::from(parallel_runs) {
+        return Err(StoreError::ParallelRuns);
+    }
+    Ok(())
 }
 
 async fn total_failed_webhooks_on_client(client: &Client) -> Result<u64, StoreError> {
