@@ -7032,7 +7032,6 @@ dependencies = [
  "yunta-protocol",
  "yunta-render",
  "yunta-server",
- "yunta-store",
  "yunta-testkit",
 ]
 

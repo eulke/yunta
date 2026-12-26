@@ -272,6 +272,7 @@ struct InMemoryForgeState {
     sync_seq: u64,
     direct_push_count: u64,
     default_branch: Option<String>,
+    repository_url: Option<String>,
     branch_heads: BTreeMap<String, String>,
     pr_synced_base: BTreeMap<u64, String>,
     prs: BTreeMap<u64, PullRequestRecord>,
@@ -292,6 +293,14 @@ impl InMemoryForge {
     pub fn set_default_branch(&self, branch: impl Into<String>) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.default_branch = Some(branch.into());
+        }
+    }
+
+    /// Sets the web address of the repository this double opens its pull requests on, such as
+    /// `https://github.com/acme/app`.
+    pub fn set_repository_url(&self, url: impl Into<String>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.repository_url = Some(url.into());
         }
     }
 
@@ -490,9 +499,13 @@ impl ForgePort for InMemoryForge {
             .map_err(|_| ForgeError::Transport("poisoned lock".to_string()))?;
         guard.next_number = guard.next_number.saturating_add(1);
         let number = guard.next_number;
+        let repository = guard
+            .repository_url
+            .as_deref()
+            .unwrap_or("https://example.invalid/org/repo");
         let rec = PullRequestRecord {
             number,
-            url: format!("https://example.invalid/org/repo/pull/{number}"),
+            url: format!("{repository}/pull/{number}"),
             head_branch: spec.head_branch.clone(),
             base_branch: spec.base_branch.clone(),
             head_sha: head_sha.to_string(),

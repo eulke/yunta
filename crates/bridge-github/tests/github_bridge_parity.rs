@@ -31,7 +31,6 @@ use yunta_protocol::methods::{
 use yunta_protocol::views::{DecisionView, RunView};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
-use yunta_store::traits::EventStore;
 use yunta_testkit::agent_double::OpenHold;
 use yunta_testkit::parity::until;
 
@@ -1257,18 +1256,22 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         "missing X-GitHub-Delivery must fail 400 even for bot PR callbacks"
     );
 
-    // Seed a real tracked pull request `#42` on both the engine event log and the mock forge
-    // so `run.sync` executes a live `forge.get_pull_request(42)` call rather than returning early,
-    // and verify a webhook for PR `#42` on a DIFFERENT repository is ignored (`untracked_pr`).
-    let pr42_url = "https://github.com/acme/app/pull/42".to_string();
+    // The approved run goes on to its plan. Approving that opens pull request `#42`, which the run
+    // then waits for, so a webhook about it has something to ask the forge. A webhook for PR `#42`
+    // on a DIFFERENT repository is refused.
+    until("the approved run waiting at its plan", || {
+        disp.engine().get_run(&run_id).unwrap().status == RunStatus::Waiting
+    })
+    .await;
+    forge.set_repository_url("https://github.com/acme/app");
     forge.seed_pull_request(yunta_forge::port::PullRequestRecord {
-        number: 42,
-        url: pr42_url.clone(),
-        head_branch: "yunta/run-42".into(),
+        number: 41,
+        url: "https://github.com/acme/app/pull/41".into(),
+        head_branch: "someone/else".into(),
         base_branch: "main".into(),
-        head_sha: "deadbeef42".into(),
-        title: "Tracked PR #42".into(),
-        body: "Seeded PR for sync verification".into(),
+        head_sha: "deadbeef41".into(),
+        title: "The pull request before".into(),
+        body: String::new(),
         state: PullRequestState::Open,
         draft: false,
         approved_head_sha: None,
@@ -1276,26 +1279,28 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         is_fork: false,
         merge_commit_sha: None,
     });
-    let existing_events = disp.engine().events_for_run(&run_id).unwrap();
-    let next_seq = existing_events
-        .last()
-        .map_or(yunta_domain::id::Seq::FIRST, |e| e.seq.next());
-    disp.engine()
-        .store_arc()
-        .append(&yunta_domain::event::Event {
-            run: run_id.clone(),
-            seq: next_seq,
-            at: Timestamp::from_millis(1_700_000_000_500),
-            actor: yunta_domain::event::Actor::engine(),
-            body: EventBody::PullRequestOpened {
-                number: 42,
-                url: pr42_url,
-                receipt: yunta_domain::id::Digest::of_bytes(b"seeded-pr-42"),
-                head_branch: "yunta/fix".into(),
-                base_branch: "main".into(),
+    let planned = disp.engine().get_run(&run_id).unwrap();
+    let plan_gate = planned.decisions.iter().find(|d| d.open).unwrap();
+    let shipped = disp
+        .engine()
+        .resolve_decision(
+            &DecisionResolveParams {
+                run_id: run_id.clone(),
+                decision_id: plan_gate.id.clone(),
+                option: yunta_domain::id::OptionId::parse("approve").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                model: None,
+                expected_revision: None,
+                notes: Vec::new(),
+                delegated_actor: None,
             },
-        })
+            yunta_domain::event::Actor::person("octocat", Surface::Cli),
+        )
+        .await
         .unwrap();
+    assert_eq!(shipped.status, RunStatus::Waiting);
+    assert_eq!(shipped.pull_request.map(|pr| pr.number), Some(42));
 
     let wrong_repo_pr_payload = serde_json::to_vec(&serde_json::json!({
         "action": "synchronize",
@@ -1330,7 +1335,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         serde_json::json!("repository_mismatch"),
         "expected repository_mismatch error: {wrong_repo_resp}"
     );
-    assert_eq!(forge.get_pull_request_calls(42), 0);
+    let asked = forge.get_pull_request_calls(42);
 
     let pr_first = http
         .post(format!("{bridge_url}/webhook"))
@@ -1349,9 +1354,10 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         "pull_request webhook for tracked #42 must actually execute run.sync: {pr_first_json}"
     );
     assert_eq!(pr_first_json["run_id"], serde_json::json!(run_id_str));
-    assert!(
-        forge.get_pull_request_calls(42) >= 1,
-        "run.sync must invoke forge.get_pull_request(42) for tracked PR #42"
+    assert_eq!(
+        forge.get_pull_request_calls(42),
+        asked + 1,
+        "run.sync asks the forge about the pull request the run waits for"
     );
     let pr_replay = http
         .post(format!("{bridge_url}/webhook"))
