@@ -1643,8 +1643,10 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         "replayed Slack view_submission must return invalid_or_replayed_confirmation: {replay_json}"
     );
 
-    let finished = disp.engine().get_run(&run_id).unwrap();
-    assert_eq!(finished.status, yunta_domain::event::RunStatus::Finished);
+    until(disp.engine(), &run_id, "the run finishing", |run| {
+        run.status == yunta_domain::event::RunStatus::Finished
+    })
+    .await;
     let events = disp.engine().events_for_run(&run_id).unwrap();
     let created = events
         .iter()
@@ -2584,6 +2586,10 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
         sub_resp.text().await.unwrap_or_default()
     );
 
+    until(disp_b.engine(), &run_b.id, "the run finishing", |run| {
+        run.status == yunta_domain::event::RunStatus::Finished
+    })
+    .await;
     let evs_a = disp_a.engine().events_for_run(&run_a.id).unwrap();
     let evs_b = disp_b.engine().events_for_run(&run_b.id).unwrap();
     let slack_noted = evs_b

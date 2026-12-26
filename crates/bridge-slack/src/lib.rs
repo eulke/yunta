@@ -44,7 +44,7 @@ use yunta_client::bridge::{
     build_decision_link, build_run_link, compute_hmac_sha256_hex, execute_bridge_command,
     http_status_for_error, parse_bridge_command, parse_bridge_command_args_with_run,
     primary_decision_anchor, resolve_open_decision, run_event_poller, verify_prefixed_hmac_sha256,
-    BridgeCommand, BridgeCommandOutcome, MAX_BRIDGE_WEBHOOK_BODY_BYTES,
+    Applied, BridgeCommand, MAX_BRIDGE_WEBHOOK_BODY_BYTES,
 };
 use yunta_client::http::HttpClient;
 use yunta_domain::document::Receipt;
@@ -57,11 +57,11 @@ use yunta_domain::ingestion::{
 use yunta_domain::model::ModelPick;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    DecisionGetParams, DecisionResolveParams, DecisionResolveResult, DelegatedActor,
-    IngestionSubmitParams, IngestionSubmitResult, PublicEventRecord, RunIdParams,
+    DecisionGetParams, DecisionResolveParams, DecisionResolveResult, DecisionSubmission,
+    DelegatedActor, IngestionSubmitParams, IngestionSubmitResult, PublicEventRecord, RunIdParams,
 };
 use yunta_protocol::views::{DecisionView, Page, RunView};
-use yunta_render::plan::goes_on_lines;
+use yunta_render::plan::{applied_lines, lines_of_applied};
 
 pub use api::{SlackApiClient, DEFAULT_SLACK_API_URL};
 pub use blocks::{
@@ -2467,7 +2467,7 @@ async fn handle_slack_events(
         .unwrap_or_else(|| format!("slack-{channel}-{thread_ts}"));
     let delegated = DelegatedActor {
         provider: "slack".to_string(),
-        external_account_id: user,
+        external_account_id: user.clone(),
         webhook_event_id: format!("slack:{event_id}"),
     };
 
@@ -2511,13 +2511,53 @@ async fn handle_slack_events(
     }
 
     match execute_bridge_command(&state.client, &run_id, cmd, Some(delegated), None).await {
-        Ok(_) => (
-            StatusCode::OK,
-            Json(json!({ "ok": true, "relayed": true, "run_id": run_id })),
-        )
-            .into_response(),
+        Ok(applied) => {
+            tell_in_thread(&state, channel, thread_ts, user, &applied);
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "relayed": true, "run_id": run_id })),
+            )
+                .into_response()
+        }
         Err(err) => map_err_response(err),
     }
+}
+
+/// Tells `user` in private, in the thread of the command they wrote, what it applied. The event
+/// does not wait for it: Slack gives an event three seconds, and a rate limit can hold a message
+/// for a minute. The command already ran, so a message Slack does not take is only logged.
+fn tell_in_thread(
+    state: &SlackServerState,
+    channel: String,
+    thread_ts: String,
+    user: String,
+    applied: &Applied,
+) {
+    let lines = slack_lines(applied);
+    let Some(api) = state.api.clone().filter(|_| !lines.is_empty()) else {
+        return;
+    };
+    tokio::spawn(async move {
+        let text = lines.join("\n");
+        let told = api.post_ephemeral(&channel, &user, Some(&thread_ts), &text);
+        if let Err(err) = told.await {
+            tracing::warn!(error = %err, "failed to tell what a command applied");
+        }
+    });
+}
+
+/// The lines a person reads of what their command applied, as Slack text.
+fn slack_lines(applied: &Applied) -> Vec<String> {
+    let lines = lines_of_applied(
+        &applied.rebound,
+        applied.granted.as_deref(),
+        applied.picked.as_ref(),
+        &applied.warnings,
+    );
+    lines
+        .iter()
+        .map(|line| blocks::escape_slack_text(line))
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -2794,36 +2834,18 @@ async fn handle_slack_commands(
             match execute_bridge_command(&state.client, &run_id, live_cmd, Some(delegated), None)
                 .await
             {
-                Ok(outcome) => (
-                    StatusCode::OK,
-                    Json(json!({
-                        "response_type": "ephemeral",
-                        "text": relayed_command_reply(&run_id, &outcome)
-                    })),
-                )
-                    .into_response(),
+                Ok(applied) => {
+                    let relayed = format!("Relayed command for run `{run_id}`.");
+                    let reply = [vec![relayed], slack_lines(&applied)].concat().join("\n");
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "response_type": "ephemeral", "text": reply })),
+                    )
+                        .into_response()
+                }
                 Err(err) => map_err_response(err),
             }
         }
-    }
-}
-
-/// What the slash command answers the person once the engine ran a live command: that the
-/// bridge relayed it, then what a grant raised or what a resumed run goes on with, in the
-/// engine's words, each on its own line.
-fn relayed_command_reply(run_id: &RunId, outcome: &BridgeCommandOutcome) -> String {
-    let relayed = format!("Relayed command for run `{}`.", run_id.as_str());
-    match outcome {
-        BridgeCommandOutcome::CapGranted { granted } => format!("{relayed}\n{granted}"),
-        BridgeCommandOutcome::RunResumed { picked, warnings } => {
-            let goes_on = goes_on_lines(picked.as_ref(), warnings);
-            [vec![relayed], goes_on].concat().join("\n")
-        }
-        BridgeCommandOutcome::DecisionResolved
-        | BridgeCommandOutcome::NoteAdded
-        | BridgeCommandOutcome::SessionSteered
-        | BridgeCommandOutcome::RunStopped
-        | BridgeCommandOutcome::RunClosed => relayed,
     }
 }
 
@@ -3457,11 +3479,24 @@ async fn handle_slack_view_submission(
         .client
         .call(
             "decision.resolve",
-            &yunta_protocol::methods::DecisionSubmission::scoped(resolve_params),
+            &DecisionSubmission {
+                // Slack gives a dialog three seconds to answer, and a run takes minutes.
+                return_after_commit: true,
+                ..DecisionSubmission::scoped(resolve_params)
+            },
         )
         .await;
     match res {
-        Ok(_) => (StatusCode::OK, Json(json!({ "response_action": "clear" }))).into_response(),
+        Ok(resolved) => {
+            let lines = applied_lines(&resolved);
+            let answer = if lines.is_empty() {
+                json!({ "response_action": "clear" })
+            } else {
+                let view = blocks::build_applied_modal(&lines);
+                json!({ "response_action": "update", "view": view })
+            };
+            (StatusCode::OK, Json(answer)).into_response()
+        }
         Err(err) => {
             let remedy = match err.code {
                 ErrorCode::Forbidden => "An eligible project approver must sign this decision.",

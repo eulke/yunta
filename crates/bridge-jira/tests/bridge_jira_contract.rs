@@ -1228,6 +1228,11 @@ async fn jira_bridge_recovers_issue_mappings_including_finished_runs_across_rest
     assert_eq!(relay_resp.status().as_u16(), 200);
     let relay_json: serde_json::Value = relay_resp.json().await.unwrap();
     assert_eq!(relay_json["relayed"], serde_json::json!("decide"));
+    let run_id = dispatcher.engine().list_runs().unwrap()[0].id.clone();
+    until(dispatcher.engine(), &run_id, "the run finishing", |run| {
+        run.status == yunta_domain::event::RunStatus::Finished
+    })
+    .await;
     bridge2.stop().await;
 
     // Bridge instance 3 starts AFTER the run is already `Finished` with a fresh reader cursor and
@@ -1579,6 +1584,10 @@ nodes:
         .await
         .unwrap();
     assert_eq!(decide_resp["relayed"], serde_json::json!("decide"));
+    until(disp_b.engine(), &run_b.id, "the run finishing", |run| {
+        run.status == yunta_domain::event::RunStatus::Finished
+    })
+    .await;
     bridge.stop().await;
 
     let evs_a = disp_a.engine().events_for_run(&run_a.id).unwrap();

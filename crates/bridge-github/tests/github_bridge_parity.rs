@@ -1634,6 +1634,15 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
         .unwrap();
     assert_eq!(decide_resp.status().as_u16(), 200);
 
+    let asks_at_the_pull_request =
+        |run: &RunView| run.decisions.iter().any(|d| d.open && d.id != dec_b);
+    until(
+        disp_b.engine(),
+        &run_b.id,
+        "the run waiting for its pull request",
+        asks_at_the_pull_request,
+    )
+    .await;
     forge_b.set_state(1, PullRequestState::Approved).unwrap();
     let pr_url = disp_b
         .engine()

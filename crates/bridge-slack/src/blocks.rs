@@ -360,6 +360,30 @@ pub fn build_confirmation_modal(
     })
 }
 
+/// `raw` as text Slack shows as written. Slack reads `&`, `<` and `>` as its own marks, and with
+/// them a name would call a channel or open a link.
+pub(crate) fn escape_slack_text(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// The dialog of an answer once the engine recorded it: each of `lines` it applied, and nothing
+/// left to submit.
+pub(crate) fn build_applied_modal(lines: &[String]) -> Value {
+    let lines = lines.iter().map(|line| {
+        let mut line = escape_slack_text(line);
+        truncate_mrkdwn_block(&mut line);
+        markdown_section_block(line)
+    });
+    json!({
+        "type": "modal",
+        "title": { "type": "plain_text", "text": "Decision recorded" },
+        "close": { "type": "plain_text", "text": "Close" },
+        "blocks": lines.collect::<Vec<_>>(),
+    })
+}
+
 fn truncate_mrkdwn_block(md: &mut String) {
     if md.len() > SLACK_TEXT_LIMIT {
         let mut end = SLACK_TEXT_LIMIT.saturating_sub(SLACK_ELLIPSIS_CHARS);

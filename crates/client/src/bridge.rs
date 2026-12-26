@@ -22,12 +22,13 @@ use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId, RunnerName, Sessio
 use yunta_domain::model::{ExactModel, ModelPick, NotAPick};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    AckResult, DecisionNoteParams, DecisionResolveParams, DecisionResolveResult, DelegatedActor,
-    EventsAckParams, EventsSincePage, EventsSinceParams, PublicEventRecord, Role, RunActionParams,
-    RunGrantParams, RunGrantResult, RunIdParams, RunResumeParams, RunResumeResult,
-    SessionMessageParams, TokenCreateParams, TokenCreatedView, TokenPurpose,
+    AckResult, DecisionNoteParams, DecisionResolveParams, DecisionResolveResult,
+    DecisionSubmission, DelegatedActor, EventsAckParams, EventsSincePage, EventsSinceParams,
+    PublicEventRecord, Role, RunActionParams, RunGrantParams, RunGrantResult, RunIdParams,
+    RunResumeParams, RunResumeResult, SessionMessageParams, TokenCreateParams, TokenCreatedView,
+    TokenPurpose,
 };
-use yunta_protocol::views::{DecisionView, RunView};
+use yunta_protocol::views::{DecisionView, RunView, RunnerChangeView};
 
 use crate::http::HttpClient;
 
@@ -498,27 +499,29 @@ pub fn parse_bridge_command_args_with_run(
     Ok((explicit_run, cmd))
 }
 
-/// Outcome returned after executing a live-run [`BridgeCommand`] against a Yunta server. It
-/// carries what a bridge says back to the person and nothing else: Slack's slash command is
-/// the one reply a person reads, and a resolution never goes through it (Slack resolves in its
-/// confirmation modal, Jira and GitHub answer only the webhook).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BridgeCommandOutcome {
-    DecisionResolved,
-    NoteAdded,
-    SessionSteered,
-    RunStopped,
-    /// The run goes on, with the model the person picked, and what they should know of what they
-    /// gave it.
-    RunResumed {
-        picked: Option<ExactModel>,
-        warnings: Vec<String>,
-    },
-    RunClosed,
-    /// What the grant raised, in the words the engine wrote for it.
-    CapGranted {
-        granted: String,
-    },
+/// What a live-run [`BridgeCommand`] applied to its run, which a bridge tells the person who gave
+/// it. Empty when there is nothing to tell, as after a note or a stop. Not whether the command
+/// ran: one that did not is an error.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Applied {
+    /// The runner definitions `rebind` applied, each beside the one the run had.
+    pub rebound: Vec<RunnerChangeView>,
+    /// What a grant raised, in the words the engine wrote for it.
+    pub granted: Option<String>,
+    /// The model the person picked for the run to go on with.
+    pub picked: Option<ExactModel>,
+    /// What the person should know of what they gave the run.
+    pub warnings: Vec<String>,
+}
+
+/// `lines` as a Markdown list of code, for a comment. Code keeps a name in them from calling a
+/// person or opening a link.
+#[must_use]
+pub fn code_items(lines: &[String]) -> String {
+    lines
+        .iter()
+        .map(|line| format!("- `{}`\n", line.replace('`', "'")))
+        .collect()
 }
 
 /// Resolves the target open decision on `run_id`, refusing with a clear listing
@@ -648,7 +651,7 @@ pub async fn execute_bridge_command(
     cmd: BridgeCommand,
     delegated_actor: Option<DelegatedActor>,
     explicit_decision_id: Option<DecisionId>,
-) -> Result<BridgeCommandOutcome, ProtocolError> {
+) -> Result<Applied, ProtocolError> {
     match cmd {
         BridgeCommand::Run { .. } => Err(ProtocolError::invalid(
             "run_command_requires_ingestion",
@@ -662,22 +665,38 @@ pub async fn execute_bridge_command(
         } => {
             let decision_id =
                 resolve_open_decision(client, run_id, decision.or(explicit_decision_id)).await?;
-            let _: DecisionResolveResult = client
+            let answer = DecisionResolveParams {
+                run_id: run_id.clone(),
+                decision_id,
+                option,
+                text,
+                answers: BTreeMap::new(),
+                model,
+                delegated_actor,
+                expected_revision: None,
+            };
+            let DecisionResolveResult {
+                rebound,
+                granted,
+                picked,
+                warnings,
+                ..
+            } = client
                 .call(
                     "decision.resolve",
-                    &yunta_protocol::methods::DecisionSubmission::scoped(DecisionResolveParams {
-                        run_id: run_id.clone(),
-                        decision_id,
-                        option,
-                        text,
-                        answers: BTreeMap::new(),
-                        model,
-                        delegated_actor,
-                        expected_revision: None,
-                    }),
+                    &DecisionSubmission {
+                        // A webhook gives a bridge seconds to answer, and a run takes minutes.
+                        return_after_commit: true,
+                        ..DecisionSubmission::scoped(answer)
+                    },
                 )
                 .await?;
-            Ok(BridgeCommandOutcome::DecisionResolved)
+            Ok(Applied {
+                rebound,
+                granted,
+                picked,
+                warnings,
+            })
         }
         BridgeCommand::Note {
             part,
@@ -700,7 +719,7 @@ pub async fn execute_bridge_command(
                     },
                 )
                 .await?;
-            Ok(BridgeCommandOutcome::NoteAdded)
+            Ok(Applied::default())
         }
         BridgeCommand::Say {
             message,
@@ -724,7 +743,7 @@ pub async fn execute_bridge_command(
                     },
                 )
                 .await?;
-            Ok(BridgeCommandOutcome::SessionSteered)
+            Ok(Applied::default())
         }
         BridgeCommand::Stop => {
             let _: RunView = client
@@ -736,7 +755,7 @@ pub async fn execute_bridge_command(
                     },
                 )
                 .await?;
-            Ok(BridgeCommandOutcome::RunStopped)
+            Ok(Applied::default())
         }
         BridgeCommand::Resume { runner, model } => {
             let RunResumeResult {
@@ -749,13 +768,17 @@ pub async fn execute_bridge_command(
                         grant_tokens: None,
                         runner_override: runner,
                         model,
-                        // A chat gives a bridge seconds to answer, and a run takes minutes.
+                        // A webhook gives a bridge seconds to answer, and a run takes minutes.
                         return_after_commit: true,
                         delegated_actor,
                     },
                 )
                 .await?;
-            Ok(BridgeCommandOutcome::RunResumed { picked, warnings })
+            Ok(Applied {
+                picked,
+                warnings,
+                ..Applied::default()
+            })
         }
         BridgeCommand::Close => {
             let _: RunView = client
@@ -767,10 +790,10 @@ pub async fn execute_bridge_command(
                     },
                 )
                 .await?;
-            Ok(BridgeCommandOutcome::RunClosed)
+            Ok(Applied::default())
         }
         BridgeCommand::Grant { amount, cap, node } => {
-            let result: RunGrantResult = client
+            let RunGrantResult { granted, .. } = client
                 .call(
                     "run.grant",
                     &RunGrantParams {
@@ -782,8 +805,9 @@ pub async fn execute_bridge_command(
                     },
                 )
                 .await?;
-            Ok(BridgeCommandOutcome::CapGranted {
-                granted: result.granted,
+            Ok(Applied {
+                granted: Some(granted),
+                ..Applied::default()
             })
         }
     }
