@@ -1466,20 +1466,34 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
         .unwrap()
         .token;
 
-    let req = RunRequest {
-        workspace: None,
-        work_item: None,
-        workflow: "ship".into(),
-        request: Some("Canonical GitHub bridge parity".into()),
-        inputs: BTreeMap::new(),
-        gates: BTreeMap::new(),
-        ask_always: false,
-        base: None,
-        with_changes: false,
-        runners: BTreeMap::new(),
-        models: Vec::new(),
-        idempotency_key: Some("gh-full-canonical-1".into()),
-        project: None,
+    // One issue starts both runs, so their logs differ only in the surface that drives them.
+    let issue = serde_json::json!({"envelope": {
+        "source": "github",
+        "external_id": "acme/app#99",
+        "fingerprint": "github:acme/app#99",
+        "idempotency_key": "gh-full-canonical-1",
+        "target": { "project_id": "default", "workflow": "ship" },
+        "content_trust": "internal",
+        "payload": { "title": "Canonical GitHub bridge parity" }
+    }});
+    let start = async |client: &HttpClient, daemon: &Dispatcher| -> RunView {
+        // `ship` edits outside the test paths, which a ticket's run does from level 1 on.
+        let level = yunta_protocol::methods::AdoptionPromoteParams {
+            project_id: Some("default".into()),
+            pack_ref: "project/ship".into(),
+            target_level: 1,
+        };
+        daemon.engine().adoption_promote(&level, None).unwrap();
+        let _: serde_json::Value = client.call("ingestion.submit", &issue).await.unwrap();
+        let waiting = || {
+            let mut runs = daemon.engine().list_runs().unwrap().into_iter();
+            runs.find(|run| run.decisions.iter().any(|decision| decision.open))
+        };
+        until("the run of the issue waiting at its gate", || {
+            waiting().is_some()
+        })
+        .await;
+        waiting().unwrap()
     };
 
     // Run A: CLI drives start -> note -> approve -> PR sync -> Finished.
@@ -1492,7 +1506,7 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
     )
     .await
     .unwrap();
-    let run_a: RunView = cli_a.call("run.start", &req).await.unwrap();
+    let run_a = start(&cli_a, &disp_a).await;
     let dec_a = run_a.decisions.iter().find(|d| d.open).unwrap().id.clone();
     let _: DecisionView = cli_a
         .call(
@@ -1609,11 +1623,8 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
     )
     .await
     .unwrap();
-    let run_b: RunView = gh_client.call("run.start", &req).await.unwrap();
+    let run_b = start(&gh_client, &disp_b).await;
     let dec_b = run_b.decisions.iter().find(|d| d.open).unwrap().id.clone();
-    bridge_srv
-        .associate_issue("acme/app", 99, run_b.id.clone())
-        .await;
 
     let note_body = serde_json::to_vec(&serde_json::json!({
         "action": "created",

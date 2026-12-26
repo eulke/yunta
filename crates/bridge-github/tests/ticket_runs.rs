@@ -1,0 +1,372 @@
+//! Commands on a GitHub issue that has a run in each of two projects, sent through the signed
+//! webhook to a daemon that starts and drives those runs.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use yunta_bridge_github::{sign_github_webhook, GitHubBridgeConfig, GitHubBridgeServer};
+use yunta_client::http::HttpClient;
+use yunta_domain::event::{RunStatus, Surface};
+use yunta_domain::id::Timestamp;
+use yunta_domain::policy::OrgPolicy;
+use yunta_engine::engine::Engine;
+use yunta_forge::port::InMemoryForge;
+use yunta_protocol::methods::{Role, TokenCreateParams, TokenPurpose};
+use yunta_protocol::rpc::{RpcId, RpcRequest};
+use yunta_protocol::views::RunView;
+use yunta_server::auth::AuthContext;
+use yunta_server::dispatch::Dispatcher;
+use yunta_server::http::RemoteServer;
+use yunta_testkit::agent_double::OpenHold;
+use yunta_testkit::parity::until;
+
+const SECRET: &str = "gh-ticket-secret";
+
+const FIX_WF: &str = r#"version: 1
+description: Fix what the ticket says
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  fix:
+    kind: agent
+    prompt: Fix it.
+    outputs: { summary: text }
+"#;
+
+/// A daemon with the projects `shop` and `mobile` behind a GitHub connector. Agents open their
+/// session once `hold` lets them.
+struct Server {
+    _tmp: TempDir,
+    daemon: Arc<Dispatcher>,
+    remote: RemoteServer,
+    bridge: GitHubBridgeServer,
+    forge: Arc<InMemoryForge>,
+    hold: OpenHold,
+    http: reqwest::Client,
+}
+
+impl Server {
+    async fn start() -> Self {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("person")).unwrap();
+        for project in ["shop", "mobile"] {
+            let root = tmp.path().join(project);
+            std::fs::create_dir_all(root.join(".yunta/workflows")).unwrap();
+            std::fs::write(
+                root.join(".yunta/config.yaml"),
+                "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: sonnet\n",
+            )
+            .unwrap();
+            std::fs::write(root.join(".yunta/workflows/fix.yaml"), FIX_WF).unwrap();
+            for args in [
+                &["init", "-b", "main"][..],
+                &["config", "user.email", "test@example.com"][..],
+                &["config", "user.name", "Test"][..],
+                &["add", "."][..],
+                &["commit", "-m", "init"][..],
+            ] {
+                let git = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&root)
+                    .output();
+                assert!(git.unwrap().status.success());
+            }
+        }
+
+        let forge = Arc::new(InMemoryForge::new());
+        // GitHub numbers issues and pull requests together. The double takes comments on the numbers
+        // it was given.
+        let issue = json!({
+            "number": 7, "url": "https://github.com/acme/app/issues/7", "title": "Fix the cart",
+            "body": "", "state": "open", "draft": false, "head_branch": "", "base_branch": "main",
+            "head_sha": "",
+        });
+        forge.seed_pull_request(serde_json::from_value(issue).unwrap());
+        let data = tmp.path().join("data");
+        let engine = Engine::open(
+            tmp.path().join("shop"),
+            tmp.path().join("person"),
+            data.clone(),
+            forge.clone(),
+            Arc::new(|| Timestamp::from_millis(1_760_000_000_000)),
+            true,
+            yunta_testkit::host::host_paths(tmp.path().join("home")),
+        )
+        .unwrap();
+        let hold = OpenHold::default();
+        engine.set_provider_factory(hold.factory());
+        let daemon =
+            Dispatcher::new(Arc::new(engine), data.join("daemon.sock"), "admin".into()).unwrap();
+        let daemon = Arc::new(daemon);
+        daemon.attach_self(&daemon);
+        let policy = OrgPolicy {
+            trusted_identity_mapping: true,
+            ..OrgPolicy::default()
+        };
+        // The daemon compares the age of a policy with the system's clock.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let now = i64::try_from(now.as_millis()).unwrap();
+        let saved = daemon.policy().save_policy(policy, now, None, false);
+        saved.unwrap();
+        let engine = daemon.engine();
+        engine.set_active_policy(daemon.policy().active_policy());
+        engine
+            .set_identity_mapping("github", "alice", "alice")
+            .unwrap();
+
+        let token = |name: &str, role| {
+            let token = TokenCreateParams {
+                name: name.into(),
+                role,
+                project: None,
+                purpose: TokenPurpose::Service,
+                expires_at_ms: None,
+            };
+            daemon.tokens().create(&token).unwrap().token
+        };
+        token("alice", Role::Admin);
+        let relay = token("gh-relay", Role::BridgeRelay);
+        let remote = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&daemon));
+        let remote = remote.await.unwrap();
+        let address = remote.local_addr().to_string();
+        let client =
+            HttpClient::connect(&address, &relay, "gh-ticket-runs", "0.1.0", Surface::Bridge);
+        let config = GitHubBridgeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            webhook_secret: SECRET.into(),
+            poll_interval: Duration::from_millis(25),
+            ..GitHubBridgeConfig::default()
+        };
+        let bridge = GitHubBridgeServer::bind(config, client.await.unwrap(), forge.clone());
+        let server = Self {
+            bridge: bridge.await.unwrap(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            _tmp: tmp,
+            daemon,
+            remote,
+            forge,
+            hold,
+        };
+        for project in ["shop", "mobile"] {
+            let path = server._tmp.path().join(project);
+            server
+                .admin("project.add", json!({"name": project, "path": path}))
+                .await;
+        }
+        server
+    }
+
+    async fn admin(&self, method: &str, params: Value) -> Value {
+        let request = RpcRequest::new(RpcId::Number(1), method, params);
+        let admin = AuthContext::local_admin("admin".into());
+        let answer = self.daemon.handle_with_auth(request, Surface::Cli, &admin);
+        let answer = answer.await;
+        assert!(answer.error.is_none(), "{method}: {:?}", answer.error);
+        answer.result.unwrap()
+    }
+
+    /// Starts a run of `project` for the issue `number`, which waits for a person to let it in.
+    async fn run_for(&self, number: u64, project: &str) -> RunView {
+        let fingerprint = format!("github:acme/app#{number}");
+        let envelope = json!({
+            "source": "github",
+            "external_id": format!("acme/app#{number}"),
+            "fingerprint": fingerprint,
+            "idempotency_key": format!("{fingerprint}/{project}"),
+            "target": {"project_id": project, "workflow": "fix"},
+            "payload": {"title": "Fix the cart"},
+        });
+        self.admin("ingestion.submit", json!({"envelope": envelope}))
+            .await;
+        let runs = self.daemon.engine().list_runs().unwrap();
+        let mine = runs.into_iter().find(|run| {
+            run.work_item_fingerprint.as_deref() == Some(&fingerprint)
+                && run.project.as_deref() == Some(project)
+        });
+        let run = mine.unwrap();
+        assert_eq!(run.status, RunStatus::Waiting);
+        run
+    }
+
+    fn status(&self, run: &RunView) -> RunStatus {
+        self.daemon.engine().get_run(&run.id).unwrap().status
+    }
+
+    /// Sends the comment `id` with `body` on issue #7 as `delivery`.
+    async fn deliver(&self, delivery: &str, id: u64, body: &str) -> (u16, Value) {
+        let person = json!({"id": 10, "login": "alice", "type": "User"});
+        let payload = json!({
+            "action": "created",
+            "repository": {"full_name": "acme/app"},
+            "sender": person,
+            "issue": {"number": 7, "title": "Fix the cart", "author_association": "MEMBER"},
+            "comment": {
+                "id": id, "body": body, "author_association": "MEMBER", "user": person
+            },
+        });
+        let payload = serde_json::to_vec(&payload).unwrap();
+        let sent = self
+            .http
+            .post(format!("http://{}/webhook", self.bridge.local_addr()))
+            .header("x-github-event", "issue_comment")
+            .header("x-github-delivery", delivery)
+            .header("x-hub-signature-256", sign_github_webhook(SECRET, &payload))
+            .body(payload)
+            .send()
+            .await
+            .unwrap();
+        (sent.status().as_u16(), sent.json().await.unwrap())
+    }
+
+    /// Sends `body` as a new comment on issue #7 and gives back the webhook's answer.
+    async fn comment(&self, id: u64, body: &str) -> Value {
+        let (status, answer) = self.deliver(&format!("delivery-{id}"), id, body).await;
+        assert_eq!(status, 200, "{body}: {answer}");
+        answer
+    }
+
+    /// What the connector answered on the issue to commands that went to no run.
+    fn questions(&self) -> Vec<String> {
+        let mut comments = self.forge.comments_for(7);
+        comments.retain(|comment| comment.contains("nothing was sent"));
+        comments
+    }
+
+    async fn stop(self) {
+        self.bridge.stop().await;
+        self.remote.stop().await;
+    }
+}
+
+/// The command a question offers for `run`.
+fn command_for(question: &str, run: &RunView) -> String {
+    let start = format!("- `{}` ", run.id.short_id());
+    let line = question.lines().find(|line| line.starts_with(&start));
+    let (_, command) = line.unwrap().split_once(": `").unwrap();
+    command.trim_end_matches('`').to_owned()
+}
+
+fn not_sent(reason: &str) -> Value {
+    json!({"ok": true, "relayed": false, "reason": reason})
+}
+
+fn sent_to(run: &RunView) -> Value {
+    json!({"ok": true, "relayed": true, "run_id": run.id})
+}
+
+/// With a run in each of two projects, a command on the issue goes to the run it names or to the
+/// only one whose state it fits. Otherwise it goes to none, and the issue gets one answer with the
+/// command for each run.
+/// Reached by: `crates/client/src/ticket_command.rs`, `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_command_on_an_issue_with_two_runs_never_picks_one_by_itself() {
+    let server = Server::start().await;
+    let shop = server.run_for(7, "shop").await;
+    let mobile = server.run_for(7, "mobile").await;
+    let of_another_issue = server.run_for(8, "shop").await;
+
+    assert_eq!(
+        server.comment(1, "/yunta stop").await,
+        not_sent("several_runs")
+    );
+    let question = server.questions().remove(0);
+    let stop_shop = command_for(&question, &shop);
+    assert_eq!(
+        [stop_shop.as_str(), &command_for(&question, &mobile)],
+        [
+            format!("/yunta --run {} stop", shop.id.short_id()),
+            format!("/yunta --run {} stop", mobile.id.short_id()),
+        ]
+    );
+    assert_eq!(server.status(&shop), RunStatus::Waiting);
+    assert_eq!(server.status(&mobile), RunStatus::Waiting);
+
+    // The same delivery again, and the same comment in another delivery, leave one answer.
+    let (status, _) = server.deliver("delivery-1", 1, "/yunta stop").await;
+    assert_eq!(status, 409);
+    let (status, answer) = server.deliver("delivery-1-again", 1, "/yunta stop").await;
+    assert_eq!((status, answer), (200, not_sent("several_runs")));
+    assert_eq!(server.questions(), [question]);
+
+    // A run of another issue is not one of this one's, whatever names it.
+    let named = format!("/yunta stop --run {}", of_another_issue.id);
+    assert_eq!(server.comment(2, &named).await, not_sent("unknown_run"));
+    let answer = server.questions().remove(1);
+    assert_eq!(command_for(&answer, &shop), stop_shop);
+    assert!(!answer.contains(of_another_issue.id.short_id()), "{answer}");
+    assert_eq!(server.status(&of_another_issue), RunStatus::Waiting);
+
+    // Both runs wait for an answer, so only its decision says which one this is for.
+    assert_eq!(
+        server.comment(3, "/yunta decide approve-run").await,
+        not_sent("several_runs")
+    );
+    let decision = &shop.decisions[0].id;
+    let decide = format!("/yunta decide --decision {decision} approve-run");
+    assert_eq!(server.comment(4, &decide).await, sent_to(&shop));
+    until("the older run at work", || {
+        server.status(&shop) == RunStatus::Running
+    })
+    .await;
+    assert_eq!(server.status(&mobile), RunStatus::Waiting);
+
+    // Now one run waits for an answer.
+    assert_eq!(
+        server.comment(5, "/yunta decide approve-run").await,
+        sent_to(&mobile)
+    );
+    until("both runs at work", || {
+        server.status(&mobile) == RunStatus::Running
+    })
+    .await;
+
+    assert_eq!(
+        server.comment(6, "/yunta say Keep the old API").await,
+        not_sent("several_runs")
+    );
+
+    // The command of the first answer goes to its run alone.
+    assert_eq!(server.comment(7, &stop_shop).await, sent_to(&shop));
+    assert_eq!(server.status(&shop), RunStatus::Stopped);
+    assert_eq!(server.status(&mobile), RunStatus::Running);
+    assert_eq!(server.comment(8, "/yunta stop").await, sent_to(&mobile));
+    assert_eq!(server.status(&mobile), RunStatus::Stopped);
+    server.stop().await;
+}
+
+/// Every comment about a run names its project and its workflow beside its short id, because the
+/// issue can have a run in another project.
+/// Reached by: `crates/client/src/ticket_command.rs`
+#[tokio::test]
+async fn a_comment_about_a_run_names_its_project_and_workflow() {
+    let server = Server::start().await;
+    let shop = server.run_for(7, "shop").await;
+    let mobile = server.run_for(7, "mobile").await;
+    let comments_that = |says: &str, run: &RunView| {
+        let project = run.project.as_deref().unwrap();
+        let name = format!("`{}` (`{project}`, `fix`)", run.id.short_id());
+        let comments = server.forge.comments_for(7);
+        let named = |comment: &&String| comment.contains(says) && comment.contains(&name);
+        comments.iter().filter(named).count()
+    };
+    until("both runs asking to be let in", || {
+        comments_that("gate waiting", &shop) == 1 && comments_that("gate waiting", &mobile) == 1
+    })
+    .await;
+
+    let approve = format!("/yunta decide approve-run --run {}", mobile.id.short_id());
+    assert_eq!(server.comment(1, &approve).await, sent_to(&mobile));
+    server.hold.opening.notified().await;
+    server.hold.release.notify_one();
+    until("the end of the run on the issue", || {
+        comments_that("run finished", &mobile) == 1
+    })
+    .await;
+    assert_eq!(comments_that("run finished", &shop), 0);
+    server.stop().await;
+}

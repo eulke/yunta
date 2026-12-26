@@ -12,21 +12,21 @@
 
 pub mod server;
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::Mutex;
 use yunta_client::bridge::{
     build_decision_link, build_run_link, compute_hmac_sha256_hex, primary_decision_anchor,
     verify_prefixed_hmac_sha256,
 };
 use yunta_client::http::HttpClient;
+use yunta_client::ticket_command::run_name;
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{DecisionKind, RunStatus, StopReason};
-use yunta_domain::id::{DecisionId, RunId};
+use yunta_domain::id::DecisionId;
 use yunta_domain::ingestion::WorkItemEnvelope;
+use yunta_domain::ticket::GitHubTicket;
 use yunta_forge::port::ForgePort;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{DecisionGetParams, PublicEventRecord, RunIdParams};
@@ -43,9 +43,6 @@ pub const GITHUB_BRIDGE_MARKER: &str = "<!-- yunta:bridge-github -->";
 
 /// Default polling interval between `events.since` requests (`2` seconds).
 const DEFAULT_POLL_INTERVAL_SECS: u64 = 2;
-
-/// Maximum entries retained in bounded in-memory issue/PR correlation maps (`4096`).
-pub(crate) const MAX_GITHUB_CORRELATION_ENTRIES: usize = 4_096;
 
 /// Configuration for [`GitHubBridgeServer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,54 +168,25 @@ fn open_code_fence_closer(md: &str) -> Option<String> {
     })
 }
 
-fn github_repo_from_pr_url(url: &str) -> Option<String> {
-    let after_scheme = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    let mut parts = after_scheme.split('/');
-    let _host = parts.next()?;
-    let owner = parts.next()?;
-    let repo = parts.next()?;
-    let kind = parts.next()?;
-    if owner.is_empty() || repo.is_empty() || (kind != "pull" && kind != "issues") {
-        return None;
-    }
-    Some(format!("{owner}/{repo}"))
+/// The ticket that started `run`, when it is a GitHub one.
+fn ticket_of(run: &RunView) -> Option<GitHubTicket> {
+    GitHubTicket::from_fingerprint(run.work_item_fingerprint.as_deref()?)
 }
 
-fn resolve_github_run_target(
-    run: &RunView,
-    cached_issue: Option<u64>,
-    configured_repo: Option<&str>,
-) -> Option<u64> {
-    let fp = run
-        .work_item_fingerprint
-        .as_deref()
-        .and_then(parse_github_fingerprint);
-    let pr_repo = run
-        .pull_request
-        .as_ref()
-        .and_then(|pr| github_repo_from_pr_url(&pr.url));
+/// The number a comment about `run` goes to: its pull request once it has one, its ticket until then.
+/// `None` when it has neither or when one of them is not of `configured_repo`.
+fn comment_number(run: &RunView, configured_repo: Option<&str>) -> Option<u64> {
+    let ticket = ticket_of(run);
     if let Some(expected) = configured_repo.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some((ref fp_repo, _)) = fp {
-            if !fp_repo.eq_ignore_ascii_case(expected) {
-                return None;
-            }
-        }
-        if let Some(ref repo) = pr_repo {
-            if !repo.eq_ignore_ascii_case(expected) {
-                return None;
-            }
-        }
-        if cached_issue.is_none() && fp.is_none() && pr_repo.is_none() {
+        let opened = run.pull_request.as_ref();
+        let opened = opened.and_then(|pr| GitHubTicket::from_url(&pr.url));
+        let mut known = ticket.iter().chain(&opened).peekable();
+        if known.peek().is_none() || known.any(|known| !known.is_of(expected)) {
             return None;
         }
     }
-    run.pull_request
-        .as_ref()
-        .map(|pr| pr.number)
-        .or(cached_issue)
-        .or(fp.map(|(_, num)| num))
+    let opened = run.pull_request.as_ref().map(|pr| pr.number);
+    opened.or(ticket.map(|ticket| ticket.number()))
 }
 
 fn verification(run: &RunView) -> String {
@@ -249,8 +217,8 @@ fn status_message(run: &RunView, event: &str) -> Option<String> {
                 return None;
             }
             let mut message = format!(
-                "### Yunta run stopped\n\nRun `{}` stopped because of {}.",
-                run.id.short_id(),
+                "### Yunta run stopped\n\nRun {} stopped because of {}.",
+                run_name(run),
                 stop_reason_label(reason)
             );
             if let Some(failure) = failure_summary(run, None) {
@@ -260,12 +228,12 @@ fn status_message(run: &RunView, event: &str) -> Option<String> {
             Some(message)
         }
         "run_resumed" if run.status == RunStatus::Running => Some(format!(
-            "Yunta run `{}` resumed. Verification is still in progress.",
-            run.id.short_id()
+            "Yunta run {} resumed. Verification is still in progress.",
+            run_name(run)
         )),
         "run_finished" if run.status == RunStatus::Finished => Some(format!(
-            "### Yunta run finished\n\nRun `{}` · {}",
-            run.id.short_id(),
+            "### Yunta run finished\n\nRun {} · {}",
+            run_name(run),
             verification(run)
         )),
         _ => None,
@@ -307,7 +275,8 @@ pub fn format_decision_comment_with_run(
             }
         }
     }
-    md.push_str(&format!("- **Run** `{}`\n", decision.run.short_id()));
+    let name = run.map_or_else(|| format!("`{}`", decision.run.short_id()), run_name);
+    md.push_str(&format!("- **Run** {name}\n"));
     let brief = yunta_render::plan::review_brief(decision);
     md.push_str(&format!(
         "\n**Review** `{}`\n\n",
@@ -390,107 +359,70 @@ pub fn classify_github_trust(
     WorkItemEnvelope::trust_from_github_association(author_association)
 }
 
-/// Parses a durable `github:<owner>/<repo>#<number>` fingerprint into `(owner/repo_lowercase, number)`.
-pub(crate) fn parse_github_fingerprint(fp: &str) -> Option<(String, u64)> {
-    let rest = fp.trim().strip_prefix("github:")?;
-    let (repo_part, num_str) = rest.rsplit_once('#')?;
-    let (owner, repo) = repo_part.split_once('/')?;
-    if owner.trim().is_empty() || repo.trim().is_empty() {
-        return None;
-    }
-    let number = num_str.trim().parse::<u64>().ok()?;
-    Some((
-        format!("{}/{}", owner.trim(), repo.trim()).to_ascii_lowercase(),
-        number,
-    ))
-}
-
-pub(crate) fn insert_bounded<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K, value: V, max: usize) {
-    if !map.contains_key(&key) && map.len() >= max {
-        map.pop_first();
-    }
-    map.insert(key, value);
-}
-
 /// Prepares the outbound GitHub comment `(issue_or_pr_number, markdown_body)` for one
-/// [`PublicEventRecord`] using lock-free protocol calls and bounded correlation lookup.
+/// [`PublicEventRecord`] using lock-free protocol calls.
 pub(crate) async fn prepare_github_public_event(
     client: &HttpClient,
     ev: &PublicEventRecord,
-    run_to_issue: &Mutex<BTreeMap<RunId, u64>>,
     public_url: Option<&str>,
     configured_repo: Option<&str>,
 ) -> Result<Option<(u64, String)>, ProtocolError> {
+    if !matches!(
+        ev.kind.as_str(),
+        "decision_opened"
+            | "run_finished"
+            | "run_stopped"
+            | "run_resumed"
+            | "pull_request_opened"
+            | "merge_queue_merged"
+            | "merge_queue_evicted"
+    ) {
+        return Ok(None);
+    }
+    let run_params = RunIdParams {
+        run_id: ev.run_id.clone(),
+    };
+    let run: RunView = client.call("run.get", &run_params).await?;
+    let Some(number) = comment_number(&run, configured_repo) else {
+        return Ok(None);
+    };
     match ev.kind.as_str() {
-        "decision_opened" | "run_finished" | "run_stopped" | "run_resumed" => {
-            let run: RunView = client
-                .call(
-                    "run.get",
-                    &RunIdParams {
-                        run_id: ev.run_id.clone(),
-                    },
-                )
-                .await?;
-            let cached_issue = run_to_issue.lock().await.get(&ev.run_id).copied();
-            let Some(number) = resolve_github_run_target(&run, cached_issue, configured_repo)
+        "pull_request_opened" => {
+            // The pull request says it by itself, so only the ticket behind it is told.
+            let opened = ev.payload.get("number").and_then(serde_json::Value::as_u64);
+            let ticket = ticket_of(&run).map(|ticket| ticket.number());
+            let (Some(opened), Some(ticket)) = (opened, ticket.filter(|n| Some(*n) != opened))
             else {
                 return Ok(None);
             };
-            // Only cache the originating issue from `work_item_fingerprint` in `run_to_issue`,
-            // never a PR number, so `pull_request_opened` still notifies the source issue.
-            if cached_issue.is_none() {
-                if let Some((_, fp_issue)) = run
-                    .work_item_fingerprint
-                    .as_deref()
-                    .and_then(parse_github_fingerprint)
-                {
-                    insert_bounded(
-                        &mut *run_to_issue.lock().await,
-                        ev.run_id.clone(),
-                        fp_issue,
-                        MAX_GITHUB_CORRELATION_ENTRIES,
-                    );
-                }
-            }
-            if ev.kind != "decision_opened" {
-                let Some(mut message) = status_message(&run, &ev.kind) else {
-                    return Ok(None);
-                };
-                let finished = ev.kind == "run_finished";
-                if finished {
-                    match client
-                        .call::<_, Receipt>(
-                            "run.receipt",
-                            &RunIdParams {
-                                run_id: ev.run_id.clone(),
-                            },
-                        )
-                        .await
-                    {
-                        Ok(receipt) => {
-                            message.push_str("\n\n");
-                            message
-                                .push_str(&format_receipt_comment(&receipt, GITHUB_COMMENT_LIMIT));
-                        }
-                        Err(_) => message.push_str("\n\nThe bridge cannot read the receipt."),
-                    }
-                }
-                let url =
-                    public_url.and_then(|base| build_run_link(base, &ev.run_id, finished).ok());
-                let label = if finished {
-                    "Open receipt in Yunta"
-                } else {
-                    "Inspect run in Yunta"
-                };
-                return Ok(Some((
-                    number,
-                    link_comment(
-                        &message,
-                        url.as_deref().map(|u| (label, u)),
-                        GITHUB_COMMENT_LIMIT,
-                    ),
-                )));
-            }
+            let url = ev.payload.get("url").and_then(serde_json::Value::as_str);
+            let message = format!(
+                "Yunta opened pull request #{opened} for run {}: {}",
+                run_name(&run),
+                url.unwrap_or_default()
+            );
+            let comment = decorate_github_comment(&message, None, GITHUB_COMMENT_LIMIT);
+            Ok(Some((ticket, comment)))
+        }
+        "merge_queue_merged" | "merge_queue_evicted" => {
+            let said = |key: &str| ev.payload.get(key).and_then(serde_json::Value::as_str);
+            let summary = if ev.kind == "merge_queue_merged" {
+                let sha = said("merge_sha").unwrap_or("merged");
+                format!(
+                    "Merge queue merged PR #{number} (`{sha}`) of run {}.",
+                    run_name(&run)
+                )
+            } else {
+                let reason = said("reason").unwrap_or("evicted");
+                format!(
+                    "Merge queue evicted PR #{number} of run {}: {reason}",
+                    run_name(&run)
+                )
+            };
+            let comment = decorate_github_comment(&summary, None, GITHUB_COMMENT_LIMIT);
+            Ok(Some((number, comment)))
+        }
+        "decision_opened" => {
             if run.status.is_final() || run.status == RunStatus::Stopped {
                 return Ok(None);
             }
@@ -536,114 +468,33 @@ pub(crate) async fn prepare_github_public_event(
                 decorate_github_comment(&raw, review_link.as_deref(), GITHUB_COMMENT_LIMIT);
             Ok(Some((number, comment)))
         }
-        "pull_request_opened" => {
-            let Some(pr_number) = ev.payload.get("number").and_then(serde_json::Value::as_u64)
-            else {
+        _ => {
+            let Some(mut message) = status_message(&run, &ev.kind) else {
                 return Ok(None);
             };
-            let pr_url = ev
-                .payload
-                .get("url")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            let expected_repo = configured_repo.map(str::trim).filter(|s| !s.is_empty());
-            if let Some(expected) = expected_repo {
-                if let Some(pr_repo) = github_repo_from_pr_url(pr_url) {
-                    if !pr_repo.eq_ignore_ascii_case(expected) {
-                        return Ok(None);
+            let finished = ev.kind == "run_finished";
+            if finished {
+                match client.call::<_, Receipt>("run.receipt", &run_params).await {
+                    Ok(receipt) => {
+                        message.push_str("\n\n");
+                        message.push_str(&format_receipt_comment(&receipt, GITHUB_COMMENT_LIMIT));
                     }
+                    Err(_) => message.push_str("\n\nThe bridge cannot read the receipt."),
                 }
             }
-            let mut source_issue = run_to_issue.lock().await.get(&ev.run_id).copied();
-            if source_issue.is_none() {
-                let run: RunView = client
-                    .call(
-                        "run.get",
-                        &RunIdParams {
-                            run_id: ev.run_id.clone(),
-                        },
-                    )
-                    .await?;
-                if let Some((fp_repo, fp_num)) = run
-                    .work_item_fingerprint
-                    .as_deref()
-                    .and_then(parse_github_fingerprint)
-                {
-                    if expected_repo.is_some_and(|exp| !fp_repo.eq_ignore_ascii_case(exp)) {
-                        return Ok(None);
-                    }
-                    insert_bounded(
-                        &mut *run_to_issue.lock().await,
-                        ev.run_id.clone(),
-                        fp_num,
-                        MAX_GITHUB_CORRELATION_ENTRIES,
-                    );
-                    source_issue = Some(fp_num);
-                } else if expected_repo.is_some()
-                    && github_repo_from_pr_url(pr_url)
-                        .as_deref()
-                        .is_none_or(|repo| !repo.eq_ignore_ascii_case(expected_repo.unwrap_or("")))
-                {
-                    return Ok(None);
-                }
-            }
-            if let Some(issue_num) = source_issue {
-                if issue_num != pr_number {
-                    let msg = format!(
-                        "Yunta opened pull request #{pr_number}: {pr_url}\n<!-- yunta:run={} -->",
-                        ev.run_id.as_str()
-                    );
-                    let comment = decorate_github_comment(&msg, None, GITHUB_COMMENT_LIMIT);
-                    return Ok(Some((issue_num, comment)));
-                }
-            }
-            Ok(None)
-        }
-        "merge_queue_merged" | "merge_queue_evicted" => {
-            let expected_repo = configured_repo.map(str::trim).filter(|s| !s.is_empty());
-            let cached_issue = run_to_issue.lock().await.get(&ev.run_id).copied();
-            let mut pr_number = ev
-                .payload
-                .get("pr_number")
-                .and_then(serde_json::Value::as_u64)
-                .or(cached_issue);
-            if expected_repo.is_some() || pr_number.is_none() {
-                let run: RunView = client
-                    .call(
-                        "run.get",
-                        &RunIdParams {
-                            run_id: ev.run_id.clone(),
-                        },
-                    )
-                    .await?;
-                let verified = resolve_github_run_target(&run, cached_issue, expected_repo);
-                if expected_repo.is_some() && verified.is_none() {
-                    return Ok(None);
-                }
-                pr_number = pr_number.or(verified);
-            }
-            let Some(number) = pr_number else {
-                return Ok(None);
-            };
-            let summary = if ev.kind == "merge_queue_merged" {
-                let sha = ev
-                    .payload
-                    .get("merge_sha")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("merged");
-                format!("Merge queue merged PR #{number} (`{sha}`).")
+            let url = public_url.and_then(|base| build_run_link(base, &ev.run_id, finished).ok());
+            let label = if finished {
+                "Open receipt in Yunta"
             } else {
-                let reason = ev
-                    .payload
-                    .get("reason")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("evicted");
-                format!("Merge queue evicted PR #{number}: {reason}")
+                "Inspect run in Yunta"
             };
-            let comment = decorate_github_comment(&summary, None, GITHUB_COMMENT_LIMIT);
+            let comment = link_comment(
+                &message,
+                url.as_deref().map(|u| (label, u)),
+                GITHUB_COMMENT_LIMIT,
+            );
             Ok(Some((number, comment)))
         }
-        _ => Ok(None),
     }
 }
 
@@ -735,14 +586,5 @@ mod tests {
             .filter(|l| l.trim_start().starts_with("```"))
             .count();
         assert_eq!(fence_count % 2, 0, "unclosed code fence in:\n{out}");
-    }
-
-    #[test]
-    fn parses_github_work_item_fingerprints() {
-        assert_eq!(
-            parse_github_fingerprint("github:Acme/App#42"),
-            Some(("acme/app".to_string(), 42))
-        );
-        assert_eq!(parse_github_fingerprint("jira:acme:PAY-1"), None);
     }
 }
