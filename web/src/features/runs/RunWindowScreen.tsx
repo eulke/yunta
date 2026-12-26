@@ -64,7 +64,7 @@ export function RunWindowScreen({
   useMarkOpened(live, evidence.open);
 
   const pane = useRef<HTMLDivElement>(null);
-  const scroll = useSteadyScroll(pane);
+  const scroll = useSteadyScroll();
   const { history } = useRouter();
   const [left] = useState(() => (live.left?.entry === entryOf(history) ? live.left : null));
   const [rows, setRows] = useState<ReadonlyMap<string, boolean>>(left?.rows ?? new Map());
