@@ -70,6 +70,18 @@ pub(crate) struct Place {
     pub(crate) reviewed: BTreeMap<RunnerName, ExactModel>,
 }
 
+impl Place {
+    /// What its session in `seat` can launch with, in order. Nothing takes over from a reviewer
+    /// that must differ from the others: it could be what another one runs.
+    fn line(&self, config: &RunConfig, models: &RunModels, seat: &Seat) -> Vec<Candidate> {
+        let mut line = models.candidates(config, self.loads, &self.path, seat);
+        if self.distinct.is_some() {
+            line.truncate(1);
+        }
+        line
+    }
+}
+
 /// One session a step opens and the models it can launch with, in order.
 pub(crate) struct ReachedSession {
     /// The first of the paths that lead to its step.
@@ -247,7 +259,7 @@ impl ReachedWorkflows {
                 sessions.extend(place.seats.iter().map(|seat| ReachedSession {
                     step: place.path.clone(),
                     loads: place.loads,
-                    candidates: models.candidates(&config.run, place.loads, &place.path, seat),
+                    candidates: place.line(&config.run, models, seat),
                 }));
             }
         }

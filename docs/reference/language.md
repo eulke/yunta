@@ -164,7 +164,7 @@ A named profile under `providers:` follows the CLI it runs: `cli: claude` takes 
 - **The order:** the whole list of a runner goes before the lists of the runners in it. A model has no list of its own. One that would launch what an earlier one already did is left out.
 - **A level that only a custom `acp:` agent knows** cannot be written in an entry, because an ID may hold a `:`. Put a runner with that `effort` in the list.
 - **Checks:** a start checks an entry as it checks a runner. An unknown provider, a level the provider does not know or a model your organization does not allow refuses it, and a model its provider does not list is a warning.
-- **Reviewers that must differ** never fall back, because what takes over from one could be what another one runs.
+- **Reviewers that must differ** never fall back, because what takes over from one could be what another one runs. The list of their runner counts only in other steps.
 
 What a person picks, and what an organization allows:
 

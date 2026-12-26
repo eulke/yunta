@@ -135,7 +135,10 @@ pub(crate) fn plan(
     for (name, runner) in &cfg.run.runners {
         let refused_by_policy = |loads| {
             let org = request.policy?;
-            let launches = (request.models).candidates_without_picks(&cfg.run, loads, name);
+            let mut launches = (request.models).candidates_without_picks(&cfg.run, loads, name);
+            if !falls_back(&plan.steps, name, Some(loads)) {
+                launches.truncate(1);
+            }
             let judged = launches_judged(launches, request.providers, org);
             let refusal = validate_launches_against_policy(&judged, cfg, org, request.remote);
             let refusal = refusal.err()?;
@@ -145,10 +148,10 @@ pub(crate) fn plan(
                 fix: POLICY_REFUSAL_FIX.to_owned(),
             })
         };
-        let providers = runner_providers(cfg, name);
         let mut stop_at = |loads| {
-            let mut through = |id| Some(stop_through(runner, id, stop(id, loads)?));
-            refused_by_policy(loads).or_else(|| providers.iter().find_map(&mut through))
+            let mut through = |id| Some(stop_through(runner, &id, stop(&id, loads)?));
+            let mut providers = providers_in(&plan.steps, cfg, name, loads).into_iter();
+            refused_by_policy(loads).or_else(|| providers.find_map(&mut through))
         };
         let versions = request.models.runners.get(name);
         let takes_over = |each: &Fallback| match each {
@@ -165,13 +168,14 @@ pub(crate) fn plan(
             }
         };
         let own = versions.and_then(|versions| versions.own.as_ref());
+        let fallback = (runner.fallback.iter()).filter(|_| falls_back(&plan.steps, name, None));
         plan.runners.push(ExecutionRunner {
             name: name.clone(),
             provider: cfg.host.launches_as(&runner.provider),
             rule: request.providers.rule_of(runner),
             model: said(name, &Origin::Runner, own),
             effort: runner.effort.clone(),
-            fallback: runner.fallback.iter().map(takes_over).collect(),
+            fallback: fallback.map(takes_over).collect(),
             blocked: (loads.iter())
                 .filter_map(|&loads| Some((loads, stop_at(loads)?)))
                 .collect(),
@@ -231,14 +235,39 @@ pub(crate) fn block(
         let Some(definition) = cfg.run.runners.get(&runner.name) else {
             continue;
         };
-        let providers = runner_providers(cfg, &runner.name);
         for loads in &loads {
-            let through = |id| Some(stop_through(definition, id, stop(id, *loads)?));
-            if let Some(stop) = providers.iter().find_map(through) {
+            let through = |id| Some(stop_through(definition, &id, stop(&id, *loads)?));
+            let mut providers = providers_in(&plan.steps, cfg, &runner.name, *loads).into_iter();
+            if let Some(stop) = providers.find_map(through) {
                 runner.blocked.entry(*loads).or_insert(stop);
             }
         }
     }
+}
+
+/// Whether the list of `runner` takes over in the `steps` that use it, of those that load `loads`
+/// when it is given. It does not in one whose reviewers must differ. A runner no step uses is
+/// told whole: a person can still give it one.
+fn falls_back(steps: &[ExecutionStep], runner: &RunnerName, loads: Option<LoadsPolicy>) -> bool {
+    let mut on_it = (steps.iter())
+        .filter(|step| loads.is_none_or(|loads| step.loads == loads))
+        .filter(|step| step.seats.iter().any(|seat| seat.runner == *runner))
+        .peekable();
+    on_it.peek().is_none() || on_it.any(|step| step.distinct.is_none())
+}
+
+/// The providers a session of `runner` would try in the `steps` that load `loads`, in order.
+fn providers_in(
+    steps: &[ExecutionStep],
+    cfg: &Config,
+    runner: &RunnerName,
+    loads: LoadsPolicy,
+) -> Vec<ProviderId> {
+    let mut providers = runner_providers(cfg, runner);
+    if !falls_back(steps, runner, Some(loads)) {
+        providers.truncate(1);
+    }
+    providers
 }
 
 /// The `stop` of `provider` as it stops `runner`. A start is refused for a provider its runner
