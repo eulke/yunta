@@ -1,0 +1,427 @@
+//! The model of one session: the one it was asked to run, and the ones its CLI put in its place.
+//!
+//! A CLI can go on with another model by itself: Claude Code and Codex after a flagged request,
+//! Claude Code also along a chain of fallbacks the person configured, and an agent whenever it
+//! likes. The log keeps what it said, as it said it ([`ModelSaid`]), and [`SessionModel::hears`]
+//! is the one reading of it, the same while the session runs and years later. Every screen, count
+//! and rule asks a [`SessionModel`].
+//!
+//! The rejected alternative, a log that keeps the reading, could never put a wrong one right:
+//! which IDs are one model is [`same_model`]'s to say, and it learns.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::model::{name_of, names_a_model, same_model, ExactModel};
+
+/// Why a CLI put another model in the place of a session's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SwapCause {
+    /// A request was flagged as unsafe, and the model does not take those.
+    Flagged,
+    /// The account cannot use the model.
+    Unavailable,
+    /// The model did not answer: overloaded, or an error of its server.
+    Down,
+}
+
+impl SwapCause {
+    /// What people read after the name of the model that was replaced.
+    #[must_use]
+    pub const fn words(self) -> &'static str {
+        match self {
+            Self::Flagged => "could not take a request flagged as unsafe",
+            Self::Unavailable => "is not available on this account",
+            Self::Down => "could not answer",
+        }
+    }
+}
+
+/// What a CLI said of the model that answers in its session from there on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelSaid {
+    /// The ID, as the CLI or its gateway writes it.
+    pub model: String,
+    /// What people call it.
+    pub model_name: String,
+    /// The level it runs at. Absent when nobody knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// The ID of the model it runs in place of, when the CLI says that it replaced one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead_of: Option<String>,
+    /// Why, when the CLI says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub because: Option<SwapCause>,
+}
+
+/// A model that a CLI put in the place of a session's own, in the words people read.
+///
+/// Not the fallback of a role, which Yunta launches in a session of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StandInView {
+    /// What people call it: `Opus 4.8`.
+    pub model_name: String,
+    /// The level it runs at, when that is known and is not the one the session was asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// What people call the one it replaced: `Fable 5.2`.
+    pub from: String,
+    /// What kept that one from answering, to read after its name. Absent when the CLI gave no
+    /// reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub because: Option<String>,
+}
+
+/// The model of one session, read from what its CLI said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionModel {
+    own: ExactModel,
+    named: bool,
+    stand_in: Option<StandIn>,
+    earlier: Vec<StandIn>,
+}
+
+/// A model that ran in the place of a session's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandIn {
+    pub model: ExactModel,
+    /// What people call the one it replaced.
+    pub from: String,
+    /// Absent when the CLI does not say, or its reason is not evidence.
+    pub because: Option<SwapCause>,
+}
+
+impl SessionModel {
+    /// A session that was asked to run `own` and whose CLI said nothing yet.
+    #[must_use]
+    pub const fn asked(own: ExactModel) -> Self {
+        Self {
+            own,
+            named: false,
+            stand_in: None,
+            earlier: Vec::new(),
+        }
+    }
+
+    /// Takes in what the CLI said. What cannot be told from it, as with the name a gateway gives
+    /// a model, changes nothing: a swap that never happened misleads as much as a silent one.
+    pub fn hears(&mut self, said: &ModelSaid) {
+        let cli = self.own.cli;
+        let same = |one: &ExactModel| same_model(cli, &one.id, &said.model);
+        let claims_a_swap = said.instead_of.is_some() || said.because.is_some();
+
+        let is_what_its_id_stood_for =
+            self.stand_in.is_none() && !claims_a_swap && !names_a_model(cli, &self.own.id);
+        if is_what_its_id_stood_for {
+            self.named = names_a_model(cli, &said.model);
+            self.own.id.clone_from(&said.model);
+            self.own.name.clone_from(&said.model_name);
+            take_level(&mut self.own, said);
+        } else if same(self.now()) == Some(true) {
+            let from = said.instead_of.as_deref().map(|id| self.name_for(id));
+            match &mut self.stand_in {
+                Some(stand_in) => {
+                    stand_in.from = from.unwrap_or_else(|| std::mem::take(&mut stand_in.from));
+                    stand_in.because = said.because.or(stand_in.because);
+                    take_level(&mut stand_in.model, said);
+                }
+                None => {
+                    self.named = true;
+                    take_level(&mut self.own, said);
+                }
+            }
+        } else if same(&self.own) == Some(true) {
+            self.named = true;
+            take_level(&mut self.own, said);
+            self.runs(None);
+        } else if claims_a_swap || same(self.now()) == Some(false) {
+            let replaced = said.instead_of.as_deref();
+            self.runs(Some(StandIn {
+                model: ExactModel {
+                    id: said.model.clone(),
+                    name: said.model_name.clone(),
+                    effort: said.effort.clone(),
+                    ..self.own.clone()
+                },
+                from: replaced.map_or_else(|| self.own.name.clone(), |id| self.name_for(id)),
+                because: said.because,
+            }));
+        }
+    }
+
+    /// The model that runs, the stand-in when there is one.
+    #[must_use]
+    pub fn now(&self) -> &ExactModel {
+        self.stand_in.as_ref().map_or(&self.own, |it| &it.model)
+    }
+
+    /// The model the session was asked to run: what a plain retry launches again.
+    #[must_use]
+    pub const fn own(&self) -> &ExactModel {
+        &self.own
+    }
+
+    #[must_use]
+    pub const fn stand_in(&self) -> Option<&StandIn> {
+        self.stand_in.as_ref()
+    }
+
+    /// The stand-ins that do not run now, each once.
+    #[must_use]
+    pub fn earlier(&self) -> &[StandIn] {
+        &self.earlier
+    }
+
+    /// The stand-in that runs, as people read it. In a session that ended, the one that ran last.
+    #[must_use]
+    pub fn stand_in_view(&self) -> Option<StandInView> {
+        self.stand_in.as_ref().map(|it| self.view(it))
+    }
+
+    /// The stand-ins that do not run now, as people read them.
+    #[must_use]
+    pub fn earlier_views(&self) -> Vec<StandInView> {
+        self.earlier.iter().map(|it| self.view(it)).collect()
+    }
+
+    fn view(&self, stand_in: &StandIn) -> StandInView {
+        let level = stand_in.model.effort.clone();
+        StandInView {
+            model_name: stand_in.model.name.clone(),
+            effort: level.filter(|level| Some(level) != self.own.effort.as_ref()),
+            from: stand_in.from.clone(),
+            because: stand_in.because.map(|cause| cause.words().to_owned()),
+        }
+    }
+
+    /// Whether the CLI said which model runs now, by an ID that says which one it is.
+    #[must_use]
+    pub const fn is_named(&self) -> bool {
+        self.stand_in.is_some() || self.named
+    }
+
+    /// `next` runs from here on, or the session's own model.
+    fn runs(&mut self, next: Option<StandIn>) {
+        let stopped = std::mem::replace(&mut self.stand_in, next);
+        self.earlier.extend(stopped);
+        let (cli, now) = (self.own.cli, self.now().id.clone());
+        self.earlier
+            .retain(|it| same_model(cli, &it.model.id, &now) != Some(true));
+    }
+
+    /// What people call the model `id` that the CLI says it replaced.
+    fn name_for(&self, id: &str) -> String {
+        if same_model(self.own.cli, &self.own.id, id) == Some(true) {
+            return self.own.name.clone();
+        }
+        name_of(self.own.cli, id)
+    }
+}
+
+fn take_level(model: &mut ExactModel, said: &ModelSaid) {
+    if said.effort.is_some() {
+        model.effort.clone_from(&said.effort);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use yunta_provider_catalog::KnownCli;
+
+    use super::*;
+    use crate::id::ProviderId;
+
+    const OPUS: &str = "claude-opus-5-6";
+    const HAIKU: &str = "claude-haiku-5-5";
+
+    fn said(model: &str) -> ModelSaid {
+        ModelSaid {
+            model: model.to_owned(),
+            model_name: name_of(Some(KnownCli::Claude), model),
+            effort: None,
+            instead_of: None,
+            because: None,
+        }
+    }
+
+    fn swapped(model: &str, instead_of: &str, because: Option<SwapCause>) -> ModelSaid {
+        ModelSaid {
+            instead_of: Some(instead_of.to_owned()),
+            because,
+            ..said(model)
+        }
+    }
+
+    fn at(level: &str, said: ModelSaid) -> ModelSaid {
+        ModelSaid {
+            effort: Some(level.to_owned()),
+            ..said
+        }
+    }
+
+    /// A session asked for `id` at the level High, after its CLI said each of `all`.
+    fn after(id: &str, all: &[ModelSaid]) -> SessionModel {
+        let mut session = SessionModel::asked(ExactModel {
+            provider: ProviderId::parse("claude").unwrap(),
+            cli: Some(KnownCli::Claude),
+            id: id.to_owned(),
+            name: name_of(Some(KnownCli::Claude), id),
+            effort: Some("high".to_owned()),
+        });
+        all.iter().for_each(|each| session.hears(each));
+        session
+    }
+
+    /// `session` in one line: what runs, `?` when its CLI did not name it, what it replaced and
+    /// why, and the stand-ins before it.
+    fn read(session: &SessionModel) -> String {
+        let why = |it: &StandIn| match it.because {
+            Some(cause) => format!(" for {}, {}", it.from, cause.words()),
+            None => format!(" for {}", it.from),
+        };
+        let mut line = session.now().to_string();
+        if !session.is_named() {
+            line.push('?');
+        }
+        line.extend(session.stand_in().map(why));
+        let earlier = session.earlier().iter();
+        line.extend(earlier.map(|it| format!("; {}{}", it.model.name, why(it))));
+        line
+    }
+
+    #[test]
+    fn a_session_runs_the_model_its_cli_last_named() {
+        use SwapCause::{Down, Flagged, Unavailable};
+        let sonnet = "claude-sonnet-5-6";
+        let gone = || swapped(HAIKU, OPUS, Some(Unavailable));
+        for (case, asked, all, expected) in [
+            ("nobody said a thing", OPUS, vec![], "Opus 5.6 · High?"),
+            (
+                "the CLI names its own model",
+                OPUS,
+                vec![said(OPUS)],
+                "Opus 5.6 · High",
+            ),
+            (
+                "by its dated ID",
+                OPUS,
+                vec![said("claude-opus-5-6-20260115")],
+                "Opus 5.6 · High",
+            ),
+            (
+                "what `auto` stands for",
+                "auto",
+                vec![said(OPUS)],
+                "Opus 5.6 · High",
+            ),
+            (
+                "what a family stands for",
+                "opus",
+                vec![said(OPUS)],
+                "Opus 5.6 · High",
+            ),
+            (
+                "an alias that stands for another",
+                "corp-default",
+                vec![said("corp-large")],
+                "Corp Large · High?",
+            ),
+            (
+                "an alias, then the model behind it",
+                "corp-default",
+                vec![said("corp-default"), said(OPUS)],
+                "Opus 5.6 · High",
+            ),
+            (
+                "a swap with its reason",
+                OPUS,
+                vec![said(OPUS), at("low", gone())],
+                "Haiku 5.5 · Low for Opus 5.6, is not available on this account",
+            ),
+            (
+                "a swap nobody tells",
+                OPUS,
+                vec![said(OPUS), said(HAIKU)],
+                "Haiku 5.5 for Opus 5.6",
+            ),
+            (
+                "the name of a gateway",
+                OPUS,
+                vec![said(OPUS), said("corp-default")],
+                "Opus 5.6 · High",
+            ),
+            (
+                "a name of a gateway that the CLI says it moved to",
+                OPUS,
+                vec![swapped("corp-small", OPUS, None)],
+                "Corp Small for Opus 5.6",
+            ),
+            (
+                "the answer names the stand-in again",
+                OPUS,
+                vec![gone(), said("claude-haiku-5-5-20251001")],
+                "Haiku 5.5 for Opus 5.6, is not available on this account",
+            ),
+            (
+                "the reason comes after the name",
+                OPUS,
+                vec![said(HAIKU), swapped(HAIKU, OPUS, Some(Flagged))],
+                "Haiku 5.5 for Opus 5.6, could not take a request flagged as unsafe",
+            ),
+            (
+                "back on its own",
+                OPUS,
+                vec![gone(), said(OPUS)],
+                "Opus 5.6 · High; Haiku 5.5 for Opus 5.6, is not available on this account",
+            ),
+            (
+                "back by a message that says what it replaces",
+                OPUS,
+                vec![said(HAIKU), swapped(OPUS, HAIKU, None)],
+                "Opus 5.6 · High; Haiku 5.5 for Opus 5.6",
+            ),
+            (
+                "the same stand-in in every turn",
+                OPUS,
+                vec![gone(), said(OPUS), gone(), said(OPUS), gone()],
+                "Haiku 5.5 for Opus 5.6, is not available on this account",
+            ),
+            (
+                "one stand-in after another",
+                OPUS,
+                vec![
+                    swapped(sonnet, OPUS, Some(Down)),
+                    swapped(HAIKU, sonnet, Some(Unavailable)),
+                ],
+                "Haiku 5.5 for Sonnet 5.6, is not available on this account; \
+                 Sonnet 5.6 for Opus 5.6, could not answer",
+            ),
+        ] {
+            assert_eq!(read(&after(asked, &all)), expected, "{case}");
+        }
+    }
+
+    /// The level is only news when it is not the one the session was asked for.
+    #[test]
+    fn a_stand_in_says_its_level_when_it_differs_from_the_one_asked_for() {
+        for (said, shown) in [
+            (at("high", said(HAIKU)), None),
+            (at("low", said(HAIKU)), Some("low")),
+            (said(HAIKU), None),
+        ] {
+            let view = after(OPUS, std::slice::from_ref(&said)).stand_in_view();
+            assert_eq!(view.unwrap().effort.as_deref(), shown, "{said:?}");
+        }
+    }
+
+    /// The model a plain retry launches is the one the session was asked for, whatever ran.
+    #[test]
+    fn a_stand_in_leaves_the_sessions_own_model_as_it_was() {
+        let session = after(OPUS, &[said(HAIKU)]);
+        assert_eq!(session.own().id, OPUS);
+        assert_eq!(session.now().id, HAIKU);
+        assert_eq!(session.now().effort, None, "nobody said a level");
+    }
+}
