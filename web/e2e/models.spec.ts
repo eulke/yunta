@@ -207,7 +207,7 @@ test("keeps the model a person picked when its CLI goes on with another, and say
   await yunta.start({ flagged: "claude-opus-5-6" });
   await newRunOf(page, "tidy");
   await start(page);
-  await finishedOn(page, { tidy: "Opus 5.6 → Haiku 5.5" });
+  await finishedOn(page, { tidy: "Opus 5.6 then Haiku 5.5" });
 
   // A cell that gives its room away to the other columns breaks a name by its letters.
   await page.getByText("Token usage by session").click();
@@ -241,7 +241,7 @@ test("leads from a change of model to who takes over the next time, and back to 
   await yunta.start({ flagged: "claude-opus-5-6" });
   await newRunOf(page, "tidy");
   await start(page);
-  await finishedOn(page, { tidy: "Opus 5.6 → Haiku 5.5" });
+  await finishedOn(page, { tidy: "Opus 5.6 then Haiku 5.5" });
   await page.getByRole("tab", { name: "Live" }).click();
   const relay = page.getByRole("button", { name: /^Opus 5.6 then Haiku 5.5/ });
   await relay.click();
