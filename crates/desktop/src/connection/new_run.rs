@@ -260,11 +260,11 @@ impl DaemonConnection {
                 return false;
             }
             let id = run.id.clone();
-            s.apply_run_update(run);
-            if waited {
+            let shows = s.take_awaited_run(run) && waited;
+            if shows {
                 s.show_run_for_new_run(&id, cx.background_executor().now());
             }
-            waited
+            shows
         });
         if shown {
             self.sync_active_session_data(cx);

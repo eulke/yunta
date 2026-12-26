@@ -15,8 +15,10 @@ use tokio::sync::mpsc::UnboundedSender;
 use yunta_domain::id::RunId;
 use yunta_protocol::methods::MergeQueueStatusView;
 use yunta_protocol::views::RunView;
+use yunta_render::run_window::Call;
 
 use crate::intent::News;
+use crate::run_calls::RunCall;
 
 /// What the daemon told since a question.
 #[derive(Debug, Default)]
@@ -146,22 +148,34 @@ impl Question {
                 told.corrects_the_list(runs);
                 state.shows(Listed::Runs, self.number)
             }
+            News::ProjectRunsLoaded { runs, .. } => {
+                runs.retain_mut(|run| told.corrects(run));
+                true
+            }
             News::MergeQueueLoaded(queue) => {
                 for (project, now) in told.queues {
                     *queue = queue.clone().with_project(&project, now);
                 }
                 state.shows(Listed::MergeQueue, self.number)
             }
-            News::InitiativesLoaded(_) => state.shows(Listed::Initiatives, self.number),
-            News::InitiativeUpdated(_) => {
-                state.shows(Listed::Initiatives, self.number);
-                true
+            News::InitiativesLoaded(_) | News::InitiativeUpdated(_) => {
+                state.shows(Listed::Initiatives, self.number)
             }
             News::RunUpdated(run) => told.corrects(run),
             News::RunGranted(granted) => told.corrects(&mut granted.run),
+            // The screen that started a run hears so all the same.
             News::RunStarted { run, .. } => {
-                // The screen that started it hears so all the same.
                 gone = (!told.corrects(run)).then(|| run.id.clone());
+                true
+            }
+            News::RunAnswered {
+                call: RunCall::Window(call),
+                answer: Ok(started),
+                ..
+            } if matches!(**call, Call::Start(_)) => {
+                let id = started.get("id").and_then(|id| id.as_str());
+                gone = (id.and_then(|id| RunId::parse(id).ok()))
+                    .filter(|id| matches!(told.runs.get(id), Some(None)));
                 true
             }
             _ => true,
@@ -187,6 +201,7 @@ impl Drop for Question {
 #[cfg(test)]
 mod tests {
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+    use yunta_domain::initiative::{InitiativeState, InitiativeView};
     use yunta_domain::merge_queue::MergeQueueMode;
     use yunta_protocol::methods::RunGrantResult;
 
@@ -260,9 +275,14 @@ mod tests {
             screen: NewRunId::Project(None),
             run,
         };
-        let brings: [Brings; 3] = [
+        let of_a_project = |run| News::ProjectRunsLoaded {
+            project: "payments-api".into(),
+            runs: vec![run],
+        };
+        let brings: [Brings; 4] = [
             (&News::RunUpdated, &[]),
             (&grants, &[]),
+            (&of_a_project, &["no run"]),
             // Its screen hears that it started, and then that it is gone.
             (&starts, &["run at 4", "deleted"]),
         ];
@@ -271,6 +291,10 @@ mod tests {
                 format!("run at {}", run.revision)
             }
             News::RunGranted(granted) => format!("run at {}", granted.run.revision),
+            News::ProjectRunsLoaded { runs, .. } => {
+                let run = runs.first().map(|run| format!("run at {}", run.revision));
+                run.unwrap_or_else(|| "no run".to_owned())
+            }
             News::RunDeleted(_) => "deleted".to_owned(),
             other => panic!("{other:?}"),
         };
@@ -295,19 +319,53 @@ mod tests {
         }
     }
 
-    /// The app asks for the initiatives again when it hears that they changed.
+    /// A run that follows another starts in the window of that one. When somebody deleted it
+    /// before that window hears so, the app hears that it is gone right after.
+    #[test]
+    fn a_run_that_was_deleted_before_its_window_knew_it_started_is_gone() {
+        let (questions, (to_app, mut app)) = (Questions::default(), unbounded_channel());
+        let (deleted, starts) = (run(2), Box::new(Call::Start(Box::default())));
+        let asked = questions.asks();
+        questions.tells(&to_app, News::RunDeleted(deleted.id.clone()));
+        let started = News::RunAnswered {
+            run_id: run(1).id,
+            call: RunCall::Window(starts),
+            answer: Ok(serde_json::to_value(&deleted).unwrap()),
+        };
+        asked.answered(&to_app, started.clone());
+        let gone = News::RunDeleted(deleted.id);
+        for hears in [&gone, &started, &gone] {
+            let heard = app.try_recv().unwrap();
+            assert_eq!(format!("{heard:?}"), format!("{hears:?}"));
+        }
+    }
+
+    /// The app asks for the initiatives again when it hears that they changed, so neither a list
+    /// read before that nor what an action answered before it takes the place of the new list.
     #[test]
     fn initiatives_read_before_they_changed_are_not_shown() {
+        let paused = || {
+            News::InitiativeUpdated(InitiativeView {
+                id: "rollout".into(),
+                description: String::new(),
+                state: InitiativeState::Paused,
+                stages: Vec::new(),
+                updated_at_ms: 0,
+            })
+        };
+        let listed = || News::InitiativesLoaded(Vec::new());
         let (questions, (to_app, mut app)) = (Questions::default(), unbounded_channel());
-        let before = questions.asks();
+        let (read, paused_it) = (questions.asks(), questions.asks());
         questions.tells(&to_app, News::InitiativesChanged);
-        before.answered(&to_app, News::InitiativesLoaded(Vec::new()));
         assert!(matches!(app.try_recv(), Ok(News::InitiativesChanged)));
+        read.answered(&to_app, listed());
         assert!(app.try_recv().is_err());
-        questions
-            .asks()
-            .answered(&to_app, News::InitiativesLoaded(Vec::new()));
+        questions.asks().answered(&to_app, listed());
         assert!(matches!(app.try_recv(), Ok(News::InitiativesLoaded(_))));
+        paused_it.answered(&to_app, paused());
+        assert!(app.try_recv().is_err());
+        questions.asks().answered(&to_app, paused());
+        assert!(matches!(app.try_recv(), Ok(News::InitiativeUpdated(_))));
     }
 
     /// A wait for the side chat is given up when another takes its place.

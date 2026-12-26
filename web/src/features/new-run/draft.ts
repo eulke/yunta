@@ -7,7 +7,7 @@ import type {
   WorkflowSummaryView,
 } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
-import { isOlder } from "../../protocol/toldRuns";
+import { latest } from "../../protocol/toldRuns";
 import type { Action, Call, DaemonError, Focus, NewRun, Question, Reaction } from "./newRun";
 
 /**
@@ -148,9 +148,7 @@ export class Draft {
       return;
     }
     // The run's page paints whole at once. The daemon may have told of a later state meanwhile.
-    this.queries.setQueryData<RunView>(queryKeys.run(run.id), (held) =>
-      held && isOlder(run, held) ? held : run,
-    );
+    this.queries.setQueryData<RunView>(queryKeys.run(run.id), (held) => latest(run, held));
     void this.queries.invalidateQueries({ queryKey: ["runs"] });
     await Promise.allSettled([...this.openers].map((open) => open(run)));
     this.model.started();

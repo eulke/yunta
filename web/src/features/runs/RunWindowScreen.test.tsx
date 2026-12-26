@@ -8,7 +8,8 @@
 import { act, cleanup, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { RouteStop, ThreadEntry } from "../../protocol/generated";
+import type { RouteStop, SubscriptionEvent, ThreadEntry } from "../../protocol/generated";
+import { queryKeys } from "../../protocol/queries";
 import {
   type Asked,
   Layout,
@@ -746,6 +747,22 @@ describe("what goes on by itself", () => {
     if (!item) return;
     await user.click(item);
     expect(router.state.location.pathname).toBe("/editor/fragua");
+  });
+
+  it("gives the other screens no run back that was deleted while it was read", async () => {
+    const { daemon, queries } = await open("building");
+    const { id } = daemon.at.run;
+    const shared = () => queries.getQueryData(queryKeys.run(id));
+    expect(shared()).toBeTruthy();
+
+    daemon.holds = true;
+    await act(async () => {
+      daemon.push({ kind: "resync_required", topic: "runs" } as SubscriptionEvent);
+      daemon.push({ kind: "run_deleted", topic: "runs", run_id: id } as SubscriptionEvent);
+    });
+    await act(async () => daemon.answerReads());
+    await settle();
+    expect(shared()).toBeUndefined();
   });
 
   it("neither opens the side chat nor counts in it", async () => {

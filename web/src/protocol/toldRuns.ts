@@ -15,6 +15,11 @@ export function isOlder(run: RunView, other: RunView): boolean {
   return merged(other) && !merged(run);
 }
 
+/** The latest of a run as it was read just now and as it was `held`, if it was. */
+export function latest(run: RunView, held: RunView | undefined): RunView {
+  return held && isOlder(run, held) ? held : run;
+}
+
 /**
  * The daemon says by itself how a run stands, or, with `null`, that it is deleted, which is the
  * last it says of it. How a run stood can come after how it stands now.

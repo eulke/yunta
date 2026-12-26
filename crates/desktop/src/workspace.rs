@@ -1204,7 +1204,10 @@ pub struct DesktopStore {
     pub stale_decisions: BTreeSet<DecisionId>,
     pub decision_invalidation_seq: BTreeMap<DecisionId, u64>,
     pub run_mutation_seq: u64,
-    deleted_run_seqs: BTreeMap<RunId, u64>,
+    /// The runs the daemon deleted: nothing it still says of one brings it back.
+    deleted_runs: BTreeSet<RunId>,
+    /// When a run left, as `run_mutation_seq` counts: a list asked for before shows it no more.
+    departed_run_seqs: BTreeMap<RunId, u64>,
     created_run_seqs: BTreeMap<RunId, u64>,
     pub health_policy_off: Option<String>,
     pub workflow_editors: BTreeMap<String, WorkflowEditorState>,
@@ -1340,7 +1343,8 @@ impl DesktopStore {
             stale_decisions: BTreeSet::new(),
             decision_invalidation_seq: BTreeMap::new(),
             run_mutation_seq: 0,
-            deleted_run_seqs: BTreeMap::new(),
+            deleted_runs: BTreeSet::new(),
+            departed_run_seqs: BTreeMap::new(),
             created_run_seqs: BTreeMap::new(),
             health_policy_off: None,
             workflow_editors: BTreeMap::new(),
@@ -2149,14 +2153,13 @@ impl DesktopStore {
             .map(|r| (r.id.clone(), r.clone()))
             .collect();
 
-        // Filter out runs deleted after this refresh began and keep newer local revisions.
+        // Filter out runs that left after this refresh began and keep newer local revisions.
         let mut normalized_runs: Vec<RunView> = Vec::with_capacity(runs.len());
         let mut seen_incoming: BTreeSet<RunId> = BTreeSet::new();
         for incoming in runs {
-            if self
-                .deleted_run_seqs
-                .get(&incoming.id)
-                .is_some_and(|&del_seq| del_seq > base_mutation_seq)
+            let left = self.departed_run_seqs.get(&incoming.id);
+            if self.deleted_runs.contains(&incoming.id)
+                || left.is_some_and(|&seq| seq > base_mutation_seq)
             {
                 continue;
             }
@@ -2209,7 +2212,7 @@ impl DesktopStore {
                 }
             }
             for rid in departed {
-                closed_handles.extend(self.apply_run_deleted(&rid));
+                closed_handles.extend(self.forget_run(&rid));
             }
 
             // Sweep persisted orphan sessions that never appeared in the authoritative snapshot.
@@ -2356,7 +2359,7 @@ impl DesktopStore {
     pub fn apply_run_update(&mut self, run: RunView) {
         // Reject stale out-of-order updates before mutating any derived state.
         let is_stale = |held: &RunView| held.id == run.id && run.progress() < held.progress();
-        if self.runs.iter().any(is_stale) {
+        if self.deleted_runs.contains(&run.id) || self.runs.iter().any(is_stale) {
             return;
         }
 
@@ -2399,7 +2402,7 @@ impl DesktopStore {
             *existing = run.clone();
         } else {
             self.run_mutation_seq = self.run_mutation_seq.saturating_add(1);
-            self.deleted_run_seqs.remove(&run.id);
+            self.departed_run_seqs.remove(&run.id);
             self.created_run_seqs
                 .insert(run.id.clone(), self.run_mutation_seq);
             self.runs.insert(0, run.clone());
@@ -2435,6 +2438,21 @@ impl DesktopStore {
         }
     }
 
+    /// Takes the run a person waits for, or tells them that it was deleted since. Whether it is
+    /// there to show.
+    pub(crate) fn take_awaited_run(&mut self, run: RunView) -> bool {
+        let id = run.id.clone();
+        self.apply_run_update(run);
+        let is_there = self.runs.iter().any(|held| held.id == id);
+        if !is_there {
+            self.status_notice = Some(StatusNotice {
+                message: format!("Deleted run {}.", id.short_id()),
+                is_error: false,
+            });
+        }
+        is_there
+    }
+
     /// Applies a loaded full [`DecisionView`], which the Inbox shows before a person opens its run.
     pub fn apply_decision_loaded(&mut self, decision: DecisionView) {
         self.stale_decisions.remove(&decision.id);
@@ -2464,15 +2482,21 @@ impl DesktopStore {
         true
     }
 
-    /// Removes a permanently deleted run from all local caches, session tabs, and tear-offs,
-    /// returning any GPUI tear-off window handles that belonged to the deleted run so the caller
-    /// can close those native windows cleanly.
+    /// The daemon deleted a run: it leaves for good. Returns what [`Self::forget_run`] does.
     pub fn apply_run_deleted(&mut self, run_id: &RunId) -> Vec<AnyWindowHandle> {
+        self.deleted_runs.insert(run_id.clone());
+        self.forget_run(run_id)
+    }
+
+    /// Removes a run from all local caches, session tabs, and tear-offs, returning any GPUI
+    /// tear-off window handles that belonged to it so the caller can close those native windows
+    /// cleanly. Not a deletion: a run that is out of sight comes back when the daemon shows it.
+    fn forget_run(&mut self, run_id: &RunId) -> Vec<AnyWindowHandle> {
         let id_str = run_id.as_str().to_string();
         self.inbox.forget_run(run_id);
         self.run_mutation_seq = self.run_mutation_seq.saturating_add(1);
         self.created_run_seqs.remove(run_id);
-        self.deleted_run_seqs
+        self.departed_run_seqs
             .insert(run_id.clone(), self.run_mutation_seq);
         self.runs.retain(|r| &r.id != run_id);
         self.open_decisions.remove(run_id);
@@ -2672,7 +2696,8 @@ impl DesktopStore {
         self.stale_decisions.clear();
         self.decision_invalidation_seq.clear();
         self.run_mutation_seq = 0;
-        self.deleted_run_seqs.clear();
+        self.deleted_runs.clear();
+        self.departed_run_seqs.clear();
         self.created_run_seqs.clear();
         self.health_policy_off = None;
         self.metrics_summary = None;
@@ -3647,6 +3672,38 @@ mod tests {
         assert_eq!(says(&store).as_deref(), Some("merged"), "one run read");
         store.apply_runs_snapshot(vec![open.clone()]);
         assert_eq!(says(&store).as_deref(), Some("merged"), "a list read");
+    }
+
+    /// What was read before a run was deleted can arrive after the daemon says that it was.
+    #[test]
+    fn a_deleted_run_stays_deleted_and_one_out_of_sight_comes_back() {
+        let mut store = preview_store();
+        let run = store.runs.first().expect("run").clone();
+        let is_there = |store: &DesktopStore| {
+            let has_tab = store.session_tabs.iter().any(|tab| tab == run.id.as_str());
+            let is_listed = store.runs.iter().any(|held| held.id == run.id);
+            assert_eq!(has_tab, is_listed);
+            is_listed
+        };
+
+        store.apply_runs_snapshot(Vec::new());
+        assert!(!is_there(&store));
+        assert!(store.take_awaited_run(run.clone()));
+        assert!(
+            is_there(&store),
+            "a list that has it not says nothing of the next"
+        );
+
+        store.apply_run_deleted(&run.id);
+        store.apply_run_update(run.clone());
+        assert!(!is_there(&store), "one run read");
+        store.apply_runs_snapshot(vec![run.clone()]);
+        assert!(!is_there(&store), "a list read");
+
+        assert!(store.status_notice.is_none());
+        assert!(!store.take_awaited_run(run.clone()));
+        let told = store.status_notice.map(|notice| notice.message);
+        assert_eq!(told, Some(format!("Deleted run {}.", run.id.short_id())));
     }
 
     #[test]

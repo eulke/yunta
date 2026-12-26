@@ -12,7 +12,7 @@ import type {
   VoiceMessage,
 } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
-import { isOlder } from "../../protocol/toldRuns";
+import { latest } from "../../protocol/toldRuns";
 import type { Action, Call, Focus, Link, Opens, Reaction, RunWindow, Written } from "./runWindow";
 
 /** A place nobody recorded as opened is told to the daemon again this many times: 2, 4 and 8 s. */
@@ -437,11 +437,12 @@ export class LiveRun {
     this.react(this.model.runRead(replaceEqualDeep(this.model.run, run), Date.now()));
   }
 
-  /** The other screens read the run from the cache. */
+  /**
+   * The other screens read the run from the cache. One that left it, as a deleted run does, is
+   * not put back by an answer from before.
+   */
   private runMoved(run: RunView): void {
-    this.queries.setQueryData<RunView>(queryKeys.run(run.id), (held) =>
-      held && isOlder(run, held) ? held : run,
-    );
+    this.queries.setQueryData<RunView>(queryKeys.run(run.id), (held) => held && latest(run, held));
   }
 
   private start(params: RunStartParams): void {
@@ -450,7 +451,7 @@ export class LiveRun {
       params,
       (run) => {
         // The next run's window paints whole at once.
-        this.runMoved(run);
+        this.queries.setQueryData<RunView>(queryKeys.run(run.id), (held) => latest(run, held));
         void this.queries.invalidateQueries({ queryKey: ["runs"] });
         return this.model.started(run.id);
       },
