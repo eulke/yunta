@@ -108,11 +108,12 @@ The words of the agents stay with the run, so an earlier attempt still opens aft
 
 The row of a step says the model that works in it. That model can change in the middle of the work. The runner's `fallback` takes over when an account runs out of quota or a request is flagged, and with nobody left there a CLI can go on with another model by itself.
 
-The row then says both, `builder · Opus 5.6 → Opus 4.8`. Inside it, a line says where the other model came in and why, and a dashed line runs beside what that model does until yours is back. Each of its answers has its name.
+The row then says both, `builder · Opus 5.6 → Opus 4.8`. Inside it, a line says where the other model came in and why, and a dashed line runs beside what that model does until yours is back. Everything it writes ends with its name. When the step is over and its row says what came of it, a sign with two arrows stays beside the time. Point at it to read who worked.
 
-- Open that line to read what happened: `Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.`
-- After a flagged request, **Choose who takes over** opens the list of that runner in **Settings**. Whoever you put there takes the next one, before the CLI chooses. Go back in the browser to return to the run. The link does not show for a reviewer that must differ from the others, whom nobody takes over from, or when you cannot change the project's configuration.
-- An answer of the side chat says who wrote it, when it is not the model that answers there now.
+- Press that line to read what happened: `Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.`
+- After a flagged request, **Choose who takes over** opens the list of that runner in **Settings**. Whoever you put there takes the next one, before the CLI chooses. Go back in the browser to return to the run where you left it. The link does not show for a reviewer that must differ from the others, whom nobody takes over from, or when you cannot change the project's configuration.
+- **Record** says it for the whole run: who ran each step in **Steps**, each session in **Usage**, and every model that answered in **Receipt**.
+- An answer of the side chat says under it who wrote it, when that is not the model that answers there now.
 
 ### Write to an agent
 

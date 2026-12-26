@@ -1,4 +1,4 @@
-import { type RefObject, useCallback, useLayoutEffect, useRef, useSyncExternalStore } from "react";
+import { useCallback, useRef, useSyncExternalStore } from "react";
 
 /** Closer than this to its end, in pixels, a person is reading the last lines of the thread. */
 const AT_THE_END = 24;
@@ -53,7 +53,7 @@ class SteadyScroll {
     return !this.follows;
   }
 
-  /** Holds the content of `pane` until the function it returns is called. */
+  /** Holds the content of `pane`, whose first child has the entries, until what it returns is called. */
   attach(pane: HTMLElement): () => void {
     this.pane = pane;
     const scrolled = () => {
@@ -98,10 +98,29 @@ class SteadyScroll {
     if (!pane) return;
     this.endOf(pane);
     this.goTo(pane, this.topOf(entry, pane) - OVER_AN_ENTRY);
-    this.held = { element: entry, top: pane.getBoundingClientRect().top + OVER_AN_ENTRY };
+    const { top } = pane.getBoundingClientRect();
+    this.showing(pane, { element: entry, top: top + OVER_AN_ENTRY });
+  }
+
+  private showing(pane: HTMLElement, held: Held): void {
+    this.held = held;
     this.shows = true;
     this.last = this.lastEntry(pane);
     this.setFollows(pane, this.isAtTheEnd(pane));
+  }
+
+  /** What the person has in sight, for `putBack`. */
+  get inSight(): Held | null {
+    const { held } = this;
+    return held && { element: held.element, top: held.element.getBoundingClientRect().top };
+  }
+
+  /** Puts `element` at `top` of the screen, where a person left it, and holds it. */
+  putBack(element: Element, top: number): void {
+    const { pane } = this;
+    if (!pane) return;
+    this.stay(pane, pane.scrollTop + this.movedBy({ element, top }));
+    this.showing(pane, { element, top });
   }
 
   /** Goes to the last line and follows what comes after it. */
@@ -123,7 +142,7 @@ class SteadyScroll {
     const { pane } = this;
     const held = { element: row, top: row.getBoundingClientRect().top };
     this.held = held;
-    this.follows = false;
+    if (pane) this.setFollows(pane, false);
     this.shows = false;
     const { fresh } = this;
     change();
@@ -135,8 +154,10 @@ class SteadyScroll {
       const hidden = opened ? opened.bottom - bottom + OVER_AN_ENTRY : 0;
       const room = row.getBoundingClientRect().top - top;
       if (hidden > 0 && room > 0) pane.scrollTop += Math.min(hidden, room);
+      // What the row shows did not come: it was there to open.
       this.read = this.rows(pane) - fresh;
       this.taken(pane);
+      if (!this.follows) this.count(pane);
     });
   }
 
@@ -239,13 +260,11 @@ class SteadyScroll {
   }
 }
 
-/** The steady scroll of `pane`, whose only child holds the entries. */
-export function useSteadyScroll(pane: RefObject<HTMLElement | null>): SteadyScroll {
+/** A steady scroll for the pane it is attached to. */
+export function useSteadyScroll(): SteadyScroll {
   const held = useRef<SteadyScroll>(null);
   held.current ??= new SteadyScroll();
-  const scroll = held.current;
-  useLayoutEffect(() => (pane.current ? scroll.attach(pane.current) : undefined), [pane, scroll]);
-  return scroll;
+  return held.current;
 }
 
 export function useFresh(scroll: SteadyScroll): number {

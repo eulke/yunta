@@ -19,9 +19,14 @@ export interface RunScreen {
   askAbout(place: Quoted): void;
   /** Brings an entry of the thread to the reader, and marks it for a moment. */
   goTo(entry: string): void;
-  /** Opens or closes a row of the thread, under the hand of whoever did it. */
+  /** Opens or closes a row of the thread, or a relay, under the hand of whoever did it. */
   fold(id: string, row: Element, open: boolean): void;
+  /** The link of `relay` takes the person elsewhere: the way back comes to where they are. */
+  leavesBy(relay: string): void;
 }
+
+/** What the person opened or closed, by the id it has for `fold`. */
+export const OpenRows = createContext<ReadonlyMap<string, boolean>>(new Map());
 
 export const RunScreenContext = createContext<RunScreen | null>(null);
 

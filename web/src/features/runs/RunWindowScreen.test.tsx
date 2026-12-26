@@ -114,6 +114,18 @@ describe("the thread under the person who reads", () => {
     expect(underTheFold()).toBe(0);
   });
 
+  it("starts at its end again when they come back to the run", async () => {
+    const app = await open("building", { pane: ROW * 1.5 });
+    await scrollTo(0);
+    await app.user.click(screen.getByRole("link", { name: "Go elsewhere" }));
+    await settle();
+    await app.user.click(screen.getByRole("link", { name: "Open the run" }));
+    await settle();
+    expect(underTheFold()).toBe(0);
+    await arrive(app);
+    expect(underTheFold()).toBe(0);
+  });
+
   it("shows the first line of what arrives taller than the pane, and stays there", async () => {
     const app = await open("building");
     layout.heights.set(`entry-arrived:${app.daemon.at.run.revision + 1}`, ROW * 3);
@@ -242,6 +254,20 @@ describe("the thread under the person who reads", () => {
     await layout.changed();
     expect(row.getAttribute("aria-expanded")).toBe("true");
     expect(Layout.under("step:plan:1")).toBe(before);
+  });
+
+  it("counts as new what comes, and nothing of a row they open at the end", async () => {
+    const app = await open("building", { pane: ROW * 1.5 });
+    expect(underTheFold()).toBe(0);
+    const row = within(thread()).getByRole("button", { name: /^done plan|plan/ });
+    layout.heights.set("entry-step:plan:1", ROW * 5);
+    await app.user.click(row);
+    await passes(FRAME);
+    await layout.changed();
+    expect(underTheFold()).toBeGreaterThan(ROW);
+    expect(screen.queryByRole("button", { name: /new$/ })).toBeNull();
+    await arrive(app);
+    expect(button("1 new")).toBeTruthy();
   });
 
   it("stays while they answer: neither the confirmation nor an answer to it moves it", async () => {

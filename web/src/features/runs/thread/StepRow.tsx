@@ -1,13 +1,14 @@
-import { ChevronDown } from "lucide-react";
+import { ArrowRightLeft, ChevronDown } from "lucide-react";
 import { useRef } from "react";
 import type { ThreadEntry } from "../../../protocol/generated";
+import { spoken } from "../../models/relay";
 import { emptySays, type Step } from "../evidenceWords";
 import { useRunScreen } from "../runScreen";
 import { attemptSays, span } from "../runWindow";
 import { useClock, useWindow } from "../useLiveRun";
 import { FindingRow } from "./FindingRow";
 import { Mark } from "./Mark";
-import { SessionTalk } from "./SessionTalk";
+import { Talk } from "./SessionTalk";
 
 /** The work of one agent or command: a line, with everything it said and did inside. */
 export function StepRow({
@@ -35,10 +36,13 @@ export function StepRow({
         <Mark state={step.state} />
         <b>{step.label}</b>
         <span className="run-step-says">{says}</span>
-        <StepTime at={entry.at} step={step} />
+        <span className="run-step-when">
+          {step.model_changed && step.by && says !== step.by ? <ModelChanged by={step.by} /> : null}
+          <StepTime at={entry.at} step={step} />
+        </span>
         <ChevronDown aria-hidden className="run-chevron" />
       </button>
-      {shows ? <StepInside step={step} /> : null}
+      {shows ? <StepInside entry={entry.id} step={step} /> : null}
     </div>
   );
 }
@@ -48,9 +52,19 @@ export function opensByItself({ state }: Step): boolean {
   return state === "working" || state === "failed";
 }
 
+/** Another model worked in a step whose row has no words left to say so. */
+function ModelChanged({ by }: { by: string }) {
+  const words = spoken(by);
+  return (
+    <span role="img" className="run-model-changed" aria-label={words} title={words}>
+      <ArrowRightLeft aria-hidden />
+    </span>
+  );
+}
+
 function StepTime({ at, step }: { at: number; step: Step }) {
   const began = new Date(at).toLocaleString();
-  if (step.ended_at == null && step.state !== "working") return <span />;
+  if (step.ended_at == null && step.state !== "working") return null;
   return (
     <span className="run-time" title={`Started ${began}`}>
       {step.ended_at == null ? <Elapsed since={at} /> : span(step.ended_at - at)}
@@ -62,17 +76,11 @@ export function Elapsed({ since }: { since: number }) {
   return span(Math.max(0, useClock(useRunScreen().live) - since));
 }
 
-function StepInside({ step }: { step: Step }) {
+function StepInside({ entry, step }: { entry: string; step: Step }) {
   return (
     <div className="run-inside">
       <EarlierAttempts step={step} />
-      {step.sessions.map((session, at) => (
-        <SessionTalk
-          key={session}
-          session={session}
-          working={step.state === "working" && at === step.sessions.length - 1}
-        />
-      ))}
+      <Talk of={entry} sessions={step.sessions} working={step.state === "working"} />
       {step.output ? <pre className="run-output">{step.output}</pre> : null}
       {step.findings.length > 0 ? (
         <div className="run-findings">

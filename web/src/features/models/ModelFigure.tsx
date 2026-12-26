@@ -36,6 +36,21 @@ export function ModelFigure({ of: { parts } }: { of: Figure }) {
   );
 }
 
+/** The same with why the last of them came in, where nothing else beside it tells that. */
+export function ExplainedFigure({ of: figure }: { of: Figure }) {
+  return (
+    <span className="explained-figure">
+      <ModelFigure of={figure} />
+      {figure.label === null ? null : (
+        <>
+          {" "}
+          <span>{figure.label}</span>
+        </>
+      )}
+    </span>
+  );
+}
+
 function JointSign({ of }: { of: Joint }) {
   const Sign = of === "then" ? ArrowRight : Plus;
   return (

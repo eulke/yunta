@@ -48,11 +48,8 @@ const CODEX_MODELS: DoubleModel[] = [
   { id: "gpt-6.2-sol", name: "GPT-6.2-Sol", efforts: LEVELS, default_effort: "medium" },
 ];
 
-/**
- * What a session of a model does: hands in `summary`, ends because the quota is spent, or hands in
- * and goes on with Haiku 5.5, as Claude Code does after a request flagged as unsafe.
- */
-type Session = "hands in" | "out of quota" | "flagged";
+/** What a session does: hands in `summary`, or ends because the quota is spent. */
+type Session = "hands in" | "out of quota";
 
 const HANDS_IN = {
   action: "call_bridge_tool",
@@ -63,13 +60,15 @@ const HANDS_IN = {
 const TURNS: Record<Session, unknown[]> = {
   "hands in": [HANDS_IN],
   "out of quota": [{ action: "fail_turn", message: "You've hit your limit" }],
-  flagged: [
-    { action: "voice", text: "I read the request." },
-    HANDS_IN,
-    { action: "swap_model", to: "claude-haiku-5-5", trigger: "refusal" },
-    { action: "voice", text: "The summary is in." },
-  ],
 };
+
+/** One that hands in and goes on with the model `to`, as Claude Code does after a flagged request. */
+const goesOnWith = (to: string): unknown[] => [
+  { action: "voice", text: "I read the request." },
+  HANDS_IN,
+  { action: "swap_model", to, trigger: "refusal" },
+  { action: "voice", text: "The summary is in." },
+];
 
 const DOUBLES = ["fake-claude", "fake-codex"].map((name) => path.join(BIN_DIR, name));
 
@@ -79,8 +78,10 @@ export const HAS_DOUBLES = DOUBLES.every((double) => fs.existsSync(double));
 export interface Clis {
   /** An ID of Claude Code whose every session ends without quota. Any other one hands in its output. */
   spent?: string;
-  /** An ID of Claude Code whose every session goes on with Haiku 5.5. */
+  /** An ID of Claude Code whose every session goes on with `standIn`. */
   flagged?: string;
+  /** The ID of the model that goes on. Haiku 5.5 when none is said. */
+  standIn?: string;
   /** Leaves Claude Code out, as on a machine that does not have it. */
   codexAlone?: boolean;
   /**
@@ -114,10 +115,10 @@ export function plantClis(homeDir: string, clis: Clis = {}): string {
   return dir;
 }
 
-function plantClaude(dir: string, { spent, flagged }: Clis): void {
-  const sessionOf = (id: string | undefined): Session => {
+function plantClaude(dir: string, { spent, flagged, standIn = "claude-haiku-5-5" }: Clis): void {
+  const sessionOf = (id: string | undefined): Session | unknown[] => {
     if (id && id === spent) return "out of quota";
-    return id && id === flagged ? "flagged" : "hands in";
+    return id && id === flagged ? goesOnWith(standIn) : "hands in";
   };
   for (const model of [null, ...CLAUDE_MODELS]) {
     writeScript(path.join(dir, model ? `claude.${model.id}.json` : "claude.json"), {

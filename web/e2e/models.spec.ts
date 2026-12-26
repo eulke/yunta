@@ -4,7 +4,7 @@
 import { expect, type Locator, type Page } from "@playwright/test";
 import { newRunOf } from "./newRun";
 import { agent, testOver } from "./ownDaemon";
-import { runWindow } from "./runWindow";
+import { accessible, overflowOf, runWindow } from "./runWindow";
 
 const CONFIG = `# The runners of the team
 project: { base: main }
@@ -118,6 +118,15 @@ test("runs a model of another provider when the CLI of the runner is not here, f
   await expect(stops).toBeVisible();
 });
 
+/** Opens the row of `step` in the thread, once the run is over and closed it. */
+async function opened(page: Page, step: string) {
+  const row = page.locator(`[id^="entry-step:${step}:"]`);
+  const head = row.getByRole("button", { name: new RegExp(`\\b${step}\\b`) });
+  await expect(head).toHaveAttribute("aria-expanded", "false");
+  await head.click();
+  return { row, head };
+}
+
 test("keeps the model a person picked when its CLI goes on with another, and says who wrote what", async ({
   page,
   yunta,
@@ -125,11 +134,12 @@ test("keeps the model a person picked when its CLI goes on with another, and say
   await yunta.start({ flagged: "claude-opus-5-6" });
   await newRunOf(page, "tidy");
   await start(page);
-  await finishedOn(page, { tidy: "Opus 5.6 then Haiku 5.5" });
+  await finishedOn(page, { tidy: "Opus 5.6 then Haiku 5.5 flagged request" });
+  const { evidence, reads, uncover, text } = runWindow(page);
 
   // A cell that gives its room away to the other columns breaks a name by its letters.
-  await page.getByText("Token usage by session").click();
-  const cell = page.getByRole("cell", { name: "Opus 5.6 then Haiku 5.5", exact: true });
+  await reads("Usage");
+  const cell = evidence.getByRole("cell", { name: "Opus 5.6 then Haiku 5.5", exact: true });
   const lines = await cell.getByText("Haiku 5.5").evaluate((it) => {
     const words = document.createRange();
     words.selectNodeContents(it.lastChild ?? it);
@@ -137,18 +147,49 @@ test("keeps the model a person picked when its CLI goes on with another, and say
   });
   expect(lines).toBe(1);
 
-  await page.getByRole("tab", { name: "Live" }).click();
-  const answers = page.getByRole("tabpanel", { name: "Live" });
-  await expect(answers).toContainText("tidy · Opus 5.6I read the request.");
-  await expect(answers).toContainText("tidy · Haiku 5.5The summary is in.");
-  const relay = answers.getByRole("button", {
-    name: "Opus 5.6 then Haiku 5.5, flagged request",
-  });
+  await uncover();
+  const { row } = await opened(page, "tidy");
+  const said = row.locator(".run-prose");
+  // The double also says what its tool answered.
+  const own = /^I read the request\.(\{.*\})?$/;
+  await expect(said).toHaveText([own, /^The summary is in\.\s*Haiku 5\.5$/]);
+  const relay = row.getByRole("button", { name: "Opus 5.6 then Haiku 5.5, flagged request" });
   await expect(relay).toHaveAttribute("aria-expanded", "false");
   await relay.click();
-  await expect(answers).toContainText(
+  await expect(row).toContainText(
     "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Haiku 5.5. Choose who takes over",
   );
+  await accessible(page);
+
+  // Who wrote it is no part of what it wrote.
+  await said.last().evaluate((it) => getSelection()?.selectAllChildren(it));
+  await page.keyboard.press("ControlOrMeta+c");
+  await text.focus();
+  await page.keyboard.press("ControlOrMeta+v");
+  await expect(text).toHaveValue(/^The summary is in\.\s*$/);
+});
+
+test("breaks a long name of a model, and no row gets wider for it", async ({ page, yunta }) => {
+  const standIn = "corp/anthropic_claude_haiku_5_5_eu_west_regional_long_context";
+  await yunta.start({ flagged: "claude-opus-5-6", standIn });
+  await newRunOf(page, "tidy");
+  await start(page);
+  const name = standIn.replace("corp", "Corp");
+  await finishedOn(page, { tidy: name });
+  const { row } = await opened(page, "tidy");
+  await row.getByRole("button", { name: /flagged request$/ }).click();
+  // In the row, the relay, its sentence and after what it wrote.
+  await expect(row.getByText(name)).toHaveCount(4);
+  for (const width of [page.viewportSize()?.width ?? 0, 375, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    expect(await overflowOf(page)).toBeLessThanOrEqual(0);
+    const sticksOut = await row.evaluate((it) => {
+      const { right } = it.getBoundingClientRect();
+      const words = [...it.querySelectorAll(".run-said, .run-said *")];
+      return words.filter((one) => one.getBoundingClientRect().right > right + 1).length;
+    });
+    expect(sticksOut).toBe(0);
+  }
 });
 
 // The dashed line of a relay stands where the marks do, so what is read keeps clear of it.
@@ -160,20 +201,17 @@ test("leads from a change of model to who takes over the next time, and back to 
   await newRunOf(page, "tidy");
   await start(page);
   await finishedOn(page, { tidy: "Opus 5.6 then Haiku 5.5" });
-  await page.getByRole("tab", { name: "Live" }).click();
-  const relay = page.getByRole("button", { name: /^Opus 5.6 then Haiku 5.5/ });
+  const { row } = await opened(page, "tidy");
+  const relay = row.getByRole("button", { name: /^Opus 5.6 then Haiku 5.5/ });
   await relay.click();
   const { left } = await relay.evaluate((it) => it.getBoundingClientRect());
   for (const words of ["I read the request.", "The summary is in.", /^Opus 5.6 does not take/]) {
-    const box = await page
-      .getByRole("log")
-      .getByText(words)
-      .evaluate((it) => {
-        const text = document.createRange();
-        text.selectNodeContents(it);
-        return text.getBoundingClientRect().left;
-      });
-    expect(box - left).toBeCloseTo(32, 0);
+    const box = await row.getByText(words).evaluate((it) => {
+      const text = document.createRange();
+      text.selectNodeContents(it);
+      return text.getBoundingClientRect().left;
+    });
+    expect(box - left).toBeCloseTo(26, 0);
   }
 
   const choose = page.getByRole("link", { name: "Choose who takes over" });

@@ -23,10 +23,9 @@ import type {
   ThreadTask,
 } from "../../protocol/generated";
 import { caseTitle } from "../inbox/inbox";
-import { type InUse, sessionInUse } from "../models/ModelInUse";
+import { alone, figureOf, plainFigure, stepAgents } from "../models/relay";
 import * as evidence from "./evidenceWords";
 import * as record from "./recordWords";
-import { agentsOf } from "./runView";
 
 interface State {
   readonly state: string;
@@ -86,9 +85,6 @@ function recorded<T>(name: string): T {
 const states = recorded<readonly State[]>("run_thread.json");
 const words = recorded<Words>("run_words.json");
 
-const modelSays = ({ words: model, tookOver }: InUse) =>
-  tookOver ? `${model}, because ${tookOver.from} ${tookOver.because}` : model;
-
 const bodies = (entries: readonly ThreadEntry[]) => entries.map(({ body }) => body);
 
 function plansSay(entries: readonly ThreadEntry[]) {
@@ -141,7 +137,7 @@ function usageSays(run: RunView) {
       session: session.id,
       about,
       marks,
-      model: modelSays(sessionInUse(session)),
+      figure: plainFigure(figureOf(alone(session))),
       counts: record.COUNT_NAMES.map((name, at) => ({ name, value: counts[at] })),
       prompt,
     })),
@@ -152,7 +148,10 @@ function stepsSay(run: RunView, entries: readonly ThreadEntry[]) {
   return record.stepsInOrder(run).map((step) => ({
     step: step.path,
     says: record.stepSays(run, step),
-    agents: agentsOf(run, step).map(({ role, model }) => ({ role, model: modelSays(model) })),
+    agents: stepAgents(run.sessions, step).map(({ role, figure }) => ({
+      role,
+      figure: plainFigure(figure),
+    })),
     decisions: run.decisions
       .filter(({ node }) => node === step.path)
       .map((one) => ({ decision: one.id, says: record.decisionCame(one, entries) })),
