@@ -23,6 +23,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ErrorCode, Part, ProtocolError } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
 import { openPicker, runInPicker } from "../models/pickerOnScreen";
+import type { Along } from "../models/relay";
 import { liveRunsOf } from "./liveRuns";
 import {
   ANSWER,
@@ -177,6 +178,17 @@ function shownQuestion(question: HTMLElement): ShownQuestion {
   };
 }
 
+/** What an agent is at while it works. */
+const LIVE_LINE = ".run-said > .run-tool-line";
+
+/** An answer without the name of who wrote it, and that name. */
+function signedBy(prose: HTMLElement): { said: string; by: string } {
+  const copy = prose.cloneNode(true) as HTMLElement;
+  const name = copy.querySelector(".run-by");
+  name?.remove();
+  return { said: text(copy), by: words(name) };
+}
+
 const CALL_WORDS = ["running", "failed", "no final status"];
 
 function shownCall(call: HTMLElement): ShownCall {
@@ -208,6 +220,7 @@ function shownExchange(exchange: HTMLElement): ShownChatRow {
   const said = {
     about: words(exchange.querySelector(".run-asks > small")),
     reading: words(exchange.querySelector(".run-reading")),
+    by: words(exchange.querySelector(".run-answered-by")),
     draft: words(draftOf(exchange)),
     used: words(exchange.querySelector(".run-used")),
     problem: words(exchange.querySelector(".run-line")),
@@ -355,12 +368,25 @@ class Driver {
     );
   }
 
-  /** The row of the step `session` works for. */
-  private row(session: string): HTMLElement {
-    const entry = this.daemon.at.thread.entries.find(
-      ({ body }) => body.kind === "step" && body.sessions.includes(session),
+  /** The entry of the step `session` works for, with the sessions its row shows in order. */
+  private stepOf(session: string): { entry: string; sessions: readonly string[] } {
+    const steps = this.daemon.at.thread.entries.flatMap(({ id, body }) =>
+      body.kind === "step" && body.sessions.includes(session)
+        ? [{ entry: id, sessions: body.sessions }]
+        : [],
     );
-    return one(".run-step", found(document.getElementById(`entry-${entry?.id}`), session));
+    return found(steps[0], session);
+  }
+
+  private row(session: string): HTMLElement {
+    const { entry } = this.stepOf(session);
+    return one(".run-step", found(document.getElementById(`entry-${entry}`), session));
+  }
+
+  /** What the row shows of `session` alone. */
+  private talk(session: string): HTMLElement {
+    const at = this.stepOf(session).sessions.indexOf(session);
+    return found(all(".run-talk", this.row(session))[at], session);
   }
 
   private isOpen(row: HTMLElement): boolean {
@@ -954,14 +980,14 @@ class Driver {
       case "entry_says":
         return this.entrySays(step);
       case "session_says": {
-        const row = this.row(step.session);
-        expect(await this.said(row, step.said)).toEqual(step.said);
-        const offers = all("button", row).some((it) => words(it) === "Show what it said before");
+        const talk = this.talk(step.session);
+        expect(await this.said(talk, step.said)).toEqual(step.said);
+        const offers = all("button", talk).some((it) => words(it) === "Show what it said before");
         expect(offers).toBe(step.further_back ?? false);
         return;
       }
       case "live_line_says": {
-        const line = one(".run-inside > .run-tool-line", this.row(step.session));
+        const line = one(LIVE_LINE, this.talk(step.session));
         expect({ does: words(one("span", line)), beat: words(one(".run-beat", line)) }).toEqual({
           does: step.does || "Working",
           beat: step.beat,
@@ -1091,18 +1117,26 @@ class Driver {
 
   /**
    * What a session said, as `expected` tells it. A group of calls that rests folded opens to be
-   * read and closes again, and one of an agent at work leaves to its live line what it runs.
+   * read and closes again, and one of an agent at work leaves to its live line what it runs. A
+   * relay opens to be read too.
    */
-  private async said(row: HTMLElement, expected: readonly ShownSaid[]): Promise<ShownSaid[]> {
+  private async said(talk: HTMLElement, expected: readonly ShownSaid[]): Promise<ShownSaid[]> {
     const said: ShownSaid[] = [];
-    const pieces = all(".run-inside > [data-row]", row);
+    const pieces = all(".run-said > [data-row]", talk);
     for (const [at, piece] of pieces.entries()) {
+      const along = piece.parentElement?.dataset.along as Along | undefined;
+      const beside = along ? { along } : {};
+      if (piece.matches(".run-relay")) {
+        said.push(await this.relay(piece, found(along, "how far the line of a relay goes")));
+        continue;
+      }
       if (piece.matches(".run-prose")) {
-        said.push({ kind: "prose", text: text(piece) });
+        const { said: text_, by } = signedBy(piece);
+        said.push({ kind: "prose", text: text_, ...(by ? { by } : {}), ...beside });
         continue;
       }
       if (piece.matches(".run-output")) {
-        said.push({ kind: "output", text: text(piece) });
+        said.push({ kind: "output", text: text(piece), ...beside });
         continue;
       }
       const summary = piece.querySelector<HTMLElement>(":scope > button");
@@ -1113,7 +1147,7 @@ class Driver {
       if (summary && folded) await this.click(summary);
       const calls = all(".run-call", piece).map(shownCall);
       if (summary && folded) await this.click(summary);
-      const live = words(row.querySelector(".run-inside > .run-tool-line"));
+      const live = words(talk.querySelector(LIVE_LINE));
       const isLive = running.filter(
         ({ about }) => live.includes(about) && !calls.some((call) => call.about === about),
       );
@@ -1125,9 +1159,33 @@ class Driver {
           told?.kind === "tools"
             ? told.calls.flatMap((it) => (isLive.includes(it) ? [it] : calls.splice(0, 1)))
             : calls,
+        ...beside,
       });
     }
     return said;
+  }
+
+  /** A relay, which rests closed: it opens to say why, and closes again. */
+  private async relay(relay: HTMLElement, along: Along): Promise<ShownSaid> {
+    const button = one("button", relay);
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    const spoken = words(one(".model-figure", button));
+    const label = words(one(".run-relay-label", button));
+    expect(button.getAttribute("aria-label")).toBe(`${spoken}, ${label}`);
+    await this.click(button);
+    const why = one("p:not([hidden])", relay);
+    const link = why.querySelector("a");
+    const said = words(why);
+    await this.click(button);
+    const list = link && new URL(link.href).searchParams.get("takes_over_from");
+    return {
+      kind: "relay",
+      models: spoken.replaceAll(" then ", " → ").replaceAll(" and ", " + "),
+      label,
+      sentence: said.slice(0, said.length - words(link).length).trim(),
+      ...(list ? { choose: list } : {}),
+      along,
+    };
   }
 
   private chatBoxShows(step: StepOf<"chat_box_shows">) {

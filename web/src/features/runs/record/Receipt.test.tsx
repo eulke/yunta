@@ -63,6 +63,26 @@ it("says that it verifies until the daemon answers, and then what it found", asy
   expect(verdict()).toBe("Verified receipt");
 });
 
+it("says each figure of who answered once, with why another model came in", async () => {
+  const session = { node: "build", provider: "claude", cli: "claude", model: "claude-opus-5-6" };
+  const opus = { ...session, model_name: "Opus 5.6" };
+  const flagged = { model_name: "Opus 4.8", from: "Opus 5.6", because: "flagged" };
+  await does("run.receipt", (asked) =>
+    asked.answer({
+      ...RECEIPT,
+      sessions: [
+        { ...opus, id: "a", task: "cap", stand_in: flagged },
+        { ...opus, id: "b", task: "docs", stand_in: flagged },
+        { ...opus, id: "c", task: "overflow" },
+      ],
+    }),
+  );
+  const models = screen.getByRole("heading", { name: "Models" }).nextElementSibling;
+  const said = [...(models?.children ?? [])].map(({ textContent }) => textContent);
+  expect(said).toEqual(["Opus 5.6 then Opus 4.8 flagged request", "Opus 5.6"]);
+  expect(models?.querySelectorAll(".provider-mark")).toHaveLength(2);
+});
+
 it("does not call it unverified while nobody could ask", async () => {
   await act(async () => window.dispatchEvent(new Event("offline")));
   await does("run.receipt", (asked) => asked.answer(RECEIPT));
