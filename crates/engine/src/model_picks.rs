@@ -829,15 +829,16 @@ pub(crate) fn runner_warnings<'c>(
     let mut warnings = Vec::new();
     let mut seen = Vec::new();
     for candidate in line {
-        // A model takes the level of its runner only when it has it, so only a level of its own
-        // can be one it lacks.
-        let (whose, asked) = match &candidate.origin {
-            Origin::Pick => continue,
-            Origin::Runner => (candidate.runner.to_string(), None),
-            Origin::Fallback(model) => (format!("`{model}`"), Some(model.effort.as_deref())),
-        };
         let Some(runner) = candidate.definition(&config.run) else {
             continue;
+        };
+        // A model takes the level of its runner only when it has it, so only a level the list
+        // names can be one it lacks.
+        let (whose, asked) = match &candidate.origin {
+            Origin::Fallback(model) => (format!("`{model}`"), model.level()),
+            Origin::Pick | Origin::Runner => {
+                (candidate.runner.to_string(), runner.effort.as_deref())
+            }
         };
         let Some(provider) = providers.get(&runner.provider) else {
             continue;
@@ -853,7 +854,7 @@ pub(crate) fn runner_warnings<'c>(
             }
             continue;
         };
-        let Some(asked) = asked.unwrap_or(runner.effort.as_deref()) else {
+        let Some(asked) = asked else {
             continue;
         };
         let runs = model.effort_for(Some(asked));
@@ -1647,7 +1648,11 @@ runners:
     model: opus
     effort: max
     fallback:
-      [claude/claude-haiku-4-5, claude/haiku:max, claude/claude-opus-7-0, claude/opus:hihg]
+      - claude/claude-haiku-4-5
+      - claude/haiku:max
+      - claude/opus:default
+      - claude/claude-opus-7-0
+      - claude/opus:hihg
 "#;
         assert_eq!(
             warnings(models, "small"),
@@ -1656,7 +1661,7 @@ runners:
                 "Claude Code does not list `claude-opus-7-0`. Yunta passes it as you wrote it.",
                 "Claude Code does not list `opus:hihg`. Yunta passes it as you wrote it.",
             ],
-            "the level a model takes from its runner is no mistake of the list"
+            "a level it takes from its runner and its own are no mistake of the list"
         );
     }
 

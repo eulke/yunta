@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 use yunta_domain::config::ConfigScope;
 use yunta_domain::id::Digest;
-use yunta_domain::model::{Fallback, Model, ModelRule, OWN_EFFORT};
+use yunta_domain::model::{Fallback, Model, ModelRule};
 use yunta_domain::settings::{form, ConfigForm, ConfigProviderChoice, ConfigRunnerChoice};
 use yunta_protocol::methods::{
     ConfigEditParams, ConfigSaveParams, Method, ModelRefresh, ProviderModelsParams,
@@ -402,9 +402,8 @@ pub fn review_settings(
                     let Fallback::Model(model) = entry else {
                         continue;
                     };
-                    let asked = model.effort.as_deref().filter(|level| *level != OWN_EFFORT);
                     if let (Some(provider), Some(effort), false) =
-                        (provider, asked, had.contains(&read))
+                        (provider, model.level(), had.contains(&read))
                     {
                         let runs = today(model.provider.as_str(), Some(&model.model), lists);
                         let whose = format!("a fallback of runner {name}");

@@ -282,6 +282,13 @@ export interface FallbackModels {
   readonly noMatch: string | null;
 }
 
+/** The list of the runner `name`, which `entry` defines, up to one of its entries. */
+interface ListSoFar {
+  readonly name: string;
+  readonly entry: Entry;
+  readonly before: ReadonlyArray<Fallback>;
+}
+
 /** One runner as a layer writes it. What is not text there reads as absent. */
 interface Entry {
   readonly provider: string | null;
@@ -995,20 +1002,20 @@ export class RunnerSettings {
   /** The fallbacks of `entry`, the one of `name`. */
   private fallbacksOf(name: string, entry: Entry): ReadonlyArray<FallbackRow> {
     return entry.fallback.map((next, at) => {
-      const before = entry.fallback.slice(0, at);
-      return next.kind === "runner"
-        ? this.runnerRow(name, next.name, before)
-        : this.modelRow(name, entry, next, before);
+      const list: ListSoFar = { name, entry, before: entry.fallback.slice(0, at) };
+      return next.kind === "runner" ? this.runnerRow(list, next.name) : this.modelRow(list, next);
     });
   }
 
   /**
-   * The runner `next` in the list of `name`, after the ones `before` it. A provider can be one by
-   * its ID, and runs its default.
+   * The runner `next`. A provider can be one by its ID, and runs its default: no version is fixed
+   * for it, so nothing says that it starts with the same as another.
    */
-  private runnerRow(name: string, next: string, before: ReadonlyArray<Fallback>): FallbackRow {
-    const found =
-      this.named(next) ?? (this.isProvider(next) ? { ...NO_ENTRY, provider: next } : null);
+  private runnerRow(list: ListSoFar, next: string): FallbackRow {
+    const { name, before } = list;
+    const defined = this.named(next);
+    const found = defined ?? (this.isProvider(next) ? { ...NO_ENTRY, provider: next } : null);
+    const rule = defined && this.ruleOf(defined);
     let problem: string | null = null;
     if (next === name) {
       problem = `${name} can't take over from itself.`;
@@ -1016,32 +1023,49 @@ export class RunnerSettings {
       problem = `There is no runner called ${next}.`;
     } else if (hasRunner(before, next)) {
       problem = `${next} is in the list twice.`;
+    } else if (rule) {
+      problem = this.startsAgain(list, rule, found.effort);
     }
     return { kind: "runner", name: next, model: found && this.wordsOf(found), problem };
   }
 
-  /** The model `next` in the list of `entry`, the one of `name`, after the ones `before` it. */
-  private modelRow(
-    name: string,
-    entry: Entry,
-    next: FallbackModel,
-    before: ReadonlyArray<Fallback>,
-  ): FallbackRow {
-    const { rule, effort } = this.inPlaceOf(entry, next);
+  private modelRow(list: ListSoFar, next: FallbackModel): FallbackRow {
+    const { rule, effort } = this.inPlaceOf(list.entry, next);
     const label = ruleLabel(rule.rule, this.nameOf(rule.provider));
-    const startsWith = this.choice(rule, effort);
-    const isIt = (other: ModelChoice | null) => sameValue(other, startsWith);
-    let problem: string | null = null;
+    let problem: string | null;
     if (!this.isProvider(rule.provider)) {
       problem = `There is no provider called ${rule.provider}.`;
     } else if (this.forbids(rule) !== null) {
       problem = `Your organization doesn't allow ${label}.`;
-    } else if (isIt(this.choiceOf(entry))) {
-      problem = `${name} already runs ${label}.`;
-    } else if (modelsIn(before).some((other) => isIt(this.choiceInPlaceOf(entry, other)))) {
-      problem = `${label} is in the list twice.`;
+    } else {
+      problem = this.startsAgain(list, rule, effort);
     }
     return { kind: "model", name: label, model: this.words(rule, effort), problem };
+  }
+
+  /**
+   * Why what runs `rule` at `effort` takes over from nobody after a list: its runner or one before
+   * it starts with the same, and what refused that one refuses this one too.
+   */
+  private startsAgain(
+    { name, entry, before }: ListSoFar,
+    rule: ProviderRule,
+    effort: string | null,
+  ): string | null {
+    const label = ruleLabel(rule.rule, this.nameOf(rule.provider));
+    const startsWith = this.choice(rule, effort);
+    const isIt = (other: ModelChoice | null) => sameValue(other, startsWith);
+    if (isIt(this.choiceOf(entry))) {
+      return `${name} already runs ${label}.`;
+    }
+    const starts = (each: Fallback) => {
+      if (each.kind === "model") {
+        return this.choiceInPlaceOf(entry, each);
+      }
+      const runner = this.named(each.name);
+      return runner && this.choiceOf(runner);
+    };
+    return before.some((each) => isIt(starts(each))) ? `${label} is in the list twice.` : null;
   }
 
   /**

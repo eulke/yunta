@@ -39,7 +39,7 @@ use crate::ingestion::{
 use crate::merge_queue::{
     MergeQueueConfig, MergeQueueMode, StaleApprovalPolicy, DEFAULT_MERGE_QUEUE_MAX_REPAIRS,
 };
-use crate::model::{Candidate, Fallback, FallbackModel, NotAFallback, OWN_EFFORT};
+use crate::model::{Candidate, Fallback, FallbackModel, NotAFallback};
 use crate::yaml::{parse_yaml, reject_unknown_keys, SourceSpan, YamlError, YamlNode, YamlValue};
 
 /// Default cost-weighted token ceiling per run.
@@ -525,9 +525,8 @@ pub fn validate_fallback_effort(
     model: &FallbackModel,
     configured: Option<&ProviderConfig>,
 ) -> Result<(), (String, String)> {
-    let asked = model.effort.as_deref().filter(|level| *level != OWN_EFFORT);
-    let valid =
-        asked.map(|level| validate_runner_effort(model.provider.as_str(), configured, level));
+    let provider = model.provider.as_str();
+    let valid = (model.level()).map(|level| validate_runner_effort(provider, configured, level));
     valid.transpose().map(drop)
 }
 

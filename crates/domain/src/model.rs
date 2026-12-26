@@ -512,6 +512,12 @@ impl From<FallbackModel> for String {
 }
 
 impl FallbackModel {
+    /// The level it names. `None` when it runs at the model's own or at the one of its holder.
+    #[must_use]
+    pub fn level(&self) -> Option<&str> {
+        self.effort.as_deref().filter(|level| *level != OWN_EFFORT)
+    }
+
     /// The runner this model is while it takes over from `holder`, whose list has it: at its own
     /// level or else at the holder's, and with no list.
     #[must_use]
@@ -519,9 +525,9 @@ impl FallbackModel {
         RunnerConfig {
             provider: self.provider.clone(),
             model: Some(self.model.clone()).filter(|text| !says_default(text)),
-            effort: match self.effort.as_deref() {
+            effort: match self.effort {
                 None => holder.effort.clone(),
-                Some(level) => Some(level.to_owned()).filter(|level| level != OWN_EFFORT),
+                Some(_) => self.level().map(str::to_owned),
             },
             fallback: Vec::new(),
         }
@@ -561,6 +567,20 @@ enum Next<'a> {
         definition: &'a RunnerConfig,
         model: &'a FallbackModel,
     },
+}
+
+impl<'a> Next<'a> {
+    /// What the list of `definition` has, in order, where `holder` is the name it goes by.
+    fn of(holder: &'a RunnerName, definition: &'a RunnerConfig) -> impl Iterator<Item = Self> + 'a {
+        definition.fallback.iter().map(move |each| match each {
+            Fallback::Runner(runner) => Self::Runner(runner),
+            Fallback::Model(model) => Self::Model {
+                holder,
+                definition,
+                model,
+            },
+        })
+    }
 }
 
 /// Whether `text` is what a pick can say after its model.
@@ -767,9 +787,9 @@ impl RunModels {
     }
 
     /// What a session in `seat` of `step` that loads `loads` can launch with, in order: the model
-    /// a person picked or the one its runner stands for, then what the runner's list has.
-    /// `run` is the configuration the run froze. A runner it does not define is the provider of
-    /// that name, whose default runs.
+    /// a person picked or the one its runner stands for, then what the runner's list has. No two
+    /// launch the same. `run` is the configuration the run froze. A runner it does not define is
+    /// the provider of that name, whose default runs.
     #[must_use]
     pub fn candidates(
         &self,
@@ -811,9 +831,9 @@ impl RunModels {
         self.chain(run, loads, std::iter::once(runner), |_| None)
     }
 
-    /// The line of a session that starts from the runners of `first`: each runner is tried once,
-    /// its whole list before the lists of the runners in it. A model that would launch what an
-    /// earlier candidate does is left out, because what refused that one refuses it too.
+    /// The line of a session that starts from the runners of `first`: the whole list of a runner
+    /// goes before the lists of the runners in it. No two of a line launch the same, because what
+    /// refused the first one refuses the second too.
     fn chain<'a>(
         &'a self,
         run: &'a RunConfig,
@@ -825,57 +845,55 @@ impl RunModels {
         let mut queue: VecDeque<Next<'a>> = first.map(Next::Runner).collect();
         let mut line: Vec<Candidate> = Vec::new();
         while let Some(next) = queue.pop_front() {
-            let name = match next {
-                Next::Runner(name) => name,
+            let candidate = match next {
+                Next::Runner(name) if !seen.insert(name) => continue,
+                Next::Runner(name) => {
+                    if let Some(definition) = run.runners.get(name) {
+                        queue.extend(Next::of(name, definition));
+                    }
+                    picked(name)
+                        .map(|model| Candidate::of(name, model, Origin::Pick))
+                        .or_else(|| self.of_a_runner(run, loads, name))
+                }
                 Next::Model {
                     holder,
                     definition,
                     model,
                 } => {
                     let origin = Origin::Fallback(model.clone());
-                    let candidate = match self.fixed_in_list(run, loads, holder, model) {
+                    Some(match self.fixed_in_list(run, loads, holder, model) {
                         Some(exact) => Candidate::of(holder, exact, origin),
                         None => Candidate::written(holder, model.in_place_of(definition), origin),
-                    };
-                    if !line.iter().any(|tried| tried.launches_like(&candidate)) {
-                        line.push(candidate);
-                    }
-                    continue;
+                    })
                 }
             };
-            if !seen.insert(name) {
-                continue;
-            }
-            let runner = run.runners.get(name);
-            if let Some(definition) = runner {
-                queue.extend(definition.fallback.iter().map(|each| match each {
-                    Fallback::Runner(runner) => Next::Runner(runner),
-                    Fallback::Model(model) => Next::Model {
-                        holder: name,
-                        definition,
-                        model,
-                    },
-                }));
-            }
-            let its_own = || {
-                let of_its_name = |provider| RunnerConfig {
-                    provider,
-                    model: None,
-                    effort: None,
-                    fallback: Vec::new(),
-                };
-                let nobodys = || ProviderId::parse(name.as_str()).ok().map(of_its_name);
-                let definition = runner.cloned().or_else(nobodys)?;
-                Some(Candidate::written(name, definition, Origin::Runner))
-            };
-            let picked = picked(name).map(|model| Candidate::of(name, model, Origin::Pick));
-            let fixed = || {
-                let own = self.fixed(run, loads, name)?;
-                Some(Candidate::of(name, own, Origin::Runner))
-            };
-            line.extend(picked.or_else(fixed).or_else(its_own));
+            let is_new = |each: &Candidate| !line.iter().any(|tried| tried.launches_like(each));
+            let candidate = candidate.filter(is_new);
+            line.extend(candidate);
         }
         line
+    }
+
+    /// What the runner called `name` launches while nobody picks a model for it. `None` when the
+    /// name is of no runner and of no provider.
+    fn of_a_runner(
+        &self,
+        run: &RunConfig,
+        loads: LoadsPolicy,
+        name: &RunnerName,
+    ) -> Option<Candidate> {
+        if let Some(own) = self.fixed(run, loads, name) {
+            return Some(Candidate::of(name, own, Origin::Runner));
+        }
+        let of_its_name = |provider| RunnerConfig {
+            provider,
+            model: None,
+            effort: None,
+            fallback: Vec::new(),
+        };
+        let nobodys = || ProviderId::parse(name.as_str()).ok().map(of_its_name);
+        let definition = run.runners.get(name).cloned().or_else(nobodys)?;
+        Some(Candidate::written(name, definition, Origin::Runner))
     }
 
     /// The model a person picked for `seat` of `step`.
@@ -1921,22 +1939,22 @@ mod tests {
     fn a_default_is_fixed_only_where_its_cli_said_it() {
         let runners = BTreeMap::from([
             (name("any"), runner(None, None, &["latest"])),
-            (name("latest"), runner(Some("opus"), None, &[])),
+            (name("latest"), runner(Some("haiku"), None, &[])),
         ]);
         let config = configured(runners);
-        let fixed = ["any", "latest"].map(|of| (name(of), stands_for("claude-opus-5-6")));
+        let fixed = [("any", "claude-opus-5-6"), ("latest", "claude-haiku-5-5")];
         let mut run = RunModels {
-            runners: BTreeMap::from(fixed),
+            runners: BTreeMap::from(fixed.map(|(of, id)| (name(of), stands_for(id)))),
             picks: Vec::new(),
         };
         let models = |run: &RunModels, loads| -> Vec<Option<String>> {
             let candidates = run.candidates(&config, loads, &step("build"), &seat("any", "any"));
             candidates.into_iter().map(|each| each.model).collect()
         };
-        let opus = || Some("claude-opus-5-6".to_owned());
+        let [opus, haiku] = fixed.map(|(_, id)| Some(id.to_owned()));
         assert_eq!(config.default_loads, LoadsPolicy::Run);
-        assert_eq!(models(&run, LoadsPolicy::Run), [opus(), opus()]);
-        assert_eq!(models(&run, LoadsPolicy::Person), [None, opus()]);
+        assert_eq!(models(&run, LoadsPolicy::Run), [opus, haiku.clone()]);
+        assert_eq!(models(&run, LoadsPolicy::Person), [None, haiku]);
 
         run.picks.push(picked(None, "any", None, "claude-opus-5-5"));
         let first = models(&run, LoadsPolicy::Person).swap_remove(0);
@@ -2065,6 +2083,27 @@ mod tests {
         ] {
             assert_eq!(line(&frozen(runners), &RunModels::default()), expected);
         }
+    }
+
+    /// No two of a line launch the same, whether a list has them as roles or as models: what
+    /// refused the first one refuses the second. A role left out still brings its own list.
+    #[test]
+    fn no_two_of_a_line_launch_the_same() {
+        let config = frozen(
+            "  builder: { provider: claude, model: opus, effort: high, \
+             fallback: [twin, codex/gpt-astra] }
+  twin: { provider: claude, model: opus, effort: high, fallback: [spare, last] }
+  spare: { provider: codex, model: gpt-astra, effort: high }
+  last: { provider: antigravity, model: gemini-neon }",
+        );
+        assert_eq!(
+            line(&config, &RunModels::default()),
+            [
+                "builder: claude opus high",
+                "builder: codex gpt-astra high",
+                "last: antigravity gemini-neon",
+            ]
+        );
     }
 
     /// A run keeps the versions the models of a list stood for, at the level each one runs. What

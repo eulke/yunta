@@ -269,6 +269,13 @@ pub struct FallbackModels {
     pub no_match: Option<String>,
 }
 
+/// The list of the runner `name`, which `entry` defines, up to one of its entries.
+struct ListSoFar<'a> {
+    name: &'a str,
+    entry: &'a Entry,
+    before: &'a [Fallback],
+}
+
 /// One runner as a layer writes it. What is not text there reads as absent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Entry {
@@ -1165,18 +1172,23 @@ impl RunnerSettings {
         let rows = entry.fallback.iter().enumerate();
         rows.map(|(at, next)| {
             let before = entry.fallback.get(..at).unwrap_or_default();
+            let list = ListSoFar {
+                name,
+                entry,
+                before,
+            };
             match next {
-                Fallback::Runner(next) => self.runner_row(name, next, before),
-                Fallback::Model(next) => self.model_row(name, entry, next, before),
+                Fallback::Runner(next) => self.runner_row(&list, next.as_str()),
+                Fallback::Model(next) => self.model_row(&list, next),
             }
         })
         .collect()
     }
 
-    /// The runner `next` in the list of `name`, after the ones `before` it. A provider can be one
-    /// by its ID, and runs its default.
-    fn runner_row(&self, name: &str, next: &RunnerName, before: &[Fallback]) -> FallbackRow {
-        let next = next.as_str();
+    /// The runner `next`. A provider can be one by its ID, and runs its default: no version is
+    /// fixed for it, so nothing says that it starts with the same as another.
+    fn runner_row(&self, list: &ListSoFar<'_>, next: &str) -> FallbackRow {
+        let name = list.name;
         let provider = || {
             let id: ProviderId = next.parse().ok()?;
             self.is_provider(&id).then(|| Entry {
@@ -1184,47 +1196,35 @@ impl RunnerSettings {
                 ..Entry::default()
             })
         };
-        let found = self.named(next).cloned().or_else(provider);
+        let defined = self.named(next);
+        let found = defined.cloned().or_else(provider);
         FallbackRow {
             kind: FallbackKind::Runner,
             name: next.to_owned(),
             model: found.as_ref().and_then(|entry| self.words_of(entry)),
-            problem: match found {
-                _ if next == name => Some(format!("{name} can't take over from itself.")),
-                None => Some(format!("There is no runner called {next}.")),
-                Some(_) if has_runner(before, next) => {
-                    Some(format!("{next} is in the list twice."))
-                }
-                Some(_) => None,
+            problem: if next == name {
+                Some(format!("{name} can't take over from itself."))
+            } else if found.is_none() {
+                Some(format!("There is no runner called {next}."))
+            } else if has_runner(list.before, next) {
+                Some(format!("{next} is in the list twice."))
+            } else {
+                defined.and_then(|entry| {
+                    self.starts_again(list, &self.rule_of(entry)?, entry.effort.as_deref())
+                })
             },
         }
     }
 
-    /// The model `next` in the list of `entry`, the one of `name`, after the ones `before` it.
-    fn model_row(
-        &self,
-        name: &str,
-        entry: &Entry,
-        next: &FallbackModel,
-        before: &[Fallback],
-    ) -> FallbackRow {
-        let (rule, effort) = self.in_place_of(entry, next);
+    fn model_row(&self, list: &ListSoFar<'_>, next: &FallbackModel) -> FallbackRow {
+        let (rule, effort) = self.in_place_of(list.entry, next);
         let label = rule.rule.label(&self.name_of(&rule.provider));
-        let starts_with = self.choice(&rule, effort.as_deref());
-        let is_repeated = || {
-            let mut before = models_in(before);
-            before.any(|other| self.choice_in_place_of(entry, other) == starts_with)
-        };
         let problem = if !self.is_provider(&rule.provider) {
             Some(format!("There is no provider called {}.", rule.provider))
         } else if self.forbids(&rule).is_some() {
             Some(format!("Your organization doesn't allow {label}."))
-        } else if self.choice_of(entry).as_ref() == Some(&starts_with) {
-            Some(format!("{name} already runs {label}."))
-        } else if is_repeated() {
-            Some(format!("{label} is in the list twice."))
         } else {
-            None
+            self.starts_again(list, &rule, effort.as_deref())
         };
         FallbackRow {
             kind: FallbackKind::Model,
@@ -1234,13 +1234,35 @@ impl RunnerSettings {
         }
     }
 
+    /// Why what runs `rule` at `effort` takes over from nobody after `list`: its runner or one
+    /// before it starts with the same, and what refused that one refuses this one too.
+    fn starts_again(
+        &self,
+        list: &ListSoFar<'_>,
+        rule: &ProviderRule,
+        effort: Option<&str>,
+    ) -> Option<String> {
+        let label = rule.rule.label(&self.name_of(&rule.provider));
+        let starts_with = self.choice(rule, effort);
+        let is_it = |other: Option<ModelChoice>| other.as_ref() == Some(&starts_with);
+        if is_it(self.choice_of(list.entry)) {
+            return Some(format!("{} already runs {label}.", list.name));
+        }
+        let starts = |each: &Fallback| match each {
+            Fallback::Runner(runner) => self.choice_of(self.named(runner.as_str())?),
+            Fallback::Model(model) => Some(self.choice_in_place_of(list.entry, model)),
+        };
+        let twice = list.before.iter().any(|each| is_it(starts(each)));
+        twice.then(|| format!("{label} is in the list twice."))
+    }
+
     /// What `model` runs in the place of `entry`, whose list has it: its rule, and the level it
     /// writes or else the one of `entry` when it has it.
     fn in_place_of(&self, entry: &Entry, model: &FallbackModel) -> (ProviderRule, Option<String>) {
         let rule = self.rule(&model.provider, Some(&model.model));
-        let effort = match model.effort.as_deref() {
+        let effort = match model.effort {
             None => self.effort_at(&rule, entry.effort.clone(), true).0,
-            Some(level) => Some(level.to_owned()).filter(|level| level != OWN_EFFORT),
+            Some(_) => model.level().map(str::to_owned),
         };
         (rule, effort)
     }
