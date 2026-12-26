@@ -1,0 +1,1553 @@
+{
+  "causes": {
+    "flagged": ["flagged request", "does not take requests flagged as unsafe"],
+    "unavailable": ["not available", "is not available on this account"],
+    "overloaded": ["overloaded", "is overloaded"],
+    "down": ["no answer", "did not answer"],
+    "out_of_quota": ["out of quota", "ran out of quota"],
+    "not_allowed": ["not allowed", "is not allowed by the organization"],
+    "could_not_start": ["could not start", "could not start"]
+  },
+  "conversations": [
+    {
+      "case": "the model a person picked, alone",
+      "sessions": [{ "id": 1, "model_name": "Opus 5.6", "effort": "high" }],
+      "entries": [{ "session": 1, "seq": 1 }, { "session": 1, "seq": 2 }],
+      "reads": [
+        {
+          "sessions": [1],
+          "plain": "Opus 5.6 · High",
+          "spoken": "Opus 5.6 · High",
+          "parts": ["[claude] Opus 5.6 · High"],
+          "thread": ["0 Opus 5.6 (pick)", "1 Opus 5.6 (pick)"],
+          "goes_on": false
+        }
+      ]
+    },
+    {
+      "case": "its CLI goes on with another one after a flagged request",
+      "sessions": [
+        {
+          "id": 1,
+          "model_name": "Opus 5.6",
+          "effort": "xhigh",
+          "stand_in": {
+            "model_name": "Opus 4.8",
+            "effort": "high",
+            "from": "Opus 5.6",
+            "because": "flagged"
+          }
+        }
+      ],
+      "entries": [
+        { "session": 1, "seq": 1 },
+        { "session": 1, "seq": 2, "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" } },
+        { "session": 1, "seq": 3, "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" } },
+        { "session": 1, "seq": 4, "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" } }
+      ],
+      "reads": [
+        {
+          "sessions": [1],
+          "plain": "Opus 5.6 → Opus 4.8 (flagged request)",
+          "spoken": "Opus 5.6 then Opus 4.8",
+          "parts": ["[claude] Opus 5.6 (muted)", "then Opus 4.8"],
+          "thread": [
+            "0 Opus 5.6 (pick)",
+            {
+              "session": 1,
+              "figure": "Opus 5.6 → Opus 4.8 (flagged request)",
+              "sentence": "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.",
+              "list_of": "builder"
+            },
+            "1 ┆ Opus 4.8",
+            "2 ┆ Opus 4.8",
+            "3 ┆ Opus 4.8"
+          ],
+          "goes_on": true
+        }
+      ]
+    },
+    {
+      "case": "its CLI gave no reason, and nobody knows the level",
+      "sessions": [
+        {
+          "id": 1,
+          "model_name": "Opus 5.6",
+          "effort": "high",
+          "is_over": true,
+          "stand_in": { "model_name": "Haiku 5.5", "from": "Opus 5.6" }
+        }
+      ],
+      "entries": [
+        { "session": 1, "seq": 8, "stand_in": { "model_name": "Haiku 5.5", "from": "Opus 5.6" } }
+      ],
+      "reads": [
+        {
+          "sessions": [1],
+          "plain": "Opus 5.6 → Haiku 5.5 (no reason given)",
+          "spoken": "Opus 5.6 then Haiku 5.5",
+          "parts": ["[claude] Opus 5.6 (muted)", "then Haiku 5.5"],
+          "thread": [
+            {
+              "session": 1,
+              "figure": "Opus 5.6 → Haiku 5.5 (no reason given)",
+              "sentence": "Claude Code answered with Haiku 5.5 in place of Opus 5.6 and gave no reason.",
+              "list_of": null
+            },
+            "0 ┆ Haiku 5.5"
+          ],
+          "goes_on": false
+        }
+      ]
+    },
+    {
+      "case": "another one answers in the middle of a turn, and the pick is back in the same one",
+      "sessions": [
+        {
+          "id": 1,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "effort": "high",
+          "earlier_stand_ins": [
+            { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" }
+          ]
+        }
+      ],
+      "entries": [
+        { "session": 1, "seq": 1 },
+        { "session": 1, "seq": 2, "stand_in": { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" } },
+        { "session": 1, "seq": 3 },
+        { "session": 1, "seq": 4 }
+      ],
+      "reads": [
+        {
+          "sessions": [1],
+          "plain": "GPT 6.3 Astra + GPT 6.2 Sol (flagged request)",
+          "spoken": "GPT 6.3 Astra and GPT 6.2 Sol",
+          "parts": ["[codex] GPT 6.3 Astra", "and GPT 6.2 Sol (muted)"],
+          "thread": [
+            "0 GPT 6.3 Astra (pick)",
+            {
+              "session": 1,
+              "figure": "GPT 6.3 Astra → GPT 6.2 Sol (flagged request)",
+              "sentence": "GPT 6.3 Astra does not take requests flagged as unsafe. Codex chose GPT 6.2 Sol for this one.",
+              "list_of": "builder"
+            },
+            "1 ┆ GPT 6.2 Sol",
+            "2 GPT 6.3 Astra (pick)",
+            "3 GPT 6.3 Astra (pick)"
+          ],
+          "goes_on": false
+        }
+      ]
+    },
+    {
+      "case": "two others answered, one of them twice, and the pick is back",
+      "sessions": [
+        {
+          "id": 1,
+          "model_name": "Opus 9.9",
+          "effort": "high",
+          "earlier_stand_ins": [
+            { "model_name": "Haiku 5.5", "from": "Opus 9.9", "because": "unavailable" },
+            { "model_name": "Sonnet 5.6", "from": "Opus 9.9", "because": "down" }
+          ]
+        }
+      ],
+      "entries": [
+        { "session": 1, "seq": 1, "stand_in": { "model_name": "Sonnet 5.6", "from": "Opus 9.9", "because": "down" } },
+        { "session": 1, "seq": 2, "stand_in": { "model_name": "Haiku 5.5", "from": "Opus 9.9", "because": "unavailable" } },
+        { "session": 1, "seq": 3, "stand_in": { "model_name": "Sonnet 5.6", "from": "Opus 9.9", "because": "down" } }
+      ],
+      "reads": [
+        {
+          "sessions": [1],
+          "plain": "Opus 9.9 + Haiku 5.5 + Sonnet 5.6 (no answer)",
+          "spoken": "Opus 9.9 and Haiku 5.5 and Sonnet 5.6",
+          "parts": ["[claude] Opus 9.9", "and Haiku 5.5 (muted)", "and Sonnet 5.6 (muted)"],
+          "thread": [
+            {
+              "session": 1,
+              "figure": "Opus 9.9 → Sonnet 5.6 (no answer)",
+              "sentence": "Opus 9.9 did not answer. Claude Code chose Sonnet 5.6.",
+              "list_of": null
+            },
+            "0 ┆ Sonnet 5.6",
+            {
+              "session": 1,
+              "figure": "Opus 9.9 → Haiku 5.5 (not available)",
+              "sentence": "Opus 9.9 is not available on this account. Claude Code chose Haiku 5.5.",
+              "list_of": null
+            },
+            "1 ┆ Haiku 5.5",
+            {
+              "session": 1,
+              "figure": "Opus 9.9 → Sonnet 5.6 (no answer)",
+              "sentence": "Opus 9.9 did not answer. Claude Code chose Sonnet 5.6 for this one.",
+              "list_of": null
+            },
+            "2 ┆ Sonnet 5.6"
+          ],
+          "goes_on": false
+        }
+      ]
+    },
+    {
+      "case": "the same one comes in again for another reason",
+      "sessions": [
+        {
+          "id": 1,
+          "model_name": "Opus 5.6",
+          "stand_in": { "model_name": "Haiku 5.5", "from": "Opus 5.6", "because": "unavailable" }
+        }
+      ],
+      "entries": [
+        { "session": 1, "seq": 1, "stand_in": { "model_name": "Haiku 5.5", "from": "Opus 5.6", "because": "overloaded" } },
+        { "session": 1, "seq": 2, "stand_in": { "model_name": "Haiku 5.5", "from": "Opus 5.6", "because": "unavailable" } }
+      ],
+      "reads": [
+        {
+          "sessions": [1],
+          "plain": "Opus 5.6 → Haiku 5.5 (not available)",
+          "spoken": "Opus 5.6 then Haiku 5.5",
+          "parts": ["[claude] Opus 5.6 (muted)", "then Haiku 5.5"],
+          "thread": [
+            {
+              "session": 1,
+              "figure": "Opus 5.6 → Haiku 5.5 (overloaded)",
+              "sentence": "Opus 5.6 is overloaded. Claude Code chose Haiku 5.5.",
+              "list_of": null
+            },
+            "0 ┆ Haiku 5.5",
+            {
+              "session": 1,
+              "figure": "Opus 5.6 → Haiku 5.5 (not available)",
+              "sentence": "Opus 5.6 is not available on this account. Claude Code chose Haiku 5.5.",
+              "list_of": null
+            },
+            "1 ┆ Haiku 5.5"
+          ],
+          "goes_on": true
+        }
+      ]
+    },
+    {
+      "case": "the next of a role goes on, and both sessions repeat a seq",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "effort": "high", "is_over": true },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "runner": "reviewer",
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "effort": "medium",
+          "took_over": { "from": "Opus 5.6", "because": "flagged" }
+        }
+      ],
+      "entries": [
+        { "session": 2, "seq": 1 },
+        { "session": 1, "seq": 2 },
+        { "session": 1, "seq": 1 }
+      ],
+      "reads": [
+        {
+          "sessions": [1, 2],
+          "plain": "Opus 5.6 → GPT 6.3 Astra (flagged request)",
+          "spoken": "Opus 5.6 then GPT 6.3 Astra",
+          "parts": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.3 Astra"],
+          "thread": [
+            "2 Opus 5.6 (pick)",
+            "1 Opus 5.6 (pick)",
+            {
+              "session": 2,
+              "figure": "Opus 5.6 → GPT 6.3 Astra (flagged request)",
+              "sentence": "Opus 5.6 does not take requests flagged as unsafe. builder goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
+              "list_of": null
+            },
+            "0 ┆ GPT 6.3 Astra"
+          ],
+          "goes_on": true
+        }
+      ]
+    },
+    {
+      "case": "the next of a role goes on, because its CLI tried to move to a model the organization does not allow",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "is_over": true },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "took_over": { "from": "Haiku 5.5", "because": "not_allowed" }
+        }
+      ],
+      "entries": [
+        { "session": 1, "seq": 1 },
+        { "session": 2, "seq": 1 }
+      ],
+      "reads": [
+        {
+          "sessions": [1, 2],
+          "plain": "Opus 5.6 → GPT 6.3 Astra (Haiku 5.5 not allowed)",
+          "spoken": "Opus 5.6 then GPT 6.3 Astra",
+          "parts": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.3 Astra"],
+          "thread": [
+            "0 Opus 5.6 (pick)",
+            {
+              "session": 2,
+              "figure": "Opus 5.6 → GPT 6.3 Astra (Haiku 5.5 not allowed)",
+              "sentence": "Claude Code tried to move to Haiku 5.5, which is not allowed by the organization. builder goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
+              "list_of": null
+            },
+            "1 ┆ GPT 6.3 Astra"
+          ],
+          "goes_on": true
+        }
+      ]
+    },
+    {
+      "case": "the next of a role goes on, because the organization has forbidden the one that answered",
+      "sessions": [
+        {
+          "id": 1,
+          "model_name": "Opus 5.6",
+          "stand_in": { "model_name": "Haiku 5.5", "from": "Opus 5.6", "because": "overloaded" },
+          "is_over": true
+        },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "took_over": { "from": "Haiku 5.5", "because": "not_allowed" }
+        }
+      ],
+      "entries": [
+        {
+          "session": 1,
+          "seq": 1,
+          "stand_in": { "model_name": "Haiku 5.5", "from": "Opus 5.6", "because": "overloaded" }
+        },
+        { "session": 2, "seq": 1 }
+      ],
+      "reads": [
+        {
+          "sessions": [1, 2],
+          "plain": "Opus 5.6 → GPT 6.3 Astra (Haiku 5.5 not allowed)",
+          "spoken": "Opus 5.6 then GPT 6.3 Astra",
+          "parts": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.3 Astra"],
+          "thread": [
+            {
+              "session": 1,
+              "figure": "Opus 5.6 → Haiku 5.5 (overloaded)",
+              "sentence": "Opus 5.6 is overloaded. Claude Code chose Haiku 5.5.",
+              "list_of": null
+            },
+            "0 ┆ Haiku 5.5",
+            {
+              "session": 2,
+              "figure": "Haiku 5.5 → GPT 6.3 Astra (not allowed)",
+              "sentence": "Haiku 5.5 is not allowed by the organization. builder goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
+              "list_of": null
+            },
+            "1 ┆ GPT 6.3 Astra"
+          ],
+          "goes_on": true
+        }
+      ]
+    },
+    {
+      "case": "a second account of one provider goes on with the same model",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "effort": "high", "is_over": true },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "provider": "work",
+          "cli": "claude",
+          "model_name": "Opus 5.6",
+          "effort": "high",
+          "took_over": { "from": "Opus 5.6", "because": "out_of_quota" }
+        }
+      ],
+      "entries": [],
+      "reads": [
+        {
+          "sessions": [1, 2],
+          "plain": "Opus 5.6 · High (out of quota)",
+          "spoken": "Opus 5.6 · High",
+          "parts": ["[claude] Opus 5.6 · High"],
+          "thread": [
+            {
+              "session": 2,
+              "figure": "Opus 5.6 (out of quota)",
+              "sentence": "Opus 5.6 ran out of quota. builder goes on with Opus 5.6 on Claude Code (work), which gets the files as they are and a summary.",
+              "list_of": null
+            }
+          ],
+          "goes_on": true
+        }
+      ]
+    },
+    {
+      "case": "three sessions of a reviewer, whose figure has two ends",
+      "sessions": [
+        { "id": 1, "node": "review", "review_role": "critic", "model_name": "Opus 5.6", "is_over": true },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "node": "review",
+          "review_role": "critic",
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "is_over": true,
+          "took_over": { "from": "Opus 5.6", "because": "not_allowed" }
+        },
+        {
+          "id": 3,
+          "goes_on_from": 2,
+          "node": "review",
+          "review_role": "critic",
+          "visit": 2,
+          "provider": "acme",
+          "cli": null,
+          "model_name": "Corp 2 Large",
+          "took_over": { "from": "GPT 6.3 Astra", "because": "could_not_start" }
+        }
+      ],
+      "entries": [
+        { "session": 1, "seq": 1 },
+        { "session": 2, "seq": 1 },
+        { "session": 3, "seq": 1 }
+      ],
+      "reads": [
+        {
+          "sessions": [1, 2, 3],
+          "plain": "Opus 5.6 → Corp 2 Large (could not start)",
+          "spoken": "Opus 5.6 then Corp 2 Large",
+          "parts": ["[claude] Opus 5.6 (muted)", "then [unknown] Corp 2 Large"],
+          "thread": [
+            "0 Opus 5.6 (pick)",
+            {
+              "session": 2,
+              "figure": "Opus 5.6 → GPT 6.3 Astra (not allowed)",
+              "sentence": "Opus 5.6 is not allowed by the organization. critic goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
+              "list_of": null
+            },
+            "1 ┆ GPT 6.3 Astra",
+            {
+              "session": 3,
+              "figure": "GPT 6.3 Astra → Corp 2 Large (could not start)",
+              "sentence": "GPT 6.3 Astra could not start. critic goes on with Corp 2 Large, which gets the files as they are and a summary.",
+              "list_of": null
+            },
+            "2 ┆ Corp 2 Large"
+          ],
+          "goes_on": true
+        }
+      ]
+    },
+    {
+      "case": "nobody takes over from a reviewer that must differ from the others, so no choice is offered",
+      "sessions": [
+        {
+          "id": 1,
+          "node": "review",
+          "review_role": "critic",
+          "distinct": "model",
+          "model_name": "Opus 5.6",
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+        }
+      ],
+      "entries": [],
+      "reads": [
+        {
+          "sessions": [1],
+          "plain": "Opus 5.6 → Opus 4.8 (flagged request)",
+          "spoken": "Opus 5.6 then Opus 4.8",
+          "parts": ["[claude] Opus 5.6 (muted)", "then Opus 4.8"],
+          "thread": [
+            {
+              "session": 1,
+              "figure": "Opus 5.6 → Opus 4.8 (flagged request)",
+              "sentence": "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.",
+              "list_of": null
+            }
+          ],
+          "goes_on": true
+        }
+      ]
+    },
+    {
+      "case": "the CLI of a session that took over goes on with another one, and that session is back",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "is_over": true },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "effort": "medium",
+          "took_over": { "from": "Opus 5.6", "because": "out_of_quota" },
+          "earlier_stand_ins": [
+            { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" }
+          ]
+        }
+      ],
+      "entries": [
+        { "session": 2, "seq": 1, "stand_in": { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" } },
+        { "session": 2, "seq": 2 }
+      ],
+      "reads": [
+        {
+          "sessions": [1, 2],
+          "plain": "Opus 5.6 → GPT 6.3 Astra (out of quota)",
+          "spoken": "Opus 5.6 then GPT 6.3 Astra",
+          "parts": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.3 Astra"],
+          "thread": [
+            {
+              "session": 2,
+              "figure": "Opus 5.6 → GPT 6.3 Astra (out of quota)",
+              "sentence": "Opus 5.6 ran out of quota. builder goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
+              "list_of": null
+            },
+            {
+              "session": 2,
+              "figure": "GPT 6.3 Astra → GPT 6.2 Sol (flagged request)",
+              "sentence": "GPT 6.3 Astra does not take requests flagged as unsafe. Codex chose GPT 6.2 Sol for this one.",
+              "list_of": "builder"
+            },
+            "0 ┆ GPT 6.2 Sol",
+            "1 ┆ GPT 6.3 Astra"
+          ],
+          "goes_on": true
+        }
+      ]
+    },
+    {
+      "case": "what is left begins inside a stretch",
+      "sessions": [
+        {
+          "id": 1,
+          "model_name": "Fable 5.2",
+          "stand_in": { "model_name": "Opus 4.8", "from": "Fable 5.2", "because": "overloaded" }
+        }
+      ],
+      "entries": [
+        { "session": 1, "seq": 40, "stand_in": { "model_name": "Opus 4.8", "from": "Fable 5.2", "because": "overloaded" } },
+        { "session": 1, "seq": 41, "stand_in": { "model_name": "Opus 4.8", "from": "Fable 5.2", "because": "overloaded" } }
+      ],
+      "reads": [
+        {
+          "sessions": [1],
+          "plain": "Fable 5.2 → Opus 4.8 (overloaded)",
+          "spoken": "Fable 5.2 then Opus 4.8",
+          "parts": ["[claude] Fable 5.2 (muted)", "then Opus 4.8"],
+          "thread": [
+            {
+              "session": 1,
+              "figure": "Fable 5.2 → Opus 4.8 (overloaded)",
+              "sentence": "Fable 5.2 is overloaded. Claude Code chose Opus 4.8.",
+              "list_of": null
+            },
+            "0 ┆ Opus 4.8",
+            "1 ┆ Opus 4.8"
+          ],
+          "goes_on": true
+        }
+      ]
+    },
+    {
+      "case": "another one came in and has done nothing yet",
+      "sessions": [
+        {
+          "id": 1,
+          "model_name": "Fable 5.2",
+          "stand_in": { "model_name": "Opus 4.8", "from": "Fable 5.2", "because": "flagged" }
+        }
+      ],
+      "entries": [{ "session": 1, "seq": 1 }, { "session": 1, "seq": 2 }],
+      "reads": [
+        {
+          "sessions": [1],
+          "plain": "Fable 5.2 → Opus 4.8 (flagged request)",
+          "spoken": "Fable 5.2 then Opus 4.8",
+          "parts": ["[claude] Fable 5.2 (muted)", "then Opus 4.8"],
+          "thread": [
+            "0 Fable 5.2 (pick)",
+            "1 Fable 5.2 (pick)",
+            {
+              "session": 1,
+              "figure": "Fable 5.2 → Opus 4.8 (flagged request)",
+              "sentence": "Fable 5.2 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.",
+              "list_of": "builder"
+            }
+          ],
+          "goes_on": true
+        }
+      ]
+    },
+    {
+      "case": "an answer comes before the session that says who wrote it",
+      "sessions": [{ "id": 1, "model_name": "Fable 5.2" }],
+      "entries": [
+        { "session": 1, "seq": 1, "stand_in": { "model_name": "Opus 4.8", "from": "Fable 5.2", "because": "flagged" } }
+      ],
+      "reads": [
+        {
+          "sessions": [1],
+          "plain": "Fable 5.2",
+          "spoken": "Fable 5.2",
+          "parts": ["[claude] Fable 5.2"],
+          "thread": [
+            {
+              "session": 1,
+              "figure": "Fable 5.2 → Opus 4.8 (flagged request)",
+              "sentence": "Fable 5.2 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.",
+              "list_of": "builder"
+            },
+            "0 ┆ Opus 4.8"
+          ],
+          "goes_on": true
+        }
+      ]
+    },
+    {
+      "case": "a step that starts over is another conversation, of its second visit",
+      "sessions": [{ "id": 1, "is_over": true }, { "id": 2, "visit": 2 }],
+      "entries": [{ "session": 1, "seq": 1 }, { "session": 2, "seq": 1 }],
+      "reads": [
+        {
+          "sessions": [1],
+          "plain": "Opus 5.6",
+          "spoken": "Opus 5.6",
+          "parts": ["[claude] Opus 5.6"],
+          "thread": ["0 Opus 5.6 (pick)"],
+          "goes_on": false
+        },
+        {
+          "sessions": [2],
+          "plain": "Opus 5.6",
+          "spoken": "Opus 5.6",
+          "parts": ["[claude] Opus 5.6"],
+          "thread": ["1 Opus 5.6 (pick)"],
+          "goes_on": false
+        }
+      ]
+    },
+    {
+      "case": "the answer to a question goes on with the same model, and then the pick is back",
+      "sessions": [
+        {
+          "id": 1,
+          "model_name": "Opus 5.6",
+          "effort": "high",
+          "is_over": true,
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+        },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "visit": 2,
+          "model_name": "Opus 5.6",
+          "effort": "high",
+          "earlier_stand_ins": [{ "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }]
+        }
+      ],
+      "entries": [
+        { "session": 1, "seq": 1, "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" } },
+        { "session": 2, "seq": 1, "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" } },
+        { "session": 2, "seq": 2 }
+      ],
+      "reads": [
+        {
+          "sessions": [1, 2],
+          "plain": "Opus 5.6 + Opus 4.8 (flagged request)",
+          "spoken": "Opus 5.6 and Opus 4.8",
+          "parts": ["[claude] Opus 5.6", "and Opus 4.8 (muted)"],
+          "thread": [
+            {
+              "session": 1,
+              "figure": "Opus 5.6 → Opus 4.8 (flagged request)",
+              "sentence": "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8 for this one.",
+              "list_of": "builder"
+            },
+            "0 ┆ Opus 4.8",
+            "1 ┆ Opus 4.8",
+            "2 Opus 5.6 (pick)"
+          ],
+          "goes_on": false
+        }
+      ]
+    },
+    {
+      "case": "a session that goes on does not know its model yet",
+      "sessions": [
+        {
+          "id": 1,
+          "provider": "antigravity",
+          "model": "gemini-4-neon",
+          "model_name": "Gemini 4 Neon",
+          "is_over": true
+        },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "provider": "antigravity",
+          "model": "auto",
+          "model_name": "Antigravity default"
+        }
+      ],
+      "entries": [],
+      "reads": [
+        {
+          "sessions": [1, 2],
+          "plain": "Gemini 4 Neon",
+          "spoken": "Gemini 4 Neon",
+          "parts": ["[antigravity] Gemini 4 Neon"],
+          "thread": [],
+          "goes_on": false
+        }
+      ]
+    },
+    {
+      "case": "a person changed the level alone, which no line of the conversation tells",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "effort": "high", "is_over": true },
+        { "id": 2, "goes_on_from": 1, "visit": 2, "model_name": "Opus 5.6", "effort": "low" }
+      ],
+      "entries": [{ "session": 1, "seq": 1 }, { "session": 2, "seq": 1 }],
+      "reads": [
+        {
+          "sessions": [1, 2],
+          "plain": "Opus 5.6 · Low",
+          "spoken": "Opus 5.6 · Low",
+          "parts": ["[claude] Opus 5.6 · Low"],
+          "thread": ["0 Opus 5.6 (pick)", "1 Opus 5.6 (pick)"],
+          "goes_on": false
+        }
+      ]
+    },
+    {
+      "case": "a person changed the model, which is their pick from there on",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.5", "is_over": true },
+        { "id": 2, "goes_on_from": 1, "model_name": "Opus 5.6" }
+      ],
+      "entries": [{ "session": 1, "seq": 1 }, { "session": 2, "seq": 1 }],
+      "reads": [
+        {
+          "sessions": [1, 2],
+          "plain": "Opus 5.5 → Opus 5.6 (changed by a person)",
+          "spoken": "Opus 5.5 then Opus 5.6",
+          "parts": ["[claude] Opus 5.5 (muted)", "then Opus 5.6"],
+          "thread": [
+            "0 Opus 5.5 (pick)",
+            {
+              "session": 2,
+              "figure": "Opus 5.5 → Opus 5.6 (changed by a person)",
+              "sentence": "A person changed the model. builder goes on with Opus 5.6, which gets the files as they are and a summary.",
+              "list_of": null
+            },
+            "1 Opus 5.6 (pick)"
+          ],
+          "goes_on": false
+        }
+      ]
+    },
+    {
+      "case": "a person picks a model, and its CLI goes on with another one",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "is_over": true },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "effort": "high",
+          "stand_in": { "model_name": "GPT 6.2 Sol", "effort": "low", "from": "GPT 6.3 Astra" }
+        }
+      ],
+      "entries": [
+        { "session": 2, "seq": 1 },
+        { "session": 2, "seq": 2, "stand_in": { "model_name": "GPT 6.2 Sol", "effort": "low", "from": "GPT 6.3 Astra" } }
+      ],
+      "reads": [
+        {
+          "sessions": [1, 2],
+          "plain": "Opus 5.6 → GPT 6.2 Sol (no reason given)",
+          "spoken": "Opus 5.6 then GPT 6.2 Sol",
+          "parts": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.2 Sol"],
+          "thread": [
+            {
+              "session": 2,
+              "figure": "Opus 5.6 → GPT 6.3 Astra (changed by a person)",
+              "sentence": "A person changed the model. builder goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
+              "list_of": null
+            },
+            "0 GPT 6.3 Astra (pick)",
+            {
+              "session": 2,
+              "figure": "GPT 6.3 Astra → GPT 6.2 Sol (no reason given)",
+              "sentence": "Codex answered with GPT 6.2 Sol in place of GPT 6.3 Astra and gave no reason.",
+              "list_of": null
+            },
+            "1 ┆ GPT 6.2 Sol"
+          ],
+          "goes_on": true
+        }
+      ]
+    },
+    {
+      "case": "the next of a role answers for two sessions, and a person gives the work back to the first model",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "effort": "high", "is_over": true },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "is_over": true,
+          "took_over": { "from": "Opus 5.6", "because": "flagged" }
+        },
+        { "id": 3, "goes_on_from": 2, "provider": "codex", "model_name": "GPT 6.3 Astra", "is_over": true },
+        { "id": 4, "goes_on_from": 3, "model_name": "Opus 5.6", "effort": "high" }
+      ],
+      "entries": [{ "session": 3, "seq": 1 }, { "session": 4, "seq": 1 }],
+      "reads": [
+        {
+          "sessions": [1, 2, 3, 4],
+          "plain": "Opus 5.6 + GPT 6.3 Astra (flagged request)",
+          "spoken": "Opus 5.6 and GPT 6.3 Astra",
+          "parts": ["[claude] Opus 5.6", "and [codex] GPT 6.3 Astra (muted)"],
+          "thread": [
+            {
+              "session": 2,
+              "figure": "Opus 5.6 → GPT 6.3 Astra (flagged request)",
+              "sentence": "Opus 5.6 does not take requests flagged as unsafe. builder goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
+              "list_of": null
+            },
+            "0 ┆ GPT 6.3 Astra",
+            {
+              "session": 4,
+              "figure": "GPT 6.3 Astra → Opus 5.6 (changed by a person)",
+              "sentence": "A person changed the model. builder goes on with Opus 5.6, which gets the files as they are and a summary.",
+              "list_of": null
+            },
+            "1 Opus 5.6 (pick)"
+          ],
+          "goes_on": false
+        }
+      ]
+    },
+    {
+      "case": "a list is of the runner that leads: the one of the step, until a person names another",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "is_over": true },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "runner": "spare",
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "is_over": true,
+          "took_over": { "from": "Opus 5.6", "because": "out_of_quota" }
+        },
+        {
+          "id": 3,
+          "goes_on_from": 2,
+          "runner": "spare",
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "is_over": true,
+          "earlier_stand_ins": [
+            { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" }
+          ]
+        },
+        {
+          "id": 4,
+          "goes_on_from": 3,
+          "runner": "fixer",
+          "model_name": "Opus 5.6",
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+        }
+      ],
+      "entries": [
+        { "session": 3, "seq": 1, "stand_in": { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" } },
+        { "session": 4, "seq": 1, "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" } }
+      ],
+      "reads": [
+        {
+          "sessions": [1, 2, 3, 4],
+          "plain": "Opus 5.6 → Opus 4.8 (flagged request)",
+          "spoken": "Opus 5.6 then Opus 4.8",
+          "parts": ["[claude] Opus 5.6 (muted)", "then Opus 4.8"],
+          "thread": [
+            {
+              "session": 2,
+              "figure": "Opus 5.6 → GPT 6.3 Astra (out of quota)",
+              "sentence": "Opus 5.6 ran out of quota. builder goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
+              "list_of": null
+            },
+            {
+              "session": 3,
+              "figure": "GPT 6.3 Astra → GPT 6.2 Sol (flagged request)",
+              "sentence": "GPT 6.3 Astra does not take requests flagged as unsafe. Codex chose GPT 6.2 Sol for this one.",
+              "list_of": "builder"
+            },
+            "0 ┆ GPT 6.2 Sol",
+            {
+              "session": 4,
+              "figure": "GPT 6.3 Astra → Opus 5.6 (changed by a person)",
+              "sentence": "A person changed the model. builder goes on with Opus 5.6, which gets the files as they are and a summary.",
+              "list_of": null
+            },
+            {
+              "session": 4,
+              "figure": "Opus 5.6 → Opus 4.8 (flagged request)",
+              "sentence": "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.",
+              "list_of": "fixer"
+            },
+            "1 ┆ Opus 4.8"
+          ],
+          "goes_on": true
+        }
+      ]
+    },
+    {
+      "case": "a person changed the model, and neither name has a version",
+      "sessions": [
+        { "id": 1, "model": "corp-large", "model_name": "Corp Large", "is_over": true },
+        { "id": 2, "goes_on_from": 1, "model": "corp-small", "model_name": "Corp Small" }
+      ],
+      "entries": [{ "session": 2, "seq": 1 }],
+      "reads": [
+        {
+          "sessions": [1, 2],
+          "plain": "Corp Large → Corp Small (changed by a person)",
+          "spoken": "Corp Large then Corp Small",
+          "parts": ["[claude] Corp Large (muted)", "then Corp Small"],
+          "thread": [
+            {
+              "session": 2,
+              "figure": "Corp Large → Corp Small (changed by a person)",
+              "sentence": "A person changed the model. builder goes on with Corp Small, which gets the files as they are and a summary.",
+              "list_of": null
+            },
+            "0 Corp Small (pick)"
+          ],
+          "goes_on": false
+        }
+      ]
+    },
+    {
+      "case": "a name with no version can be the version that the next session was asked for",
+      "sessions": [
+        { "id": 1, "model": "opus", "model_name": "Opus", "is_over": true },
+        { "id": 2, "goes_on_from": 1, "model": "claude-opus-5-6", "model_name": "Opus 5.6" }
+      ],
+      "entries": [{ "session": 2, "seq": 1 }],
+      "reads": [
+        {
+          "sessions": [1, 2],
+          "plain": "Opus",
+          "spoken": "Opus",
+          "parts": ["[claude] Opus"],
+          "thread": ["0 Opus 5.6 (pick)"],
+          "goes_on": false
+        }
+      ]
+    },
+    {
+      "case": "two sessions go on from the same one, and one more goes on where a CLI had put another model",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "is_over": true },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "model_name": "Sonnet 5.6",
+          "is_over": true,
+          "stand_in": { "model_name": "Haiku 5.5", "from": "Sonnet 5.6", "because": "overloaded" }
+        },
+        { "id": 3, "goes_on_from": 1, "model_name": "Opus 5.5", "is_over": true },
+        { "id": 4, "goes_on_from": 2, "provider": "codex", "model_name": "GPT 6.3 Astra" }
+      ],
+      "entries": [],
+      "reads": [
+        {
+          "sessions": [1, 2, 3, 4],
+          "plain": "Opus 5.6 → GPT 6.3 Astra (changed by a person)",
+          "spoken": "Opus 5.6 then GPT 6.3 Astra",
+          "parts": ["[claude] Opus 5.6 (muted)", "then [codex] GPT 6.3 Astra"],
+          "thread": [
+            {
+              "session": 2,
+              "figure": "Opus 5.6 → Sonnet 5.6 (changed by a person)",
+              "sentence": "A person changed the model. builder goes on with Sonnet 5.6, which gets the files as they are and a summary.",
+              "list_of": null
+            },
+            {
+              "session": 2,
+              "figure": "Sonnet 5.6 → Haiku 5.5 (overloaded)",
+              "sentence": "Sonnet 5.6 is overloaded. Claude Code chose Haiku 5.5.",
+              "list_of": null
+            },
+            {
+              "session": 3,
+              "figure": "Opus 5.6 → Opus 5.5 (changed by a person)",
+              "sentence": "A person changed the model. builder goes on with Opus 5.5, which gets the files as they are and a summary.",
+              "list_of": null
+            },
+            {
+              "session": 4,
+              "figure": "Haiku 5.5 → GPT 6.3 Astra (changed by a person)",
+              "sentence": "A person changed the model. builder goes on with GPT 6.3 Astra, which gets the files as they are and a summary.",
+              "list_of": null
+            }
+          ],
+          "goes_on": false
+        }
+      ]
+    },
+    {
+      "case": "the reason comes after the first answer of the one it brought in",
+      "sessions": [
+        {
+          "id": 1,
+          "model_name": "Opus 5.6",
+          "stand_in": { "model_name": "Haiku 5.5", "from": "Opus 5.6", "because": "overloaded" }
+        }
+      ],
+      "entries": [
+        { "session": 1, "seq": 1, "stand_in": { "model_name": "Haiku 5.5", "from": "Opus 5.6" } },
+        { "session": 1, "seq": 2, "stand_in": { "model_name": "Haiku 5.5", "from": "Opus 5.6", "because": "overloaded" } },
+        { "session": 1, "seq": 3, "stand_in": { "model_name": "Haiku 5.5", "from": "Opus 5.6" } }
+      ],
+      "reads": [
+        {
+          "sessions": [1],
+          "plain": "Opus 5.6 → Haiku 5.5 (overloaded)",
+          "spoken": "Opus 5.6 then Haiku 5.5",
+          "parts": ["[claude] Opus 5.6 (muted)", "then Haiku 5.5"],
+          "thread": [
+            {
+              "session": 1,
+              "figure": "Opus 5.6 → Haiku 5.5 (overloaded)",
+              "sentence": "Opus 5.6 is overloaded. Claude Code chose Haiku 5.5.",
+              "list_of": null
+            },
+            "0 ┆ Haiku 5.5",
+            "1 ┆ Haiku 5.5",
+            "2 ┆ Haiku 5.5"
+          ],
+          "goes_on": true
+        }
+      ]
+    }
+  ],
+  "links": [
+    {
+      "case": "a session goes on from one that comes after it in the list",
+      "sessions": [{ "id": 2, "goes_on_from": 1 }, { "id": 1 }, { "id": 3 }],
+      "conversations": [[1, 2], [3]]
+    },
+    {
+      "case": "the log does not have that session",
+      "sessions": [{ "id": 1 }, { "id": 2, "goes_on_from": 9 }],
+      "conversations": [[1], [2]]
+    },
+    {
+      "case": "that session is of another step",
+      "sessions": [{ "id": 1, "node": "plan" }, { "id": 2, "goes_on_from": 1 }],
+      "conversations": [[1], [2]]
+    },
+    {
+      "case": "that session is of another task",
+      "sessions": [
+        { "id": 1, "task": "api" },
+        { "id": 2, "task": "web", "goes_on_from": 1 },
+        { "id": 3, "goes_on_from": 1 },
+        { "id": 4, "task": "api", "goes_on_from": 1 }
+      ],
+      "conversations": [[1, 4], [2], [3]]
+    },
+    {
+      "case": "that session is of another reviewer",
+      "sessions": [
+        { "id": 1, "review_role": "critic" },
+        { "id": 2, "review_role": "reader", "goes_on_from": 1 },
+        { "id": 3, "goes_on_from": 1 },
+        { "id": 4, "review_role": "critic", "goes_on_from": 1 }
+      ],
+      "conversations": [[1, 4], [2], [3]]
+    },
+    {
+      "case": "two sessions go on from the same one, and the last of the log is the last one",
+      "sessions": [
+        { "id": 1 },
+        { "id": 2, "goes_on_from": 1 },
+        { "id": 3, "goes_on_from": 2 },
+        { "id": 4, "goes_on_from": 1 }
+      ],
+      "conversations": [[1, 2, 3, 4]]
+    },
+    {
+      "case": "a session goes on from itself",
+      "sessions": [{ "id": 1, "goes_on_from": 1 }, { "id": 2, "goes_on_from": 1 }],
+      "conversations": [[1, 2]]
+    },
+    {
+      "case": "three sessions go round, and a fourth goes on from one of them",
+      "sessions": [
+        { "id": 1, "goes_on_from": 3 },
+        { "id": 2, "goes_on_from": 1 },
+        { "id": 3, "goes_on_from": 2 },
+        { "id": 4, "goes_on_from": 2 }
+      ],
+      "conversations": [[1], [2, 4], [3]]
+    }
+  ],
+  "rows": [
+    {
+      "case": "the line goes along a stretch to where another model comes in or to its last thing",
+      "sessions": [
+        {
+          "id": 1,
+          "model_name": "Opus 5.6",
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+        }
+      ],
+      "entries": [
+        { "session": 1, "seq": 1 },
+        {
+          "session": 1,
+          "seq": 2,
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+        },
+        { "session": 1, "seq": 3, "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" } },
+        { "session": 1, "seq": 4 },
+        {
+          "session": 1,
+          "seq": 5,
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+        }
+      ],
+      "row": [1],
+      "shows": [
+        "0",
+        "Opus 5.6 → Opus 4.8 #0 ┆",
+        "1 ┆",
+        "2 ┴",
+        "3",
+        "Opus 5.6 → Opus 4.8 #1 ┆",
+        "4 …"
+      ]
+    },
+    {
+      "case": "the line of an earlier visit ends with it",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "is_over": true },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "took_over": { "from": "Opus 5.6", "because": "out_of_quota" },
+          "earlier_stand_ins": [
+            { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" }
+          ],
+          "is_over": true
+        },
+        {
+          "id": 3,
+          "goes_on_from": 2,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "visit": 2
+        }
+      ],
+      "entries": [{ "session": 2, "seq": 1 }, { "session": 2, "seq": 2 }],
+      "row": [1, 2],
+      "shows": ["Opus 5.6 → GPT 6.3 Astra #0 ┆", "0 ┆", "1 ┴"]
+    },
+    {
+      "case": "a later visit begins with the relay of its session, not with what the CLI did with one answer",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "is_over": true },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "took_over": { "from": "Opus 5.6", "because": "out_of_quota" },
+          "earlier_stand_ins": [
+            { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" }
+          ],
+          "is_over": true
+        },
+        {
+          "id": 3,
+          "goes_on_from": 2,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "visit": 2
+        }
+      ],
+      "entries": [{ "session": 3, "seq": 1 }],
+      "row": [3],
+      "shows": ["Opus 5.6 → GPT 6.3 Astra #0 ┆", "0 …"]
+    },
+    {
+      "case": "a later visit where nobody said anything",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "is_over": true },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "took_over": { "from": "Opus 5.6", "because": "out_of_quota" },
+          "earlier_stand_ins": [
+            { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" }
+          ],
+          "is_over": true
+        },
+        {
+          "id": 3,
+          "goes_on_from": 2,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "visit": 2
+        }
+      ],
+      "entries": [],
+      "row": [3],
+      "shows": []
+    },
+    {
+      "case": "a later visit begins on the model of its session, whoever answered last in the one before",
+      "sessions": [
+        {
+          "id": 1,
+          "model_name": "Opus 5.6",
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" },
+          "is_over": true
+        },
+        { "id": 2, "goes_on_from": 1, "visit": 2, "model_name": "Opus 5.6" }
+      ],
+      "entries": [{ "session": 2, "seq": 1 }, { "session": 2, "seq": 2 }],
+      "row": [2],
+      "shows": ["0", "1"]
+    },
+    {
+      "case": "the first thing of a later visit is of the model that took over, whoever its CLI had put there",
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "is_over": true },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "took_over": { "from": "Opus 5.6", "because": "out_of_quota" },
+          "stand_in": {
+            "model_name": "GPT 6.2 Sol",
+            "from": "GPT 6.3 Astra",
+            "because": "flagged"
+          },
+          "is_over": true
+        },
+        {
+          "id": 3,
+          "goes_on_from": 2,
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "visit": 2
+        }
+      ],
+      "entries": [{ "session": 3, "seq": 1 }, { "session": 3, "seq": 2 }],
+      "row": [3],
+      "shows": ["Opus 5.6 → GPT 6.3 Astra #0 ┆", "0 ┆", "1 …"]
+    },
+    {
+      "case": "the first answer of a later visit is of the one that answered last in the visit before",
+      "sessions": [
+        {
+          "id": 1,
+          "model_name": "Opus 5.6",
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" },
+          "is_over": true
+        },
+        { "id": 2, "goes_on_from": 1, "visit": 2, "model_name": "Opus 5.6" }
+      ],
+      "entries": [
+        {
+          "session": 2,
+          "seq": 1,
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+        },
+        { "session": 2, "seq": 2 }
+      ],
+      "row": [2],
+      "shows": ["Opus 5.6 → Opus 4.8 #0 ┆", "0 ┴", "1"]
+    },
+    {
+      "case": "the same one comes in again after the first thing of a later visit",
+      "sessions": [
+        {
+          "id": 1,
+          "model_name": "Opus 5.6",
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" },
+          "is_over": true
+        },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "visit": 2,
+          "model_name": "Opus 5.6",
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+        }
+      ],
+      "entries": [
+        { "session": 2, "seq": 1 },
+        {
+          "session": 2,
+          "seq": 2,
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+        }
+      ],
+      "row": [2],
+      "shows": ["0", "Opus 5.6 → Opus 4.8 #0 ┆", "1 …"]
+    }
+  ],
+  "steps": [
+    {
+      "case": "nobody opened it yet",
+      "visits": 0,
+      "seats": [{ "role": "builder", "cli": "claude", "model": "Opus 5.6 · High" }],
+      "sessions": [],
+      "agents": [{ "figure": "Opus 5.6 · High" }]
+    },
+    {
+      "case": "the last conversation of this visit, whoever took over in it",
+      "visits": 1,
+      "seats": [{ "role": "builder", "cli": "claude", "model": "Opus 5.6 · High" }],
+      "sessions": [
+        { "id": 1, "model_name": "Opus 5.6", "is_over": true },
+        {
+          "id": 2,
+          "goes_on_from": 1,
+          "runner": "reviewer",
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "took_over": { "from": "Opus 5.6", "because": "flagged" }
+        }
+      ],
+      "agents": [{ "figure": "Opus 5.6 → GPT 6.3 Astra (flagged request)" }]
+    },
+    {
+      "case": "a conversation that began on the visit before",
+      "visits": 2,
+      "seats": [{ "role": "builder", "cli": "claude", "model": "Opus 5.6 · High" }],
+      "sessions": [
+        {
+          "id": 1,
+          "model_name": "Opus 5.6",
+          "is_over": true,
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+        },
+        { "id": 2, "goes_on_from": 1, "visit": 2, "model_name": "Opus 5.6" }
+      ],
+      "agents": [{ "figure": "Opus 5.6 + Opus 4.8 (flagged request)" }]
+    },
+    {
+      "case": "a person started it again, and nobody opened it yet",
+      "visits": 2,
+      "seats": [{ "role": "builder", "cli": "claude", "model": "Opus 5.6 · High" }],
+      "sessions": [{ "id": 1, "model_name": "Haiku 5.5", "is_over": true }],
+      "agents": [{ "figure": "Opus 5.6 · High" }]
+    },
+    {
+      "case": "each reviewer on its own, by the role it has and not by the runner that took over",
+      "visits": 1,
+      "seats": [
+        { "role": "critic", "cli": "claude", "model": "Opus 5.6 · High" },
+        { "role": "reader", "cli": "codex", "model": "GPT 6.3 Astra · Medium" },
+        { "role": "tester", "cli": null, "model": "Antigravity default" }
+      ],
+      "sessions": [
+        { "id": 1, "review_role": "critic", "runner": "critic", "model_name": "Opus 5.6", "is_over": true },
+        { "id": 2, "review_role": "reader", "runner": "reader", "provider": "codex", "model_name": "GPT 6.3 Astra" },
+        {
+          "id": 3,
+          "goes_on_from": 1,
+          "review_role": "critic",
+          "runner": "reader",
+          "provider": "codex",
+          "model_name": "GPT 6.2 Sol",
+          "took_over": { "from": "Opus 5.6", "because": "down" }
+        }
+      ],
+      "agents": [
+        { "role": "critic", "figure": "Opus 5.6 → GPT 6.2 Sol (no answer)" },
+        { "role": "reader", "figure": "GPT 6.3 Astra" },
+        { "role": "tester", "figure": "Antigravity default" }
+      ]
+    },
+    {
+      "case": "tasks at the same time that read the same are one",
+      "visits": 1,
+      "seats": [{ "role": "builder", "cli": "claude", "model": "Opus 5.6 · High" }],
+      "sessions": [
+        { "id": 1, "task": "cap", "model_name": "Opus 5.6", "effort": "high" },
+        { "id": 2, "task": "overflow", "model_name": "Opus 5.6", "effort": "high" }
+      ],
+      "agents": [{ "figure": "Opus 5.6 · High" }]
+    },
+    {
+      "case": "tasks are told apart once another model works in one of them",
+      "visits": 1,
+      "seats": [{ "role": "builder", "cli": "claude", "model": "Opus 5.6 · High" }],
+      "sessions": [
+        { "id": 1, "task": "cap", "model_name": "Opus 5.6", "effort": "high" },
+        { "id": 2, "task": "overflow", "model_name": "Opus 5.6", "effort": "high", "is_over": true },
+        {
+          "id": 3,
+          "goes_on_from": 2,
+          "task": "overflow",
+          "runner": "reviewer",
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "took_over": { "from": "Opus 5.6", "because": "flagged" }
+        }
+      ],
+      "agents": [
+        { "role": "cap", "figure": "Opus 5.6 · High" },
+        { "role": "overflow", "figure": "Opus 5.6 → GPT 6.3 Astra (flagged request)" }
+      ]
+    },
+    {
+      "case": "a run whose steps say no seats has its conversations alone",
+      "visits": 1,
+      "seats": [],
+      "sessions": [{ "id": 1, "model_name": "Haiku 5.5" }],
+      "agents": [{ "figure": "Haiku 5.5" }]
+    },
+    {
+      "case": "a step with no seats that nobody opened",
+      "visits": 0,
+      "seats": [],
+      "sessions": [],
+      "agents": []
+    },
+    {
+      "case": "a reviewer whose review of the visit before stays",
+      "visits": 2,
+      "seats": [
+        { "role": "critic", "cli": "claude", "model": "Opus 5.6 · High" },
+        { "role": "reader", "cli": "codex", "model": "GPT 6.3 Astra · Medium" }
+      ],
+      "review_roles": { "critic": null, "reader": 2 },
+      "sessions": [
+        {
+          "id": 1,
+          "review_role": "critic",
+          "runner": "critic",
+          "model_name": "Opus 5.6",
+          "is_over": true
+        },
+        {
+          "id": 2,
+          "review_role": "reader",
+          "runner": "reader",
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "is_over": true,
+          "stand_in": { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" }
+        },
+        {
+          "id": 3,
+          "review_role": "critic",
+          "runner": "critic",
+          "visit": 2,
+          "model_name": "Haiku 5.5"
+        }
+      ],
+      "agents": [
+        { "role": "critic", "figure": "Haiku 5.5" },
+        { "role": "reader", "figure": "GPT 6.3 Astra → GPT 6.2 Sol (flagged request)" }
+      ]
+    },
+    {
+      "case": "the same once the step is over, whatever the run changed since",
+      "visits": 2,
+      "seats": [
+        { "role": "critic", "cli": "claude", "model": "Opus 5.6 · High" },
+        { "role": "reader", "cli": "codex", "model": "GPT 6.3 Astra · Medium" }
+      ],
+      "status": "finished",
+      "review_roles": { "critic": null, "reader": null },
+      "sessions": [
+        {
+          "id": 1,
+          "review_role": "critic",
+          "runner": "critic",
+          "model_name": "Opus 5.6",
+          "is_over": true
+        },
+        {
+          "id": 2,
+          "review_role": "reader",
+          "runner": "reader",
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "is_over": true,
+          "stand_in": { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" }
+        },
+        {
+          "id": 3,
+          "review_role": "critic",
+          "runner": "critic",
+          "visit": 2,
+          "model_name": "Haiku 5.5"
+        }
+      ],
+      "agents": [
+        { "role": "critic", "figure": "Haiku 5.5" },
+        { "role": "reader", "figure": "GPT 6.3 Astra → GPT 6.2 Sol (flagged request)" }
+      ]
+    },
+    {
+      "case": "a reviewer that starts again, and nobody opened it yet",
+      "visits": 2,
+      "seats": [
+        { "role": "critic", "cli": "claude", "model": "Opus 5.6 · High" },
+        { "role": "reader", "cli": "codex", "model": "GPT 6.3 Astra · Medium" }
+      ],
+      "review_roles": { "critic": null, "reader": null },
+      "sessions": [
+        {
+          "id": 1,
+          "review_role": "critic",
+          "runner": "critic",
+          "model_name": "Opus 5.6",
+          "is_over": true
+        },
+        {
+          "id": 2,
+          "review_role": "reader",
+          "runner": "reader",
+          "provider": "codex",
+          "model_name": "GPT 6.3 Astra",
+          "is_over": true,
+          "stand_in": { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" }
+        }
+      ],
+      "agents": [
+        { "role": "critic", "figure": "Opus 5.6 · High" },
+        { "role": "reader", "figure": "GPT 6.3 Astra · Medium" }
+      ]
+    }
+  ]
+}

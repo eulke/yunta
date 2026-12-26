@@ -7,10 +7,12 @@ use std::sync::{Arc, Mutex};
 pub use futures_util::future::BoxFuture;
 use globset::GlobSet;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use yunta_domain::document::TokenTotals;
 use yunta_domain::launch::SandboxBackend;
+use yunta_domain::session_model::RelayCause;
 use yunta_sandbox::confinement::{canonicalize_best_effort, SandboxError};
 use yunta_sandbox::env::SecretRedactor;
 use yunta_sandbox::process::{ProcessMark, WatchdogViolation};
@@ -204,7 +206,9 @@ pub enum StopReason {
     EndTurn,
     Interrupted,
     MaxTokens,
-    Error { message: String },
+    /// The provider did not finish the turn, for this cause. The turn is the one that says it, so
+    /// whoever waits for its end knows why, and the session stays open until it is closed.
+    Failed(SessionFailureCause),
 }
 
 /// Classified cause when a session ends abnormally.
@@ -223,6 +227,10 @@ pub enum SessionFailureCause {
     /// The provider does not run the model the session asked for: it does not exist, or the
     /// account has no access to it.
     RefusedModel { message: String },
+    /// The model does not take the request because it was flagged as unsafe, and the session was
+    /// asked to end there ([`WhenFlagged::HandsOver`]) or its CLI has no other model to go on
+    /// with.
+    FlaggedRequest { message: String },
     /// Malformed protocol frame or unexpected provider error.
     ProtocolError { message: String },
     /// Child process exited abnormally or was killed.
@@ -241,8 +249,23 @@ pub enum SessionFailureCause {
 }
 
 impl SessionFailureCause {
-    /// Whether the provider refused the account or the model. The session has no later turn: the
-    /// same request meets the same answer until something outside it changes.
+    /// What the CLI, or the process it ran as, said of it.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Limit { message, .. }
+            | Self::QuotaExhausted { message }
+            | Self::RefusedAuthentication { message }
+            | Self::RefusedModel { message }
+            | Self::FlaggedRequest { message }
+            | Self::ProtocolError { message } => message,
+            Self::Died { stderr_tail, .. } => stderr_tail,
+            Self::Silent | Self::CapExceeded { .. } => "",
+        }
+    }
+
+    /// Whether the provider refused the account or the model, or the model the request: the same
+    /// request meets the same answer until something outside the session changes.
     #[must_use]
     pub fn is_refusal(&self) -> bool {
         matches!(
@@ -251,6 +274,7 @@ impl SessionFailureCause {
                 | Self::Limit { .. }
                 | Self::RefusedAuthentication { .. }
                 | Self::RefusedModel { .. }
+                | Self::FlaggedRequest { .. }
         )
     }
 }
@@ -289,9 +313,11 @@ pub enum SessionEvent {
         message: String,
     },
     CapabilityDegraded(DegradedCapability),
-    /// Concrete model identifier resolved asynchronously by a provider after session startup.
-    ModelResolved {
-        model: String,
+    /// The model that answers from here on, and whether it goes on with the work of the session.
+    /// [`SessionEvent::model`] makes it.
+    Model {
+        report: ModelReport,
+        decision: PermissionDecision,
     },
     TurnEnded {
         turn_id: String,
@@ -303,9 +329,75 @@ pub enum SessionEvent {
     Ended(SessionEnd),
 }
 
+impl SessionEvent {
+    /// `report` of a session of `policy`, once that policy heard it. A driver makes it before it
+    /// reads on: what its CLI asks next can come before anybody reads this event.
+    #[must_use]
+    pub fn model(policy: &dyn PolicyBroker, report: ModelReport) -> Self {
+        let decision = policy.authorize_model(&report);
+        Self::Model { report, decision }
+    }
+}
+
+/// What a CLI says of the model that answers in its session from here on, as it says it. What it
+/// means for the session is read in one place, [`yunta_domain::session_model::SessionModel`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelReport {
+    /// As the CLI, or its gateway, writes it.
+    pub model: String,
+    /// The level it runs at, when the CLI says it.
+    pub effort: Option<String>,
+    /// The model it runs in place of, when the CLI says that it replaced one.
+    pub instead_of: Option<String>,
+    /// Why, when the CLI says it.
+    pub because: Option<RelayCause>,
+}
+
+impl ModelReport {
+    /// A report that says the model and nothing more.
+    #[must_use]
+    pub fn of(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// What a driver reported last of its session's model. A CLI names it in every turn and in every
+/// answer, and only what is new is reported.
+#[derive(Debug, Default)]
+pub(crate) struct LastReport(Option<ModelReport>);
+
+impl LastReport {
+    /// `report`, when it says something the last one did not.
+    pub(crate) fn news(&mut self, report: ModelReport) -> Option<ModelReport> {
+        let known = self.0.take().filter(|last| last.model == report.model);
+        let known = known.unwrap_or_else(|| ModelReport::of(""));
+        let now = ModelReport {
+            model: report.model.clone(),
+            effort: report.effort.clone().or_else(|| known.effort.clone()),
+            instead_of: (report.instead_of.clone()).or_else(|| known.instead_of.clone()),
+            because: report.because.or(known.because),
+        };
+        let is_news = now != known;
+        self.0 = Some(now);
+        is_news.then_some(report)
+    }
+}
+
+/// The name at `pointer` in `message`, without the space around it. `None` when it says none.
+pub(crate) fn name_at(message: &Value, pointer: &str) -> Option<String> {
+    let name = message.pointer(pointer)?.as_str()?.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 /// Broker queried by protocol drivers before approving reads, file writes or shell commands,
 /// and notified only after a file write completes without error.
 pub trait PolicyBroker: Send + Sync {
+    /// Whether the model that `report` names goes on with the work of the session. After one that
+    /// does not, no write and no command is approved.
+    fn authorize_model(&self, report: &ModelReport) -> PermissionDecision;
     /// Whether a tool may read `path`. Only a read the CLI asks about gets here: none asks about
     /// the directory it works in, and Codex asks about none. It reads through commands, or
     /// through [`SessionSpec::reading_tools`].
@@ -316,7 +408,8 @@ pub trait PolicyBroker: Send + Sync {
 }
 
 /// Standard [`PolicyBroker`] enforcing `tree` containment, writable globs,
-/// protected path and glob carve-outs, and command allow/deny policy.
+/// protected path and glob carve-outs, and command allow/deny policy. It has nothing to say of
+/// models.
 pub struct DefaultPolicyBroker {
     tree: PathBuf,
     writable_patterns: Mutex<Vec<String>>,
@@ -433,6 +526,10 @@ pub(crate) fn may_name_another_place(name: &Path) -> bool {
 }
 
 impl PolicyBroker for DefaultPolicyBroker {
+    fn authorize_model(&self, _report: &ModelReport) -> PermissionDecision {
+        PermissionDecision::Allow
+    }
+
     fn authorize_read(&self, path: &Path) -> PermissionDecision {
         let Some(roots) = &self.readable else {
             return PermissionDecision::Allow;
@@ -499,6 +596,15 @@ pub(crate) struct CodexGatewayOverride {
     pub env_key: Option<String>,
 }
 
+/// What becomes of a request that its model does not take because it was flagged as unsafe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhenFlagged {
+    /// The CLI goes on with the model it chooses.
+    CliChooses,
+    /// The session ends, because another one takes over its work.
+    HandsOver,
+}
+
 /// A tool that reads, served by Yunta to a CLI that runs nothing itself in this session. Not one
 /// of the run's own tools, which a session reaches through [`SessionSpec::mcp_socket`].
 #[derive(Clone)]
@@ -529,6 +635,7 @@ pub struct SessionSpec {
     pub launch: ProviderLaunch,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub when_flagged: WhenFlagged,
     pub system_prompt: Option<String>,
     pub tree: PathBuf,
     pub session_dir: PathBuf,
@@ -551,8 +658,9 @@ pub trait SessionControl: Send + Sync {
     fn interrupt(&self) -> BoxFuture<'_, Result<(), ProviderError>>;
     fn close(&self) -> BoxFuture<'_, Result<(), ProviderError>>;
     fn resume_handle(&self) -> Option<String>;
-    /// Concrete model identifier reported by the provider for this session when known.
-    fn resolved_model(&self) -> Option<String> {
+    /// What the CLI said of its model while the session opened, when it says it that early. What
+    /// it says later comes as [`SessionEvent::Model`].
+    fn opened_with(&self) -> Option<ModelReport> {
         None
     }
     /// Candidate models advertised by the provider during session open when known.

@@ -176,7 +176,10 @@
       "name": "reviewer-alt",
       "provider": "antigravity",
       "rule": "Antigravity default",
-      "fallback": ["reviewer", "builder"]
+      "fallback": [
+        { "kind": "runner", "name": "reviewer" },
+        { "kind": "runner", "name": "builder" }
+      ]
     },
     {
       "name": "fixer",
@@ -190,7 +193,7 @@
         "effort": "medium"
       },
       "effort": "medium",
-      "fallback": ["builder"]
+      "fallback": [{ "kind": "runner", "name": "builder" }]
     }
   ],
   "recent_runs": [
@@ -3444,6 +3447,33 @@
         { "step": "start" },
         { "step": "start_sent", "workflow": "tidy", "request": "Tidy the docs" },
         { "step": "run_started" }
+      ]
+    },
+    {
+      "name": "the_page_of_a_run_warns_of_what_its_screen_had_not",
+      "rule": "A start is judged again, so its answer can warn of more than the screen did. The page of the run says what is new, and nothing twice.",
+      "steps": [
+        { "step": "open" },
+        { "step": "preflight_sent", "workflow": "acme/build" },
+        { "step": "pick_workflow", "workflow": "tidy" },
+        { "step": "preflight_sent", "workflow": "tidy" },
+        {
+          "step": "report",
+          "warnings": ["Fixed pins in .yunta/config.yaml match a starter template: reviewer."]
+        },
+        { "step": "type", "field": "request", "text": "Tidy the docs" },
+        { "step": "start" },
+        { "step": "start_sent", "workflow": "tidy", "request": "Tidy the docs" },
+        {
+          "step": "run_started",
+          "warnings": [
+            "Fixed pins in .yunta/config.yaml match a starter template: reviewer.",
+            "Claude Code does not list `claude-opus-6-0`. Yunta passes it as you wrote it."
+          ],
+          "says": [
+            "Claude Code does not list `claude-opus-6-0`. Yunta passes it as you wrote it."
+          ]
+        }
       ]
     },
     {

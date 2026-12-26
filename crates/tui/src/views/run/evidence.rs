@@ -508,7 +508,8 @@ impl<'a> Tells<'a> {
         let last = task.sessions.last();
         for session in &task.sessions {
             let works = task.state == ThreadTaskState::Working && Some(session) == last;
-            let pieces = thread::talk(self.screen, memo, self.pen, session, works);
+            let row = &task.sessions;
+            let pieces = thread::talk(self.screen, memo, self.pen, row, session, works);
             for piece in pieces {
                 self.rows(piece.rows.iter().cloned());
             }

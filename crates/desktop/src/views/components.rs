@@ -1,13 +1,20 @@
 //! Shared window chrome, route indicators and run identity. Route chips use the
 //! daemon's walk, including the node holding a decision even if it is on standby.
 
-use gpui::{div, prelude::*, svg, Div, FontWeight, Hsla, SharedString, Stateful, Svg};
+use std::time::Duration;
+
+use gpui::{
+    div, percentage, prelude::*, svg, App, Div, ElementId, FontWeight, Hsla, SharedString,
+    Stateful, Svg, Transformation, Window,
+};
 use yunta_domain::config::KnownCli;
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::NodePath;
+use yunta_domain::relay::{Figure, Joint};
 use yunta_protocol::views::RunView;
 
-use crate::theme::DesktopTheme;
+use super::arrival::time_gone;
+use crate::theme::{eased, DesktopTheme};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Icon {
@@ -55,6 +62,7 @@ pub(crate) enum Icon {
     Back,
     Warning,
     Spinner,
+    Swap,
     More,
     Help,
     Branch,
@@ -108,6 +116,7 @@ impl Icon {
             Self::Back => "M 15 6L9 12L15 18",
             Self::Warning => "M 21.7 18L13.7 4Q12 1.5 10.3 4L2.3 18Q1.3 21 4 21H20Q22.7 21 21.7 18M 12 9V13M 12 17V17.1",
             Self::Spinner => "M 21 12A9 9 0 1 1 14.8 3.4",
+            Self::Swap => "M 16 3L20 7L16 11M 20 7H4M 8 21L4 17L8 13M 4 17H20",
             Self::More => "M 6 12A1 1 0 1 1 4 12A1 1 0 1 1 6 12M 13 12A1 1 0 1 1 11 12A1 1 0 1 1 13 12M 20 12A1 1 0 1 1 18 12A1 1 0 1 1 20 12",
             Self::Help => "M 22 12A10 10 0 1 1 2 12A10 10 0 1 1 22 12M 9 9A3 3 0 0 1 15 10Q15 12 12 13M 12 17V17.1",
             Self::Branch => "M 6 3V15M 21 6A3 3 0 1 1 15 6A3 3 0 1 1 21 6M 9 18A3 3 0 1 1 3 18A3 3 0 1 1 9 18M 18 9A9 9 0 0 1 9 18",
@@ -121,6 +130,48 @@ impl Icon {
             .size(t.scaled(size))
             .flex_shrink_0()
             .text_color(color)
+    }
+}
+
+/// Long enough to see which way a chevron turns.
+const TURN: Duration = Duration::from_millis(160);
+
+/// The chevron of a line that opens what is under it. It turns down when the line opens and back
+/// when it closes, and stands still where it was open or closed when it came on screen.
+#[derive(IntoElement)]
+pub(crate) struct Chevron {
+    pub(crate) id: ElementId,
+    pub(crate) open: bool,
+    pub(crate) size: f32,
+    pub(crate) theme: DesktopTheme,
+}
+
+impl RenderOnce for Chevron {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            id,
+            open,
+            size,
+            theme: t,
+        } = self;
+        let turn = window.use_keyed_state(id, cx, |_, _| (open, None));
+        let (was_open, since) = *turn.read(cx);
+        let since = if was_open == open {
+            since
+        } else {
+            let now = Some(cx.background_executor().now());
+            turn.update(cx, |turn, _| *turn = (open, now));
+            now
+        };
+        let gone = time_gone(since, TURN, cx);
+        if gone.is_some() {
+            window.request_animation_frame();
+        }
+        let gone = gone.map_or(1., |gone| eased(t.tokens.motion.standard, gone));
+        let down = if open { gone } else { 1. - gone };
+        Icon::Next
+            .draw(&t, size, t.ink_muted())
+            .with_transformation(Transformation::rotate(percentage(0.25 * down)))
     }
 }
 
@@ -138,6 +189,44 @@ pub(crate) fn agent_mark(cli: Option<KnownCli>, t: &DesktopTheme, size: f32, col
         .size(t.scaled(size))
         .flex_shrink_0()
         .text_color(color)
+}
+
+/// The models of `figure`, each in lines of `line`. The one that gave its place reads muted.
+pub(crate) fn figure_parts(figure: &Figure, line: f32, t: &DesktopTheme) -> Vec<Div> {
+    let is_alone = figure.parts().count() == 1;
+    let parts = figure.parts().map(|(joint, part)| {
+        let middle = |sign: Svg| div().h(t.scaled(line)).flex().items_center().child(sign);
+        let mark = part
+            .marked
+            .then(|| middle(agent_mark(part.cli, t, 14., t.ink_muted())));
+        let joint = joint.map(|joint| match joint {
+            Joint::Then => middle(Icon::Arrow.draw(t, 13., t.border_strong())),
+            Joint::And => div().text_color(t.ink_muted()).child(joint.sign()),
+        });
+        let ink = if part.muted {
+            t.ink_muted()
+        } else {
+            t.ink_primary()
+        };
+        div()
+            .min_w_0()
+            .flex()
+            .items_start()
+            .gap(t.scaled(6.))
+            .line_height(t.scaled(line))
+            .children(joint)
+            .children(mark)
+            .child(
+                div()
+                    .min_w_0()
+                    .when(!is_alone, |name| name.text_color(ink))
+                    .when(!is_alone && !part.muted, |name| {
+                        name.font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .child(SharedString::from(part.words())),
+            )
+    });
+    parts.collect()
 }
 
 /// The name of a model or of its rule beside the mark of the agent that runs it.

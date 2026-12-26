@@ -19,14 +19,15 @@ use serde_json::json;
 use yunta_domain::id::RunId;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    Method, ModelRefresh, ProjectParams, RunPreflightParams, RunStartParams,
+    Method, ModelRefresh, ProjectParams, RunPreflightParams, RunStartParams, RunStartResult,
 };
-use yunta_protocol::views::{PreflightReport, ProjectView, ProviderModelsView, RunView};
+use yunta_protocol::views::{PreflightReport, ProjectView, ProviderModelsView};
 use yunta_render::new_run::{Action, Call, Question, Reaction, Remedy};
 
 use super::{daemon_switched_err, DaemonConnection};
 use crate::new_run::{NewRunPlace, StartAccess};
 use crate::preview;
+use crate::run_window::RunPlace;
 use crate::workspace::{ConnectionState, FactorySection, StatusNotice};
 
 impl DaemonConnection {
@@ -239,28 +240,41 @@ impl DaemonConnection {
             self.refuse_new_run(&place, error, cx);
             return;
         }
-        let answer = self.ask::<RunView, _>(Method::RunStart, params);
+        let answer = self.ask::<RunStartResult, _>(Method::RunStart, params);
         cx.spawn(async move |conn, cx| {
             let answer = answer.await;
             // best-effort: the connection lives as long as the app.
             let _ = conn.update(cx, |conn, cx| match answer {
-                Ok(run) => conn.show_started_run(&place, run, cx),
+                Ok(started) => conn.show_started_run(&place, started, cx),
                 Err(error) => conn.refuse_new_run(&place, error, cx),
             });
         })
         .detach();
     }
 
-    fn show_started_run(&self, place: &NewRunPlace, run: RunView, cx: &mut Context<Self>) {
+    fn show_started_run(
+        &self,
+        place: &NewRunPlace,
+        started: RunStartResult,
+        cx: &mut Context<Self>,
+    ) {
+        let RunStartResult { run, warnings } = started;
         let here = self.is_on_daemon(place, cx);
         let shown = self.store.update(cx, |s, cx| {
             cx.notify();
-            let waited = s.new_run_started(place);
+            let id = run.id.clone();
+            if here {
+                s.apply_run_update(run);
+            }
+            let (waited, new) = s.new_run_started(place, warnings);
+            let began = RunPlace {
+                daemon: place.daemon.clone(),
+                run: id.clone(),
+            };
+            s.run_began_with(began, &new);
             if !here {
                 return false;
             }
-            let id = run.id.clone();
-            s.apply_run_update(run);
             if waited {
                 s.show_run_for_new_run(&id, cx.background_executor().now());
             }

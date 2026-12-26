@@ -59,6 +59,38 @@ pub struct JiraApiConfig {
     pub api_token: String,
 }
 
+/// What a comment is about, which tells it from the other comments of its issue when Jira takes
+/// one and its answer gets lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentCause<'a> {
+    /// An event of a run, by its position.
+    Event { run_id: &'a str, position: u64 },
+    /// A command a person gave on the issue, by the delivery that brought it. It names no run,
+    /// because a command can be refused for there being none.
+    Command { delivery: &'a str },
+}
+
+impl CommentCause<'_> {
+    /// The members of the comment's hidden property that name it.
+    fn members(self) -> Vec<(&'static str, Value)> {
+        match self {
+            Self::Event { run_id, position } => vec![
+                ("run_id", json!(run_id)),
+                ("event_position", json!(position)),
+            ],
+            Self::Command { delivery } => vec![("webhook_event_id", json!(delivery))],
+        }
+    }
+
+    /// Whether `property`, the hidden one of a comment, names it.
+    fn is_of(self, property: &Value) -> bool {
+        let members = self.members();
+        members
+            .iter()
+            .all(|(member, named)| property.get(member) == Some(named))
+    }
+}
+
 /// Real Jira REST API v3 client for posting ADF comments, issue transitions, and PR remote links.
 #[derive(Clone)]
 pub struct JiraApiClient {
@@ -102,14 +134,13 @@ impl JiraApiClient {
         })
     }
 
-    /// Checks whether a comment carrying `yunta.bridge` metadata for `(run_id, event_position)`
+    /// Checks whether a comment carrying `yunta.bridge` metadata for `cause`
     /// already exists on `issue_key` across all comment pages (newest-first, up to `100,000`
     /// comments) so retries after ambiguous POST failures or restarts do not duplicate comments.
     pub async fn has_delivery_comment(
         &self,
         issue_key: &str,
-        run_id: &str,
-        event_position: u64,
+        cause: CommentCause<'_>,
     ) -> Result<bool, ProtocolError> {
         let mut start_at = 0usize;
         for _ in 0..MAX_JIRA_COMMENT_RECONCILE_PAGES {
@@ -165,16 +196,7 @@ impl JiraApiClient {
                         props.iter().any(|prop| {
                             prop.get("key").and_then(Value::as_str)
                                 == Some(JIRA_BRIDGE_PROPERTY_KEY)
-                                && prop
-                                    .get("value")
-                                    .and_then(|v| v.get("run_id"))
-                                    .and_then(Value::as_str)
-                                    == Some(run_id)
-                                && prop
-                                    .get("value")
-                                    .and_then(|v| v.get("event_position"))
-                                    .and_then(Value::as_u64)
-                                    == Some(event_position)
+                                && prop.get("value").is_some_and(|value| cause.is_of(value))
                         })
                     })
             }) {
@@ -219,36 +241,26 @@ impl JiraApiClient {
 
     /// Posts an Atlassian Document Format (ADF) comment with hidden anti-loop metadata property.
     ///
-    /// When `event_position` is present, reconciles existing comments before retrying an ambiguous
-    /// 5xx or network error so a committed comment whose response was dropped is never duplicated.
+    /// Reconciles existing comments before retrying an ambiguous 5xx or network error so a
+    /// committed comment whose response was dropped is never duplicated.
     pub async fn post_comment(
         &self,
         issue_key: &str,
         adf: &Value,
-        run_id: &str,
-        event_position: Option<u64>,
+        cause: CommentCause<'_>,
     ) -> Result<(), ProtocolError> {
         let url = self.issue_endpoint(issue_key, "comment")?;
-        let mut prop_val = json!({
-            "origin": "bridge-jira",
-            "run_id": run_id,
-        });
-        if let Some(pos) = event_position {
-            if let Some(obj) = prop_val.as_object_mut() {
-                obj.insert("event_position".to_string(), json!(pos));
-            }
-        }
+        let origin = ("origin", json!("bridge-jira"));
+        let members = std::iter::once(origin).chain(cause.members());
+        let property: serde_json::Map<String, Value> = members
+            .map(|(member, named)| (member.to_owned(), named))
+            .collect();
         let payload = json!({
             "body": adf,
-            "properties": [
-                {
-                    "key": JIRA_BRIDGE_PROPERTY_KEY,
-                    "value": prop_val
-                }
-            ]
+            "properties": [{ "key": JIRA_BRIDGE_PROPERTY_KEY, "value": property }],
         });
-        let reconcile = event_position.map(|pos| (issue_key, run_id, pos));
-        self.post_json(&url, &payload, reconcile).await
+        self.post_json(&url, &payload, Some((issue_key, cause)))
+            .await
     }
 
     /// Transitions a Jira issue to `transition_id`.
@@ -301,7 +313,7 @@ impl JiraApiClient {
         &self,
         url: &Url,
         payload: &Value,
-        reconcile_comment: Option<(&str, &str, u64)>,
+        reconcile_comment: Option<(&str, CommentCause<'_>)>,
     ) -> Result<(), ProtocolError> {
         let mut backoff = ExponentialBuilder::default()
             .with_min_delay(Duration::from_millis(JIRA_API_RETRY_MIN_MS))
@@ -326,8 +338,8 @@ impl JiraApiClient {
                 {
                     let status = resp.status();
                     if status.is_server_error() {
-                        if let Some((issue_key, run_id, pos)) = reconcile_comment {
-                            match self.has_delivery_comment(issue_key, run_id, pos).await {
+                        if let Some((issue_key, cause)) = reconcile_comment {
+                            match self.has_delivery_comment(issue_key, cause).await {
                                 Ok(true) => return Ok(()),
                                 Ok(false) => {}
                                 Err(lookup_err) => return Err(lookup_err),
@@ -373,8 +385,8 @@ impl JiraApiClient {
                     ));
                 }
                 Err(err) => {
-                    if let Some((issue_key, run_id, pos)) = reconcile_comment {
-                        match self.has_delivery_comment(issue_key, run_id, pos).await {
+                    if let Some((issue_key, cause)) = reconcile_comment {
+                        match self.has_delivery_comment(issue_key, cause).await {
                             Ok(true) => return Ok(()),
                             Ok(false) => {}
                             Err(lookup_err) => return Err(lookup_err),
@@ -453,15 +465,10 @@ mod tests {
                 "/rest/api/3/issue/{key}/comment",
                 post(
                     |State(st): State<WireState>, Json(body): Json<Value>| async move {
-                        let attempt = st
-                            .post_attempts
+                        st.post_attempts
                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         st.comments.lock().unwrap().push(body);
-                        if attempt == 0 {
-                            (StatusCode::INTERNAL_SERVER_ERROR, "ambiguous gateway drop")
-                        } else {
-                            (StatusCode::CREATED, "ok")
-                        }
+                        (StatusCode::INTERNAL_SERVER_ERROR, "ambiguous gateway drop")
                     },
                 )
                 .get(|State(st): State<WireState>| async move {
@@ -489,17 +496,23 @@ mod tests {
             &ClientCaBundle::default(),
         )
         .unwrap();
-        client
-            .post_comment("PAY-42", &json!({ "type": "doc" }), "run-123", Some(7))
-            .await
-            .expect("ambiguous 500 should reconcile via GET /comment and succeed");
+        let event = CommentCause::Event {
+            run_id: "run-123",
+            position: 7,
+        };
+        for cause in [event, CommentCause::Command { delivery: "ev-7" }] {
+            client
+                .post_comment("PAY-42", &json!({ "type": "doc" }), cause)
+                .await
+                .expect("ambiguous 500 should reconcile via GET /comment and succeed");
+        }
 
         assert_eq!(
             post_attempts.load(std::sync::atomic::Ordering::SeqCst),
-            1,
+            2,
             "committed comment must not be posted a second time after reconciliation"
         );
-        assert_eq!(comments.lock().unwrap().len(), 1);
+        assert_eq!(comments.lock().unwrap().len(), 2);
         server.abort();
     }
 
@@ -539,7 +552,14 @@ mod tests {
         )
         .unwrap();
         let err = client
-            .post_comment("PAY-42", &json!({ "type": "doc" }), "run-123", Some(9))
+            .post_comment(
+                "PAY-42",
+                &json!({ "type": "doc" }),
+                CommentCause::Event {
+                    run_id: "run-123",
+                    position: 9,
+                },
+            )
             .await
             .expect_err("failed reconciliation lookup must abort retry rather than double-posting");
         assert_eq!(err.code, ErrorCode::Unavailable);
@@ -627,7 +647,14 @@ mod tests {
         )
         .unwrap();
         client
-            .post_comment("PAY-550", &json!({ "type": "doc" }), "run-550", Some(42))
+            .post_comment(
+                "PAY-550",
+                &json!({ "type": "doc" }),
+                CommentCause::Event {
+                    run_id: "run-550",
+                    position: 42,
+                },
+            )
             .await
             .expect("marker at comment #540 must be found across paginated GET responses");
         assert_eq!(

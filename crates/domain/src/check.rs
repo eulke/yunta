@@ -19,8 +19,9 @@ use crate::expr::{
 };
 use crate::id::{NodeId, NodePath, OptionId, OutputName, RunnerName};
 use crate::workflow::{
-    FailureRoute, GateOption, IfMissing, InputType, NetworkSpec, Node, NodeCriterion, NodeKind,
-    OutputType, PermissionsMode, PromptSource, ReadKind, ScopeSpec, TaskPlanSource, Workflow,
+    FailureRoute, GateOption, IfMissing, Independence, InputType, NetworkSpec, Node, NodeCriterion,
+    NodeKind, OutputType, PermissionsMode, PromptSource, ReadKind, ScopeSpec, TaskPlanSource,
+    Workflow,
 };
 use crate::yaml::SourceSpan;
 
@@ -1743,34 +1744,18 @@ fn check_known_names<const WITH_CALLEES: bool>(
                 });
                 return;
             }
-            // Validate effort across the primary runner and its entire transitive `fallback:` chain
-            // so cross-layer provider `cli:` declarations cannot hide an invalid fallback effort.
-            let mut seen = BTreeSet::new();
-            let mut queue = std::collections::VecDeque::from([r.clone()]);
-            while let Some(cur_name) = queue.pop_front() {
-                if !seen.insert(cur_name.clone()) {
-                    continue;
-                }
-                let Some(runner) = config.runners.get(&cur_name) else {
-                    continue;
-                };
-                for fb in &runner.fallback {
-                    queue.push_back(fb.clone());
-                }
-                if let (Some(effort), Some(host)) = (&runner.effort, host) {
-                    if let Err((message, fix)) = crate::config::validate_runner_effort(
-                        runner.provider.as_str(),
-                        host.providers.get(&runner.provider),
-                        effort,
-                    ) {
-                        d.push(CheckDiagnostic {
-                            rule: CheckRule::KnownNames,
-                            span,
-                            node: Some(id.clone()),
-                            message: format!("runner `{cur_name}`: {message}"),
-                            fix,
-                        });
-                    }
+            let Some(host) = host else {
+                return;
+            };
+            for (name, runner) in config.runners_from([r]) {
+                for (message, fix) in runner.level_mistakes(&host.providers) {
+                    d.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span,
+                        node: Some(id.clone()),
+                        message: format!("runner `{name}`: {message}"),
+                        fix,
+                    });
                 }
             }
         };
@@ -1801,7 +1786,7 @@ fn check_known_names<const WITH_CALLEES: bool>(
 
     match &node.kind {
         NodeKind::Agent(a) => {
-            if a.independence != crate::workflow::Independence::Session && a.runners.len() < 2
+            if a.independence != Independence::Session && a.runners.len() < 2
                 || a.runners.len() > 1 && call_node_runner_override.is_some()
             {
                 diags.push(CheckDiagnostic {
@@ -2965,6 +2950,9 @@ fn check_routes<const WITH_CALLEES: bool>(
             }
             if matches!(node.kind, NodeKind::Agent(_) | NodeKind::Tasks(_)) {
                 possible.extend([FailureKind::Notes, FailureKind::Contested]);
+            }
+            if matches!(&node.kind, NodeKind::Agent(a) if a.independence != Independence::Session) {
+                possible.push(FailureKind::Independence);
             }
             if matches!(
                 node.kind,
@@ -4187,6 +4175,12 @@ nodes:
             check(yaml, CheckProfile::UntrustedSafe).unwrap();
         };
         accept(&source.replace("session: {to:", "command: {to:"));
+        let reviewed = source.replace("session: {to:", "independence: {to:");
+        accept(&reviewed);
+        reject(&reviewed.replace(
+            "    prompt: Inspect\n",
+            "    prompt: Inspect\n    runners: [inspect, inspect]\n    independence: model\n",
+        ));
         let disabled_branch = source.replace(
             "  inspect:\n",
             r#"  choose:

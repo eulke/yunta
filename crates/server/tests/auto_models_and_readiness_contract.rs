@@ -27,6 +27,7 @@ use yunta_domain::policy::OrgPolicy;
 use yunta_engine::engine::{
     load_effective_config, sanitize_config_layer_error, Clock, ConfigLayerLoadState, Engine,
 };
+use yunta_engine::exec_loop::ProviderFactory;
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{Method, Role};
@@ -38,12 +39,12 @@ use yunta_protocol::views::{
 };
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
 use yunta_providers::port::{
-    BoxFuture, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
-    SessionSpec, StopReason, Turn, Usage,
+    BoxFuture, ModelReport, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd,
+    SessionEvent, SessionSpec, StopReason, Turn, Usage,
 };
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
-use yunta_testkit::agent_double::ProtocolTestProvider;
+use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
 
 fn fixed_clock() -> Clock {
     Arc::new(Timestamp::example)
@@ -544,10 +545,11 @@ nodes:
     );
     let session_opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let opens_clone = Arc::clone(&session_opens);
-    engine.set_provider_factory(Arc::new(move |kind| {
+    let counted: ProviderFactory = Arc::new(move |kind| {
         opens_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         (ProtocolTestProvider::auto_fulfill_factory())(kind)
-    }));
+    });
+    engine.set_provider_factory(Arc::clone(&counted));
     // Claude Code listed its models and does not say which one it runs by default.
     let cli = Some(KnownCli::Claude);
     let opus = ListedModel {
@@ -679,7 +681,33 @@ nodes:
         Some(&pf_call)
     );
 
-    // 4. Bare-provider `run.resume --runner codex` (not in `config.runners`) fails closed!
+    // 4. Bare-provider `run.resume --runner codex` (not in `config.runners`) fails closed, for a
+    //    run whose step failed and is there to take.
+    let quota = ProtocolTestMode::AlwaysQuotaExhausted;
+    engine.set_provider_factory(ProtocolTestProvider::factory(
+        quota,
+        TestProviderTrace::new(),
+    ));
+    let failed_run = call_rpc(
+        &disp,
+        &local_admin(),
+        "run.start",
+        json!({ "workflow": "good-wf" }),
+    )
+    .await
+    .unwrap();
+    engine.set_provider_factory(counted);
+    let resume_err = call_rpc(
+        &disp,
+        &local_admin(),
+        "run.resume",
+        json!({ "run_id": failed_run["id"], "runner_override": "codex" }),
+    )
+    .await
+    .expect_err("bare-provider run.resume --runner codex must fail closed");
+    assert_eq!(resume_err.code, ErrorCode::Refused);
+    assert_eq!(resume_err.rule.as_deref(), Some("policy_provider_denied"));
+
     let good_run_val = call_rpc(
         &disp,
         &local_admin(),
@@ -689,17 +717,6 @@ nodes:
     .await
     .unwrap();
     let good_run_id = good_run_val["id"].as_str().unwrap().to_string();
-    let resume_err = call_rpc(
-        &disp,
-        &local_admin(),
-        "run.resume",
-        json!({ "run_id": good_run_id, "runner_override": "codex" }),
-    )
-    .await
-    .expect_err("bare-provider run.resume --runner codex must fail closed");
-    assert_eq!(resume_err.code, ErrorCode::Refused);
-    assert_eq!(resume_err.rule.as_deref(), Some("policy_provider_denied"));
-
     let other_parent = call_rpc(
         &disp,
         &local_admin(),
@@ -958,11 +975,10 @@ impl ProviderRuntime for ModelAndResumeRecordingDriver {
             let (ev_tx, ev_rx) = tokio::sync::mpsc::channel::<SessionEvent>(32);
             let mcp_socket = spec.mcp_socket.clone();
             tokio::spawn(async move {
-                // Emit async ModelResolved (mirrors Claude `system.init`).
+                // Names the model after the session opened, as the `init` of Claude Code does.
+                let named = ModelReport::of(resolved_model);
                 let _ = ev_tx
-                    .send(SessionEvent::ModelResolved {
-                        model: resolved_model,
-                    })
+                    .send(SessionEvent::model(spec.policy.as_ref(), named))
                     .await;
                 while let Some(turn) = turn_rx.recv().await {
                     let ord = turn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1695,7 +1711,8 @@ async fn unreadable_config_ingestion_fail_closed_cross_layer_effort_and_missing_
     std::fs::remove_dir_all(repo.join(".yunta/config.yaml")).unwrap();
 
     // 3. Cross-layer custom provider `cli: antigravity` in person config + invalid effort `max` on
-    //    a fallback-only runner in project config is caught by BOTH `config.check` AND `run.preflight`.
+    //    a fallback-only runner, and on a model of a list, in project config is caught by BOTH
+    //    `config.check` AND `run.preflight`.
     std::fs::write(
         person.join("config.yaml"),
         "version: 1\nproviders:\n  corp-agy:\n    cli: antigravity\n",
@@ -1707,7 +1724,7 @@ async fn unreadable_config_ingestion_fail_closed_cross_layer_effort_and_missing_
 runners:
   builder:
     provider: claude
-    fallback: [backup]
+    fallback: [backup, corp-agy/gemini-4-neon:max]
   backup:
     provider: corp-agy
     effort: max
@@ -1721,14 +1738,16 @@ runners:
     )
     .unwrap();
     assert!(!cross_chk.ok);
-    assert!(
-        cross_chk
-            .diagnostics
-            .iter()
-            .any(|d| d.rule == "invalid-effort" && d.message.contains("backup")),
-        "config.check must catch cross-layer invalid effort on fallback-only runner: {:?}",
-        cross_chk.diagnostics
-    );
+    for runner in ["`backup`", "`builder`"] {
+        assert!(
+            cross_chk
+                .diagnostics
+                .iter()
+                .any(|d| d.rule == "invalid-effort" && d.message.contains(runner)),
+            "config.check must catch the cross-layer invalid effort of {runner}: {:?}",
+            cross_chk.diagnostics
+        );
+    }
     let cross_pf: PreflightReport = serde_json::from_value(
         call_rpc(
             &disp,

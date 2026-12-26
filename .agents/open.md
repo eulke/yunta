@@ -28,12 +28,7 @@ The `idempotency` map starts empty with each daemon, so a key retried after a re
 ### Quota, credential and rate-limit causes come from the CLI's text
 Paths: `crates/providers/src/port.rs`, `crates/domain/src/event.rs`
 
-`classify_provider_error` reads those causes from the words of the CLI's error, and `SessionFailureCause::ContextExhausted` has no producer. A refused model comes from each CLI's own protocol, with the words as a fallback. The other causes follow once their driver reads one; the variant no driver produces is deleted.
-
-### A model Codex swaps on its own goes unseen
-Paths: `crates/providers/src/codex.rs`, `crates/domain/src/event.rs`
-
-Codex says with a `model/rerouted` notice that a turn runs on another model than the one asked for, and its driver drops the notice, so the run, its receipt and its cost name the model the thread opened with. The driver reads the notice, and the session records the model that ran.
+`classify_provider_error` reads those causes from the words of the CLI's error, and `SessionFailureCause::ContextExhausted` has no producer. A refused model comes from each CLI's own protocol, with the words as a fallback, and a request flagged as unsafe from that protocol alone. The other causes follow once their driver reads one; the variant no driver produces is deleted.
 
 ### A stop leaves the command of a step running
 Paths: `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/judge.rs`
@@ -79,11 +74,6 @@ Paths: `crates/cli/src/main.rs`, `crates/engine/src/engine.rs`
 Paths: `crates/domain/src/drift.rs`, `crates/engine/src/reach.rs`
 
 The runner of a node that names none is the first runner by name. A fallback that `rebind` adds under a name that sorts first becomes that runner. The default runner is a declared choice, frozen with the run.
-
-### Screens offer different answers
-Paths: `crates/bridge-slack/src/lib.rs`, `web/src/features/work/WorkPage.tsx`
-
-A bridge's answer to a decision does not say what `rebind` or `grant` applied. Every screen offers the same answers and reports what the engine applied.
 
 ### The shared scripts skip Windows
 Paths: `crates/tui/src/views/new_run.rs`, `crates/tui/src/views/model_picker.rs`, `crates/desktop/tests/desktop_contract.rs`, `crates/testkit/Cargo.toml`

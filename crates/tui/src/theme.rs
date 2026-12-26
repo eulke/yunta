@@ -332,6 +332,24 @@ impl TuiTheme {
         }
     }
 
+    /// Another model comes in (`⇄` or `~`).
+    #[must_use]
+    pub const fn relay_glyph(&self) -> &'static str {
+        match self.glyphs {
+            GlyphSet::Unicode => "⇄",
+            GlyphSet::Ascii => "~",
+        }
+    }
+
+    /// What runs down the side of what another model says (`┆` or `:`).
+    #[must_use]
+    pub const fn along_glyph(&self) -> &'static str {
+        match self.glyphs {
+            GlyphSet::Unicode => "┆",
+            GlyphSet::Ascii => ":",
+        }
+    }
+
     /// The choice in force in a list (`●` or `*`).
     #[must_use]
     pub const fn in_force_glyph(&self) -> &'static str {
@@ -468,6 +486,13 @@ impl TuiTheme {
         } else {
             [" ", " "]
         }
+    }
+
+    /// What the engine says, as a terminal shows it. The backticks mark code for a surface that has
+    /// a typeface for it.
+    #[must_use]
+    pub fn said(&self, text: &str) -> String {
+        self.words(&text.replace('`', ""))
     }
 
     /// Selected passage bar glyph (`┃` or `#`).

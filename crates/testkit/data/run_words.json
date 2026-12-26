@@ -44,7 +44,7 @@
             "marks": [
               "uncertain"
             ],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -110,7 +110,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -121,7 +121,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -138,7 +138,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -149,11 +149,11 @@
           "agents": [
             {
               "role": "reviewer",
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             },
             {
               "role": "reviewer-alt",
-              "model": "Sonnet 5.6 · High"
+              "figure": "Sonnet 5.6 · High"
             }
           ],
           "decisions": []
@@ -420,7 +420,7 @@
             "session": "01KZDTMM80KRVQKEBZ99Y1BWWW",
             "about": "plan",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -481,7 +481,7 @@
             "session": "01KZDTMM807HQF6WQYJKW2QSSR",
             "about": "spec",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -547,7 +547,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -558,7 +558,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -580,7 +580,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -591,11 +591,11 @@
           "agents": [
             {
               "role": "reviewer",
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             },
             {
               "role": "reviewer-alt",
-              "model": "Sonnet 5.6 · High"
+              "figure": "Sonnet 5.6 · High"
             }
           ],
           "decisions": []
@@ -916,7 +916,7 @@
             "session": "01KZDTMM80KRVQKEBZ99Y1BWWW",
             "about": "plan",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -977,7 +977,7 @@
             "session": "01KZDTMM807HQF6WQYJKW2QSSR",
             "about": "spec",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -1038,7 +1038,7 @@
             "session": "01KZDTMM80VAK6TB3XVXT43PPM",
             "about": "plan",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -1099,7 +1099,7 @@
             "session": "01KZDTMM80F3EYDSFX57R5FKKG",
             "about": "spec",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -1165,7 +1165,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -1176,7 +1176,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -1202,7 +1202,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -1213,11 +1213,11 @@
           "agents": [
             {
               "role": "reviewer",
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             },
             {
               "role": "reviewer-alt",
-              "model": "Sonnet 5.6 · High"
+              "figure": "Sonnet 5.6 · High"
             }
           ],
           "decisions": []
@@ -1512,7 +1512,7 @@
             "session": "01KZDTMM80KRVQKEBZ99Y1BWWW",
             "about": "plan",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -1573,7 +1573,7 @@
             "session": "01KZDTMM807HQF6WQYJKW2QSSR",
             "about": "spec",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -1634,7 +1634,7 @@
             "session": "01KZDTMM80VAK6TB3XVXT43PPM",
             "about": "plan",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -1695,7 +1695,7 @@
             "session": "01KZDTMM80F3EYDSFX57R5FKKG",
             "about": "spec",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -1756,7 +1756,7 @@
             "session": "01KZDTMM80138JWTVPS16HTQQC",
             "about": "cap",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -1819,7 +1819,7 @@
             "marks": [
               "uncertain"
             ],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -1882,7 +1882,7 @@
             "marks": [
               "uncertain"
             ],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -1948,7 +1948,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -1959,7 +1959,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -1985,7 +1985,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -1996,11 +1996,11 @@
           "agents": [
             {
               "role": "reviewer",
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             },
             {
               "role": "reviewer-alt",
-              "model": "Sonnet 5.6 · High"
+              "figure": "Sonnet 5.6 · High"
             }
           ],
           "decisions": []
@@ -2307,7 +2307,7 @@
             "session": "01KZDTMM80KRVQKEBZ99Y1BWWW",
             "about": "plan",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -2368,7 +2368,7 @@
             "session": "01KZDTMM807HQF6WQYJKW2QSSR",
             "about": "spec",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -2429,7 +2429,7 @@
             "session": "01KZDTMM80VAK6TB3XVXT43PPM",
             "about": "plan",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -2490,7 +2490,7 @@
             "session": "01KZDTMM80F3EYDSFX57R5FKKG",
             "about": "spec",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -2551,7 +2551,7 @@
             "session": "01KZDTMM80138JWTVPS16HTQQC",
             "about": "cap",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -2612,7 +2612,7 @@
             "session": "01KZDTMM80PN6DMP7VQVM87DD8",
             "about": "docs",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -2673,7 +2673,7 @@
             "session": "01KZDTMM802WAP17VWEHP6VGGC",
             "about": "overflow",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -2736,7 +2736,7 @@
             "marks": [
               "reviewed"
             ],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -2799,7 +2799,7 @@
             "marks": [
               "reviewed"
             ],
-            "model": "Sonnet 5.6 · High",
+            "figure": "Sonnet 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -2865,7 +2865,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -2876,7 +2876,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -2902,7 +2902,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -2913,11 +2913,11 @@
           "agents": [
             {
               "role": "reviewer",
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             },
             {
               "role": "reviewer-alt",
-              "model": "Sonnet 5.6 · High"
+              "figure": "Sonnet 5.6 · High"
             }
           ],
           "decisions": []
@@ -3224,7 +3224,7 @@
             "session": "01KZDTMM80KRVQKEBZ99Y1BWWW",
             "about": "plan",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -3285,7 +3285,7 @@
             "session": "01KZDTMM807HQF6WQYJKW2QSSR",
             "about": "spec",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -3346,7 +3346,7 @@
             "session": "01KZDTMM80VAK6TB3XVXT43PPM",
             "about": "plan",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -3407,7 +3407,7 @@
             "session": "01KZDTMM80F3EYDSFX57R5FKKG",
             "about": "spec",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -3468,7 +3468,7 @@
             "session": "01KZDTMM80138JWTVPS16HTQQC",
             "about": "cap",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -3529,7 +3529,7 @@
             "session": "01KZDTMM80PN6DMP7VQVM87DD8",
             "about": "docs",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -3590,7 +3590,7 @@
             "session": "01KZDTMM802WAP17VWEHP6VGGC",
             "about": "overflow",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -3653,7 +3653,7 @@
             "marks": [
               "reviewed"
             ],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -3716,7 +3716,7 @@
             "marks": [
               "reviewed"
             ],
-            "model": "Sonnet 5.6 · High",
+            "figure": "Sonnet 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -3782,7 +3782,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -3793,7 +3793,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -3819,7 +3819,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -3830,11 +3830,11 @@
           "agents": [
             {
               "role": "reviewer",
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             },
             {
               "role": "reviewer-alt",
-              "model": "Sonnet 5.6 · High"
+              "figure": "Sonnet 5.6 · High"
             }
           ],
           "decisions": []
@@ -4143,7 +4143,7 @@
             "session": "01KZDTMM80KRVQKEBZ99Y1BWWW",
             "about": "plan",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -4204,7 +4204,7 @@
             "session": "01KZDTMM807HQF6WQYJKW2QSSR",
             "about": "spec",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -4265,7 +4265,7 @@
             "session": "01KZDTMM80VAK6TB3XVXT43PPM",
             "about": "plan",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -4326,7 +4326,7 @@
             "session": "01KZDTMM80F3EYDSFX57R5FKKG",
             "about": "spec",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -4387,7 +4387,7 @@
             "session": "01KZDTMM80138JWTVPS16HTQQC",
             "about": "cap",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -4448,7 +4448,7 @@
             "session": "01KZDTMM80PN6DMP7VQVM87DD8",
             "about": "docs",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -4509,7 +4509,7 @@
             "session": "01KZDTMM802WAP17VWEHP6VGGC",
             "about": "overflow",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -4572,7 +4572,7 @@
             "marks": [
               "reviewed"
             ],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -4635,7 +4635,7 @@
             "marks": [
               "reviewed"
             ],
-            "model": "Sonnet 5.6 · High",
+            "figure": "Sonnet 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -4701,7 +4701,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -4712,7 +4712,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -4738,7 +4738,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -4749,11 +4749,11 @@
           "agents": [
             {
               "role": "reviewer",
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             },
             {
               "role": "reviewer-alt",
-              "model": "Sonnet 5.6 · High"
+              "figure": "Sonnet 5.6 · High"
             }
           ],
           "decisions": []
@@ -4946,7 +4946,7 @@
             "session": "01KZDTMM80KRVQKEBZ99Y1BWWW",
             "about": "brief",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -5012,7 +5012,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": [
@@ -5183,7 +5183,7 @@
             "session": "01KZDTMM807HQF6WQYJKW2QSSR",
             "about": "change",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -5249,7 +5249,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": [
@@ -5624,7 +5624,7 @@
             "session": "01KZDTMM80VAK6TB3XVXT43PPM",
             "about": "reviewer",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -5685,7 +5685,7 @@
             "session": "01KZDTMM80F3EYDSFX57R5FKKG",
             "about": "reviewer-alt",
             "marks": [],
-            "model": "Sonnet 5.6 · High",
+            "figure": "Sonnet 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -5751,11 +5751,11 @@
           "agents": [
             {
               "role": "reviewer",
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             },
             {
               "role": "reviewer-alt",
-              "model": "Sonnet 5.6 · High"
+              "figure": "Sonnet 5.6 · High"
             }
           ],
           "decisions": [
@@ -5930,7 +5930,7 @@
             "session": "01KZDTMM802WAP17VWEHP6VGGC",
             "about": "change",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -5996,7 +5996,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -6322,7 +6322,7 @@
             "session": "01KZDTMM80PN6DMP7VQVM87DD8",
             "about": "notes/read",
             "marks": [],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -6762,7 +6762,7 @@
             "marks": [
               "uncertain"
             ],
-            "model": "Opus 5.6 · High",
+            "figure": "Opus 5.6 · High",
             "counts": [
               {
                 "name": "Visit",
@@ -6828,7 +6828,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -8681,7 +8681,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Sonnet 5.6 · Low"
+              "figure": "Sonnet 5.6 · Low"
             }
           ],
           "decisions": []
@@ -8692,7 +8692,7 @@
           "agents": [
             {
               "role": null,
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             }
           ],
           "decisions": []
@@ -8718,15 +8718,15 @@
           "agents": [
             {
               "role": "cap",
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             },
             {
               "role": "docs",
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             },
             {
               "role": "overflow",
-              "model": "Haiku 5.5 · High"
+              "figure": "Haiku 5.5 · High"
             }
           ],
           "decisions": []
@@ -8737,11 +8737,11 @@
           "agents": [
             {
               "role": "reviewer",
-              "model": "Opus 5.6 · High"
+              "figure": "Opus 5.6 · High"
             },
             {
               "role": "reviewer-alt",
-              "model": "GPT 6.3 Astra · High"
+              "figure": "GPT 6.3 Astra · High"
             }
           ],
           "decisions": []
@@ -9821,6 +9821,57 @@
           "tests/caps_at_thirty_seconds.sh",
           "tests/guide_names_the_cap.sh"
         ]
+      }
+    }
+  ],
+  "events": [
+    {
+      "says": "node_started",
+      "event": {
+        "kind": "node_started",
+        "visit": 1
+      }
+    },
+    {
+      "says": "node_started visit 2",
+      "event": {
+        "kind": "node_started",
+        "visit": 2
+      }
+    },
+    {
+      "says": "decision_resolved approve",
+      "event": {
+        "kind": "decision_resolved",
+        "option": "approve"
+      }
+    },
+    {
+      "says": "node_routed plan → build",
+      "event": {
+        "kind": "node_routed",
+        "from": "plan",
+        "to": "build"
+      }
+    },
+    {
+      "says": "run_finished delivered",
+      "event": {
+        "kind": "run_finished",
+        "outcome": "delivered"
+      }
+    },
+    {
+      "says": "session_model_resolved Opus 4.8",
+      "event": {
+        "kind": "session_model_resolved",
+        "model_name": "Opus 4.8"
+      }
+    },
+    {
+      "says": "one_this_build_does_not_know",
+      "event": {
+        "kind": "one_this_build_does_not_know"
       }
     }
   ],

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -18,10 +19,12 @@ use yunta_domain::document::{
 };
 use yunta_domain::id::{GateId, OptionId, TaskId};
 use yunta_domain::launch::SandboxBackend;
+use yunta_domain::session_model::RelayCause;
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
 use yunta_providers::port::{
-    BoxFuture, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
-    SessionFailureCause, SessionSpec, StopReason, Turn, Usage,
+    classify_provider_error, BoxFuture, ModelReport, PermissionDecision, ProviderError,
+    ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent, SessionFailureCause,
+    SessionSpec, StopReason, Turn, Usage, WhenFlagged,
 };
 
 /// Capacity of the session event channel for test double sessions.
@@ -38,6 +41,10 @@ const TEST_CACHE_READ_TOKENS: u64 = 40;
 
 /// Synthetic output token count reported per completed turn.
 const TEST_OUTPUT_TOKENS: u64 = 60;
+
+/// Seconds a turn waits for the interrupt it works after. An engine that sends it does so at
+/// once; without a limit, one that does not would hang its test instead of failing it.
+const INTERRUPT_LIMIT_SECS: u64 = 5;
 
 /// Behavioral mode for [`ProtocolTestProvider`].
 #[derive(Debug, Clone)]
@@ -65,10 +72,9 @@ pub enum ProtocolTestMode {
         provider: String,
         cause: SessionFailureCause,
     },
-    /// Emit only `TurnEnded { stop_reason: StopReason::Error { message } }` (without a
-    /// follow-up `Ended` event) for the first `fail_count` opened sessions, then fulfill
-    /// subsequent sessions cleanly.
-    TurnErrorOnly { message: String, fail_count: usize },
+    /// Fail the first `fail_count` opened sessions with the cause a driver reads in `message`,
+    /// then fulfill subsequent sessions cleanly.
+    FailsFirst { message: String, fail_count: usize },
     /// Exit cleanly (`Ended(SessionEnd::Clean)`) immediately on turn 1 without emitting `TurnEnded`.
     PrematureCleanExit,
     /// Emit `TurnEnded { stop_reason: StopReason::MaxTokens }` on every turn (testing truncation handling).
@@ -98,13 +104,82 @@ pub enum ProtocolTestMode {
     /// [`QuestionsDocument`] (`Bool`, `Choice`, `Text`) to park on a real `DecisionKind::Questions`
     /// decision, then fulfill normally on subsequent turns.
     AskQuestions,
+    /// Fulfill like [`Self::AutoFulfill`], and let the CLI of every session of `provider` say
+    /// more in the turns `turns` holds, from the first one on.
+    Saying {
+        provider: String,
+        turns: Vec<SaidInTurn>,
+    },
+    /// Fulfill like [`Self::AutoFulfill`], and let the CLI of every session of `provider` say as it
+    /// opens that `model` answers, whichever it was asked for.
+    OpensOn { provider: String, model: String },
+    /// The model of every session of `provider` takes none of its requests, because each is
+    /// flagged as unsafe. As Claude Code does, the CLI goes on with `to`, unless the session was
+    /// asked to end there or nobody said where to go: then the turn ends on the refusal and the
+    /// process stays, to refuse the next one.
+    Flagged {
+        provider: String,
+        to: Option<String>,
+    },
+}
+
+/// What a CLI says in one turn of [`ProtocolTestMode::Saying`] beside its work.
+#[derive(Debug, Clone, Default)]
+pub struct SaidInTurn {
+    /// What the CLI waits for before it does anything in the turn, when it is slower than another.
+    pub once: Option<Arc<Notify>>,
+    pub before_its_work: Vec<SessionEvent>,
+    pub work: TurnWork,
+    /// What waits in the queue when the engine reads that the turn ended.
+    pub after_its_end: Vec<SessionEvent>,
+    /// What the driver hears as the turn ends, and the engine finds once it has read all of that.
+    pub between_turns: Vec<SessionEvent>,
+}
+
+/// What a turn of [`SaidInTurn`] says when the model of `report` answers from there on. The policy
+/// of the session is asked as it is said, as a driver does.
+#[must_use]
+pub fn says_model(report: ModelReport) -> SessionEvent {
+    SessionEvent::Model {
+        report,
+        decision: PermissionDecision::Allow,
+    }
+}
+
+/// What a turn of [`ProtocolTestMode::Saying`] does between what it says first and its end.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TurnWork {
+    /// The work of [`ProtocolTestMode::AutoFulfill`].
+    #[default]
+    Fulfill,
+    /// The same work, once an interrupt was sent that comes too late to stop it. Before that, it
+    /// asks to write a file and to run a command.
+    FulfillOnceInterrupted,
+    /// Nothing, until an interrupt ends the turn.
+    WaitForInterrupt,
+    /// Nothing: the turn ends with the work undone, so the session needs another one.
+    Nothing,
+    /// Nothing: its model does not take the request, because it was flagged as unsafe.
+    Refused,
+    /// Nothing: the provider does not have its model.
+    NoSuchModel,
+    /// The questions of [`ProtocolTestMode::AskQuestions`], and then a request that ends as
+    /// [`Self::Refused`].
+    AskThenRefused,
 }
 
 /// Shared observer recording every prompt and steer turn delivered to [`ProtocolTestProvider`].
 #[derive(Debug, Default)]
 pub struct TestProviderTrace {
     pub opened_providers: Mutex<Vec<String>>,
+    /// The handle each session was asked to resume, in the order of `opened_providers`.
+    pub resumed_with: Mutex<Vec<Option<String>>>,
     pub received_prompts: Mutex<Vec<String>>,
+    /// What Yunta's own tools answered to each call that fulfills a visit, in order.
+    pub tool_answers: Mutex<Vec<Value>>,
+    /// What a session's policy answered to [`TurnWork::FulfillOnceInterrupted`]: to the file, and
+    /// to the command.
+    pub permissions: Mutex<Vec<PermissionDecision>>,
     pub interrupted: AtomicBool,
     pub open_count: AtomicUsize,
 }
@@ -141,16 +216,21 @@ impl OpenHold {
     /// [`ProtocolTestMode::AutoFulfill`], each session once `release` lets it open.
     #[must_use]
     pub fn factory(&self) -> Arc<dyn Fn(ProviderKind) -> Box<dyn ProviderRuntime> + Send + Sync> {
+        self.factory_in(ProtocolTestMode::AutoFulfill)
+    }
+
+    /// [`Self::factory`] whose sessions do what `mode` says once they open.
+    #[must_use]
+    pub fn factory_in(
+        &self,
+        mode: ProtocolTestMode,
+    ) -> Arc<dyn Fn(ProviderKind) -> Box<dyn ProviderRuntime> + Send + Sync> {
         let hold = self.clone();
         let trace = TestProviderTrace::new();
         Arc::new(move |kind| {
             Box::new(HeldProvider {
                 hold: hold.clone(),
-                inner: ProtocolTestProvider::new(
-                    kind,
-                    ProtocolTestMode::AutoFulfill,
-                    Arc::clone(&trace),
-                ),
+                inner: ProtocolTestProvider::new(kind, mode.clone(), Arc::clone(&trace)),
             })
         })
     }
@@ -197,7 +277,7 @@ impl ProtocolTestProvider {
     }
 
     /// Returns a factory closure like [`Self::auto_fulfill_factory`] that also emits a
-    /// concrete resolved model (`SessionEvent::ModelResolved`) for auto-model sessions.
+    /// concrete model (`SessionEvent::Model`) for auto-model sessions.
     pub fn auto_fulfill_with_resolved_model_factory(
         model: impl Into<String>,
     ) -> Arc<dyn Fn(ProviderKind) -> Box<dyn ProviderRuntime> + Send + Sync> {
@@ -225,6 +305,7 @@ struct DoubleControl {
     interrupt_notify: Arc<Notify>,
     trace: Arc<TestProviderTrace>,
     handle: String,
+    opened_with: Option<ModelReport>,
     /// Held by the first close only, so a second close of the same session never waits.
     close_hold: Mutex<Option<CloseHold>>,
 }
@@ -264,6 +345,10 @@ impl SessionControl for DoubleControl {
     fn resume_handle(&self) -> Option<String> {
         Some(self.handle.clone())
     }
+
+    fn opened_with(&self) -> Option<ModelReport> {
+        self.opened_with.clone()
+    }
 }
 
 impl ProviderRuntime for ProtocolTestProvider {
@@ -279,6 +364,9 @@ impl ProviderRuntime for ProtocolTestProvider {
             if let Ok(mut guard) = trace.opened_providers.lock() {
                 guard.push(spec.provider.declaration.id.clone());
             }
+            if let Ok(mut guard) = trace.resumed_with.lock() {
+                guard.push(spec.resume_handle.clone());
+            }
 
             let (events_tx, events_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
             let (turns_tx, mut turns_rx) = mpsc::channel::<Turn>(TURN_CHANNEL_CAPACITY);
@@ -293,6 +381,14 @@ impl ProviderRuntime for ProtocolTestProvider {
                 // data directory's digest, which differs between surfaces whose
                 // event logs must match byte for byte.
                 handle: format!("test-handle-{ordinal}"),
+                opened_with: match &mode {
+                    ProtocolTestMode::OpensOn { provider, model }
+                        if *provider == spec.provider.declaration.id =>
+                    {
+                        Some(ModelReport::of(model))
+                    }
+                    _ => None,
+                },
                 close_hold: Mutex::new(match &mode {
                     ProtocolTestMode::ReplaceLoginThenHoldClose { hold, .. } if ordinal == 0 => {
                         Some(hold.clone())
@@ -313,69 +409,79 @@ impl ProviderRuntime for ProtocolTestProvider {
                         guard.push(turn.prompt.clone());
                     }
 
+                    let said = said_in(&mode, turn_num, &spec);
+                    if let Some(once) = said.once {
+                        once.notified().await;
+                    }
+                    let mut words = String::new();
+                    for event in said.before_its_work {
+                        if let SessionEvent::Voice { delta } = &event {
+                            words.push_str(delta);
+                        }
+                        // best-effort: notify receiver if test session is still open.
+                        let _ = events_tx.send(as_a_driver(&spec, event)).await;
+                    }
+                    let ends = match said.work {
+                        TurnWork::Fulfill => None,
+                        TurnWork::FulfillOnceInterrupted => {
+                            if let Ok(mut answers) = trace.permissions.lock() {
+                                let file = spec.tree.join("asked.txt");
+                                answers.push(spec.policy.authorize_write(&file));
+                                answers.push(spec.policy.authorize_command("true"));
+                            }
+                            let limit = Duration::from_secs(INTERRUPT_LIMIT_SECS);
+                            let interrupt = until(&interrupted, &interrupt_notify);
+                            // best-effort: a turn nobody interrupts works all the same.
+                            let _ = tokio::time::timeout(limit, interrupt).await;
+                            None
+                        }
+                        TurnWork::WaitForInterrupt => {
+                            until(&interrupted, &interrupt_notify).await;
+                            Some(StopReason::Interrupted)
+                        }
+                        TurnWork::Nothing => Some(StopReason::EndTurn),
+                        TurnWork::NoSuchModel => {
+                            let message = "no such model".to_owned();
+                            let cause = SessionFailureCause::RefusedModel { message };
+                            Some(StopReason::Failed(cause))
+                        }
+                        TurnWork::Refused | TurnWork::AskThenRefused => {
+                            if said.work == TurnWork::AskThenRefused {
+                                ask_the_person(&spec, &events_tx).await;
+                            }
+                            Some(StopReason::Failed(SessionFailureCause::FlaggedRequest {
+                                message: "API Error: safeguards flagged this message".to_owned(),
+                            }))
+                        }
+                    };
+                    let used = Usage::from_counters(TEST_UNCACHED_INPUT_TOKENS, 0, 0, 0, None);
+                    let ends = ends.map(|stop| (stop, Some(used))).or_else(|| {
+                        let cause = refused_in(&mode, ordinal, &spec)?;
+                        Some((StopReason::Failed(cause), None))
+                    });
+                    if let Some((stop_reason, usage)) = ends {
+                        let heard = heard_by_the_driver(&spec, said.between_turns);
+                        // best-effort: notify receiver if test session is still open.
+                        let _ = events_tx
+                            .send(SessionEvent::TurnEnded {
+                                turn_id: turn.id,
+                                stop_reason,
+                                usage,
+                                response_text: words,
+                            })
+                            .await;
+                        say_once_read(heard, &events_tx).await;
+                        continue;
+                    }
+
                     match &mode {
                         ProtocolTestMode::AutoFulfillWithResolvedModel { model }
                             if turn_num == 1 && spec.model.is_none() =>
                         {
+                            let said =
+                                SessionEvent::model(spec.policy.as_ref(), ModelReport::of(model));
                             // best-effort: report concrete handshake/init model for auto-model runs.
-                            let _ = events_tx
-                                .send(SessionEvent::ModelResolved {
-                                    model: model.clone(),
-                                })
-                                .await;
-                        }
-                        ProtocolTestMode::RefusedBy { provider, cause }
-                            if *provider == spec.provider.declaration.id =>
-                        {
-                            // best-effort: notify receiver if test session is still open.
-                            let _ = events_tx
-                                .send(SessionEvent::Ended(SessionEnd::Failed(cause.clone())))
-                                .await;
-                            return;
-                        }
-                        ProtocolTestMode::AlwaysQuotaExhausted => {
-                            // best-effort: notify receiver if test session is still open.
-                            let _ = events_tx
-                                .send(SessionEvent::Ended(SessionEnd::Failed(
-                                    SessionFailureCause::QuotaExhausted {
-                                        message: "account quota exhausted".to_string(),
-                                    },
-                                )))
-                                .await;
-                            return;
-                        }
-                        ProtocolTestMode::QuotaExhaustedFirst { fail_count }
-                            if ordinal < *fail_count =>
-                        {
-                            // best-effort: notify receiver if test session is still open.
-                            let _ = events_tx
-                                .send(SessionEvent::Ended(SessionEnd::Failed(
-                                    SessionFailureCause::QuotaExhausted {
-                                        message: format!(
-                                            "quota exhausted on attempt {}",
-                                            ordinal + 1
-                                        ),
-                                    },
-                                )))
-                                .await;
-                            return;
-                        }
-                        ProtocolTestMode::TurnErrorOnly {
-                            message,
-                            fail_count,
-                        } if ordinal < *fail_count => {
-                            // best-effort: emit only `TurnEnded(Error)` without `Ended`.
-                            let _ = events_tx
-                                .send(SessionEvent::TurnEnded {
-                                    turn_id: turn.id.clone(),
-                                    stop_reason: StopReason::Error {
-                                        message: message.clone(),
-                                    },
-                                    usage: None,
-                                    response_text: String::new(),
-                                })
-                                .await;
-                            return;
+                            let _ = events_tx.send(said).await;
                         }
                         ProtocolTestMode::PrematureCleanExit => {
                             // best-effort: notify receiver of premature clean exit without `TurnEnded`.
@@ -417,9 +523,7 @@ impl ProviderRuntime for ProtocolTestProvider {
                                     delta: "waiting for steer or interrupt\n".to_string(),
                                 })
                                 .await;
-                            while !interrupted.swap(false, Ordering::SeqCst) {
-                                interrupt_notify.notified().await;
-                            }
+                            until(&interrupted, &interrupt_notify).await;
                             // Emit Interrupted cleanly and stay open so the engine delivers the
                             // queued steering message on turn 2 without overlapping turns.
                             // best-effort: notify receiver if test session is still open.
@@ -449,17 +553,7 @@ impl ProviderRuntime for ProtocolTestProvider {
                                     delta: "waiting for interrupt\n".to_string(),
                                 })
                                 .await;
-                            loop {
-                                // Registered before the flag is read, so an interrupt between
-                                // the two still wakes this wait.
-                                let notified = interrupt_notify.notified();
-                                tokio::pin!(notified);
-                                notified.as_mut().enable();
-                                if interrupted.swap(false, Ordering::SeqCst) {
-                                    break;
-                                }
-                                notified.await;
-                            }
+                            until(&interrupted, &interrupt_notify).await;
                             // best-effort: notify receiver if test session is still open.
                             let _ = events_tx
                                 .send(SessionEvent::TurnEnded {
@@ -478,15 +572,7 @@ impl ProviderRuntime for ProtocolTestProvider {
                                     delta: "asking clarifying questions\n".to_string(),
                                 })
                                 .await;
-                            if let Err(err) = ask_questions_via_socket(&spec).await {
-                                // best-effort: notify receiver if test session is still open.
-                                let _ = events_tx
-                                    .send(SessionEvent::Notice {
-                                        severity: "warn".to_string(),
-                                        message: err,
-                                    })
-                                    .await;
-                            }
+                            ask_the_person(&spec, &events_tx).await;
                             // best-effort: notify receiver if test session is still open.
                             let _ = events_tx
                                 .send(SessionEvent::TurnEnded {
@@ -518,7 +604,8 @@ impl ProviderRuntime for ProtocolTestProvider {
                     } else {
                         &initial_prompt
                     };
-                    if let Err(err) = fulfill_via_socket(&spec, contract_prompt, &mode).await {
+                    let fulfilled = fulfill_via_socket(&spec, contract_prompt, &mode, &trace);
+                    if let Err(err) = fulfilled.await {
                         // best-effort: notify receiver if test session is still open.
                         let _ = events_tx
                             .send(SessionEvent::Notice {
@@ -537,15 +624,21 @@ impl ProviderRuntime for ProtocolTestProvider {
                     );
                     // best-effort: notify receiver if test session is still open.
                     let _ = events_tx.send(SessionEvent::Usage(usage)).await;
+                    let heard = heard_by_the_driver(&spec, said.between_turns);
                     // best-effort: notify receiver if test session is still open.
                     let _ = events_tx
                         .send(SessionEvent::TurnEnded {
                             turn_id: turn.id,
                             stop_reason: StopReason::EndTurn,
                             usage: None,
-                            response_text: "completed".to_string(),
+                            response_text: words + "completed",
                         })
                         .await;
+                    for event in said.after_its_end {
+                        // best-effort: notify receiver if test session is still open.
+                        let _ = events_tx.send(as_a_driver(&spec, event)).await;
+                    }
+                    say_once_read(heard, &events_tx).await;
                 }
                 // best-effort: notify receiver if test session is still open.
                 let _ = events_tx.send(SessionEvent::Ended(SessionEnd::Clean)).await;
@@ -561,6 +654,96 @@ impl ProviderRuntime for ProtocolTestProvider {
     }
 }
 
+/// `event` of the session of `spec`, as a driver sends it: the policy hears of a model first.
+fn as_a_driver(spec: &SessionSpec, event: SessionEvent) -> SessionEvent {
+    match event {
+        SessionEvent::Model { report, .. } => SessionEvent::model(spec.policy.as_ref(), report),
+        other => other,
+    }
+}
+
+fn heard_by_the_driver(spec: &SessionSpec, events: Vec<SessionEvent>) -> Vec<SessionEvent> {
+    let events = events.into_iter();
+    events.map(|event| as_a_driver(spec, event)).collect()
+}
+
+/// Says `events` once the engine has read everything before them.
+async fn say_once_read(events: Vec<SessionEvent>, says: &mpsc::Sender<SessionEvent>) {
+    for event in events {
+        while says.capacity() < says.max_capacity() && !says.is_closed() {
+            tokio::task::yield_now().await;
+        }
+        // best-effort: notify receiver if test session is still open.
+        let _ = says.send(event).await;
+    }
+}
+
+/// What the CLI of the session of `spec` says in its turn number `turn` in `mode`.
+fn said_in(mode: &ProtocolTestMode, turn: usize, spec: &SessionSpec) -> SaidInTurn {
+    let runs = &spec.provider.declaration.id;
+    match mode {
+        ProtocolTestMode::Saying { provider, turns } if provider == runs => {
+            turns.get(turn - 1).cloned().unwrap_or_default()
+        }
+        ProtocolTestMode::Flagged { provider, to } if provider == runs => {
+            let goes_on = spec.when_flagged == WhenFlagged::CliChooses;
+            match to.as_ref().filter(|_| goes_on) {
+                Some(to) => SaidInTurn {
+                    before_its_work: vec![says_model(ModelReport {
+                        instead_of: spec.model.clone(),
+                        because: Some(RelayCause::Flagged),
+                        ..ModelReport::of(to)
+                    })],
+                    ..SaidInTurn::default()
+                },
+                None => SaidInTurn {
+                    work: TurnWork::Refused,
+                    ..SaidInTurn::default()
+                },
+            }
+        }
+        _ => SaidInTurn::default(),
+    }
+}
+
+/// The cause every turn of the session number `ordinal`, the one of `spec`, fails for in `mode`.
+fn refused_in(
+    mode: &ProtocolTestMode,
+    ordinal: usize,
+    spec: &SessionSpec,
+) -> Option<SessionFailureCause> {
+    let spent = |message: String| Some(SessionFailureCause::QuotaExhausted { message });
+    match mode {
+        ProtocolTestMode::RefusedBy { provider, cause } => {
+            (*provider == spec.provider.declaration.id).then(|| cause.clone())
+        }
+        ProtocolTestMode::AlwaysQuotaExhausted => spent("account quota exhausted".to_owned()),
+        ProtocolTestMode::QuotaExhaustedFirst { fail_count } if ordinal < *fail_count => {
+            spent(format!("quota exhausted on attempt {}", ordinal + 1))
+        }
+        ProtocolTestMode::FailsFirst {
+            message,
+            fail_count,
+        } if ordinal < *fail_count => Some(classify_provider_error(message)),
+        _ => None,
+    }
+}
+
+/// Waits until an interrupt raises `interrupted`, and takes it.
+async fn until(interrupted: &AtomicBool, interrupts: &Notify) {
+    loop {
+        // Registered before the flag is read, so an interrupt between the two still wakes this
+        // wait.
+        let notified = interrupts.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if interrupted.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
+
 /// Writes `contents` over the login file the session's built home links, as a CLI does when it
 /// logs in as another account or rewrites its tokens.
 async fn replace_login(spec: &SessionSpec, contents: &str) {
@@ -572,6 +755,15 @@ async fn replace_login(spec: &SessionSpec, contents: &str) {
     {
         // best-effort: a test asserting the replacement sees it fail.
         let _ = tokio::fs::write(&login.file.target, contents).await;
+    }
+}
+
+/// Asks the questions of [`ProtocolTestMode::AskQuestions`] in the session of `spec`.
+async fn ask_the_person(spec: &SessionSpec, says: &mpsc::Sender<SessionEvent>) {
+    if let Err(message) = ask_questions_via_socket(spec).await {
+        let severity = "warn".to_owned();
+        // best-effort: notify receiver if test session is still open.
+        let _ = (says.send(SessionEvent::Notice { severity, message })).await;
     }
 }
 
@@ -634,9 +826,15 @@ async fn fulfill_via_socket(
     spec: &SessionSpec,
     prompt: &str,
     mode: &ProtocolTestMode,
+    trace: &TestProviderTrace,
 ) -> Result<(), String> {
     let Some(sock) = &spec.mcp_socket else {
         return Ok(());
+    };
+    let keep = |answer: Value| {
+        if let Ok(mut answers) = trace.tool_answers.lock() {
+            answers.push(answer);
+        }
     };
     let stream = tokio::net::UnixStream::connect(sock)
         .await
@@ -680,7 +878,7 @@ async fn fulfill_via_socket(
     // 1. Answer any carried notes listed in the visit prompt.
     if offered.contains("answer_note") {
         for idx in parse_carried_note_indices(prompt) {
-            let _resp = rpc_roundtrip(
+            let answer = rpc_roundtrip(
                 &mut reader,
                 &mut wr,
                 rpc_id,
@@ -695,6 +893,7 @@ async fn fulfill_via_socket(
                 }),
             )
             .await?;
+            keep(answer);
             rpc_id += 1;
         }
     }
@@ -721,7 +920,7 @@ async fn fulfill_via_socket(
                 }
                 json!({"name": "submit", "arguments": {"output": name, "value": value}})
             };
-            let _resp = rpc_roundtrip(&mut reader, &mut wr, rpc_id, "tools/call", request).await?;
+            keep(rpc_roundtrip(&mut reader, &mut wr, rpc_id, "tools/call", request).await?);
             rpc_id += 1;
         }
     }
@@ -734,6 +933,7 @@ async fn fulfill_via_socket(
     _spec: &SessionSpec,
     _prompt: &str,
     _mode: &ProtocolTestMode,
+    _trace: &TestProviderTrace,
 ) -> Result<(), String> {
     Ok(())
 }

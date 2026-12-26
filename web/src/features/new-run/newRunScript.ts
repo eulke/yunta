@@ -136,7 +136,7 @@ export type Step =
   | ({ step: "report" } & Verdict)
   | ({ step: "late_report" } & Verdict)
   | ({ step: "refuse_start" } & Verdict)
-  | { step: "run_started" }
+  | { step: "run_started"; warnings?: string[]; says?: string[] }
   // What the screen sent and shows.
   | ({ step: "preflight_sent" } & Sent)
   | ({ step: "start_sent" } & Sent)
@@ -248,14 +248,16 @@ export function reportOf(run: RunRequest, mode: PreflightMode, verdict: Verdict)
  * one that falls back to it, which says so with the code of its own.
  */
 function reportedRunners(verdict: Verdict): ExecutionRunner[] {
-  const blocked = (runner?: ExecutionRunner): Blocked =>
-    (runner && verdict.cannot_launch?.[runner.provider]) ?? {};
+  const blocked = (on?: { provider: string }): Blocked =>
+    (on && verdict.cannot_launch?.[on.provider]) ?? {};
   return SCRIPT.runners
     .filter((runner) => !verdict.not_declared?.includes(runner.name))
     .map((runner) => {
       const stops: Blocked = { ...blocked(runner) };
-      for (const name of runner.fallback) {
-        const next = blocked(SCRIPT.runners.find((each) => each.name === name));
+      for (const entry of runner.fallback) {
+        const next = blocked(
+          entry.kind === "runner" ? SCRIPT.runners.find((each) => each.name === entry.name) : entry,
+        );
         for (const loads of ["run", "person"] as const) {
           const issue = next[loads];
           if (issue) {

@@ -14,7 +14,7 @@
 //!
 //! A test holds the run's first node with a provider whose session opens only once the test
 //! releases it, so whether the call answered before the node ended needs no clock. Each wait is
-//! bounded, so a start that drives inline or a drive that never ends fails the test instead of
+//! bounded, so a call that drives inline or a drive that never ends fails the test instead of
 //! hanging it.
 
 #![allow(
@@ -50,7 +50,7 @@ use yunta_forge::port::{
     CommitCheckSpec, ForgeError, ForgePort, InMemoryForge, PullRequestRecord, PullRequestSpec,
     PullRequestState,
 };
-use yunta_protocol::error::ProtocolError;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     MergeQueueEnqueueParams, PreflightMode, Role, RunDeleteParams, RunPreflightParams, RunRequest,
 };
@@ -60,7 +60,7 @@ use yunta_server::auth::{AuthContext, WEB_SESSION_COOKIE_NAME};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
 use yunta_server::outbox::WebhookWorkerConfig;
-use yunta_testkit::agent_double::OpenHold;
+use yunta_testkit::agent_double::{OpenHold, ProtocolTestMode};
 use yunta_testkit::parity::until;
 use yunta_workspace::git::HermeticGit;
 
@@ -336,6 +336,15 @@ fn fixture() -> Fixture {
 }
 
 fn fixture_with_places(places: u32) -> Fixture {
+    fixture_of(places, ProtocolTestMode::AutoFulfill)
+}
+
+/// [`fixture`] whose sessions, once they open, do what `mode` says.
+fn fixture_whose_sessions(mode: ProtocolTestMode) -> Fixture {
+    fixture_of(1, mode)
+}
+
+fn fixture_of(places: u32, mode: ProtocolTestMode) -> Fixture {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     let person = tmp.path().join("person");
@@ -382,7 +391,7 @@ fn fixture_with_places(places: u32) -> Fixture {
         .unwrap(),
     );
     let hold = OpenHold::default();
-    engine.set_provider_factory(hold.factory());
+    engine.set_provider_factory(hold.factory_in(mode));
     let disp = serves(&engine, tmp.path());
     Fixture {
         tmp,
@@ -734,8 +743,59 @@ async fn a_drive_that_fails_after_a_detached_answer_stops_the_run_with_its_fault
     );
 }
 
-/// With `return_after_commit`, resuming a stopped run answers with the run `running` while the
-/// agent it goes on with is held, and the daemon drives the run to its end.
+/// A run of [`CALLS_WORKFLOW`] a person stopped on its first session, which ran out of quota.
+/// Every session after that one works, once [`Fixture::hold`] lets it open.
+async fn stopped_on_its_first_session() -> (Fixture, RunId) {
+    let fx = fixture_whose_sessions(ProtocolTestMode::QuotaExhaustedFirst { fail_count: 1 });
+    fx.hold.release.notify_one();
+    let run = start(&fx.disp, json!({"workflow": "calls"})).await.unwrap();
+    opened(&fx.hold).await;
+    assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
+    let stop = json!({"run_id": run.id, "decision_id": run.decisions[0].id, "option": "stop"});
+    let stopped = rpc(&fx.disp, "decision.resolve", stop).await.unwrap();
+    assert_eq!(stopped["run"]["status"], "stopped", "{stopped:#}");
+    (fx, run.id)
+}
+
+/// Without `return_after_commit`, a resume answers its caller with what the drive came to: the run
+/// as it settled, or the error the drive failed with, here a call of a workflow removed while the
+/// node before it ran.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn an_attached_resume_answers_with_what_its_drive_came_to() {
+    for removed in [false, true] {
+        let (fx, run) = stopped_on_its_first_session().await;
+        let call = rpc(&fx.disp, "run.resume", json!({"run_id": run}));
+        tokio::pin!(call);
+        within("the run's first node opening its session", async {
+            tokio::select! {
+                biased;
+                answer = &mut call => panic!("the resume answered before its step ran: {answer:?}"),
+                () = fx.hold.opening.notified() => {}
+            }
+        })
+        .await;
+        if removed {
+            std::fs::remove_file(fx.tmp.path().join("repo/.yunta/workflows/leaf.yaml")).unwrap();
+        }
+        fx.hold.release.notify_one();
+        let answer = within("the resume answering", call).await;
+        let status = fx.engine.get_run(&run).unwrap().status;
+        if removed {
+            let failed = answer.expect_err("the drive has no workflow to call");
+            assert_eq!(failed.code, ErrorCode::NotFound, "{failed:?}");
+            assert_eq!(status, RunStatus::Stopped);
+        } else {
+            let answered = answer.unwrap();
+            assert_eq!(answered["run"]["status"], "finished", "{answered:#}");
+            assert_eq!(status, RunStatus::Finished);
+        }
+    }
+}
+
+/// With `return_after_commit`, resuming a stopped run answers with the run `running`, and what it
+/// goes on with, while its agent is held, and the daemon drives the run to its end.
 ///
 /// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`, `crates/protocol/src/methods.rs`
 #[tokio::test]
@@ -763,12 +823,18 @@ async fn a_detached_resume_answers_while_its_agent_works() {
         rpc(
             &fx.disp,
             "run.resume",
-            json!({"run_id": run, "return_after_commit": true}),
+            json!({
+                "run_id": run,
+                "model": {"provider": "claude", "model": "claude-haiku-9-9"},
+                "return_after_commit": true,
+            }),
         ),
     )
     .await
     .unwrap();
-    assert_eq!(resumed["status"], json!(RunStatus::Running), "{resumed:#}");
+    let running = json!(RunStatus::Running);
+    assert_eq!(resumed["run"]["status"], running, "{resumed:#}");
+    assert_eq!(resumed["model"]["name"], "Haiku 9.9", "{resumed:#}");
     opened(&fx.hold).await;
     let mut told = fx.disp.subscribe_notifications();
     fx.hold.release.notify_one();
@@ -865,6 +931,55 @@ async fn a_run_goes_on_when_the_page_that_waits_for_it_hangs_up() {
     let run = fx.engine.list_runs().unwrap().remove(0);
     let finished = settled(&mut told, &run.id).await;
     assert_eq!(finished.status, RunStatus::Finished, "{finished:#?}");
+}
+
+/// A resume a bridge relays, and the limit of active runs refuses, leaves the delivery that
+/// brought it unspent, so the bridge can claim it to tell the person and no resume is lost. The
+/// same delivery resumes the run once there is room, and is refused as spent after that.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/engine.rs`, `crates/store/src/backend.rs`
+#[tokio::test]
+async fn a_relayed_resume_with_no_room_to_run_spends_no_delivery() {
+    let (fx, stopped) = stopped_on_its_first_session().await;
+    let trusts = yunta_domain::policy::OrgPolicy {
+        trusted_identity_mapping: true,
+        ..Default::default()
+    };
+    // The server signs a policy with the real clock, and refuses the ones that expired by it.
+    let signed_at = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
+    let signed_at = i64::try_from(signed_at).unwrap();
+    let policy = fx.disp.policy();
+    policy.save_policy(trusts, signed_at, None, false).unwrap();
+    fx.engine.set_active_policy(policy.active_policy());
+    fx.engine
+        .set_identity_mapping("slack", "U_ALICE", "alice")
+        .unwrap();
+    let relay = AuthContext::remote_principal("relay".into(), Role::BridgeRelay, None);
+    let resume = json!({
+        "run_id": stopped,
+        "return_after_commit": true,
+        "delegated_actor": {
+            "provider": "slack",
+            "external_account_id": "U_ALICE",
+            "webhook_event_id": "slack:Ev-1",
+        },
+    });
+    let relayed = || rpc_of(&relay, &fx.disp, "run.resume", resume.clone());
+
+    let mut told = fx.disp.subscribe_notifications();
+    let held = json!({"workflow": "held", "request": "the notes", "return_after_commit": true});
+    let active = start(&fx.disp, held).await.unwrap();
+    opened(&fx.hold).await;
+    let refused = relayed().await.expect_err("another run holds the place");
+    assert_eq!(refused.rule.as_deref(), Some("parallel_runs"));
+    fx.hold.release.notify_one();
+    let finished = settled(&mut told, &active.id).await;
+    assert_eq!(finished.status, RunStatus::Finished, "{finished:#?}");
+
+    let resumed = relayed().await.unwrap();
+    assert_eq!(resumed["run"]["status"], "running", "{resumed:#}");
+    let again = relayed().await.expect_err("the delivery is spent");
+    assert_eq!(again.rule.as_deref(), Some("delegated_approval_replay"));
 }
 
 /// Releases the agent `run` waits for, and sees the daemon drive the run to its end.

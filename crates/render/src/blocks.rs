@@ -121,16 +121,19 @@ pub(crate) fn subsection(tone: Tone, title: impl Into<String>, children: Vec<Blo
 /// Builds an error [`Block::Callout`] with an optional fix hint.
 #[must_use]
 pub(crate) fn problem_callout(title: impl Into<String>, fix: Option<&str>) -> Block {
-    let mut body = Vec::new();
-    if let Some(hint) = fix.filter(|h| !h.trim().is_empty()) {
-        body.push(prose(format!("fix: {hint}")));
-    }
     Block::Callout {
         tone: Tone::Danger,
         icon: Some(IconKind::Warning),
         title: Some(RichText::toned(Tone::Danger, title)),
-        body,
+        body: fix.and_then(fix_line).map(prose).into_iter().collect(),
     }
+}
+
+/// `fix: Pick a version.`, as every surface says what to do about a problem. `None` when there is
+/// nothing to say.
+#[must_use]
+pub(crate) fn fix_line(fix: &str) -> Option<String> {
+    (!fix.trim().is_empty()).then(|| format!("fix: {fix}"))
 }
 
 /// Builds a numbered or bulleted [`Block::List`] from plain string items.
@@ -197,6 +200,12 @@ pub(crate) fn table_block(columns: Vec<TableColumn>, rows: Vec<TableRow>) -> Blo
 #[must_use]
 pub(crate) fn cell_plain(text: impl Into<String>) -> RichText {
     RichText::plain(text)
+}
+
+/// Builds a table cell in code, which a forge never reads as Markdown or as somebody's name.
+#[must_use]
+pub(crate) fn cell_code(text: impl Into<String>) -> RichText {
+    RichText::new().push_code(text)
 }
 
 /// Builds a toned table cell.

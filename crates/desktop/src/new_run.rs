@@ -530,19 +530,24 @@ impl DesktopStore {
     }
 
     /// The run a screen started exists. Whether the person waited for it there, so it takes the
-    /// screen's place.
-    pub(crate) fn new_run_started(&mut self, place: &NewRunPlace) -> bool {
+    /// screen's place, and what of the `warnings` of its start the screen had not said.
+    pub(crate) fn new_run_started(
+        &mut self,
+        place: &NewRunPlace,
+        warnings: Vec<String>,
+    ) -> (bool, Vec<String>) {
         let Some(screen) = self.new_runs.screens.get_mut(place) else {
-            return false;
+            return (false, warnings);
         };
         let waited = screen.run.is_open();
+        let new = screen.run.not_shown(warnings);
         screen.run.started();
         if place.follows.is_some() {
             self.new_runs.screens.remove(place);
             self.new_runs.correcting.take_if(|at| at == place);
             self.new_run_place_changed();
         }
-        waited
+        (waited, new)
     }
 
     /// The daemon did not start the run of `place`. Whether the person is there to read why.

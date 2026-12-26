@@ -72,13 +72,14 @@ use going_on::Stop;
 use listening::Listening;
 use writing::{Drafts, Outgoing, SentStart};
 
+pub(crate) use asking::written_by;
 pub use asking::{side_chat_cost, ChatAct, ChatBox, ChatRow, ExchangeView, SIDE_CHAT_INTRO};
 pub use confirming::{Acknowledge, Confirmation, LimitForm, NoteGoing, RunAct, ARMED_AFTER_MS};
 pub use deciding::{
     KeptNote, NoteStanding, Place, QuestionControl, QuestionRow, QuestionsCard, UNCHECKED_INPUTS,
 };
 pub use going_on::ModelAct;
-pub use listening::{LiveLine, Said, ToolGroup, ToolRow, SILENT_AFTER_MS};
+pub use listening::{LiveLine, Said, TalkLine, ToolGroup, ToolRow, SILENT_AFTER_MS};
 pub use saying::{
     changes_say, checks_say, decision_says, failure_says, files_say, followed_says, follows_say,
     lines_changed, message_says, moved_says, opened_says, outcome_rows, plan_says, reading_says,
@@ -315,8 +316,9 @@ pub enum Focus {
 /// Something only the screen can open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Opens {
-    /// The window of another run: the one that follows this one.
-    Run(RunId),
+    /// The window of another run: the one that follows this one. It says the `warnings` of its
+    /// start with [`RunWindow::began_with`].
+    Run { run: RunId, warnings: Vec<String> },
     /// The New run screen, holding this run's follow-up: the daemon needs more than a text.
     NewRun { follows: RunId, request: String },
     /// The run is gone, and its window with it.
@@ -343,6 +345,10 @@ impl TonedLine {
         Self::toned(LineTone::Plain, text)
     }
 
+    fn good(text: impl Into<String>) -> Self {
+        Self::toned(LineTone::Good, text)
+    }
+
     fn caution(text: impl Into<String>) -> Self {
         Self::toned(LineTone::Caution, text)
     }
@@ -357,6 +363,11 @@ impl TonedLine {
             text: text.into(),
         }
     }
+}
+
+/// The warnings of what a person gave the run.
+fn warned(warnings: &[String]) -> Vec<TonedLine> {
+    warnings.iter().map(TonedLine::caution).collect()
 }
 
 /// The run's status as its reader meets it.

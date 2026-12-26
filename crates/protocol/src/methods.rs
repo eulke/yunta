@@ -146,6 +146,7 @@ impl Role {
                     | Method::SessionInterrupt
                     | Method::TokenCreate
                     | Method::IngestionSubmit
+                    | Method::DelegationClaim
             ),
             Self::Worker => matches!(
                 method,
@@ -362,6 +363,11 @@ method_table! {
     InitiativeAbort => "initiative.abort",
     DeploymentStatus => "deployment.status",
 
+    // Internal: claims the delivery of a person a bridge speaks for, so that the bridge answers it
+    // once. Refused for a person the server does not know, and for a delivery a command spent or a
+    // bridge claimed before. Not a check of a role or of a run.
+    DelegationClaim => "delegation.claim",
+
     // Internal worker pool & presigned blob RPCs (never exposed as CLI/MCP tools)
     WorkerRegister => "worker.register",
     WorkerClaim => "worker.claim",
@@ -393,6 +399,7 @@ impl Method {
             Self::Initialize
                 | Self::Subscribe
                 | Self::Unsubscribe
+                | Self::DelegationClaim
                 | Self::WorkerRegister
                 | Self::WorkerClaim
                 | Self::WorkerHeartbeat
@@ -540,6 +547,7 @@ impl Method {
             | Self::LearningPurgeRun
             | Self::LearningPurgeActor
             | Self::DeploymentStatus
+            | Self::DelegationClaim
             | Self::WorkerRegister
             | Self::WorkerClaim
             | Self::WorkerHeartbeat
@@ -691,6 +699,7 @@ impl Method {
             | Self::InitiativeResume
             | Self::InitiativeAbort
             | Self::DeploymentStatus
+            | Self::DelegationClaim
             | Self::WorkerRegister
             | Self::WorkerClaim
             | Self::WorkerHeartbeat
@@ -838,6 +847,18 @@ pub struct RunStartParams {
     /// log. `false` (default) answers once the run finishes, stops or waits for a decision.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub return_after_commit: bool,
+}
+
+/// Result of `run.start`: the run's own fields, and beside them what this start warns about.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RunStartResult {
+    #[serde(flatten)]
+    pub run: RunView,
+    /// The warnings of the launch report that let the run start. The start asks a provider for
+    /// the models it lacks first, so they can say what an earlier `run.preflight` did not. Empty
+    /// when the idempotency key gives back a run already started: that call checks nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Parameters for a method that takes one run and nothing else.
@@ -1002,6 +1023,20 @@ pub struct ResumeSubmission {
     /// decision.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub return_after_commit: bool,
+}
+
+/// Result of `run.resume`: the run, and what the person gave it to go on with as the engine read
+/// it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RunResumeResult {
+    pub run: RunView,
+    /// The model the run goes on with: the one the person picked, or the one the runner they named
+    /// starts on. Absent when they gave neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ExactModel>,
+    /// What a launch report would warn about in the model or the runner the person gave.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Parameters for `run.sync`.
@@ -1241,6 +1276,25 @@ pub struct DecisionResolveResult {
     /// The model `retry` goes on with, when the person picked one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picked: Option<ExactModel>,
+    /// What a launch report would warn about in the model `retry` goes on with or in what `rebind`
+    /// applied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// What a command a bridge relayed applied to its run. Empty when there is nothing to tell, as
+/// after a note or a stop. Not whether the command ran: one that did not is an error. Not a wire
+/// type: a bridge reads it off the results of the methods it calls.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Applied {
+    /// The runner definitions `rebind` applied, each beside the one the run had.
+    pub rebound: Vec<RunnerChangeView>,
+    /// What a grant raised, in the words the engine wrote for it.
+    pub granted: Option<String>,
+    /// The model the run goes on with, when the person gave it one or a runner.
+    pub model: Option<ExactModel>,
+    /// What the person should know of what they gave the run.
+    pub warnings: Vec<String>,
 }
 
 /// Parameters for `session.steer` and `session.interrupt`.
@@ -1938,7 +1992,7 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         ),
         Method::RunStart => (
             schema_flattening_run_request::<RunStartParams>(),
-            schema_val::<RunView>(),
+            schema_val::<RunStartResult>(),
         ),
         Method::RunGet => (schema_val::<RunIdParams>(), schema_val::<RunView>()),
         Method::RunSync => (schema_val::<RunSyncParams>(), schema_val::<RunView>()),
@@ -1954,7 +2008,10 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<RunPruneResult>(),
         ),
         Method::RunList => (schema_val::<RunListParams>(), schema_val::<Page<RunView>>()),
-        Method::RunResume => (schema_val::<ResumeSubmission>(), schema_val::<RunView>()),
+        Method::RunResume => (
+            schema_val::<ResumeSubmission>(),
+            schema_val::<RunResumeResult>(),
+        ),
         Method::RunGrant => (
             schema_val::<RunGrantParams>(),
             schema_val::<RunGrantResult>(),
@@ -2269,6 +2326,7 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<WorkerClaimParams>(),
             schema_val::<WorkerClaimResult>(),
         ),
+        Method::DelegationClaim => (schema_val::<DelegatedActor>(), schema_val::<AckResult>()),
         Method::WorkerHeartbeat => (
             schema_val::<WorkerHeartbeatParams>(),
             schema_val::<WorkerHeartbeatResult>(),

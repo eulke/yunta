@@ -30,7 +30,7 @@ use yunta_workspace::diff::{DiffLine, FileDiff};
 
 use super::references::{choice_label, line_label, task_label, MarkerKey, References};
 use super::rows::Rows;
-use crate::model_views::models_in_words;
+use crate::model_views::{workers, Worker};
 
 /// 40 lines: the end of an output, where a failure says why. The whole of it is a file beside
 /// the page.
@@ -131,7 +131,7 @@ impl Brief {
             desk: Vec::new(),
             references: References::new(key),
             took: step_times(&record.events),
-            models: models_in_words(&record.events),
+            workers: workers(&record.events),
             stood_still: StoodStill::of(&record.events, record.now),
         };
         writer.run();
@@ -350,8 +350,7 @@ struct Writer<'a> {
     desk: Vec<DeskFile>,
     references: References,
     took: BTreeMap<NodePath, Vec<VisitTime>>,
-    /// What each session runs: `Opus 5.6 · High`.
-    models: BTreeMap<SessionId, String>,
+    workers: BTreeMap<SessionId, Worker>,
     stood_still: StoodStill,
 }
 
@@ -768,7 +767,11 @@ impl Writer<'_> {
             "its session ended"
         };
         let on = task.map_or_else(String::new, |task| format!(", task `{task}`"));
-        let model = self.models.get(&session.id).unwrap_or(&session.model_name);
+        let worker = self.workers.get(&session.id);
+        let model = worker.map_or_else(
+            || session.model_name.clone(),
+            |worker| worker.figure.to_string(),
+        );
         self.line(&format!(
             "- `{}` ({model}) on `{label}`{on}: {state}. {mark}",
             session.runner
@@ -1596,6 +1599,10 @@ fn failure_words(failure: &Failure, quotes: Quotes<'_>) -> String {
         Failure::Session { cause } => format!(
             "the agent's session ended: {}",
             quotes.start_of(&cause.message(), LONG_TEXT)
+        ),
+        Failure::Independence { reason } => format!(
+            "its reviews do not count: {}",
+            quotes.start_of(reason, LONG_TEXT)
         ),
         Failure::Contested { criterion, reason } => format!(
             "the agent says the check {} is wrong: {}",

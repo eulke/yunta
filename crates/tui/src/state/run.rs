@@ -50,7 +50,7 @@ use yunta_render::run_window::{
 use crate::intent::TextEditBuffer;
 use crate::run_calls::RunCall;
 use evidence::{About, Aim, Evidence, Item, ItemAct, Reads, Recorded, Section, Sheet};
-use laid::{Laid, Memo, PieceId, Position, Stop};
+use laid::{Laid, Memo, PieceId, Position, RelayAt, Stop};
 use opened::StartsAt;
 
 use super::model_picker::{as_open, ModelKeys, Step};
@@ -70,6 +70,8 @@ pub(crate) enum Fold {
     Choice(String, TaskId),
     Tools(SessionId, u64),
     Call(SessionId, u64),
+    /// Why another model came in.
+    Relay(RelayAt),
 }
 
 /// Which part of the window takes the keys.
@@ -110,8 +112,17 @@ pub(crate) enum Wants {
     /// The list of runs: this one is gone.
     Runs,
     Run(RunId),
+    /// The run that a person started from this window, which says the warnings of its start.
+    StartedRun {
+        run: RunId,
+        warnings: Vec<String>,
+    },
     NewRun {
         request: String,
+    },
+    /// The list of who takes over from `runner`, in Settings.
+    WhoTakesOver {
+        runner: String,
     },
     /// The text of the box in the person's own editor.
     EditText,
@@ -517,8 +528,12 @@ impl RunScreen {
                 Ok(_) => window.interrupted(),
                 Err(error) => window.refused(error),
             },
-            Call::Stop(_) | Call::Close(_) | Call::Resume(_) => match decoded(answer) {
+            Call::Stop(_) | Call::Close(_) => match decoded(answer) {
                 Ok(run) => window.run_acted(run, now),
+                Err(error) => window.refused(error),
+            },
+            Call::Resume(_) => match decoded(answer) {
+                Ok(result) => window.resumed(result, now),
                 Err(error) => window.refused(error),
             },
             Call::Grant(_) => match decoded(answer) {
@@ -529,8 +544,8 @@ impl RunScreen {
                 Ok(_) => window.deleted(),
                 Err(error) => window.refused(error),
             },
-            Call::Start(_) => match decoded::<RunView>(answer) {
-                Ok(run) => window.started(&run.id),
+            Call::Start(_) => match decoded(answer) {
+                Ok(result) => window.started(result),
                 Err(error) => window.refused(error),
             },
             Call::ReadChat(_) | Call::StopChat(_) => match decoded(answer) {
@@ -600,7 +615,7 @@ impl RunScreen {
             _ => {}
         }
         turn.wants = reaction.open.map(|open| match open {
-            Opens::Run(run) => Wants::Run(run),
+            Opens::Run { run, warnings } => Wants::StartedRun { run, warnings },
             Opens::NewRun { request, .. } => Wants::NewRun { request },
             Opens::Runs => Wants::Runs,
         });
@@ -1392,6 +1407,12 @@ impl RunScreen {
                 self.settle()
             }
             Stop::FurtherBack(session) => self.act(Action::ReadFurtherBack(session)),
+            Stop::Relay(at) => {
+                // What it says is short, so it comes into view with its line.
+                self.keeps_in_view = true;
+                self.turn_over(Fold::Relay(at), false)
+            }
+            Stop::TakesOver { runner, .. } => Turn::wants(Wants::WhoTakesOver { runner }),
             Stop::Tools(session, call) => {
                 let by_itself = self.rests_open(&session, call);
                 self.turn_over(Fold::Tools(session, call), by_itself)
@@ -1541,10 +1562,13 @@ impl RunScreen {
 
     /// Whether a group of tool calls shows them before anybody asks.
     fn rests_open(&self, session: &SessionId, first: u64) -> bool {
-        use yunta_render::run_window::Said;
-        let said = self.window.said(session);
-        let mut groups = said.iter().filter_map(|said| match said {
-            Said::Tools(group) => Some(group),
+        use yunta_render::run_window::{Said, TalkLine};
+        let talk = self.window.talk(std::slice::from_ref(session), session);
+        let mut groups = talk.iter().filter_map(|line| match line {
+            TalkLine::Said {
+                said: Said::Tools(group),
+                ..
+            } => Some(group),
             _ => None,
         });
         let group = groups.find(|group| group.calls.first().map(|row| row.call.id) == Some(first));
@@ -1612,7 +1636,7 @@ impl RunScreen {
             .side_chat()
             .into_iter()
             .find_map(|row| match row {
-                ChatRow::Exchange(exchange) if exchange.id == Some(id) => Some(exchange),
+                ChatRow::Exchange(exchange) if exchange.id == Some(id) => Some(*exchange),
                 _ => None,
             })
     }

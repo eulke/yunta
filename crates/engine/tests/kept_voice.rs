@@ -12,6 +12,7 @@ use tempfile::TempDir;
 use tokio::sync::mpsc;
 use yunta_domain::event::{Actor, RunStatus, Surface};
 use yunta_domain::id::{RunId, SessionId, Timestamp};
+use yunta_domain::session_model::RelayCause;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::ProtocolError;
@@ -19,9 +20,11 @@ use yunta_protocol::methods::{RunRequest, RunVoiceParams};
 use yunta_protocol::views::{ExpectedRevision, RunView, VoiceMessage, WorkflowPlace};
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
 use yunta_providers::port::{
-    BoxFuture, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
-    SessionFailureCause, SessionSpec, StopReason, ToolDetails, ToolPhase, Turn, Usage,
+    BoxFuture, ModelReport, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd,
+    SessionEvent, SessionFailureCause, SessionSpec, StopReason, ToolDetails, ToolPhase, Turn,
+    Usage,
 };
+use yunta_testkit::agent_double::says_model;
 use yunta_workspace::git::HermeticGit;
 
 /// Reached only by a broken test.
@@ -262,7 +265,7 @@ impl Stage {
         within(self.puppet.turns.recv()).await.unwrap();
     }
 
-    fn read(&self, engine: &Engine) -> Vec<(String, String)> {
+    fn kept(&self, engine: &Engine) -> Vec<VoiceMessage> {
         let (run_id, session_id) = self.talking.clone().unwrap();
         let page = engine
             .run_voice(&RunVoiceParams {
@@ -273,7 +276,19 @@ impl Stage {
             })
             .unwrap();
         assert_eq!(page.next_cursor, None);
-        page.items.into_iter().map(|m| (m.kind, m.text)).collect()
+        page.items
+    }
+
+    fn read(&self, engine: &Engine) -> Vec<(String, String)> {
+        let kept = self.kept(engine).into_iter();
+        kept.map(|m| (m.kind, m.text)).collect()
+    }
+
+    /// Each message with the model that came in to write it, if one did.
+    fn signed(&self, engine: &Engine) -> Vec<(String, Option<String>)> {
+        let kept = self.kept(engine).into_iter();
+        kept.map(|m| (m.text, m.stand_in.map(|by| by.model_name)))
+            .collect()
     }
 
     /// Ends the daemon the way a kill does: nothing of the run gets to finish. Then opens
@@ -315,6 +330,32 @@ async fn a_killed_daemon_loses_at_most_the_last_second_an_agent_said() {
     stage.plays(says(" I start with the")).await;
     let restarted = stage.killed().await;
     assert_eq!(stage.read(&restarted), said);
+}
+
+/// Two models can write in one session. What each one said is a message of its own, with the name of
+/// the one that came in, and is there after a kill.
+///
+/// Reached by: `crates/engine/src/voice.rs`, `crates/store/src/voice.rs`, `crates/store/src/sqlite.rs`
+#[tokio::test]
+async fn what_each_model_said_is_kept_apart() {
+    let mut stage = Stage::set().await;
+    stage.plays(says("I read the parser.")).await;
+    let moves = says_model(ModelReport {
+        because: Some(RelayCause::Flagged),
+        ..ModelReport::of("claude-opus-4-8")
+    });
+    stage.puppet.events.send(moves).await.unwrap();
+    let live = stage.plays(says("It has no tests.")).await;
+    assert_eq!(live.stand_in.unwrap().model_name, "Opus 4.8");
+    stage.falls_silent().await;
+    let said = [
+        ("I read the parser.".to_string(), None),
+        ("It has no tests.".to_string(), Some("Opus 4.8".to_string())),
+    ];
+    assert_eq!(stage.signed(&stage.engine), said);
+
+    let restarted = stage.killed().await;
+    assert_eq!(stage.signed(&restarted), said);
 }
 
 /// A client that opens an agent in the middle of a sentence was not listening to the start of

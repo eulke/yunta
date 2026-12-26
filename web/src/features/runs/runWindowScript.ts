@@ -30,6 +30,7 @@ import type {
   VoiceMessage,
   WrittenAmount,
 } from "../../protocol/generated";
+import type { Along } from "../models/relay";
 import type { Asks, Focus, Link } from "./runWindow";
 
 export interface ScriptPlace {
@@ -163,10 +164,21 @@ export interface ShownCall {
   took?: string;
 }
 
+/** `along` says how far the line of a model that took over goes beside it. */
 export type ShownSaid =
-  | { kind: "prose"; text: string }
-  | { kind: "tools"; summary: string; folded: boolean; calls: ShownCall[] }
-  | { kind: "output"; text: string };
+  /** Another model comes in. `choose` is the runner whose list says who does the next time. */
+  | {
+      kind: "relay";
+      models: string;
+      label: string;
+      sentence: string;
+      choose?: string;
+      along: Along;
+    }
+  /** `by` is who wrote it, when it is not the model a person picked. */
+  | { kind: "prose"; text: string; by?: string; along?: Along }
+  | { kind: "tools"; summary: string; folded: boolean; calls: ShownCall[]; along?: Along }
+  | { kind: "output"; text: string; along?: Along };
 
 export type ShownChatRow =
   | { kind: "moment"; words: string }
@@ -175,6 +187,8 @@ export type ShownChatRow =
       question: string;
       about?: string;
       reading?: string;
+      /** The relay to the model that wrote it, when it is not the one that answers the chat. */
+      by?: string;
       answer?: string;
       draft?: string;
       used?: string;
@@ -192,10 +206,13 @@ export interface ShownChatBox {
   cost?: string;
 }
 
-export type ShownOpens = "runs" | { run: string } | { new_run: string };
+export type ShownOpens =
+  "runs" | { run: { id: string; warnings?: string[] } } | { new_run: string };
 
 export type Step =
   // What the person does.
+  /** The run is one they started just now. It goes before `open`. */
+  | { step: "began_with"; warnings: string[] }
   | { step: "open" }
   | { step: "leave" }
   | { step: "go_to"; decision: string }
@@ -248,12 +265,20 @@ export type Step =
   | { step: "accept_message" }
   | { step: "note_kept"; to: string }
   | { step: "refuse"; code: ErrorCode; fix: string }
-  | { step: "answered"; to: string; granted?: string; picked?: ExactModel }
+  | {
+      step: "answered";
+      to: string;
+      granted?: string;
+      picked?: ExactModel;
+      warnings?: string[];
+    }
+  /** The answer to a stop, a close or a sync. */
   | { step: "acted"; to: string }
+  | { step: "resumed"; to: string; model?: ExactModel; warnings?: string[] }
   | { step: "granted"; to: string; granted: string }
   | { step: "interrupted" }
   | { step: "deleted" }
-  | { step: "started"; run: string }
+  | { step: "started"; run: string; warnings?: string[] }
   | { step: "keeps"; session: string; voice: string }
   | { step: "hears"; frames: VoiceMessage[] }
   | { step: "lags" }

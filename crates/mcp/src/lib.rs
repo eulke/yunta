@@ -289,7 +289,7 @@ fn handoff(method: Method, result: &Value) -> Option<String> {
         Method::WorkflowCheck => "Review the diagnostics and check the corrected source again before saving.",
         Method::WorkflowSave => "Keep the returned revision. Check the launch with `run_preflight`.",
         Method::ConfigGet if result.get("source").is_some() => "Retain the revision. Call `config_edit` with the same source, scope, project and an empty edits array to discover choices. Keep the source private.",
-        Method::ConfigEdit => "Use `fields[].options` minus `rules.blocked`. Check ranges and effective values. Use `provider_models` for model families, IDs and the effort levels of each model, and runner names or provider IDs for ordered fallbacks. Omit self and duplicates. Check references before launch. Review changes privately. Call `config_save` with the draft source and original revision, then wait for approval.",
+        Method::ConfigEdit => "Use `fields[].options` minus `rules.blocked`. Check ranges and effective values. Use `provider_models` for model families, IDs and the effort levels of each model, and runner names, provider IDs or `<provider>/<model>[:<effort>]` for ordered fallbacks. Omit self and duplicates. Check references before launch. Review changes privately. Call `config_save` with the draft source and original revision, then wait for approval.",
         Method::ConfigSave => "Reread `config_get` and check any intended launch with `run_preflight`.",
         Method::ProviderProbe => "Review the verdict. Available credit remains unknown. Recheck the selected runner with `run_preflight`.",
         Method::RunPreflight => {
@@ -304,7 +304,8 @@ fn handoff(method: Method, result: &Value) -> Option<String> {
             next
         }
         Method::RunStart | Method::RunGet | Method::RunStop | Method::RunResume | Method::DecisionResolve => {
-            let source = if method == Method::DecisionResolve {result.get("run")?} else {result};
+            let wrapped = matches!(method, Method::DecisionResolve | Method::RunResume);
+            let source = if wrapped { result.get("run")? } else { result };
             let run: RunView = serde_json::from_value(source.clone()).ok()?;
             let id = &run.id;
             let decisions: Vec<_> = run.decisions.iter().filter(|d|d.open).map(|d|{
@@ -1236,23 +1237,6 @@ async fn handle_decision_resolve_call<T: McpTransport>(
     confirm_seq: &AtomicU64,
     raw_args: &Map<String, Value>,
 ) -> Result<CallToolResponse, McpError> {
-    reject_unknown_keys(
-        "decision_resolve",
-        raw_args,
-        &[
-            "run_id",
-            "decision_id",
-            "option",
-            "text",
-            "answers",
-            "notes",
-            "model",
-            "delegated_actor",
-            "expected_revision",
-            "confirmation_token",
-        ],
-    )?;
-
     let confirmation_token = match raw_args.get("confirmation_token") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
@@ -2248,12 +2232,14 @@ mod tests {
             }],
             granted: None,
             picked: None,
+            warnings: Vec::new(),
         };
         let granted = yunta_protocol::methods::DecisionResolveResult {
             run: run.clone(),
             rebound: Vec::new(),
             granted: Some("Granted sort 7m 30s more of wall time".into()),
             picked: None,
+            warnings: Vec::new(),
         };
         for (result, applied) in [
             (
@@ -2272,6 +2258,92 @@ mod tests {
             assert!(md.contains(run.id.as_str()));
             assert!(md.contains(&run.workflow));
         }
+    }
+
+    /// An agent that takes a run on reads the model it goes on with, what the person should know of
+    /// it, and what to do next, from a resume as from a retry.
+    /// Reached by: `crates/render/src/plan.rs`, `crates/render/src/method_views/core.rs`, `crates/protocol/src/methods.rs`
+    #[test]
+    fn a_run_that_goes_on_says_its_model_and_its_warnings_as_markdown() {
+        let run = a_running_run();
+        for (method, says_it_in) in [
+            (Method::RunResume, "model"),
+            (Method::DecisionResolve, "picked"),
+        ] {
+            let answer = json!({
+                "run": run,
+                says_it_in: {
+                    "provider": "claude", "cli": "claude", "id": "claude-haiku-9-9",
+                    "name": "Haiku 9.9", "effort": "high",
+                },
+                "warnings": ["Claude Code does not list `claude-haiku-9-9`. Yunta passes it as you wrote it."],
+            });
+            let page = render_result_markdown(method, &answer);
+            for said in [
+                "Goes on with Haiku 9.9 · High",
+                "warning: Claude Code does not list",
+                "claude-haiku-9-9",
+                &format!("Follow `run_get` with run_id `{}`", run.id),
+                run.workflow.as_str(),
+            ] {
+                assert!(
+                    page.contains(said),
+                    "{}: {said:?} in\n{page}",
+                    method.name()
+                );
+            }
+        }
+    }
+
+    /// An agent that starts a run reads what the start warns about beside the run.
+    /// Reached by: `crates/render/src/method_views/mod.rs`, `crates/protocol/src/methods.rs`
+    #[test]
+    fn a_start_says_its_warnings_as_markdown() {
+        let run = a_running_run();
+        let mut answer = json!(run);
+        answer["warnings"] = json!([
+            "Claude Code does not list `claude-haiku-9-9`. Yunta passes it as you wrote it."
+        ]);
+        let page = render_result_markdown(Method::RunStart, &answer);
+        for said in [
+            "warning: Claude Code does not list",
+            "claude-haiku-9-9",
+            &format!("Follow `run_get` with run_id `{}`", run.id),
+            run.workflow.as_str(),
+        ] {
+            assert!(page.contains(said), "{said:?} in\n{page}");
+        }
+    }
+
+    /// A page of what an agent said has no list of sessions, so its rows alone say where another
+    /// model comes in and where the one of the session is back.
+    ///
+    /// Reached by: `crates/render/src/method_views/mod.rs`, `crates/render/src/method_views/reading.rs`
+    #[test]
+    fn a_voice_page_names_the_model_that_takes_over() {
+        let frame = |seq, text| {
+            json!({
+                "run_id": RunId::example(), "session_id": "01JABCDEFGHJKMNPQRSTVWXY01",
+                "at": seq, "seq": seq, "first_seq": seq, "turn": 1, "kind": "voice", "text": text,
+            })
+        };
+        let first = frame(1, "I read the parser.");
+        let mut next = frame(2, "The parser has no tests.");
+        next["stand_in"] = json!({
+            "model_name": "Opus 4.8", "from": "Haiku 5.5", "because": "flagged",
+        });
+        let last = frame(3, "I'll write one.");
+        let page = json!({ "items": [first, next, last] });
+        let page = render_result_markdown(Method::RunVoice, &page);
+
+        let told = [
+            "I read the parser.",
+            "Haiku 5.5 → Opus 4.8 (flagged request)",
+            "The parser has no tests.",
+            "Haiku 5.5",
+            "I'll write one.",
+        ];
+        assert!(page.ends_with(&told.join("\n\n")), "{page}");
     }
 
     /// A failed step whose session ran out of quota, waiting for an answer.
@@ -2307,7 +2379,7 @@ mod tests {
     }
 
     /// A retry with another model says which one before anyone approves it, the approval covers
-    /// that model alone, and the daemon gets it.
+    /// that model alone, and the daemon gets it with everything else the tool offers.
     #[tokio::test]
     async fn a_retry_is_approved_with_the_model_it_goes_on_with() {
         let sent = Arc::new(Mutex::new(Vec::new()));
@@ -2318,6 +2390,7 @@ mod tests {
             let mut args = json!({
                 "run_id": RunId::example(), "decision_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
                 "option": "retry", "model": { "provider": "codex", "model": model },
+                "return_after_commit": true,
             });
             if let Some(token) = token {
                 args["confirmation_token"] = token.clone();
@@ -2345,13 +2418,12 @@ mod tests {
         let done = handle_decision_resolve_call(&transport, &pending, &seq, &approved).await;
         done.unwrap();
         let sent = sent.lock().await;
+        let [answered] = sent.as_slice() else {
+            panic!("{sent:?}");
+        };
         let model = json!({ "provider": "codex", "model": "gpt-6.3-astra" });
-        assert_eq!(
-            sent.iter()
-                .map(|params| &params["model"])
-                .collect::<Vec<_>>(),
-            [&model]
-        );
+        assert_eq!(answered["model"], model);
+        assert_eq!(answered["return_after_commit"], true);
     }
 
     /// An agent that reads only the tools can pick a model: the lists have a tool that says what

@@ -14,22 +14,24 @@ use yunta_domain::id::{SessionId, Timestamp};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     DecisionGetParams, DecisionResolveResult, DecisionSubmission, ResumeSubmission, RunGrantResult,
-    RunSyncParams, SideChatGetParams,
+    RunResumeResult, RunStartResult, RunSyncParams, SideChatGetParams,
 };
 use yunta_protocol::side_chat::SideChat;
 use yunta_protocol::thread::ThreadEntryBody;
+use yunta_protocol::views::RunView;
 use yunta_render::model_picker::PickerAction;
+use yunta_render::relay::Along;
 use yunta_render::run_window::{
     changes_say, checks_say, decision_says, failure_says, follows_say, message_says, outcome_rows,
     plan_says, Action, Asks, Call, ChatAct, ChatRow, Confirmation, ExchangeView, Focus, KeptNote,
-    Link, ModelAct, Opens, OutgoingMessage, Quoted, Reaction, RunWindow, Said, Ticket, TonedLine,
-    Writing, WritingBox,
+    Link, ModelAct, Opens, OutgoingMessage, Quoted, Reaction, RunWindow, Said, TalkLine, Ticket,
+    TonedLine, Writing, WritingBox,
 };
 use yunta_testkit::run_window::{
-    Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, SentWords, ShownAsks,
-    ShownBox, ShownButton, ShownCall, ShownChatBox, ShownChatRow, ShownConfirmation, ShownFocus,
-    ShownGoing, ShownHeader, ShownLimit, ShownMessage, ShownNote, ShownOpens, ShownQuestion,
-    ShownSaid, ShownWaiting, Step,
+    Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, SentWords,
+    ShownAlong, ShownAsks, ShownBox, ShownButton, ShownCall, ShownChatBox, ShownChatRow,
+    ShownConfirmation, ShownFocus, ShownGoing, ShownHeader, ShownLimit, ShownMessage, ShownNote,
+    ShownOpens, ShownQuestion, ShownSaid, ShownWaiting, Step,
 };
 
 /// A screen ticks once a second.
@@ -205,6 +207,10 @@ impl<'a> Screen<'a> {
 
     fn take(&mut self, step: &Step) -> Outcome {
         match step {
+            Step::BeganWith { warnings } => {
+                self.model.began_with(warnings);
+                Ok(())
+            }
             Step::Open {} => self.act(Action::Open),
             Step::Leave {} => self.act(Action::Leave),
             Step::GoTo { decision } => self.act(Action::GoTo(decision.clone())),
@@ -446,6 +452,7 @@ impl<'a> Screen<'a> {
                 to,
                 granted,
                 picked,
+                warnings,
             } => {
                 let Call::Resolve(ticket, _) =
                     self.next(|call| matches!(call, Call::Resolve(..)))?
@@ -458,16 +465,13 @@ impl<'a> Screen<'a> {
                     rebound: Vec::new(),
                     granted: granted.clone(),
                     picked: picked.clone(),
+                    warnings: warnings.clone(),
                 };
                 self.model.answered(ticket, result, self.now)
             }
             Step::Acted { to } => {
-                let acts = |call: &Call| {
-                    matches!(
-                        call,
-                        Call::Stop(_) | Call::Close(_) | Call::Resume(_) | Call::Sync(_)
-                    )
-                };
+                let acts =
+                    |call: &Call| matches!(call, Call::Stop(_) | Call::Close(_) | Call::Sync(_));
                 let call = self.next(acts)?;
                 self.at = self.script.moment(to)?;
                 let run = self.at.run.clone();
@@ -475,6 +479,20 @@ impl<'a> Screen<'a> {
                     Call::Sync(_) => self.model.run_read(run, self.now),
                     _ => self.model.run_acted(run, self.now),
                 }
+            }
+            Step::Resumed {
+                to,
+                model,
+                warnings,
+            } => {
+                self.next(|call| matches!(call, Call::Resume(_)))?;
+                self.at = self.script.moment(to)?;
+                let result = RunResumeResult {
+                    run: self.at.run.clone(),
+                    model: model.clone(),
+                    warnings: warnings.clone(),
+                };
+                self.model.resumed(result, self.now)
             }
             Step::Granted { to, granted } => {
                 self.next(|call| matches!(call, Call::Grant(_)))?;
@@ -493,9 +511,15 @@ impl<'a> Screen<'a> {
                 self.next(|call| matches!(call, Call::Delete(_)))?;
                 self.model.deleted()
             }
-            Step::Started { run } => {
+            Step::Started { run, warnings } => {
                 self.next(|call| matches!(call, Call::Start(_)))?;
-                self.model.started(run)
+                self.model.started(RunStartResult {
+                    run: RunView {
+                        id: run.clone(),
+                        ..self.at.run.clone()
+                    },
+                    warnings: warnings.clone(),
+                })
             }
             Step::Keeps { session, voice } => {
                 self.keeps.insert(session.clone(), voice.clone());
@@ -691,7 +715,7 @@ impl<'a> Screen<'a> {
             }
             Step::ScreenOpens { opens } => {
                 let opened = self.opens.take().map(|opened| match opened {
-                    Opens::Run(run) => ShownOpens::Run(run),
+                    Opens::Run { run, warnings } => ShownOpens::Run { id: run, warnings },
                     Opens::NewRun { request, .. } => ShownOpens::NewRun(request),
                     Opens::Runs => ShownOpens::Runs,
                 });
@@ -758,8 +782,9 @@ impl<'a> Screen<'a> {
                 said,
                 further_back,
             } => {
-                let shown = self.model.said(session).into_iter().map(shown_said);
-                same(&shown.collect(), said)?;
+                let row = self.row_of(session)?;
+                let shown = self.model.talk(&row, session).into_iter();
+                same(&shown.map(shown_said).collect(), said)?;
                 same(&self.model.goes_further_back(session), further_back)
             }
             Step::LiveLineSays {
@@ -953,6 +978,17 @@ impl<'a> Screen<'a> {
         }
     }
 
+    /// The sessions of the row that has `session`.
+    fn row_of(&self, session: &SessionId) -> Result<Vec<SessionId>, String> {
+        let thread = self.model.thread().ok_or("no thread shows")?;
+        let mut rows = thread.entries.iter().filter_map(|entry| match &entry.body {
+            ThreadEntryBody::Step { sessions, .. } => Some(sessions),
+            _ => None,
+        });
+        let row = rows.find(|sessions| sessions.contains(session));
+        row.cloned().ok_or_else(|| "no row has it".to_string())
+    }
+
     fn note(&self, place: &str, words: &str) -> Result<KeptNote, String> {
         let notes = self.writing()?.notes;
         let mut on_it = notes
@@ -1062,9 +1098,8 @@ fn entry_lines(entry: &ThreadEntryBody) -> Vec<String> {
             rows.map(|(name, value)| format!("{name} {value}"))
                 .collect()
         }
-        ThreadEntryBody::Step { .. }
-        | ThreadEntryBody::Fact { .. }
-        | ThreadEntryBody::FollowedBy { .. } => Vec::new(),
+        ThreadEntryBody::Step { why, .. } => why.iter().cloned().collect(),
+        ThreadEntryBody::Fact { .. } | ThreadEntryBody::FollowedBy { .. } => Vec::new(),
     }
 }
 
@@ -1078,11 +1113,32 @@ fn quoted(place: &ScriptPlace) -> Quoted {
     }
 }
 
-fn shown_said(said: Said) -> ShownSaid {
+const fn shown_along(along: Along) -> ShownAlong {
+    match along {
+        Along::Through => ShownAlong::Through,
+        Along::Ends => ShownAlong::Ends,
+        Along::GoesOn => ShownAlong::GoesOn,
+    }
+}
+
+fn shown_said(line: TalkLine) -> ShownSaid {
+    let (said, by, along) = match line {
+        TalkLine::Relay(relay, along) => {
+            return ShownSaid::Relay {
+                models: relay.figure.names(),
+                label: relay.figure.label().unwrap_or_default().to_string(),
+                sentence: relay.sentence,
+                choose: relay.list_of,
+                along: shown_along(along),
+            }
+        }
+        TalkLine::Said { said, by, along } => (said, by, along.map(shown_along)),
+    };
     match said {
-        Said::Prose { text, .. } => ShownSaid::Prose { text },
-        Said::Output { text, .. } => ShownSaid::Output { text },
+        Said::Prose { text, .. } => ShownSaid::Prose { text, by, along },
+        Said::Output { text, .. } => ShownSaid::Output { text, along },
         Said::Tools(group) => ShownSaid::Tools {
+            along,
             summary: group.summary().unwrap_or_default(),
             folded: group.rests_folded(),
             calls: (group.calls.into_iter())
@@ -1111,6 +1167,7 @@ fn shown_chat_row(row: ChatRow) -> ShownChatRow {
                 about: it.about,
                 reading: it.reading,
                 answer: it.answer,
+                by: it.by,
                 draft: it.draft,
                 used: it.used.map(str::to_string),
                 problem: it.problem,

@@ -5,13 +5,13 @@ use yunta_domain::event::DecisionKind;
 use yunta_domain::id::{DecisionId, NodePath, SessionId};
 use yunta_domain::launch::SandboxBackend;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_protocol::methods::{Role, RunIdParams};
-use yunta_protocol::thread::{Addressee, AddresseeKind, Outlook, RunThread};
+use yunta_protocol::methods::Role;
+use yunta_protocol::thread::{Addressee, AddresseeKind};
 use yunta_protocol::views::{
     DaemonStatusView, DecisionSummaryView, PreflightIssue, PreflightIssueKind, ProjectInitView,
     RemediationAction, RunTargetView, SessionView, WorkflowInputView,
 };
-use yunta_render::run_window::{Call, Press};
+use yunta_render::run_window::Press;
 
 use super::*;
 use crate::run_calls::RunCall;
@@ -114,44 +114,6 @@ impl Driver<'_> {
         self.reads_the_run(run, takes);
     }
 
-    /// The daemon answers what the window of `run` reads.
-    fn reads_the_run(&mut self, run: &RunView, takes: Vec<Addressee>) {
-        let this_run = RunIdParams {
-            run_id: run.id.clone(),
-        };
-        let thread = RunThread {
-            run: run.id.clone(),
-            revision: run.revision,
-            outlook: Outlook {
-                text: String::new(),
-                at: None,
-            },
-            moment: String::new(),
-            entries: Vec::new(),
-            addressees: takes,
-        };
-        for (call, answer) in [
-            (Call::ReadRun(this_run.clone()), serde_json::json!(run)),
-            (Call::ReadThread(this_run), serde_json::json!(thread)),
-        ] {
-            self.tell_window(run, call, Ok(answer));
-        }
-    }
-
-    fn tell_window(
-        &mut self,
-        run: &RunView,
-        call: Call,
-        answer: Result<serde_json::Value, ProtocolError>,
-    ) {
-        self.tell(News::RunAnswered {
-            run_id: run.id.clone(),
-            call: call.into(),
-            answer,
-        });
-        self.paint();
-    }
-
     fn presses(&mut self, button: &Press) {
         for _ in 0..MOST_KEYS {
             let on = self.app.run_screens.shown().and_then(|run| run.on.clone());
@@ -231,6 +193,7 @@ impl Driver<'_> {
         self.tell(News::RunStarted {
             screen,
             run: run.clone(),
+            warnings: Vec::new(),
         });
         run
     }
@@ -269,6 +232,8 @@ fn next_run() -> Addressee {
 
 fn agent_at(step: &str, visit: u32) -> SessionView {
     SessionView {
+        distinct: None,
+        goes_on_from: None,
         accounting: None,
         id: SessionId::from_parts(1_800_000_000_000, visit.into()),
         node: NodePath::parse(step).expect("the step has a path"),
@@ -280,6 +245,8 @@ fn agent_at(step: &str, visit: u32) -> SessionView {
         model_name: "GPT 6.2 Sol".into(),
         effort: None,
         took_over: None,
+        stand_in: None,
+        earlier_stand_ins: Vec::new(),
         active: true,
         parked: false,
         backend: SandboxBackend::External,
@@ -402,6 +369,26 @@ fn a_started_run_opens_its_window_ready_to_write_to_its_agent() {
     let steer = steer.unwrap_or_else(|| panic!("{sent:?}"));
     assert_eq!(steer.session_id, Some(session));
     assert_eq!(steer.message.as_deref(), Some("Keep the API"));
+}
+
+/// A person who went elsewhere while the run started has no page of it to read, so what its start
+/// warned of is said where they are.
+#[test]
+fn a_start_warns_a_person_who_left_where_they_are() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
+    driver.writes(TEXT);
+    driver.press(KeyCode::Enter);
+    driver.press(KeyCode::Esc);
+    let (screen, request) = driver.starting.take().expect("a start is in flight");
+    let run = driver.started(&request);
+    driver.tell(News::RunStarted {
+        screen,
+        run,
+        warnings: vec!["Codex does not list `gpt-7`.".to_owned()],
+    });
+    assert_eq!(driver.app.screen, ScreenId::Runs);
+    assert!(driver.shows("warning: Codex does not list"));
 }
 
 #[test]

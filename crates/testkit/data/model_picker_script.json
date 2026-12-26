@@ -2263,11 +2263,12 @@
             { "name": "fixer", "model": "Opus 5.5 · Medium" },
             { "name": "reviewer-alt", "model": "Antigravity default" },
             { "name": "triage", "model": "Latest Haiku · Medium" }
-          ]
+          ],
+          "foot": "In order, also when a request is flagged."
         },
         { "step": "add_fallback", "runner": "triage" },
-        { "step": "move_fallback_up", "runner": "triage" },
-        { "step": "move_fallback_up", "runner": "triage" },
+        { "step": "move_fallback_up", "entry": "triage" },
+        { "step": "move_fallback_up", "entry": "triage" },
         {
           "step": "edits_made",
           "edits": [
@@ -2283,9 +2284,9 @@
             }
           ]
         },
-        { "step": "move_fallback_down", "runner": "triage" },
-        { "step": "remove_fallback", "runner": "triage" },
-        { "step": "remove_fallback", "runner": "reviewer" },
+        { "step": "move_fallback_down", "entry": "triage" },
+        { "step": "remove_fallback", "entry": "triage" },
+        { "step": "remove_fallback", "entry": "reviewer" },
         {
           "step": "edits_made",
           "edits": [
@@ -2301,14 +2302,15 @@
         {
           "step": "fallbacks_show",
           "title": "If builder can't run",
-          "empty": "The run stops and waits for you.",
+          "empty": "The run stops and waits for you. On a flagged request, Claude Code goes on with a model it chooses.",
           "add": "Try first",
           "others": [
             { "name": "fixer", "model": "Opus 5.5 · Medium" },
             { "name": "reviewer", "model": "Codex default · Medium" },
             { "name": "reviewer-alt", "model": "Antigravity default" },
             { "name": "triage", "model": "Latest Haiku · Medium" }
-          ]
+          ],
+          "foot": "In order, also when a request is flagged."
         },
         { "step": "close_fallbacks" },
         {
@@ -2363,7 +2365,7 @@
               "model": "Latest Opus · High",
               "provider": "Claude Code",
               "today": "5.6",
-              "fallbacks": "triage, codex",
+              "fallbacks": "triage, Codex default",
               "problem": "There is no runner called triage."
             }
           ]
@@ -2374,10 +2376,736 @@
           "title": "If fixer can't run",
           "entries": [
             { "name": "triage", "problem": "There is no runner called triage." },
-            { "name": "codex", "model": "Codex default · Medium" }
+            { "model": "Codex default · Medium" }
           ],
+          "moves": true,
           "add": "Then try",
-          "others": [{ "name": "builder", "model": "Latest Opus · High" }]
+          "others": [{ "name": "builder", "model": "Latest Opus · High" }],
+          "foot": "In order, also when a request is flagged."
+        }
+      ]
+    },
+    {
+      "name": "a_model_takes_over_from_a_runner",
+      "rule": "A list has models of any provider beside runners. One that writes no level is at the runner's when it has it, and at its own when it does not.",
+      "place": {
+        "settings": {
+          "project": "payments-api",
+          "runners": {
+            "builder": {
+              "provider": "claude",
+              "model": "opus",
+              "effort": "xhigh",
+              "fallback": [
+                "reviewer",
+                "codex/gpt-6.3-astra",
+                "agy/gemini-carbon",
+                "claude/haiku:low",
+                "claude/claude-opus-5-5:default"
+              ]
+            },
+            "reviewer": {
+              "provider": "codex",
+              "model": "gpt-sol",
+              "effort": "medium",
+              "fallback": ["claude/claude-haiku-4-5"]
+            },
+            "triage": { "provider": "claude", "model": "haiku" }
+          }
+        }
+      },
+      "steps": [
+        {
+          "step": "runner_shows",
+          "name": "builder",
+          "model": "Latest Opus · Extra high",
+          "provider": "Claude Code",
+          "today": "5.6",
+          "fallbacks": "reviewer, GPT 6.3 Astra, Gemini Carbon, Latest Haiku, Opus 5.5"
+        },
+        {
+          "step": "runner_shows",
+          "name": "reviewer",
+          "model": "Latest GPT Sol · Medium",
+          "provider": "Codex",
+          "today": "6.2",
+          "fallbacks": "Haiku 4.5",
+          "named_by": "builder falls back to it."
+        },
+        { "step": "open_fallbacks", "runner": "builder" },
+        {
+          "step": "fallbacks_show",
+          "title": "If builder can't run",
+          "entries": [
+            { "name": "reviewer", "model": "Latest GPT Sol · Medium" },
+            { "model": "GPT 6.3 Astra · Extra high" },
+            { "model": "Gemini Carbon · High" },
+            { "model": "Latest Haiku · Low" },
+            { "model": "Opus 5.5 · High" }
+          ],
+          "moves": true,
+          "add": "Then try",
+          "others": [{ "name": "triage", "model": "Latest Haiku · Medium" }],
+          "foot": "In order, also when a request is flagged."
+        },
+        { "step": "move_fallback_up", "entry": "GPT 6.3 Astra" },
+        { "step": "move_fallback_down", "entry": "Gemini Carbon" },
+        {
+          "step": "edits_made",
+          "edits": [
+            {
+              "op": "set",
+              "path": ["runners", "builder", "fallback"],
+              "value": [
+                "codex/gpt-6.3-astra",
+                "reviewer",
+                "agy/gemini-carbon",
+                "claude/haiku:low",
+                "claude/claude-opus-5-5:default"
+              ]
+            },
+            {
+              "op": "set",
+              "path": ["runners", "builder", "fallback"],
+              "value": [
+                "codex/gpt-6.3-astra",
+                "reviewer",
+                "claude/haiku:low",
+                "agy/gemini-carbon",
+                "claude/claude-opus-5-5:default"
+              ]
+            }
+          ]
+        },
+        { "step": "remove_fallback", "entry": "Latest Haiku" },
+        { "step": "remove_fallback", "entry": "reviewer" },
+        { "step": "remove_fallback", "entry": "Opus 5.5" },
+        { "step": "remove_fallback", "entry": "Gemini Carbon" },
+        {
+          "step": "edits_made",
+          "edits": [
+            {
+              "op": "set",
+              "path": ["runners", "builder", "fallback"],
+              "value": [
+                "codex/gpt-6.3-astra",
+                "reviewer",
+                "agy/gemini-carbon",
+                "claude/claude-opus-5-5:default"
+              ]
+            },
+            {
+              "op": "set",
+              "path": ["runners", "builder", "fallback"],
+              "value": [
+                "codex/gpt-6.3-astra",
+                "agy/gemini-carbon",
+                "claude/claude-opus-5-5:default"
+              ]
+            },
+            {
+              "op": "set",
+              "path": ["runners", "builder", "fallback"],
+              "value": ["codex/gpt-6.3-astra", "agy/gemini-carbon"]
+            },
+            {
+              "op": "set",
+              "path": ["runners", "builder", "fallback"],
+              "value": ["codex/gpt-6.3-astra"]
+            }
+          ]
+        },
+        {
+          "step": "fallbacks_show",
+          "title": "If builder can't run",
+          "entries": [{ "model": "GPT 6.3 Astra · Extra high" }],
+          "add": "Then try",
+          "others": [
+            { "name": "reviewer", "model": "Latest GPT Sol · Medium" },
+            { "name": "triage", "model": "Latest Haiku · Medium" }
+          ],
+          "foot": "In order, also when a request is flagged."
+        },
+        { "step": "close_fallbacks" },
+        {
+          "step": "runner_shows",
+          "name": "builder",
+          "model": "Latest Opus · Extra high",
+          "provider": "Claude Code",
+          "today": "5.6",
+          "fallbacks": "GPT 6.3 Astra"
+        }
+      ]
+    },
+    {
+      "name": "a_run_nobody_takes_over",
+      "rule": "An empty list says what the run does, and what the CLI does by itself on a flagged request where that is known.",
+      "place": {
+        "settings": {
+          "project": "payments-api",
+          "runners": {
+            "builder": { "provider": "claude", "model": "opus" },
+            "fixer": { "provider": "codex" },
+            "scout": { "provider": "antigravity", "model": "gemini-neon" }
+          }
+        }
+      },
+      "steps": [
+        { "step": "open_fallbacks", "runner": "fixer" },
+        {
+          "step": "fallbacks_show",
+          "title": "If fixer can't run",
+          "empty": "The run stops and waits for you. On a flagged request, Codex goes on with a model it chooses.",
+          "add": "Try first",
+          "others": [
+            { "name": "builder", "model": "Latest Opus · High" },
+            { "name": "scout", "model": "Latest Gemini Neon · High" }
+          ],
+          "foot": "In order, also when a request is flagged."
+        },
+        { "step": "close_fallbacks" },
+        { "step": "open_fallbacks", "runner": "scout" },
+        {
+          "step": "fallbacks_show",
+          "title": "If scout can't run",
+          "empty": "The run stops and waits for you.",
+          "add": "Try first",
+          "others": [
+            { "name": "builder", "model": "Latest Opus · High" },
+            { "name": "fixer", "model": "Codex default · Medium" }
+          ],
+          "foot": "In order, also when a request is flagged."
+        }
+      ]
+    },
+    {
+      "name": "an_entry_that_takes_over_from_nobody",
+      "rule": "An entry that cannot take over says why, in the list and in the table.",
+      "place": {
+        "settings": {
+          "project": "payments-api",
+          "runners": {
+            "builder": {
+              "provider": "claude",
+              "model": "opus",
+              "effort": "high",
+              "fallback": [
+                "codex/gpt-6.3-astra",
+                "codex/gpt-astra:high",
+                "claude/claude-opus-5-6",
+                "codex/gpt-6.2-sol",
+                "nobody/some-model"
+              ]
+            },
+            "triage": { "provider": "claude", "model": "haiku" }
+          }
+        }
+      },
+      "lists": { "changes": { "codex": { "refused": ["gpt-6.2-sol"] } } },
+      "steps": [
+        {
+          "step": "runner_shows",
+          "name": "builder",
+          "model": "Latest Opus · High",
+          "provider": "Claude Code",
+          "today": "5.6",
+          "fallbacks": "GPT 6.3 Astra, Latest GPT Astra, Opus 5.6, GPT 6.2 Sol, some-model",
+          "problem": "Latest GPT Astra is in the list twice."
+        },
+        { "step": "open_fallbacks", "runner": "builder" },
+        {
+          "step": "fallbacks_show",
+          "title": "If builder can't run",
+          "entries": [
+            { "model": "GPT 6.3 Astra · High" },
+            {
+              "model": "Latest GPT Astra · High",
+              "problem": "Latest GPT Astra is in the list twice."
+            },
+            { "model": "Opus 5.6 · High", "problem": "builder already runs Opus 5.6." },
+            {
+              "model": "GPT 6.2 Sol · High",
+              "problem": "Your organization doesn't allow GPT 6.2 Sol."
+            },
+            { "model": "some-model · High", "problem": "There is no provider called nobody." }
+          ],
+          "moves": true,
+          "add": "Then try",
+          "others": [{ "name": "triage", "model": "Latest Haiku · Medium" }],
+          "foot": "In order, also when a request is flagged."
+        }
+      ]
+    },
+    {
+      "name": "a_level_a_model_does_not_have",
+      "rule": "A runner and a model of a list show the level they run at, which is the model's own when it does not have the one the file writes.",
+      "place": {
+        "settings": {
+          "project": "payments-api",
+          "runners": {
+            "builder": {
+              "provider": "claude",
+              "model": "haiku",
+              "effort": "max",
+              "fallback": ["agy/gemini-carbon:xhigh", "claude/claude-haiku-4-5:low", "codex/gpt-6.4-astra:max"]
+            },
+            "triage": { "provider": "codex", "model": "gpt-sol", "effort": "persistent" }
+          }
+        }
+      },
+      "steps": [
+        {
+          "step": "runner_shows",
+          "name": "builder",
+          "model": "Latest Haiku · Medium",
+          "provider": "Claude Code",
+          "today": "5.5",
+          "fallbacks": "Gemini Carbon, Haiku 4.5, GPT 6.4 Astra"
+        },
+        { "step": "open_fallbacks", "runner": "builder" },
+        {
+          "step": "fallbacks_show",
+          "title": "If builder can't run",
+          "entries": [
+            { "model": "Gemini Carbon · High" },
+            { "model": "Haiku 4.5" },
+            { "model": "GPT 6.4 Astra · Max" }
+          ],
+          "moves": true,
+          "add": "Then try",
+          "others": [{ "name": "triage", "model": "Latest GPT Sol · Low" }],
+          "foot": "In order, also when a request is flagged."
+        }
+      ]
+    },
+    {
+      "name": "a_provider_in_a_list_is_the_model_it_runs",
+      "rule": "The name of a provider that no runner has is the model that provider runs by default. It says what is wrong with it as any other model of the list does, and stays in the file as it was written.",
+      "place": {
+        "settings": {
+          "project": "payments-api",
+          "runners": {
+            "builder": {
+              "provider": "claude",
+              "model": "opus",
+              "effort": "max",
+              "fallback": ["codex", "codex/auto:default", "codex/auto", "triage"]
+            },
+            "scout": { "provider": "codex", "fallback": ["codex"] },
+            "triage": { "provider": "claude", "model": "haiku" }
+          }
+        }
+      },
+      "steps": [
+        {
+          "step": "runner_shows",
+          "name": "scout",
+          "model": "Codex default · Medium",
+          "provider": "Codex",
+          "today": "GPT 6.3 Astra",
+          "fallbacks": "Codex default",
+          "problem": "scout already runs Codex default."
+        },
+        { "step": "open_fallbacks", "runner": "builder" },
+        {
+          "step": "fallbacks_show",
+          "title": "If builder can't run",
+          "entries": [
+            { "model": "Codex default · Medium" },
+            { "model": "Codex default · Medium", "problem": "Codex default is in the list twice." },
+            { "model": "Codex default · Max" },
+            { "name": "triage", "model": "Latest Haiku · Medium" }
+          ],
+          "moves": true,
+          "add": "Then try",
+          "others": [{ "name": "scout", "model": "Codex default · Medium" }],
+          "foot": "In order, also when a request is flagged."
+        },
+        { "step": "remove_fallback", "entry": "triage" },
+        {
+          "step": "edits_made",
+          "edits": [
+            {
+              "op": "set",
+              "path": ["runners", "builder", "fallback"],
+              "value": ["codex", "codex/auto:default", "codex/auto"]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_level_a_list_takes_from_its_runner",
+      "rule": "A model of a list that writes no level takes the one of its runner when its CLI knows it, also while no list has the model.",
+      "place": {
+        "settings": {
+          "project": "payments-api",
+          "runners": {
+            "builder": {
+              "provider": "claude",
+              "model": "opus",
+              "effort": "max",
+              "fallback": ["agy/gemini-4-neon", "codex/auto"]
+            },
+            "triage": {
+              "provider": "claude",
+              "model": "haiku",
+              "effort": "high",
+              "fallback": ["agy/auto"]
+            }
+          }
+        }
+      },
+      "lists": { "by_step": true },
+      "steps": [
+        { "step": "models_asked", "refresh": "never" },
+        { "step": "open_fallbacks", "runner": "builder" },
+        {
+          "step": "fallbacks_show",
+          "title": "If builder can't run",
+          "entries": [{ "model": "Gemini 4 Neon" }, { "model": "Codex default · Max" }],
+          "moves": true,
+          "add": "Then try",
+          "others": [{ "name": "triage", "model": "Latest Haiku · High" }],
+          "foot": "In order, also when a request is flagged."
+        },
+        { "step": "models_listed" },
+        { "step": "models_asked", "refresh": "when_old" },
+        { "step": "models_listed" },
+        {
+          "step": "fallbacks_show",
+          "title": "If builder can't run",
+          "entries": [{ "model": "Gemini 4 Neon · High" }, { "model": "Codex default · Max" }],
+          "moves": true,
+          "add": "Then try",
+          "others": [{ "name": "triage", "model": "Latest Haiku · High" }],
+          "foot": "In order, also when a request is flagged."
+        },
+        { "step": "close_fallbacks" },
+        { "step": "open_fallbacks", "runner": "triage" },
+        {
+          "step": "fallbacks_show",
+          "title": "If triage can't run",
+          "entries": [{ "model": "Antigravity default · High" }],
+          "add": "Then try",
+          "others": [{ "name": "builder", "model": "Latest Opus · Max" }],
+          "foot": "In order, also when a request is flagged."
+        }
+      ]
+    },
+    {
+      "name": "an_id_with_the_date_it_came_out",
+      "rule": "An ID no list has is called by its version, without the date it came out.",
+      "place": {
+        "settings": {
+          "project": "payments-api",
+          "runners": {
+            "builder": {
+              "provider": "codex",
+              "model": "gpt-5.2-2025-12-11",
+              "effort": "high",
+              "fallback": ["claude/claude-opus-4-1-20250805"]
+            }
+          }
+        }
+      },
+      "steps": [
+        {
+          "step": "runner_shows",
+          "name": "builder",
+          "model": "GPT 5.2 · High",
+          "provider": "Codex",
+          "fallbacks": "Opus 4.1"
+        }
+      ]
+    },
+    {
+      "name": "a_runner_that_starts_like_another",
+      "rule": "What refused a model refuses the same one again, so a runner that starts with what its list already tried takes over from nobody, and says it as a model does.",
+      "place": {
+        "settings": {
+          "project": "payments-api",
+          "runners": {
+            "builder": {
+              "provider": "claude",
+              "model": "opus",
+              "effort": "high",
+              "fallback": ["twin", "codex/gpt-6.3-astra", "scout"]
+            },
+            "scout": { "provider": "codex", "model": "gpt-astra", "effort": "high" },
+            "triage": { "provider": "claude", "model": "haiku", "effort": "medium" },
+            "twin": { "provider": "claude", "model": "claude-opus-5-6", "effort": "high" }
+          }
+        }
+      },
+      "steps": [
+        { "step": "open_fallbacks", "runner": "builder" },
+        {
+          "step": "fallbacks_show",
+          "title": "If builder can't run",
+          "entries": [
+            {
+              "name": "twin",
+              "model": "Opus 5.6 · High",
+              "problem": "builder already runs Opus 5.6."
+            },
+            { "model": "GPT 6.3 Astra · High" },
+            {
+              "name": "scout",
+              "model": "Latest GPT Astra · High",
+              "problem": "Latest GPT Astra is in the list twice."
+            }
+          ],
+          "moves": true,
+          "add": "Then try",
+          "others": [{ "name": "triage", "model": "Latest Haiku · Medium" }],
+          "foot": "In order, also when a request is flagged."
+        }
+      ]
+    },
+    {
+      "name": "another_model_takes_over",
+      "rule": "Another model opens the models of every provider, without the one of the runner and the ones its list has. Picking one adds it at the level of the runner and closes them.",
+      "place": {
+        "settings": {
+          "project": "payments-api",
+          "runners": {
+            "builder": {
+              "provider": "claude",
+              "model": "opus",
+              "effort": "high",
+              "fallback": ["codex/gpt-astra:low"]
+            }
+          }
+        }
+      },
+      "lists": { "changes": { "codex": { "refused": ["gpt-6.2-astra"] } } },
+      "steps": [
+        { "step": "open_fallbacks", "runner": "builder" },
+        { "step": "models_open", "open": false },
+        { "step": "another_model" },
+        { "step": "models_open", "open": true },
+        {
+          "step": "models_show",
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [{ "label": "Sonnet 5.6" }, { "label": "Haiku 5.5" }],
+              "older": { "label": "2 older versions" }
+            },
+            {
+              "provider": "Codex",
+              "rows": [{ "label": "GPT 6.2 Sol" }],
+              "refused": "1 not allowed by your organization"
+            },
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [{ "label": "Gemini 4 Neon" }, { "label": "Gemini Carbon" }],
+              "older": { "label": "1 older version" }
+            }
+          ]
+        },
+        { "step": "fold_older", "provider": "Claude Code" },
+        { "step": "pick_model", "provider": "Claude Code", "model": "Haiku 4.5" },
+        { "step": "models_open", "open": false },
+        {
+          "step": "edits_made",
+          "edits": [
+            {
+              "op": "set",
+              "path": ["runners", "builder", "fallback"],
+              "value": ["codex/gpt-astra:low", "claude/claude-haiku-4-5"]
+            }
+          ]
+        },
+        { "step": "another_model" },
+        { "step": "search_models", "text": "opus" },
+        {
+          "step": "models_show",
+          "sections": [{ "provider": "Claude Code", "rows": [{ "label": "Opus 5.5" }] }]
+        },
+        { "step": "search_models", "text": "gpt 6.3" },
+        { "step": "models_show", "no_match": "No model matches “gpt 6.3”." },
+        { "step": "enter_in_search" },
+        { "step": "models_open", "open": true },
+        { "step": "search_models", "text": "6.2" },
+        {
+          "step": "models_show",
+          "sections": [
+            {
+              "provider": "Codex",
+              "rows": [
+                { "label": "GPT 6.2 Sol" },
+                { "label": "GPT 6.2 Astra", "forbidden": "Not allowed by your organization" }
+              ]
+            }
+          ]
+        },
+        { "step": "enter_in_search" },
+        { "step": "models_open", "open": false },
+        {
+          "step": "edits_made",
+          "edits": [
+            {
+              "op": "set",
+              "path": ["runners", "builder", "fallback"],
+              "value": ["codex/gpt-astra:low", "claude/claude-haiku-4-5", "codex/gpt-6.2-sol"]
+            }
+          ]
+        },
+        {
+          "step": "fallbacks_show",
+          "title": "If builder can't run",
+          "entries": [
+            { "model": "Latest GPT Astra · Low" },
+            { "model": "Haiku 4.5" },
+            { "model": "GPT 6.2 Sol · High" }
+          ],
+          "moves": true,
+          "add": "Then try",
+          "foot": "In order, also when a request is flagged."
+        },
+        { "step": "another_model" },
+        {
+          "step": "models_show",
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [{ "label": "Sonnet 5.6" }, { "label": "Haiku 5.5" }],
+              "older": { "label": "1 older version" }
+            },
+            { "provider": "Codex", "refused": "1 not allowed by your organization" },
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [{ "label": "Gemini 4 Neon" }, { "label": "Gemini Carbon" }],
+              "older": { "label": "1 older version" }
+            }
+          ]
+        },
+        { "step": "another_model" },
+        { "step": "models_open", "open": false },
+        { "step": "close_fallbacks" },
+        {
+          "step": "runner_shows",
+          "name": "builder",
+          "model": "Latest Opus · High",
+          "provider": "Claude Code",
+          "today": "5.6",
+          "fallbacks": "Latest GPT Astra, Haiku 4.5, GPT 6.2 Sol"
+        }
+      ]
+    },
+    {
+      "name": "another_model_that_a_runner_of_the_list_starts_with",
+      "rule": "Another model leaves out what a runner of the list already starts with. A runner at another level starts with something else.",
+      "place": {
+        "settings": {
+          "project": "payments-api",
+          "runners": {
+            "builder": {
+              "provider": "claude",
+              "model": "opus",
+              "effort": "high",
+              "fallback": ["scout", "triage"]
+            },
+            "scout": { "provider": "codex", "model": "gpt-6.3-astra", "effort": "high" },
+            "triage": { "provider": "claude", "model": "haiku", "effort": "low" }
+          }
+        }
+      },
+      "steps": [
+        { "step": "open_fallbacks", "runner": "builder" },
+        { "step": "another_model" },
+        {
+          "step": "models_show",
+          "sections": [
+            {
+              "provider": "Claude Code",
+              "rows": [{ "label": "Sonnet 5.6" }, { "label": "Haiku 5.5" }],
+              "older": { "label": "2 older versions" }
+            },
+            {
+              "provider": "Codex",
+              "rows": [{ "label": "GPT 6.2 Sol" }],
+              "older": { "label": "1 older version" }
+            },
+            {
+              "provider": "Antigravity",
+              "status": "List from 2 hours ago",
+              "rows": [{ "label": "Gemini 4 Neon" }, { "label": "Gemini Carbon" }],
+              "older": { "label": "1 older version" }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_list_that_has_every_model_of_a_provider",
+      "rule": "A provider with nothing left to add is not there. One a runner has under the name of its profile is added under the name of its CLI.",
+      "place": {
+        "settings": {
+          "project": "payments-api",
+          "runners": {
+            "builder": {
+              "provider": "codex",
+              "model": "gpt-sol",
+              "fallback": ["codex/gpt-6.3-astra", "codex/gpt-6.2-astra"]
+            }
+          }
+        }
+      },
+      "lists": {
+        "changes": {
+          "claude": { "profile": "claude-corp" },
+          "antigravity": { "missing": true }
+        }
+      },
+      "steps": [
+        { "step": "open_fallbacks", "runner": "builder" },
+        { "step": "another_model" },
+        {
+          "step": "models_show",
+          "sections": [
+            {
+              "provider": "Claude Code (claude-corp)",
+              "rows": [
+                { "label": "Opus 5.6" },
+                { "label": "Sonnet 5.6" },
+                { "label": "Haiku 5.5" }
+              ],
+              "older": { "label": "2 older versions" }
+            },
+            {
+              "provider": "Antigravity",
+              "rows": [
+                {
+                  "label": "Antigravity default",
+                  "forbidden": "Antigravity doesn't say which version it is"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "step": "pick_model",
+          "provider": "Claude Code (claude-corp)",
+          "model": "Sonnet 5.6"
+        },
+        {
+          "step": "edits_made",
+          "edits": [
+            {
+              "op": "set",
+              "path": ["runners", "builder", "fallback"],
+              "value": [
+                "codex/gpt-6.3-astra",
+                "codex/gpt-6.2-astra",
+                "claude/claude-sonnet-5-6"
+              ]
+            }
+          ]
         }
       ]
     },
@@ -2467,7 +3195,8 @@
           "model": "Latest Opus · High",
           "provider": "Claude Code (claude-corp)",
           "today": "5.6",
-          "fallbacks": "claude"
+          "fallbacks": "Claude Code (claude-corp) default",
+          "problem": "builder already runs Claude Code (claude-corp) default."
         },
         {
           "step": "runner_shows",
@@ -2490,13 +3219,17 @@
           "step": "fallbacks_show",
           "title": "If builder can't run",
           "entries": [
-            { "name": "claude", "model": "Claude Code (claude-corp) default · High" }
+            {
+              "model": "Claude Code (claude-corp) default · High",
+              "problem": "builder already runs Claude Code (claude-corp) default."
+            }
           ],
           "add": "Then try",
           "others": [
             { "name": "corp", "model": "Opus 5.5 · High" },
             { "name": "scout", "model": "Latest Gemini Neon · High" }
-          ]
+          ],
+          "foot": "In order, also when a request is flagged."
         },
         { "step": "close_fallbacks" },
         { "step": "open_models", "runner": "builder" },

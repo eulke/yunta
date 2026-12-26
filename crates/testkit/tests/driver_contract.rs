@@ -13,7 +13,8 @@
 #[cfg(unix)]
 mod unix_driver_contract {
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, OnceLock};
 
     use tempfile::TempDir;
@@ -23,6 +24,7 @@ mod unix_driver_contract {
     use yunta_domain::id::{ProviderId, SecretName};
     use yunta_domain::launch::SandboxBackend;
     use yunta_domain::model::{Model, ProviderModels};
+    use yunta_domain::session_model::RelayCause;
     use yunta_providers::declaration::{builtin_declarations, ProviderDeclaration, ProviderKind};
     use yunta_providers::driver_for_kind;
     use yunta_providers::launch::{
@@ -31,8 +33,8 @@ mod unix_driver_contract {
     };
     use yunta_providers::model_list::{list_models, NoList};
     use yunta_providers::port::{
-        DefaultPolicyBroker, PermissionDecision, Session, SessionEnd, SessionEvent,
-        SessionFailureCause, SessionSpec, StopReason, Turn,
+        DefaultPolicyBroker, ModelReport, PermissionDecision, PolicyBroker, Session, SessionEnd,
+        SessionEvent, SessionFailureCause, SessionSpec, StopReason, Turn, WhenFlagged,
     };
     use yunta_providers::skills::{SkillLoadMode, SkillSpec};
     use yunta_sandbox::ca_bundle::CaBundle;
@@ -66,9 +68,9 @@ mod unix_driver_contract {
                 return candidate;
             }
             let status = std::process::Command::new("cargo")
-                .args(["build", "--quiet", "--bin", "yunta"])
+                .args(["build", "--quiet", "-p", "yunta", "--bin", "yunta"])
                 .status()
-                .expect("cargo build --bin yunta");
+                .expect("cargo build -p yunta --bin yunta");
             assert!(status.success(), "building yunta binary must succeed");
             assert!(
                 candidate.is_file(),
@@ -371,6 +373,7 @@ mod unix_driver_contract {
         ) -> SessionSpec {
             let (provider, launch) = self.launch(kind, program, args, conf);
             SessionSpec {
+                when_flagged: WhenFlagged::CliChooses,
                 process_mark: process_mark.clone(),
                 step_id: Some("driver-contract".to_string()),
                 provider,
@@ -846,21 +849,13 @@ mod unix_driver_contract {
                 })
                 .await
                 .unwrap();
-            let mut saw_quota = false;
-            while let Some(ev) = s.events.recv().await {
-                if matches!(
-                    ev,
-                    SessionEvent::Ended(SessionEnd::Failed(
-                        SessionFailureCause::QuotaExhausted { .. }
-                    ))
-                ) {
-                    saw_quota = true;
-                    break;
-                }
-            }
+            let (_, stop, _) = collect_until_turn_end(&mut s.events).await;
             assert!(
-                saw_quota,
-                "driver {} must classify QuotaExhausted",
+                matches!(
+                    stop,
+                    StopReason::Failed(SessionFailureCause::QuotaExhausted { .. })
+                ),
+                "driver {} must classify QuotaExhausted, got {stop:?}",
                 kind.as_str()
             );
             s.control.close().await.unwrap();
@@ -891,22 +886,16 @@ mod unix_driver_contract {
                 })
                 .await
                 .unwrap();
-            let mut saw_limit = false;
-            while let Some(ev) = s.events.recv().await {
-                if matches!(
-                    ev,
-                    SessionEvent::Ended(SessionEnd::Failed(SessionFailureCause::Limit {
+            let (_, stop, _) = collect_until_turn_end(&mut s.events).await;
+            assert!(
+                matches!(
+                    stop,
+                    StopReason::Failed(SessionFailureCause::Limit {
                         come_back_at: Some(_),
                         ..
-                    }))
-                ) {
-                    saw_limit = true;
-                    break;
-                }
-            }
-            assert!(
-                saw_limit,
-                "driver {} must classify transient Limit",
+                    })
+                ),
+                "driver {} must classify transient Limit, got {stop:?}",
                 kind.as_str()
             );
             s.control.close().await.unwrap();
@@ -1316,6 +1305,7 @@ echo '{"type":"result","subtype":"success","usage":{"input_tokens":20859,"cache_
                 conf,
             );
             let spec = SessionSpec {
+                when_flagged: WhenFlagged::CliChooses,
                 process_mark: mark.clone(),
                 step_id: Some("driver-contract".to_string()),
                 provider,
@@ -1434,6 +1424,7 @@ done
             },
         );
         let acp_spec = SessionSpec {
+            when_flagged: WhenFlagged::CliChooses,
             process_mark: acp_mark.clone(),
             step_id: Some("acp-resume-fail".to_string()),
             provider,
@@ -1535,6 +1526,7 @@ done
             },
         );
         let codex_spec = SessionSpec {
+            when_flagged: WhenFlagged::CliChooses,
             process_mark: codex_mark.clone(),
             step_id: Some("codex-resume-fail".to_string()),
             provider,
@@ -1747,6 +1739,7 @@ done
             },
         );
         let spec = SessionSpec {
+            when_flagged: WhenFlagged::CliChooses,
             process_mark: mark.clone(),
             step_id: Some("acp-fs-probe".to_string()),
             provider,
@@ -1888,6 +1881,7 @@ done
             },
         );
         let spec = SessionSpec {
+            when_flagged: WhenFlagged::CliChooses,
             process_mark: mark.clone(),
             step_id: Some("acp-ml".to_string()),
             provider,
@@ -2017,6 +2011,7 @@ while IFS= read -r _; do :; done
             },
         );
         let spec = SessionSpec {
+            when_flagged: WhenFlagged::CliChooses,
             process_mark: mark.clone(),
             step_id: Some("oversized-frame".to_string()),
             provider,
@@ -2168,6 +2163,7 @@ done
                 },
             );
             let spec = SessionSpec {
+                when_flagged: WhenFlagged::CliChooses,
                 process_mark: mark.clone(),
                 step_id: Some("oversized-frame".to_string()),
                 provider,
@@ -2333,6 +2329,7 @@ done
                 },
             );
             let spec = SessionSpec {
+                when_flagged: WhenFlagged::CliChooses,
                 process_mark: mark.clone(),
                 step_id: Some("slow-init".to_string()),
                 provider,
@@ -2442,10 +2439,11 @@ done
 
                 // Codex and ACP resolve concrete models during handshake; ACP also advertises available models.
                 if matches!(kind, ProviderKind::Codex | ProviderKind::Acp) {
+                    let opened = session.control.opened_with();
                     assert_eq!(
-                        session.control.resolved_model().as_deref(),
+                        opened.map(|said| said.model).as_deref(),
                         Some(expected_model),
-                        "driver {} ({effort}) must expose handshake resolved_model",
+                        "driver {} ({effort}) says the model of its handshake",
                         kind.as_str()
                     );
                 }
@@ -2475,17 +2473,10 @@ done
                 assert_eq!(txt, "auto-ok", "driver {} ({effort})", kind.as_str());
 
                 if kind == ProviderKind::Claude {
-                    assert!(
-                        evs.iter().any(|e| matches!(
-                            e,
-                            SessionEvent::ModelResolved { model } if model == expected_model
-                        )),
-                        "Claude driver ({effort}) must emit SessionEvent::ModelResolved from system.init, got {evs:?}"
-                    );
                     assert_eq!(
-                        session.control.resolved_model().as_deref(),
-                        Some(expected_model),
-                        "Claude driver ({effort}) must update resolved_model() from system.init"
+                        models_heard(&evs),
+                        [&ModelReport::of(expected_model)],
+                        "Claude driver ({effort}) says the model its `init` and its answers name once, got {evs:?}"
                     );
                 }
 
@@ -2522,8 +2513,8 @@ done
                         )
                         .await;
                     assert_eq!(
-                        resumed.control.resolved_model().as_deref(),
-                        Some(expected_model)
+                        resumed.control.opened_with(),
+                        Some(ModelReport::of(expected_model))
                     );
                     resumed
                         .control
@@ -2593,10 +2584,519 @@ done
         }
     }
 
-    /// A model the provider does not run ends the session with that cause, whatever the CLI calls
-    /// it, and an ACP agent does not go on with another of the models it lists.
+    /// What `events` say of the model that answers, in order.
+    fn models_heard(events: &[SessionEvent]) -> Vec<&ModelReport> {
+        let events = events.iter();
+        let heard = events.filter_map(|event| match event {
+            SessionEvent::Model { report, .. } => Some(report),
+            _ => None,
+        });
+        heard.collect()
+    }
+
+    /// Another model that answers in the place of the session's own is heard before its first
+    /// word, whatever message its CLI says it with, and so is the way back where the CLI goes
+    /// back. The words of the first model come before it, though their end was held back.
+    ///
+    /// Reached by: `crates/providers/src/claude.rs`, `crates/providers/src/codex.rs`, `crates/providers/src/acp.rs`
     #[tokio::test]
-    async fn a_refused_model_ends_the_session_as_one_across_all_drivers() {
+    async fn another_model_that_answers_is_heard_from_every_cli() {
+        const FLAGGED: Option<&str> = Some("refusal");
+        const NOT_FOUND: Option<&str> = Some("model_not_found");
+        let astra = ["gpt-6.3-astra", "gpt-6.2-sol"];
+        let opus = ["claude-opus-9-9", "claude-haiku-5-5"];
+        let gemini = ["gemini-4-neon", "gemini-helium"];
+        let told = |[own, other]: [&str; 2], because| ModelReport {
+            instead_of: Some(own.to_owned()),
+            because,
+            ..ModelReport::of(other)
+        };
+        let silent = |[_, other]: [&str; 2]| ModelReport::of(other);
+        for (kind, args, models, trigger, swap, goes_back) in [
+            (
+                ProviderKind::Claude,
+                &[][..],
+                opus,
+                NOT_FOUND,
+                told(opus, Some(RelayCause::Unavailable)),
+                true,
+            ),
+            (
+                ProviderKind::Claude,
+                &[],
+                opus,
+                FLAGGED,
+                told(opus, Some(RelayCause::Flagged)),
+                false,
+            ),
+            (ProviderKind::Claude, &[], opus, None, silent(opus), true),
+            (
+                ProviderKind::Codex,
+                &[],
+                astra,
+                None,
+                told(astra, Some(RelayCause::Flagged)),
+                true,
+            ),
+            (
+                ProviderKind::Codex,
+                &["-c", "model_provider=\"corp\""],
+                astra,
+                None,
+                silent(astra),
+                true,
+            ),
+            (
+                ProviderKind::Acp,
+                &[],
+                gemini,
+                None,
+                told(gemini, None),
+                false,
+            ),
+        ] {
+            let case = format!("{kind:?} {args:?} {trigger:?}");
+            let [own, other] = models;
+            let h = Harness::new().await;
+            let says = |text: &str| TurnAction::StreamedVoice {
+                chunks: vec![text.to_string()],
+            };
+            let swaps = TurnAction::SwapModel {
+                to: other.to_string(),
+                trigger: trigger.map(str::to_string),
+            };
+            let script = DoubleScript {
+                session_id: "swapped".to_string(),
+                resolved_model: Some(own.to_string()),
+                turns: vec![
+                    vec![says("the first model"), swaps, says("the other one")],
+                    vec![says("the next turn")],
+                ],
+                ..DoubleScript::default()
+            };
+            let mark = ProcessMark::new(
+                &h.data_dir,
+                &format!("dc-swap-{}-{}", kind.as_str(), std::process::id()),
+            );
+            // A secret makes the driver hold back the end of what it streams.
+            let secrets = ["a-secret-of-this-session"];
+            let model = Some(own.to_string());
+            let mut spec = h.session_spec(
+                kind,
+                &script,
+                &mark,
+                None,
+                &secrets,
+                &BTreeMap::new(),
+                model,
+                None,
+            );
+            let args = args.iter().map(ToString::to_string);
+            spec.launch.trailing_args.extend(args);
+            let mut session = driver_for_kind(kind).open(spec).await.unwrap();
+            let turn = |id: &str| Turn {
+                id: id.into(),
+                prompt: "go".into(),
+            };
+            session.control.send(turn("one")).await.unwrap();
+            let (events, ..) = collect_until_turn_end(&mut session.events).await;
+            assert_eq!(models_heard(&events).last(), Some(&&swap), "{case}");
+            let is_news = |event: &SessionEvent| match event {
+                SessionEvent::Model { report, .. } => *report == swap,
+                _ => false,
+            };
+            let at = events.iter().rposition(is_news).unwrap();
+            let words = |events: &[SessionEvent]| -> String {
+                let events = events.iter();
+                let words = events.filter_map(|event| match event {
+                    SessionEvent::Voice { delta } => Some(delta.as_str()),
+                    _ => None,
+                });
+                words.collect()
+            };
+            assert_eq!(words(&events[..at]), "the first model", "{case}");
+            assert_eq!(words(&events[at..]), "the other one", "{case}");
+
+            session.control.send(turn("two")).await.unwrap();
+            let (events, ..) = collect_until_turn_end(&mut session.events).await;
+            let back = ModelReport::of(own);
+            let expected = goes_back.then_some(&back);
+            assert_eq!(
+                models_heard(&events),
+                expected.into_iter().collect::<Vec<_>>(),
+                "{case}"
+            );
+            session.control.close().await.unwrap();
+        }
+    }
+
+    /// Lets the CLI do what `rules` say until it moves to `turns_down`, and nothing after that.
+    struct TurnsDown {
+        turns_down: &'static str,
+        rules: Arc<DefaultPolicyBroker>,
+        is_over: AtomicBool,
+    }
+
+    impl TurnsDown {
+        fn until_then(&self, says: PermissionDecision) -> PermissionDecision {
+            if self.is_over.load(Ordering::SeqCst) {
+                let reason = "over".to_owned();
+                return PermissionDecision::Deny { reason };
+            }
+            says
+        }
+    }
+
+    impl PolicyBroker for TurnsDown {
+        fn authorize_model(&self, report: &ModelReport) -> PermissionDecision {
+            if report.model == self.turns_down {
+                self.is_over.store(true, Ordering::SeqCst);
+            }
+            self.until_then(PermissionDecision::Allow)
+        }
+
+        fn authorize_read(&self, path: &Path) -> PermissionDecision {
+            self.until_then(self.rules.authorize_read(path))
+        }
+
+        fn authorize_write(&self, path: &Path) -> PermissionDecision {
+            self.until_then(self.rules.authorize_write(path))
+        }
+
+        fn authorize_command(&self, command: &str) -> PermissionDecision {
+            self.until_then(self.rules.authorize_command(command))
+        }
+
+        fn on_file_written(&self, path: &Path) {
+            self.rules.on_file_written(path);
+        }
+    }
+
+    /// A CLI asks to write and to run commands some milliseconds after it moves to another model,
+    /// before any interrupt can reach it. Its driver asks the policy about that model before it
+    /// reads on, so one that is turned down gets nothing approved.
+    ///
+    /// Reached by: `crates/providers/src/port.rs`, `crates/providers/src/claude.rs`, `crates/providers/src/codex.rs`, `crates/providers/src/acp.rs`
+    #[tokio::test]
+    async fn a_model_that_is_turned_down_gets_nothing_approved_by_any_driver() {
+        for (kind, own, other, trigger) in [
+            (
+                ProviderKind::Claude,
+                "claude-opus-9-9",
+                "claude-haiku-5-5",
+                None,
+            ),
+            (
+                ProviderKind::Claude,
+                "claude-opus-9-9",
+                "claude-haiku-5-5",
+                Some("model_not_found"),
+            ),
+            (ProviderKind::Codex, "gpt-6.3-astra", "gpt-6.2-sol", None),
+            (ProviderKind::Acp, "gemini-4-neon", "gemini-helium", None),
+        ] {
+            let case = format!("{kind:?} {trigger:?}");
+            let h = Harness::new().await;
+            let writes = |name: &str| TurnAction::RequestWrite {
+                call_id: format!("write-{name}"),
+                path: h.tree.join(name).to_string_lossy().into_owned(),
+                content: "written".to_owned(),
+                fail_after_allow: false,
+            };
+            let script = DoubleScript {
+                session_id: "turned-down".to_owned(),
+                resolved_model: Some(own.to_owned()),
+                turns: vec![vec![
+                    writes("src/before.rs"),
+                    TurnAction::SwapModel {
+                        to: other.to_owned(),
+                        trigger: trigger.map(str::to_owned),
+                    },
+                    writes("src/after.rs"),
+                    TurnAction::RequestCommand {
+                        call_id: "command".to_owned(),
+                        command: "echo hi".to_owned(),
+                        disable_sandbox: false,
+                    },
+                ]],
+                ..DoubleScript::default()
+            };
+            let mark = ProcessMark::new(
+                &h.data_dir,
+                &format!("dc-turned-down-{}-{}", kind.as_str(), std::process::id()),
+            );
+            let mut spec = h.session_spec(
+                kind,
+                &script,
+                &mark,
+                None,
+                &[],
+                &BTreeMap::new(),
+                Some(own.to_owned()),
+                None,
+            );
+            spec.policy = Arc::new(TurnsDown {
+                turns_down: other,
+                rules: Arc::clone(&h.policy),
+                is_over: AtomicBool::new(false),
+            });
+            let mut session = driver_for_kind(kind).open(spec).await.unwrap();
+            let turn = Turn {
+                id: "one".into(),
+                prompt: "go".into(),
+            };
+            session.control.send(turn).await.unwrap();
+            let (events, ..) = collect_until_turn_end(&mut session.events).await;
+            let is_allowed = |decision: &PermissionDecision| *decision == PermissionDecision::Allow;
+            let answers = events.iter().filter_map(|event| match event {
+                SessionEvent::Model { report, decision } if report.model == other => {
+                    Some(("model", is_allowed(decision)))
+                }
+                SessionEvent::Permission { decision, .. } => Some(("asked", is_allowed(decision))),
+                _ => None,
+            });
+            assert_eq!(
+                answers.collect::<Vec<_>>(),
+                [
+                    ("asked", true),
+                    ("model", false),
+                    ("asked", false),
+                    ("asked", false)
+                ],
+                "{case}"
+            );
+            assert!(h.tree.join("src/before.rs").exists(), "{case}");
+            assert!(!h.tree.join("src/after.rs").exists(), "{case}");
+            session.control.close().await.unwrap();
+        }
+    }
+
+    /// A request that Claude Code's model does not take ends the turn when the session hands its
+    /// work over, and when the person turned off that switch of Claude Code themselves. No other
+    /// model answers, and what Claude Code signs as no model is not an answer: it is neither
+    /// shown nor the last thing said. Its process stays, and nothing else says why the turn ended.
+    ///
+    /// Reached by: `crates/providers/src/claude.rs`
+    #[tokio::test]
+    async fn a_flagged_request_ends_the_turn_when_no_other_model_of_claude_code_takes_it() {
+        let [own, other] = ["claude-opus-9-9", "claude-haiku-5-5"];
+        let says = |text: &str| TurnAction::StreamedVoice {
+            chunks: vec![text.to_string()],
+        };
+        let flags = TurnAction::SwapModel {
+            to: other.to_string(),
+            trigger: Some("refusal".to_string()),
+        };
+        for (when_flagged, flags) in [
+            (WhenFlagged::HandsOver, flags),
+            (WhenFlagged::CliChooses, TurnAction::RefuseRequest),
+        ] {
+            let h = Harness::new().await;
+            let script = DoubleScript {
+                session_id: "flagged".to_string(),
+                resolved_model: Some(own.to_string()),
+                turns: vec![vec![
+                    says("the first words"),
+                    flags,
+                    says("the other model"),
+                ]],
+                ..DoubleScript::default()
+            };
+            let mark = ProcessMark::new(
+                &h.data_dir,
+                &format!("dc-flagged-{when_flagged:?}-{}", std::process::id()),
+            );
+            let model = Some(own.to_string());
+            let kind = ProviderKind::Claude;
+            let mut spec = h.session_spec(
+                kind,
+                &script,
+                &mark,
+                None,
+                &[],
+                &BTreeMap::new(),
+                model,
+                None,
+            );
+            spec.when_flagged = when_flagged;
+            let mut session = driver_for_kind(kind).open(spec).await.unwrap();
+            let turn = Turn {
+                id: "flagged".into(),
+                prompt: "go".into(),
+            };
+            session.control.send(turn).await.unwrap();
+            let (events, stop, text) = collect_until_turn_end(&mut session.events).await;
+            assert!(
+                matches!(
+                    stop,
+                    StopReason::Failed(SessionFailureCause::FlaggedRequest { .. })
+                ),
+                "{when_flagged:?}: {stop:?}"
+            );
+            assert_eq!(text, "the first words", "{when_flagged:?}");
+            let voice = events.iter().filter_map(|event| match event {
+                SessionEvent::Voice { delta } => Some(delta.as_str()),
+                _ => None,
+            });
+            assert_eq!(voice.collect::<String>(), "the first words");
+            let mut heard = models_heard(&events).into_iter();
+            assert!(heard.all(|said| said.model == own), "{when_flagged:?}");
+            session.control.close().await.unwrap();
+        }
+    }
+
+    /// A model that does not take a request flagged as unsafe is said as that cause, whatever the
+    /// CLI calls it, so another model can take the work over. The process stays.
+    ///
+    /// Reached by: `crates/providers/src/claude.rs`, `crates/providers/src/codex.rs`, `crates/providers/src/acp.rs`
+    #[tokio::test]
+    async fn a_flagged_request_is_said_as_one_across_all_drivers() {
+        for kind in ALL_KINDS {
+            let h = Harness::new().await;
+            let script = DoubleScript {
+                session_id: "unsafe".to_string(),
+                turns: vec![vec![
+                    TurnAction::Voice {
+                        text: "the first words".to_string(),
+                    },
+                    TurnAction::RefuseRequest,
+                ]],
+                ..DoubleScript::default()
+            };
+            let name = format!("dc-unsafe-{}-{}", kind.as_str(), std::process::id());
+            let mark = ProcessMark::new(&h.data_dir, &name);
+            let mut session = h
+                .open_with_options(
+                    kind,
+                    &script,
+                    &mark,
+                    None,
+                    &[],
+                    &BTreeMap::new(),
+                    None,
+                    None,
+                )
+                .await;
+            let turn = Turn {
+                id: "unsafe".into(),
+                prompt: "go".into(),
+            };
+            session.control.send(turn).await.unwrap();
+            let (_, stop, text) = collect_until_turn_end(&mut session.events).await;
+            assert!(
+                matches!(
+                    stop,
+                    StopReason::Failed(SessionFailureCause::FlaggedRequest { .. })
+                ),
+                "{kind:?}: {stop:?}"
+            );
+            assert_eq!(text, "the first words", "{kind:?}");
+            assert!(
+                sample_marked_processes(&mark).process_count > 0,
+                "{kind:?}: its process stays"
+            );
+            session.control.close().await.unwrap();
+        }
+    }
+
+    /// Only Claude Code has a switch to turn off, and only a session that hands its work over
+    /// turns it off: it reads it in the environment that Yunta builds for the session.
+    ///
+    /// Reached by: `crates/providers/src/claude.rs`, `crates/providers/src/codex.rs`, `crates/providers/src/acp.rs`
+    #[tokio::test]
+    async fn claude_code_reads_that_a_session_hands_over_in_its_environment() {
+        for kind in ALL_KINDS {
+            for when_flagged in [WhenFlagged::HandsOver, WhenFlagged::CliChooses] {
+                let case = format!("{}-{when_flagged:?}", kind.as_str());
+                let h = Harness::new().await;
+                let script = DoubleScript {
+                    session_id: "switch".to_string(),
+                    turns: vec![vec![TurnAction::PrintEnv]],
+                    ..DoubleScript::default()
+                };
+                let name = format!("dc-switch-{case}-{}", std::process::id());
+                let mark = ProcessMark::new(&h.data_dir, &name);
+                let mut spec = h.session_spec(
+                    kind,
+                    &script,
+                    &mark,
+                    None,
+                    &[],
+                    &BTreeMap::new(),
+                    None,
+                    None,
+                );
+                spec.when_flagged = when_flagged;
+                let mut session = driver_for_kind(kind).open(spec).await.unwrap();
+                let turn = Turn {
+                    id: "switch".into(),
+                    prompt: "go".into(),
+                };
+                session.control.send(turn).await.unwrap();
+                let (_, _, env) = collect_until_turn_end(&mut session.events).await;
+                let off = kind == ProviderKind::Claude && when_flagged == WhenFlagged::HandsOver;
+                let line = "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1";
+                assert_eq!(env.lines().any(|it| it == line), off, "{case}: {env}");
+                session.control.close().await.unwrap();
+            }
+        }
+    }
+
+    /// An agent answers a change of one option with all of them, and says them all once more. Its
+    /// session opens with the level it answered, its own when it refuses the one asked for, and
+    /// what it repeats is not news.
+    ///
+    /// Reached by: `crates/providers/src/acp.rs`
+    #[tokio::test]
+    async fn an_agent_opens_at_the_level_it_answered() {
+        for (asked, runs) in [("high", "high"), ("no-such-level", "medium")] {
+            let h = Harness::new().await;
+            let script = DoubleScript {
+                session_id: "levels".to_string(),
+                models: vec![DoubleModel::new("maker-model-9-1", "Model 9.1", &[])],
+                expect_effort: Some(asked.to_string()),
+                turns: vec![vec![TurnAction::Voice {
+                    text: "at a level".to_string(),
+                }]],
+                ..DoubleScript::default()
+            };
+            let mark = ProcessMark::new(
+                &h.data_dir,
+                &format!("dc-level-{asked}-{}", std::process::id()),
+            );
+            let mut session = h
+                .open_with_options(
+                    ProviderKind::Acp,
+                    &script,
+                    &mark,
+                    None,
+                    &[],
+                    &BTreeMap::new(),
+                    Some("maker-model-9-1".to_string()),
+                    Some(asked.to_string()),
+                )
+                .await;
+            let expected = ModelReport {
+                effort: Some(runs.to_owned()),
+                ..ModelReport::of("maker-model-9-1")
+            };
+            assert_eq!(session.control.opened_with(), Some(expected), "{asked}");
+            let turn = Turn {
+                id: "level".into(),
+                prompt: "go".into(),
+            };
+            session.control.send(turn).await.unwrap();
+            let (events, ..) = collect_until_turn_end(&mut session.events).await;
+            assert!(models_heard(&events).is_empty(), "{asked}: {events:?}");
+            session.control.close().await.unwrap();
+        }
+    }
+
+    /// A model the provider does not run is said as that cause, whatever the CLI calls it: by the
+    /// turn it refuses, or by the end of the session of an ACP agent, which refuses it before a
+    /// turn and does not go on with another of the models it lists.
+    #[tokio::test]
+    async fn a_refused_model_is_said_as_one_across_all_drivers() {
         for kind in ALL_KINDS {
             let h = Harness::new().await;
             let script = DoubleScript {
@@ -2629,25 +3129,83 @@ done
                     prompt: "go".into(),
                 })
                 .await;
-            let mut ends = Vec::new();
+            let mut said = None;
             while let Some(event) = session.events.recv().await {
-                if let SessionEvent::Ended(end) = event {
-                    ends.push(end);
-                    break;
-                }
+                said = match event {
+                    SessionEvent::Ended(SessionEnd::Failed(cause)) => Some((cause, true)),
+                    SessionEvent::TurnEnded {
+                        stop_reason: StopReason::Failed(cause),
+                        ..
+                    } => Some((cause, false)),
+                    _ => continue,
+                };
+                break;
             }
+            let ends_the_session = kind == ProviderKind::Acp;
             assert!(
                 matches!(
-                    ends.as_slice(),
-                    [SessionEnd::Failed(SessionFailureCause::RefusedModel { .. })]
+                    &said,
+                    Some((SessionFailureCause::RefusedModel { .. }, ended))
+                        if *ended == ends_the_session
                 ),
-                "{kind:?}: {ends:?}"
+                "{kind:?}: {said:?}"
             );
             session.control.close().await.unwrap();
             assert!(
                 sample_marked_processes(&mark).process_count == 0,
                 "{kind:?}"
             );
+        }
+    }
+
+    /// An agent whose process ends while it takes its model said nothing against the model. Its
+    /// session ends as one whose process died does, so a person reads why and is not asked for
+    /// another model.
+    ///
+    /// Reached by: `crates/providers/src/acp.rs`
+    #[tokio::test]
+    async fn an_agent_that_dies_as_it_takes_its_model_did_not_refuse_it() {
+        let h = Harness::new().await;
+        let script = DoubleScript {
+            session_id: "dies".to_string(),
+            models: vec![
+                DoubleModel::new("maker-model-9-1", "Model 9.1", &[]),
+                DoubleModel::new("maker-model-9-2", "Model 9.2", &[]),
+            ],
+            expect_no_model: true,
+            ..DoubleScript::default()
+        };
+        for asked in ["maker-model-9-1", "maker-model-9-2"] {
+            let mark = ProcessMark::new(&h.data_dir, &format!("dc-{asked}-{}", std::process::id()));
+            let mut session = h
+                .open_with_options(
+                    ProviderKind::Acp,
+                    &script,
+                    &mark,
+                    None,
+                    &[],
+                    &BTreeMap::new(),
+                    Some(asked.to_string()),
+                    None,
+                )
+                .await;
+            let mut end = None;
+            while let Some(event) = session.events.recv().await {
+                if let SessionEvent::Ended(how) = event {
+                    end = Some(how);
+                    break;
+                }
+            }
+            let Some(SessionEnd::Failed(cause)) = end else {
+                panic!("{asked}: {end:?}");
+            };
+            let said = format!("{cause:?}");
+            assert!(
+                !matches!(cause, SessionFailureCause::RefusedModel { .. })
+                    && said.contains("to be omitted"),
+                "{asked}: {said}"
+            );
+            session.control.close().await.unwrap();
         }
     }
 

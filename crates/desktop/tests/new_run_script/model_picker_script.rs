@@ -36,14 +36,14 @@ enum Asks {
 }
 
 /// The layer of the configuration one case edits, as its daemon keeps it.
-struct Layer {
+pub(super) struct Layer {
     script: ModelPickerScript,
     place: SettingsPlace,
     saved: Mutex<String>,
 }
 
 impl Layer {
-    fn new(script: &ModelPickerScript, place: &SettingsPlace) -> Self {
+    pub(super) fn new(script: &ModelPickerScript, place: &SettingsPlace) -> Self {
         let runners = place.runners.iter().map(|(name, entry)| ConfigEdit::Set {
             path: vec!["runners".into(), name.clone()],
             value: entry.clone(),
@@ -75,7 +75,7 @@ impl Layer {
         }
     }
 
-    fn answer(&self, method: Method, params: Value) -> Option<Value> {
+    pub(super) fn answer(&self, method: Method, params: Value) -> Option<Value> {
         Some(match method {
             Method::ConfigGet => {
                 let asked: ConfigGetParams = serde_json::from_value(params).unwrap();
@@ -379,32 +379,48 @@ impl Desk {
         }
     }
 
+    /// Presses the button of the open list that says `label`: the first one, when two entries read
+    /// the same.
+    fn press_in_list(&mut self, label: &str) {
+        let painted = self.painted().into_iter();
+        let mut buttons = painted.filter(|at| at.id.starts_with("fallback-"));
+        let button = buttons.find(|at| at.label == label);
+        let button = button.unwrap_or_else(|| panic!("nothing in the list says `{label}`"));
+        self.click(&button.id);
+    }
+
     fn fallbacks(&mut self) -> ShownFallbacks {
         let read = |label: &str| {
             let (line, problem) = match label.split_once(". ") {
                 Some((line, problem)) => (line, Some(problem.to_string())),
                 None => (label, None),
             };
-            let (name, model) = match line.split_once(", ") {
-                Some((name, model)) => (name, Some(model_of(model).0)),
-                None => (line, None),
+            // A runner says its name before its model. A model is its own name.
+            let (name, model) = match line.splitn(3, ", ").collect::<Vec<_>>()[..] {
+                [name, model, _] => (Some(name), Some(model)),
+                [model, _] => (None, Some(model)),
+                _ => (Some(line), None),
             };
             ShownFallback {
-                name: name.to_string(),
-                model,
+                name: name.map(str::to_string),
+                model: model.map(str::to_string),
                 problem,
             }
         };
         let entries = self.numbered("fallback-").into_iter();
         let entries = entries.map(|at| read(&at.label)).collect();
-        let painted = self.painted().into_iter();
-        let others = painted.filter(|at| at.id.starts_with("fallback-add-"));
+        let painted = self.painted();
+        let of = |start: &'static str| painted.iter().filter(move |at| at.id.starts_with(start));
+        let moves = of("fallback-up-").next().is_some();
+        let others = of("fallback-add-");
         ShownFallbacks {
             title: self.at("runner-fallbacks").label,
             entries,
+            moves,
             others: others.map(|at| read(&at.label)).collect(),
             empty: self.find("fallbacks-empty").map(|at| at.says().to_string()),
             add: self.at("fallbacks-add").says().to_string(),
+            foot: self.at("fallbacks-order").says().to_string(),
         }
     }
 
@@ -441,12 +457,20 @@ impl Desk {
                 assert!(self.find("runner-fallbacks").is_none(), "Escape closes it");
             }
             PickerStep::AddFallback { runner } => self.click(&format!("fallback-add-{runner}")),
-            PickerStep::MoveFallbackUp { runner } => self.click(&format!("fallback-up-{runner}")),
-            PickerStep::MoveFallbackDown { runner } => {
-                self.click(&format!("fallback-down-{runner}"));
+            PickerStep::AnotherModel {} => {
+                let open = self.at("fallbacks-another").open;
+                self.click("fallbacks-another");
+                let now = self.at("fallbacks-another").open;
+                same(&now, &!open, "whether the models of the list are open");
             }
-            PickerStep::RemoveFallback { runner } => {
-                self.click(&format!("fallback-remove-{runner}"));
+            PickerStep::MoveFallbackUp { entry } => {
+                self.press_in_list(&format!("Move {entry} up"));
+            }
+            PickerStep::MoveFallbackDown { entry } => {
+                self.press_in_list(&format!("Move {entry} down"));
+            }
+            PickerStep::RemoveFallback { entry } => {
+                self.press_in_list(&format!("Remove {entry}"));
             }
             PickerStep::RemoveRunner { runner } => {
                 let button = format!("runner-remove-{runner}");
@@ -690,6 +714,91 @@ fn a_runner_being_added_is_in_sight(cx: &mut TestAppContext) {
         table.top() <= name.top() && name.bottom() <= table.bottom(),
         "{name:?} in {table:?}"
     );
+}
+
+/// A person who never touches the pointer adds a model to a list. A pick is written at once, so the
+/// arrows go over the models without one, and Escape closes them before it closes the list.
+///
+/// Reached by: `crates/render/src/runner_settings.rs`,
+/// `crates/testkit/data/model_picker_script.json`
+#[gpui::test]
+fn the_keys_add_another_model(cx: &mut TestAppContext) {
+    let script = ModelPickerScript::load().expect("the model picker script parses");
+    let (case, place) = layers(&script)
+        .find(|(case, _)| case.steps.contains(&PickerStep::AnotherModel {}))
+        .expect("one opens the models of a list");
+    let layer = Arc::new(Layer::new(&script, place));
+    let mut desk = settings_desk(cx, &script, case, &layer);
+    desk.click("runner-fallback-builder");
+    let written = desk.draft(DesktopScope::Project);
+    let to_another = |desk: &mut Desk| {
+        // More presses than the list has controls.
+        for _ in 0..20 {
+            if desk.at("fallbacks-another").focused {
+                return;
+            }
+            desk.press("tab");
+        }
+        panic!("Tab never gets to it");
+    };
+
+    to_another(&mut desk);
+    desk.press("enter");
+    let first = desk.focused();
+    assert_eq!(first.role, "RadioButton");
+    desk.press("down");
+    let second = desk.focused();
+    assert_eq!(second.role, "RadioButton");
+    assert_ne!(first.id, second.id, "an arrow moves");
+    desk.press("up up");
+    assert_eq!(desk.focused().id, first.id, "it stays at the end");
+    desk.press("down");
+    assert_eq!(desk.draft(DesktopScope::Project), written, "and picks none");
+
+    desk.press("enter");
+    assert!(!desk.shows_models());
+    assert_ne!(desk.draft(DesktopScope::Project), written);
+    let added = desk.focused();
+    assert!(added.id.starts_with("fallback-remove-"), "{}", added.id);
+    assert_eq!(added.label, format!("Remove {}", second.label));
+
+    to_another(&mut desk);
+    desk.press("enter /");
+    let mut painted = desk.painted().into_iter();
+    let searching = painted.any(|at| at.focused && at.label == "Search models");
+    assert!(searching, "`/` goes to the search");
+    desk.press("escape");
+    assert!(!desk.shows_models());
+    assert!(desk.at("fallbacks-another").focused);
+    desk.press("escape");
+    assert_eq!(desk.find("runner-fallbacks"), None);
+    assert!(desk.at("runner-fallback-builder").focused);
+}
+
+/// Two entries of a list can read the same. A person who moves one of them stays on it, so the
+/// next press of the same key moves that one again.
+///
+/// Reached by: `crates/render/src/runner_settings.rs`
+#[gpui::test]
+fn the_keys_stay_on_the_entry_they_move(cx: &mut TestAppContext) {
+    let script = ModelPickerScript::load().expect("the model picker script parses");
+    let (case, place) = layers(&script)
+        .find(|(case, _)| case.name == "a_provider_in_a_list_is_the_model_it_runs")
+        .expect("one has two entries that read the same");
+    let layer = Arc::new(Layer::new(&script, place));
+    let mut desk = settings_desk(cx, &script, case, &layer);
+    desk.click("runner-fallback-builder");
+    let order = |desk: &mut Desk| {
+        let entries = desk.fallbacks().entries.into_iter();
+        let entries = entries.map(|it| it.name.or(it.model).unwrap_or_default());
+        entries.collect::<Vec<_>>()
+    };
+    let [codex, at_max] = ["Codex default · Medium", "Codex default · Max"];
+    assert_eq!(order(&mut desk), [codex, codex, at_max, "triage"]);
+    assert!(desk.at("fallback-down-0").focused);
+    desk.press("enter enter");
+    assert_eq!(order(&mut desk), [codex, at_max, codex, "triage"]);
+    assert!(desk.at("fallback-down-2").focused);
 }
 
 /// A person who never touches the pointer picks a model, asks to go on and confirms it.

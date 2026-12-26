@@ -19,6 +19,8 @@ use yunta_domain::id::{
     DecisionId, Digest, NodePath, OptionId, ProviderId, RunId, RunnerName, SessionId, Timestamp,
 };
 use yunta_domain::model::{ExactModel, Model, ModelRule, ProviderModels};
+use yunta_domain::relay::{SessionFacts, SessionRecord};
+use yunta_domain::session_model::{StandInView, TookOverView};
 
 use crate::error::{ErrorCode, ProtocolError};
 use crate::methods::PreflightMode;
@@ -315,7 +317,7 @@ pub struct DecisionView {
     pub stopped_on: Option<StoppedSessionView>,
 }
 
-/// The session a run cannot go on with, so a person can pick another model for it.
+/// The step a run cannot go on with, so a person can pick another model for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StoppedSessionView {
     pub step: NodePath,
@@ -325,12 +327,15 @@ pub struct StoppedSessionView {
     /// takes several reviewers from it, and they must differ.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<RunnerName>,
+    /// The provider of `model`.
     pub provider: ProviderId,
-    /// The model it ran, when the run knows it.
+    /// The model a plain retry starts on, when the run knows it: the first one of the step's line,
+    /// whoever ran last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ExactModel>,
-    /// The models a provider refused the last time this run asked for them, so no screen proposes
-    /// one. A person can still pick it.
+    /// The models a provider refused the last time this run asked for them, and the ones that did
+    /// not take a flagged request of this step, whether Yunta launched them or a CLI put them in
+    /// the place of another, so no screen proposes one. A person can still pick it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<ExactModel>,
     /// What the step's reviewers must not share, and the models of the others.
@@ -374,7 +379,8 @@ pub struct ConfigDriftView {
 
 /// One runner `rebind` would apply, or applied: the definition the run has, or had, and the one
 /// it gets, each as its rule reads (`Latest Opus · High`), with the CLI when that changes too
-/// (`Latest Opus on Claude Code`).
+/// (`Latest Opus on Claude Code`), and with what takes over from it when its list changes
+/// (`Latest Opus · High · if it can't run: spare, then Latest GPT Astra · High`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunnerChangeView {
     pub runner: RunnerName,
@@ -671,35 +677,55 @@ pub struct SessionView {
     /// The CLI it runs on, for its mark. Absent for an agent Yunta knows nothing about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli: Option<KnownCli>,
+    /// The model it was asked to run, whatever its CLI put in its place.
     pub model: String,
-    /// What people call the model: `Opus 5.6`.
+    /// What people call that model: `Opus 5.6`.
     pub model_name: String,
     /// The effort it runs at. Absent when nobody asked for one and its CLI does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// Which model it runs in place of, when another one could not go on.
+    /// What it must not share with the other reviewers of its step. Nobody takes over from such a
+    /// reviewer, because the next one could be what another reviewer runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distinct: Option<Distinct>,
+    /// The session whose work this one goes on with, without a person starting it again. People
+    /// read both as one conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goes_on_from: Option<SessionId>,
+    /// The model it took over from, when the one before it could not go on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub took_over: Option<TookOverView>,
+    /// The model its CLI put in the place of `model`, while one runs. In a session that ended,
+    /// the one that ran last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stand_in: Option<StandInView>,
+    /// The others that its CLI put there and that answered part of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier_stand_ins: Vec<StandInView>,
     pub active: bool,
     pub parked: bool,
     /// The box the session ran in, as its launch recorded it: never the reader's machine.
     pub backend: yunta_domain::launch::SandboxBackend,
 }
 
-/// Why a session runs a fallback's model.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct TookOverView {
-    /// What people call the model that could not go on: `Haiku 5.5`.
-    pub from: String,
-    /// What stopped it, to read after its name: `ran out of quota`.
-    pub because: String,
-}
-
-impl TookOverView {
-    /// The model that runs, with why: `GPT 6.2 Sol · Medium, because Haiku 5.5 ran out of quota`.
-    #[must_use]
-    pub fn after(&self, model: &str) -> String {
-        format!("{model}, because {} {}", self.from, self.because)
+impl SessionRecord for SessionView {
+    fn facts(&self) -> SessionFacts<'_> {
+        let accounting = self.accounting.as_ref();
+        SessionFacts {
+            id: &self.id,
+            goes_on_from: self.goes_on_from.as_ref(),
+            node: &self.node,
+            task: accounting.and_then(|it| it.task.as_deref()),
+            role: accounting.and_then(|it| it.review_role.as_deref()),
+            provider: &self.provider,
+            cli: self.cli,
+            model: &self.model,
+            model_name: &self.model_name,
+            effort: self.effort.as_deref(),
+            took_over: self.took_over.as_ref(),
+            stand_in: self.stand_in.as_ref(),
+            earlier_stand_ins: &self.earlier_stand_ins,
+        }
     }
 }
 
@@ -802,6 +828,10 @@ pub struct VoiceMessage {
     pub tool_call: Option<Box<ToolCallView>>,
     pub kind: String,
     pub text: String,
+    /// The model that wrote this answer or made this call. Absent when the session's own did. A
+    /// call keeps the one that made it, whoever runs when it ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stand_in: Option<Box<StandInView>>,
 }
 
 /// Position of a live frame in its run, session and turn.
@@ -813,6 +843,7 @@ pub struct VoiceCursor {
     seq: u64,
     prose: bool,
     tool: Option<u64>,
+    stand_in: Option<Box<StandInView>>,
 }
 
 impl VoiceMessage {
@@ -826,6 +857,7 @@ impl VoiceMessage {
             seq: self.seq,
             prose: self.kind == "voice",
             tool: self.tool_call.as_ref().map(|v| v.id),
+            stand_in: self.stand_in.clone(),
         }
     }
 }
@@ -835,19 +867,36 @@ impl VoiceCursor {
         self.run_id == other.run_id && self.session_id == other.session_id
     }
 
+    fn same_turn(&self, other: &Self) -> bool {
+        self.same_stream(other) && self.turn == other.turn
+    }
+
+    /// The model that did it, when its CLI put it in the place of the session's own.
+    #[must_use]
+    pub fn stand_in(&self) -> Option<&StandInView> {
+        self.stand_in.as_deref()
+    }
+
+    fn same_model(&self, other: &Self) -> bool {
+        match (self.stand_in(), other.stand_in()) {
+            (Some(one), Some(other)) => one.is_same_model(other),
+            (one, other) => one == other,
+        }
+    }
+
     /// Two structured previews belong to the same call only within one agent turn.
     #[must_use]
     pub fn same_call(&self, other: &Self) -> bool {
-        self.groups_with(other) && self.tool == other.tool
+        self.tool.is_some() && self.tool == other.tool && self.same_turn(other)
     }
 
-    /// Only consecutive tool rows in the same turn share a disclosure.
+    /// Only consecutive calls of one model in the same turn share a disclosure.
     #[must_use]
     pub fn groups_with(&self, other: &Self) -> bool {
         self.tool.is_some()
             && other.tool.is_some()
-            && self.same_stream(other)
-            && self.turn == other.turn
+            && self.same_turn(other)
+            && self.same_model(other)
     }
 
     /// The same stream and turn at another of its frames: a kept stretch of prose covers several.
@@ -865,13 +914,13 @@ impl VoiceCursor {
         self.seq
     }
 
-    /// Tools, missing frames and turn boundaries interrupt consecutive prose.
+    /// Tools, missing frames, turn boundaries and another author interrupt consecutive prose.
     #[must_use]
     pub fn continues_prose(&self, previous: &Self) -> bool {
         self.prose
             && previous.prose
-            && self.same_stream(previous)
-            && self.turn == previous.turn
+            && self.same_turn(previous)
+            && self.stand_in == previous.stand_in
             && previous.seq.checked_add(1) == Some(self.seq)
     }
 }
@@ -1754,12 +1803,32 @@ pub struct ExecutionRunner {
     /// The effort its configuration asks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// The runners that take over when this one's provider refuses the account, in order.
-    pub fallback: Vec<RunnerName>,
+    /// Who takes over when this one cannot go on, as a session tries them: its list, then the
+    /// lists of the runners in it. One that would launch what an earlier one does is not there.
+    pub fallback: Vec<ExecutionFallback>,
     /// Why no session of this runner starts, by what the step `loads`: the organization's policy
     /// refuses the runner, or this machine cannot launch its provider or one it falls back to.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub blocked: BTreeMap<LoadsPolicy, LaunchIssueView>,
+}
+
+/// What takes over from an [`ExecutionRunner`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExecutionFallback {
+    /// Another runner, or the provider of that name.
+    Runner { name: RunnerName },
+    /// One model in the runner's place. Its fields say what those of an [`ExecutionRunner`] do.
+    Model {
+        provider: ProviderId,
+        /// What the list says, in words: `Latest GPT Astra`.
+        rule: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<ExactModel>,
+        /// The level the list asks for, or the runner's when it asks for none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
 }
 
 /// One provider a session of this request can run on.
@@ -2028,6 +2097,7 @@ mod tests {
                 turn: None,
                 kind: "voice".to_string(),
                 text: "hello".to_string(),
+                stand_in: None,
             },
         };
         let voice_notif = voice.clone().into_notification();

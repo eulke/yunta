@@ -1,5 +1,8 @@
 //! What the run signs about what it delivered, and whether the record still says the same.
 
+use gpui::SharedString;
+use yunta_domain::document::Receipt;
+use yunta_domain::relay::{conversations, Figure};
 use yunta_protocol::views::RunView;
 use yunta_render::run_window::record::{
     accepted_says, diagnostic_of, receipt_covers, ReceiptStanding, NO_RECEIPT, RECEIPT_COMES,
@@ -10,7 +13,8 @@ use yunta_render::run_window::Action;
 use super::on_the_clock;
 use crate::inbox::ReceiptCheck;
 use crate::views::run_window::evidence::{read, Desk};
-use crate::views::run_window::piece::{Does, Mark, Piece, Telling, Voice, SECTION};
+use crate::views::run_window::paint::relay::heard;
+use crate::views::run_window::piece::{Does, Mark, Piece, Telling, Voice, Who, SECTION};
 use crate::views::run_window::thread::talk::printed;
 
 pub(super) fn receipt(tell: &mut Telling, desk: &mut Desk, run: &RunView) {
@@ -78,11 +82,36 @@ pub(super) fn receipt(tell: &mut Telling, desk: &mut Desk, run: &RunView) {
     let accepted = receipt.accepted_without_evidence.iter();
     let accepted = accepted.map(|one| accepted_says(one).into());
     tell.items("accepted", "Accepted without evidence", accepted, false);
+    models(tell, &receipt);
     super::details::audited(tell, run);
     tell.heading("json", SECTION, "Its digest and its JSON");
     let digest = readable_diagnostic(&receipt.log_digest.to_string());
     tell.say("digest", 4., Voice::Soft, digest);
     printed(tell, "json/text", &json, 6.);
+}
+
+/// The models that worked in the run, each figure once: many sessions run the same ones.
+fn models(tell: &mut Telling, receipt: &Receipt) {
+    let mut figures: Vec<Figure> = Vec::new();
+    for conversation in conversations(&receipt.sessions) {
+        let figure = conversation.figure();
+        if !figures.contains(&figure) {
+            figures.push(figure);
+        }
+    }
+    for (at, figure) in figures.into_iter().enumerate() {
+        if at == 0 {
+            tell.heading("models", SECTION, "Models");
+        }
+        let who = Who {
+            before: SharedString::default(),
+            titles: false,
+            after: figure.label().unwrap_or_default().to_string().into(),
+            heard: heard(&figure).into(),
+            figure,
+        };
+        tell.put(&format!("models/{at}"), 4., Piece::Who(Box::new(who)));
+    }
 }
 
 /// `text` with its long hashes in groups: a line breaks at a space, and a hash has none.

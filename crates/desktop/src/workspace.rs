@@ -1234,12 +1234,20 @@ pub struct DesktopStore {
     /// The runners of the project the app is on, as its configuration resolves. `None` until the
     /// daemon says them.
     pub(crate) project_runners: Option<ProjectRunners>,
-    /// Whether Settings opens at the runners, the next time it paints.
-    pub(crate) settings_at_runners: bool,
+    /// Where Settings opens, the next time it paints.
+    pub(crate) settings_at: Option<SettingsAt>,
     /// The last probe asked for each provider, painted on its card in the Providers view.
     pub provider_probes: BTreeMap<String, ProviderProbe>,
     pub work_subtab: WorkSubtab,
     pub work_status_filter: Option<RunStatus>,
+}
+
+/// A part of Settings that something outside it leads to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SettingsAt {
+    Runners,
+    /// The list of who takes over from this runner, open.
+    FallbacksOf(String),
 }
 
 /// Where the probe of one provider stands in the Providers view.
@@ -1365,7 +1373,7 @@ impl DesktopStore {
             providers: Vec::new(),
             provider_models: ModelLists::default(),
             project_runners: None,
-            settings_at_runners: false,
+            settings_at: None,
             provider_probes: BTreeMap::new(),
             work_subtab: WorkSubtab::MergeQueue,
             work_status_filter: None,

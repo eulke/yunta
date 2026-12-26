@@ -38,6 +38,8 @@ export function Thread({
   const model = useWindow(live);
   const entries = model.thread?.entries;
   const list = useRef<HTMLDivElement>(null);
+  // Before it goes anywhere: a run the window already holds is all here from the first paint.
+  useLayoutEffect(() => (pane.current ? scroll.attach(pane.current) : undefined), [pane, scroll]);
 
   // It starts where the person is needed, once for each decision they come to by its address: from
   // then on it stays where they put it.

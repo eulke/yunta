@@ -35,6 +35,7 @@ use yunta_render::new_run::{
     ModelsAction, NewRun, Notice, PillKind, PillState, Question, Reaction, Remedy, RowModels, Said,
     StepModels, Target, WayOut, DECIDE_EARLY, INCLUDE_UNCOMMITTED,
 };
+use yunta_render::plan::goes_on_lines;
 
 use super::model_lists::ask;
 use super::model_picker::{as_open, ModelKeys, Step};
@@ -1834,10 +1835,18 @@ impl TuiApp {
     }
 
     /// The run the screen `id` started exists. A person who stayed goes on in it; one who went
-    /// elsewhere stays there.
-    pub(super) fn take_started_run(&mut self, id: &NewRunId, run: &RunView) -> Vec<Effect> {
+    /// elsewhere stays there. Either way they read the `warnings` of the start that the screen had
+    /// not shown.
+    pub(super) fn take_started_run(
+        &mut self,
+        id: &NewRunId,
+        run: &RunView,
+        mut warnings: Vec<String>,
+    ) -> Vec<Effect> {
         let stayed = self.shows_new_run(id);
         if let Some(screen) = self.new_runs.get_mut(id) {
+            // A screen forgets what it showed once its run started.
+            warnings = screen.run.not_shown(warnings);
             screen.run.started();
             screen.details = false;
         }
@@ -1847,10 +1856,14 @@ impl TuiApp {
         self.upsert_run(run.clone());
         self.list_opened_runs();
         if !stayed {
+            if !warnings.is_empty() {
+                self.notice = Some(goes_on_lines(None, &warnings).join("\n"));
+            }
             return Vec::new();
         }
         self.selected_run_id = Some(run.id.clone());
-        self.open_run(&run.id, StartsAt::Writing).effects
+        self.open_started_run(&run.id, &warnings, StartsAt::Writing)
+            .effects
     }
 
     // The project config a person can start from the screen.

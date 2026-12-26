@@ -27,6 +27,7 @@ use yunta_protocol::views::{
 };
 use yunta_render::model_picker::ModelLists;
 use yunta_render::next_model::same_model_button;
+use yunta_render::plan::goes_on_lines;
 use yunta_render::views::ordered_runs;
 
 use crate::editor::{
@@ -298,6 +299,8 @@ pub struct TuiApp {
     /// The time, as the program in the terminal last read it.
     pub now: Timestamp,
 
+    /// What a person came to Settings to choose from the window of a run.
+    choosing_takeover: Option<settings::runners::ChoosingTakeover>,
     pub daemon_status: Option<DaemonStatusView>,
     pub connected_role: Option<Role>,
     /// What initializing each project writes, by the project a request names.
@@ -415,6 +418,7 @@ impl TuiApp {
             settles_new_run: false,
             run_screens: run::opened::RunScreens::default(),
             now: Timestamp::from_millis(0),
+            choosing_takeover: None,
             daemon_status: None,
             connected_role: None,
             init_previews: BTreeMap::new(),
@@ -724,7 +728,10 @@ impl TuiApp {
                 self.settles_new_run |= from == ScreenId::NewRun;
             }
             ScreenId::EditorDiagnostics => {}
-            _ => self.settles_new_run = false,
+            _ => {
+                self.settles_new_run = false;
+                self.choosing_takeover = None;
+            }
         }
         self.leave_the_run_left_behind();
     }
@@ -1476,6 +1483,9 @@ impl TuiApp {
                     }
                     return self.return_to_new_run();
                 }
+                if let Some(reads) = self.back_from_choosing() {
+                    return UpdateOutcome::handled(reads);
+                }
                 self.screen = ScreenId::Runs;
                 UpdateOutcome::handled(Vec::new())
             }
@@ -2012,9 +2022,11 @@ impl TuiApp {
                     Err(err) => self.last_error = Some(err),
                 }
             }
-            News::RunStarted { screen, run } => {
-                effects.extend(self.take_started_run(&screen, &run));
-            }
+            News::RunStarted {
+                screen,
+                run,
+                warnings,
+            } => effects.extend(self.take_started_run(&screen, &run, warnings)),
             News::RunAnswered {
                 run_id,
                 call,
@@ -2068,6 +2080,14 @@ impl TuiApp {
             }
             News::RunRefused { run_id, error } => {
                 self.tell_about_run(&run_id, error.fix);
+            }
+            News::RunResumed(resumed) => {
+                let run_id = resumed.run.id.clone();
+                let goes_on = goes_on_lines(resumed.model.as_ref(), &resumed.warnings);
+                effects.extend(self.apply_news(News::RunUpdated(resumed.run)));
+                if !goes_on.is_empty() {
+                    self.tell_about_run(&run_id, goes_on.join("\n"));
+                }
             }
             News::RunGranted(granted) => {
                 let run_id = granted.run.id.clone();
@@ -2211,6 +2231,7 @@ impl TuiApp {
                         Err(err) => cfg.fields.preview_error = Some(err.fix),
                         _ => {}
                     }
+                    effects.extend(self.open_awaited_list(scope, true));
                 }
             }
             News::ConfigLoaded {
@@ -2250,6 +2271,7 @@ impl TuiApp {
                     }
                     effects.extend(cfg.rebuild_fields(target_scope));
                 }
+                effects.extend(self.open_awaited_list(target_scope, false));
                 if let Some(recovery) = &mut self.editor_recovery {
                     if matches!(recovery.target, EditorTarget::Config { scope: s } if s == target_scope)
                         && recovery.conflict_notice.is_some()
@@ -5021,6 +5043,7 @@ mod settings_save_tests {
         let started = News::RunStarted {
             screen: crate::intent::NewRunId::Project(None),
             run: run.clone(),
+            warnings: Vec::new(),
         };
         for news in [News::RunUpdated(run), started] {
             let _ = app.apply_news(news);

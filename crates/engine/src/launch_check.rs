@@ -24,7 +24,7 @@ use std::time::Duration;
 use yunta_domain::config::{Config, KnownCli, LoadsPolicy, ProviderLookupError, RunConfig};
 use yunta_domain::id::{CommandName, McpServerName, ProviderId, RunnerName, SecretName};
 use yunta_domain::launch::{LaunchIssue, ProviderIssue, SandboxBackend, TrustStoreIssue};
-use yunta_domain::model::{Candidate, RunModels};
+use yunta_domain::model::{Candidate, Origin, RunModels};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::scheduler::node_required_environment;
 use yunta_domain::workflow::{NodeCriterion, NodeKind, Workflow};
@@ -370,9 +370,8 @@ fn command_secrets<'w>(declared: &'w RunConfig, name: &CommandName) -> &'w [Secr
 /// The providers a session of `runner` would try, in order: the runner's and its fallbacks'.
 #[must_use]
 pub(crate) fn runner_providers(config: &Config, runner: &RunnerName) -> Vec<ProviderId> {
-    let run = &config.run;
-    let candidates = RunModels::default().candidates_without_picks(run, run.default_loads, runner);
-    launchable_providers(config, &candidates)
+    let line = RunModels::default().line_of_a_runner(config, config.run.default_loads, runner);
+    launchable_providers(config, &line)
 }
 
 /// The providers `candidates` of one session launch on. The first one counts when the
@@ -384,7 +383,8 @@ fn launchable_providers(config: &Config, candidates: &[Candidate]) -> Vec<Provid
     let mut out = Vec::new();
     for (at, candidate) in candidates.iter().enumerate() {
         let provider = &candidate.provider;
-        let defined = candidate.picked || config.run.runners.contains_key(&candidate.runner);
+        let defined =
+            candidate.origin == Origin::Pick || config.run.runners.contains_key(&candidate.runner);
         let unknown = matches!(
             config.host.resolve_provider_config(provider),
             Err(ProviderLookupError::UnknownProvider(_))

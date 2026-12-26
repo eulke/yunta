@@ -398,12 +398,12 @@ mod tests {
                 provider: yunta_domain::id::ProviderId::example(),
                 model: "opus".to_owned(),
                 resume_handle: None,
-                requested_model: None,
                 model_name: None,
                 cli: None,
                 effort: None,
                 review_role: None,
                 runner_name: None,
+                goes_on_from: None,
                 launch: SessionLaunch::example(),
             },
         ];

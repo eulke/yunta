@@ -36,6 +36,27 @@ pub(super) enum Frame {
     Chosen,
 }
 
+/// The dashed line in the gutter of a row: along what a model did that is not the one a person
+/// picked. Each row paints its own stretch, from where the row above ends to where it does, so
+/// the stretches read as one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Line {
+    /// It comes from the row above, over the air between both.
+    pub(super) comes: bool,
+    pub(super) goes: Goes,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Goes {
+    /// It does not go beside this row.
+    #[default]
+    Nowhere,
+    /// Down to the end of the row.
+    Down,
+    /// The same, and it fades there: nothing says yet what follows.
+    Fades,
+}
+
 /// One row, by a key that no other row of its column has.
 #[derive(Debug, Clone)]
 pub(super) struct Row<P> {
@@ -49,6 +70,7 @@ pub(super) struct Row<P> {
     /// How far in it stands: what a step holds is inside the step's line.
     pub(super) inset: f32,
     pub(super) frame: Frame,
+    pub(super) line: Line,
     /// The ids of what a person can press in it, in the order they are read.
     pub(super) controls: Vec<SharedString>,
     /// It begins something, so a person who is not there is told it came.
@@ -68,6 +90,7 @@ impl<P: PartialEq> Row<P> {
             below: 0.,
             inset: 0.,
             frame: Frame::None,
+            line: Line::default(),
             controls: Vec::new(),
             begins: false,
             piece: Rc::new(piece),
@@ -92,6 +115,7 @@ impl<P: PartialEq> Row<P> {
             && self.below.to_bits() == other.below.to_bits()
             && self.inset.to_bits() == other.inset.to_bits()
             && self.frame == other.frame
+            && self.line == other.line
     }
 }
 

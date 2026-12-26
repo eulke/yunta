@@ -201,6 +201,110 @@
         "findings": []
       }
     },
+    "capping_on_opus_4_8": {
+      "id": "step:build:cap",
+      "at": 1766569800000,
+      "body": {
+        "kind": "step",
+        "node": "build",
+        "visit": 1,
+        "does": "agent",
+        "label": "cap",
+        "by": "builder · Opus 5.6 → Opus 4.8",
+        "model_changed": true,
+        "state": "working",
+        "summary": "Caps the delay",
+        "sessions": ["01J000000000000000000S0CAP"],
+        "findings": []
+      }
+    },
+    "capping_back_on_opus_5_6": {
+      "id": "step:build:cap",
+      "at": 1766569800000,
+      "body": {
+        "kind": "step",
+        "node": "build",
+        "visit": 1,
+        "does": "agent",
+        "label": "cap",
+        "by": "builder · Opus 5.6 + Opus 4.8",
+        "model_changed": true,
+        "state": "working",
+        "summary": "Caps the delay",
+        "sessions": ["01J000000000000000000S0CAP"],
+        "findings": []
+      }
+    },
+    "capping_on_sol": {
+      "id": "step:build:cap",
+      "at": 1766569800000,
+      "body": {
+        "kind": "step",
+        "node": "build",
+        "visit": 1,
+        "does": "agent",
+        "label": "cap",
+        "by": "builder · Opus 5.6 → GPT 6.2 Sol",
+        "model_changed": true,
+        "state": "working",
+        "summary": "Caps the delay",
+        "sessions": ["01J000000000000000000S0CAP", "01J00000000000000000S0CAP2"],
+        "findings": []
+      }
+    },
+    "capping_asked": {
+      "id": "step:build:cap",
+      "at": 1766569800000,
+      "body": {
+        "kind": "step",
+        "node": "build",
+        "visit": 1,
+        "does": "agent",
+        "label": "cap",
+        "by": "builder · Opus 5.6 → Opus 4.8",
+        "model_changed": true,
+        "state": "done",
+        "summary": "Asked 1 question",
+        "sessions": ["01J000000000000000000S0CAP"],
+        "findings": [],
+        "ended_at": 1766570200000
+      }
+    },
+    "review_out_of_quota": {
+      "id": "step:review:1:reviewer",
+      "at": 1766569800000,
+      "body": {
+        "kind": "step",
+        "node": "review",
+        "visit": 1,
+        "does": "agent",
+        "label": "review · reviewer",
+        "by": "reviewer · Opus 5.6 · High",
+        "state": "failed",
+        "summary": "The provider account's quota is exhausted",
+        "why": "The provider account's quota is exhausted",
+        "sessions": ["01J0000000000000000REV1EWR"],
+        "findings": [],
+        "ended_at": 1766569860000
+      }
+    },
+    "capping_after_the_answer": {
+      "id": "step:build:2:cap",
+      "at": 1766570300000,
+      "body": {
+        "kind": "step",
+        "node": "build",
+        "visit": 2,
+        "does": "agent",
+        "label": "cap",
+        "by": "builder · Opus 5.6 → Opus 4.8",
+        "model_changed": true,
+        "state": "working",
+        "summary": "Caps the delay",
+        "sessions": ["01J00000000000000000S0CAP2"],
+        "findings": []
+      }
+    },
     "overflowing": {
       "id": "step:build:overflow",
       "at": 1766569800000,
@@ -1940,6 +2044,250 @@
       "entries": ["request", "planned", "plan_approved", "capping_again", "overflowing"],
       "addressees": ["cap_agent_again", "overflow_agent"]
     },
+    "capping_on_opus_4_8": {
+      "run": {
+        "revision": 22,
+        "status": "running",
+        "sessions": [
+          {
+            "id": "01J000000000000000000S0CAP",
+            "node": "build",
+            "visit": 1,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": true,
+            "parked": false,
+            "backend": "seatbelt",
+            "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+          },
+          {
+            "id": "01J000000000000000000S0VER",
+            "node": "build",
+            "visit": 1,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": true,
+            "parked": false,
+            "backend": "seatbelt"
+          }
+        ],
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          }
+        ]
+      },
+      "outlook": { "text": "Nothing for you right now" },
+      "says": "Building the plan",
+      "entries": ["request", "planned", "plan_approved", "capping_on_opus_4_8", "overflowing"],
+      "addressees": ["cap_agent", "overflow_agent"]
+    },
+    "capping_back_on_opus_5_6": {
+      "run": {
+        "revision": 23,
+        "status": "running",
+        "sessions": [
+          {
+            "id": "01J000000000000000000S0CAP",
+            "node": "build",
+            "visit": 1,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": true,
+            "parked": false,
+            "backend": "seatbelt",
+            "earlier_stand_ins": [
+              { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+            ]
+          },
+          {
+            "id": "01J000000000000000000S0VER",
+            "node": "build",
+            "visit": 1,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": true,
+            "parked": false,
+            "backend": "seatbelt"
+          }
+        ],
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          }
+        ]
+      },
+      "outlook": { "text": "Nothing for you right now" },
+      "says": "Building the plan",
+      "entries": ["request", "planned", "plan_approved", "capping_back_on_opus_5_6", "overflowing"],
+      "addressees": ["cap_agent", "overflow_agent"]
+    },
+    "capping_on_sol": {
+      "run": {
+        "revision": 26,
+        "status": "running",
+        "sessions": [
+          {
+            "id": "01J000000000000000000S0CAP",
+            "node": "build",
+            "visit": 1,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": false,
+            "parked": false,
+            "backend": "seatbelt"
+          },
+          {
+            "id": "01J00000000000000000S0CAP2",
+            "node": "build",
+            "visit": 1,
+            "runner": "second",
+            "provider": "codex",
+            "cli": "codex",
+            "model": "gpt-6.2-sol",
+            "model_name": "GPT 6.2 Sol",
+            "effort": "medium",
+            "active": true,
+            "parked": false,
+            "backend": "seatbelt",
+            "goes_on_from": "01J000000000000000000S0CAP",
+            "took_over": { "from": "Opus 5.6", "because": "flagged" }
+          },
+          {
+            "id": "01J000000000000000000S0VER",
+            "node": "build",
+            "visit": 1,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": true,
+            "parked": false,
+            "backend": "seatbelt"
+          }
+        ],
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          }
+        ]
+      },
+      "outlook": { "text": "Nothing for you right now" },
+      "says": "Building the plan",
+      "entries": ["request", "planned", "plan_approved", "capping_on_sol", "overflowing"],
+      "addressees": ["cap_agent_again", "overflow_agent"]
+    },
+    "capping_after_the_answer": {
+      "run": {
+        "revision": 28,
+        "status": "running",
+        "sessions": [
+          {
+            "id": "01J000000000000000000S0CAP",
+            "node": "build",
+            "visit": 1,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": false,
+            "parked": false,
+            "backend": "seatbelt",
+            "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+          },
+          {
+            "id": "01J00000000000000000S0CAP2",
+            "node": "build",
+            "visit": 2,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": true,
+            "parked": false,
+            "backend": "seatbelt",
+            "goes_on_from": "01J000000000000000000S0CAP",
+            "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+          },
+          {
+            "id": "01J000000000000000000S0VER",
+            "node": "build",
+            "visit": 1,
+            "runner": "builder",
+            "provider": "claude",
+            "cli": "claude",
+            "model": "claude-opus-5-6",
+            "model_name": "Opus 5.6",
+            "effort": "high",
+            "active": true,
+            "parked": false,
+            "backend": "seatbelt"
+          }
+        ],
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": false,
+            "note_count": 0,
+            "resolved_option": "approve"
+          }
+        ]
+      },
+      "outlook": { "text": "Nothing for you right now" },
+      "says": "Building the plan",
+      "entries": [
+        "request",
+        "planned",
+        "plan_approved",
+        "capping_asked",
+        "capping_after_the_answer",
+        "overflowing"
+      ],
+      "addressees": ["cap_agent_again", "overflow_agent"]
+    },
     "building_on": {
       "run": {
         "revision": 42,
@@ -2844,6 +3192,7 @@
         "checks_unfinished",
         "message",
         "interruption",
+        "review_out_of_quota",
         "sent_back_with_words",
         "answered_by_another",
         "closed_unanswered",
@@ -3068,6 +3417,35 @@
           "text": "Somebody asked for a cap."
         }
       ]
+    },
+    "sol_goes_on": {
+      "items": [
+        {
+          "run_id": "01J00000000000000000RETRY1",
+          "session_id": "01J00000000000000000S0CAP2",
+          "seq": 2,
+          "first_seq": 1,
+          "at": 1766570380000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "I go on from its files."
+        }
+      ]
+    },
+    "opus_4_8_goes_on": {
+      "items": [
+        {
+          "run_id": "01J00000000000000000RETRY1",
+          "session_id": "01J00000000000000000S0CAP2",
+          "seq": 2,
+          "first_seq": 1,
+          "at": 1766570380000,
+          "turn": 1,
+          "kind": "voice",
+          "text": "Then I cap it at one minute.",
+          "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+        }
+      ]
     }
   },
   "chats": {
@@ -3155,6 +3533,54 @@
       "suggestions": ["Why two agents at once?"],
       "spent": { "weighted_tokens": 12400, "cost_usd": 0.004 },
       "mark": "m4"
+    },
+    "answered_by_another_model": {
+      "run": "01J00000000000000000RETRY1",
+      "answered_by": "Haiku 5.5",
+      "exchanges": [
+        {
+          "id": 1,
+          "asked_at": 1766570400000,
+          "moment": "Building the plan",
+          "question": "Is it on track?",
+          "state": { "kind": "answered" },
+          "answer": "Yes. Both agents work.",
+          "cites": [],
+          "stand_in": { "model_name": "Opus 4.8", "from": "Haiku 5.5", "because": "flagged" }
+        }
+      ],
+      "suggestions": ["Why two agents at once?"],
+      "spent": { "weighted_tokens": 12400, "cost_usd": 0.004 },
+      "mark": "m4"
+    },
+    "answered_by_two_models": {
+      "run": "01J00000000000000000RETRY1",
+      "answered_by": "Sonnet 5.6",
+      "exchanges": [
+        {
+          "id": 1,
+          "asked_at": 1766570400000,
+          "moment": "Building the plan",
+          "question": "Is it on track?",
+          "state": { "kind": "answered" },
+          "answer": "Yes. Both agents work.",
+          "cites": [],
+          "model_name": "Haiku 5.5"
+        },
+        {
+          "id": 2,
+          "asked_at": 1766570460000,
+          "moment": "Building the plan",
+          "question": "Why two agents at once?",
+          "state": { "kind": "answered" },
+          "answer": "Neither task needs the other.",
+          "cites": [],
+          "model_name": "Sonnet 5.6"
+        }
+      ],
+      "suggestions": [],
+      "spent": { "weighted_tokens": 12400, "cost_usd": 0.004 },
+      "mark": "m11"
     },
     "answered_before_a_failure": {
       "run": "01J00000000000000000RETRY1",
@@ -4617,7 +5043,7 @@
         { "step": "confirm" },
         { "step": "act_sent", "method": "run.resume" },
         { "step": "hold_reads" },
-        { "step": "acted", "to": "building_on" },
+        { "step": "resumed", "to": "building_on" },
         {
           "step": "confirmation_shows",
           "title": "Resume on this commit?",
@@ -6278,8 +6704,40 @@
         { "step": "wait", "ms": 400 },
         { "step": "confirm" },
         { "step": "act_sent", "method": "run.resume" },
-        { "step": "acted", "to": "building_on" },
+        { "step": "resumed", "to": "building_on" },
         { "step": "box_shows", "to": "To cap · builder" }
+      ]
+    },
+    {
+      "name": "a_resume_says_its_warnings",
+      "rule": "They stay over the box until the person does something else.",
+      "at": "stopped",
+      "steps": [
+        { "step": "open" },
+        { "step": "press", "button": "Resume" },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirm" },
+        { "step": "act_sent", "method": "run.resume" },
+        {
+          "step": "resumed",
+          "to": "building_on",
+          "warnings": [
+            "Claude Code does not list `claude-opus-9-9`. Yunta passes it as you wrote it."
+          ]
+        },
+        {
+          "step": "box_shows",
+          "to": "To cap · builder",
+          "done": ["Claude Code does not list `claude-opus-9-9`. Yunta passes it as you wrote it."]
+        },
+        { "step": "write", "text": "Keep the constant private." },
+        { "step": "press", "button": "Send" },
+        {
+          "step": "message_sent",
+          "session": "01J000000000000000000S0CAP",
+          "text": "Keep the constant private."
+        },
+        { "step": "box_shows", "done": [] }
       ]
     },
     {
@@ -6329,8 +6787,22 @@
             "effort": "high"
           }
         },
-        { "step": "acted", "to": "building_on" },
-        { "step": "box_shows", "to": "To cap · builder" }
+        {
+          "step": "resumed",
+          "to": "building_on",
+          "model": {
+            "provider": "codex",
+            "cli": "codex",
+            "id": "gpt-6.2-sol",
+            "name": "GPT 6.2 Sol",
+            "effort": "high"
+          }
+        },
+        {
+          "step": "box_shows",
+          "to": "To cap · builder",
+          "done": ["Goes on with GPT 6.2 Sol · High"]
+        }
       ]
     },
     {
@@ -6415,7 +6887,17 @@
           "option": "retry",
           "revision": 4
         },
-        { "step": "answered", "to": "planning_again" }
+        {
+          "step": "answered",
+          "to": "planning_again",
+          "warnings": [
+            "Claude Code does not list `claude-opus-9-9`. Yunta passes it as you wrote it."
+          ]
+        },
+        {
+          "step": "box_shows",
+          "done": ["Claude Code does not list `claude-opus-9-9`. Yunta passes it as you wrote it."]
+        }
       ]
     },
     {
@@ -6634,7 +7116,7 @@
         { "step": "confirm" },
         { "step": "start_sent", "request": "Cap it at 30 seconds." },
         { "step": "started", "run": "01J00000000000000000RETRY2" },
-        { "step": "screen_opens", "opens": { "run": "01J00000000000000000RETRY2" } }
+        { "step": "screen_opens", "opens": { "run": { "id": "01J00000000000000000RETRY2" } } }
       ]
     },
     {
@@ -6784,7 +7266,7 @@
         { "step": "confirmation_shows", "blocked": "" },
         { "step": "confirm" },
         { "step": "act_sent", "method": "run.resume" },
-        { "step": "acted", "to": "building_on" },
+        { "step": "resumed", "to": "building_on" },
         { "step": "header_shows", "lines": [] }
       ]
     },
@@ -6864,12 +7346,55 @@
         },
         { "step": "press", "button": "Start follow-up" },
         { "step": "nothing_sent" },
-        { "step": "started", "run": "01J00000000000000000RETRY2" },
-        { "step": "screen_opens", "opens": { "run": "01J00000000000000000RETRY2" } },
+        {
+          "step": "started",
+          "run": "01J00000000000000000RETRY2",
+          "warnings": [
+            "Claude Code does not list `claude-opus-9-9`. Yunta passes it as you wrote it."
+          ]
+        },
+        {
+          "step": "screen_opens",
+          "opens": {
+            "run": {
+              "id": "01J00000000000000000RETRY2",
+              "warnings": [
+                "Claude Code does not list `claude-opus-9-9`. Yunta passes it as you wrote it."
+              ]
+            }
+          }
+        },
         { "step": "box_shows", "text": "" },
         { "step": "write", "text": "Count them too." },
         { "step": "press", "button": "Start follow-up" },
         { "step": "start_sent", "request": "Count them too." }
+      ]
+    },
+    {
+      "name": "a_run_just_started_says_the_warnings_of_its_start",
+      "rule": "Whoever started it reads them over its box, until they do something.",
+      "at": "planning",
+      "steps": [
+        {
+          "step": "began_with",
+          "warnings": [
+            "Claude Code does not list `claude-opus-9-9`. Yunta passes it as you wrote it."
+          ]
+        },
+        { "step": "open" },
+        {
+          "step": "box_shows",
+          "to": "To plan · builder",
+          "done": ["Claude Code does not list `claude-opus-9-9`. Yunta passes it as you wrote it."]
+        },
+        { "step": "write", "text": "Keep it small." },
+        { "step": "press", "button": "Send" },
+        {
+          "step": "message_sent",
+          "session": "01J00000000000000000S0P1AN",
+          "text": "Keep it small."
+        },
+        { "step": "box_shows", "done": [] }
       ]
     },
     {
@@ -7626,6 +8151,535 @@
       ]
     },
     {
+      "name": "another_model_is_told_where_it_answers",
+      "rule": "The relay goes before the first thing it does, what it writes has its name, and a line goes along all of it.",
+      "at": "building",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_row", "session": "01J000000000000000000S0CAP" },
+        {
+          "step": "hears",
+          "frames": [
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 1,
+              "first_seq": 1,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "voice",
+              "text": "I read the policy first."
+            }
+          ]
+        },
+        {
+          "step": "session_says",
+          "session": "01J000000000000000000S0CAP",
+          "said": [{ "kind": "prose", "text": "I read the policy first." }]
+        },
+        {
+          "step": "hears",
+          "frames": [
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 2,
+              "first_seq": 2,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "voice",
+              "text": "The limit lives",
+              "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+            }
+          ]
+        },
+        {
+          "step": "session_says",
+          "session": "01J000000000000000000S0CAP",
+          "said": [
+            { "kind": "prose", "text": "I read the policy first." },
+            {
+              "kind": "relay",
+              "models": "Opus 5.6 → Opus 4.8",
+              "label": "flagged request",
+              "sentence": "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.",
+              "along": "through"
+            },
+            { "kind": "prose", "text": "The limit lives", "by": "Opus 4.8", "along": "goes_on" }
+          ]
+        },
+        { "step": "run_moves", "to": "capping_on_opus_4_8" },
+        {
+          "step": "hears",
+          "frames": [
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 3,
+              "first_seq": 3,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "voice",
+              "text": " in one place.",
+              "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+            },
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 4,
+              "first_seq": 4,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "tool_finished",
+              "text": "",
+              "tool_call": {
+                "id": 1,
+                "name": "bash",
+                "command": "cargo test cap",
+                "duration_ms": 1200,
+                "exit_code": 0
+              },
+              "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+            }
+          ]
+        },
+        {
+          "step": "session_says",
+          "session": "01J000000000000000000S0CAP",
+          "said": [
+            { "kind": "prose", "text": "I read the policy first." },
+            {
+              "kind": "relay",
+              "models": "Opus 5.6 → Opus 4.8",
+              "label": "flagged request",
+              "sentence": "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.",
+              "along": "through"
+            },
+            {
+              "kind": "prose",
+              "text": "The limit lives in one place.",
+              "by": "Opus 4.8",
+              "along": "through"
+            },
+            {
+              "kind": "tools",
+              "summary": "",
+              "folded": false,
+              "calls": [{ "about": "cargo test cap", "status": "finished", "took": "1.2 s" }],
+              "along": "goes_on"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "the_model_that_was_picked_answers_again",
+      "rule": "The line ends with the last thing the other one said, and nothing marks the ones of the model a person picked.",
+      "at": "capping_back_on_opus_5_6",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_row", "session": "01J000000000000000000S0CAP" },
+        {
+          "step": "hears",
+          "frames": [
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 1,
+              "first_seq": 1,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "voice",
+              "text": "I read the policy first."
+            },
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 2,
+              "first_seq": 2,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "voice",
+              "text": "The limit lives in one place.",
+              "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+            },
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 3,
+              "first_seq": 3,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "voice",
+              "text": "I cap it there."
+            }
+          ]
+        },
+        {
+          "step": "session_says",
+          "session": "01J000000000000000000S0CAP",
+          "said": [
+            { "kind": "prose", "text": "I read the policy first." },
+            {
+              "kind": "relay",
+              "models": "Opus 5.6 → Opus 4.8",
+              "label": "flagged request",
+              "sentence": "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8 for this one.",
+              "along": "through"
+            },
+            {
+              "kind": "prose",
+              "text": "The limit lives in one place.",
+              "by": "Opus 4.8",
+              "along": "ends"
+            },
+            { "kind": "prose", "text": "I cap it there." }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_tool_is_of_the_model_that_ran_it",
+      "rule": "What another model runs is under its relay before it writes a word, and what the picked one runs once it is back is not. Calls of two models share no group.",
+      "at": "capping_back_on_opus_5_6",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_row", "session": "01J000000000000000000S0CAP" },
+        {
+          "step": "hears",
+          "frames": [
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 1,
+              "first_seq": 1,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "voice",
+              "text": "I read the policy first."
+            },
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 2,
+              "first_seq": 2,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "tool_finished",
+              "text": "",
+              "tool_call": {
+                "id": 2,
+                "name": "bash",
+                "command": "cargo check",
+                "duration_ms": 1200
+              }
+            },
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 3,
+              "first_seq": 3,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "tool_finished",
+              "text": "",
+              "tool_call": {
+                "id": 3,
+                "name": "bash",
+                "command": "cargo test cap",
+                "duration_ms": 900
+              },
+              "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+            },
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 4,
+              "first_seq": 4,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "voice",
+              "text": "The limit lives in one place.",
+              "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+            },
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 5,
+              "first_seq": 5,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "tool_finished",
+              "text": "",
+              "tool_call": {
+                "id": 5,
+                "name": "bash",
+                "command": "cargo fmt",
+                "duration_ms": 300
+              },
+              "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+            },
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 6,
+              "first_seq": 6,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "tool_finished",
+              "text": "",
+              "tool_call": {
+                "id": 6,
+                "name": "bash",
+                "command": "cargo test",
+                "duration_ms": 2000
+              }
+            },
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 7,
+              "first_seq": 7,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "voice",
+              "text": "I cap it there."
+            }
+          ]
+        },
+        {
+          "step": "session_says",
+          "session": "01J000000000000000000S0CAP",
+          "said": [
+            { "kind": "prose", "text": "I read the policy first." },
+            {
+              "kind": "tools",
+              "summary": "",
+              "folded": false,
+              "calls": [{ "about": "cargo check", "status": "finished", "took": "1.2 s" }]
+            },
+            {
+              "kind": "relay",
+              "models": "Opus 5.6 → Opus 4.8",
+              "label": "flagged request",
+              "sentence": "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8 for this one.",
+              "along": "through"
+            },
+            {
+              "kind": "tools",
+              "summary": "",
+              "folded": false,
+              "calls": [{ "about": "cargo test cap", "status": "finished", "took": "900 ms" }],
+              "along": "through"
+            },
+            {
+              "kind": "prose",
+              "text": "The limit lives in one place.",
+              "by": "Opus 4.8",
+              "along": "through"
+            },
+            {
+              "kind": "tools",
+              "summary": "",
+              "folded": false,
+              "calls": [{ "about": "cargo fmt", "status": "finished", "took": "300 ms" }],
+              "along": "ends"
+            },
+            {
+              "kind": "tools",
+              "summary": "",
+              "folded": false,
+              "calls": [{ "about": "cargo test", "status": "finished", "took": "2.0 s" }]
+            },
+            { "kind": "prose", "text": "I cap it there." }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_reason_reaches_the_calls_before_it",
+      "rule": "A CLI can say why after its model has begun to work, and the calls of both moments share a group.",
+      "at": "capping_on_opus_4_8",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_row", "session": "01J000000000000000000S0CAP" },
+        {
+          "step": "hears",
+          "frames": [
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 1,
+              "first_seq": 1,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "tool_finished",
+              "text": "",
+              "tool_call": {
+                "id": 1,
+                "name": "bash",
+                "command": "cargo check",
+                "duration_ms": 1200
+              },
+              "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6" }
+            },
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 2,
+              "first_seq": 2,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "tool_finished",
+              "text": "",
+              "tool_call": {
+                "id": 2,
+                "name": "bash",
+                "command": "cargo test cap",
+                "duration_ms": 900
+              },
+              "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+            }
+          ]
+        },
+        {
+          "step": "session_says",
+          "session": "01J000000000000000000S0CAP",
+          "said": [
+            {
+              "kind": "relay",
+              "models": "Opus 5.6 → Opus 4.8",
+              "label": "flagged request",
+              "sentence": "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.",
+              "along": "through"
+            },
+            {
+              "kind": "tools",
+              "summary": "2 tools · 2 finished",
+              "folded": false,
+              "calls": [
+                { "about": "cargo check", "status": "finished", "took": "1.2 s" },
+                { "about": "cargo test cap", "status": "finished", "took": "900 ms" }
+              ],
+              "along": "goes_on"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "another_runner_goes_on_with_the_work",
+      "rule": "Two sessions of one step read as one conversation, and the relay is between them.",
+      "at": "capping_on_sol",
+      "steps": [
+        { "step": "open" },
+        { "step": "keeps", "session": "01J000000000000000000S0CAP", "voice": "reads_first" },
+        { "step": "keeps", "session": "01J00000000000000000S0CAP2", "voice": "sol_goes_on" },
+        { "step": "open_row", "session": "01J000000000000000000S0CAP" },
+        { "step": "open_row", "session": "01J00000000000000000S0CAP2" },
+        {
+          "step": "session_says",
+          "session": "01J000000000000000000S0CAP",
+          "said": [{ "kind": "prose", "text": "I read the policy first." }]
+        },
+        {
+          "step": "session_says",
+          "session": "01J00000000000000000S0CAP2",
+          "said": [
+            {
+              "kind": "relay",
+              "models": "Opus 5.6 → GPT 6.2 Sol",
+              "label": "flagged request",
+              "sentence": "Opus 5.6 does not take requests flagged as unsafe. builder goes on with GPT 6.2 Sol, which gets the files as they are and a summary.",
+              "along": "through"
+            },
+            {
+              "kind": "prose",
+              "text": "I go on from its files.",
+              "by": "GPT 6.2 Sol",
+              "along": "goes_on"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a_later_row_begins_with_the_relay_it_is_of",
+      "rule": "Where another model answers since an earlier row, the relay of that row comes first.",
+      "at": "capping_after_the_answer",
+      "steps": [
+        { "step": "open" },
+        { "step": "keeps", "session": "01J000000000000000000S0CAP", "voice": "reads_first" },
+        { "step": "keeps", "session": "01J00000000000000000S0CAP2", "voice": "opus_4_8_goes_on" },
+        { "step": "open_row", "session": "01J00000000000000000S0CAP2" },
+        {
+          "step": "session_says",
+          "session": "01J00000000000000000S0CAP2",
+          "said": [
+            {
+              "kind": "relay",
+              "models": "Opus 5.6 → Opus 4.8",
+              "label": "flagged request",
+              "sentence": "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.",
+              "along": "through"
+            },
+            {
+              "kind": "prose",
+              "text": "Then I cap it at one minute.",
+              "by": "Opus 4.8",
+              "along": "goes_on"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "who_takes_over_is_chosen_by_who_can",
+      "rule": "The relay of a flagged request leads to the list of its runner, for whoever can change it.",
+      "at": "capping_on_opus_4_8",
+      "role": "admin",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_row", "session": "01J000000000000000000S0CAP" },
+        {
+          "step": "hears",
+          "frames": [
+            {
+              "run_id": "01J00000000000000000RETRY1",
+              "session_id": "01J000000000000000000S0CAP",
+              "seq": 1,
+              "first_seq": 1,
+              "at": 1766570380000,
+              "turn": 1,
+              "kind": "voice",
+              "text": "The limit lives in one place.",
+              "stand_in": { "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" }
+            }
+          ]
+        },
+        {
+          "step": "session_says",
+          "session": "01J000000000000000000S0CAP",
+          "said": [
+            {
+              "kind": "relay",
+              "models": "Opus 5.6 → Opus 4.8",
+              "label": "flagged request",
+              "sentence": "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.",
+              "choose": "builder",
+              "along": "through"
+            },
+            {
+              "kind": "prose",
+              "text": "The limit lives in one place.",
+              "by": "Opus 4.8",
+              "along": "goes_on"
+            }
+          ]
+        }
+      ]
+    },
+    {
       "name": "a_refused_refresh_says_why",
       "rule": "The pull request stays as it was read, and the box has the reason.",
       "at": "delivered",
@@ -7816,6 +8870,19 @@
       ]
     },
     {
+      "name": "a_row_that_failed_says_why_inside",
+      "rule": "What failed is open, and the line of an open row says who worked in it, so why it failed is the last thing inside.",
+      "at": "told_in_full",
+      "steps": [
+        { "step": "open" },
+        {
+          "step": "entry_says",
+          "entry": "step:review:1:reviewer",
+          "lines": ["The provider account's quota is exhausted"]
+        }
+      ]
+    },
+    {
       "name": "an_answer_in_the_thread_says_who_gave_it",
       "rule": "Without words of its own, a decision is one line.",
       "at": "before_building",
@@ -7923,6 +8990,58 @@
           "cost": "Haiku 5.5 · about $0.01, outside the run's budget"
         },
         { "step": "nothing_sent" }
+      ]
+    },
+    {
+      "name": "an_answer_of_another_model_says_who_wrote_it",
+      "rule": "The one that answers the chat stays named under it.",
+      "at": "building",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_chat" },
+        { "step": "chat_is", "chat": "answered_by_another_model" },
+        {
+          "step": "chat_shows",
+          "rows": [
+            {
+              "kind": "exchange",
+              "question": "Is it on track?",
+              "answer": "Yes. Both agents work.",
+              "by": "Haiku 5.5 → Opus 4.8 (flagged request)",
+              "offers": ["Copy"]
+            }
+          ]
+        },
+        { "step": "chat_box_shows", "cost": "Haiku 5.5 · about $0.01, outside the run's budget" }
+      ]
+    },
+    {
+      "name": "an_earlier_answer_keeps_the_name_of_who_wrote_it",
+      "rule": "The chat answers with another model since then, so its own name is under it.",
+      "at": "building",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_chat" },
+        { "step": "chat_is", "chat": "answered_by_two_models" },
+        {
+          "step": "chat_shows",
+          "rows": [
+            {
+              "kind": "exchange",
+              "question": "Is it on track?",
+              "answer": "Yes. Both agents work.",
+              "by": "Haiku 5.5",
+              "offers": ["Copy"]
+            },
+            {
+              "kind": "exchange",
+              "question": "Why two agents at once?",
+              "answer": "Neither task needs the other.",
+              "offers": ["Copy"]
+            }
+          ]
+        },
+        { "step": "chat_box_shows", "cost": "Sonnet 5.6 · about $0.01, outside the run's budget" }
       ]
     },
     {

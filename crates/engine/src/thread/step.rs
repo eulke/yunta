@@ -5,10 +5,9 @@
 //! somebody works on it, waits, or could not finish it.
 
 use std::collections::BTreeSet;
-use std::fmt;
 
 use yunta_domain::document::{DocumentKind, Part, RecommendationDocument, TasksDocument};
-use yunta_domain::event::{Failure, RunStatus};
+use yunta_domain::event::{Failure, RunStatus, SessionFailureCause};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{Digest, FindingId, NodePath, RunnerName, SessionId, TaskId, Timestamp};
 use yunta_domain::outline::step_name;
@@ -17,6 +16,7 @@ use yunta_protocol::views::FindingView;
 
 use super::words::{self, Reads};
 use super::{Place, Sources};
+use crate::model_views::Worker;
 
 /// Which part of the step the row is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,19 +38,6 @@ pub(super) enum End {
     Cut,
 }
 
-/// Who does a step: `builder · Opus 5.6 · High`.
-#[derive(Debug, Clone)]
-pub(super) struct Agent {
-    pub(super) runner: String,
-    pub(super) model: String,
-}
-
-impl fmt::Display for Agent {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} · {}", self.runner, self.model)
-    }
-}
-
 pub(super) struct Work {
     pub(super) place: Place,
     pub(super) at: Timestamp,
@@ -60,7 +47,7 @@ pub(super) struct Work {
     pub(super) attempt: u32,
     pub(super) does: StepDoes,
     pub(super) share: Share,
-    pub(super) by: Option<Agent>,
+    pub(super) by: Option<Worker>,
     pub(super) sessions: Vec<SessionId>,
     pub(super) documents: Vec<(DocumentKind, Digest)>,
     pub(super) findings: Vec<FindingId>,
@@ -73,6 +60,8 @@ pub(super) struct Work {
     pub(super) asked: Option<String>,
     /// When its last session closed.
     pub(super) closed: Option<Timestamp>,
+    /// What its last session was turned down for, when that ended it.
+    pub(super) lost: Option<SessionFailureCause>,
     pub(super) tries_again: bool,
 }
 
@@ -100,7 +89,11 @@ impl Work {
     /// The step starts again, so this visit is over whether or not it did its work.
     pub(super) fn gives_way(&mut self, at: Timestamp) {
         if self.end.is_none() {
-            let how = self.asked.take().map_or(End::Cut, End::Asked);
+            let how = match (self.asked.take(), self.lost.take()) {
+                (Some(asked), _) => End::Asked(asked),
+                (None, Some(cause)) => End::Failed(Failure::Session { cause }),
+                (None, None) => End::Cut,
+            };
             self.end = Some((self.closed.unwrap_or(at), how));
         }
     }
@@ -117,8 +110,8 @@ impl Work {
     pub(super) fn addressee(&self) -> String {
         let label = self.label();
         match &self.by {
-            Some(Agent { runner, .. }) if !label.ends_with(runner.as_str()) => {
-                format!("{label} · {runner}")
+            Some(Worker { role, .. }) if !label.ends_with(role.as_str()) => {
+                format!("{label} · {role}")
             }
             _ => label,
         }
@@ -134,6 +127,7 @@ impl Work {
             None if self.waits_for_its_answer(run) => StepState::Waiting,
             None if run.status == RunStatus::Stopped => StepState::Stopped,
             None if self.has_its_answer(run) => StepState::Waiting,
+            None if self.waits_for_the_answer_to_another(run) => StepState::Waiting,
             None => StepState::Working,
         }
     }
@@ -149,10 +143,19 @@ impl Work {
         self.end.is_none() && self.asked.is_some() && !self.waits_for_its_answer(run)
     }
 
+    /// Its agent stopped before its review was done, while another reviewer of its step asks
+    /// somebody. The step makes both reviews with the answer.
+    fn waits_for_the_answer_to_another(&self, run: &RunState) -> bool {
+        let stopped = self.closed.is_some() && self.asked.is_none();
+        run.status == RunStatus::Waiting && matches!(self.share, Share::Reviewer(_)) && stopped
+    }
+
+    /// Its row. An open question already tells why it failed when `is_asked_about`.
     pub(super) fn entry(
         &self,
         run: &RunState,
         findings: &[FindingView],
+        is_asked_about: bool,
         from: &Sources<'_>,
         reads: Reads<'_>,
     ) -> ThreadEntryBody {
@@ -162,18 +165,24 @@ impl Work {
             .filter(|finding| self.findings.iter().any(|id| id.as_str() == finding.id))
             .cloned()
             .collect();
+        let summary = if state == StepState::Waiting && self.has_its_answer(run) {
+            "It has its answer and goes on with the rest of its step".to_owned()
+        } else {
+            self.summary(state, &found, from, reads)
+        };
+        let is_unfinished = matches!(state, StepState::Failed | StepState::Waiting);
+        let says_who = self.by.is_some() && !summary.is_empty();
+        let why = (is_unfinished && says_who && !is_asked_about).then(|| summary.clone());
         ThreadEntryBody::Step {
             node: self.node.clone(),
             visit: self.visit,
             does: self.does,
             label: self.label(),
-            by: self.by.as_ref().map(Agent::to_string),
+            by: self.by.as_ref().map(Worker::to_string),
+            model_changed: (self.by.as_ref()).is_some_and(|worker| worker.figure.is_relayed()),
             state,
-            summary: if state == StepState::Waiting && self.has_its_answer(run) {
-                "It has its answer and goes on with the rest of its step".to_owned()
-            } else {
-                self.summary(state, &found, from, reads)
-            },
+            summary,
+            why,
             task: match &self.share {
                 Share::Task(task) => Some(task.clone()),
                 _ => None,
@@ -222,6 +231,13 @@ impl Work {
             (Some((_, End::NotPassed)), _) => "Its checks do not pass".to_owned(),
             (Some((_, End::Done)), _) => self.outcome(found, from, reads),
             (Some((_, End::Asked(asked))), _) => from.clean(asked),
+            (None, StepState::Waiting) if self.asked.is_none() => match &self.lost {
+                Some(cause) => format!(
+                    "{} · it starts again with the answer",
+                    from.clean(&words::session_failure(cause))
+                ),
+                None => "It starts again with the answer".to_owned(),
+            },
             (Some((_, End::Cut)) | None, _) => String::new(),
         }
     }

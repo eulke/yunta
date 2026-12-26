@@ -10,6 +10,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use yunta_domain::id::{Digest, RunId, TaskId, Timestamp};
+use yunta_domain::session_model::StandInView;
 
 /// The reader's own questions about one run, with their answers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -67,6 +68,13 @@ pub struct SideChatExchange {
     /// Words the person can send from the run's box. The chat never sends them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<String>,
+    /// The model that was asked: `Haiku 5.5`. The chat can answer with another one since then.
+    /// Absent until its CLI starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_name: Option<String>,
+    /// The model that wrote the answer, when the CLI put it in the place of the one that was asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stand_in: Option<StandInView>,
 }
 
 /// How a question goes.

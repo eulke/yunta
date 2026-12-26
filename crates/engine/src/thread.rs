@@ -25,12 +25,13 @@ use yunta_domain::document::{
 };
 use yunta_domain::event::{
     included_change, Actor, CallInputDocument, CriterionJudgment, CriterionVerdict, DecisionKind,
-    DecisionResolutionHow, Event, EventBody, Failure, RunOutcome, RunStatus, SessionFailureCause,
-    StopReason,
+    DecisionResolutionHow, Event, EventBody, Failure, RunOutcome, RunStatus, StopReason,
 };
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::grant::{at_cap, granted, raised};
-use yunta_domain::id::{DecisionId, Digest, NodePath, RunId, SessionId, TaskId, Timestamp};
+use yunta_domain::id::{
+    DecisionId, Digest, NodePath, RunId, RunnerName, SessionId, TaskId, Timestamp,
+};
 use yunta_domain::outline::{
     self, beside, gate_question, step_name, stops, PlansWritten, Progress, PullRequestNews, Reader,
     RouteStopKind, RouteStopMark,
@@ -46,11 +47,14 @@ use yunta_protocol::thread::{
 use yunta_protocol::views::{DeliveryView, FindingView, PullRequestView};
 
 use crate::follow::NextStart;
-use crate::model_views::{models_in_words, out_of_quota, rule_in_words, OutOfQuota};
+use crate::model_views::{
+    nobody_left, reviews_done, rule_in_words, seat_views, workers, NobodyLeft, Worker,
+};
 use crate::notes::DecisionNotes;
 use crate::projection::{
     contest_asks, delivery_of, promised, scope_asks, Findings, ReadBlob, CONTEST_WAIVES,
 };
+use crate::reach::distinct;
 use crate::tools::validate::validate_spec_against_plan;
 
 mod decision;
@@ -63,7 +67,7 @@ use decision::{About, Answer, Asked};
 use plan::{Building, Stage, TaskWork, Written};
 pub(crate) use service::KeptThreads;
 pub use service::RunReader;
-use step::{Agent, End, Share, Work};
+use step::{End, Share, Work};
 use words::Reads;
 
 /// Where a row goes.
@@ -180,7 +184,7 @@ struct AnswerBox {
 struct AtWork {
     /// Whom a person writes to: `overflow · builder`.
     addressee: String,
-    runner: String,
+    role: String,
 }
 
 pub(crate) struct ReaderNow<'a> {
@@ -329,7 +333,7 @@ impl Told {
                             session: session.clone(),
                         },
                         label: format!("To {}", agent.addressee),
-                        prompt: format!("Message {}…", agent.runner),
+                        prompt: format!("Message {}…", agent.role),
                         note: None,
                         external: false,
                     });
@@ -454,8 +458,7 @@ struct FailedTry {
 struct Teller<'a> {
     from: &'a Sources<'a>,
     notes: DecisionNotes,
-    /// What each session runs: `Opus 5.6 · High`.
-    models: BTreeMap<SessionId, String>,
+    workers: BTreeMap<SessionId, Worker>,
     /// `Includes the change of a run`, for one that starts from it.
     includes: Option<String>,
     state: RunState,
@@ -494,7 +497,7 @@ impl<'a> Teller<'a> {
         Self {
             from,
             notes: DecisionNotes::read(from.events),
-            models: models_in_words(from.events),
+            workers: workers(from.events),
             includes: included_change(from.events),
             state: RunState::default(),
             calls: BTreeMap::new(),
@@ -531,6 +534,13 @@ impl<'a> Teller<'a> {
 
     fn node(&self, path: &NodePath) -> Option<&Node> {
         self.workflow_of(path)?.workflow.nodes.get(&path.leaf())
+    }
+
+    /// The model the first session of `step` starts on from here.
+    fn starts_on(&self, step: &NodePath) -> Option<String> {
+        let defaults = &self.workflow_of(step)?.workflow.defaults;
+        let seats = seat_views(step, self.node(step)?, defaults, &self.state);
+        Some(seats.into_iter().next()?.model)
     }
 
     fn hear(&mut self, event: &Event) {
@@ -574,17 +584,10 @@ impl<'a> Teller<'a> {
                 task,
                 node,
                 visit,
-                provider,
                 review_role,
-                runner_name,
                 ..
             } => {
-                let by = Agent {
-                    runner: runner_name
-                        .as_ref()
-                        .map_or_else(|| provider.to_string(), ToString::to_string),
-                    model: self.models.get(session).cloned().unwrap_or_default(),
-                };
+                let by = self.workers.get(session).cloned();
                 let share = match (task, review_role) {
                     (Some(task), _) => Share::Task(task.clone()),
                     (None, Some(role)) => Share::Reviewer(role.clone()),
@@ -629,10 +632,13 @@ impl<'a> Teller<'a> {
                     }
                 }
             }
-            EventBody::SessionClosed { session, .. } => {
+            EventBody::SessionClosed { session, .. } | EventBody::SessionLost { session, .. } => {
                 let row = self.of_session.get(session).copied();
                 if let Some(work) = row.and_then(|row| self.works.get_mut(row)) {
                     work.closed = Some(at);
+                    if let EventBody::SessionLost { refusal, .. } = &event.body {
+                        work.lost.clone_from(refusal);
+                    }
                 }
             }
             EventBody::TaskClosed {
@@ -824,6 +830,7 @@ impl<'a> Teller<'a> {
             end: None,
             asked: None,
             closed: None,
+            lost: None,
             tries_again: false,
         }
     }
@@ -847,11 +854,14 @@ impl<'a> Teller<'a> {
             }
         }
         let shares: Vec<(StepDoes, Share)> = match self.node(node).map(|node| &node.kind) {
-            Some(NodeKind::Agent(agent)) if agent.runners.len() > 1 => agent
-                .review_seats()
-                .into_iter()
-                .map(|seat| (StepDoes::Agent, Share::Reviewer(seat.role)))
-                .collect(),
+            Some(kind @ NodeKind::Agent(agent)) if agent.runners.len() > 1 => {
+                let done = self.reviewers_done(node, kind, seq);
+                let to_do = agent.review_seats().into_iter();
+                to_do
+                    .filter(|seat| !done.contains(&seat.role))
+                    .map(|seat| (StepDoes::Agent, Share::Reviewer(seat.role)))
+                    .collect()
+            }
             Some(NodeKind::Agent(_)) => vec![(StepDoes::Agent, Share::Whole)],
             Some(NodeKind::Command(_)) => vec![(StepDoes::Command, Share::Whole)],
             Some(NodeKind::PullRequest(_)) => vec![(StepDoes::PullRequest, Share::Whole)],
@@ -872,6 +882,16 @@ impl<'a> Teller<'a> {
             };
             self.add(work);
         }
+    }
+
+    /// The reviewers of `node`, a step of this `kind`, whose review stays when a visit of it starts
+    /// at `seq`. They open no session in it, unless what they read changed since.
+    fn reviewers_done(&self, node: &NodePath, kind: &NodeKind, seq: u64) -> BTreeSet<RunnerName> {
+        let events = self.from.events;
+        let before = events.partition_point(|event| event.seq.get() < seq);
+        let events = events.get(..before).unwrap_or_default();
+        let reviews = reviews_done(events, &self.state, node, distinct(kind));
+        reviews.counted.iter().map(|it| it.role.clone()).collect()
     }
 
     /// The plan a step builds, as its workflow names it. A step that plans for itself builds
@@ -1017,7 +1037,7 @@ impl<'a> Teller<'a> {
         share: Share,
         node: &NodePath,
         visit: u32,
-        by: Agent,
+        by: Option<Worker>,
         seq: u64,
         at: Timestamp,
     ) {
@@ -1038,14 +1058,15 @@ impl<'a> Teller<'a> {
             if !work.sessions.contains(session) {
                 work.sessions.push(session.clone());
             }
-            work.by = Some(by.clone());
+            (work.closed, work.lost) = (None, None);
+            work.by.clone_from(&by);
         }
         if let Share::Task(task) = &share {
             if let Some(work) = self.task_work(node, task) {
                 if !work.sessions.contains(session) {
                     work.sessions.push(session.clone());
                 }
-                work.by = Some(by);
+                work.by = by;
             }
         }
     }
@@ -1268,9 +1289,19 @@ impl<'a> Teller<'a> {
                 continue;
             };
             let spared = matches!(&work.share, Share::Task(task) if spared.contains(task));
+            // The step says what stopped the first of its reviewers that stopped.
+            let own = match (&work.share, &work.lost) {
+                (Share::Reviewer(_), Some(cause)) => Some(Failure::Session {
+                    cause: cause.clone(),
+                }),
+                _ => None,
+            };
             match &work.end {
                 None if spared => work.end = Some((at, End::Cut)),
-                None => work.end = Some((at, End::Failed(failure.clone()))),
+                None => {
+                    let failure = own.unwrap_or_else(|| failure.clone());
+                    work.end = Some((at, End::Failed(failure)));
+                }
                 // The step says why its task did not pass.
                 Some((ended, End::NotPassed)) => {
                     work.end = Some((*ended, End::Failed(failure.clone())));
@@ -1385,7 +1416,7 @@ impl<'a> Teller<'a> {
                     None => About::Failure {
                         cause: of_its_visit.map(|last| last.failure.clone()),
                         attempt: of_its_visit.map_or(1, |last| last.attempt),
-                        out_of_quota: self.out_of_quota(node, seq),
+                        nobody_left: self.nobody_left(node, seq),
                     },
                 }
             }
@@ -1404,18 +1435,33 @@ impl<'a> Teller<'a> {
         });
     }
 
-    /// The account that left `node` without its agent, when that is why the question at `seq` is
-    /// open.
-    fn out_of_quota(&self, node: &NodePath, seq: u64) -> Option<OutOfQuota> {
-        let Failure::Session {
-            cause: SessionFailureCause::QuotaExhausted,
-        } = &self.failed.get(node)?.failure
-        else {
+    /// What left `node` without its agent, when that is why the question at `seq` is open.
+    fn nobody_left(&self, node: &NodePath, seq: u64) -> Option<NobodyLeft> {
+        let Failure::Session { cause } = &self.failed.get(node)?.failure else {
             return None;
         };
         let events = self.from.events;
         let before = events.partition_point(|event| event.seq.get() < seq);
-        out_of_quota(events.get(..before)?, node)
+        nobody_left(events.get(..before)?, node, cause)
+    }
+
+    /// Whether a question that is open tells why the work of `row` failed. A step asks about the
+    /// last failure of its last visit.
+    fn is_asked_about(&self, row: usize, work: &Work) -> bool {
+        let Some((_, End::Failed(failure))) = &work.end else {
+            return false;
+        };
+        let last = self.failed.get(&work.node);
+        let is_last = last.is_some_and(|last| last.failure == *failure)
+            && (self.current.get(&work.node)).is_some_and(|rows| rows.contains(&row));
+        let mut asked = self.asked.iter();
+        is_last
+            && !self.state.status.is_final()
+            && asked.any(|asked| {
+                asked.node == work.node
+                    && matches!(asked.kind, DecisionKind::Failure | DecisionKind::Cap)
+                    && self.state.open_decisions.contains_key(&asked.decision)
+            })
     }
 
     /// Keeps what the agent of a session asked, for the row its visit leaves once it is answered.
@@ -1462,7 +1508,7 @@ impl<'a> Teller<'a> {
             of_this.map(|(_, said)| said)
         });
         let by = advice
-            .and_then(|work| work.by.as_ref().map(|by| by.runner.clone()))
+            .and_then(|work| work.by.as_ref().map(|by| by.role.clone()))
             .or_else(|| adviser.as_ref().map(step_name));
         (
             About::Gate {
@@ -1651,19 +1697,27 @@ impl<'a> Teller<'a> {
                     FactTone::Bad,
                 ),
             },
-            EventBody::RunResumed { runner_override } => {
-                let on = match (runner_override, self.picked.take()) {
-                    (Some(runner), _) => format!(" on {runner}"),
-                    (None, Some(model)) => format!(" with {model}"),
-                    (None, None) => String::new(),
-                };
+            EventBody::RunResumed {
+                runner_override,
+                step,
+                ..
+            } => {
+                let mut how = String::new();
+                if let Some(runner) = runner_override {
+                    how.push_str(&format!(" on {runner}"));
+                }
+                let model = self.picked.take();
+                let starts_on = || self.starts_on(step.as_ref()?);
+                if let Some(model) = model.or_else(starts_on) {
+                    how.push_str(&format!(" with {model}"));
+                }
                 if by_person {
-                    (true, format!("resumed the run{on}"), FactTone::Good)
+                    (true, format!("resumed the run{how}"), FactTone::Good)
                 } else {
-                    (false, format!("The run went on{on}"), FactTone::Good)
+                    (false, format!("The run went on{how}"), FactTone::Good)
                 }
             }
-            EventBody::ModelPicked { pick, asked } => {
+            EventBody::ModelPicked { pick, asked, .. } => {
                 if self.picked.is_none() {
                     let model = words::picked(&pick.model, asked);
                     self.came_of_an_answer(&format!("Goes on with {model}"));
@@ -1682,12 +1736,12 @@ impl<'a> Teller<'a> {
             EventBody::RunnerRebound {
                 runner,
                 config,
-                model,
+                versions,
+                ..
             } => {
                 let cli = KnownCli::lookup(config.provider.as_str());
-                let model = model
-                    .as_ref()
-                    .map_or_else(|| rule_in_words(config, cli), ToString::to_string);
+                let version = versions.get(runner).and_then(|its| its.own.as_ref());
+                let model = version.map_or_else(|| rule_in_words(config, cli), ToString::to_string);
                 let changed = format!("{runner} goes on with {model}");
                 if self.came_of_an_answer(&changed) {
                     return;
@@ -1956,14 +2010,23 @@ impl<'a> Teller<'a> {
             .collect();
         let mut rows = std::mem::take(&mut self.rows);
         rows.extend(self.request());
-        for work in &self.works {
+        for (at, work) in self.works.iter().enumerate() {
             if !work.shows() {
                 continue;
             }
+            let is_asked_about = self.is_asked_about(at, work);
             rows.push(Row::new(
                 (work.place, work.id(), work.at),
                 work.people(),
-                |reads| work.entry(&self.state, &clean_findings, self.from, reads),
+                |reads| {
+                    work.entry(
+                        &self.state,
+                        &clean_findings,
+                        is_asked_about,
+                        self.from,
+                        reads,
+                    )
+                },
             ));
         }
         for plan in &self.plans {
@@ -2044,10 +2107,10 @@ impl<'a> Teller<'a> {
             .filter(|session| !self.state.parked_sessions.contains_key(*session))
             .filter_map(|session| {
                 let work = self.works.get(*self.of_session.get(session)?)?;
-                let runner = work.by.as_ref().map_or("the agent", |by| &by.runner);
+                let role = work.by.as_ref().map_or("the agent", |by| &by.role);
                 let agent = AtWork {
                     addressee: work.addressee(),
-                    runner: runner.to_owned(),
+                    role: role.to_owned(),
                 };
                 Some((session.clone(), agent))
             })

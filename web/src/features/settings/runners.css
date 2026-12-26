@@ -237,6 +237,12 @@
   font-size: 12px;
   color: var(--s-ink-muted);
 }
+/* A model has no name over it, so it reads as one. */
+.fallbacks .fallback-model {
+  font-size: inherit;
+  font-weight: 500;
+  color: var(--s-ink-primary);
+}
 .fallbacks em {
   font-style: normal;
   color: var(--s-tone-warning-fg);
@@ -277,6 +283,51 @@
   width: 14px;
   height: 14px;
   color: var(--s-tone-accent-fg);
+}
+.fallback-another {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  min-height: 36px;
+  padding: 0 9px 0 8px;
+  border-radius: 7px;
+  font-size: 13px;
+  text-align: left;
+  color: var(--s-ink-primary);
+}
+.fallback-another:hover {
+  background: var(--hover);
+}
+.picker .fallback-another > svg {
+  width: 14px;
+  height: 14px;
+  color: var(--s-ink-muted);
+  transition: rotate var(--s-motion-normal) var(--s-ease-standard);
+}
+.fallback-another[aria-expanded="true"] > svg {
+  rotate: 90deg;
+}
+.picker:not(.picker-sheet):has(.fallback-models) {
+  max-height: min(536px, var(--radix-popover-content-available-height));
+}
+.fallback-models > .picker-search {
+  position: sticky;
+  top: -4px;
+  z-index: 2;
+  margin: 0 -6px;
+  background: var(--s-surface-overlay);
+}
+/* The names of the providers stay under the search, and so does what scrolls into view. */
+.fallback-models .model-provider {
+  top: 39px;
+}
+.picker .fallback-models :is(.model-row, .model-fold) {
+  scroll-margin-top: 77px;
+}
+.picker .fallback-models .model-row > svg {
+  width: 14px;
+  height: 14px;
 }
 
 /* Without room for the columns, each runner is its name over its two controls. */
@@ -361,7 +412,14 @@
   .picker-sheet .rule-tabs > button {
     height: 44px;
   }
-  .picker-sheet .fallback-add {
+  .picker-sheet .fallback-add,
+  .picker-sheet .fallback-another {
     min-height: 46px;
+  }
+  .picker-sheet .fallback-models .model-provider {
+    top: 41px;
+  }
+  .picker-sheet:has(.fallback-models) {
+    height: 82dvh;
   }
 }

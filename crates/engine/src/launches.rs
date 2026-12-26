@@ -16,15 +16,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use yunta_domain::config::{Config, HostConfig};
+use yunta_domain::event::Event;
 use yunta_domain::fold::RunState;
-use yunta_domain::id::{NodePath, ProviderId, RunId, RunnerName, WorkflowName};
-use yunta_domain::model::{Candidate, PickedModel, RunModels};
+use yunta_domain::id::{NodePath, ProviderId, RunId, RunnerName};
+use yunta_domain::model::{Candidate, RunModels};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{RunRequest, RunResumeParams};
 
 use crate::engine::{
     apply_run_request_overrides_raw, launches_of_unused_overrides, provider_bindings, Engine,
 };
+use crate::live_models::ToGoOn;
 use crate::model_picks::{launches_judged, of_a_start, Asked, StartModels};
 use crate::reach::ReachedSession;
 
@@ -85,31 +87,27 @@ impl Engine {
         &self,
         params: &RunResumeParams,
     ) -> Result<(Config, Vec<Candidate>), ProtocolError> {
-        let state = self.load_existing_run_state(&params.run_id)?;
-        let picks = self.picks_of_a_resume(params, &state)?;
+        let (events, state) = self.existing_run(&params.run_id)?;
+        let given = self.picks_of_a_resume(params, &events, &state)?;
         let config = self.run_launch_config(&state)?;
-        let launches = self.launches_resumed(params, &state, &picks, &config)?;
+        let launches = self.launches_resumed(&params.run_id, &events, &state, &given, &config)?;
         Ok((config, launches))
     }
 
-    /// What a resume of the run of `state` launches: the runner or the `picks` the person goes on
-    /// with, else what the run still has to open.
+    /// What a resume of the run of `state` launches: the runner or the picks the person has
+    /// `given` it to go on with, else what the run still has to open.
     pub(crate) fn launches_resumed(
         &self,
-        params: &RunResumeParams,
+        run_id: &RunId,
+        events: &[Event],
         state: &RunState,
-        picks: &[PickedModel],
+        given: &ToGoOn,
         config: &Config,
     ) -> Result<Vec<Candidate>, ProtocolError> {
-        if let Some(runner) = &params.runner_override {
-            let events = self.events_for_run(&params.run_id)?;
-            let loads = self.loads_where_it_stopped(&params.run_id, &events, state);
-            return Ok((state.models).candidates_without_picks(&config.run, loads, runner));
+        if given.launches.is_empty() {
+            return self.launches_to_come(run_id, events, state, config);
         }
-        if !picks.is_empty() {
-            return Ok(picks.iter().map(PickedModel::candidate).collect());
-        }
-        self.launches_to_come(&params.run_id, state, config)
+        Ok(given.launches.clone())
     }
 
     /// Every model a session the run of `state` still has to open can launch with, under
@@ -117,15 +115,12 @@ impl Engine {
     pub(crate) fn launches_to_come(
         &self,
         run_id: &RunId,
+        events: &[Event],
         state: &RunState,
         config: &Config,
     ) -> Result<Vec<Candidate>, ProtocolError> {
-        let events = self.events_for_run(run_id)?;
-        let recorded = self.recorded_calls(&events)?;
-        let root = self.recorded_root(run_id, state, &events)?;
-        let name = state.workflow.as_ref().map(WorkflowName::as_str);
-        let reach = self.reach_of_a_run(state, &recorded, !self.is_remote_mode());
-        let sessions = reach.from(root, name, None).sessions(config, &state.models);
+        let reached = self.reached_by_a_run(run_id, events, state, None)?;
+        let sessions = reached.sessions(config, &state.models);
         let to_come = (sessions.into_iter()).filter(|session| !is_done(state, &session.step));
         Ok(to_come.flat_map(|session| session.candidates).collect())
     }
@@ -166,11 +161,39 @@ impl Engine {
             .await;
         Ok(())
     }
+
+    /// [`Self::ask_for_models_of`] for what `params` gives a stopped run to go on with: a model,
+    /// or a runner and the ones that take over from it.
+    pub async fn ask_for_models_of_a_resume(
+        &self,
+        params: &RunResumeParams,
+        is_remote: bool,
+    ) -> Result<(), ProtocolError> {
+        if let Some(pick) = &params.model {
+            let provider = pick.provider.as_ref();
+            return self
+                .ask_for_models_to_go_on(&params.run_id, provider, is_remote)
+                .await;
+        }
+        let Some(runner) = &params.runner_override else {
+            return Ok(());
+        };
+        let run_id = &params.run_id;
+        let (events, state) = self.existing_run(run_id)?;
+        let config = self.run_launch_config(&state)?;
+        let listed = self.providers(&config);
+        let given = self.runner_to_go_on(run_id, &events, &state, runner, &config, &listed)?;
+        let launches = given.launches.into_iter();
+        let providers = launches.map(|each| each.provider).collect();
+        self.ask_for_missing_models(&config, &providers, is_remote)
+            .await;
+        Ok(())
+    }
 }
 
 /// Whether the run of `state` is done with the step at `path`: its last visit finished, and
 /// nothing asks for another of it or of a call it runs in.
-fn is_done(state: &RunState, path: &NodePath) -> bool {
+pub(crate) fn is_done(state: &RunState, path: &NodePath) -> bool {
     let finished = |path: &NodePath| {
         state.nodes.get(path).is_some_and(|node| {
             node.last_finished_visit == Some(node.visits)

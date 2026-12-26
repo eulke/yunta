@@ -4,8 +4,9 @@
 //!
 //! How the steps map:
 //!
-//! - The run opens by its address, before any list was read. The next times it opens from the
-//!   list of runs. Opened where it already is, it is the terminal that gets the focus back.
+//! - The run opens by its address, before any list was read, or from New run where the case starts
+//!   it. The next times it opens from the list of runs. Opened where it already is, it is the
+//!   terminal that gets the focus back.
 //! - A control is reached with `Tab` until the grid paints the cursor on its words, and pressed
 //!   with `Enter`. An act of the header is pressed by the key `?` lists it under.
 //! - A place is opened from its card, or from the confirmation that names it, and closed again
@@ -15,6 +16,8 @@
 //!   the grid says it where it belongs. The question of the box, its text, its buttons and what
 //!   keeps them off are read at the size of the terminal, for they never scroll. The rest is
 //!   read with more rows, for a scroll shows it.
+//! - A relay is read closed in its row, and then opened in a copy of the terminal, where `f` goes
+//!   to who takes over if it offers that.
 //! - The label of whom the box writes to is on the grid when it is an agent, or when there is
 //!   somebody else to choose. An answer and the next run say it with what stands over the text.
 //! - The step an agent works at is open by itself, so its voice is read with nobody asking. Those
@@ -37,7 +40,7 @@ use yunta_domain::id::{SessionId, TaskId, Timestamp};
 use yunta_domain::outline::TaskProof;
 use yunta_protocol::methods::{
     DecisionGetParams, DecisionResolveResult, DecisionSubmission, ResumeSubmission, RunGrantResult,
-    RunIdParams, RunSyncParams, SideChatGetParams,
+    RunIdParams, RunResumeResult, RunStartResult, RunSyncParams, SideChatGetParams,
 };
 use yunta_protocol::side_chat::SideChat;
 use yunta_protocol::thread::{
@@ -46,21 +49,23 @@ use yunta_protocol::thread::{
 };
 use yunta_protocol::views::RunView;
 use yunta_render::plan::format_operation_input_entry;
+use yunta_render::relay::{Along, CHOOSE_WHO_TAKES_OVER};
 use yunta_render::run_window::{
     changes_say, checks_say, decision_says, failure_says, follows_say, message_says, outcome_rows,
     plan_says, Asks, Call, ChatRow, Confirmation, ExchangeView, OutgoingMessage, QuestionControl,
-    Said, Ticket, TonedLine, Writing, WritingBox,
+    Said, TalkLine, Ticket, TonedLine, Writing, WritingBox,
 };
 use yunta_testkit::run_window::{
-    Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, SentWords, ShownAsks,
-    ShownBox, ShownButton, ShownCall, ShownChatBox, ShownChatRow, ShownConfirmation, ShownFocus,
-    ShownGoing, ShownHeader, ShownLimit, ShownMessage, ShownNote, ShownOpens, ShownQuestion,
-    ShownSaid, ShownWaiting, Step,
+    Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, SentWords,
+    ShownAlong, ShownAsks, ShownBox, ShownButton, ShownCall, ShownChatBox, ShownChatRow,
+    ShownConfirmation, ShownFocus, ShownGoing, ShownHeader, ShownLimit, ShownMessage, ShownNote,
+    ShownOpens, ShownQuestion, ShownSaid, ShownWaiting, Step,
 };
 
 use super::*;
-use crate::intent::{Effect, News};
+use crate::intent::{Effect, NewRunId, News};
 use crate::run_calls::RunCall;
+use crate::state::run::laid::RelayAt;
 use crate::state::run::step_words;
 use crate::state::{InitialView, ScreenId};
 use crate::views::tests::painted::PressesPicker;
@@ -100,6 +105,8 @@ fn a_small_plain_terminal_runs_as_much() {
                 "major_findings_are_accepted_by_name",
                 "a_stopped_run_goes_on_with_another_model",
                 "a_run_out_of_quota_is_offered_a_model_that_can_run",
+                "another_model_is_told_where_it_answers",
+                "an_answer_of_another_model_says_who_wrote_it",
             ]
             .contains(&case.name.as_str())
     };
@@ -198,6 +205,8 @@ struct Driver<'a> {
     waits_for_the_chat: Option<SideChatGetParams>,
     opened: Vec<String>,
     start_key: Option<String>,
+    /// The warnings of the start that opens the window, in a case that starts the run.
+    began_with: Option<Vec<String>>,
     /// What went wrong with the keys pressed on the picker since a step looked.
     gave: Outcome,
     /// The last thing the person did leaves them writing.
@@ -271,6 +280,7 @@ impl<'a> Driver<'a> {
             waits_for_the_chat: None,
             opened: Vec::new(),
             start_key: None,
+            began_with: None,
             gave: Ok(()),
             writes: false,
         })
@@ -562,6 +572,7 @@ impl<'a> Driver<'a> {
 
     fn take(&mut self, step: &Step) -> Outcome {
         match step {
+            Step::BeganWith { warnings } => self.began_with = Some(warnings.clone()),
             Step::Open {} => self.open()?,
             Step::Leave {} => self.leave()?,
             Step::GoTo { decision } => {
@@ -769,6 +780,15 @@ impl<'a> Driver<'a> {
     }
 
     fn open(&mut self) -> Outcome {
+        if let Some(warnings) = self.began_with.take() {
+            self.at.app.screen = ScreenId::NewRun;
+            self.tell(News::RunStarted {
+                screen: NewRunId::Project(None),
+                run: self.here.run.clone(),
+                warnings,
+            })?;
+            return same(&self.at.app.screen, &ScreenId::Run);
+        }
         if self.at.app.screen == ScreenId::Runs && !self.at.app.runs.is_empty() {
             return self.press(KeyCode::Enter);
         }
@@ -1151,6 +1171,7 @@ impl<'a> Driver<'a> {
                 to,
                 granted,
                 picked,
+                warnings,
             } => {
                 let call = self.next(|call| matches!(call, Call::Resolve(..)))?;
                 self.moves(to)?;
@@ -1159,16 +1180,27 @@ impl<'a> Driver<'a> {
                     rebound: Vec::new(),
                     granted: granted.clone(),
                     picked: picked.clone(),
+                    warnings: warnings.clone(),
+                };
+                self.tell_answer(call.into(), Ok(value(result)))
+            }
+            Step::Resumed {
+                to,
+                model,
+                warnings,
+            } => {
+                let call = self.next(|call| matches!(call, Call::Resume(_)))?;
+                self.moves(to)?;
+                let result = RunResumeResult {
+                    run: self.here.run.clone(),
+                    model: model.clone(),
+                    warnings: warnings.clone(),
                 };
                 self.tell_answer(call.into(), Ok(value(result)))
             }
             Step::Acted { to } => {
-                let call = self.next(|call| {
-                    matches!(
-                        call,
-                        Call::Stop(_) | Call::Close(_) | Call::Resume(_) | Call::Sync(_)
-                    )
-                })?;
+                let call = self
+                    .next(|call| matches!(call, Call::Stop(_) | Call::Close(_) | Call::Sync(_)))?;
                 self.moves(to)?;
                 let run = value(&self.here.run);
                 self.tell_answer(call.into(), Ok(run))
@@ -1190,12 +1222,15 @@ impl<'a> Driver<'a> {
                 let call = self.next(|call| matches!(call, Call::Delete(_)))?;
                 self.tell_answer(call.into(), Ok(json!({})))
             }
-            Step::Started { run } => {
+            Step::Started { run, warnings } => {
                 let call = self.next(|call| matches!(call, Call::Start(_)))?;
-                let started = RunView {
-                    id: run.clone(),
-                    revision: 1,
-                    ..self.here.run.clone()
+                let started = RunStartResult {
+                    run: RunView {
+                        id: run.clone(),
+                        revision: 1,
+                        ..self.here.run.clone()
+                    },
+                    warnings: warnings.clone(),
                 };
                 self.tell_answer(call.into(), Ok(value(started)))
             }
@@ -1469,10 +1504,27 @@ impl<'a> Driver<'a> {
 
     fn screen_opens(&mut self, opens: &ShownOpens) -> Outcome {
         match opens {
-            ShownOpens::Run(run) => {
+            ShownOpens::Run { id: run, warnings } => {
                 same(&self.at.app.screen, &ScreenId::Run)?;
                 same(&&self.at.screen()?.id, &run)?;
+                // Its box waits for the run to be read, and what it says of its start with it.
+                let mut started = self.here.clone();
+                started.run.id = run.clone();
+                let of = RunIdParams {
+                    run_id: run.clone(),
+                };
+                for (call, answer) in [
+                    (Call::ReadRun(of.clone()), value(&started.run)),
+                    (Call::ReadThread(of), value(&started.thread)),
+                ] {
+                    self.at.app.apply_news(News::RunAnswered {
+                        run_id: run.clone(),
+                        call: call.into(),
+                        answer: Ok(answer),
+                    });
+                }
                 let seen = self.at.look();
+                seen.says_each(&seen.the_box(), warnings.iter().cloned())?;
                 let strip = seen.rows.first().map(String::as_str).unwrap_or_default();
                 seen.says(strip, &format!("yunta / Runs / {}", run.short_id()))?;
                 // Back to the run of the case, which is the one the person came from.
@@ -1954,12 +2006,19 @@ impl<'a> Driver<'a> {
 
     fn session_says(&self, session: &SessionId, said: &[ShownSaid], further_back: bool) -> Outcome {
         let window = &self.at.screen()?.window;
-        let held = window.said(session);
+        let (entry, row) = self.step_with(session)?;
+        let held = window.talk(&row, session);
         same(
             &held.iter().cloned().map(shown_said).collect::<Vec<_>>(),
             &said.to_vec(),
         )?;
         same(&window.goes_further_back(session), &further_back)?;
+        for line in &held {
+            if let TalkLine::Relay(relay, _) = line {
+                let choice = relay.list_of.as_deref();
+                self.relay_opens(RelayAt::of(relay, &entry), &relay.sentence, choice)?;
+            }
+        }
         let (_, whole) = self.at.the_run();
         let thread = whole.thread();
         let mut words: Vec<String> = Vec::new();
@@ -1970,11 +2029,20 @@ impl<'a> Driver<'a> {
         let last = said.len();
         for (at, said) in said.iter().enumerate() {
             match said {
-                ShownSaid::Prose { text } | ShownSaid::Output { text } => words.push(text.clone()),
+                ShownSaid::Relay { models, label, .. } => {
+                    let sign = self.at.theme.relay_glyph();
+                    words.push(format!("{sign} {models} · {label}"));
+                }
+                ShownSaid::Prose { text, by, .. } => {
+                    words.push(text.clone());
+                    words.extend(by.clone());
+                }
+                ShownSaid::Output { text, .. } => words.push(text.clone()),
                 ShownSaid::Tools {
                     summary,
                     folded,
                     calls,
+                    ..
                 } => {
                     words.push(summary.clone());
                     let calls = calls.iter().filter(|_| !folded);
@@ -1986,6 +2054,40 @@ impl<'a> Driver<'a> {
             }
         }
         whole.says_in_order(&thread, words.iter().map(String::as_str))
+    }
+
+    /// The step whose row shows what `session` says, with every session of it.
+    fn step_with(&self, session: &SessionId) -> Result<(String, Vec<SessionId>), String> {
+        let mut rows = self.at.screen()?.entries().iter().filter_map(|entry| {
+            let ThreadEntryBody::Step { sessions, .. } = &entry.body else {
+                return None;
+            };
+            Some((entry.id.clone(), sessions.clone()))
+        });
+        let row = rows.find(|(_, sessions)| sessions.contains(session));
+        row.ok_or_else(|| "no row has it".to_string())
+    }
+
+    /// The line `at` opens on `sentence`, and on who takes over from `runner` where a person can
+    /// choose it.
+    fn relay_opens(&self, at: RelayAt, sentence: &str, runner: Option<&str>) -> Outcome {
+        let mut other = self.at.uncovered().taller();
+        let line = Stop::Relay(at);
+        for _ in 0..MOST_KEYS {
+            if other.screen()?.on.as_ref() == Some(&line) {
+                break;
+            }
+            other.press(KeyCode::Tab);
+        }
+        same(&other.screen()?.on.as_ref(), &Some(&line))?;
+        other.press(KeyCode::Enter);
+        let seen = other.look();
+        seen.says(&seen.thread(), sentence)?;
+        let offers = seen.says(&seen.thread(), CHOOSE_WHO_TAKES_OVER).is_ok();
+        same(&offers, &runner.is_some())?;
+        other.press(KeyCode::Char('f'));
+        let went = other.app.screen == ScreenId::Settings;
+        same(&went, &runner.is_some())
     }
 
     // The side chat.
@@ -2019,6 +2121,7 @@ impl<'a> Driver<'a> {
                     about,
                     reading,
                     answer,
+                    by,
                     draft,
                     used,
                     problem,
@@ -2027,6 +2130,7 @@ impl<'a> Driver<'a> {
                     words.extend(about.as_deref());
                     words.push(question);
                     words.push(answer);
+                    words.extend(by.as_deref());
                     words.extend(
                         [reading, problem, draft]
                             .into_iter()
@@ -2211,17 +2315,37 @@ pub(super) fn entry_lines(entry: &ThreadEntryBody) -> Vec<String> {
             rows.map(|(name, value)| format!("{name} {value}"))
                 .collect()
         }
-        ThreadEntryBody::Step { .. }
-        | ThreadEntryBody::Fact { .. }
-        | ThreadEntryBody::FollowedBy { .. } => Vec::new(),
+        ThreadEntryBody::Step { why, .. } => why.iter().cloned().collect(),
+        ThreadEntryBody::Fact { .. } | ThreadEntryBody::FollowedBy { .. } => Vec::new(),
     }
 }
 
-fn shown_said(said: Said) -> ShownSaid {
+const fn shown_along(along: Along) -> ShownAlong {
+    match along {
+        Along::Through => ShownAlong::Through,
+        Along::Ends => ShownAlong::Ends,
+        Along::GoesOn => ShownAlong::GoesOn,
+    }
+}
+
+fn shown_said(line: TalkLine) -> ShownSaid {
+    let (said, by, along) = match line {
+        TalkLine::Relay(relay, along) => {
+            return ShownSaid::Relay {
+                models: relay.figure.names(),
+                label: relay.figure.label().unwrap_or_default().to_string(),
+                sentence: relay.sentence,
+                choose: relay.list_of,
+                along: shown_along(along),
+            }
+        }
+        TalkLine::Said { said, by, along } => (said, by, along.map(shown_along)),
+    };
     match said {
-        Said::Prose { text, .. } => ShownSaid::Prose { text },
-        Said::Output { text, .. } => ShownSaid::Output { text },
+        Said::Prose { text, .. } => ShownSaid::Prose { text, by, along },
+        Said::Output { text, .. } => ShownSaid::Output { text, along },
         Said::Tools(group) => ShownSaid::Tools {
+            along,
             summary: group.summary().unwrap_or_default(),
             folded: group.rests_folded(),
             calls: (group.calls.into_iter())
@@ -2250,6 +2374,7 @@ fn shown_chat_row(row: ChatRow) -> ShownChatRow {
                 about: it.about,
                 reading: it.reading,
                 answer: it.answer,
+                by: it.by,
                 draft: it.draft,
                 used: it.used.map(str::to_string),
                 problem: it.problem,

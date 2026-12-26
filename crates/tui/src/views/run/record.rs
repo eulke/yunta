@@ -5,12 +5,12 @@ use surco_tokens::Tone;
 use yunta_domain::id::Timestamp;
 use yunta_protocol::views::{DecisionSummaryView, NodeRouteView, RunView};
 use yunta_render::method_views::format_utc_timestamp_ms;
+use yunta_render::relay::{step_agents, StepAgent};
 use yunta_render::run_window::record::{
-    accepted_says, agents_of, at_event, decision_came, details_facts, diagnostic_of,
-    failed_attempt, failed_attempts_title, how_it_failed, receipt_covers, spent_by_session,
-    step_says, steps_in_order, task_says, tasks_title, usage_facts, visits_say, Fact,
-    ReceiptStanding, StepAgent, NO_EVENTS, NO_RECEIPT, OUTPUT_COUNTS_REASONING, RECEIPT_COMES,
-    RECORD, UNCERTAIN, VERIFYING,
+    accepted_says, at_event, decision_came, details_facts, diagnostic_of, failed_attempt,
+    failed_attempts_title, how_it_failed, receipt_covers, spent_by_session, step_says,
+    steps_in_order, task_says, tasks_title, usage_facts, visits_say, Fact, ReceiptStanding,
+    NO_EVENTS, NO_RECEIPT, OUTPUT_COUNTS_REASONING, RECEIPT_COMES, RECORD, UNCERTAIN, VERIFYING,
 };
 use yunta_render::run_window::{reading_says, unread_says, WritingBox};
 
@@ -322,9 +322,9 @@ impl Tells<'_> {
             None => self.lines(vec![name], None),
         }
         self.quiet(&step_says(run, node));
-        for StepAgent { role, model, .. } in agents_of(run, node) {
+        for StepAgent { role, figure } in step_agents(&run.sessions, node) {
             let role = role.map(|role| format!("{role}: "));
-            self.quiet(&format!("{}{model}", role.unwrap_or_default()));
+            self.quiet(&format!("{}{figure}", role.unwrap_or_default()));
         }
         let events = &self.screen.reads.events.held;
         let began: Vec<(u64, u64)> = (events.iter())

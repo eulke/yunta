@@ -28,6 +28,7 @@ mod paint;
 mod pane;
 mod piece;
 mod record;
+mod relays;
 mod roll;
 mod side_chat;
 mod text;
@@ -58,6 +59,7 @@ use crate::connection::DaemonConnection;
 use crate::inbox::ReceiptCheck;
 use crate::run_window::{Evidence, Goal, Pointed, RecordSection, RunScreen};
 use crate::theme::{eased, DesktopTheme};
+use crate::windows::bring_main_window_forward;
 use crate::workspace::{DesktopStore, DiffViewMode, FactorySection, StatusNotice, WindowOrigin};
 use choose::{OpenList, Value};
 use confirming::Signing;
@@ -66,6 +68,7 @@ use paint::TURN;
 use pane::Around;
 use piece::{Does, Piece};
 use record::Narrowed;
+use relays::{Relays, Showed};
 use roll::Roll;
 use text::Selection;
 use thread::talk::{part_of_a_text, Talks};
@@ -239,6 +242,11 @@ pub struct RunWindowView {
     ended: Option<u64>,
     /// The thread was not on show since the person came: it starts where the run needs them.
     starts: bool,
+    /// The link the person left by for Settings. Who comes back from there finds the window as it
+    /// was, and not where the run needs them.
+    left_by: Option<SharedString>,
+    /// A row that opened in place, until it shows whole.
+    grown: Option<SharedString>,
     /// An entry to go to once its rows are written.
     goes_to: Option<SharedString>,
     /// The control the evidence was opened from.
@@ -274,6 +282,7 @@ pub struct RunWindowView {
 
     marked: Option<(SharedString, Instant)>,
     arrived: BTreeMap<SharedString, Instant>,
+    relays: Relays,
     copied: Option<(String, Instant)>,
     /// How far the marks that turn went.
     turn: usize,
@@ -334,6 +343,8 @@ impl RunWindowView {
             followed: None,
             ended: None,
             starts: true,
+            left_by: None,
+            grown: None,
             goes_to: None,
             opener: None,
             tab: None,
@@ -361,6 +372,7 @@ impl RunWindowView {
             selection: None,
             marked: None,
             arrived: BTreeMap::new(),
+            relays: Relays::default(),
             copied: None,
             turn: 0,
             turns: Cell::new(false),
@@ -475,13 +487,35 @@ impl RunWindowView {
                 self.narrow = narrow.clone();
                 cx.notify();
             }
+            Does::ChooseWhoTakesOver { runner, from } => {
+                self.choose_who_takes_over(runner, from, cx)
+            }
         }
+    }
+
+    /// Settings are in the main window, which comes forward when this is another one.
+    fn choose_who_takes_over(&mut self, runner: &str, from: &SharedString, cx: &mut Context<Self>) {
+        if self.origin == WindowOrigin::Main {
+            self.thread.list.pause_following_tail();
+            self.left_by = Some(from.clone());
+        }
+        let (run, runner) = (self.run.clone(), runner.to_owned());
+        self.connection.update(cx, |connection, cx| {
+            connection.open_fallbacks(&run, runner, cx);
+        });
+        bring_main_window_forward(cx);
     }
 
     /// Opens or closes a row. It stays under the hand that pressed it: what it opens goes below,
     /// and a column that followed its end stops.
     fn turn_row(&mut self, row: &SharedString, open: bool, cx: &mut Context<Self>) {
         self.thread.list.pause_following_tail();
+        let mut sides = [Side::Thread, Side::Evidence].into_iter();
+        let grows = sides.any(|side| {
+            let held = self.roll(side).rows().iter().find(|held| held.key == *row);
+            held.is_some_and(|held| matches!(&*held.piece, Piece::Relay { .. }))
+        });
+        self.grown = (open && grows).then(|| row.clone());
         let run = self.run.clone();
         self.connection.update(cx, |connection, cx| {
             connection.turn_run_row(&run, row, open, cx);
@@ -689,6 +723,8 @@ impl RunWindowView {
         let had: BTreeSet<SharedString> = (self.thread.rows().iter())
             .map(|row| row.of.clone())
             .collect();
+        let thread_showed = Showed::of(self.thread.rows());
+        let page_showed = (!another_page).then(|| Showed::of(self.evidence.rows()));
         let rows = thread::rows(screen, written.quoting.as_ref(), &mut self.talks);
         self.thread.lay(rows, cx);
         if !self.starts {
@@ -721,6 +757,13 @@ impl RunWindowView {
             let at = pointed.and_then(|pointed| self.evidence.place_where(|p| p.is_at(pointed)));
             self.evidence.go_to(at.unwrap_or_default());
         }
+        if !self.starts {
+            let mut columns = vec![(thread_showed, self.thread.rows())];
+            columns.extend(page_showed.map(|showed| (showed, self.evidence.rows())));
+            let now = cx.background_executor().now();
+            self.relays.come(&columns, screen, now);
+        }
+        self.relays.know(screen);
 
         let asked = side_chat::questions(self.chat.rows());
         let copied = written.copied.as_deref();
@@ -861,7 +904,8 @@ impl RunWindowView {
         if !self.marked.as_ref().is_some_and(marks) {
             self.marked = None;
         }
-        if self.marked.is_some() || !self.arrived.is_empty() {
+        let relays_come = self.relays.go_on(now) && !cx.reduce_motion();
+        if self.marked.is_some() || !self.arrived.is_empty() || relays_come {
             window.request_animation_frame();
         }
         if self.turns.take() && self.waits.turning.is_none() && !cx.reduce_motion() {
@@ -913,6 +957,25 @@ impl RunWindowView {
             .relative()
             .child(self.roll(side).holds_its_height())
             .child(list(self.roll(side).list.clone(), rows).size_full())
+            .children(self.shows_what_grew(side, cx))
+    }
+
+    /// What a relay says opens in its own row, so one at the edge of the column would open out of
+    /// sight. It goes after the list, which gives the row its height.
+    fn shows_what_grew(&self, side: Side, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let at = self.roll(side).row_of(self.grown.as_ref()?)?;
+        let view = cx.entity().downgrade();
+        let shows = move |_: Bounds<Pixels>, _: &mut Window, cx: &mut App| {
+            cx.defer(move |cx| {
+                // best-effort: a window that closed shows nothing.
+                let _ = view.update(cx, |view, cx| {
+                    view.grown = None;
+                    view.roll(side).reveal(at);
+                    cx.notify();
+                });
+            });
+        };
+        Some(canvas(shows, |_, (), _, _| {}).absolute())
     }
 
     fn thread(&mut self, t: &DesktopTheme, cx: &Context<Self>) -> Div {
@@ -1318,19 +1381,23 @@ impl Render for RunWindowView {
             }
         }
         let comes = std::mem::take(&mut self.comes);
+        let back_to = self.left_by.take().filter(|_| comes);
         self.starts |= comes;
         self.write(cx);
         if self.starts && !self.entries(cx).is_empty() {
             self.starts = false;
-            self.start(cx);
+            if back_to.is_none() {
+                self.start(cx);
+            }
         }
         self.hold_texts(&writing, &t, window, cx);
         if comes {
             // Who wrote the task of a run goes on in its box. Anyone else begins with its keys.
             let became = self.store.read(cx).became_run_at(&self.run);
-            let begins = match became.filter(|at| is_arriving(*at, cx)) {
-                Some(_) => self.text_focus(&Field::Text, cx),
-                None => self.focus.clone(),
+            let begins = match (back_to, became.filter(|at| is_arriving(*at, cx))) {
+                (Some(link), _) => self.handle(&link, cx),
+                (None, Some(_)) => self.text_focus(&Field::Text, cx),
+                (None, None) => self.focus.clone(),
             };
             window.defer(cx, move |window, cx| begins.focus(window, cx));
         } else if self.around.is_focused(window) {
@@ -1385,7 +1452,9 @@ impl Render for RunWindowView {
                 .border_color(line)
                 .child(side)
         };
-        let page = page.child(self.measures_itself(window, cx));
+        let page = page
+            .child(self.measures_itself(window, cx))
+            .children(self.relays.tells());
         let page = match self.shares.chat {
             Lies::Over => return page.child(self.side_chat(header.as_ref(), &t, window, cx)),
             _ => page.child(talk),

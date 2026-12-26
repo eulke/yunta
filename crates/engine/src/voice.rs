@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use yunta_domain::id::Timestamp;
+use yunta_domain::session_model::StandInView;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::RunVoiceParams;
 use yunta_protocol::views::{Page, ToolCallView, VoiceCursor, VoiceMessage};
@@ -51,6 +52,8 @@ struct Body {
     text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tool_call: Option<Box<ToolCallView>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stand_in: Option<Box<StandInView>>,
 }
 
 /// What a session at work says, shared by the turn that hears it and whoever reads it. A write
@@ -273,6 +276,7 @@ fn keep(store: &ControlStore, rows: &[VoiceMessage]) -> Result<(), StoreError> {
                     turn: row.turn,
                     text: row.text.clone(),
                     tool_call: row.tool_call.clone(),
+                    stand_in: row.stand_in.clone(),
                 })?,
             })
         })
@@ -292,6 +296,7 @@ fn row_of(record: VoiceRecord) -> Result<VoiceMessage, StoreError> {
         tool_call: body.tool_call,
         kind: record.kind,
         text: body.text,
+        stand_in: body.stand_in,
     })
 }
 
@@ -409,6 +414,7 @@ mod tests {
             tool_call: None,
             kind: "voice".to_string(),
             text: text.to_string(),
+            stand_in: None,
         }
     }
 

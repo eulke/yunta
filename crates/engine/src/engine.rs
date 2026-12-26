@@ -38,7 +38,7 @@ use yunta_domain::learning::{
     DEFAULT_LEARNING_REJECT_COOLDOWN_MS,
 };
 use yunta_domain::metrics::MetricsSummaryView;
-use yunta_domain::model::{name_of, Candidate, ExactModel, ModelRule, PickedModel, RunModels};
+use yunta_domain::model::{name_of, Candidate, ExactModel, Fallback, ModelRule, RunModels};
 use yunta_domain::naming::{resolve_workspace_names, ResolvedWorkspaceNames};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::rag::RagReplayKey;
@@ -55,8 +55,8 @@ use yunta_protocol::methods::{
     KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult, LearningSignalsParams,
     LearningSignalsResult, LearningTriggerParams, LearningTriggerResult, MetricsExportResult,
     MetricsFlakyResult, PartNote, PreflightMode, RunDeleteParams, RunDeleteResult, RunGrantParams,
-    RunGrantResult, RunPruneParams, RunPruneResult, RunRequest, RunResumeParams, RunStartParams,
-    RunVoiceParams, SessionMessageParams, WorkspacePreviewParams,
+    RunGrantResult, RunPruneParams, RunPruneResult, RunRequest, RunResumeParams, RunResumeResult,
+    RunStartParams, RunVoiceParams, SessionMessageParams, WorkspacePreviewParams,
 };
 use yunta_protocol::thread::RunPlan;
 use yunta_protocol::views::{
@@ -89,11 +89,13 @@ use crate::exec_loop::{
 use crate::follow::{self, FollowedRun, NoStartPoint};
 use crate::knowledge::KnowledgeRegistry;
 use crate::launch_check::LoopbackGateway;
+use crate::live_models::ToGoOn;
 use crate::merge_queue::QueueJudgment;
 use crate::model_picks::{
     launches_judged, runner_warnings, what_stops, Asked, Problem, Providers, StartModels,
+    MODELS_NOT_LISTED,
 };
-use crate::model_views::rule_in_words;
+use crate::model_views::{rule_in_words, SessionModels};
 use crate::notes::AnswerDraft;
 use crate::packs::PackManager;
 use crate::projection::{
@@ -102,7 +104,7 @@ use crate::projection::{
 };
 use crate::pull_request::EndedPullRequests;
 use crate::rag::{RagBroker, RagQueryContext, RagQueryResult};
-use crate::reach::{Reach, ReachedSession, ReachedWorkflows, RecordedCalls};
+use crate::reach::{distinct, seats, Reach, ReachedSession, ReachedWorkflows, RecordedCalls};
 use crate::recent::Recent;
 use crate::thread::words::option_name;
 use crate::workflows::{sha256_hex, WorkflowStore};
@@ -116,6 +118,8 @@ pub struct AppliedAnswer {
     pub granted: Option<String>,
     /// The model `retry` goes on with, when the person picked one.
     pub picked: Option<ExactModel>,
+    /// What the person was told of the model, or of what `rebind` applied.
+    pub warnings: Vec<String>,
 }
 
 /// A complete check set and the validated configuration used to resolve it.
@@ -251,8 +255,9 @@ struct StartConfig {
 pub(crate) struct LiveDrift {
     /// The runner definitions `rebind` applies, each with the name the run knows it by.
     pub(crate) change: BTreeMap<RunnerName, RunnerConfig>,
-    /// Why `rebind` applies nothing now: no change, or a change the checks refuse.
-    pub(crate) refusal: Option<ProtocolError>,
+    /// The events `rebind` writes, one for each of those runners, or why it applies nothing now:
+    /// no change, or a change the checks refuse.
+    pub(crate) rebound: Result<Vec<EventBody>, ProtocolError>,
     /// The configuration gives the node the runners it has.
     pub(crate) unchanged: bool,
     /// Keys of the frozen configuration, and `workflow`, that a start now freezes differently.
@@ -5219,6 +5224,7 @@ impl Engine {
             ask_always: false,
             runners: &no_overrides,
             picked_steps: Vec::new(),
+            taken_seats: None,
             recorded: None,
         };
         let reachable = reach.from(wf.clone(), Some(wf_name_raw), None);
@@ -6071,22 +6077,22 @@ impl Engine {
         );
     }
 
-    /// What people call `model`, which a session of `runner` opened with: the name the run fixed,
-    /// its provider's list, or its ID. `None` when the CLI does not say which model it runs.
-    pub(crate) fn name_of_opened_model(
+    /// What people call the model `runner` asks for: the name the run fixed, its provider's list,
+    /// or its ID. `None` when it leaves the model to its CLI.
+    pub(crate) fn name_of_asked_model(
         &self,
         config: &Config,
         runner: &ResolvedRunner,
-        model: &str,
     ) -> Option<String> {
-        if runner.model.as_deref() == Some(model) && runner.model_name.is_some() {
-            return runner.model_name.clone();
-        }
-        let offered = self.offered_models(config);
-        let offered = offered.of(&config.host, &runner.provider_id);
-        let listed = offered.model(model).map(|listed| listed.name.clone());
-        let unlisted = || name_of(runner.declaration.builtin, model);
-        (model != "auto").then(|| listed.unwrap_or_else(unlisted))
+        let model = runner.model.as_deref()?;
+        let cli = runner.declaration.builtin;
+        let listed = || {
+            let offered = self.offered_models(config);
+            let offered = offered.of(&config.host, &runner.provider_id);
+            offered.known_as(model).map(|listed| listed.name.clone())
+        };
+        let name = runner.model_name.clone().or_else(listed);
+        Some(name.unwrap_or_else(|| name_of(cli, model)))
     }
 
     /// Use the caller's scoped configuration so remote status omits personal runners.
@@ -6659,16 +6665,15 @@ impl Engine {
                     }
                 };
                 candidates = Some(judged(&sessions));
+                let launched = || sessions.iter().flat_map(|session| &session.candidates);
                 if picked_wrong.is_empty() {
-                    let stopped = what_stops(launchable, &run_cfg, &models, &providers, policy);
+                    let (places, _) = launchable.places(&run_cfg.run);
+                    let stopped =
+                        what_stops(launched(), &places, &run_cfg, &models, &providers, policy);
                     issues.extend(stopped.iter().map(Problem::issue));
                 }
                 issues.extend(picked_wrong.iter().map(Problem::issue));
-                warnings.extend(runner_warnings(
-                    sessions.iter().flat_map(|session| &session.candidates),
-                    &cfg,
-                    &providers,
-                ));
+                warnings.extend(runner_warnings(launched(), &cfg, &providers));
                 let check = crate::launch_check::LaunchCheck::new(self, &cfg, is_remote);
                 let request = crate::execution::Request {
                     config: &cfg,
@@ -7272,6 +7277,7 @@ impl Engine {
             picked_steps: (req.models.iter())
                 .filter_map(|pick| pick.step.as_ref())
                 .collect(),
+            taken_seats: None,
             recorded: None,
         }
     }
@@ -7619,7 +7625,7 @@ impl Engine {
                 }
                 let parallel_runs = cfg.run.limits.parallel_runs;
                 self.store
-                    .append_admitted_batch(&run_id, 0, created.at, batch, parallel_runs)
+                    .append_admitted_batch(&run_id, 0, created.at, batch, parallel_runs, None)
                     .map(|_| ())
                     .map_err(store_err)
             }
@@ -9450,28 +9456,10 @@ impl Engine {
                 &params.option,
                 pick,
             )?
-            .into_iter()
-            .map(|given| EventBody::ModelPicked {
-                pick: given,
-                asked: pick.clone(),
-            })
-            .collect()
+            .recorded(pick)
         } else if open_dec.kind == DecisionKind::Failure && params.option.as_str() == "rebind" {
-            let drift = self.live_drift(&params.run_id, &state, &events, &open_dec.node, remote);
-            if let Some(refusal) = drift.refusal {
-                return Err(refusal);
-            }
-            let launch_config = self.run_launch_config(&state)?;
-            let providers = self.providers(&launch_config);
-            drift
-                .change
-                .into_iter()
-                .map(|(runner, config)| EventBody::RunnerRebound {
-                    model: providers.exact(&config),
-                    runner,
-                    config,
-                })
-                .collect()
+            self.live_drift(&params.run_id, &state, &events, &open_dec.node, remote)
+                .rebound?
         } else {
             Vec::new()
         };
@@ -9892,6 +9880,7 @@ impl Engine {
             rebound,
             granted,
             picked: applied.picked.into_iter().next().map(|pick| pick.model),
+            warnings: applied.warnings,
         })
     }
 
@@ -10286,7 +10275,10 @@ impl Engine {
     }
 
     /// The events of a run that exists, and the state they fold to.
-    fn existing_run(&self, run_id: &RunId) -> Result<(Vec<Event>, RunState), ProtocolError> {
+    pub(crate) fn existing_run(
+        &self,
+        run_id: &RunId,
+    ) -> Result<(Vec<Event>, RunState), ProtocolError> {
         let events = self.events_for_run(run_id)?;
         if events.is_empty() {
             return Err(ProtocolError::not_found("run", run_id.as_str()));
@@ -10295,27 +10287,34 @@ impl Engine {
         Ok((events, state))
     }
 
-    /// Records what `decide` makes of the run as it stands, within `parallel_runs` when that sets
-    /// the run going. When something else is recorded first, `decide` looks at the run again, so
-    /// what it checked is true of the run it is written on.
-    fn record_checked(
+    /// Records what `decide` makes of the run as it stands, under `admission` when that sets the
+    /// run going, and gives back what else `decide` answers. When something else is recorded
+    /// first, `decide` looks at the run again, so what it checked is true of the run it is written
+    /// on.
+    fn record_checked<T>(
         &self,
         run_id: &RunId,
-        parallel_runs: Option<u32>,
-        decide: impl Fn(&[Event], &RunState) -> Result<Vec<(Actor, EventBody)>, ProtocolError>,
-    ) -> Result<(), ProtocolError> {
+        admission: Option<&RunAdmission>,
+        decide: impl Fn(&[Event], &RunState) -> Result<(Vec<(Actor, EventBody)>, T), ProtocolError>,
+    ) -> Result<T, ProtocolError> {
         loop {
             let (events, state) = self.existing_run(run_id)?;
-            let batch = decide(&events, &state)?;
+            let (batch, decided) = decide(&events, &state)?;
             let (seq, now) = (state.last_seq, (self.clock)());
-            let recorded = match parallel_runs {
-                Some(limit) => (self.store).append_admitted_batch(run_id, seq, now, batch, limit),
+            let recorded = match admission {
+                Some(RunAdmission {
+                    parallel_runs,
+                    relay_key,
+                }) => {
+                    let (limit, key) = (*parallel_runs, relay_key.clone());
+                    (self.store).append_admitted_batch(run_id, seq, now, batch, limit, key)
+                }
                 None => self.store.append_checked_batch(run_id, seq, now, batch),
             };
             match recorded {
                 Ok(Some(_)) => {
                     self.emit_run_event(run_id);
-                    return Ok(());
+                    return Ok(decided);
                 }
                 Ok(None) => return Err(ProtocolError::not_found("run", run_id.as_str())),
                 Err(StoreError::SequenceMismatch { .. }) => {}
@@ -10378,7 +10377,8 @@ impl Engine {
             return Ok(());
         };
         let config = self.run_launch_config(state)?;
-        let launches = self.launches_to_come(run_id, state, &config)?;
+        let events = self.events_for_run(run_id)?;
+        let launches = self.launches_to_come(run_id, &events, state, &config)?;
         validate_launches_against_policy(&launches, &config, &org, self.is_remote_mode())
     }
 
@@ -10727,6 +10727,7 @@ impl Engine {
             picked_steps: (state.models.picks.iter())
                 .filter_map(|pick| pick.step.as_ref())
                 .collect(),
+            taken_seats: Some(&state.taken_seats),
             recorded: Some(recorded),
         }
     }
@@ -10864,7 +10865,7 @@ impl Engine {
             Err(refusal) => {
                 return LiveDrift {
                     change: BTreeMap::new(),
-                    refusal: Some(refusal),
+                    rebound: Err(refusal),
                     unchanged: false,
                     frozen: Vec::new(),
                     defined_in: None,
@@ -10872,12 +10873,11 @@ impl Engine {
             }
         };
         let roots = self
-            .workflow_for_node_path(run_id, events, node)
+            .workflow_of_step(run_id, events, state, node)
             .and_then(|workflow| {
-                workflow
-                    .nodes
-                    .get(&node.leaf())
-                    .map(|n| n.seats(&workflow.defaults))
+                let step = workflow.nodes.get(&node.leaf())?;
+                let taken = &state.taken_seats;
+                Some(seats(node, step, &workflow.defaults, &state.config, taken))
             })
             .unwrap_or_default();
         let roots: Vec<_> = roots.into_iter().map(|seat| seat.runner).collect();
@@ -10888,10 +10888,10 @@ impl Engine {
         }
         let found = yunta_domain::drift::runner_change(&state.config, &now.config.run, &roots);
         let unchanged = found == Err(yunta_domain::drift::NoRunnerChange::Unchanged);
-        let (change, refusal) = match found {
+        let (change, rebound) = match found {
             Ok(change) => {
-                let refusal = self.check_runner_change(state, &now.config, &change).err();
-                (change, refusal)
+                let rebound = self.rebound_by(run_id, events, state, &now.config, &change);
+                (change, rebound)
             }
             Err(none) => {
                 let rule = match none {
@@ -10902,7 +10902,7 @@ impl Engine {
                 };
                 (
                     BTreeMap::new(),
-                    Some(ProtocolError::refused(rule, none.to_string())),
+                    Err(ProtocolError::refused(rule, none.to_string())),
                 )
             }
         };
@@ -10912,7 +10912,7 @@ impl Engine {
             .and_then(|runner| self.layer_defining_runner(runner, &now.report, allow_person));
         LiveDrift {
             change,
-            refusal,
+            rebound,
             unchanged,
             frozen,
             defined_in,
@@ -10933,62 +10933,94 @@ impl Engine {
         now.as_ref() != state.workflow_digest.as_ref()
     }
 
-    /// The checks a runner a start or a resume names must pass, applied to the run's launch
-    /// configuration with `change` in place: the providers resolve under the run's host
-    /// configuration, the gateways hold, and the organization policy allows each definition.
-    /// The gateway check resolves every provider the changed runners and their fallbacks name
-    /// and refuses any that does not resolve; the check before it only words the one case a
-    /// person meets after editing the project file: a provider the file declares now that the
-    /// run's start did not know.
-    fn check_runner_change(
+    /// The events that give the run of `state` the definitions of `change`, once what it still
+    /// launches on them, and on whoever is in their lists, passes the checks a start makes
+    /// ([`Self::check_to_go_on`]). The gateway check refuses any provider that does not resolve;
+    /// the check before it only words the one case a person meets after editing the project file:
+    /// a provider the file declares now that the run's start did not know.
+    fn rebound_by(
         &self,
+        run_id: &RunId,
+        events: &[Event],
         state: &RunState,
         now: &Config,
         change: &BTreeMap<RunnerName, RunnerConfig>,
-    ) -> Result<(), ProtocolError> {
-        let mut run = state.config.clone();
-        run.runners.extend(
-            change
-                .iter()
-                .map(|(name, config)| (name.clone(), config.clone())),
-        );
-        let candidate = Config {
-            run,
-            host: self.run_host_config(state)?,
+    ) -> Result<Vec<EventBody>, ProtocolError> {
+        let mut rebound = state.clone();
+        rebound.config.runners.extend(change.clone());
+        let candidate = self.run_launch_config(&rebound)?;
+        let providers = self.providers(&candidate);
+        // One runner at a time, as the log is read again: the event of a later one forgets what
+        // an earlier one fixed of it.
+        let mut fixed = Vec::new();
+        for runner in change.keys() {
+            rebound.models.redefine(runner);
+            let line = providers.versions_of_a_line(&candidate.run, runner);
+            fixed.push(rebound.models.fix(line));
+        }
+        let changed = candidate.run.runners_from(change.keys());
+        // A name of nobody in a list is in no definition, and stops the run where it is reached.
+        let is_brought = |name: &RunnerName| {
+            changed.iter().any(|(runner, definition)| {
+                *runner == name || definition.fallback_runners().any(|next| next == name)
+            })
         };
-        for config in change.values() {
+        let reached = self.reached_by_a_run(run_id, events, &rebound, None)?;
+        let launches = reached.sessions(&candidate, &rebound.models).into_iter();
+        let launches: Vec<Candidate> = launches
+            .filter(|session| !crate::launches::is_done(&rebound, &session.step))
+            .flat_map(|session| session.candidates)
+            .filter(|launch| is_brought(&launch.runner))
+            .collect();
+        let mut places = self.places_of_a_run(&reached, events, &rebound);
+        places.retain(|place| {
+            let mut seats = place.seats.iter();
+            !crate::launches::is_done(&rebound, &place.path)
+                && seats.any(|seat| is_brought(&seat.runner))
+        });
+        for Candidate { provider, .. } in &launches {
             let unknown_to_run = matches!(
-                candidate.host.resolve_provider_config(&config.provider),
+                candidate.host.resolve_provider_config(provider),
                 Err(yunta_domain::config::ProviderLookupError::UnknownProvider(
                     _
                 ))
             );
-            if unknown_to_run && now.host.resolve_provider_config(&config.provider).is_ok() {
+            if unknown_to_run && now.host.resolve_provider_config(provider).is_ok() {
                 return Err(ProtocolError::refused(
                     "rebind_provider_not_frozen",
                     format!(
-                        "provider `{}` is declared only in the project's `.yunta/config.yaml` as it is now, not in the file this run started with or in a trusted layer; a live run launches only the providers its start knew, so start a new run to use it",
-                        config.provider
+                        "provider `{provider}` is declared only in the project's `.yunta/config.yaml` as it is now, not in the file this run started with or in a trusted layer; a live run launches only the providers its start knew, so start a new run to use it"
                     ),
                 ));
             }
         }
-        let providers = self.providers(&candidate);
-        let mut models = state.models.clone();
         for (runner, config) in change {
-            models.rebind(runner, providers.exact(config));
+            if let Some((message, fix)) = (config.level_mistakes(&candidate.host.providers)).next()
+            {
+                return Err(ProtocolError::refused(
+                    "rebind_invalid_effort",
+                    format!("runner `{runner}`: {message}; {fix}"),
+                ));
+            }
         }
-        let (run, loads) = (&candidate.run, candidate.run.default_loads);
-        let launches: Vec<Candidate> = (change.keys())
-            .flat_map(|runner| models.candidates_without_picks(run, loads, runner))
-            .collect();
-        yunta_domain::config::validate_effective_config_gateways(&candidate, Some(&launches))
-            .map_err(gateway_issue_to_protocol_error)?;
-        if let Some(policy) = self.active_policy() {
-            let remote = self.is_remote_mode();
-            validate_launches_against_policy(&launches, &candidate, &policy, remote)?;
-        }
-        Ok(())
+        self.check_to_go_on(&candidate, &providers, &rebound.models, &launches, &places)?;
+        let event = |((runner, config), versions): ((&RunnerName, &RunnerConfig), _)| {
+            let had = state.config.runners_from([runner]);
+            let has = candidate.run.runners_from([runner]);
+            let is_in = |runners: &[(&RunnerName, _)], launch: &Candidate| {
+                runners.iter().any(|(name, _)| **name == launch.runner)
+            };
+            let told_of = |launch: &&Candidate| {
+                launch.runner == *runner || (is_in(&has, launch) && !is_in(&had, launch))
+            };
+            EventBody::RunnerRebound {
+                warnings: runner_warnings(launches.iter().filter(told_of), &candidate, &providers),
+                runner: runner.clone(),
+                config: config.clone(),
+                versions,
+            }
+        };
+        Ok(change.iter().zip(fixed).map(event).collect())
     }
 
     /// The layer whose file defines `runner` now, when the project file or the person's file
@@ -11023,37 +11055,30 @@ impl Engine {
         .then_some(ConfigScope::Person)
     }
 
-    /// Validates policy, pack signatures, runner override, picked model and token cap ceilings
-    /// before consuming a delegated bridge replay key for `run.resume`.
-    pub fn validate_resume_run(&self, params: &RunResumeParams) -> Result<(), ProtocolError> {
-        let (events, state) = self.existing_run(&params.run_id)?;
-        self.checked_resume(params, &events, &state).map(|_| ())
-    }
-
-    /// What `params` resumes the run of `events` and `state` with, its picked models among them,
-    /// once nothing refuses it.
+    /// What `params` gives the run of `events` and `state` to go on with, once policy, pack
+    /// signatures, the runner override, the picked model and the token cap ceilings allow it.
     fn checked_resume(
         &self,
         params: &RunResumeParams,
         events: &[Event],
         state: &RunState,
-    ) -> Result<Vec<PickedModel>, ProtocolError> {
-        let picks = self.picks_of_a_resume(params, state)?;
+    ) -> Result<ToGoOn, ProtocolError> {
+        let run_id = &params.run_id;
+        let given = self.picks_of_a_resume(params, events, state)?;
         let launch_config = self.run_launch_config(state)?;
-        let resumed = || self.launches_resumed(params, state, &picks, &launch_config);
-        let names_a_runner = params.runner_override.is_some();
-        let of_a_runner = names_a_runner.then(&resumed).transpose()?;
-        validate_resume_gateways(&launch_config, of_a_runner.as_deref())?;
+        if params.runner_override.is_none() {
+            refuse_a_project_around_a_gateway(&launch_config)?;
+        }
         if let Some(org) = self.active_policy() {
-            self.validate_run_continuation_policy_with_org(&params.run_id, state, &org)?;
-            let launches = of_a_runner.map_or_else(&resumed, Ok)?;
+            self.validate_run_continuation_policy_with_org(run_id, state, &org)?;
+            let launches = self.launches_resumed(run_id, events, state, &given, &launch_config)?;
             let remote = self.is_remote_mode();
             validate_launches_against_policy(&launches, &launch_config, &org, remote)?;
         }
         if let Some(amount) = params.grant_tokens {
-            self.check_grant(&params.run_id, state, events, CapKind::Tokens, amount, None)?;
+            self.check_grant(run_id, state, events, CapKind::Tokens, amount, None)?;
         }
-        Ok(picks)
+        Ok(given)
     }
 
     /// Validates the grant's amount, its scope, the run and node it names, and the organization
@@ -11423,50 +11448,56 @@ impl Engine {
         params: &RunResumeParams,
         actor: Actor,
     ) -> Result<RunView, ProtocolError> {
-        self.commit_resume(params, actor.clone())?;
+        self.commit_resume(params, actor.clone(), None)?;
         self.drive_run(&params.run_id, actor).await?;
         self.get_run(&params.run_id)
     }
 
-    /// Records that a stopped run goes on, optionally granting tokens, overriding the runner or
-    /// picking the model its next sessions run on. The caller drives it.
+    /// Records that a stopped run goes on, with the tokens, the runner or the model a person
+    /// gives it for its next sessions. The caller drives it. Not `decision.resolve`'s commit: a
+    /// resume sent again resumes again.
+    ///
+    /// `relay_key` is the delivery of a bridge that brought it, spent with the events it records:
+    /// a resume that is refused, by the limit of active runs too, spends nothing.
     pub fn commit_resume(
         &self,
         params: &RunResumeParams,
         actor: Actor,
-    ) -> Result<(), ProtocolError> {
-        let parallel_runs = self.load_config().run.limits.parallel_runs;
-        self.record_checked(&params.run_id, Some(parallel_runs), |events, state| {
-            let picks = self.checked_resume(params, events, state)?;
+        relay_key: Option<String>,
+    ) -> Result<RunResumeResult, ProtocolError> {
+        let admission = RunAdmission {
+            parallel_runs: self.load_config().run.limits.parallel_runs,
+            relay_key,
+        };
+        let recorded = self.record_checked(&params.run_id, Some(&admission), |events, state| {
+            let given = self.checked_resume(params, events, state)?;
+            let said = (given.model.clone(), given.warnings.clone());
+            let resumed = EventBody::RunResumed {
+                runner_override: params.runner_override.clone(),
+                step: given.place.as_ref().map(|place| place.path.clone()),
+                versions: given.versions.clone(),
+            };
             let mut batch = Vec::new();
             if let Some(amount) = params.grant_tokens {
-                batch.push((
-                    actor.clone(),
-                    EventBody::GrantRecorded {
-                        cap: CapKind::Tokens,
-                        amount,
-                        node: None,
-                    },
-                ));
+                batch.push(EventBody::GrantRecorded {
+                    cap: CapKind::Tokens,
+                    amount,
+                    node: None,
+                });
             }
             if let Some(asked) = &params.model {
-                let picked = |pick| EventBody::ModelPicked {
-                    pick,
-                    asked: asked.clone(),
-                };
-                batch.extend(picks.into_iter().map(|pick| (actor.clone(), picked(pick))));
+                batch.extend(given.recorded(asked));
             }
-            batch.push((
-                actor.clone(),
-                EventBody::RunResumed {
-                    runner_override: params.runner_override.clone(),
-                },
-            ));
-            Ok(batch)
-        })?;
-        // best-effort: rehydrate recorded RAG snippets for deterministic resume replay.
-        let _ = self.rehydrate_rag_replay(&params.run_id);
-        Ok(())
+            batch.push(resumed);
+            let batch = batch.into_iter().map(|body| (actor.clone(), body));
+            Ok((batch.collect(), said))
+        });
+        let (model, warnings) = recorded?;
+        Ok(RunResumeResult {
+            run: self.get_run(&params.run_id)?,
+            model,
+            warnings,
+        })
     }
 
     /// Grants more of a cap to a live or stopped run, for one node or for the whole run.
@@ -11479,14 +11510,12 @@ impl Engine {
         let node = params.node.as_ref();
         self.record_checked(&params.run_id, None, |events, state| {
             self.check_grant(&params.run_id, state, events, params.cap, amount, node)?;
-            Ok(vec![(
-                actor.clone(),
-                EventBody::GrantRecorded {
-                    cap: params.cap,
-                    amount,
-                    node: params.node.clone(),
-                },
-            )])
+            let granted = EventBody::GrantRecorded {
+                cap: params.cap,
+                amount,
+                node: params.node.clone(),
+            };
+            Ok((vec![(actor.clone(), granted)], ()))
         })?;
         Ok(RunGrantResult {
             run: self.get_run(&params.run_id)?,
@@ -12336,7 +12365,16 @@ impl Engine {
             let state = events.iter().fold(RunState::default(), fold);
             view.stopped_on = self.session_run_stopped_on(run_id, &events, &state);
         }
+        let mut must_differ = BTreeMap::new();
         for session in &mut view.sessions {
+            let accounting = session.accounting.as_ref();
+            if accounting.is_some_and(|it| it.review_role.is_some()) {
+                let of_step = must_differ.entry(session.node.clone());
+                session.distinct = *of_step.or_insert_with(|| {
+                    let workflow = self.workflow_for_node_path(run_id, &events, &session.node)?;
+                    distinct(&workflow.nodes.get(&session.node.leaf())?.kind)
+                });
+            }
             if let Some(a) = &mut session.accounting {
                 if let Some(reported) = live.get(&session.id) {
                     let held = a.reserved_weighted.saturating_add(a.in_flight_weighted);
@@ -12696,6 +12734,8 @@ impl Engine {
                         actor.clone(),
                         EventBody::RunResumed {
                             runner_override: None,
+                            step: None,
+                            versions: BTreeMap::new(),
                         },
                     )]
                 } else {
@@ -16495,37 +16535,34 @@ impl Engine {
                 .iter()
                 .any(|ev| matches!(ev.body, EventBody::TurnFinished { .. }));
             if has_turn_finished {
-                let mut session_models: BTreeMap<SessionId, String> = BTreeMap::new();
+                let mut models = SessionModels::default();
                 let mut fallback_project = "default".to_string();
-                if let Ok(all_events) = self.events_for_run(&params.run_id) {
-                    for ev in all_events {
-                        match ev.body {
-                            EventBody::RunCreated { spend_project, .. } => {
-                                if let Some(proj) = spend_project
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    fallback_project = proj.to_string();
-                                }
+                let recorded = self.events_for_run(&params.run_id).unwrap_or_default();
+                // A batch can hold turns of two models, so each one goes to the model that ran
+                // when it ended.
+                for ev in &recorded {
+                    models.read(&ev.body);
+                    match &ev.body {
+                        EventBody::RunCreated { spend_project, .. } => {
+                            if let Some(proj) = spend_project
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                fallback_project = proj.to_string();
                             }
-                            EventBody::SessionOpened { session, model, .. }
-                            | EventBody::SessionModelResolved { session, model, .. } => {
-                                session_models.insert(session, model);
-                            }
-                            _ => {}
                         }
-                    }
-                }
-                for ev in &committed {
-                    if let EventBody::TurnFinished { session, usage, .. } = &ev.body {
-                        let model = session_models.get(session).map(String::as_str);
-                        self.record_turn_spend(
-                            &params.run_id,
-                            &fallback_project,
-                            usage.weighted_tokens,
-                            model,
-                        );
+                        EventBody::TurnFinished { session, usage, .. }
+                            if committed.iter().any(|new| new.seq == ev.seq) =>
+                        {
+                            self.record_turn_spend(
+                                &params.run_id,
+                                &fallback_project,
+                                usage.weighted_tokens,
+                                models.of(session).map(|model| model.now().id.as_str()),
+                            );
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -18206,7 +18243,8 @@ impl Engine {
     }
 
     /// Returns the immutable workflow definition owning `node_path` (either the root workflow
-    /// or the enclosing `CallEntered` sub-workflow recorded in `events`).
+    /// or the enclosing `CallEntered` sub-workflow recorded in `events`). A called one is as it
+    /// was written: who runs a step of it is in [`Self::workflow_of_step`].
     pub(crate) fn workflow_for_node_path(
         &self,
         run_id: &RunId,
@@ -19342,6 +19380,15 @@ pub struct QueueTickNews {
     pub repair: Option<RunId>,
 }
 
+/// What setting a run going takes besides its checks: one of the `parallel_runs` places, and the
+/// delivery of the bridge that asked for it. The transaction that records the run going on takes
+/// both, or neither when it records nothing.
+#[derive(Debug)]
+struct RunAdmission {
+    parallel_runs: u32,
+    relay_key: Option<String>,
+}
+
 /// What admitting a start did: the run exists either way, and the variant says who drives it.
 /// Not the run's outcome: an admitted run has run no node yet.
 #[derive(Debug)]
@@ -19820,10 +19867,8 @@ pub(crate) fn launches_of_unused_overrides(
         firsts.any(|first| first.runner == *runner)
     };
     let unused = overrides.values().filter(|runner| !takes(runner));
-    let (run, loads) = (&cfg.run, cfg.run.default_loads);
-    unused
-        .flat_map(|runner| models.candidates_without_picks(run, loads, runner))
-        .collect()
+    let line = |runner| models.line_of_a_runner(cfg, cfg.run.default_loads, runner);
+    unused.flat_map(line).collect()
 }
 
 /// Whether `policy` lets a session launch with each of `launches` under `cfg`.
@@ -19881,18 +19926,20 @@ fn enforce_provider_gateway_policy(
 /// Puts what the configuration says now into the view of a failure decision that lists
 /// `rebind`: whether `rebind` is offered and why not, the words of `retry` when it is, and the
 /// drift a screen paints. While the configuration gives the node the runners it has, `rebind`
-/// is left out: nobody has anything to apply yet.
+/// is left out: nobody has anything to apply yet. A version nobody listed withholds nothing: the
+/// answer asks the CLIs for their lists before it is judged, and a view asks nobody.
 fn show_live_drift(view: &mut DecisionView, host: &HostConfig, state: &RunState, drift: LiveDrift) {
     if drift.unchanged {
         view.menu.retain(|entry| entry.option.as_str() != "rebind");
     }
-    let offered = drift.refusal.is_none();
+    let refusal = drift.rebound.as_ref().err();
+    let withheld = refusal.filter(|refusal| refusal.rule.as_deref() != Some(MODELS_NOT_LISTED));
+    let offered = withheld.is_none();
     for entry in &mut view.menu {
         match entry.option.as_str() {
             "rebind" => {
                 entry.offered = offered;
-                entry.not_offered_reason =
-                    drift.refusal.as_ref().map(|refusal| refusal.fix.clone());
+                entry.not_offered_reason = withheld.map(|refusal| refusal.fix.clone());
             }
             "retry" if offered => {
                 entry.label = option_name(view.kind, yunta_domain::drift::RETRY_AS_IT_WAS_LABEL);
@@ -19958,7 +20005,8 @@ fn show_offered_grant(
 }
 
 /// One runner row a screen paints: the definition the run has, or had, beside the one `rebind`
-/// applies, or applied. Each says its provider when the change is of provider.
+/// applies, or applied. Each says its provider when the change is of provider, and what takes
+/// over from it when the change is of its list.
 fn runner_change_view(
     host: &HostConfig,
     runner: &RunnerName,
@@ -19970,11 +20018,27 @@ fn runner_change_view(
         let rule = rule_in_words(config, cli);
         let provider = yunta_domain::config::provider_name(&config.provider, cli);
         let stays = from.is_none_or(|from| from.provider == to.provider);
-        if stays || rule.contains(&provider) {
+        let mut words = if stays || rule.contains(&provider) {
             rule
         } else {
             format!("{rule} on {provider}")
+        };
+        if from.is_some_and(|from| from.fallback != to.fallback) {
+            let next = config.fallback.iter().map(|each| match each {
+                Fallback::Runner(name) => name.to_string(),
+                Fallback::Model(model) => {
+                    let runs = model.in_place_of(config, host);
+                    rule_in_words(&runs, host.cli_of(&runs.provider))
+                }
+            });
+            let next: Vec<String> = next.collect();
+            let next = match next.is_empty() {
+                true => "the run stops".to_owned(),
+                false => next.join(", then "),
+            };
+            words.push_str(&format!(" · if it can't run: {next}"));
         }
+        words
     };
     RunnerChangeView {
         runner: runner.clone(),
@@ -19995,24 +20059,14 @@ pub(crate) fn gateway_issue_to_protocol_error(
     ProtocolError::new(code, Some(issue.rule), detail)
 }
 
-/// The gateways of a resume: those of what the runner it names can launch with, `of_a_runner`,
-/// or that no project's file gets around one when it names none.
-fn validate_resume_gateways(
-    cfg: &Config,
-    of_a_runner: Option<&[Candidate]>,
-) -> Result<(), ProtocolError> {
-    if let Some(launches) = of_a_runner {
-        yunta_domain::config::validate_effective_config_gateways(cfg, Some(launches))
-            .map_err(gateway_issue_to_protocol_error)?;
-    } else if let Some(v) = cfg
-        .host
-        .gateway_violations
-        .iter()
-        .find(|v| v.project_scoped)
-    {
-        return Err(ProtocolError::refused(&v.rule, v.message.clone()));
+/// Refuses a run that goes on under a project file that gets around a gateway. One that goes on
+/// with a runner a person names is judged by what that runner launches.
+fn refuse_a_project_around_a_gateway(cfg: &Config) -> Result<(), ProtocolError> {
+    let mut violations = cfg.host.gateway_violations.iter();
+    match violations.find(|violation| violation.project_scoped) {
+        Some(v) => Err(ProtocolError::refused(&v.rule, v.message.clone())),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// What the start's gateway check refuses a start with, and whose it is to repair.
@@ -20065,7 +20119,10 @@ fn refuse_what_stops(
     let mut root = checked.workflow.clone();
     root.nodes.retain(|id, _| !ruled_out.contains(id));
     let launchable = reach.from(root, Some(name), None);
-    match what_stops(&launchable, cfg, models, providers, policy).first() {
+    let sessions = launchable.sessions(cfg, models);
+    let launches = sessions.iter().flat_map(|session| &session.candidates);
+    let (places, _) = launchable.places(&cfg.run);
+    match what_stops(launches, &places, cfg, models, providers, policy).first() {
         Some(problem) => Err(problem.refusal()),
         None => Ok(()),
     }

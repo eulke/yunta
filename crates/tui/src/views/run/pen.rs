@@ -25,6 +25,9 @@ const TAB: &str = "    ";
 /// as `12. ` does.
 const LIST_MARK_CELLS: usize = 4;
 
+/// The fewest cells between the two sides of a row, so that they read as two.
+pub(super) const SIDES_GAP: usize = 2;
+
 #[derive(Clone, Copy)]
 pub(super) struct Pen<'a> {
     pub(super) theme: &'a TuiTheme,
@@ -116,7 +119,7 @@ impl Pen<'_> {
     pub(super) fn between(self, left: RowInk, right: RowInk) -> Row {
         let room = match right.used {
             0 => self.cells,
-            used => self.cells.saturating_sub(used + 2),
+            used => self.cells.saturating_sub(used + SIDES_GAP),
         };
         let mut row = left.cut(room, self.theme.ellipsis());
         if right.used > 0 {
@@ -275,6 +278,16 @@ pub(super) fn pressing(stop: Stop, row: Row) -> Row {
         }],
         ..row
     }
+}
+
+/// `row` after `sign`.
+pub(super) fn behind(sign: Span<'static>, mut row: Row) -> Row {
+    let cells = sign.width();
+    row.line.spans.insert(0, sign);
+    for spot in &mut row.spots {
+        spot.column += cells;
+    }
+    row
 }
 
 #[derive(Default)]

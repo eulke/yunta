@@ -770,6 +770,7 @@
           "type": "object"
         },
         {
+          "description": "The run goes on: a person started it again, or the engine did after a restart of its\ndaemon, which goes on with what that person left.",
           "properties": {
             "kind": {
               "const": "run_resumed",
@@ -784,7 +785,26 @@
                   "type": "null"
                 }
               ],
-              "default": null
+              "default": null,
+              "description": "The runner a person named to go on with."
+            },
+            "step": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/NodePath"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The step whose seat that runner takes, which is the one the run goes back to. Absent\nwithout a runner, and for a run that goes back to no session."
+            },
+            "versions": {
+              "additionalProperties": {
+                "$ref": "#/$defs/RunnerVersions"
+              },
+              "description": "The versions the run lacked of that runner and of everyone in its line.",
+              "type": "object"
             }
           },
           "required": [
@@ -867,19 +887,22 @@
               "const": "runner_rebound",
               "type": "string"
             },
-            "model": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/ExactModel"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "The version `config` stood for. Absent when no list said."
-            },
             "runner": {
               "$ref": "#/$defs/RunnerName"
+            },
+            "versions": {
+              "additionalProperties": {
+                "$ref": "#/$defs/RunnerVersions"
+              },
+              "description": "What `config` and the models in its list stood for, and the versions the run lacked of\neveryone else in its line.",
+              "type": "object"
+            },
+            "warnings": {
+              "description": "What the person was told of `config` when they applied it.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             }
           },
           "required": [
@@ -902,6 +925,13 @@
             },
             "pick": {
               "$ref": "#/$defs/PickedModel"
+            },
+            "warnings": {
+              "description": "What the person was told when they asked, the same in every event of one request.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             }
           },
           "required": [
@@ -1163,6 +1193,17 @@
                 "null"
               ]
             },
+            "goes_on_from": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SessionId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The session whose work this one goes on with, without a person starting it again: the\none it took over from, or the one that a question, a restart of the daemon or a failed\nnative resume cut. Absent for one that begins the work."
+            },
             "kind": {
               "const": "session_opened",
               "type": "string"
@@ -1172,10 +1213,11 @@
               "description": "How the CLI was launched: the host config in force, which a run never freezes."
             },
             "model": {
+              "description": "The model the CLI was asked to run, or `auto` when it chose. What it runs is what it\nsays, in [`Self::SessionModelResolved`].",
               "type": "string"
             },
             "model_name": {
-              "description": "What people call the model, when the run fixed its version.",
+              "description": "What people call the model. Absent when the CLI chose.",
               "type": [
                 "string",
                 "null"
@@ -1186,13 +1228,6 @@
             },
             "provider": {
               "$ref": "#/$defs/ProviderId"
-            },
-            "requested_model": {
-              "description": "The model the CLI was asked for (`None` when it chose).",
-              "type": [
-                "string",
-                "null"
-              ]
             },
             "resume_handle": {
               "default": null,
@@ -1255,13 +1290,43 @@
           "type": "object"
         },
         {
-          "description": "Concrete model identifier resolved asynchronously by a provider after session open.",
+          "description": "The CLI of a session said which model answers from here on.",
           "properties": {
+            "because": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RelayCause"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Why, when the CLI says it."
+            },
+            "effort": {
+              "description": "The level it runs at. Absent when nobody knows it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "instead_of": {
+              "description": "The ID of the model it runs in place of, when the CLI says that it replaced one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "kind": {
               "const": "session_model_resolved",
               "type": "string"
             },
             "model": {
+              "description": "The ID, as the CLI or its gateway writes it.",
+              "type": "string"
+            },
+            "model_name": {
+              "description": "What people call it.",
               "type": "string"
             },
             "session": {
@@ -1271,7 +1336,8 @@
           "required": [
             "kind",
             "session",
-            "model"
+            "model",
+            "model_name"
           ],
           "type": "object"
         },
@@ -3296,6 +3362,24 @@
           "type": "object"
         },
         {
+          "description": "The reviews of a step are not by the different models or providers its `independence` asks\nfor, or nobody can tell. Not `Guards`: no check of the project broke.",
+          "properties": {
+            "kind": {
+              "const": "independence",
+              "type": "string"
+            },
+            "reason": {
+              "description": "In words that follow `review failed: `, such as `both logic and compatibility ran on\nHaiku 5.5, and this step asks for different models.`",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "criterion": {
               "type": "string"
@@ -3436,6 +3520,10 @@
           "type": "object"
         }
       ]
+    },
+    "Fallback": {
+      "description": "What takes over from a runner that cannot run, as the runner's `fallback:` writes it.",
+      "type": "string"
     },
     "FindingId": {
       "description": "Unique ULID identifier of a review finding.",
@@ -5619,6 +5707,46 @@
         }
       ]
     },
+    "RelayCause": {
+      "description": "Why a model stopped answering and another one took its place, whether its CLI says it or Yunta\ndoes.",
+      "oneOf": [
+        {
+          "const": "flagged",
+          "description": "A request was flagged as unsafe, and the model does not take those.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "The account cannot use the model.",
+          "type": "string"
+        },
+        {
+          "const": "overloaded",
+          "description": "The model has more requests than it can answer.",
+          "type": "string"
+        },
+        {
+          "const": "down",
+          "description": "The model did not answer, or its server failed.",
+          "type": "string"
+        },
+        {
+          "const": "out_of_quota",
+          "description": "The account has no quota left.",
+          "type": "string"
+        },
+        {
+          "const": "not_allowed",
+          "description": "The organization does not allow the model.",
+          "type": "string"
+        },
+        {
+          "const": "could_not_start",
+          "description": "The session ended on anything else.",
+          "type": "string"
+        }
+      ]
+    },
     "RunConfig": {
       "description": "What the work is. Frozen in `run_created`: replay and judgment depend on it.",
       "properties": {
@@ -5776,7 +5904,7 @@
       "type": "string"
     },
     "RunModels": {
-      "description": "The models of one run: what each runner's rule stood for when the run started, and what people\npicked instead.",
+      "description": "The models of one run: the versions it fixed for each runner, and what people picked instead.",
       "properties": {
         "picks": {
           "description": "Oldest first. The last one that names a session is the one it runs with.",
@@ -5787,9 +5915,9 @@
         },
         "runners": {
           "additionalProperties": {
-            "$ref": "#/$defs/ExactModel"
+            "$ref": "#/$defs/RunnerVersions"
           },
-          "description": "By runner, for a session that loads what the run's do by default. One whose rule no list\nresolved is absent, and launches as its rule is written.",
+          "description": "By runner, for a session that loads what the run's do by default. One of which no list\nresolved anything is absent.",
           "type": "object"
         }
       },
@@ -5920,9 +6048,9 @@
         },
         "fallback": {
           "default": [],
-          "description": "The runners that take over in order when the account of this one is refused.",
+          "description": "What takes over, in order, when the account of this one is refused.",
           "items": {
-            "$ref": "#/$defs/RunnerName"
+            "$ref": "#/$defs/Fallback"
           },
           "type": "array"
         },
@@ -5945,6 +6073,30 @@
     "RunnerName": {
       "description": "Identifier of a configured runner.",
       "type": "string"
+    },
+    "RunnerVersions": {
+      "description": "The versions the definition of one runner stands for: a run fixes them together, and another\ndefinition replaces them together.",
+      "properties": {
+        "fallback": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ExactModel"
+          },
+          "description": "Those of the models in its list, by how the list writes each one, at the level it runs in\nthis runner's place. One no list resolved is absent.",
+          "type": "object"
+        },
+        "own": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExactModel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Its own. Absent when no list resolved its rule, which launches as it is written."
+        }
+      },
+      "type": "object"
     },
     "SandboxBackend": {
       "description": "The sandbox that confines a launched process.",
@@ -6179,6 +6331,40 @@
           "type": "object"
         },
         {
+          "description": "The model does not take a request that was flagged as unsafe, and the work goes to\nwhoever comes after it.",
+          "properties": {
+            "cause": {
+              "const": "flagged_request",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cause"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The CLI moved to `stand_in`, a model that the organization does not allow. `detail` says it\nin whole sentences, with the rule.",
+          "properties": {
+            "cause": {
+              "const": "disallowed_model",
+              "type": "string"
+            },
+            "detail": {
+              "type": "string"
+            },
+            "stand_in": {
+              "$ref": "#/$defs/StandInView"
+            }
+          },
+          "required": [
+            "cause",
+            "stand_in",
+            "detail"
+          ],
+          "type": "object"
+        },
+        {
           "description": "The CLI's own words for why it stopped, as it said them, followed by what the egress\nproxy recorded for the provider's hosts. Nothing in the words decides a cause.",
           "properties": {
             "cause": {
@@ -6368,6 +6554,42 @@
         "require_reapproval"
       ],
       "type": "string"
+    },
+    "StandInView": {
+      "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own ([`TookOverView`]).",
+      "properties": {
+        "because": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RelayCause"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What kept that one from answering. Absent when the CLI gave no reason."
+        },
+        "effort": {
+          "description": "The level it runs at. Absent when nobody knows it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "from": {
+          "description": "What people call the one it replaced: `Fable 5.2`.",
+          "type": "string"
+        },
+        "model_name": {
+          "description": "What people call it: `Opus 4.8`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "model_name",
+        "from"
+      ],
+      "type": "object"
     },
     "StepId": {
       "description": "Deterministic idempotency identifier computed by `next` for every step (`YUNTA_STEP` and `Yunta-Step`).",

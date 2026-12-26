@@ -51,7 +51,7 @@ use yunta_providers::launch::{
 use yunta_providers::machine::{read_machine_settings, MachineSettings, ManagedHelper};
 use yunta_providers::port::{
     DefaultPolicyBroker, PolicyBroker, SessionEnd, SessionEvent, SessionFailureCause, SessionSpec,
-    StopReason, Turn,
+    StopReason, Turn, WhenFlagged,
 };
 use yunta_providers::probe::{HelperRun, StartProbe};
 use yunta_sandbox::ca_bundle::CaBundle;
@@ -1115,6 +1115,7 @@ impl ProofSteps<'_> {
         );
         let driver = (engine.provider_factory())(self.decl.kind);
         let spec = SessionSpec {
+            when_flagged: WhenFlagged::CliChooses,
             process_mark: self.process_mark.within("turn"),
             step_id: Some(PROBE_STEP.to_string()),
             provider: self.session.clone(),
@@ -1152,7 +1153,7 @@ impl ProofSteps<'_> {
                     } if ended == turn_id => {
                         return match stop_reason {
                             StopReason::EndTurn => Ok(()),
-                            StopReason::Error { message } => Err(message),
+                            StopReason::Failed(cause) => Err(cause.message().to_owned()),
                             StopReason::Interrupted => Err("the turn was interrupted".to_string()),
                             StopReason::MaxTokens => {
                                 Err("the turn stopped at its token limit".to_string())
@@ -1241,6 +1242,7 @@ fn ended_before_the_turn(end: &SessionEnd) -> String {
             | SessionFailureCause::QuotaExhausted { message }
             | SessionFailureCause::RefusedAuthentication { message }
             | SessionFailureCause::RefusedModel { message }
+            | SessionFailureCause::FlaggedRequest { message }
             | SessionFailureCause::ProtocolError { message },
         ) => message.clone(),
         SessionEnd::Failed(SessionFailureCause::Died {

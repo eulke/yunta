@@ -1,5 +1,6 @@
 //! Ratatui view renderers for every screen in the native Yunta TUI cockpit.
 
+mod figure;
 mod migrations;
 mod model_picker;
 mod new_run;

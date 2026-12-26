@@ -126,6 +126,11 @@ fn painted(pen: Pen<'_>, exchange: &ExchangeView) -> Vec<Row> {
         pen.narrower(INSIDE).prose(&exchange.question, accent),
     ));
     painted.extend(rows(pen.body(exchange.answer.trim())));
+    if let Some(by) = &exchange.by {
+        let sign = format!("{} ", theme.relay_glyph());
+        let sign = ratatui::text::Span::styled(sign, theme.primary());
+        painted.extend(after(sign, pen.narrower(INSIDE).muted(by)));
+    }
     if let Some(reading) = &exchange.reading {
         painted.extend(rows(pen.muted(reading)));
     }

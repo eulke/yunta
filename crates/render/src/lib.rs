@@ -12,6 +12,7 @@
 //! - `next_model`: The model a stopped run goes on with: what it starts on, and the pick a resume or a retry sends.
 //! - `plan`: A decision and a plan as a page, the line of each option, and what an answer brings before a person gives it.
 //! - `project_runners`: The runners a project has, for who writes a workflow: the rule of each and what it runs here.
+//! - `relay`: What a screen draws of a run where its model changes: who wrote each answer of a conversation, the relay before it, and who runs each step.
 //! - `run_window`: State machine of a run's window: its box, decisions, confirmations, live words and side chat, for every screen to paint.
 //! - `runner_settings`: The runners in Settings: the rule and the fallbacks of each, and the edits a person's changes make.
 //! - `voice`: Shared live activity labels, grouped outcomes and tool disclosures for native clients.
@@ -27,6 +28,7 @@ pub mod new_run;
 pub mod next_model;
 pub mod plan;
 pub mod project_runners;
+pub mod relay;
 pub mod run_window;
 pub mod runner_settings;
 pub mod stories;

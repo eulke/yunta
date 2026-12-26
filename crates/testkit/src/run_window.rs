@@ -117,6 +117,11 @@ const fn approver() -> Role {
 #[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Step {
     // What the person does.
+    /// Starts this run from another screen, whose start gave these warnings. It goes before the
+    /// window opens.
+    BeganWith {
+        warnings: Vec<String>,
+    },
     /// Goes to the window, for the first time or again.
     Open {},
     Leave {},
@@ -278,10 +283,21 @@ pub enum Step {
         /// The model a retry goes on with, when the person picked one.
         #[serde(default)]
         picked: Option<ExactModel>,
+        #[serde(default)]
+        warnings: Vec<String>,
     },
-    /// `run.stop`, `run.close`, `run.resume` or `run.sync` leaves the run at `to`.
+    /// `run.stop`, `run.close` or `run.sync` leaves the run at `to`.
     Acted {
         to: String,
+    },
+    /// `run.resume` leaves the run at `to`.
+    Resumed {
+        to: String,
+        /// The model it goes on with, when the person gave it one or a runner.
+        #[serde(default)]
+        model: Option<ExactModel>,
+        #[serde(default)]
+        warnings: Vec<String>,
     },
     Granted {
         to: String,
@@ -292,6 +308,8 @@ pub enum Step {
     /// `run.start` started `run`.
     Started {
         run: RunId,
+        #[serde(default)]
+        warnings: Vec<String>,
     },
     /// What the daemon keeps of `session` is `voice`.
     Keeps {
@@ -413,12 +431,13 @@ pub enum Step {
     ThreadStartsAt {
         entry: String,
     },
-    /// What the row of `entry` says of its counts, times and names. A row whose words are all the
-    /// daemon's says nothing here.
+    /// What the row of `entry` says of its counts, times and names, and an open step of why its
+    /// work is not done. A row whose words are all the daemon's says nothing here.
     EntrySays {
         entry: String,
         lines: Vec<String>,
     },
+    /// What its row shows of `session`.
     SessionSays {
         session: SessionId,
         said: Vec<ShownSaid>,
@@ -763,18 +782,49 @@ pub struct ShownMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ShownSaid {
+    /// Another model comes in here, or came in before the row began.
+    Relay {
+        /// `Opus 5.6 → Opus 4.8`.
+        models: String,
+        /// `flagged request`.
+        label: String,
+        /// What it opens on.
+        sentence: String,
+        /// The runner whose list `Choose who takes over` opens, where it is offered.
+        #[serde(default)]
+        choose: Option<String>,
+        along: ShownAlong,
+    },
     Prose {
         text: String,
+        /// The model that wrote it, when it is not the one a person picked.
+        #[serde(default)]
+        by: Option<String>,
+        #[serde(default)]
+        along: Option<ShownAlong>,
     },
     Tools {
         /// `""` for a call alone.
         summary: String,
         folded: bool,
         calls: Vec<ShownCall>,
+        #[serde(default)]
+        along: Option<ShownAlong>,
     },
     Output {
         text: String,
+        #[serde(default)]
+        along: Option<ShownAlong>,
     },
+}
+
+/// How far the line along what another model did goes beside one thing of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShownAlong {
+    Through,
+    Ends,
+    GoesOn,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -800,6 +850,9 @@ pub enum ShownChatRow {
         reading: Option<String>,
         #[serde(default)]
         answer: String,
+        /// `Haiku 5.5 → Opus 4.8 (flagged request)`, when another model wrote it.
+        #[serde(default)]
+        by: Option<String>,
         /// What its draft offers.
         #[serde(default)]
         draft: Option<String>,
@@ -837,7 +890,12 @@ pub enum ShownFocus {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ShownOpens {
-    Run(RunId),
+    /// The window of the run that a start began, with the warnings it says.
+    Run {
+        id: RunId,
+        #[serde(default)]
+        warnings: Vec<String>,
+    },
     /// New run, holding this request.
     NewRun(String),
     Runs,
@@ -932,6 +990,7 @@ mod tests {
             Step::RunMoves { to }
             | Step::Answered { to, .. }
             | Step::Acted { to }
+            | Step::Resumed { to, .. }
             | Step::Granted { to, .. }
             | Step::NoteKept { to }
             | Step::AnswerReads { as_at: Some(to) }

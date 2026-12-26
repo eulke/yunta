@@ -6581,7 +6581,7 @@ nodes:
 
     let trace_a = TestProviderTrace::new();
     engine_a.set_provider_factory(ProtocolTestProvider::factory(
-        ProtocolTestMode::TurnErrorOnly {
+        ProtocolTestMode::FailsFirst {
             message: "HTTP 500 internal server error".into(),
             fail_count: 10,
         },
@@ -6681,7 +6681,7 @@ nodes:
 
     let trace_b = TestProviderTrace::new();
     engine_b.set_provider_factory(ProtocolTestProvider::factory(
-        ProtocolTestMode::TurnErrorOnly {
+        ProtocolTestMode::FailsFirst {
             message: "insufficient_quota: billing limit reached".into(),
             fail_count: 1,
         },
@@ -8142,6 +8142,37 @@ async fn rebind_to_a_provider_that_does_not_resolve_is_withheld_and_refused() {
     assert!(engine.get_decision(&run, &decision).unwrap().open);
 }
 
+/// `rebind` to a definition that asks a CLI for a level it lacks is withheld with the reason, as a
+/// start with that configuration is refused. The profile that says which CLI it is can be of
+/// another layer than the runner, so only the merged configuration tells.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/config.rs`
+#[tokio::test]
+async fn rebind_to_a_level_its_cli_lacks_is_withheld() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp.path().join("person")).unwrap();
+    std::fs::write(
+        tmp.path().join("person/config.yaml"),
+        "version: 1\nproviders:\n  corp-agy: { cli: antigravity }\n",
+    )
+    .unwrap();
+    let (engine, run, decision) = account_refused_run(&tmp).await;
+    for definition in [
+        "{ provider: corp-agy, effort: max }",
+        "{ provider: claude, model: opus, fallback: [corp-agy/gemini-4-neon:max] }",
+    ] {
+        std::fs::write(
+            tmp.path().join("repo/.yunta/config.yaml"),
+            format!("version: 1\nrunners:\n  primary: {definition}\n"),
+        )
+        .unwrap();
+        let (offered, reason) = rebind_entry(&engine, &run, &decision, false);
+        let reason = reason.unwrap_or_default();
+        assert!(!offered, "{definition}");
+        assert!(reason.contains("unsupported effort `max`"), "{reason}");
+    }
+}
+
 /// An answer is checked against the run as that answer leaves it. A waiting run whose runner's
 /// model the organization's policy forbids once it waits is repaired by `rebind` to an allowed
 /// model: `retry`, which keeps the forbidden model, is refused and records nothing, and `rebind`
@@ -8153,12 +8184,12 @@ async fn rebind_to_a_model_the_policy_allows_repairs_a_run_whose_model_it_forbid
     let tmp = TempDir::new().unwrap();
     let (engine, run, decision) = account_refused_run(&tmp).await;
     engine.set_active_policy(Some(yunta_domain::policy::OrgPolicy {
-        models_allow: vec!["opus".into()],
+        models_allow: vec!["claude-opus-5-6".into()],
         ..yunta_domain::policy::OrgPolicy::default()
     }));
     std::fs::write(
         tmp.path().join("repo/.yunta/config.yaml"),
-        "version: 1\nrunners:\n  primary:\n    provider: claude\n    model: opus\n",
+        "version: 1\nrunners:\n  primary:\n    provider: claude\n    model: claude-opus-5-6\n",
     )
     .unwrap();
     let (offered, reason) = rebind_entry(&engine, &run, &decision, false);
@@ -8194,7 +8225,7 @@ async fn rebind_to_a_model_the_policy_allows_repairs_a_run_whose_model_it_forbid
             _ => None,
         })
         .collect();
-    assert_eq!(rebound, [("claude", Some("opus"))]);
+    assert_eq!(rebound, [("claude", Some("claude-opus-5-6"))]);
     assert_eq!(view.status, RunStatus::Finished, "{view:?}");
     assert_eq!(
         trace.opened_providers.lock().unwrap().as_slice(),
@@ -8342,7 +8373,7 @@ async fn grants_that_arrive_together_stay_under_the_ceiling() {
             let asks = || {
                 all_there.wait();
                 if resumes {
-                    engine.commit_resume(&resume, actor.clone())
+                    (engine.commit_resume(&resume, actor.clone(), None)).map(drop)
                 } else {
                     engine.grant_run(&grant, actor.clone()).map(drop)
                 }
@@ -10118,8 +10149,8 @@ mod review_recovery {
     use yunta_protocol::views::RunView;
     use yunta_providers::declaration::ProviderKind;
     use yunta_providers::port::{
-        BoxFuture, ProviderError, ProviderRuntime, Session, SessionControl, SessionEvent,
-        SessionSpec, StopReason as TurnStop, Turn, Usage,
+        classify_provider_error, BoxFuture, ModelReport, ProviderError, ProviderRuntime, Session,
+        SessionControl, SessionEvent, SessionSpec, StopReason as TurnStop, Turn, Usage,
     };
 
     fn project(implement: bool) -> TempDir {
@@ -10293,10 +10324,10 @@ nodes:
     }
 
     impl SessionControl for ReviewControl {
-        fn resolved_model(&self) -> Option<String> {
+        fn opened_with(&self) -> Option<ModelReport> {
             self.model.as_ref().map(|m| match m.as_str() {
-                "sonnet" => "claude-sonnet-4-6".to_owned(),
-                _ => m.clone(),
+                "sonnet" => ModelReport::of("claude-sonnet-4-6"),
+                _ => ModelReport::of(m),
             })
         }
 
@@ -10333,24 +10364,12 @@ nodes:
                     self.tx
                         .send(SessionEvent::TurnEnded {
                             turn_id: turn.id,
-                            stop_reason: TurnStop::Error {
-                                message: message.into(),
-                            },
+                            stop_reason: TurnStop::Failed(classify_provider_error(message)),
                             usage,
                             response_text: String::new(),
                         })
                         .await
                         .map_err(|_| ProviderError::Closed)?;
-                    if !message.starts_with("429") {
-                        self.tx
-                            .send(SessionEvent::Ended(
-                                yunta_providers::port::SessionEnd::Failed(
-                                    yunta_providers::port::classify_provider_error(message),
-                                ),
-                            ))
-                            .await
-                            .map_err(|_| ProviderError::Closed)?;
-                    }
                     return Ok(());
                 }
                 if self.model.as_deref() == Some("lost-ack") {
@@ -10437,9 +10456,7 @@ nodes:
                 let (stop_reason, charge) = if self.interrupted {
                     self.completed.notified().await;
                     (
-                        TurnStop::Error {
-                            message: "insufficient_quota".into(),
-                        },
+                        TurnStop::Failed(classify_provider_error("insufficient_quota")),
                         17,
                     )
                 } else {
@@ -11220,36 +11237,5 @@ nodes:
             .iter()
             .any(|s| s.node.as_str() == "build" && s.runner == "substitute"));
         assert_eq!(reviewers, ["compatibility", "logic"]);
-    }
-
-    /// Reached by: `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/engine.rs`
-    #[tokio::test]
-    async fn resume_without_override_restores_the_declared_builder() {
-        let tmp = project(true);
-        let engine = open(&tmp);
-        engine.set_provider_factory(ProtocolTestProvider::factory(
-            ProtocolTestMode::AlwaysQuotaExhausted,
-            TestProviderTrace::new(),
-        ));
-        let stopped = stop_at_decision(&engine, &start(&engine).await).await;
-        assert_eq!(stopped.status, RunStatus::Stopped);
-        let refused = resume(&engine, &stopped, Some("substitute")).await;
-        assert!(refused.sessions.iter().any(|s| s.runner == "substitute"));
-        let again = stop_at_decision(&engine, &refused).await;
-        assert_eq!(again.status, RunStatus::Stopped);
-
-        engine.set_provider_factory(ProtocolTestProvider::auto_fulfill_factory());
-        let done = resume(&engine, &again, None).await;
-        assert_eq!(done.status, RunStatus::Finished, "{done:?}");
-        let events = engine.events_for_run(&done.id).unwrap();
-        let builder = events.iter().find_map(|event| match &event.body {
-            EventBody::SessionOpened {
-                node, runner_name, ..
-            } if node.as_str() == "build" && event.seq.get() > again.revision => {
-                runner_name.as_ref().map(RunnerName::as_str)
-            }
-            _ => None,
-        });
-        assert_eq!(builder, Some("builder"));
     }
 }

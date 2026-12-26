@@ -29,12 +29,12 @@ use std::fmt;
 use yunta_domain::config::{provider_name, KnownCli};
 use yunta_domain::id::{ProviderId, RunnerName, Timestamp};
 use yunta_domain::model::{
-    adapts, effort_name, name_of, ExactModel, Model, ProviderModels, ADAPTIVE,
+    adapts, at_effort, effort_name, name_of, ExactModel, Model, ProviderModels, ADAPTIVE,
 };
 use yunta_protocol::methods::ModelRefresh;
 use yunta_protocol::views::{Distinct, LaunchIssueView, ProviderModelsView, ProviderStatusView};
 
-use crate::words::{at_effort, counted, sentence, time_ago, HOUR_MS};
+use crate::words::{counted, sentence, time_ago, HOUR_MS};
 
 /// What the search of a picker reads while it is empty.
 pub const SEARCH_MODELS: &str = "Search models";
@@ -180,9 +180,13 @@ impl<P> Section<P> {
         if self.rows.is_empty() && self.older.is_none() {
             self.status = Some(NOT_ALLOWED.to_owned());
         } else {
-            self.refused = Some(format!("{count} not allowed by your organization"));
+            self.refused = Some(words_of_refused(count));
         }
     }
+}
+
+fn words_of_refused(count: usize) -> String {
+    format!("{count} not allowed by your organization")
 }
 
 /// The versions a newer one of their family replaced, folded.
@@ -534,6 +538,8 @@ pub(crate) struct Offer<'a> {
     pub(crate) picked: Option<ModelChoice>,
     /// A model that keeps its row, with its tag, whether a list has it or not.
     pub(crate) tagged: Option<(ModelChoice, &'static str)>,
+    /// Models that have no row, because what the picker adds to has them.
+    pub(crate) without: Vec<ModelRef>,
     pub(crate) now: Timestamp,
 }
 
@@ -628,6 +634,11 @@ impl Offer<'_> {
             older: None,
             refused: None,
         }
+    }
+
+    /// Whether `model` has a row here, one that can be picked or one that says why it cannot.
+    pub(crate) fn has(&self, model: &ModelRef) -> bool {
+        !self.without.contains(model)
     }
 
     /// Why `model` cannot be picked here.
@@ -732,6 +743,9 @@ impl OpenPicker {
         section.rows = self.unlisted(offer, provider);
         section.rows.extend(latest.into_iter().map(row));
         let mut older: Vec<Row> = older.into_iter().map(row).collect();
+        let every = section.rows.len() + older.len();
+        section.rows.retain(|row| offer.has(&row.picks));
+        older.retain(|row| offer.has(&row.picks));
         if needle.is_some() {
             section.rows.extend(older);
             section.rows.retain(matches);
@@ -745,6 +759,11 @@ impl OpenPicker {
         section.rows.retain(stays);
         older.retain(stays);
         let refused = listed - section.rows.len() - older.len();
+        if listed < every && section.rows.is_empty() && older.is_empty() {
+            // The rest of its models are taken, so the provider itself is not what is refused.
+            section.refused = (refused > 0).then(|| words_of_refused(refused));
+            return section.refused.is_some().then_some(section);
+        }
         section.older = (!older.is_empty()).then(|| {
             let open = self.unfolded.contains(&provider.id) || older.iter().any(|row| row.picked);
             Older {

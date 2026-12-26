@@ -1,11 +1,18 @@
-//! Another model for a run that already started: the session it stopped on, and the pick a
-//! person makes to go on.
+//! Another model for a run that already started: the session it stopped on, and what a person
+//! gives it to go on.
 //!
-//! A pick of a live run passes the checks a start makes of its own (`model_picks`), over the
-//! workflows the run recorded and the configuration it froze. What differs:
+//! What a person gives a live run passes the checks a start makes of its own, over the workflows
+//! the run recorded and the configuration it froze ([`Engine::check_to_go_on`]), and comes with
+//! the warnings a start says ([`ToGoOn`]). So does what a `rebind` redefines
+//! (`Engine::live_drift`). What differs:
 //!
 //! - A pick that names nothing is for the session the run stopped on, the one the person is asked
 //!   about.
+//! - A runner takes the seat of that session's step ([`RunState::taken_seats`]) and brings its own
+//!   fallbacks. A run that left no step halfway has no seat to give, and a step with several
+//!   reviewers has no single one, so there a person picks a model. The run can lack the versions of
+//!   that runner and of its fallbacks, whose providers listed nothing by its start: it fixes those
+//!   from the lists of this moment, and moves none it had ([`RunModels::fix`]).
 //! - A failed step whose question is open takes its model with the answer. A resume only goes back
 //!   to the question, so one that picks for that step is refused. One that picks for a runner is
 //!   for its other sessions too: the resume keeps it, and a later retry takes it.
@@ -17,25 +24,64 @@
 
 use std::collections::BTreeMap;
 
-use yunta_domain::config::LoadsPolicy;
+use yunta_domain::config::Config;
 use yunta_domain::event::{DecisionKind, Event, EventBody};
 use yunta_domain::fold::RunState;
-use yunta_domain::id::{NodePath, OptionId, RunId, WorkflowName};
-use yunta_domain::model::{ModelPick, PickedModel, RunModels};
-use yunta_domain::workflow::Seat;
+use yunta_domain::id::{NodePath, OptionId, RunId, RunnerName, WorkflowName};
+use yunta_domain::model::{
+    Candidate, ExactModel, ModelPick, Origin, PickedModel, RunModels, RunnerVersions,
+};
+use yunta_domain::workflow::{Seat, Workflow};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::RunResumeParams;
 use yunta_protocol::views::StoppedSessionView;
 
 use crate::engine::{
-    apply_call_overrides_raw, gateway_issue_to_protocol_error, validate_candidate_against_policy,
+    apply_call_overrides_raw, gateway_issue_to_protocol_error, validate_launches_against_policy,
     Engine,
 };
+use crate::execution::by_its_list;
 use crate::launch_check::LaunchCheck;
-use crate::model_picks::{read, Asked, Reviewers};
-use crate::model_views::{failures_that_wait, reviewers_that_ran, stopped_on, stopped_step};
-use crate::reach::{loads, Place, RecordedCalls};
+use crate::model_picks::{launches_judged, read, runner_warnings, what_stops, Asked, Providers};
+use crate::model_views::{
+    failures_that_wait, reviews_done, start_of, step_to_go_back_to, stopped_on, stopped_step,
+};
+use crate::reach::{place, Place, ReachedWorkflows, RecordedCalls};
 use crate::refusal::launch_refusal;
+
+/// What a person gives a run that is going, as the engine read it.
+#[derive(Debug, Default)]
+pub(crate) struct ToGoOn {
+    pub(crate) picks: Vec<PickedModel>,
+    /// The step the runner they resume with takes, with that runner in its seat. `None` without a
+    /// runner.
+    pub(crate) place: Option<Place>,
+    /// The versions the run lacks of that runner and of everyone in its line.
+    pub(crate) versions: BTreeMap<RunnerName, RunnerVersions>,
+    /// The model they picked, or the one the runner they resume with starts on.
+    pub(crate) model: Option<ExactModel>,
+    /// What the model or the runner they gave can launch, in order. Empty when they gave neither.
+    pub(crate) launches: Vec<Candidate>,
+    /// What a launch report would say of the model or the runner they gave.
+    pub(crate) warnings: Vec<String>,
+}
+
+impl ToGoOn {
+    /// The picks as the log keeps them, for the request that `asked` for them.
+    pub(crate) fn recorded(self, asked: &ModelPick) -> Vec<EventBody> {
+        let Self {
+            picks, warnings, ..
+        } = self;
+        let picks = picks.into_iter();
+        picks
+            .map(|pick| EventBody::ModelPicked {
+                pick,
+                asked: asked.clone(),
+                warnings: warnings.clone(),
+            })
+            .collect()
+    }
+}
 
 impl Engine {
     /// The session the step at `path` failed on, for a retry with another model.
@@ -46,6 +92,27 @@ impl Engine {
         state: &RunState,
         path: &NodePath,
     ) -> Option<StoppedSessionView> {
+        let workflow = self.workflow_of_step(run_id, events, state, path)?;
+        let node = workflow.nodes.get(&path.leaf())?;
+        // A configuration that does not resolve stops the launch with its own reason.
+        let host = self.run_host_config(state).unwrap_or_default();
+        let run = state.config.clone();
+        let config = Config { run, host };
+        let offered = self.offered_models(&config);
+        let (host, defaults) = (&config.host, &workflow.defaults);
+        stopped_on(path, node, defaults, events, state, host, &offered)
+    }
+
+    /// The workflow the step at `path` is of, as the run of `state` runs it there, with the
+    /// runners its request put in a call. Whoever asks who runs a step reads it here, and not in
+    /// `Engine::workflow_for_node_path`, which gives a call's workflow as it was written.
+    pub(crate) fn workflow_of_step(
+        &self,
+        run_id: &RunId,
+        events: &[Event],
+        state: &RunState,
+        path: &NodePath,
+    ) -> Option<Workflow> {
         let mut workflow = self.workflow_for_node_path(run_id, events, path)?;
         if let Some(call) = path.parent() {
             apply_call_overrides_raw(
@@ -58,10 +125,7 @@ impl Engine {
             )
             .ok()?;
         }
-        let node = workflow.nodes.get(&path.leaf())?;
-        // A configuration that does not resolve stops the launch with its own reason.
-        let host = self.run_host_config(state).unwrap_or_default();
-        stopped_on(path, node, &workflow.defaults, events, state, &host)
+        Some(workflow)
     }
 
     /// The session a stopped run was on, for a resume with another model.
@@ -75,31 +139,94 @@ impl Engine {
         self.session_step_failed_on(run_id, events, state, &step)
     }
 
-    /// What the step a stopped run goes back to loads, for a runner that takes its session over.
-    pub(crate) fn loads_where_it_stopped(
+    /// The step `runner` takes when a person resumes the run of `state` with it, or why it can
+    /// take none.
+    fn seat_to_take(
         &self,
         run_id: &RunId,
         events: &[Event],
         state: &RunState,
-    ) -> LoadsPolicy {
-        let of_step = || {
-            let step = stopped_step(events, state)?;
-            let workflow = self.workflow_for_node_path(run_id, events, &step)?;
+        runner: &RunnerName,
+    ) -> Result<Place, ProtocolError> {
+        let found = || {
+            let step = step_to_go_back_to(events, state)?;
+            let workflow = self.workflow_of_step(run_id, events, state, &step)?;
             let node = workflow.nodes.get(&step.leaf())?;
-            Some(loads(node, &workflow.defaults, &state.config))
+            let of_the_workflow = BTreeMap::new();
+            place(step, node, &workflow, &state.config, &of_the_workflow)
         };
-        of_step().unwrap_or(state.config.default_loads)
+        let Some(mut place) = found() else {
+            return Err(ProtocolError::invalid(
+                "runner_without_step",
+                format!(
+                    "This run left no step halfway, so {runner} has none to take. Pick a model for \
+                     a step to come, as <step>=codex/gpt-6.3-astra."
+                ),
+            ));
+        };
+        if let [one, _, ..] = place.seats.as_slice() {
+            let step = &place.path;
+            return Err(ProtocolError::invalid(
+                "runner_for_reviewers",
+                format!(
+                    "{step} has several reviewers, each with its own runner. Pick a model for one \
+                     of them, as {step}@{}=codex/gpt-6.3-astra.",
+                    one.role
+                ),
+            ));
+        }
+        place.seats = vec![Seat::alone(runner.clone())];
+        Ok(place)
     }
 
-    /// What `params` picks for the run of `state` to go on with, or why it cannot. Nothing when
-    /// it picks no model.
+    /// What `runner` gives the run of `state` to go on with, as the lists say it now and with
+    /// nothing checked: whoever has to ask for those lists first asks who they are of here.
+    pub(crate) fn runner_to_go_on(
+        &self,
+        run_id: &RunId,
+        events: &[Event],
+        state: &RunState,
+        runner: &RunnerName,
+        config: &Config,
+        providers: &Providers<'_>,
+    ) -> Result<ToGoOn, ProtocolError> {
+        let place = self.seat_to_take(run_id, events, state, runner)?;
+        let mut models = state.models.clone();
+        let versions = models.fix(providers.versions_of_a_line(&config.run, runner));
+        let seat = Seat::alone(runner.clone());
+        let launches = place.line(config, &models, &seat);
+        let start = start_of(&place.path, place.loads, &seat, &models, &config.run);
+        Ok(ToGoOn {
+            warnings: runner_warnings(&launches, config, providers),
+            model: start.map(|(model, _)| by_its_list(&config.host, &model)),
+            place: Some(place),
+            versions,
+            launches,
+            picks: Vec::new(),
+        })
+    }
+
+    /// What `params` gives the run of `events` and `state` to go on with, or why it cannot: a
+    /// model, a runner, or nothing.
     pub(crate) fn picks_of_a_resume(
         &self,
         params: &RunResumeParams,
+        events: &[Event],
         state: &RunState,
-    ) -> Result<Vec<PickedModel>, ProtocolError> {
+    ) -> Result<ToGoOn, ProtocolError> {
+        let run_id = &params.run_id;
         let Some(pick) = &params.model else {
-            return Ok(Vec::new());
+            let Some(runner) = &params.runner_override else {
+                return Ok(ToGoOn::default());
+            };
+            let config = self.run_launch_config(state)?;
+            let providers = self.providers(&config);
+            let given = self.runner_to_go_on(run_id, events, state, runner, &config, &providers)?;
+            let mut models = state.models.clone();
+            models.fix(given.versions.clone());
+            let (launches, places) = (&given.launches, given.place.as_slice());
+            self.check_to_go_on(&config, &providers, &models, launches, places)?;
+            return Ok(given);
         };
         if params.runner_override.is_some() {
             return Err(ProtocolError::invalid(
@@ -107,15 +234,14 @@ impl Engine {
                 "Pick a model or a runner, not both.",
             ));
         }
-        let events = self.events_for_run(&params.run_id)?;
-        let stopped = self.session_run_stopped_on(&params.run_id, &events, state);
+        let stopped = self.session_run_stopped_on(run_id, events, state);
         let is_for = |step: &&NodePath| match &pick.step {
             Some(named) => named == *step,
             None => pick.runner.is_none() && stopped.is_none(),
         };
         if let Some(step) = failures_that_wait(state).find(is_for) {
             let takes_a_model = self
-                .session_step_failed_on(&params.run_id, &events, state, step)
+                .session_step_failed_on(run_id, events, state, step)
                 .is_some();
             let answer = if takes_a_model {
                 "Answer it with retry and the model."
@@ -127,7 +253,7 @@ impl Engine {
                 format!("{step} failed and waits for an answer. {answer}"),
             ));
         }
-        self.picks_to_go_on(&params.run_id, &events, state, stopped.as_ref(), pick)
+        self.picks_to_go_on(run_id, events, state, stopped.as_ref(), pick)
     }
 
     /// What `pick` gives the run of `state` when `option` answers the open decision of `kind` on
@@ -140,7 +266,7 @@ impl Engine {
         (kind, step): (DecisionKind, &NodePath),
         option: &OptionId,
         pick: &ModelPick,
-    ) -> Result<Vec<PickedModel>, ProtocolError> {
+    ) -> Result<ToGoOn, ProtocolError> {
         if option.as_str() != "retry" {
             return Err(ProtocolError::invalid(
                 "model_without_retry",
@@ -157,6 +283,65 @@ impl Engine {
             ));
         };
         self.picks_to_go_on(run_id, events, state, Some(&failed), pick)
+    }
+
+    /// Why the run cannot go on with `launches` in the steps of `places`, under `config` and with
+    /// `models`: the checks a start makes of its own launches, in its order. It is of what a
+    /// person gives a live run (a model, a runner, the definitions of a `rebind`), before
+    /// anything of it is written.
+    pub(crate) fn check_to_go_on(
+        &self,
+        config: &Config,
+        providers: &Providers<'_>,
+        models: &RunModels,
+        launches: &[Candidate],
+        places: &[Place],
+    ) -> Result<(), ProtocolError> {
+        yunta_domain::config::validate_effective_config_gateways(config, Some(launches))
+            .map_err(gateway_issue_to_protocol_error)?;
+        let policy = self.active_policy();
+        if let Some(policy) = &policy {
+            let judged = launches_judged(launches.to_vec(), providers, policy);
+            let remote = self.is_remote_mode();
+            validate_launches_against_policy(&judged, config, policy, remote)?;
+        }
+        let stopped = what_stops(launches, places, config, models, providers, policy.as_ref());
+        match stopped.first() {
+            Some(problem) => Err(problem.refusal()),
+            None => Ok(()),
+        }
+    }
+
+    /// The workflows the run of `state` reaches, as its `events` recorded them. One `picked` step
+    /// is walked by its own path.
+    pub(crate) fn reached_by_a_run(
+        &self,
+        run_id: &RunId,
+        events: &[Event],
+        state: &RunState,
+        picked: Option<&NodePath>,
+    ) -> Result<ReachedWorkflows, ProtocolError> {
+        let recorded = self.recorded_calls(events)?;
+        let root = self.recorded_root(run_id, state, events)?;
+        let mut reach = self.reach_of_a_run(state, &recorded, !self.is_remote_mode());
+        reach.picked_steps.extend(picked);
+        let name = state.workflow.as_ref().map(WorkflowName::as_str);
+        Ok(reach.from(root, name, None))
+    }
+
+    /// The steps of `reached` that open sessions, those of several reviewers with the reviews that
+    /// stay.
+    pub(crate) fn places_of_a_run(
+        &self,
+        reached: &ReachedWorkflows,
+        events: &[Event],
+        state: &RunState,
+    ) -> Vec<Place> {
+        let (mut places, _) = reached.places(&state.config);
+        for place in places.iter_mut().filter(|place| place.seats.len() > 1) {
+            place.reviewed = reviews_done(events, state, &place.path, place.distinct).models();
+        }
+        places
     }
 
     /// The workflows the calls in `events` entered, as they were then.
@@ -185,23 +370,15 @@ impl Engine {
         state: &RunState,
         stopped: Option<&StoppedSessionView>,
         pick: &ModelPick,
-    ) -> Result<Vec<PickedModel>, ProtocolError> {
+    ) -> Result<ToGoOn, ProtocolError> {
         let pick = for_the_stopped_session(pick, stopped);
         let config = self.run_launch_config(state)?;
         let providers = self.providers(&config);
         let policy = self.active_policy();
         let remote = self.is_remote_mode();
 
-        let recorded = self.recorded_calls(events)?;
-        let root = self.recorded_root(run_id, state, events)?;
-        let mut reach = self.reach_of_a_run(state, &recorded, !remote);
-        reach.picked_steps.extend(&pick.step);
-        let name = state.workflow.as_ref().map(WorkflowName::as_str);
-        let reached = reach.from(root, name, None);
-        let (mut places, _) = reached.places(&config.run);
-        for place in places.iter_mut().filter(|place| place.seats.len() > 1) {
-            place.reviewed = reviewers_that_ran(events, state, &place.path);
-        }
+        let reached = self.reached_by_a_run(run_id, events, state, pick.step.as_ref())?;
+        let places = self.places_of_a_run(&reached, events, state);
         let read = read(&Asked {
             picks: std::slice::from_ref(&pick),
             places: &places,
@@ -216,43 +393,38 @@ impl Engine {
             picks: read.picks,
             ..RunModels::default()
         };
-        let gets_one = |place: &&Place| {
+        let gets_one = |place: &Place| {
             let mut seats = place.seats.iter();
             seats.any(|seat| picked.picked_for(&place.path, seat).is_some())
         };
-        let changed: Vec<&Place> = places.iter().filter(gets_one).collect();
+        let changed: Vec<Place> = places.into_iter().filter(gets_one).collect();
         let mut models = state.models.clone();
         models.picks.extend(picked.picks.iter().cloned());
 
-        for place in &changed {
-            let reviewers = Reviewers::of(place, &config, &models);
-            if let Some(problem) = reviewers.and_then(|them| them.alike(&config.host)) {
-                return Err(problem.refusal());
-            }
-        }
         let check = LaunchCheck::new(self, &config, remote);
-        for place in changed {
+        let mut starts = Vec::new();
+        for place in &changed {
             let reviewed = |seat: &&Seat| place.reviewed.contains_key(&seat.role);
             for seat in place.seats.iter().filter(|seat| !reviewed(seat)) {
-                let candidates = models.candidates(&config.run, place.loads, &place.path, seat);
-                let Some(start) = candidates.first().filter(|start| start.picked) else {
+                let start = models.start(&config.run, place.loads, &place.path, seat);
+                let Some(start) = start.filter(|start| start.origin == Origin::Pick) else {
                     continue;
                 };
                 let issues = check.issues(&start.provider, place.loads);
                 if let Some(issue) = issues.into_iter().next() {
                     return Err(launch_refusal(issue, remote));
                 }
-                yunta_domain::config::validate_effective_config_gateways(
-                    &config,
-                    Some(std::slice::from_ref(start)),
-                )
-                .map_err(gateway_issue_to_protocol_error)?;
-                if let Some(policy) = &policy {
-                    validate_candidate_against_policy(start, &config, policy, remote)?;
-                }
+                starts.push(start);
             }
         }
-        Ok(picked.picks)
+        self.check_to_go_on(&config, &providers, &models, &starts, &changed)?;
+        Ok(ToGoOn {
+            model: picked.picks.first().map(|pick| pick.model.clone()),
+            launches: picked.picks.iter().map(PickedModel::candidate).collect(),
+            picks: picked.picks,
+            warnings: read.warnings,
+            ..ToGoOn::default()
+        })
     }
 }
 

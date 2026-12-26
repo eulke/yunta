@@ -61,7 +61,8 @@ const PANE_TAB_STRIP_PX: f32 = 32.0;
 /// Breadcrumb row height in logical pixels (`24px`).
 const BREADCRUMB_HEIGHT_PX: f32 = 24.0;
 
-/// Leave room around the 18px line for connection and refresh controls.
+/// Leave room around the 18px line for connection and refresh controls. A notice that wraps makes
+/// the row taller.
 const STATUS_BAR_HEIGHT_PX: f32 = 26.0;
 
 /// Maximum number of frame durations retained in the ring buffer (`1,000`).
@@ -2507,8 +2508,8 @@ impl Render for MainWindow {
             div()
                 .id("drawer-backdrop")
                 .absolute()
-                .top(theme.scaled(TITLEBAR_HEIGHT_PX))
-                .bottom(theme.scaled(STATUS_BAR_HEIGHT_PX))
+                .top_0()
+                .bottom_0()
                 .left_0()
                 .right_0()
                 .bg(theme.surface_scrim())
@@ -2524,8 +2525,8 @@ impl Render for MainWindow {
             div()
                 .id("compact-left-drawer")
                 .absolute()
-                .top(theme.scaled(TITLEBAR_HEIGHT_PX))
-                .bottom(theme.scaled(STATUS_BAR_HEIGHT_PX))
+                .top_0()
+                .bottom_0()
                 .left_0()
                 .shadow(theme.shadow(theme.tokens.shadows.md))
                 .child(self.render_left_dock(cx))
@@ -2791,18 +2792,20 @@ impl Render for MainWindow {
             .children(maintenance_banner)
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .flex()
                     .flex_row()
                     .overflow_hidden()
                     .children(left_dock)
                     .children(left_splitter)
-                    .child(center),
+                    .child(center)
+                    // The bar of the title and the line under the page stay in sight and in reach.
+                    .children(mask)
+                    .children(left_drawer),
             )
             .child(status_bar)
             .children(notice)
-            .children(mask)
-            .children(left_drawer)
             .children(popover)
             .child(self.palette.clone())
             .child(self.confirmation.clone());

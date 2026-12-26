@@ -63,6 +63,11 @@ import { computeLineDiff, type DiffPreviewLine } from "./yamlDiff";
 
 export type SettingsScope = "person" | "project" | "organization";
 
+export interface SettingsSearchParams {
+  /** The runner whose list of who takes over opens with the page. */
+  takes_over_from?: string;
+}
+
 function isConfigSourceView(val: unknown): val is ConfigSourceView {
   return typeof val === "object" && val !== null && "source" in val && "scope" in val;
 }

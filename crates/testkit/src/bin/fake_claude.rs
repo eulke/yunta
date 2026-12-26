@@ -95,17 +95,7 @@ fn main() -> ExitCode {
     let mut stdout = io::stdout();
 
     let session_id = resume_arg.unwrap_or_else(|| script.session_id.clone());
-    let mut init_frame = json!({
-        "type": "system",
-        "subtype": "init",
-        "session_id": session_id,
-    });
-    if let Some(model) = &script.resolved_model {
-        if let Some(obj) = init_frame.as_object_mut() {
-            obj.insert("model".to_string(), json!(model));
-        }
-    }
-    emit(&mut stdout, &init_frame);
+    let mut session_model = script.resolved_model.clone();
 
     let kept = KeptConversation::at(
         home().join(format!(".claude/projects/tree/{session_id}.jsonl")),
@@ -142,9 +132,19 @@ fn main() -> ExitCode {
         );
         let actions = yunta_testkit::script::citing_a_source_of(trimmed, actions);
         turn_idx += 1;
+        let mut answering_model = session_model.clone();
+
+        let mut init_frame = json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": session_id,
+        });
+        name_model(&mut init_frame, session_model.as_deref());
+        emit(&mut stdout, &init_frame);
 
         let mut interrupted = false;
         let mut failed_msg: Option<String> = None;
+        let mut refused: Option<String> = None;
         let mut last_usage: Option<Value> = None;
 
         for action in actions {
@@ -153,23 +153,29 @@ fn main() -> ExitCode {
                     kept.note(&text);
                     emit(
                         &mut stdout,
-                        &json!({
-                            "type": "assistant",
-                            "session_id": session_id,
-                            "message": {
-                                "role": "assistant",
-                                "content": [{ "type": "text", "text": text }]
-                            }
-                        }),
+                        &said_by(
+                            answering_model.as_deref(),
+                            json!({
+                                "type": "assistant",
+                                "session_id": session_id,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [{ "type": "text", "text": text }]
+                                }
+                            }),
+                        ),
                     );
                 }
                 TurnAction::StreamedVoice { chunks } => {
+                    let mut message = json!({ "role": "assistant", "content": [] });
+                    name_model(&mut message, answering_model.as_deref());
                     emit(
                         &mut stdout,
                         &json!({
                             "type": "stream_event",
                             "session_id": session_id,
-                            "event": { "type": "message_start" }
+                            "parent_tool_use_id": null,
+                            "event": { "type": "message_start", "message": message }
                         }),
                     );
                     let mut full = String::new();
@@ -192,14 +198,17 @@ fn main() -> ExitCode {
                     // `assistant` message frame after the stream deltas; the driver must deduplicate it.
                     emit(
                         &mut stdout,
-                        &json!({
-                            "type": "assistant",
-                            "session_id": session_id,
-                            "message": {
-                                "role": "assistant",
-                                "content": [{ "type": "text", "text": full }]
-                            }
-                        }),
+                        &said_by(
+                            answering_model.as_deref(),
+                            json!({
+                                "type": "assistant",
+                                "session_id": session_id,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [{ "type": "text", "text": full }]
+                                }
+                            }),
+                        ),
                     );
                 }
                 TurnAction::HangSilent => {
@@ -234,15 +243,18 @@ fn main() -> ExitCode {
                     last_usage = Some(u.clone());
                     emit(
                         &mut stdout,
-                        &json!({
-                            "type": "assistant",
-                            "session_id": session_id,
-                            "message": {
-                                "role": "assistant",
-                                "content": [],
-                                "usage": u,
-                            }
-                        }),
+                        &said_by(
+                            answering_model.as_deref(),
+                            json!({
+                                "type": "assistant",
+                                "session_id": session_id,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [],
+                                    "usage": u,
+                                }
+                            }),
+                        ),
                     );
                 }
                 TurnAction::RequestWrite {
@@ -259,19 +271,22 @@ fn main() -> ExitCode {
                     req_counter += 1;
                     emit(
                         &mut stdout,
-                        &json!({
-                            "type": "assistant",
-                            "session_id": session_id,
-                            "message": {
-                                "role": "assistant",
-                                "content": [{
-                                    "type": "tool_use",
-                                    "id": call_id,
-                                    "name": "Write",
-                                    "input": { "file_path": path, "content": content }
-                                }]
-                            }
-                        }),
+                        &said_by(
+                            answering_model.as_deref(),
+                            json!({
+                                "type": "assistant",
+                                "session_id": session_id,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [{
+                                        "type": "tool_use",
+                                        "id": call_id,
+                                        "name": "Write",
+                                        "input": { "file_path": path, "content": content }
+                                    }]
+                                }
+                            }),
+                        ),
                     );
                     emit(
                         &mut stdout,
@@ -326,10 +341,13 @@ fn main() -> ExitCode {
                     }
                     emit(
                         &mut stdout,
-                        &json!({
-                            "type":"assistant","session_id":session_id,
-                            "message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","id":call_id,"input":{"command":command}}]}
-                        }),
+                        &said_by(
+                            answering_model.as_deref(),
+                            json!({
+                                "type":"assistant","session_id":session_id,
+                                "message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","id":call_id,"input":{"command":command}}]}
+                            }),
+                        ),
                     );
                     let req_id = format!("req-{req_counter}");
                     req_counter += 1;
@@ -432,14 +450,17 @@ fn main() -> ExitCode {
                     };
                     emit(
                         &mut stdout,
-                        &json!({
-                            "type": "assistant",
-                            "session_id": session_id,
-                            "message": {
-                                "role": "assistant",
-                                "content": [{ "type": "text", "text": text }]
-                            }
-                        }),
+                        &said_by(
+                            answering_model.as_deref(),
+                            json!({
+                                "type": "assistant",
+                                "session_id": session_id,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [{ "type": "text", "text": text }]
+                                }
+                            }),
+                        ),
                     );
                 }
                 // Answered as voice before the turn runs, by `with_unasked_acts`.
@@ -450,28 +471,34 @@ fn main() -> ExitCode {
                     pairs.sort();
                     emit(
                         &mut stdout,
-                        &json!({
-                            "type": "assistant",
-                            "session_id": session_id,
-                            "message": {
-                                "role": "assistant",
-                                "content": [{ "type": "text", "text": pairs.join("\n") }]
-                            }
-                        }),
+                        &said_by(
+                            answering_model.as_deref(),
+                            json!({
+                                "type": "assistant",
+                                "session_id": session_id,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [{ "type": "text", "text": pairs.join("\n") }]
+                                }
+                            }),
+                        ),
                     );
                 }
                 TurnAction::WaitForInterrupt => {
                     // Signal readiness with a voice delta, then wait for interrupt control_request.
                     emit(
                         &mut stdout,
-                        &json!({
-                            "type": "assistant",
-                            "session_id": session_id,
-                            "message": {
-                                "role": "assistant",
-                                "content": [{ "type": "text", "text": "waiting-interrupt" }]
-                            }
-                        }),
+                        &said_by(
+                            answering_model.as_deref(),
+                            json!({
+                                "type": "assistant",
+                                "session_id": session_id,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [{ "type": "text", "text": "waiting-interrupt" }]
+                                }
+                            }),
+                        ),
                     );
                     for next_line in lines.by_ref() {
                         let Ok(raw) = next_line else {
@@ -503,11 +530,56 @@ fn main() -> ExitCode {
                             "error": "model_not_found",
                             "message": {
                                 "role": "assistant",
+                                "model": "<synthetic>",
                                 "content": [{ "type": "text", "text": words }]
                             }
                         }),
                     );
                     failed_msg = Some(words.to_string());
+                }
+                TurnAction::RefuseRequest => {
+                    refused = Some(refuse_request(
+                        &mut stdout,
+                        &session_id,
+                        session_model.as_deref(),
+                    ));
+                    break;
+                }
+                TurnAction::SwapModel { trigger, .. }
+                    if trigger.as_deref() == Some("refusal")
+                        && std::env::var_os("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK").is_some() =>
+                {
+                    refused = Some(refuse_request(
+                        &mut stdout,
+                        &session_id,
+                        session_model.as_deref(),
+                    ));
+                    break;
+                }
+                TurnAction::SwapModel { to, trigger } => {
+                    let from = session_model.clone().unwrap_or_default();
+                    if let Some(trigger) = trigger {
+                        let flagged = trigger == "refusal";
+                        let mut notice = json!({
+                            "type": "system",
+                            "subtype": "model_fallback",
+                            "session_id": session_id,
+                            "trigger": trigger,
+                            "original_model": from,
+                            "fallback_model": to,
+                            "content": format!("Switched to {to} from {from}"),
+                        });
+                        if let Some(notice) = notice.as_object_mut().filter(|_| flagged) {
+                            notice.insert("subtype".into(), json!("model_refusal_fallback"));
+                            notice.insert("direction".into(), json!("retry"));
+                            notice.insert("scope".into(), json!("session"));
+                        }
+                        emit(&mut stdout, &notice);
+                        if flagged {
+                            session_model = Some(to.clone());
+                        }
+                    }
+                    answering_model = Some(to);
                 }
                 TurnAction::ExitWithCode { code, stderr } => {
                     if !stderr.is_empty() {
@@ -520,7 +592,21 @@ fn main() -> ExitCode {
 
         let result_usage =
             last_usage.unwrap_or_else(|| json!({"input_tokens": 0, "output_tokens": 0}));
-        if let Some(err_msg) = failed_msg {
+        if let Some(words) = refused {
+            emit(
+                &mut stdout,
+                &json!({
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": true,
+                    "stop_reason": "refusal",
+                    "terminal_reason": "api_error",
+                    "session_id": session_id,
+                    "result": words,
+                    "usage": result_usage,
+                }),
+            );
+        } else if let Some(err_msg) = failed_msg {
             emit(
                 &mut stdout,
                 &json!({
@@ -548,6 +634,43 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+/// Says that `model` does not take the request, because it is flagged as unsafe, and that no other
+/// one does. Returns the words, which the end of the turn repeats.
+fn refuse_request(stdout: &mut io::Stdout, session_id: &str, model: Option<&str>) -> String {
+    let model = model.unwrap_or_default();
+    let words = format!(
+        "API Error: {model}'s safeguards flagged this message. Claude Code can't respond to this \
+         message with {model}."
+    );
+    emit(
+        stdout,
+        &json!({
+            "type": "system",
+            "subtype": "model_refusal_no_fallback",
+            "session_id": session_id,
+            "original_model": model,
+            "api_refusal_category": "cyber",
+            "content": "",
+        }),
+    );
+    emit(
+        stdout,
+        &json!({
+            "type": "assistant",
+            "session_id": session_id,
+            "error": "invalid_request",
+            "is_api_error_message": true,
+            "message": {
+                "role": "assistant",
+                "model": "<synthetic>",
+                "stop_reason": "refusal",
+                "content": [{ "type": "text", "text": words }]
+            }
+        }),
+    );
+    words
 }
 
 /// What the CLI does with a call to a tool the launch did not give it: it refuses on its own and
@@ -644,6 +767,24 @@ fn parse_claude_mcp_bridge(args: &[String]) -> Option<(PathBuf, PathBuf)> {
         .find(|w| w.first().and_then(Value::as_str) == Some("--socket"))
         .and_then(|w| w.get(1).and_then(Value::as_str))?;
     Some((bin, PathBuf::from(sock)))
+}
+
+/// `frame`, an answer of the main thread, named as the work of `model`.
+fn said_by(model: Option<&str>, mut frame: Value) -> Value {
+    if let Some(message) = frame.get_mut("message") {
+        name_model(message, model);
+    }
+    if let Some(frame) = frame.as_object_mut() {
+        frame.insert("parent_tool_use_id".into(), Value::Null);
+    }
+    frame
+}
+
+/// Writes `model` in `frame`, when the script says which one it is.
+fn name_model(frame: &mut Value, model: Option<&str>) {
+    if let (Some(frame), Some(model)) = (frame.as_object_mut(), model) {
+        frame.insert("model".into(), json!(model));
+    }
 }
 
 fn emit(stdout: &mut io::Stdout, val: &Value) {

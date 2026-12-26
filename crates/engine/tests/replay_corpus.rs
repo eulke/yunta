@@ -374,12 +374,12 @@ nodes:
         push(
             &mut events,
             EventBody::SessionOpened {
+                goes_on_from: None,
                 node: node.clone(),
                 visit: 1,
                 session: session.clone(),
                 task: None,
                 model: "test".into(),
-                requested_model: None,
                 model_name: None,
                 cli: None,
                 effort: None,

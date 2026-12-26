@@ -323,7 +323,7 @@ async fn options(
     form: &ConfigForm,
 ) -> CliOutput {
     let of_a_model = matches!(path, [group, _, key]
-        if group == "runners" && matches!(key.as_str(), "model" | "effort"));
+        if group == "runners" && matches!(key.as_str(), "model" | "effort" | "fallback"));
     let lists = if of_a_model {
         models::lists(ctx, ModelRefresh::WhenOld).await
     } else {

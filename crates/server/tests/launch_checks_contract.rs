@@ -36,12 +36,12 @@ use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AuditExportPage, AuditExportParams, DecisionResolveParams, DecisionResolveResult,
-    PolicySaveParams, PreflightMode, Role, RunPreflightParams, RunRequest,
+    PolicySaveParams, PreflightMode, Role, RunPreflightParams, RunRequest, RunResumeResult,
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::views::{
-    ExecutionRunner, ExecutionStep, LaunchIssueView, PreflightIssue, PreflightIssueKind,
-    PreflightReport, ProviderStatusView, RunView, WorkflowCheckView,
+    ExecutionFallback, ExecutionRunner, ExecutionStep, LaunchIssueView, PreflightIssue,
+    PreflightIssueKind, PreflightReport, ProviderStatusView, RunView, WorkflowCheckView,
 };
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
@@ -110,9 +110,12 @@ fn launchable_fixture() -> Fixture {
 fn repository(claude_keys: Option<&str>) -> Fixture {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
-    let person = tmp.path().join("person");
     let data = tmp.path().join("data");
-    for dir in [&repo.join(".yunta/workflows"), &person, &data] {
+    for dir in [
+        &repo.join(".yunta/workflows"),
+        &tmp.path().join("person"),
+        &data,
+    ] {
         std::fs::create_dir_all(dir).unwrap();
     }
     std::fs::write(repo.join(".yunta/config.yaml"), PROJECT_CONFIG).unwrap();
@@ -161,11 +164,23 @@ nodes:
         .unwrap();
     }
 
+    let fx = served(tmp);
+    fx.engine
+        .set_provider_factory(ProtocolTestProvider::factory(
+            ProtocolTestMode::AutoFulfill,
+            TestProviderTrace::new(),
+        ));
+    fx
+}
+
+/// A daemon over the repository, the person layer and the data in `tmp`, whose sessions run the
+/// CLIs of the account.
+fn served(tmp: TempDir) -> Fixture {
     let engine = Arc::new(
         Engine::open(
-            repo,
-            person,
-            data,
+            tmp.path().join("repo"),
+            tmp.path().join("person"),
+            tmp.path().join("data"),
             Arc::new(InMemoryForge::new()),
             fixed_clock(),
             true,
@@ -173,10 +188,6 @@ nodes:
         )
         .unwrap(),
     );
-    engine.set_provider_factory(ProtocolTestProvider::factory(
-        ProtocolTestMode::AutoFulfill,
-        TestProviderTrace::new(),
-    ));
     let disp = Dispatcher::new(
         Arc::clone(&engine),
         tmp.path().join("yunta.sock"),
@@ -316,7 +327,8 @@ async fn preview_execution_distinguishes_two_calls_to_the_same_workflow() {
     assert_eq!(alt.provider.as_str(), "codex");
     assert!(alt.model.is_none());
     assert_eq!(alt.rule, "Codex default");
-    assert_eq!(alt.fallback, [RunnerName::parse("builder").unwrap()]);
+    let name = RunnerName::parse("builder").unwrap();
+    assert_eq!(alt.fallback, [ExecutionFallback::Runner { name }]);
     let changed = RunRequest {
         runners: BTreeMap::from([("left/work".into(), RunnerName::parse("alternate").unwrap())]),
         ..named("pair")
@@ -367,14 +379,12 @@ async fn preview_replaces_an_unavailable_default_for_exactly_one_run() {
         .iter()
         .filter_map(|e| match &e.body {
             EventBody::SessionOpened {
-                provider,
-                requested_model,
-                ..
-            } => Some((provider.as_str(), requested_model.as_deref())),
+                provider, model, ..
+            } => Some((provider.as_str(), model.as_str())),
             _ => None,
         })
         .collect();
-    assert_eq!(launched, [("codex", Some("gpt-5.3-codex"))]);
+    assert_eq!(launched, [("codex", "gpt-5.3-codex")]);
     assert_eq!(
         std::fs::read_to_string(fx.tmp.path().join(PROJECT_CONFIG_PATH)).unwrap(),
         config
@@ -2672,6 +2682,41 @@ fn offer(fx: &Fixture, provider: &str, ids: &[&str]) {
         .record_models(&HostConfig::default(), &provider, offered);
 }
 
+/// `config.check` reads every list of the configuration, whoever uses it: an entry with a level
+/// written wrong is refused in the words of the start, once its provider has listed the model.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/model_picks.rs`
+#[tokio::test]
+async fn config_check_says_the_level_written_wrong_in_a_list() {
+    let fx = launchable_fixture();
+    write(
+        &fx,
+        PROJECT_CONFIG_PATH,
+        &format!(
+            "{PROJECT_CONFIG}  unused:\n    provider: claude\n    \
+             fallback: [\"claude/opus:hgih\", claude/claude-opus-5-6]\n"
+        ),
+    );
+    let check = || async {
+        let check = call_rpc(&fx.disp, "config.check", json!({})).await;
+        let check: WorkflowCheckView = serde_json::from_value(check).unwrap();
+        let said = check.diagnostics.into_iter();
+        said.map(|it| (it.rule, it.message, it.fix))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(check().await, [], "nobody listed a model yet");
+
+    offer(&fx, "claude", &["claude-sonnet-5", "claude-opus-5-6"]);
+    assert_eq!(
+        check().await,
+        [(
+            "effort_not_offered".to_owned(),
+            "unused falls back to `claude/opus:hgih`, and Opus 5.6 has no Hgih.".to_owned(),
+            "Use Low or High.".to_owned()
+        )]
+    );
+}
+
 /// `ship` with its inputs and `picks` for its sessions, each as a person writes one.
 fn ship_with(picks: &[&str]) -> RunRequest {
     RunRequest {
@@ -2784,11 +2829,194 @@ async fn a_model_goes_with_a_start_an_answer_and_a_resume() {
     let stop = answer(&answered.run, "stop", None);
     call_rpc(&fx.disp, "decision.resolve", stop).await;
     let resume = json!({ "run_id": run.id, "model": { "model": "claude-sonnet-5" } });
-    let done: RunView =
+    let resumed: RunResumeResult =
         serde_json::from_value(call_rpc(&fx.disp, "run.resume", resume).await).unwrap();
+    let done = resumed.run;
     assert_eq!(done.status, RunStatus::Finished, "{done:#?}");
     let ran: Vec<_> = done.sessions.iter().map(|each| &each.model_name).collect();
     assert_eq!(ran, ["Opus 5.6", "Haiku 5.5", "Sonnet 5"]);
+}
+
+/// Whatever a person gives a run that is already going is read against the lists as a start
+/// reads it, and the answer says what the launch report would: the model of a retry or a resume,
+/// the runner of a resume, and the definition a `rebind` applies with the runners it adds to take
+/// over. An answer sent again says the same as the first.
+///
+/// Reached by: `crates/engine/src/live_models.rs`, `crates/engine/src/model_picks.rs`, `crates/engine/src/engine.rs`, `crates/domain/src/resolution.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_run_that_goes_on_says_the_warnings_of_a_start() {
+    let fx = launchable_fixture();
+    offer(&fx, "claude", &["claude-sonnet-5", "claude-opus-5-6"]);
+    let quota = ProtocolTestMode::QuotaExhaustedFirst { fail_count: 6 };
+    let factory = ProtocolTestProvider::factory(quota, TestProviderTrace::new());
+    fx.engine.set_provider_factory(factory);
+    let spare = "  spare:\n    provider: claude\n    model: claude-haiku-9-7\n";
+    write(
+        &fx,
+        PROJECT_CONFIG_PATH,
+        &format!("{PROJECT_CONFIG}{spare}"),
+    );
+    let unlisted = |id: &str| {
+        json!([format!(
+            "Claude Code does not list `{id}`. Yunta passes it as you wrote it."
+        )])
+    };
+    let request = RunRequest {
+        gates: BTreeMap::from([(
+            GateId::parse("entry").unwrap(),
+            OptionId::parse("go").unwrap(),
+        )]),
+        ..ship_with(&["claude/claude-haiku-9-9"])
+    };
+    let report = call_rpc(&fx.disp, "run.preflight", json!(request)).await;
+    let said = report["warnings"].as_array().unwrap();
+    assert!(
+        said.contains(&unlisted("claude-haiku-9-9")[0]),
+        "{report:#}"
+    );
+
+    let run = call_rpc(&fx.disp, "run.start", json!(request)).await;
+    let run_id = run["id"].clone();
+    let haiku = json!({ "provider": "claude", "model": "claude-haiku-9-9" });
+    let answer = |run: &Value, option: &str, model: &Value| {
+        let mut decisions = run["decisions"].as_array().unwrap().iter();
+        let open = decisions.find(|decision| decision["open"] == true);
+        json!({
+            "run_id": run_id,
+            "decision_id": open.expect("the run waits on its failure")["id"],
+            "option": option,
+            "model": model,
+        })
+    };
+
+    let retry = answer(&run, "retry", &haiku);
+    let retried = call_rpc(&fx.disp, "decision.resolve", retry.clone()).await;
+    let again = call_rpc(&fx.disp, "decision.resolve", retry).await;
+    for answered in [&retried, &again] {
+        assert_eq!(answered["picked"]["name"], "Haiku 9.9");
+        assert_eq!(answered["warnings"], unlisted("claude-haiku-9-9"));
+    }
+
+    let stop = answer(&retried["run"], "stop", &Value::Null);
+    let stopped = call_rpc(&fx.disp, "decision.resolve", stop).await;
+    assert!(stopped.get("warnings").is_none(), "{stopped:#}");
+    let with_a_model = json!({ "run_id": run_id, "model": haiku });
+    let resumed = call_rpc(&fx.disp, "run.resume", with_a_model).await;
+    assert_eq!(resumed["model"]["name"], "Haiku 9.9");
+    assert_eq!(resumed["warnings"], unlisted("claude-haiku-9-9"));
+
+    let mut run = resumed["run"].clone();
+    for (now, model) in [
+        ("model: claude-haiku-9-8", "claude-haiku-9-8"),
+        ("model: sonnet\n    fallback: [spare]", "claude-haiku-9-7"),
+    ] {
+        let changed = PROJECT_CONFIG.replace("model: sonnet", now);
+        write(&fx, PROJECT_CONFIG_PATH, &format!("{changed}{spare}"));
+        let rebind = answer(&run, "rebind", &Value::Null);
+        let rebound = call_rpc(&fx.disp, "decision.resolve", rebind.clone()).await;
+        let again = call_rpc(&fx.disp, "decision.resolve", rebind).await;
+        for answered in [&rebound, &again] {
+            assert_eq!(answered["rebound"][0]["runner"], "builder", "{now}");
+            assert_eq!(answered["warnings"], unlisted(model), "{now}");
+        }
+        run = rebound["run"].clone();
+    }
+
+    let stop = answer(&run, "stop", &Value::Null);
+    call_rpc(&fx.disp, "decision.resolve", stop).await;
+    let with_a_runner = json!({ "run_id": run_id, "runner_override": "spare" });
+    let resumed = call_rpc(&fx.disp, "run.resume", with_a_runner).await;
+    assert_eq!(resumed["run"]["status"], "finished", "{resumed:#}");
+    assert_eq!(resumed["model"]["name"], "Haiku 9.7", "{resumed:#}");
+    assert_eq!(resumed["warnings"], unlisted("claude-haiku-9-7"));
+}
+
+/// A start asks a provider nobody asked yet for its models, and the report a person reads before
+/// it asks nobody. So the answer of the start says what its own check warns about. The same start
+/// sent again checks nothing, and answers the run alone.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/protocol/src/methods.rs`, `crates/engine/src/launches.rs`, `crates/engine/src/engine.rs`
+#[cfg(unix)]
+#[tokio::test]
+async fn a_start_says_the_warnings_of_its_own_check() {
+    use yunta_testkit::models::{plant_cli, DoubleModel};
+
+    let fx = served(launchable_fixture().tmp);
+    let bin = fx.tmp.path().join("home/.local/bin");
+    let sonnet = DoubleModel::new("claude-sonnet-5", "Sonnet 5", &["low", "high"]);
+    plant_cli(&bin, KnownCli::Claude, &[sonnet]);
+    let request = RunRequest {
+        models: vec!["claude/claude-haiku-9-9".parse().unwrap()],
+        idempotency_key: Some("haiku".into()),
+        ..named("launch")
+    };
+    let report: PreflightReport =
+        serde_json::from_value(call_rpc(&fx.disp, "run.preflight", json!(request)).await).unwrap();
+    assert!(report.ok() && report.warnings.is_empty(), "{report:#?}");
+
+    let started = call_rpc(&fx.disp, "run.start", json!(request)).await;
+    assert_eq!(started["status"], "waiting", "{started:#}");
+    assert_eq!(
+        started["warnings"],
+        json!(["Claude Code does not list `claude-haiku-9-9`. Yunta passes it as you wrote it."]),
+        "{started:#}"
+    );
+    let mut again = call_rpc(&fx.disp, "run.start", json!(request)).await;
+    assert!(again.get("warnings").is_none(), "{again:#}");
+    again["warnings"] = started["warnings"].clone();
+    assert_eq!(again, started, "the key gives back its run");
+}
+
+/// The runner a person names for a resume can be of a provider nobody asked for its models. Its
+/// CLI is asked before the run goes on, as a start asks one, so the answer warns of a model that
+/// CLI does not list. A CLI that gives no list stops nothing.
+///
+/// Reached by: `crates/server/src/dispatch.rs`, `crates/engine/src/launches.rs`, `crates/engine/src/model_lists.rs`
+#[cfg(unix)]
+#[tokio::test]
+async fn a_resume_asks_the_provider_of_the_runner_it_names() {
+    use yunta_testkit::models::{break_cli, plant_cli, starts, DoubleModel};
+
+    let fx = served(launchable_fixture().tmp);
+    let bin = fx.tmp.path().join("home/.local/bin");
+    let astra = DoubleModel::new("gpt-6.3-astra", "GPT 6.3 Astra", &["low", "high"]);
+    let codex = plant_cli(&bin, KnownCli::Codex, &[astra]);
+    let [claude, agy] =
+        [KnownCli::Claude, KnownCli::Antigravity].map(|cli| plant_cli(&bin, cli, &[]));
+    for signed_out in [&claude, &agy] {
+        break_cli(signed_out, "not signed in");
+    }
+    let spares = "  spare:\n    provider: codex\n    model: gpt-6.9-nova\n  silent:\n    provider: antigravity\n    model: gemini-9-neon\n";
+    write(
+        &fx,
+        PROJECT_CONFIG_PATH,
+        &format!("{PROJECT_CONFIG}{spares}"),
+    );
+    // The step fails, for nobody is signed in to its CLI. Its question waits before and after
+    // each resume, so no session starts a CLI after that.
+    let request = RunRequest {
+        gates: BTreeMap::from([(
+            GateId::parse("entry").unwrap(),
+            OptionId::parse("go").unwrap(),
+        )]),
+        ..named("launch")
+    };
+    let run = call_rpc(&fx.disp, "run.start", json!(request)).await;
+    for (runner, warnings) in [
+        (
+            "spare",
+            json!(["Codex does not list `gpt-6.9-nova`. Yunta passes it as you wrote it."]),
+        ),
+        ("silent", Value::Null),
+    ] {
+        call_rpc(&fx.disp, "run.stop", json!({ "run_id": run["id"] })).await;
+        let asked = (starts(&codex), starts(&agy));
+        let resume = json!({ "run_id": run["id"], "runner_override": runner });
+        let resumed = call_rpc(&fx.disp, "run.resume", resume).await;
+        assert_eq!(resumed["run"]["status"], "waiting", "{resumed:#}");
+        assert_eq!(resumed["warnings"], warnings, "{resumed:#}");
+        assert_ne!((starts(&codex), starts(&agy)), asked, "{runner} was asked");
+    }
 }
 
 /// A run a schedule starts is judged by the version its configuration's rule stands for that

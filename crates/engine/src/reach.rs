@@ -3,8 +3,11 @@
 //! A preflight, a start and the checks of a live run walk the same graph here, so what one of
 //! them asks about a step the others ask too. The walk visits a called workflow once for each
 //! depth, unless the request or the run says something of one path to it (a runner, a picked
-//! model, the workflow a call recorded): that path is walked on its own.
+//! model, a taken seat, the workflow a call recorded): that path is walked on its own.
 //! [`ReachedWorkflows::places`] is the walk path by path, for whoever names a step.
+//!
+//! [`seats`] is the one answer to who has the seat of a step. The launch, the checks and every
+//! view ask it, so what a person sees in a step is what starts there.
 //!
 //! [`ReachedWorkflows::sessions`] is what every check of a launch reads: the models each session
 //! can launch with, a person's picks and the runners' fallbacks included. A check that read
@@ -35,6 +38,8 @@ pub(crate) struct Reach<'a> {
     pub(crate) runners: &'a BTreeMap<String, RunnerName>,
     /// The steps people pick a model for.
     pub(crate) picked_steps: Vec<&'a NodePath>,
+    /// The runners people resumed a live run with, by the step whose seat they have.
+    pub(crate) taken_seats: Option<&'a BTreeMap<NodePath, RunnerName>>,
     /// The workflows the calls of a live run recorded, by the call's path and by name.
     pub(crate) recorded: Option<&'a RecordedCalls>,
 }
@@ -55,19 +60,33 @@ pub(crate) struct ReachedWorkflows {
     /// Each call of the workflow at the same position: its node and the position of the
     /// workflow it runs.
     calls: Vec<Vec<(NodeId, usize)>>,
+    taken_seats: BTreeMap<NodePath, RunnerName>,
     /// Why a call was not followed, in the order the walk met them.
     pub(crate) refusals: Vec<ProtocolError>,
 }
 
 /// A step that opens sessions, at one of the paths that lead to it.
+#[derive(Debug)]
 pub(crate) struct Place {
     pub(crate) path: NodePath,
     pub(crate) loads: LoadsPolicy,
     pub(crate) seats: Vec<Seat>,
     pub(crate) distinct: Option<Distinct>,
-    /// What each reviewer whose review stays ran, by its role: no pick reaches it, and the others
-    /// must differ from it. Empty but in the check of a live run, which fills it.
-    pub(crate) reviewed: BTreeMap<RunnerName, ExactModel>,
+    /// The models that wrote each review that stays, by its reviewer's role: no pick reaches it,
+    /// and the others must differ from it. Empty but in the check of a live run, which fills it.
+    pub(crate) reviewed: BTreeMap<RunnerName, Vec<ExactModel>>,
+}
+
+impl Place {
+    /// What its session in `seat` can launch with, in order. Nothing takes over from a reviewer
+    /// that must differ from the others: it could be what another one runs.
+    pub(crate) fn line(&self, config: &Config, models: &RunModels, seat: &Seat) -> Vec<Candidate> {
+        let mut line = models.line(config, self.loads, &self.path, seat);
+        if self.distinct.is_some() {
+            line.truncate(1);
+        }
+        line
+    }
 }
 
 /// One session a step opens and the models it can launch with, in order.
@@ -98,7 +117,10 @@ impl Reach<'_> {
         name: Option<&str>,
         at: Option<&NodePath>,
     ) -> ReachedWorkflows {
-        let mut reached = ReachedWorkflows::default();
+        let mut reached = ReachedWorkflows {
+            taken_seats: self.taken_seats.cloned().unwrap_or_default(),
+            ..ReachedWorkflows::default()
+        };
         let depth = at.map_or(0, |path| u32::try_from(path.depth()).unwrap_or(u32::MAX));
         let stack: Vec<String> = name.into_iter().map(str::to_owned).collect();
         let mut positions = BTreeMap::new();
@@ -163,6 +185,7 @@ impl Reach<'_> {
         };
         self.runners.keys().any(runner_of)
             || self.picked_steps.iter().any(|step| covers(step))
+            || (self.taken_seats).is_some_and(|taken| taken.keys().any(covers))
             || self
                 .recorded
                 .is_some_and(|calls| calls.by_path.keys().any(covers))
@@ -215,7 +238,9 @@ impl ReachedWorkflows {
                 return (places, true);
             };
             for (id, node) in &workflow.nodes {
-                let Some(place) = place(below(prefix.as_ref(), id), node, workflow, config) else {
+                let path = below(prefix.as_ref(), id);
+                let taken = &self.taken_seats;
+                let Some(place) = place(path, node, workflow, config, taken) else {
                     continue;
                 };
                 if places.len() == PATH_LIMIT {
@@ -241,13 +266,14 @@ impl ReachedWorkflows {
         for (workflow, prefix) in self.workflows.iter().zip(&self.at) {
             for (id, node) in &workflow.nodes {
                 let path = below(prefix.as_ref(), id);
-                let Some(place) = place(path, node, workflow, &config.run) else {
+                let taken = &self.taken_seats;
+                let Some(place) = place(path, node, workflow, &config.run, taken) else {
                     continue;
                 };
                 sessions.extend(place.seats.iter().map(|seat| ReachedSession {
                     step: place.path.clone(),
                     loads: place.loads,
-                    candidates: models.candidates(&config.run, place.loads, &place.path, seat),
+                    candidates: place.line(config, models, seat),
                 }));
             }
         }
@@ -255,17 +281,18 @@ impl ReachedWorkflows {
     }
 }
 
-/// `node` of `workflow` at `path`, when it opens sessions.
+/// `node` of `workflow` at `path`, when it opens sessions. `taken` as [`seats`] reads it.
 pub(crate) fn place(
     path: NodePath,
     node: &Node,
     workflow: &Workflow,
     config: &RunConfig,
+    taken: &BTreeMap<NodePath, RunnerName>,
 ) -> Option<Place> {
     node.runs_session().then(|| Place {
-        path,
         loads: loads(node, &workflow.defaults, config),
-        seats: seats(node, &workflow.defaults, config),
+        seats: seats(&path, node, &workflow.defaults, config, taken),
+        path,
         distinct: distinct(&node.kind),
         reviewed: BTreeMap::new(),
     })
@@ -283,8 +310,19 @@ pub(crate) fn loads(node: &Node, defaults: &WorkflowDefaults, config: &RunConfig
     of_step.or(defaults.loads).unwrap_or(config.default_loads)
 }
 
-/// The sessions a visit of `node` opens: the default one when it names no runner.
-pub(crate) fn seats(node: &Node, defaults: &WorkflowDefaults, config: &RunConfig) -> Vec<Seat> {
+/// The sessions a visit of `node`, at `path`, opens: the one of the runner a person resumed with
+/// when it has `taken` that step, else the ones the workflow says, and the default one when it
+/// names no runner.
+pub(crate) fn seats(
+    path: &NodePath,
+    node: &Node,
+    defaults: &WorkflowDefaults,
+    config: &RunConfig,
+    taken: &BTreeMap<NodePath, RunnerName>,
+) -> Vec<Seat> {
+    if let Some(runner) = taken.get(path) {
+        return vec![Seat::alone(runner.clone())];
+    }
     let named = node.seats(defaults);
     if !named.is_empty() || !node.runs_session() {
         return named;

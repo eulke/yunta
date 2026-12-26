@@ -49,7 +49,7 @@ Choose **Validate** to check the draft. Open **Preview diff** to compare it with
 Under **Runners**, each row says what a runner uses, the version it stands for and what takes over **If it can't run**. A workflow asks for a runner by name, so this is where a project decides its models.
 
 - Open the model of a runner to change it. **Latest version** holds the rules: **Default** leaves the choice to the CLI, and a family such as **Opus** moves to each new version your organization allows. **Fixed version** stays on one version until you change it, and takes an ID you type when the provider does not list it. **Effort** offers the levels of the model the rule stands for.
-- Open **If it can't run** to choose the runners or providers that take over, in order. With none, the run stops and waits for you. These take over when a provider refuses the account, out of quota for example.
+- Open **If it can't run** to choose who takes over, in order, when a provider refuses the account, out of quota for example, or a request it flags. Add another runner, or open **Another model** and pick a model of any provider: it takes the effort of the runner unless the [file](../reference/language.md#fallbacks-and-picks) says another. Each entry can be moved and removed. With an empty list, the run stops and waits for you, and on a flagged request Claude Code and Codex go on with a model they choose.
 - **Add runner** asks for a name and a model. The bin of a row removes a runner of this layer, and asks first when another runner falls back to it.
 - A row says when a newer version than its fixed one is out.
 
@@ -68,7 +68,7 @@ The buttons under the text hold the rest. Each one shows when there is something
 - **Decisions** answers a gate before the run reaches it. With **Ask at every gate**, nothing passes without you. That includes the workflows the run calls, whose gates the list does not show.
 - **Options** holds the values the workflow does not require. A value left at its default is not sent, so the workflow applies its own.
 
-The line under the box says what the run does and when it asks you. The steps below it show the same path, and **Details** lists the paths it writes, the protected ones and the repository. A warning under the steps does not stop the run. It says, for example, that the provider of a model in use ran out of quota in the last hour. Until you write, **Start from a recent run** offers the request and workflow of an earlier one.
+The line under the box says what the run does and when it asks you. The steps below it show the same path, and **Details** lists the paths it writes, the protected ones and the repository. A warning under the steps does not stop the run. It says, for example, that the provider of a model in use ran out of quota in the last hour. The start checks again, and the page of the run says any warning this screen had not shown. Until you write, **Start from a recent run** offers the request and workflow of an earlier one.
 
 - **Start run** waits for no check. When a value is missing, the screen names it and moves you to its field.
 - When a model, or one it falls back to, cannot launch on this machine, or a step names a runner your configuration does not declare, a notice says why and offers a model that can. After you fix the provider, choose **Check again**. A warning beside a model describes a past refusal and cannot confirm the current balance. In **Providers**, administrators use **Probe** to check a provider's setup and **Test with one turn** to send it one paid turn.
@@ -104,6 +104,17 @@ A run reads as one thread. Your request comes first, and each step is a row unde
 
 The words of the agents stay with the run, so an earlier attempt still opens after you restart Yunta.
 
+### When another model answers
+
+The row of a step says the model that works in it. That model can change in the middle of the work. The runner's `fallback` takes over when an account runs out of quota or a request is flagged, and with nobody left there a CLI can go on with another model by itself.
+
+The row then says both, `builder · Opus 5.6 → Opus 4.8`. Inside it, a line says where the other model came in and why, and a dashed line runs beside what that model does until yours is back. Everything it writes ends with its name. When the step is over and its row says what came of it, a sign with two arrows stays beside the time. Point at it to read who worked.
+
+- Press that line to read what happened: `Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Opus 4.8.`
+- After a flagged request, **Choose who takes over** opens the list of that runner in **Settings**. Whoever you put there takes the next one, before the CLI chooses. Go back in the browser to return to the run where you left it. The link does not show for a reviewer that must differ from the others, whom nobody takes over from, or when you cannot change the project's configuration.
+- **Record** says it for the whole run: who ran each step in **Steps**, each session in **Usage**, and every model that answered in **Receipt**.
+- An answer of the side chat says under it who wrote it, when that is not the model that answers there now.
+
 ### Write to an agent
 
 The box at the bottom names the agent it writes to, such as **To cap · builder**. Press the name to choose another agent at work. Write the message and choose **Send**. **Accepted by Yunta** means that Yunta has the message. The agent's reply appears in its row.
@@ -133,7 +144,7 @@ If the run changes while you read, nothing is signed. Choose **Read again** to s
 
 ### Answer a failure or a limit
 
-A step that failed stays open in the thread with its output, its attempts and its exit code. The box asks how the run goes on. The buttons are the engine's own options, so `yunta decide` and the other apps show the same words:
+A step that failed stays open in the thread with its output, its attempts and its exit code. The box says why it failed and asks how the run goes on. Once you answer, the last line of the step keeps saying why. The buttons are the engine's own options, so `yunta decide` and the other apps show the same words:
 
 | Option | What it does |
 | --- | --- |

@@ -20,6 +20,7 @@ use yunta_domain::id::{DecisionId, RunId};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::Role;
 use yunta_protocol::views::{RunView, VoiceMessage};
+use yunta_render::plan::goes_on_lines;
 use yunta_render::run_window::{Call, Link};
 
 use super::evidence::{About, Section};
@@ -120,6 +121,20 @@ impl TuiApp {
         self.take_turn(run, turn)
     }
 
+    /// Opens the run that a person started just now, which says the `warnings` of its start.
+    pub(in crate::state) fn open_started_run(
+        &mut self,
+        run: &RunId,
+        warnings: &[String],
+        at: StartsAt,
+    ) -> UpdateOutcome {
+        let opened = self.open_run(run, at);
+        if let Some(screen) = self.run_screens.shown_mut() {
+            screen.window.began_with(warnings);
+        }
+        opened
+    }
+
     /// Opens a listed run at the decision its row offers.
     pub(in crate::state) fn open_the_decision_of(&mut self, run: &RunView) -> UpdateOutcome {
         let decision = self.run_row(run).decision.map(|waits| waits.id.clone());
@@ -128,9 +143,10 @@ impl TuiApp {
     }
 
     /// Lets the window go once another screen took its place. The editor of a workflow comes back
-    /// to it.
+    /// to it, and so does whoever went to choose who takes over.
     pub(in crate::state) fn leave_the_run_left_behind(&mut self) {
-        let stays = matches!(self.screen, ScreenId::Run | ScreenId::EditorDiagnostics);
+        let stays = matches!(self.screen, ScreenId::Run | ScreenId::EditorDiagnostics)
+            || self.choosing_takeover.is_some();
         if !stays && self.run_screens.shown.is_some() {
             self.run_screens.leave_the_shown(self.now);
         }
@@ -364,8 +380,14 @@ impl TuiApp {
                 outcome.exit = wanted.exit;
                 outcome.foreground = wanted.foreground;
             }
-            Some(Wants::Run(next)) => {
-                self.notice = Some(format!("Run {} started.", next.short_id()));
+            Some(Wants::StartedRun {
+                run: next,
+                warnings,
+            }) => {
+                let started = format!("Run {} started.", next.short_id());
+                let warnings = goes_on_lines(None, &warnings);
+                let says: Vec<_> = std::iter::once(started).chain(warnings).collect();
+                self.notice = Some(says.join("\n"));
             }
             _ => {}
         }
@@ -396,6 +418,14 @@ impl TuiApp {
                 self.run_screens.came_through.push(run.clone());
                 return self.open_run(&next, StartsAt::Reading);
             }
+            Wants::StartedRun {
+                run: next,
+                warnings,
+            } => {
+                self.run_screens.came_through.push(run.clone());
+                return self.open_started_run(&next, &warnings, StartsAt::Reading);
+            }
+            Wants::WhoTakesOver { runner } => return self.choose_who_takes_over(runner),
             Wants::NewRun { request } => {
                 if let Some(read) = self.shown_run() {
                     return self.follow_in_new_run(&read, &request);
@@ -470,7 +500,7 @@ impl TuiApp {
         }
     }
 
-    fn shown_run(&self) -> Option<RunView> {
+    pub(in crate::state) fn shown_run(&self) -> Option<RunView> {
         self.run_screens.shown()?.window.run().cloned()
     }
 

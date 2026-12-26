@@ -5,6 +5,7 @@
 //! The runners of a layer have lines among its fields and rules of their own: [`runners`].
 
 mod controls;
+pub(crate) mod fallbacks;
 pub(crate) mod runners;
 #[cfg(test)]
 mod tests;

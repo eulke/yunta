@@ -21,10 +21,11 @@ use yunta_protocol::thread::{ChangedLine, ChangedLineKind, RunPlan, ThreadEntry,
 use yunta_protocol::views::{
     DecisionView, NoteAnswerView, NoteState, PartDiffState, RunTargetView, RunView,
 };
+use yunta_render::relay::step_agents;
 use yunta_render::run_window::evidence::{self, RoundBefore};
 use yunta_render::run_window::record::{self, Count, Fact, ReceiptStanding};
 use yunta_render::run_window::{LineTone, TonedLine};
-use yunta_render::views::{checks_failed, session_model};
+use yunta_render::views::checks_failed;
 use yunta_testkit::run_thread::RecordedRun;
 
 /// Set it to write the file instead of comparing with it.
@@ -52,6 +53,7 @@ fn the_words_of_every_recorded_run_are_the_ones_on_file() {
             "explains": standing.explains().iter().map(toned).collect::<Vec<_>>(),
         })),
         "targets": targets(),
+        "events": events(),
         "failures": failures(),
         "sentences": sentences(),
         "code": code(),
@@ -196,7 +198,7 @@ fn usage_says(run: &RunView) -> Value {
             "session": spent.session.id,
             "about": spent.about(),
             "marks": spent.marks(),
-            "model": session_model(spent.session),
+            "figure": spent.figure().to_string(),
             "counts": Count::ALL.map(|count| json!({
                 "name": count.name(),
                 "value": spent.count(count),
@@ -213,14 +215,14 @@ fn usage_says(run: &RunView) -> Value {
 
 fn steps_say(run: &RunView, entries: &[ThreadEntry]) -> Value {
     let steps = record::steps_in_order(run).into_iter().map(|node| {
-        let agents = record::agents_of(run, node).into_iter();
+        let agents = step_agents(&run.sessions, node).into_iter();
         let decisions = run.decisions.iter().filter(|held| held.node == node.path);
         json!({
             "step": node.path,
             "says": record::step_says(run, node),
             "agents": agents.map(|agent| json!({
                 "role": agent.role,
-                "model": agent.model,
+                "figure": agent.figure.to_string(),
             })).collect::<Vec<_>>(),
             "decisions": decisions.map(|held| json!({
                 "decision": held.id,
@@ -510,6 +512,21 @@ fn targets() -> Value {
             "target": target,
         })
     });
+    cases.into_iter().collect()
+}
+
+/// One event of each kind that says more than its kind, and one a later build may write.
+fn events() -> Value {
+    let cases = [
+        json!({ "kind": "node_started", "visit": 1 }),
+        json!({ "kind": "node_started", "visit": 2 }),
+        json!({ "kind": "decision_resolved", "option": "approve" }),
+        json!({ "kind": "node_routed", "from": "plan", "to": "build" }),
+        json!({ "kind": "run_finished", "outcome": "delivered" }),
+        json!({ "kind": "session_model_resolved", "model_name": "Opus 4.8" }),
+        json!({ "kind": "one_this_build_does_not_know" }),
+    ];
+    let cases = cases.map(|event| json!({ "says": record::event_says(&event), "event": event }));
     cases.into_iter().collect()
 }
 

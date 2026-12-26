@@ -1854,6 +1854,8 @@ nodes:
         fn resumes(&mut self) {
             self.log(EventBody::RunResumed {
                 runner_override: None,
+                step: None,
+                versions: BTreeMap::new(),
             });
         }
 

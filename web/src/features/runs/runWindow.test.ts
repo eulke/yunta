@@ -13,6 +13,7 @@ import type {
   ThreadEntryBody,
 } from "../../protocol/generated";
 import { shownRows } from "../models/modelPicker";
+import { figureNames } from "../models/relay";
 import {
   type Action,
   type Call,
@@ -34,7 +35,7 @@ import {
   type Reaction,
   RunWindow,
   restsFolded,
-  type Said,
+  type TalkLine,
   type Ticket,
   type TonedLine,
   toolsSummary,
@@ -185,6 +186,8 @@ class Screen {
 
   private take(step: Step) {
     switch (step.step) {
+      case "began_with":
+        return this.model.beganWith(step.warnings);
       case "open":
       case "leave":
       case "drop_quote":
@@ -379,18 +382,24 @@ class Screen {
         const { ticket } = this.next("resolve");
         this.at = momentCalled(step.to);
         const run = structuredClone(this.at.run);
-        const { granted, picked } = step;
-        const result = { run, rebound: [], ...(granted && { granted }), ...(picked && { picked }) };
-        return this.react(model.answered(ticket, result, this.now));
+        const { granted, picked, warnings } = step;
+        return this.react(model.answered(ticket, { run, granted, picked, warnings }, this.now));
       }
       case "acted": {
-        const acts = ["stop", "close", "resume", "sync"];
+        const acts = ["stop", "close", "sync"];
         const call = this.nextWhere(({ kind }) => acts.includes(kind));
         this.at = momentCalled(step.to);
         const run = structuredClone(this.at.run);
         return this.react(
           call.kind === "sync" ? model.runRead(run, this.now) : model.runActed(run, this.now),
         );
+      }
+      case "resumed": {
+        this.next("resume");
+        this.at = momentCalled(step.to);
+        const run = structuredClone(this.at.run);
+        const { model: goesOnWith, warnings } = step;
+        return this.react(model.resumed({ run, model: goesOnWith, warnings }, this.now));
       }
       case "granted": {
         this.next("grant");
@@ -406,7 +415,7 @@ class Screen {
         return this.react(model.deleted());
       case "started":
         this.next("start");
-        return this.react(model.started(step.run));
+        return this.react(model.started({ ...this.at.run, id: step.run, warnings: step.warnings }));
       case "keeps":
         this.keeps.set(step.session, step.voice);
         return;
@@ -631,7 +640,9 @@ class Screen {
         return;
       }
       case "session_says":
-        expect(model.said(step.session).map(shownSaid)).toEqual(step.said);
+        expect(model.talk(this.rowOf(step.session), step.session).map(shownSaid)).toEqual(
+          step.said,
+        );
         expect(model.goesFurtherBack(step.session)).toBe(step.further_back ?? false);
         return;
       case "live_line_says":
@@ -680,6 +691,17 @@ class Screen {
       shown.find((message) => message.text === text),
       text,
     ).ticket;
+  }
+
+  /** The sessions of the row that has `session`. */
+  private rowOf(session: string): readonly string[] {
+    const rows = (this.model.thread?.entries ?? []).flatMap(({ body }) =>
+      body.kind === "step" ? [body.sessions] : [],
+    );
+    return found(
+      rows.find((sessions) => sessions.includes(session)),
+      session,
+    );
   }
 
   private exchange(is: (exchange: ExchangeView) => boolean): number {
@@ -781,6 +803,8 @@ function entryLines(entry: ThreadEntryBody): string[] {
     }
     case "outcome":
       return outcomeRows(entry).map(([name, value]) => `${name} ${value}`);
+    case "step":
+      return entry.why ? [entry.why] : [];
     default:
       return [];
   }
@@ -803,8 +827,10 @@ function texts(lines: readonly TonedLine[]): string[] {
 function shownOpens(opens: Opens | null): ShownOpens | null {
   if (!opens) return null;
   switch (opens.kind) {
-    case "run":
-      return { run: opens.run };
+    case "run": {
+      const { run: id, warnings } = opens;
+      return { run: { id, ...(warnings.length > 0 && { warnings: [...warnings] }) } };
+    }
     case "new_run":
       return { new_run: opens.request };
     default:
@@ -886,8 +912,24 @@ function shownConfirmation(seen: Confirmation): Record<keyof ShownConfirmation, 
   };
 }
 
-function shownSaid(said: Said): ShownSaid {
-  if (said.kind !== "tools") return { kind: said.kind, text: said.text };
+function shownSaid(line: TalkLine): ShownSaid {
+  if (line.kind === "relay") {
+    return {
+      kind: "relay",
+      models: figureNames(line.figure),
+      label: line.figure.label ?? "",
+      sentence: line.sentence,
+      ...(line.listOf === null ? {} : { choose: line.listOf }),
+      along: line.along,
+    };
+  }
+  const { said } = line;
+  const along = line.along === null ? {} : { along: line.along };
+  if (said.kind === "output") return { kind: said.kind, text: said.text, ...along };
+  if (said.kind === "prose") {
+    const by = line.by === null ? {} : { by: line.by };
+    return { kind: said.kind, text: said.text, ...by, ...along };
+  }
   return {
     kind: "tools",
     summary: toolsSummary(said.calls) ?? "",
@@ -897,13 +939,14 @@ function shownSaid(said: Said): ShownSaid {
       status,
       ...(took === null ? {} : { took }),
     })),
+    ...along,
   };
 }
 
 function shownChatRow(row: ChatRow): ShownChatRow {
   if (row.kind === "moment") return row;
-  const { question, answer, about, reading, draft, used, problem } = row;
-  const said = Object.entries({ about, reading, draft, used, problem }).filter(
+  const { question, answer, about, reading, by, draft, used, problem } = row;
+  const said = Object.entries({ about, reading, by, draft, used, problem }).filter(
     ([, words]) => words !== null,
   );
   const offers = [

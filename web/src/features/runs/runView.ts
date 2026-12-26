@@ -1,11 +1,4 @@
-import type {
-  DecisionSummaryView,
-  NodeRouteView,
-  RunView,
-  SeatView,
-  SessionView,
-} from "../../protocol/generated";
-import { type InUse, sessionInUse } from "../models/ModelInUse";
+import type { DecisionSummaryView, RunView } from "../../protocol/generated";
 export function runDecision(run: RunView, canApprove: boolean) {
   const open = run.decisions.filter((d) => d.open);
   return (canApprove ? open.find((d) => d.can_resolve !== false) : undefined) ?? open[0];
@@ -26,43 +19,6 @@ export function statusOf(run: RunView, d?: DecisionSummaryView, canApprove = fal
   if (run.status === "waiting")
     return d && canApprove && d.can_resolve !== false ? "Needs you" : "Waiting for an approver";
   return run.outcome ? run.outcome.replaceAll("_", " ") : run.status;
-}
-/** Who works in a step, and the model it runs on. */
-export interface StepAgent {
-  /** The reviewer or the task it is. `null` where every session of the step runs the same. */
-  role: string | null;
-  model: InUse;
-}
-/**
- * What runs the step in this visit of it, or what it starts with until a session opens.
- * Reviewers are told apart always, and tasks once their models differ.
- */
-export function agentsOf(run: RunView, { path, visits, seats = [] }: NodeRouteView): StepAgent[] {
-  const ran = run.sessions.filter(({ node, visit }) => node === path && visit === visits);
-  if (seats.length > 1) {
-    return seats.map((seat) => {
-      // One that had to start again works in the last of its sessions.
-      const session = ran.findLast((one) => sitsAs(one) === seat.role);
-      return { role: seat.role, model: session ? sessionInUse(session) : startsWith(seat) };
-    });
-  }
-  if (ran.length === 0) return seats.map((seat) => ({ role: null, model: startsWith(seat) }));
-  const used = ran.map(sessionInUse);
-  const [one] = used;
-  if (one && new Set(used.map((model) => JSON.stringify(model))).size === 1) {
-    return [{ role: null, model: one }];
-  }
-  return ran.map((session) => ({
-    role: session.accounting?.task ?? session.runner,
-    model: sessionInUse(session),
-  }));
-}
-/** The seat a session takes: the one it reviews as, which a fallback's runner is not. */
-function sitsAs({ runner, accounting }: SessionView): string {
-  return accounting?.review_role ?? runner;
-}
-function startsWith({ cli, model }: SeatView): InUse {
-  return { cli: cli ?? null, words: model, tookOver: null };
 }
 export function focusStep(run: RunView, d?: DecisionSummaryView) {
   return (

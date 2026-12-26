@@ -11,15 +11,36 @@
 //! number, which is why nothing that arrives above or below moves what is under their eyes.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use ratatui::text::Line;
 use surco_term::{ColorDepth, GlyphSet};
 use yunta_domain::id::{DecisionId, NodePath, RunId, SessionId, TaskId};
 use yunta_protocol::thread::ThreadEntry;
-use yunta_render::run_window::{KeptNote, Press, Said, Ticket};
+use yunta_render::relay::Relay;
+use yunta_render::run_window::{KeptNote, Press, TalkLine, Ticket};
 
 use super::Keyboard;
+
+/// A line of an entry where another model comes in. The entry is part of it because a later one
+/// can begin with the same line.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct RelayAt {
+    entry: String,
+    session: SessionId,
+    nth: usize,
+}
+
+impl RelayAt {
+    pub(crate) fn of(relay: &Relay, entry: &str) -> Self {
+        Self {
+            entry: entry.to_string(),
+            session: relay.session.clone(),
+            nth: relay.nth,
+        }
+    }
+}
 
 /// Something a key opens, presses or writes in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +57,12 @@ pub(crate) enum Stop {
     Words(String),
     Step(String),
     FurtherBack(SessionId),
+    Relay(RelayAt),
+    /// Who takes over from a runner, in the open line of one that did.
+    TakesOver {
+        at: RelayAt,
+        runner: String,
+    },
     Tools(SessionId, u64),
     Call(SessionId, u64),
     Finding {
@@ -170,8 +197,12 @@ pub(crate) enum PieceId {
         session: SessionId,
         seq: u64,
     },
+    Relay(RelayAt),
     /// Another part of an entry, by a name of its own there.
-    Part { entry: String, name: String },
+    Part {
+        entry: String,
+        name: String,
+    },
     /// Rows that belong to no entry.
     Loose(&'static str),
 }
@@ -186,7 +217,10 @@ impl PieceId {
 
     pub(crate) fn entry(&self) -> Option<&str> {
         match self {
-            Self::Entry(entry) | Self::Said { entry, .. } | Self::Part { entry, .. } => Some(entry),
+            Self::Entry(entry)
+            | Self::Said { entry, .. }
+            | Self::Relay(RelayAt { entry, .. })
+            | Self::Part { entry, .. } => Some(entry),
             Self::Loose(_) => None,
         }
     }
@@ -292,6 +326,19 @@ impl Roll {
         self.stops()
             .find(|(_, held)| *held == stop)
             .map(|(row, _)| row)
+    }
+
+    /// The row of `stop`, with what a relay says under it.
+    pub(crate) fn rows_with(&self, stop: &Stop) -> Option<Range<usize>> {
+        let row = self.row_with(stop)?;
+        let end = match stop {
+            Stop::Relay(_) => {
+                let at = self.piece_at(row)?;
+                self.starts.get(at)? + self.pieces.get(at)?.rows.len()
+            }
+            _ => row + 1,
+        };
+        Some(row..end)
     }
 
     /// What counts and starts in the rows from `top` on.
@@ -409,7 +456,7 @@ impl Position {
 #[derive(Debug, Clone, PartialEq)]
 enum PaintedFrom {
     Entry(Box<ThreadEntry>),
-    Said(Said),
+    Talk(TalkLine),
 }
 
 /// What decides how everything in a part of the window is painted.
@@ -427,6 +474,10 @@ pub(crate) enum How {
     /// Nothing in it folds.
     Still,
     Whole(bool),
+    Relay {
+        counts: bool,
+        open: bool,
+    },
     Plan {
         /// Which of its choices are open.
         choices: Vec<bool>,
@@ -494,15 +545,15 @@ impl Memo {
         self.piece(PieceId::Entry(entry.id.clone()), same, from, how, paint)
     }
 
-    pub(crate) fn said(
+    pub(crate) fn talk(
         &mut self,
         id: PieceId,
-        said: &Said,
+        line: &TalkLine,
         how: How,
         paint: impl FnOnce() -> Vec<Piece>,
     ) -> &[Arc<Piece>] {
-        let same = |from: &PaintedFrom| matches!(from, PaintedFrom::Said(held) if held == said);
-        self.piece(id, same, || PaintedFrom::Said(said.clone()), how, paint)
+        let same = |from: &PaintedFrom| matches!(from, PaintedFrom::Talk(held) if held == line);
+        self.piece(id, same, || PaintedFrom::Talk(line.clone()), how, paint)
     }
 
     fn piece(

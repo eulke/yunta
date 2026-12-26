@@ -734,10 +734,13 @@ fn check_run_admission(store: &yunta_store::backend::ControlStore) {
                         Actor::engine(),
                         EventBody::RunResumed {
                             runner_override: None,
+                            step: None,
+                            versions: std::collections::BTreeMap::new(),
                         },
                     ),
                 ],
                 1,
+                None,
             )
         });
         barrier.wait();
@@ -747,6 +750,7 @@ fn check_run_admission(store: &yunta_store::backend::ControlStore) {
             at,
             vec![(Actor::engine(), run_created_event(&third).body)],
             1,
+            None,
         );
         (resume.join().unwrap(), start)
     });
@@ -1712,6 +1716,7 @@ fn confined_runs_follow_the_launch_record(store: &yunta_store::backend::ControlS
         at: Timestamp::from_millis(1_700_000_000_000 + i64::try_from(seq).unwrap()),
         actor: Actor::engine(),
         body: EventBody::SessionOpened {
+            goes_on_from: None,
             session: SessionId::from_parts(1_700_000_000_000, n),
             task: None,
             node: NodePath::parse("implement").unwrap(),
@@ -1719,7 +1724,6 @@ fn confined_runs_follow_the_launch_record(store: &yunta_store::backend::ControlS
             provider: ProviderId::parse("claude").unwrap(),
             model: "sonnet".into(),
             resume_handle: None,
-            requested_model: None,
             model_name: None,
             cli: None,
             effort: None,

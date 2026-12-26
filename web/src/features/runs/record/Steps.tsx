@@ -3,7 +3,8 @@ import { memo, useState } from "react";
 import { ErrorBanner } from "../../../components/StateNotice";
 import type { Event, NodeRouteView, RunThread, RunView } from "../../../protocol/generated";
 import { useRunEvents, useWorkflowGraph } from "../../../protocol/queries";
-import { ModelInUse } from "../../models/ModelInUse";
+import { ExplainedFigure } from "../../models/ModelFigure";
+import { stepAgents } from "../../models/relay";
 import {
   decidedAt,
   decisionCame,
@@ -14,7 +15,6 @@ import {
   visitsSay,
 } from "../recordWords";
 import { useRunScreen } from "../runScreen";
-import { agentsOf } from "../runView";
 import { StepsMap } from "./StepsMap";
 
 /** Every step of the workflow, the ones the run left out too, and what became of each. */
@@ -117,10 +117,10 @@ function OneStep({
         )}
       </p>
       <small>{stepSays(run, step)}</small>
-      {agentsOf(run, step).map(({ role, model }) => (
-        <small key={role}>
+      {stepAgents(run.sessions, step).map(({ role, figure }) => (
+        <small key={role} className="run-step-agent">
           {role === null ? null : <span>{role} </span>}
-          <ModelInUse of={model} />
+          <ExplainedFigure of={figure} />
         </small>
       ))}
       {visits ? <small>{visits}</small> : null}

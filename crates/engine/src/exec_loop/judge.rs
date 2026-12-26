@@ -26,6 +26,7 @@ use yunta_domain::naming::{
     resolve_workspace_names, BranchNamingConfig, NamingContext, WorkspaceNamingConfig,
     WorkspaceVarSpec, WorktreeNamingConfig,
 };
+use yunta_domain::relay::conversations;
 use yunta_domain::workflow::{NetworkSpec, NodeKind, OutputType, ReadKind};
 use yunta_exec::command::run_confined_command;
 use yunta_exec::judge::{CheckSpec, CheckStatus, CheckVerdict, JudgmentPhase};
@@ -47,6 +48,7 @@ use crate::exec_loop::{
     compute_run_changed_paths_with_git, effective_inline_limit, is_non_contestable_criterion,
     next_temp_nonce, short_run_id, DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
 };
+use crate::model_views::{models_run, sessions_that_went_on};
 use crate::refusal::LaunchFailure;
 use crate::tools::validate::path_in_scope_list;
 use crate::workflows::sha256_hex;
@@ -2445,10 +2447,16 @@ fn render_receipt_markdown(
 
     if !receipt.sessions.is_empty() {
         out.push_str("\n### Sessions\n");
-        for s in &receipt.sessions {
+        for conversation in conversations(&receipt.sessions) {
+            let providers = conversation.each_once(|s| s.provider.as_str());
+            let boxes = conversation.each_once(|s| s.sandbox.as_str());
+            // In code, because a gateway can name a model `@maker/model`, and outside of it a
+            // forge reads that as a person.
             out.push_str(&format!(
                 "- `{}` / `{}` (sandbox: `{}`)\n",
-                s.provider, s.model_name, s.sandbox
+                providers.join("`, `"),
+                conversation.figure(),
+                boxes.join("`, `")
             ));
         }
     }
@@ -2511,7 +2519,8 @@ fn build_and_store_receipt(
     let mut contests = BTreeMap::new();
     let mut unkeyed = BTreeMap::new();
 
-    let models_run = crate::model_views::models_run(prefix.iter().copied());
+    let models_run = models_run(prefix.iter().copied());
+    let went_on = sessions_that_went_on(events);
     for ev in &prefix {
         match &ev.body {
             EventBody::RunCreated {
@@ -2530,14 +2539,30 @@ fn build_and_store_receipt(
                 }
             }
             EventBody::SessionOpened {
-                session, launch, ..
+                session,
+                node,
+                task,
+                review_role,
+                launch,
+                ..
             } => {
                 let first = seen_sessions.insert(session.clone());
-                if let Some(ran) = models_run.get(session).filter(|_| first) {
+                if let Some(ran) = models_run.of(session).filter(|_| first) {
+                    let own = ran.own();
+                    let before = went_on.get(session);
                     sessions.push(ReceiptSession {
-                        provider: ran.provider.clone(),
-                        model: ran.id.clone(),
-                        model_name: ran.name.clone(),
+                        id: session.clone(),
+                        node: node.clone(),
+                        task: task.clone(),
+                        role: review_role.clone(),
+                        provider: own.provider.clone(),
+                        cli: own.cli,
+                        model: own.id.clone(),
+                        model_name: own.name.clone(),
+                        goes_on_from: before.map(|before| before.from.clone()),
+                        took_over: before.and_then(|before| before.took_over.clone()),
+                        stand_in: ran.stand_in_view(),
+                        earlier_stand_ins: ran.earlier_views(),
                         sandbox: receipt_sandbox_label(launch),
                         launch: launch.clone(),
                     });
@@ -3700,6 +3725,65 @@ mod tests {
                 format!("{label} (read.mode=open)")
             );
         }
+    }
+
+    /// The body of a pull request says each conversation of the run once, by the model a person
+    /// picked and the one that answered last, with why. The names stay inside code: a gateway can
+    /// name a model `@maker/model`, and a forge reads that as a person anywhere else.
+    ///
+    /// Reached by: `crates/domain/src/relay.rs`, `crates/domain/src/document.rs`
+    #[test]
+    fn a_pull_request_says_each_conversation_once_and_its_models_inside_code() {
+        let session = |id: u8, provider: &str, model_name: &str, more: serde_json::Value| {
+            let mut session = serde_json::json!({
+                "id": format!("01JABCDEFGHJKMNPQRSTVWXY0{id}"),
+                "node": "build",
+                "provider": provider,
+                "model": "the-id-1",
+                "model_name": model_name,
+                "sandbox": "seatbelt",
+                "launch": yunta_domain::launch::SessionLaunch::example(),
+            });
+            if let (Some(session), Some(more)) = (session.as_object_mut(), more.as_object()) {
+                session.extend(more.clone());
+            }
+            serde_json::from_value::<ReceiptSession>(session).expect("a session of a receipt")
+        };
+        let mut receipt = Receipt::example();
+        receipt.sessions = vec![
+            session(1, "claude", "Opus 5.6", serde_json::json!({})),
+            session(
+                2,
+                "codex",
+                "@maker/astra-2",
+                serde_json::json!({
+                    "goes_on_from": "01JABCDEFGHJKMNPQRSTVWXY01",
+                    "took_over": { "from": "Opus 5.6", "because": "out_of_quota" },
+                }),
+            ),
+            session(
+                3,
+                "codex",
+                "GPT 6.3 Astra",
+                serde_json::json!({
+                    "earlier_stand_ins": [
+                        { "model_name": "GPT 6.2 Sol", "from": "GPT 6.3 Astra", "because": "flagged" },
+                    ],
+                }),
+            ),
+        ];
+        let body = render_receipt_markdown(&receipt, &Digest::example(), "ship", &[]);
+        let sessions = body.split("### Sessions\n").nth(1).expect("the sessions");
+        let sessions = sessions.lines().take_while(|line| !line.is_empty());
+        assert_eq!(
+            sessions.collect::<Vec<_>>(),
+            [
+                "- `claude`, `codex` / `Opus 5.6 → @maker/astra-2 (out of quota)` (sandbox: \
+                 `seatbelt`)",
+                "- `codex` / `GPT 6.3 Astra + GPT 6.2 Sol (flagged request)` (sandbox: `seatbelt`)",
+            ],
+            "{body}"
+        );
     }
     use yunta_domain::config::Config;
     use yunta_domain::environment::{

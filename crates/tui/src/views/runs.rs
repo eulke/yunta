@@ -8,14 +8,16 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use surco_tokens::Tone;
 use yunta_domain::event::{DecisionKind, RunStatus};
+use yunta_domain::relay::Figure;
 use yunta_protocol::methods::{Method, Role};
 use yunta_protocol::views::DecisionSummaryView;
 use yunta_render::next_model::same_model_button;
+use yunta_render::relay::{conversation_of, role_of};
 use yunta_render::views::{
-    checks_failed, decision_kind_label, run_status_label, run_status_tone, session_model,
-    stop_reason_label,
+    checks_failed, decision_kind_label, run_status_label, run_status_tone, stop_reason_label,
 };
 
+use super::figure::{rows, Inks};
 use crate::geometry::{display_width, hard_wrap_tokens, pad_to_width, truncate_to_width};
 use crate::inbox::{Row, Section};
 use crate::state::{ScreenId, TuiApp, WorkTab};
@@ -26,6 +28,9 @@ use crate::views::{
 
 /// At 80 cells both a two-line case and a complete run identifier fit side by side.
 const SIDE_SPLIT_MIN_COLS: u16 = 80;
+
+/// The cells a fact's name takes: the longest one and two spaces.
+const FIELD_CELLS: usize = 10;
 
 /// The cells of a decision's id where there is no room for all of it: its last ones tell the
 /// decisions of a run apart.
@@ -556,6 +561,46 @@ fn queue_lines(
     (lines, cursor)
 }
 
+/// What the panel says of a run, each fact behind its name.
+struct Facts<'a> {
+    lines: Vec<Line<'static>>,
+    width: usize,
+    theme: &'a TuiTheme,
+}
+
+impl Facts<'_> {
+    fn add(&mut self, label: &str, text: String, tone: Tone) {
+        let field = Self::field(label);
+        let room = self.width.saturating_sub(field.len());
+        let text = truncate_to_width(&text, room, self.theme.ellipsis());
+        self.lines.push(Line::from(vec![
+            Span::styled(field, self.theme.muted()),
+            Span::styled(text, self.theme.tone(tone)),
+        ]));
+    }
+
+    /// The models of `figure`, in as many rows as they need.
+    fn add_models(&mut self, label: &str, figure: &Figure) {
+        let mut field = Self::field(label);
+        let room = self.width.saturating_sub(field.len());
+        for mut row in rows(figure, room, Inks::of(self.theme), self.theme) {
+            let under = " ".repeat(field.len());
+            let before = std::mem::replace(&mut field, under);
+            row.spans
+                .insert(0, Span::styled(before, self.theme.muted()));
+            self.lines.push(row);
+        }
+    }
+
+    fn field(label: &str) -> String {
+        if label.is_empty() {
+            String::new()
+        } else {
+            format!("{label:<FIELD_CELLS$}")
+        }
+    }
+}
+
 fn render_inspector(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -573,22 +618,12 @@ fn render_inspector(
         .map(compact_target)
         .or_else(|| run.project.clone())
         .unwrap_or_else(|| app.target_label.clone());
-    let mut lines = Vec::new();
-    let mut add = |label: &str, text: String, tone| {
-        let field = if label.is_empty() {
-            String::new()
-        } else {
-            format!("{label:<10}")
-        };
-        lines.push(Line::from(vec![
-            Span::styled(field.clone(), theme.muted()),
-            Span::styled(
-                truncate_to_width(&text, w.saturating_sub(field.len()), theme.ellipsis()),
-                theme.tone(tone),
-            ),
-        ]));
+    let mut facts = Facts {
+        lines: Vec::new(),
+        width: w,
+        theme,
     };
-    add(
+    facts.add(
         "",
         format!(
             "{}  {} {sep} rev {}",
@@ -599,7 +634,7 @@ fn render_inspector(
         Tone::Strong,
     );
     if let Some(d) = row.decision {
-        add(
+        facts.add(
             "",
             format!(
                 "{target} / {} {sep} {}",
@@ -609,7 +644,7 @@ fn render_inspector(
             Tone::Muted,
         );
     } else {
-        add(
+        facts.add(
             "",
             format!("{target} {sep} {}", run_status_label(run.status)),
             Tone::Muted,
@@ -617,20 +652,20 @@ fn render_inspector(
     }
     let checks = |d: &DecisionSummaryView| checks_failed(&d.node, d.about_the_checks);
     if let Some(checks) = row.decision.and_then(checks) {
-        add("", checks, Tone::Danger);
+        facts.add("", checks, Tone::Danger);
     } else if let Some(failure) = run.failures.iter().rev().find(|failure| {
         row.decision
             .is_none_or(|d| d.kind == DecisionKind::Failure && d.node == failure.node)
     }) {
         if let Some(at) = failure.retry_at.filter(|_| row.section == Section::Active) {
             let delay = at.as_millis().saturating_sub(failure.at.as_millis()).max(0);
-            add(
+            facts.add(
                 "",
                 format!("Retry scheduled after {delay} ms"),
                 Tone::Warning,
             );
         }
-        add("", crate::inbox::failure_summary(failure), Tone::Danger);
+        facts.add("", crate::inbox::failure_summary(failure), Tone::Danger);
     }
     if let Some(d) = row.decision {
         let open = run.findings.iter().filter(|f| !f.settled).count();
@@ -641,20 +676,20 @@ fn render_inspector(
             .find(|n| n.path == d.node)
             .map(|n| format!("visit {} {sep} ", n.visits))
             .unwrap_or_default();
-        add(
+        facts.add(
             "Review",
             format!("{visit}{} notes", d.note_count),
             Tone::Default,
         );
         if let Some(finding) = run.findings.iter().find(|f| !f.settled) {
-            add(
+            facts.add(
                 "Findings",
                 format!("{open} open {sep} {}", finding.summary),
                 Tone::Warning,
             );
         }
         if row.section == Section::ReadOnly {
-            add(
+            facts.add(
                 "Access",
                 "Read only. Ask an approver.".into(),
                 Tone::Warning,
@@ -663,57 +698,51 @@ fn render_inspector(
         if let Some(step) = run.route.nodes.iter().rev().find(|n| {
             n.in_walk && matches!(n.status.as_str(), "done" | "finished") && n.path != d.node
         }) {
-            add("Complete", step.path.to_string(), Tone::Success);
+            facts.add("Complete", step.path.to_string(), Tone::Success);
         }
-        let decision = if w < 10 + d.id.as_str().len() {
+        let decision = if w < FIELD_CELLS + d.id.as_str().len() {
             short_decision_id(&d.id)
         } else {
             d.id.as_str()
         };
-        add("Decision", decision.to_string(), Tone::Muted);
+        facts.add("Decision", decision.to_string(), Tone::Muted);
     } else if let Some(reason) = &run.stop_reason {
-        add("Stopped", stop_reason_label(reason).into(), Tone::Warning);
-        add("Base", run.base_sha.clone(), Tone::Muted);
+        facts.add("Stopped", stop_reason_label(reason).into(), Tone::Warning);
+        facts.add("Base", run.base_sha.clone(), Tone::Muted);
     } else if let Some(digest) = &run.receipt {
         let verdict = match app.verification(run) {
             Some(report) if report.ok => "Verified",
             Some(_) => "Invalid",
             None => "Receipt",
         };
-        add(verdict, digest.to_string(), Tone::Default);
+        facts.add(verdict, digest.to_string(), Tone::Default);
     } else {
-        if let Some(session) = run.sessions.iter().find(|s| s.active) {
-            add(
-                "Session",
-                format!(
-                    "{} / {} {} {}",
-                    session.node,
-                    session.runner,
-                    theme.sep(),
-                    theme.words(&session_model(session))
-                ),
-                Tone::Default,
-            );
+        let active = run.sessions.iter().find(|s| s.active);
+        if let Some(talk) = active.and_then(|it| conversation_of(&run.sessions, &it.id)) {
+            let session = format!("{} / {}", talk.first().node, role_of(&talk));
+            facts.add("Session", session, Tone::Default);
+            facts.add_models("Model", &talk.figure());
         }
         let cap = if run.usage.cap > 0 {
             format!(" / {}", run.usage.cap)
         } else {
             String::new()
         };
-        add(
+        facts.add(
             "Tokens",
             format!("{}{cap} weighted", run.usage.weighted_tokens),
             Tone::Default,
         );
     }
     if let Some(follows) = &run.follows {
-        add("Follows", follows.run.to_string(), Tone::Muted);
+        facts.add("Follows", follows.run.to_string(), Tone::Muted);
     }
     if let Some(req) = &run.request {
         for chunk in hard_wrap_tokens(req, w).into_iter().take(2) {
-            add("", chunk, Tone::Default);
+            facts.add("", chunk, Tone::Default);
         }
     }
+    let mut lines = facts.lines;
     if !inbox {
         if let Some(target) = &run.target {
             lines.extend(super::target_lines(target, w, theme));

@@ -7,21 +7,26 @@ use std::time::Duration;
 use gpui::px;
 use serde_json::json;
 use yunta_desktop::run_window::Evidence;
+use yunta_desktop::workspace::StatusNotice;
 use yunta_desktop::WindowOrigin;
-use yunta_domain::id::{RunId, Timestamp};
+use yunta_domain::config::KnownCli;
+use yunta_domain::document::Receipt;
+use yunta_domain::id::{Digest, RunId, SessionId, Timestamp};
+use yunta_domain::launch::SessionLaunch;
 use yunta_domain::outline::{RouteStop, RouteStopKind, RouteStopMark};
+use yunta_domain::session_model::{RelayCause, TookOverView};
 use yunta_protocol::methods::{Method, Role};
 use yunta_protocol::thread::{StepState, ThreadEntry, ThreadEntryBody};
-use yunta_protocol::views::{NodeRouteView, Page, TookOverView, VoiceMessage};
+use yunta_protocol::views::{NodeRouteView, Page, SessionAccounting, SessionView, VoiceMessage};
 use yunta_render::run_window::{Action, Press};
 use yunta_testkit::run_thread::RecordedRun;
 use yunta_testkit::run_window::RunWindowScript;
 
-use crate::daemon::{ScriptDaemon, Sent};
+use crate::daemon::{ScriptDaemon, Sent, HOME};
 use crate::desk::{primary, Desk, Outcome, Painted, SHORT, TALL, WIDE};
 
 /// The smallest window the app has, in the width and the height a person can drag it to.
-const SMALLEST: (f32, f32) = (728., 520.);
+pub const SMALLEST: (f32, f32) = (728., 520.);
 
 /// Longer than what a confirmation waits before it can be signed.
 const ARMED: i64 = 500;
@@ -33,18 +38,18 @@ const MANY: usize = 80;
 const STEPS: usize = 60;
 
 /// The run, in front of the person, at `moment` of the script.
-struct Seen {
-    desk: Desk,
-    run: RunId,
+pub struct Seen {
+    pub desk: Desk,
+    pub run: RunId,
 }
 
 impl Seen {
-    fn at(moment: &str, height: f32) -> Outcome<Self> {
+    pub fn at(moment: &str, height: f32) -> Outcome<Self> {
         Self::after(moment, height, |_| {})
     }
 
     /// The same, once `prepares` changed what the daemon has.
-    fn after(moment: &str, height: f32, prepares: impl FnOnce(&ScriptDaemon)) -> Outcome<Self> {
+    pub fn after(moment: &str, height: f32, prepares: impl FnOnce(&ScriptDaemon)) -> Outcome<Self> {
         let mut seen = Self::away(moment, height, prepares)?;
         seen.goes_to_the_run(&seen.run.clone())?;
         Ok(seen)
@@ -52,15 +57,25 @@ impl Seen {
 
     /// The same, with the person still in the Inbox.
     fn away(moment: &str, height: f32, prepares: impl FnOnce(&ScriptDaemon)) -> Outcome<Self> {
+        Self::away_as(Role::Approver, moment, height, prepares)
+    }
+
+    /// The same, for somebody of another `role`.
+    pub fn away_as(
+        role: Role,
+        moment: &str,
+        height: f32,
+        prepares: impl FnOnce(&ScriptDaemon),
+    ) -> Outcome<Self> {
         let script = RunWindowScript::load().map_err(|error| error.to_string())?;
-        let daemon = ScriptDaemon::new(script, moment, Role::Approver)?;
+        let daemon = ScriptDaemon::new(script, moment, role)?;
         prepares(&daemon);
         let run = daemon.served().at.run.id.clone();
         let desk = Desk::open(daemon, height)?;
         Ok(Self { desk, run })
     }
 
-    fn goes_to_the_run(&mut self, run: &RunId) -> Outcome {
+    pub fn goes_to_the_run(&mut self, run: &RunId) -> Outcome {
         self.desk.goes_to_the_run(run)?;
         self.desk.daemon.chat_is_read();
         self.desk.settle()
@@ -883,7 +898,7 @@ fn a_list_resumes_a_run_once_its_window_offers_it() -> Outcome {
 }
 
 /// Record › Steps says the models of each step: the ones it starts with, then the one its agents
-/// run, with why it took over from another.
+/// run, after the one it took over from.
 ///
 /// Reached by: `crates/protocol/src/views.rs`, `crates/render/src/views.rs`
 #[test]
@@ -921,16 +936,24 @@ fn the_record_says_the_models_of_the_steps() -> Outcome {
     let run = {
         let mut served = seen.desk.daemon.served();
         let run = &mut served.at.run;
-        let mut review = run.sessions[0].clone();
-        review.node = "review".parse().map_err(|_| "a path")?;
-        review.visit = 1;
-        review.model_name = "GPT 6.2 Sol".to_string();
-        review.effort = Some("medium".to_string());
-        review.took_over = Some(TookOverView {
-            from: "Opus 5.6".to_string(),
-            because: "ran out of quota".to_string(),
-        });
-        run.sessions.push(review);
+        let mut stopped = run.sessions[0].clone();
+        stopped.id = SessionId::from_parts(7, 1);
+        stopped.node = "review".parse().map_err(|_| "a path")?;
+        stopped.visit = 1;
+        stopped.model_name = "Opus 5.6".to_string();
+        let goes_on = SessionView {
+            id: SessionId::from_parts(7, 2),
+            goes_on_from: Some(stopped.id.clone()),
+            provider: "codex".to_string(),
+            cli: Some(KnownCli::Codex),
+            model_name: "GPT 6.2 Sol".to_string(),
+            took_over: Some(TookOverView {
+                from: stopped.model_name.clone(),
+                because: RelayCause::OutOfQuota,
+            }),
+            ..stopped.clone()
+        };
+        run.sessions.extend([stopped, goes_on]);
         let mut nodes = run.route.nodes.iter_mut();
         let review = nodes.find(|node| is_reviewed(node));
         let review = review.expect("the step is there");
@@ -941,8 +964,132 @@ fn the_record_says_the_models_of_the_steps() -> Outcome {
     };
     seen.desk.daemon.push_run(&run)?;
     seen.desk.settle()?;
-    let runs = "GPT 6.2 Sol · Medium, because Opus 5.6 ran out of quota";
+    let runs = "Opus 5.6 then GPT 6.2 Sol, out of quota";
     assert_eq!(models(&mut seen.desk), [runs]);
+    Ok(())
+}
+
+/// Record › Usage says of each session the model it ran and the one that answered there, and
+/// Record › Receipt says each figure of the run once.
+///
+/// Reached by: `crates/render/src/run_window/record.rs`, `crates/domain/src/relay.rs`,
+/// `crates/domain/src/document.rs`
+#[test]
+fn the_record_says_who_answered() -> Outcome {
+    let receipt = {
+        let launch = json!(SessionLaunch::example());
+        let session = |at: u64, extra: serde_json::Value| {
+            let mut session = json!({
+                "id": SessionId::from_parts(9, u128::from(at)), "node": "build", "provider": "claude",
+                "cli": "claude", "model": "claude-opus-5-6", "model_name": "Opus 5.6",
+                "sandbox": "seatbelt", "launch": launch,
+            });
+            let fields = extra.as_object().cloned().unwrap_or_default();
+            session.as_object_mut().expect("it is one").extend(fields);
+            session
+        };
+        let flagged = json!({"model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged"});
+        let sessions = [
+            session(1, json!({})),
+            session(2, json!({"stand_in": flagged})),
+            session(3, json!({})),
+        ];
+        let mut receipt = json!(Receipt::example());
+        receipt["sessions"] = json!(sessions);
+        receipt
+    };
+    let mut seen = Seen::after("capping_on_sol", TALL, |daemon| {
+        let mut served = daemon.served();
+        for session in &mut served.at.run.sessions {
+            session.accounting = Some(SessionAccounting::default());
+        }
+        served.at.run.receipt = Some(Digest::example());
+        served.receipt = receipt;
+    })?;
+    let says = |desk: &mut Desk, of: &str| {
+        let painted = desk.painted().into_iter();
+        let models = painted.filter(|at| at.role == "Label" && at.id.contains(of));
+        models.map(|at| at.label).collect::<Vec<_>>()
+    };
+    seen.desk.click("run-record")?;
+    seen.desk.click("run-record-usage")?;
+    let sessions = [
+        "build · Opus 5.6 · High · visit 1",
+        "build · GPT 6.2 Sol · Medium · visit 1",
+        "build · Opus 5.6 · High · visit 1",
+    ];
+    assert_eq!(says(&mut seen.desk, "page/who:"), sessions);
+    seen.desk.click("run-record-receipt")?;
+    let figures = ["Opus 5.6", "Opus 5.6 then Opus 4.8, flagged request"];
+    assert_eq!(says(&mut seen.desk, "page/models/"), figures);
+    Ok(())
+}
+
+/// In a narrow window the list at the side lies over the page and over nothing else: it starts
+/// where it does beside the page, and the title and the status row stay at hand.
+///
+/// Reached by: `crates/desktop/src/windows/main_window/navigation.rs`
+#[test]
+fn the_list_at_the_side_covers_the_page_alone() -> Outcome {
+    for maintained in [false, true] {
+        let mut seen = Seen::at("building", SMALLEST.1)?;
+        let store = seen.desk.store.clone();
+        store.update(&mut seen.desk.cx, |s, cx| {
+            s.maintenance_reason = maintained.then(|| "A migration waits.".to_string());
+            cx.notify();
+        });
+        seen.desk.settle()?;
+        let starts = |seen: &mut Seen| {
+            let first = seen.desk.bounds("nav-inbox");
+            first.map(|at| at.top()).ok_or("the list is not there")
+        };
+        let beside = starts(&mut seen)?;
+        seen.desk.is_this_big(SMALLEST.0, SMALLEST.1)?;
+        assert!(starts(&mut seen).is_err(), "it gives its place to the page");
+        seen.desk.click("titlebar-sidebar")?;
+        assert_eq!(starts(&mut seen)?, beside, "maintained: {maintained}");
+        seen.desk.click("titlebar-daemon-chip")?;
+        let daemons = seen.desk.bounds(&format!("daemon-opt-{HOME}"));
+        assert!(daemons.is_some(), "the status row answers");
+    }
+    Ok(())
+}
+
+/// A notice longer than the status row wraps, up to three lines, and the rest of the row stays on
+/// one.
+#[test]
+fn a_long_notice_wraps_in_the_status_row() -> Outcome {
+    let mut seen = Seen::at("building", SMALLEST.1)?;
+    seen.desk.is_this_big(SMALLEST.0, SMALLEST.1)?;
+    let mut heights = |words: String| -> Outcome<_> {
+        let store = seen.desk.store.clone();
+        store.update(&mut seen.desk.cx, |s, cx| {
+            s.status_notice = Some(StatusNotice {
+                message: words,
+                is_error: false,
+            });
+            cx.notify();
+        });
+        seen.desk.settle()?;
+        let row = seen.desk.bounds("status-row").ok_or("no status row")?;
+        assert!(row.bottom() <= px(SMALLEST.1));
+        let mut tall = |at: &str| {
+            let at = seen.desk.bounds(at).ok_or("it is not painted")?;
+            Ok::<_, String>(at.size.height)
+        };
+        Ok((
+            tall("status-notice")?,
+            tall("titlebar-daemon-chip")?,
+            row.size.height,
+        ))
+    };
+    let (line, chip, row) = heights("Saved".to_string())?;
+    let (long, same_chip, taller) = heights("Claude Code does not list this model. ".repeat(4))?;
+    assert!(long > line && taller > row);
+    assert_eq!(chip, same_chip);
+    let (most, _, tallest) = heights("Claude Code does not list this model. ".repeat(40))?;
+    assert_eq!(most, line * 3.);
+    assert!(tallest < row * 3.);
     Ok(())
 }
 
@@ -1078,6 +1225,7 @@ fn long_run((lines, said): (usize, u32)) -> Outcome<(usize, Vec<Duration>)> {
             tool_call: None,
             kind: "voice".to_string(),
             text: format!("I read line {at} of the policy and it says what it should."),
+            stand_in: None,
         });
         let page = Page {
             items: items.collect(),

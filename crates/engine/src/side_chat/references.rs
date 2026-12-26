@@ -17,6 +17,7 @@
 
 use serde::{Deserialize, Serialize};
 use yunta_domain::id::TaskId;
+use yunta_domain::session_model::StandInView;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::side_chat::{ReferenceTarget, RunReference};
 
@@ -102,6 +103,12 @@ pub(super) struct Answer {
     pub(super) cites: Vec<RunReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) draft: Option<String>,
+    /// The model that was asked, by its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) model_name: Option<String>,
+    /// The model that wrote it, when the CLI put another one in the place of the one asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) by: Option<StandInView>,
 }
 
 impl Answer {
@@ -132,6 +139,8 @@ impl Answer {
             text,
             cites,
             draft: (!draft.is_empty()).then_some(draft),
+            model_name: None,
+            by: None,
         }
     }
 }

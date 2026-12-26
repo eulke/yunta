@@ -20,7 +20,7 @@
 
 use yunta_protocol::methods::{
     DecisionGetParams, DecisionResolveParams, DecisionResolveResult, PartNote, RunGrantResult,
-    RunResumeParams,
+    RunResumeParams, RunResumeResult,
 };
 use yunta_protocol::views::{
     ConfigDriftView, DecisionMenuEntry, DecisionSummaryView, DecisionView, GrantProposalView,
@@ -33,7 +33,7 @@ use super::deciding::{
 use super::going_on::NextPick;
 use super::writing::{key, place_label, ANSWERED_BEFORE};
 use super::*;
-use crate::plan::{applied_lines, finding_severity_label, what_a_retry_repeats};
+use crate::plan::{applied_lines, finding_severity_label, goes_on_lines, what_a_retry_repeats};
 
 /// A key pressed twice by a tired hand falls inside 400 ms, and a person who read a line does
 /// not.
@@ -891,14 +891,15 @@ impl RunWindow {
     pub fn answered(
         &mut self,
         ticket: Ticket,
-        result: DecisionResolveResult,
+        mut result: DecisionResolveResult,
         now: Timestamp,
     ) -> Reaction {
         let Some(decision) = self.answered_with(ticket) else {
             return self.run_read(result.run, now);
         };
-        let applied = applied_lines(&result).into_iter();
-        let applied = applied.map(|line| TonedLine::toned(LineTone::Good, line));
+        let warnings = std::mem::take(&mut result.warnings);
+        let applied = applied_lines(&result).into_iter().map(TonedLine::good);
+        let applied = applied.chain(warned(&warnings));
         if self.being_signed() != Some(&decision) {
             self.done.extend(applied);
             self.the_answer_is_in(&decision);
@@ -915,7 +916,14 @@ impl RunWindow {
     }
 
     pub fn granted(&mut self, result: RunGrantResult, now: Timestamp) -> Reaction {
-        self.done = vec![TonedLine::toned(LineTone::Good, result.granted)];
+        self.done = vec![TonedLine::good(result.granted)];
+        self.run_acted(result.run, now)
+    }
+
+    pub fn resumed(&mut self, result: RunResumeResult, now: Timestamp) -> Reaction {
+        let goes_on = goes_on_lines(result.model.as_ref(), &[]).into_iter();
+        let goes_on = goes_on.map(TonedLine::good);
+        self.done = goes_on.chain(warned(&result.warnings)).collect();
         self.run_acted(result.run, now)
     }
 

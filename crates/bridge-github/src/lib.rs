@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use tokio::sync::Mutex;
 use yunta_client::bridge::{
-    build_decision_link, build_run_link, compute_hmac_sha256_hex, primary_decision_anchor,
-    verify_prefixed_hmac_sha256,
+    build_decision_link, build_run_link, code_items, compute_hmac_sha256_hex,
+    primary_decision_anchor, verify_prefixed_hmac_sha256,
 };
 use yunta_client::http::HttpClient;
 use yunta_domain::document::Receipt;
@@ -313,14 +313,10 @@ pub fn format_decision_comment_with_run(
         "\n**Review** `{}`\n\n",
         brief.question.replace('`', "'")
     ));
-    for line in &brief.attention {
-        md.push_str(&format!("- `{}`\n", line.replace('`', "'")));
-    }
+    md.push_str(&code_items(&brief.attention));
     if !brief.choices.is_empty() {
         md.push_str("\n**What happens next**\n\n");
-        for choice in &brief.choices {
-            md.push_str(&format!("- `{}`\n", choice.replace('`', "'")));
-        }
+        md.push_str(&code_items(&brief.choices));
     }
     if brief.needs_answers || brief.choices.is_empty() {
         md.push_str("\nA mapped reviewer can check the current choices and answer in Yunta.\n");

@@ -1,5 +1,5 @@
 //! `cargo xtask web`: verifies schemas, TypeScript SDK, and Surco tokens, builds
-//! the lazy `yunta-domain-wasm` module (`<= 360 KiB` gz), runs TypeScript typechecking,
+//! the lazy `yunta-domain-wasm` module (`<= 364 KiB` gz), runs TypeScript typechecking,
 //! Biome linting, Vitest unit tests, and Vite production bundling into `target/web-dist/`,
 //! and enforces the `<= 250 KiB` gzipped initial route bundle budget.
 
@@ -16,11 +16,11 @@ use wasm_bindgen_cli_support::Bindgen;
 
 use crate::{schema, sdk, tokens, workspace_root, Mode};
 
-/// Maximum compressed lazy `domain-wasm` download budget in bytes (360 KiB): the module weighs
-/// about 356 KiB built without `wasm-opt`, as CI builds it, and the rest is room for the
+/// Maximum compressed lazy `domain-wasm` download budget in bytes (364 KiB): the module weighs
+/// about 358 KiB built without `wasm-opt`, as CI builds it, and the rest is room for the
 /// messages of the domain's next rules. A dependency that does not belong in the browser costs
 /// far more than that room, which is what the budget catches.
-const MAX_DOMAIN_WASM_GZIP_BYTES: usize = 360 * 1024;
+const MAX_DOMAIN_WASM_GZIP_BYTES: usize = 364 * 1024;
 
 /// Maximum compressed initial entry route (JS + CSS) budget in bytes (250 KiB).
 const MAX_INITIAL_BUNDLE_GZIP_BYTES: usize = 250 * 1024;

@@ -107,7 +107,7 @@ Set `limits.judgment_timeout` (default `10m`, e.g. `90s` or `15m`) to bound any 
 
 ### Multi-role reviews and task recovery
 
-- **Independent review roles (`runners`):** Each read-only reviewer role tracks its own report against the reviewed commit and compiled context snapshot. When a quota failure stops the review, matching reports survive a restart. Changing skills or compiled project knowledge invalidates cached reports. Use `independence: session` (default), `independence: provider` (distinct providers), or `independence: model` (distinct confirmed models).
+- **Independent review roles (`runners`):** Each read-only reviewer role tracks its own report against the reviewed commit and compiled context snapshot. When a quota failure stops the review, matching reports survive a restart. Changing skills or compiled project knowledge invalidates cached reports. Use `independence: session` (default), `independence: provider` (distinct providers), or `independence: model` (distinct models, each named by its CLI, [counted when the review ends](#when-a-cli-changes-the-model)). When one reviewer asks you something, the others go on until they finish or cannot go on. Your answer is part of what every one of them reads, so each makes its review again with it.
 - **Interrupted work:** Tasks with a saved edit on the same base can finish through normal checks before spending another model turn unless an open question, reviewer note, or queued steering message remains. Shell exit codes `126` and `127` produce inconclusive results and skip remaining commands in that phase until the binary is restored.
 - **Integration repairs:** Reuse the original session allowance; exceeding it follows `on_failure.cap` rather than authorizing an unbounded session.
 
@@ -121,7 +121,7 @@ A workflow names a runner and never a model. The same workflow then runs in proj
 
 ```yaml
 runners:
-  builder: { provider: claude, model: opus, effort: high, fallback: [spare] }
+  builder: { provider: claude, model: opus, effort: high, fallback: [codex/gpt-astra, spare] }
   spare: { provider: codex }
   auditor: { provider: claude, model: claude-opus-5-6 }
 ```
@@ -152,9 +152,40 @@ A named profile under `providers:` follows the CLI it runs: `cli: claude` takes 
 
 ### Fallbacks and picks
 
-- The runners in `fallback` take over in order when the account of the first one is refused, each with its own rule.
+`fallback` lists what takes over, in order, when a runner cannot go on: its account is out of quota, its login is refused or it has no access to the model, or the model does not take a [request flagged as unsafe](#when-a-cli-changes-the-model). Each entry is one of these:
+
+| Entry | What goes on |
+| --- | --- |
+| A runner, `spare` | That runner, with its own model and level. A name no runner has is the provider of that name, on its default |
+| A model, `<provider>/<model>[:<effort>]`, as `codex/gpt-6.3-astra:high` | That model in the place of the runner. The model is an ID, a family for its newest version, or `auto` |
+
+- **The level** of a model without one is the level of the runner whose list it is in, when the model has it, and the model's own when it does not. `:default` asks for the model's own.
+- **The version** is fixed when the run starts, as a runner's is, and under the same conditions: `codex/auto` in a step with another `loads:` follows that step. `rebind` fixes the versions of the list it applies, and a resume with a runner the ones [the run lacks](../guides/recovery.md#resume-close-delete-and-prune-runs).
+- **The order:** the whole list of a runner goes before the lists of the runners in it. A model has no list of its own. An entry that would launch what an earlier one does is left out.
+- **A level that only a custom `acp:` agent knows** cannot be written in an entry, because an ID may hold a `:`. Put a runner with that `effort` in the list.
+- **Checks:** a start checks an entry as it checks a runner. An unknown provider, a level the provider does not know or a model your organization does not allow refuses it, and a model its provider does not list is a warning. What follows the last `:` of a listed model was meant as its level, so `claude/opus:hgih` is refused (`effort_not_offered`) and not sent as an ID. `yunta check --config`, `yunta config set` and MCP say it too, once the provider has listed its models.
+- **Reviewers that must differ** never fall back, because what takes over from one could be what another one runs. The list of their runner counts only in other steps.
+
+What a person picks, and what an organization allows:
+
 - A model a person picks takes the place of the runner the step asks for and leaves its `fallback` list as it is. Reviewers under `independence: provider` or `independence: model` keep their own models unless the pick names their step.
 - [`models_allow`](../guides/organizations.md#allow-models) judges the exact version, whether a rule or a person chose it. A start that needs a list to know the version asks the CLI for it, and is refused when the CLI gives none (`models_not_listed`). A provider's default is refused (`policy_model_pin_required`) when the provider does not say which model it is.
+
+### When a CLI changes the model
+
+A CLI can put another model in the place of the one a session was asked to run. Claude Code and Codex do it when a request is flagged as unsafe. Claude Code also does it when its settings name fallback models and the first one does not answer or is not available on the account. Yunta tells every change it can see, and one of them it decides itself:
+
+- **A flagged request goes to the runner's fallbacks.** The next one of the list takes over the work in a session of its own, with what was done and what you said. The model the CLI would put there does not answer: Claude Code starts with its own switch for it off, and where a CLI moves all the same, Yunta stops the turn and takes nothing of it. The next step starts on its own runner again.
+- **With nobody left in the list,** or no list, the model the CLI chooses goes on. That is so for a reviewer under `independence` too, which has no fallbacks. When the CLI chooses none, the step stops and [asks you for another model](../guides/recovery.md#go-on-with-another-model).
+- **Every provider keeps its own controls.** Yunta turns none of them off, and the next model judges the request with those of its provider.
+
+What holds for every change:
+
+- **The model you picked stays.** Screens and receipts keep naming it, and say beside it which one answers, with the reason when the CLI gives one: `Fable 5.2 → Opus 4.8 (flagged request)`. Each answer has the name of the model that wrote it.
+- **A retry or a resume** starts on the model you picked, not on the one that took over.
+- **Spending and permission** follow the model that answers. Each turn counts for the model that ended it, and [`models_allow`](../guides/organizations.md#allow-models) judges a model the CLI moves to.
+- **Reviewers under `independence: model`** must not share a model. Every model that wrote part of a review counts, not only the one it ends on. A review that a restart cuts is made again from its start, and counts for the model that makes it again. A finding of the cut one stays open until somebody settles it. When two reviews have one in common, the step fails and says which: `review failed: both logic and compatibility ran on Haiku 5.5, and this step asks for different models.` It fails too when Yunta cannot tell which model a reviewer ran on, as with a name only a gateway knows. A retry runs one of them again, the one whose CLI moved when only one did, and can take another model for it. `on_failure.independence` routes this failure. A `"*"` route leaves it alone, and with no route of its own the step asks you.
+- **Behind a gateway,** Yunta neither tells nor stops a change to a name it cannot place, such as `corp-large`, unless the CLI says that it moved to it. Codex gives no reason there that Yunta can trust, so the model it moves to goes on. A request that the provider refuses outright as unsafe goes to the fallbacks there too.
 
 Run `yunta provider status` to see what each runner stands for, and `yunta check --config` to check the file. `yunta migrate --apply --id config.project.auto_models` takes out the versions an earlier starter configuration wrote.
 

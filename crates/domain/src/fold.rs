@@ -17,7 +17,7 @@ use crate::event::{
 use crate::grant::GrantScope;
 use crate::id::{
     DecisionId, Digest, EnvName, FindingId, GateId, LeaseId, NodeId, NodePath, OptionId,
-    OutputName, ProjectId, RunId, Seq, SessionId, StepId, Timestamp, WorkflowName,
+    OutputName, ProjectId, RunId, RunnerName, Seq, SessionId, StepId, Timestamp, WorkflowName,
 };
 
 /// A pass certifies the obligations present at this sequence and coverage.
@@ -199,6 +199,11 @@ pub struct RunState {
     /// The versions the run fixed and the models people picked for it.
     #[serde(default)]
     pub models: crate::model::RunModels,
+    /// The runner a person resumed with in the one seat of each of these steps. It has the seat
+    /// until the step finishes or a person names another: a resume that names none and a restart
+    /// of the daemon leave it there. Not a pick, which gives a runner another model in its seat.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub taken_seats: BTreeMap<NodePath, RunnerName>,
     /// Engine-assigned merge-queue item identifier when this run is an authentic repair child.
     #[serde(default)]
     pub merge_repair_item_id: Option<String>,
@@ -259,6 +264,7 @@ impl Default for RunState {
             ask_always: false,
             runner_overrides: BTreeMap::new(),
             models: crate::model::RunModels::default(),
+            taken_seats: BTreeMap::new(),
             merge_repair_item_id: None,
             worker_interruptions: BTreeMap::new(),
             active_calls: BTreeMap::new(),
@@ -460,7 +466,15 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.status = RunStatus::Stopped;
             state.stop_reason = Some(reason.clone());
         }
-        EventBody::RunResumed { .. } => {
+        EventBody::RunResumed {
+            runner_override,
+            step,
+            versions,
+        } => {
+            if let Some((step, runner)) = step.clone().zip(runner_override.clone()) {
+                state.taken_seats.insert(step, runner);
+            }
+            state.models.fix(versions.clone());
             state.stop_reason = None;
             // A restart owns no previous processes. Outstanding charges and
             // parked questions have their own lifetimes across the restart.
@@ -519,10 +533,12 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::RunnerRebound {
             runner,
             config,
-            model,
+            versions,
+            ..
         } => {
             state.config.runners.insert(runner.clone(), config.clone());
-            state.models.rebind(runner, model.clone());
+            state.models.redefine(runner);
+            state.models.fix(versions.clone());
         }
         EventBody::ModelPicked { pick, .. } => state.models.picks.push(pick.clone()),
         EventBody::NodeStarted {
@@ -569,9 +585,9 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             if state.writer_lease_held_by.as_ref() == Some(node) {
                 state.writer_lease_held_by = None;
             }
-            state
-                .active_calls
-                .retain(|p, _| p != node && p.strip_prefix(node).is_none());
+            let goes_on = |path: &NodePath| path != node && path.strip_prefix(node).is_none();
+            state.taken_seats.retain(|step, _| goes_on(step));
+            state.active_calls.retain(|call, _| goes_on(call));
         }
         EventBody::NodeFailed {
             node,
@@ -1331,6 +1347,44 @@ mod tests {
         assert_eq!(round_tripped, state);
     }
 
+    /// Each step keeps the runner a person resumed with there until it finishes, or the call it is
+    /// in does. A resume for another step takes nothing from it, and neither does one that names no
+    /// runner.
+    #[test]
+    fn a_step_keeps_the_runner_a_person_resumed_with() {
+        let step = |path: &str| NodePath::parse(path).unwrap();
+        let resumes = |path: Option<&str>| EventBody::RunResumed {
+            runner_override: path.map(|_| RunnerName::parse("spare").unwrap()),
+            step: path.map(step),
+            versions: BTreeMap::new(),
+        };
+        let finishes = |path: &str| EventBody::NodeFinished {
+            node: step(path),
+            visit: 1,
+            outputs: BTreeMap::new(),
+        };
+        let mut state = RunState::default();
+        for (body, taken) in [
+            (resumes(Some("build")), &["build"][..]),
+            (resumes(Some("ship/draft")), &["build", "ship/draft"]),
+            (resumes(None), &["build", "ship/draft"]),
+            (finishes("ship"), &["build"]),
+            (finishes("build"), &[]),
+        ] {
+            let seq = Seq::new(state.last_seq + 1).unwrap();
+            let event = Event {
+                run: RunId::example(),
+                seq,
+                at: Timestamp::from_millis(1),
+                actor: Actor::person("alice", Surface::Cli),
+                body,
+            };
+            state = fold(state, &event);
+            let steps: Vec<&str> = state.taken_seats.keys().map(NodePath::as_str).collect();
+            assert_eq!(steps, taken, "{:?}", event.body);
+        }
+    }
+
     /// A rebound runner replaces the frozen definition, so every later launch of it reads the new
     /// one with no config file in sight.
     #[test]
@@ -1362,7 +1416,8 @@ mod tests {
                 body: EventBody::RunnerRebound {
                     runner: builder.clone(),
                     config: rebound.clone(),
-                    model: None,
+                    versions: BTreeMap::new(),
+                    warnings: Vec::new(),
                 },
             },
         );

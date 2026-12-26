@@ -152,6 +152,15 @@
       ],
       "type": "object"
     },
+    "KnownCli": {
+      "description": "Known built-in provider CLI identifier.",
+      "enum": [
+        "claude",
+        "codex",
+        "antigravity"
+      ],
+      "type": "string"
+    },
     "LaunchGateway": {
       "description": "Where a launch's model traffic went instead of the CLI's public hosts. Carries what a reader\nneeds to redact it for a remote caller without a config lookup.",
       "properties": {
@@ -230,6 +239,38 @@
     "ReceiptSession": {
       "description": "Provider and confinement summary recorded per session in a [`Receipt`].",
       "properties": {
+        "cli": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KnownCli"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The CLI of `provider`. Absent for an agent Yunta knows nothing about."
+        },
+        "earlier_stand_ins": {
+          "description": "The others that answered part of the session.",
+          "items": {
+            "$ref": "#/$defs/StandInView"
+          },
+          "type": "array"
+        },
+        "goes_on_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The session whose work this one goes on with, without a person starting it again."
+        },
+        "id": {
+          "$ref": "#/$defs/SessionId"
+        },
         "launch": {
           "$ref": "#/$defs/SessionLaunch",
           "description": "How the session's CLI was launched, as its `session_opened` recorded it."
@@ -238,18 +279,66 @@
           "type": "string"
         },
         "model_name": {
-          "description": "What people call the model: `Opus 5.6`.",
+          "description": "What people call the model it was asked to run: `Opus 5.6`.",
           "type": "string"
+        },
+        "node": {
+          "$ref": "#/$defs/NodePath",
+          "description": "The step it worked on, with its task and which reviewer it was: a session goes on only\nfrom one of the same three."
         },
         "provider": {
           "$ref": "#/$defs/ProviderId"
         },
+        "role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunnerName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "sandbox": {
           "description": "The box the session ran in: the sandbox backend, and the read mode it launched with.",
           "type": "string"
+        },
+        "stand_in": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StandInView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The model its CLI put in the place of `model`, when one ran last."
+        },
+        "task": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "took_over": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TookOverView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The model it took over from, when the one before it could not go on."
         }
       },
       "required": [
+        "id",
+        "node",
         "provider",
         "model",
         "model_name",
@@ -257,6 +346,46 @@
         "launch"
       ],
       "type": "object"
+    },
+    "RelayCause": {
+      "description": "Why a model stopped answering and another one took its place, whether its CLI says it or Yunta\ndoes.",
+      "oneOf": [
+        {
+          "const": "flagged",
+          "description": "A request was flagged as unsafe, and the model does not take those.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "The account cannot use the model.",
+          "type": "string"
+        },
+        {
+          "const": "overloaded",
+          "description": "The model has more requests than it can answer.",
+          "type": "string"
+        },
+        {
+          "const": "down",
+          "description": "The model did not answer, or its server failed.",
+          "type": "string"
+        },
+        {
+          "const": "out_of_quota",
+          "description": "The account has no quota left.",
+          "type": "string"
+        },
+        {
+          "const": "not_allowed",
+          "description": "The organization does not allow the model.",
+          "type": "string"
+        },
+        {
+          "const": "could_not_start",
+          "description": "The session ended on anything else.",
+          "type": "string"
+        }
+      ]
     },
     "RunId": {
       "description": "Unique ULID identifier of a workflow run.",
@@ -366,6 +495,10 @@
       ],
       "type": "object"
     },
+    "RunnerName": {
+      "description": "Identifier of a configured runner.",
+      "type": "string"
+    },
     "SandboxBackend": {
       "description": "The sandbox that confines a launched process.",
       "oneOf": [
@@ -391,6 +524,10 @@
       "format": "uint64",
       "minimum": 0,
       "type": "integer"
+    },
+    "SessionId": {
+      "description": "Unique ULID identifier of an agent session.",
+      "type": "string"
     },
     "SessionLaunch": {
       "description": "What `session_opened` records of how the CLI was launched: the host config in force, which a\nrun never freezes. Holds no secret and no machine path.",
@@ -448,6 +585,42 @@
       ],
       "type": "object"
     },
+    "StandInView": {
+      "description": "A model that a CLI put in the place of a session's own, in the words people read.\n\nNot the fallback of a role, which Yunta launches in a session of its own ([`TookOverView`]).",
+      "properties": {
+        "because": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RelayCause"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What kept that one from answering. Absent when the CLI gave no reason."
+        },
+        "effort": {
+          "description": "The level it runs at. Absent when nobody knows it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "from": {
+          "description": "What people call the one it replaced: `Fable 5.2`.",
+          "type": "string"
+        },
+        "model_name": {
+          "description": "What people call it: `Opus 4.8`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "model_name",
+        "from"
+      ],
+      "type": "object"
+    },
     "TaskId": {
       "description": "Identifier of a task inside a tasks document or choice inside a plan.",
       "type": "string"
@@ -492,6 +665,23 @@
         "cache_read",
         "output",
         "weighted_tokens"
+      ],
+      "type": "object"
+    },
+    "TookOverView": {
+      "description": "The model that could not go on, and why, in a session that runs in its place.\n\nNot a [`StandInView`], which the CLI of one session puts there by itself.",
+      "properties": {
+        "because": {
+          "$ref": "#/$defs/RelayCause"
+        },
+        "from": {
+          "description": "What people call it: `Haiku 5.5`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "because"
       ],
       "type": "object"
     }

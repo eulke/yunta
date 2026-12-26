@@ -35,8 +35,12 @@ impl Choices {
     }
 }
 
-/// A runner that follows the family of `newest`, the model that rule runs.
-fn follows_latest(list: &ProviderModelsView, newest: &Model) -> RunnerModelView {
+/// A runner that follows the family of `newest`, the model that rule runs, at `effort`.
+fn follows_latest(
+    list: &ProviderModelsView,
+    newest: &Model,
+    effort: Option<String>,
+) -> RunnerModelView {
     let rule = ModelRule::Latest {
         family: newest.family.clone(),
     };
@@ -48,11 +52,51 @@ fn follows_latest(list: &ProviderModelsView, newest: &Model) -> RunnerModelView 
             cli: list.cli,
             id: newest.id.clone(),
             name: newest.name.clone(),
-            effort: newest.default_effort.clone(),
+            effort,
         }),
         newer: None,
         from_starter: false,
     }
+}
+
+/// `words` of something a list can hold, which the organization may refuse.
+fn as_allowed(allowed: bool, words: String) -> String {
+    if allowed {
+        words
+    } else {
+        format!("{words} (not allowed)")
+    }
+}
+
+/// Whether the organization refuses what the bare name of a provider runs: its default, or any
+/// model it has while nobody says which one that is.
+fn refuses_the_default(list: &ProviderModelsView) -> bool {
+    match &list.default_model {
+        Some(id) => list.refused.contains(id),
+        None => {
+            let mut models = list.models.iter();
+            !list.models.is_empty() && models.all(|model| list.refused.contains(&model.id))
+        }
+    }
+}
+
+/// What a runner can write to run a model of `list`, each with its words: a family for its newest
+/// version, then every ID. A family says its level when it runs at its `own_level`, and not in
+/// the list of a runner, whose level it takes.
+fn offered(list: &ProviderModelsView, own_level: bool) -> impl Iterator<Item = (&str, String)> {
+    let as_allowed =
+        |model: &Model, words: String| as_allowed(!list.refused.contains(&model.id), words);
+    // An agent Yunta knows nothing about names no families.
+    let newest = (list.models.iter())
+        .filter(|model| list.cli.is_some() && model.latest && model.version.is_some());
+    let families = newest.map(move |model| {
+        let level = model.default_effort.clone().filter(|_| own_level);
+        let follows = runner_model_words(&follows_latest(list, model, level));
+        (model.family.id.as_str(), as_allowed(model, follows))
+    });
+    let every = list.models.iter();
+    families
+        .chain(every.map(move |model| (model.id.as_str(), as_allowed(model, model.name.clone()))))
 }
 
 pub fn local_value<'a>(form: &'a ConfigForm, path: &[String]) -> Option<&'a Value> {
@@ -104,13 +148,12 @@ pub fn field_choices(
                         }
                         for p in &catalog.providers {
                             if !fallback || p.id != *name {
-                                choices.add(
-                                    &p.id,
-                                    format!(
-                                        "Provider · {}",
-                                        p.cli.as_deref().unwrap_or("Custom ACP")
-                                    ),
-                                );
+                                let cli = p.cli.as_deref().unwrap_or("Custom ACP");
+                                let words = format!("Provider · {cli}");
+                                let mut lists = models.iter().filter(|_| fallback);
+                                let list = lists.find(|list| list.answers_to(&p.id));
+                                let refused = list.is_some_and(refuses_the_default);
+                                choices.add(&p.id, as_allowed(!refused, words));
                             }
                         }
                     } else {
@@ -129,8 +172,13 @@ pub fn field_choices(
                             }
                         }
                     }
+                    for list in models.iter().filter(|_| fallback) {
+                        for (id, words) in offered(list, false) {
+                            choices.add(&format!("{}/{id}", list.provider), words);
+                        }
+                    }
                     choices.hint = if fallback {
-                        "Try in order. Use runner names or provider IDs."
+                        "Try in order. Use runner names, provider IDs or models, as codex/gpt-6.3-astra:high. A model without a level takes the one of this runner."
                     } else {
                         "Choose a provider or enter its ID."
                     }
@@ -140,23 +188,8 @@ pub fn field_choices(
                     let mut lists = models.iter();
                     if let Some(list) = lists.find(|list| id.is_some_and(|id| list.answers_to(id)))
                     {
-                        let as_allowed = |model: &Model, words: String| {
-                            if list.refused.contains(&model.id) {
-                                format!("{words} (not allowed)")
-                            } else {
-                                words
-                            }
-                        };
-                        // An agent Yunta knows nothing about names no families.
-                        let newest = list.models.iter().filter(|model| {
-                            list.cli.is_some() && model.latest && model.version.is_some()
-                        });
-                        for model in newest {
-                            let follows = runner_model_words(&follows_latest(list, model));
-                            choices.add(&model.family.id, as_allowed(model, follows));
-                        }
-                        for model in &list.models {
-                            choices.add(&model.id, as_allowed(model, model.name.clone()));
+                        for (id, words) in offered(list, true) {
+                            choices.add(id, words);
                         }
                     }
                     choices.hint = if choices.values.is_empty() {

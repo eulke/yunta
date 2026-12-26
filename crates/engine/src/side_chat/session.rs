@@ -13,10 +13,13 @@ use std::time::Duration;
 use tokio::time::Instant;
 use yunta_domain::id::RunId;
 use yunta_domain::launch::{CredentialSource, LaunchIssue};
+use yunta_domain::model::ExactModel;
+use yunta_domain::session_model::{RelayCause, SessionModel};
 use yunta_providers::launch::{derive_launch, write_launch_files, LaunchSite, RunToken};
 use yunta_providers::port::{
-    classify_provider_error, DefaultPolicyBroker, ProviderError, Session, SessionEnd, SessionEvent,
-    SessionFailureCause, SessionSpec, StopReason, ToolDetails, ToolPhase, Turn, Usage,
+    DefaultPolicyBroker, ModelReport, PolicyBroker, ProviderError, Session, SessionEnd,
+    SessionEvent, SessionFailureCause, SessionSpec, StopReason, ToolDetails, ToolPhase, Turn,
+    Usage, WhenFlagged,
 };
 use yunta_sandbox::env::{SecretRedactor, StreamingRedactor};
 use yunta_sandbox::process::ProcessMark;
@@ -35,7 +38,10 @@ use super::{Person, LOST_AFTER_MS};
 use crate::engine::{Engine, GatewayTokenRequest};
 use crate::exec_loop::confinement::{bind_provider_network, resolve_provider_secrets};
 use crate::exec_loop::gateway::resolve_keeping_gateway_source;
+use crate::exec_loop::session_policy::SessionPolicy;
+use crate::model_views::{asked_model, UNSAID};
 use crate::refusal::LaunchFailure;
+use crate::tools::SessionGate;
 
 /// 300 ms between two writes of a growing answer: it reads as typing, and a long one is a few
 /// dozen writes.
@@ -121,8 +127,9 @@ impl Engine {
             scratch,
             tree,
             redactor,
+            author,
         } = opened;
-        let words = Words::new(ask, &scratch, tree, redactor);
+        let words = Words::new(ask, &scratch, tree, redactor, author);
         let told = converse(ask, &mut session, words, stop, listener).await;
         // best-effort: the CLI goes with its box, closed or killed.
         let _ = tokio::time::timeout(WINDS_DOWN, session.control.close()).await;
@@ -264,19 +271,41 @@ impl Engine {
             .await
             .map_err(|_| broken("Its CLI"))?;
         let desk = scratch.desk();
+        let gate = SessionGate::default();
         let files_to_read = Files::of(
             desk.clone(),
             &ask.brief.desk,
             tree.clone(),
             self.workspace().git().clone(),
+            gate.clone(),
         );
         // The second barrier: it lets no edit and no command through, keeps the CLI's login from
         // the model that asks to read it, and asks nobody.
         let broker = DefaultPolicyBroker::new(desk.clone(), &[], Vec::new(), false)
             .map_err(|_| broken("Its sandbox"))?
             .with_reads_only_in(std::iter::once(desk.clone()).chain(tree.clone()));
+        let asked = asked_model(
+            &runner.provider_id,
+            runner.declaration.builtin,
+            runner.model.as_deref().unwrap_or(UNSAID),
+            self.name_of_asked_model(config, runner).as_deref(),
+            runner.effort.clone(),
+        );
+        // Nobody comes next in a side chat, so its CLI chooses who goes on with a flagged
+        // question, among the models the organization allows.
+        let when_flagged = WhenFlagged::CliChooses;
+        let offered = self.offered_models(config);
+        let policy = Arc::new(SessionPolicy::new(
+            Arc::new(broker),
+            gate,
+            asked.clone(),
+            offered.of(&config.host, &runner.provider_id),
+            self.runtime_handle().active_policy,
+            when_flagged,
+        ));
         let session = (self.provider_factory())(runner.kind)
             .open(SessionSpec {
+                when_flagged,
                 process_mark,
                 step_id: Some(STEP.to_string()),
                 provider: resolved,
@@ -291,7 +320,7 @@ impl Engine {
                 skills: Vec::new(),
                 reading_tools: files_to_read.tools(),
                 resume_handle: None,
-                policy: Arc::new(broker),
+                policy: Arc::clone(&policy) as Arc<dyn PolicyBroker>,
                 redactor: redactor.clone(),
             })
             .await
@@ -308,6 +337,7 @@ impl Engine {
             scratch,
             tree,
             redactor,
+            author: Author::asked(asked, policy),
         })
     }
 }
@@ -320,6 +350,35 @@ struct Opened {
     scratch: Scratch,
     tree: Option<PathBuf>,
     redactor: SecretRedactor,
+    author: Author,
+}
+
+/// The model that writes the answer.
+struct Author {
+    model: SessionModel,
+    policy: Arc<SessionPolicy>,
+}
+
+impl Author {
+    fn asked(asked: ExactModel, policy: Arc<SessionPolicy>) -> Self {
+        Self {
+            model: SessionModel::asked(asked),
+            policy,
+        }
+    }
+
+    /// Takes what the CLI said of its model. Returns whether another one writes from here on, or
+    /// why it may not.
+    fn hears(&mut self, report: ModelReport) -> Result<bool, Failure> {
+        let wrote = self.model.now().id.clone();
+        let said = self.policy.said_of(self.model.own(), report);
+        // What is written so far is not of a model that is turned down.
+        if let Some(turned_down) = self.policy.turned_down() {
+            return Err(Failure::new(turned_down.words, ANOTHER_MODEL));
+        }
+        self.model.hears(&said);
+        Ok(self.model.now().id != wrote)
+    }
 }
 
 async fn stopped(stop: &mut tokio::sync::watch::Receiver<bool>) {
@@ -385,6 +444,11 @@ async fn converse(
         };
         match event {
             Some(SessionEvent::Voice { delta }) => words.hears(&delta),
+            Some(SessionEvent::Model { report, .. }) => {
+                if let Err(failure) = words.moves_to(report) {
+                    break Some(End::Failed(failure));
+                }
+            }
             Some(SessionEvent::ToolActivity {
                 phase: ToolPhase::Started,
                 details,
@@ -411,9 +475,9 @@ async fn converse(
                         "Ask it again.",
                     )),
                     StopReason::MaxTokens => End::Failed(too_much()),
-                    StopReason::Error { message } => {
-                        spent.fails(&classify_provider_error(&message));
-                        End::Failed(cli_failed(&words.clean(&message), ask.remote))
+                    StopReason::Failed(cause) => {
+                        spent.fails(&cause);
+                        End::Failed(failed_with(&cause, &words, ask.remote))
                     }
                 });
             }
@@ -520,6 +584,8 @@ struct Words<'a> {
     /// What it had said before that look, for a CLI that answers and then looks at one file
     /// more.
     before: String,
+    /// Another model spoke before the one that writes, so the text of the whole turn is not of one.
+    follows_another: bool,
     secrets: StreamingRedactor,
     redactor: SecretRedactor,
     reading: Option<String>,
@@ -528,6 +594,7 @@ struct Words<'a> {
     /// The run's own tree, and every directory the CLI could name.
     tree: Places,
     places: Places,
+    author: Author,
 }
 
 impl<'a> Words<'a> {
@@ -536,6 +603,7 @@ impl<'a> Words<'a> {
         scratch: &Scratch,
         tree: Option<PathBuf>,
         redactor: SecretRedactor,
+        author: Author,
     ) -> Self {
         let desk = scratch.desk();
         let places = ask.places.and([desk.as_path(), scratch.root()]);
@@ -544,12 +612,14 @@ impl<'a> Words<'a> {
             ask,
             raw: String::new(),
             before: String::new(),
+            follows_another: false,
             secrets: redactor.streaming(),
             redactor,
             reading: None,
             fresh: true,
             tree,
             places,
+            author,
         }
     }
 
@@ -558,6 +628,19 @@ impl<'a> Words<'a> {
         self.raw.push_str(&safe);
         self.reading = None;
         self.fresh = true;
+    }
+
+    /// The CLI says which model writes. An answer has one author, so another one begins it again.
+    fn moves_to(&mut self, report: ModelReport) -> Result<(), Failure> {
+        if self.author.hears(report)? {
+            let held = self.secrets.finish();
+            let said = [&self.before, &self.raw, &held];
+            self.follows_another |= said.iter().any(|words| !words.trim().is_empty());
+            self.raw.clear();
+            self.before.clear();
+            self.fresh = true;
+        }
+        Ok(())
     }
 
     fn reads(&mut self, details: &ToolDetails) {
@@ -572,7 +655,19 @@ impl<'a> Words<'a> {
 
     fn said(&self) -> Answer {
         let settled = self.places.settled(&self.raw);
-        Answer::so_far(&self.places.left_out(settled), &self.ask.brief.references)
+        self.signed(Answer::so_far(
+            &self.places.left_out(settled),
+            &self.ask.brief.references,
+        ))
+    }
+
+    fn signed(&self, answer: Answer) -> Answer {
+        let model = &self.author.model;
+        Answer {
+            model_name: Some(model.own().name.clone()),
+            by: model.stand_in_view(),
+            ..answer
+        }
     }
 
     /// The answer the CLI ended by itself. `response` is the whole turn as it tells it, for one
@@ -581,7 +676,10 @@ impl<'a> Words<'a> {
         let held = self.secrets.finish();
         self.raw.push_str(&held);
         self.falls_back_on(response);
-        Answer::whole(&self.places.left_out(&self.raw), &self.ask.brief.references)
+        self.signed(Answer::whole(
+            &self.places.left_out(&self.raw),
+            &self.ask.brief.references,
+        ))
     }
 
     /// The answer as far as it got. Its end may be half a secret, half a directory or half a
@@ -593,7 +691,7 @@ impl<'a> Words<'a> {
 
     fn falls_back_on(&mut self, response: &str) {
         if self.raw.trim().is_empty() {
-            self.raw = if response.trim().is_empty() {
+            self.raw = if self.follows_another || response.trim().is_empty() {
                 std::mem::take(&mut self.before)
             } else {
                 self.redactor.redact(response)
@@ -643,6 +741,19 @@ fn too_much() -> Failure {
     )
 }
 
+/// What to do when no model may answer a question, though the runner of the side chat works: the
+/// next question can go well, and another model can take this one.
+const ANOTHER_MODEL: &str =
+    "Ask it another way, or name a runner on another model in `side_chat.runner`.";
+
+/// The CLI had no other model to answer with.
+fn flagged() -> Failure {
+    Failure::new(
+        format!("The model that answers {}.", RelayCause::Flagged.words()),
+        ANOTHER_MODEL,
+    )
+}
+
 /// 300 characters hold the error of a CLI. What it prints around it, help included, is for the
 /// probe that the fix names.
 const OWN_WORDS: usize = 300;
@@ -662,20 +773,21 @@ fn cli_failed(why: &str, remote: bool) -> Failure {
 }
 
 fn ended_early(end: &SessionEnd, words: &Words<'_>, remote: bool) -> Failure {
-    let why = match end {
-        SessionEnd::Clean => "it closed before it answered".to_string(),
-        SessionEnd::Failed(cause) => match cause {
-            SessionFailureCause::Limit { message, .. }
-            | SessionFailureCause::QuotaExhausted { message }
-            | SessionFailureCause::RefusedAuthentication { message }
-            | SessionFailureCause::RefusedModel { message }
-            | SessionFailureCause::ProtocolError { message } => message.clone(),
-            SessionFailureCause::Died { stderr_tail, .. } => {
-                format!("it exited before it answered. {stderr_tail}")
-            }
-            SessionFailureCause::Silent => "it went silent".to_string(),
-            SessionFailureCause::CapExceeded { .. } => return too_slow(),
-        },
+    match end {
+        SessionEnd::Clean => cli_failed("it closed before it answered", remote),
+        SessionEnd::Failed(cause) => failed_with(cause, words, remote),
+    }
+}
+
+fn failed_with(cause: &SessionFailureCause, words: &Words<'_>, remote: bool) -> Failure {
+    let why = match cause {
+        SessionFailureCause::CapExceeded { .. } => return too_slow(),
+        SessionFailureCause::FlaggedRequest { .. } => return flagged(),
+        SessionFailureCause::Died { stderr_tail, .. } => {
+            format!("it exited before it answered. {stderr_tail}")
+        }
+        SessionFailureCause::Silent => "it went silent".to_string(),
+        said => said.message().to_string(),
     };
     cli_failed(&words.clean(&why), remote)
 }

@@ -3,15 +3,22 @@
 
 // The script's crate builds on Unix alone.
 #![cfg(unix)]
+#![allow(clippy::expect_used)]
 
 use serde_json::{json, Value};
 use yunta_domain::config::Config;
+use yunta_domain::document::{Receipt, ReceiptSession};
+use yunta_domain::id::Digest;
+use yunta_domain::launch::SessionLaunch;
 use yunta_protocol::methods::{Method, PreflightMode, RunRequest};
-use yunta_protocol::views::NodeRouteView;
+use yunta_protocol::views::{NodeRouteView, SessionView, VoiceMessage};
 use yunta_render::method_views::{
-    render_config_value, render_method_result, render_run_node_status,
+    render_config_value, render_method_result, render_run_node_status, render_run_voice,
 };
-use yunta_render::views::{render_launch_plan, render_preflight, render_run_status};
+use yunta_render::views::{
+    render_launch_plan, render_preflight, render_receipt, render_receipt_pr_document,
+    render_run_status,
+};
 use yunta_testkit::new_run::{NewRunScript, Verdict};
 
 /// The text of `document` has each of `lines`, whole and in this order.
@@ -24,19 +31,17 @@ fn assert_says(document: &surco_core::Document, lines: &[&str]) {
     }
 }
 
-/// A session of a fallback, as `run.get` answers it.
-fn session() -> Value {
-    json!({
-        "id": "01JABCDEFGHJKMNPQRSTVWXY01",
+/// A session of `run.get`, with what `more` says of it.
+fn session(id: u8, model_name: &str, more: Value) -> SessionView {
+    let mut session = json!({
+        "id": format!("01JABCDEFGHJKMNPQRSTVWXY0{id}"),
         "node": "sort",
         "visit": 1,
         "runner": "builder",
         "provider": "codex",
         "cli": "codex",
-        "model": "gpt-6.2-sol",
-        "model_name": "GPT 6.2 Sol",
-        "effort": "medium",
-        "took_over": { "from": "Haiku 5.5", "because": "ran out of quota" },
+        "model": "the-id-1",
+        "model_name": model_name,
         "active": false,
         "parked": false,
         "backend": "seatbelt",
@@ -55,7 +60,11 @@ fn session() -> Value {
             "tool_errors": 0,
             "repair_turns": 0,
         },
-    })
+    });
+    if let (Value::Object(session), Value::Object(more)) = (&mut session, more) {
+        session.extend(more);
+    }
+    serde_json::from_value(session).expect("a session")
 }
 
 #[test]
@@ -216,17 +225,37 @@ fn a_configuration_says_the_rule_of_each_runner() {
     }
 }
 
+/// The pages of a run say a conversation once, by the model a person picked and the one that
+/// answers now, with why, and nothing more under the table.
+///
+/// Reached by: `crates/domain/src/relay.rs`, `crates/protocol/src/views.rs`
 #[test]
-fn a_session_says_its_model_and_whose_place_it_took() {
+fn a_run_says_who_answers_in_each_conversation_and_why() {
     let script = NewRunScript::load().expect("the New run script parses");
     let mut run = script.recent_runs.first().cloned().expect("a recent run");
-    run.sessions = vec![serde_json::from_value(session()).expect("a session")];
-    let words = "GPT 6.2 Sol · Medium, because Haiku 5.5 ran out of quota";
+    let first = json!({ "provider": "claude", "cli": "claude", "effort": "low" });
+    let next = json!({
+        "goes_on_from": "01JABCDEFGHJKMNPQRSTVWXY01",
+        "took_over": { "from": "Haiku 5.5", "because": "out_of_quota" },
+        "stand_in": {
+            "model_name": "GPT 6.1 Terra",
+            "from": "GPT 6.2 Sol",
+            "because": "flagged",
+        },
+    });
+    run.sessions = vec![
+        session(1, "Haiku 5.5", first),
+        session(2, "GPT 6.2 Sol", next),
+        session(3, "Opus 5.6", json!({ "effort": "high" })),
+    ];
     let status = surco_markdown::page(&render_run_status(&run));
-    // In the table, a terminal of 80 columns cuts the reason.
-    for said in ["| GPT 6.2 Sol · Medium |", &format!("sort: {words}")] {
-        assert!(status.contains(said), "no `{said}` in:\n{status}");
-    }
+    let rows = [
+        "| **sort** | Haiku 5.5 → GPT 6.1 Terra (flagged request) | 12 | closed |",
+        "| **sort** | Opus 5.6 · High | 6 | closed |",
+    ];
+    assert_eq!(table(&status, "| Task or role "), rows, "{status}");
+    assert_eq!(status.matches("GPT 6.1 Terra").count(), 1, "{status}");
+
     let node: NodeRouteView = serde_json::from_value(json!({
         "path": "sort",
         "kind": "agent",
@@ -243,7 +272,144 @@ fn a_session_says_its_model_and_whose_place_it_took() {
         step.contains("- **builder**: Haiku 5.5 · Low, picked for this run"),
         "{step}"
     );
-    for said in ["| GPT 6.2 Sol · Medium |", &format!("builder: {words}")] {
-        assert!(step.contains(said), "no `{said}` in:\n{step}");
-    }
+    let rows = [
+        "| **01JABCDEFGHJKMNPQRSTVWXY02** | builder | claude, codex | Haiku 5.5 → GPT 6.1 Terra \
+         (flagged request) | ended |",
+        "| **01JABCDEFGHJKMNPQRSTVWXY03** | builder | codex | Opus 5.6 · High | ended |",
+    ];
+    assert_eq!(table(&step, "| Session "), rows, "{step}");
+    assert_eq!(step.matches("GPT 6.1 Terra").count(), 1, "{step}");
+}
+
+/// What a step said reads as its conversations. A line says which model comes in and why, and
+/// another one which model is back.
+///
+/// Reached by: `crates/domain/src/relay.rs`, `crates/render/src/relay.rs`
+#[test]
+fn a_transcript_says_where_another_model_comes_in_and_where_it_leaves() {
+    let moved = json!({ "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" });
+    let builder = json!({
+        "provider": "claude",
+        "cli": "claude",
+        "effort": "high",
+        "earlier_stand_ins": [&moved],
+    });
+    let sessions = [
+        session(1, "Opus 5.6", builder),
+        session(2, "GPT 6.2 Sol", json!({ "effort": "low" })),
+    ];
+    let mut seq = 0;
+    let mut said = |session: u8, text: &str, more: Value| -> VoiceMessage {
+        seq += 1;
+        let mut message = json!({
+            "run_id": "01JABCDEFGHJKMNPQRSTVWXYRN",
+            "session_id": format!("01JABCDEFGHJKMNPQRSTVWXY0{session}"),
+            "seq": seq,
+            "first_seq": seq,
+            "at": 1_786_096_800_000_i64 + seq,
+            "kind": "voice",
+            "text": text,
+        });
+        if let (Value::Object(message), Value::Object(more)) = (&mut message, more) {
+            message.extend(more);
+        }
+        serde_json::from_value(message).expect("a message")
+    };
+    let said = [
+        said(1, "I read the policy first.", json!({})),
+        said(2, "It holds.", json!({})),
+        said(1, "I changed it.", json!({ "stand_in": moved })),
+        said(1, "Both paths hold.", json!({})),
+        said(9, "Nobody says who I am.", json!({})),
+    ];
+    let page = surco_markdown::page(&render_run_voice(&said, &sessions, |_| true));
+    let told = [
+        "# What the agent said",
+        "## builder · Opus 5.6 + Opus 4.8 (flagged request)",
+        "I read the policy first.",
+        "Opus 5.6 → Opus 4.8 (flagged request)",
+        "I changed it.",
+        "Opus 5.6",
+        "Both paths hold.",
+        "## builder · GPT 6.2 Sol · Low",
+        "It holds.",
+        "## session 01JABCDEFGHJKMNPQRSTVWXY09",
+        "Nobody says who I am.",
+    ];
+    assert_eq!(page, told.join("\n\n"));
+}
+
+/// Both texts of a receipt say each conversation by its two ends and why. The one a pull request
+/// has says it in code, where a forge takes no `@maker/model` for a person.
+///
+/// Reached by: `crates/domain/src/document.rs`, `crates/domain/src/relay.rs`
+#[test]
+fn a_receipt_says_who_answered_and_why() {
+    let mut receipt = Receipt::example();
+    let session = |id: u8, model_name: &str, more: Value| -> ReceiptSession {
+        let mut session = json!({
+            "id": format!("01JABCDEFGHJKMNPQRSTVWXY0{id}"),
+            "node": "sort",
+            "provider": "claude",
+            "model": "the-id-1",
+            "model_name": model_name,
+            "sandbox": "seatbelt",
+            "launch": SessionLaunch::example(),
+        });
+        if let (Value::Object(session), Value::Object(more)) = (&mut session, more) {
+            session.extend(more);
+        }
+        serde_json::from_value(session).expect("a session of a receipt")
+    };
+    let opus = json!({ "model_name": "Opus 4.8", "from": "Fable 5.2", "because": "down" });
+    let next = json!({
+        "provider": "codex",
+        "goes_on_from": "01JABCDEFGHJKMNPQRSTVWXY03",
+        "took_over": { "from": "Haiku 5.5", "because": "out_of_quota" },
+    });
+    receipt.sessions = vec![
+        session(1, "Fable 5.2", json!({ "stand_in": opus })),
+        session(2, "Fable 5.2", json!({ "stand_in": opus })),
+        session(3, "Haiku 5.5", json!({})),
+        session(4, "GPT 6.2 Sol", next),
+        session(5, "Haiku 5.5", json!({ "earlier_stand_ins": [opus] })),
+    ];
+    let page = surco_markdown::page(&render_receipt(&receipt));
+    let models = page
+        .lines()
+        .filter_map(|line| line.strip_prefix("- **model**: "));
+    assert_eq!(
+        models.collect::<Vec<_>>(),
+        [
+            "Fable 5.2 → Opus 4.8 (no answer)",
+            "Haiku 5.5 → GPT 6.2 Sol (out of quota)",
+            "Haiku 5.5 + Opus 4.8 (no answer)",
+        ],
+        "{page}"
+    );
+    let page = render_receipt_pr_document(&receipt, &Digest::example(), "ship", &[]);
+    let page = surco_markdown::page(&page);
+    let rows = table(&page, "| Provider ").into_iter();
+    let said = rows.map(|row| {
+        let mut cells = row.split(" | ");
+        let provider = cells.next().unwrap_or_default().trim_start_matches("| ");
+        format!("{provider}: {}", cells.next().unwrap_or_default())
+    });
+    assert_eq!(
+        said.collect::<Vec<_>>(),
+        [
+            "**claude**: `Fable 5.2 → Opus 4.8 (no answer)`",
+            "**claude**: `Fable 5.2 → Opus 4.8 (no answer)`",
+            "**claude, codex**: `Haiku 5.5 → GPT 6.2 Sol (out of quota)`",
+            "**claude**: `Haiku 5.5 + Opus 4.8 (no answer)`",
+        ],
+        "{page}"
+    );
+}
+
+/// The rows of the table of `page` whose head begins with `head`.
+fn table<'a>(page: &'a str, head: &str) -> Vec<&'a str> {
+    let after = page.lines().skip_while(|line| !line.starts_with(head));
+    let rows = after.skip(2).take_while(|line| line.starts_with('|'));
+    rows.collect()
 }

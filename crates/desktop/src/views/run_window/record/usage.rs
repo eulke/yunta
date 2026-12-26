@@ -7,7 +7,7 @@ use yunta_render::run_window::record::{
 
 use super::named;
 use crate::views::run_window::evidence::Desk;
-use crate::views::run_window::piece::{Does, Telling, Voice, SECTION};
+use crate::views::run_window::piece::{Does, Piece, Telling, Voice, Who, SECTION};
 use crate::workspace::DesktopStore;
 
 /// Whether the policy of this machine shows what tokens cost, `None` until it is read.
@@ -41,8 +41,20 @@ pub(super) fn usage(tell: &mut Telling, desk: &mut Desk, run: &RunView) {
 /// The counts of one session, under its name. They are lines and not a table: the pane is narrow,
 /// and a table of fourteen columns would scroll sideways.
 fn one_session(tell: &mut Telling, spent: &Spent) {
-    let name = format!("session:{}", spent.session.id);
-    tell.say(&name, 12., Voice::Strong, spent.title());
+    let id = &spent.session.id;
+    let figure = spent.figure();
+    let mut tells = vec![figure.spoken(), format!("visit {}", spent.session.visit)];
+    tells.extend(spent.marks().into_iter().map(str::to_string));
+    let after = tells.get(1..).unwrap_or_default().join(" · ");
+    let who = Who {
+        before: spent.about().into(),
+        titles: true,
+        after: after.into(),
+        heard: format!("{} · {}", spent.about(), tells.join(" · ")).into(),
+        figure,
+    };
+    tell.put(&format!("who:{id}"), 12., Piece::Who(Box::new(who)));
+    let name = format!("session:{id}");
     for (at, says) in spent.lines().into_iter().enumerate() {
         tell.say(&format!("{name}/{at}"), 2., Voice::Soft, says);
     }

@@ -16,7 +16,8 @@ use yunta_domain::model::{Model, ModelPick, ModelRule};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{Method, ModelRefresh, ProviderModelsParams};
 use yunta_protocol::views::{
-    PreflightReport, ProviderModelsView, ProviderStatusView, RunView, StoppedSessionView,
+    ExecutionFallback, PreflightReport, ProviderModelsView, ProviderStatusView, RunView,
+    StoppedSessionView,
 };
 use yunta_render::next_model::NextModel;
 
@@ -211,7 +212,16 @@ impl Asked {
                         if runner.model.is_none() {
                             providers.insert(runner.provider.clone());
                         }
-                        names.extend(&runner.fallback);
+                        for next in &runner.fallback {
+                            match next {
+                                ExecutionFallback::Runner { name } => names.push(name),
+                                ExecutionFallback::Model {
+                                    provider, model, ..
+                                } => {
+                                    providers.extend(model.is_none().then(|| provider.clone()));
+                                }
+                            }
+                        }
                     }
                     // A runner nobody defines is the provider of that name.
                     None => providers.extend(ProviderId::parse(name.as_str())),
@@ -253,7 +263,13 @@ mod tests {
     /// what nobody said yet.
     #[test]
     fn a_start_asks_the_providers_it_can_reach() {
-        let runner = |name: &str, provider: &str, fallback: &[&str]| json!({ "name": name, "provider": provider, "rule": "", "fallback": fallback });
+        let runner = |name: &str, provider: &str, next: &[&str]| {
+            let next = next
+                .iter()
+                .map(|name| json!({ "kind": "runner", "name": name }));
+            let next: Vec<Value> = next.collect();
+            json!({ "name": name, "provider": provider, "rule": "", "fallback": next })
+        };
         let mut plan = json!({
             "steps": [{
                 "path": "fix", "loads": "person",

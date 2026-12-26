@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 use yunta_domain::config::ConfigScope;
 use yunta_domain::id::Digest;
-use yunta_domain::model::{Model, ModelRule};
+use yunta_domain::model::{Fallback, Model, ModelRule, ProviderModels};
 use yunta_domain::settings::{form, ConfigForm, ConfigProviderChoice, ConfigRunnerChoice};
 use yunta_protocol::methods::{
     ConfigEditParams, ConfigSaveParams, Method, ModelRefresh, ProviderModelsParams,
@@ -20,6 +20,9 @@ use super::{
     map_protocol_error, reject_unknown_keys, JsonRpcErrorCode, McpError, McpTransport,
     JSONRPC_CONFIRMATION_REQUIRED, MAX_PENDING_MCP_CONFIRMS,
 };
+
+/// How a list writes a model, with an example.
+const FALLBACK_MODEL: &str = "<provider>/<model>[:<effort>], as codex/gpt-6.3-astra:high";
 
 #[derive(Default)]
 pub(super) struct ActionConfirmations(Mutex<BTreeMap<String, Digest>>);
@@ -236,16 +239,26 @@ fn stands_for(
     let written = |key: &str| runner.get(key).and_then(Value::as_str);
     let provider = written("provider").or(resolved.map(|it| it.provider.as_str()))?;
     let model = written("model").or(resolved.and_then(|it| it.model.as_deref()));
-    let mut lists = lists.iter();
-    let list = lists.find(|list| list.answers_to(provider))?;
-    let offered = list.offered();
-    offered.today(&ModelRule::read(model, &offered)).cloned()
+    today(provider, model, lists)
 }
 
-/// Why `effort` cannot be the one of the runner `name`: the model it stands for today says which
-/// levels it takes, and the CLI answers while nothing says the model.
+/// What `lists` say that `provider`, by the name a runner writes, offers.
+fn offered_by(provider: &str, lists: &[ProviderModelsView]) -> Option<ProviderModels> {
+    let list = lists.iter().find(|list| list.answers_to(provider));
+    list.map(ProviderModelsView::offered)
+}
+
+/// The model that `text`, as a runner of `provider` writes it, is today, when `lists` say it.
+fn today(provider: &str, text: Option<&str>, lists: &[ProviderModelsView]) -> Option<Model> {
+    let offered = offered_by(provider, lists)?;
+    offered.today(&ModelRule::read(text, &offered)).cloned()
+}
+
+/// Why `effort` cannot be the one of `whose`, a runner or a model in the list of one: the model
+/// it stands for today says which levels it takes, and the CLI answers while nothing says the
+/// model.
 fn wrong_effort(
-    name: &str,
+    whose: &str,
     effort: &str,
     model: Option<&Model>,
     provider: &ConfigProviderChoice,
@@ -255,10 +268,13 @@ fn wrong_effort(
         let levels = model.efforts.as_deref().unwrap_or_default();
         return (!takes).then(|| {
             if levels.is_empty() {
-                format!("{} takes no effort level. Remove the effort of runner {name}.", model.name)
+                format!(
+                    "{} takes no effort level. Remove the effort of {whose}.",
+                    model.name
+                )
             } else {
                 format!(
-                    "{} does not have that effort. Choose {} for runner {name}, or remove its effort.",
+                    "{} does not have that effort. Choose {} for {whose}, or remove its effort.",
                     model.name,
                     levels.join(", ")
                 )
@@ -270,7 +286,7 @@ fn wrong_effort(
             .efforts
             .iter()
             .any(|level| level.eq_ignore_ascii_case(&effort));
-    (!known).then(|| format!("Choose a supported effort for runner {name} or remove its override."))
+    (!known).then(|| format!("Choose a supported effort for {whose} or remove its override."))
 }
 
 /// Check a non-interactive write against the daemon's preview and the `lists` of the providers
@@ -330,7 +346,8 @@ pub fn review_settings(
                     let mut resolved = catalog.iter().flat_map(|catalog| &catalog.runners);
                     let resolved = resolved.find(|choice| choice.name == *name);
                     let model = stands_for(runner, resolved, lists);
-                    let wrong = wrong_effort(name, effort, model.as_ref(), provider);
+                    let whose = format!("runner {name}");
+                    let wrong = wrong_effort(&whose, effort, model.as_ref(), provider);
                     // Another model does not ask for the effort again: the run goes on at the
                     // model's own level, and the next edit can set one.
                     match wrong {
@@ -353,23 +370,58 @@ pub fn review_settings(
                 }
             }
             if changed("fallback") {
+                let list_of = |runner: Option<&Value>| {
+                    let list = runner.and_then(|runner| runner.get("fallback")?.as_array());
+                    let entries = list.into_iter().flatten().filter_map(Value::as_str);
+                    entries.map(str::parse::<Fallback>).collect::<Vec<_>>()
+                };
+                let had = list_of(previous);
                 let mut seen = BTreeSet::new();
-                for target in runner
-                    .get("fallback")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    if target == name || !seen.insert(target) {
+                for read in list_of(Some(runner)) {
+                    let no_form = format!(
+                        "Write each fallback of runner {name} as a runner, a provider or {FALLBACK_MODEL}."
+                    );
+                    let Ok(entry) = read.clone() else {
+                        return Err(no_form);
+                    };
+                    let is_itself =
+                        matches!(&entry, Fallback::Runner(runner) if runner.as_str() == name);
+                    if is_itself || !seen.insert(entry.clone()) {
                         return Err(format!(
                             "Remove self references and duplicate fallbacks from runner {name}."
                         ));
                     }
-                    if catalog.is_some_and(|c| {
-                        !c.runners.iter().any(|r| r.name == target) && c.provider(target).is_none()
-                    }) {
+                    let Some(catalog) = catalog else {
+                        continue;
+                    };
+                    let provider = match &entry {
+                        Fallback::Runner(runner) => catalog.provider(runner.as_str()),
+                        Fallback::Model(model) => catalog.provider(model.provider.as_str()),
+                    };
+                    let is_runner = matches!(&entry, Fallback::Runner(runner)
+                        if catalog.runners.iter().any(|known| known.name == runner.as_str()));
+                    if provider.is_none() && !is_runner {
                         warnings.insert("A fallback is unresolved. Check before launch.".into());
+                    }
+                    // A level that was there stays while the user repairs another setting.
+                    let Fallback::Model(model) = entry else {
+                        continue;
+                    };
+                    let Some(provider) = provider.filter(|_| !had.contains(&read)) else {
+                        continue;
+                    };
+                    let whose = format!("the fallback `{model}` of runner {name}");
+                    let offered = offered_by(model.provider.as_str(), lists).unwrap_or_default();
+                    if let Some(meant) = offered.meant_as_level(&model.model) {
+                        let why = wrong_effort(&whose, &meant.level, Some(meant.model), provider);
+                        return Err(why.unwrap_or(no_form));
+                    }
+                    let Some(effort) = model.level() else {
+                        continue;
+                    };
+                    let runs = today(model.provider.as_str(), Some(&model.model), lists);
+                    if let Some(why) = wrong_effort(&whose, effort, runs.as_ref(), provider) {
+                        return Err(why);
                     }
                 }
             }
@@ -452,8 +504,68 @@ mod tests {
         let lacks = "Opus 5.6 does not have that effort. Choose low, high for runner build, or remove its effort.";
         let none = "Haiku 5.5 takes no effort level. Remove the effort of runner build.";
         let unknown = "Choose a supported effort for runner build or remove its override.";
+        let lacks_in_a_list = |level: &str| {
+            format!("Opus 5.6 does not have that effort. Choose low, high for the fallback `{written}/opus:{level}` of runner build, or remove its effort.")
+        };
+        let (max, hgih) = (lacks_in_a_list("max"), lacks_in_a_list("hgih"));
+        let unresolved = "A fallback is unresolved. Check before launch.";
+        let twice = "Remove self references and duplicate fallbacks from runner build.";
+        let no_model = "Write each fallback of runner build as a runner, a provider or <provider>/<model>[:<effort>], as codex/gpt-6.3-astra:high.";
         for (before, after, inherited, said) in [
             (json!({}), json!({ "fallback": [written] }), None, Ok(None)),
+            (
+                json!({}),
+                json!({ "fallback": [
+                    written,
+                    format!("{written}/opus"),
+                    format!("{written}/haiku:default"),
+                    format!("{written}/claude-opus-5-6:high"),
+                ] }),
+                None,
+                Ok(None),
+            ),
+            (
+                json!({}),
+                json!({ "fallback": ["codex/gpt-astra:hgih", format!("{written}/opus:hgih")] }),
+                None,
+                Err(hgih.as_str()),
+            ),
+            (
+                json!({}),
+                json!({ "fallback": [format!("{written}/opus:max")] }),
+                None,
+                Err(max.as_str()),
+            ),
+            (
+                json!({}),
+                json!({ "fallback": [format!("{written}/opus:high:low")] }),
+                None,
+                Err(no_model),
+            ),
+            (
+                json!({ "fallback": [format!("{written}/opus:hgih")] }),
+                json!({ "fallback": [format!("{written}/opus:hgih"), "nobody/large"] }),
+                None,
+                Ok(Some(unresolved)),
+            ),
+            (
+                json!({ "fallback": [format!("{written}/opus:max")] }),
+                json!({ "fallback": [format!("{written}/opus:max"), "nobody/large"] }),
+                None,
+                Ok(Some(unresolved)),
+            ),
+            (
+                json!({}),
+                json!({ "fallback": [format!("{written}/opus:HIGH"), format!("{written}/opus:high")] }),
+                None,
+                Err(twice),
+            ),
+            (
+                json!({}),
+                json!({ "fallback": [format!("{written}/")] }),
+                None,
+                Err(no_model),
+            ),
             (json!({}), json!({ "effort": "high" }), None, Ok(None)),
             (json!({}), json!({ "effort": "max" }), None, Err(lacks)),
             (

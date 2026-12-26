@@ -13,6 +13,7 @@ import type {
   BaseCriterionView,
   ChangedLine,
   DecisionView,
+  Event,
   RunPlan,
   RunTarget,
   RunThread,
@@ -22,10 +23,9 @@ import type {
   ThreadTask,
 } from "../../protocol/generated";
 import { caseTitle } from "../inbox/inbox";
-import { type InUse, sessionInUse } from "../models/ModelInUse";
+import { alone, figureOf, plainFigure, stepAgents } from "../models/relay";
 import * as evidence from "./evidenceWords";
 import * as record from "./recordWords";
-import { agentsOf } from "./runView";
 
 interface State {
   readonly state: string;
@@ -64,6 +64,7 @@ interface Words {
     readonly reads: string;
     readonly writes: string;
   }[];
+  readonly events: readonly { readonly event: Event["body"]; readonly says: string }[];
   readonly failures: readonly { readonly run: RunView; readonly says: string }[];
   readonly sentences: Readonly<Record<string, string>>;
   readonly code: readonly CodeCase[];
@@ -83,9 +84,6 @@ function recorded<T>(name: string): T {
 
 const states = recorded<readonly State[]>("run_thread.json");
 const words = recorded<Words>("run_words.json");
-
-const modelSays = ({ words: model, tookOver }: InUse) =>
-  tookOver ? `${model}, because ${tookOver.from} ${tookOver.because}` : model;
 
 const bodies = (entries: readonly ThreadEntry[]) => entries.map(({ body }) => body);
 
@@ -139,7 +137,7 @@ function usageSays(run: RunView) {
       session: session.id,
       about,
       marks,
-      model: modelSays(sessionInUse(session)),
+      figure: plainFigure(figureOf(alone(session))),
       counts: record.COUNT_NAMES.map((name, at) => ({ name, value: counts[at] })),
       prompt,
     })),
@@ -150,7 +148,10 @@ function stepsSay(run: RunView, entries: readonly ThreadEntry[]) {
   return record.stepsInOrder(run).map((step) => ({
     step: step.path,
     says: record.stepSays(run, step),
-    agents: agentsOf(run, step).map(({ role, model }) => ({ role, model: modelSays(model) })),
+    agents: stepAgents(run.sessions, step).map(({ role, figure }) => ({
+      role,
+      figure: plainFigure(figure),
+    })),
     decisions: run.decisions
       .filter(({ node }) => node === step.path)
       .map((one) => ({ decision: one.id, says: record.decisionCame(one, entries) })),
@@ -226,6 +227,10 @@ describe("the words no recorded run reaches", () => {
   it.each(words.targets)("tell what a run writes: $writes", ({ target, reads, writes }) => {
     expect(record.readsSay(target)).toBe(reads);
     expect(record.writesSay(target)).toBe(writes);
+  });
+
+  it.each(words.events)("tell an event from another of its kind: $says", ({ event, says }) => {
+    expect(record.eventSays({ body: event } as Event)).toBe(says);
   });
 
   it.each(words.failures)("tell in a list what failed: $says", ({ run, says }) => {
