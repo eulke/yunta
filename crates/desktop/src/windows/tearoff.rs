@@ -1248,13 +1248,16 @@ fn render_session_pane(
                                     let words = SharedString::from(words.to_owned());
                                     gpui::Text::new(SharedString::from(id).into(), words)
                                 });
+                                let line = theme.scaled(19.);
+                                let mark = agent_mark(cli, theme, 14., theme.ink_muted());
                                 div()
                                     .flex()
                                     .items_start()
                                     .gap(theme.scaled(6.))
                                     .text_size(theme.scaled(12.))
+                                    .line_height(line)
                                     .text_color(theme.ink_muted())
-                                    .child(agent_mark(cli, theme, 14., theme.ink_muted()))
+                                    .child(div().h(line).flex().items_center().child(mark))
                                     .child(div().flex_1().min_w_0().children(lines))
                             },
                         ))
