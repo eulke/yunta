@@ -863,6 +863,134 @@ async fn the_way_on_after_a_swap_starts_on_the_model_that_was_picked() {
     }
 }
 
+/// A runner a resume names takes the seat of the step the run goes back to. Who goes on when it
+/// cannot is who its own list says, not the role it replaced, whose account just stopped the run.
+///
+/// Reached by: `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/launches.rs`, `crates/domain/src/model.rs`
+#[tokio::test]
+async fn a_runner_a_resume_names_brings_its_own_fallbacks_alone() {
+    let project = Project::new(&[("build", BUILD)]);
+    let engine = project.engine(quota_spent(2));
+    let run = start(&engine, "build", &[]).await;
+    let stopped = answer(&engine, &run, "stop", None).await.unwrap();
+    let run = resume(&engine, &stopped, Some("spare"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        asked_of_the_clis(&engine, &run),
+        ["build: claude-opus-5-6", "build: gpt-6.3-astra"],
+        "nobody is in the list of spare"
+    );
+    assert_eq!(run.status, RunStatus::Waiting, "{run:#?}");
+}
+
+/// The question of a step that failed on the runner a resume named is about that runner: a retry
+/// starts on it, or on the model the person picks in its place.
+///
+/// Reached by: `crates/engine/src/exec_loop/prompt.rs`, `crates/engine/src/live_models.rs`, `crates/engine/src/model_views.rs`
+#[tokio::test]
+async fn a_retry_after_a_resume_on_another_runner_starts_on_what_the_person_sees() {
+    for (model, goes_on_with) in [
+        (Some("claude-haiku-5-5"), "build: claude-haiku-5-5"),
+        (None, "build: gpt-6.3-astra"),
+    ] {
+        let project = Project::new(&[("build", BUILD)]);
+        let engine = project.engine(ProtocolTestMode::AlwaysQuotaExhausted);
+        let run = start(&engine, "build", &[]).await;
+        let stopped = answer(&engine, &run, "stop", None).await.unwrap();
+        let run = resume(&engine, &stopped, Some("spare"), None)
+            .await
+            .unwrap();
+        let sees = failure(&engine, &run).stopped_on.unwrap();
+        let before = asked_of_the_clis(&engine, &run).len();
+
+        from_here_on(&engine, ProtocolTestMode::AutoFulfill);
+        let run = answer(&engine, &run, "retry", model).await.unwrap();
+        assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+        assert_eq!(
+            asked_of_the_clis(&engine, &run).split_off(before),
+            [goes_on_with]
+        );
+        assert_eq!(sees.runner.as_str(), "spare");
+        assert_eq!(sees.model.unwrap().to_string(), "GPT 6.3 Astra · Medium");
+    }
+}
+
+/// A daemon that stops in the middle of a session goes on, once it starts again, with the runner
+/// a person resumed with.
+///
+/// Reached by: `crates/engine/src/engine.rs`, `crates/engine/src/exec_loop/prompt.rs`
+#[tokio::test]
+async fn a_restart_keeps_the_runner_a_resume_named() {
+    let project = Project::new(&[("build", BUILD)]);
+    let engine = project.engine(quota_spent(1));
+    let run = start(&engine, "build", &[]).await;
+    let stopped = answer(&engine, &run, "stop", None).await.unwrap();
+
+    from_here_on(&engine, ProtocolTestMode::WaitForSteerOrInterrupt);
+    let (says, mut said) = tokio::sync::mpsc::channel(1);
+    engine.set_voice_sink(Arc::new(move |voice| drop(says.try_send(voice.run_id))));
+    let shutdown = async {
+        said.recv().await.expect("a session that speaks");
+        engine.shutdown_async().await;
+    };
+    let _ = tokio::join!(resume(&engine, &stopped, Some("spare"), None), shutdown);
+    drop(engine);
+
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    engine
+        .resume_interrupted_run(&run.id, Actor::engine())
+        .await
+        .unwrap();
+    let run = engine.get_run(&run.id).unwrap();
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    assert_eq!(
+        asked_of_the_clis(&engine, &run),
+        [
+            "build: claude-opus-5-6",
+            "build: gpt-6.3-astra",
+            "build: gpt-6.3-astra"
+        ]
+    );
+}
+
+/// Whoever took over a step and asked the person something goes on with the answer. The model that
+/// could not go on is not asked again for a question it never made.
+///
+/// Reached by: `crates/engine/src/exec_loop/session.rs`, `crates/engine/src/exec_loop/prompt.rs`
+#[tokio::test]
+async fn the_one_that_asked_goes_on_with_the_answer() {
+    let backed = BUILD.replace("runner: builder", "runner: backed");
+    let project = Project::new(&[("backed", &backed)]);
+    let engine = project.engine(ProtocolTestMode::AutoFulfill);
+    let spent = ProtocolTestMode::AlwaysQuotaExhausted;
+    apart(&engine, spent, ProtocolTestMode::AskQuestions);
+    let run = start(&engine, "backed", &[]).await;
+    let took_over = ["build: claude-opus-5-6", "build: gpt-6.3-astra"];
+    assert_eq!(asked_of_the_clis(&engine, &run), took_over);
+
+    let question = run.decisions.iter().find(|asked| asked.open).unwrap();
+    assert_eq!(question.kind, DecisionKind::Questions);
+    let params = DecisionResolveParams {
+        run_id: run.id.clone(),
+        decision_id: question.id.clone(),
+        option: OptionId::parse("answer").unwrap(),
+        text: None,
+        answers: BTreeMap::from([
+            ("q-bool".to_owned(), true.into()),
+            ("q-choice".to_owned(), "strict".into()),
+            ("q-text".to_owned(), "none".into()),
+        ]),
+        model: None,
+        delegated_actor: None,
+        expected_revision: None,
+    };
+    let run = engine.resolve_decision(&params, alice()).await.unwrap();
+    assert_eq!(run.status, RunStatus::Finished, "{run:#?}");
+    let since = asked_of_the_clis(&engine, &run).split_off(took_over.len());
+    assert_eq!(since, ["build: gpt-6.3-astra"]);
+}
+
 /// A worker sends many events at once, and the one turn it reports of a session can come before or
 /// after its CLI moves to another model. Each turn is charged to the model that ended it.
 ///
