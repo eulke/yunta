@@ -2650,7 +2650,7 @@ nodes:
             matches!(steps.as_slice(), [Step::OpenFailureDecision { node, menu, .. }]
                 if node == &publish
                     && menu.iter().map(|o| (o.id.as_str(), o.label.as_str())).collect::<Vec<_>>()
-                        == [("grant", "Grant this node 1 more"), ("stop", "Stop run")]),
+                        == [("grant", "Grant 1 more visit"), ("stop", "Stop run")]),
             "{steps:?}"
         );
         let elsewhere = fold(state.clone(), &grant(4, &build));

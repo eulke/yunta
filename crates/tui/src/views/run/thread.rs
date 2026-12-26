@@ -13,22 +13,26 @@ use std::sync::Arc;
 
 use surco_tokens::Tone;
 use yunta_domain::document::{FindingSeverity, PlanChoice};
-use yunta_domain::event::{FailureKind, RunFollows};
+use yunta_domain::event::RunFollows;
 use yunta_domain::id::{DecisionId, RunId, SessionId};
 use yunta_protocol::thread::{
-    ChangedFile, CheckFailure, ChecksState, DecisionState, FactTone, PlanStanding, StepDoes,
-    StepState, ThreadEntry, ThreadEntryBody, ThreadTask, ThreadTaskState,
+    ChangedFile, CheckFailure, ChecksState, DecisionState, FactTone, PlanStanding, StepState,
+    ThreadEntry, ThreadEntryBody, ThreadTask, ThreadTaskState,
 };
 use yunta_protocol::views::FindingView;
-use yunta_render::run_window::{
-    checks_say, decision_says, failure_says, files_say, follows_say, lines_changed, message_says,
-    outcome_rows, plan_says, span, LineTone, MessageState, QuestionControl, QuestionRow,
-    QuestionsCard, Said, Ticket, TonedLine, ToolGroup, ToolRow, ANSWER, SEND_AGAIN, TAKE_BACK,
+use yunta_render::run_window::evidence::{
+    choice_adds, earlier_attempts, empty_says, recovery_says, rest_says, short_commit,
+    PRINTED_NOTHING,
 };
-use yunta_render::voice;
+use yunta_render::run_window::{
+    checks_say, decision_says, failure_says, files_say, followed_says, follows_say, lines_changed,
+    message_says, moved_says, opened_says, outcome_rows, plan_says, span, LineTone, MessageState,
+    QuestionControl, QuestionRow, QuestionsCard, Said, Ticket, TonedLine, ToolGroup, ToolRow,
+    ANSWER, SEND_AGAIN, TAKE_BACK,
+};
+use yunta_render::voice::CallStatus;
 
 use super::super::text_box::written_text;
-use super::evidence::short_commit;
 use super::pen::{after, flow, indented, pressing, rows, Pen, RowInk};
 use crate::geometry::display_width;
 use crate::state::run::laid::{How, Memo, Piece, PieceId, Roll, Row, Stop};
@@ -55,11 +59,7 @@ const ANSWER_ROWS: usize = 3;
 
 /// The whole thread of `screen`, from its first entry to what is on its way.
 pub(super) fn tell(screen: &RunScreen, memo: &mut Memo, pen: Pen<'_>) -> Roll {
-    let telling = Telling {
-        screen,
-        pen,
-        failure: unanswered_failure(screen.entries()),
-    };
+    let telling = Telling { screen, pen };
     let mut roll = Roll::default();
     let why = why_there_is_none(screen);
     if !why.is_empty() {
@@ -113,11 +113,7 @@ pub(super) fn talk(
     working: bool,
 ) -> Vec<Arc<Piece>> {
     let mut pieces = Vec::new();
-    let telling = Telling {
-        screen,
-        pen,
-        failure: None,
-    };
+    let telling = Telling { screen, pen };
     telling.talk("evidence", session, working, memo, &mut pieces);
     pieces
 }
@@ -129,33 +125,9 @@ fn space(id: PieceId) -> Arc<Piece> {
 struct Telling<'a> {
     screen: &'a RunScreen,
     pen: Pen<'a>,
-    /// The failure a person has to do something about.
-    failure: Option<&'a str>,
-}
-
-/// The last failure nobody answered yet. One that was answered is history, and history does not
-/// say how to go on.
-fn unanswered_failure(entries: &[ThreadEntry]) -> Option<&str> {
-    let is_answer = |entry: &&ThreadEntry| match &entry.body {
-        ThreadEntryBody::Decision { state, .. } => matches!(state, DecisionState::Answered { .. }),
-        _ => false,
-    };
-    let is_failure = |entry: &&ThreadEntry| match &entry.body {
-        ThreadEntryBody::Step { state, .. } => *state == StepState::Failed,
-        ThreadEntryBody::Checks { state, .. } => *state == ChecksState::Failed,
-        _ => false,
-    };
-    let since_the_answer = entries.iter().rev().take_while(|entry| !is_answer(entry));
-    let failure = since_the_answer.clone().find(is_failure);
-    failure.map(|entry| entry.id.as_str())
 }
 
 impl Telling<'_> {
-    /// Whether an entry ends with how to go on from there.
-    fn has_guide(&self, id: &str) -> bool {
-        self.failure == Some(id)
-    }
-
     /// Whether an entry has an empty row before and after it: a card and the words of a person do,
     /// and a line does not.
     fn stands_apart(&self, entry: &ThreadEntry) -> bool {
@@ -221,7 +193,7 @@ impl Telling<'_> {
                     |choice: &PlanChoice| open(Fold::Choice(id.clone(), choice.id.clone()));
                 let how = How::Plan {
                     choices: choices.iter().map(is_open).collect(),
-                    quotes_as: self.screen.writing().map(|writing| writing.quotes_as),
+                    quotes: choices.iter().map(|it| self.quotes(id, it)).collect(),
                     rest: self.rest_of_the_plan(id),
                     notes: self.screen.window.notes(),
                 };
@@ -231,10 +203,8 @@ impl Telling<'_> {
                 if *state == ChecksState::Working {
                     self.checks(entry).into_iter().map(Arc::new).collect()
                 } else {
-                    let how = How::Failure {
-                        has_guide: self.has_guide(id),
-                    };
-                    memo.entry(entry, how, || self.checks(entry)).to_vec()
+                    memo.entry(entry, How::Still, || self.checks(entry))
+                        .to_vec()
                 }
             }
             ThreadEntryBody::Decision { state, .. } => {
@@ -439,22 +409,13 @@ impl Telling<'_> {
             pieces.push(Arc::new(Piece::new(PieceId::part(&entry.id, name), rows)));
         };
 
-        let run = self.screen.window.run();
-        let failures = run.iter().flat_map(|run| &run.failures);
-        // A limit stops the step before another attempt starts: it is no attempt.
-        let attempts = failures.filter(|failure| failure.kind != FailureKind::Cap);
-        let failed = attempts.filter(|failure| failure.node == *node && failure.visit == *visit);
-        let mut failed: Vec<_> = failed.collect();
-        if *state == StepState::Failed {
-            // The last one is the step as its line tells it.
-            failed.pop();
-        }
-        for (at, failure) in failed.iter().enumerate() {
-            let exit = failure.exit_code.map(|code| format!(" · exit {code}"));
-            let says = format!("Attempt {} failed{}", at + 1, exit.unwrap_or_default());
+        let attempts = (self.screen.window.run())
+            .map(|run| earlier_attempts(run, node, *visit, *state))
+            .unwrap_or_default();
+        for (at, says) in attempts.iter().enumerate() {
             let sign = format!("{} ", theme.node_glyph("failed"));
             let sign = ratatui::text::Span::styled(sign, theme.tone(Tone::Danger));
-            let lines = pen.narrower(INSIDE).muted(&says);
+            let lines = pen.narrower(INSIDE).muted(says);
             add(format!("attempt {at}"), shifted(after(sign, lines)));
         }
         for (at, session) in sessions.iter().enumerate() {
@@ -476,16 +437,8 @@ impl Telling<'_> {
             add(&format!("finding {}", finding.id), rows);
         }
         if sessions.is_empty() && output.is_none() && findings.is_empty() {
-            let says = match (state, does) {
-                (StepState::Working, StepDoes::Agent) => "Its agent is starting.",
-                (StepState::Working, _) => "Nothing printed yet.",
-                (_, StepDoes::Agent) => "Its agent said nothing.",
-                _ => "It printed nothing.",
-            };
-            add("nothing", indented(INSIDE, pen.muted(says)));
-        }
-        if self.has_guide(&entry.id) {
-            add("guide", indented(INSIDE, guide(pen, node.as_str())));
+            let says = pen.muted(empty_says(*does, *state));
+            add("nothing", indented(INSIDE, says));
         }
         pieces
     }
@@ -563,15 +516,10 @@ impl Telling<'_> {
         }
         let line = working.then(|| window.live_line(session, self.screen.now));
         if let Some(line) = line.flatten() {
-            let does = if line.does.is_empty() {
-                "Working"
-            } else {
-                &line.does
-            };
             let left = (pen.row().gap(INSIDE))
                 .say(theme.sep(), theme.tone(Tone::Accent))
                 .gap(1)
-                .say(pen.clean(does), theme.body());
+                .say(pen.clean(line.says()), theme.body());
             let right = pen.row().say(pen.clean(&line.beat), theme.muted());
             let rows = vec![self.pen.between(left, right)];
             pieces.push(Arc::new(Piece::new(part("live"), rows)));
@@ -622,7 +570,7 @@ impl Telling<'_> {
         }
         for call in &group.calls {
             // The live line says what it runs.
-            if at_work && call.status == "running" && !opened.contains(&call.call.id) {
+            if at_work && call.status == CallStatus::Running && !opened.contains(&call.call.id) {
                 continue;
             }
             let rows = self.call(pen, session, call, opened.contains(&call.call.id));
@@ -638,10 +586,10 @@ impl Telling<'_> {
     fn call(&self, pen: Pen<'_>, session: &SessionId, row: &ToolRow, open: bool) -> Vec<Row> {
         let theme = pen.theme;
         let (sign, tone) = match row.status {
-            "finished" => ("done", Tone::Muted),
-            "failed" => ("failed", Tone::Danger),
-            "running" => ("running", Tone::Accent),
-            _ => ("stopped", Tone::Muted),
+            CallStatus::Finished => ("done", Tone::Muted),
+            CallStatus::Failed => ("failed", Tone::Danger),
+            CallStatus::Running => ("running", Tone::Accent),
+            CallStatus::Incomplete => ("stopped", Tone::Muted),
         };
         let mut left = (pen.row())
             .say(theme.node_glyph(sign), theme.tone(tone))
@@ -654,22 +602,18 @@ impl Telling<'_> {
         if !row.about.is_empty() {
             left = left.gap(1).say(pen.clean(&row.about), theme.muted());
         }
-        let status = match row.status {
-            "finished" => None,
-            "incomplete" => Some("no final status"),
-            status => Some(status),
-        };
-        let ends = [status, row.took.as_deref()];
-        let ends: Vec<&str> = ends.into_iter().flatten().collect();
-        let right = pen.row().say(pen.clean(&ends.join(" · ")), theme.muted());
+        let right = pen.row().say(pen.clean(&row.says()), theme.muted());
         let mut painted = vec![pen.between(left, right)];
         let inside = pen.narrower(INSIDE);
         if open {
-            let details = voice::details(&row.call, row.status);
             // Its name is in its row.
-            let facts = details.split_once("\n\n").map_or("", |(_, facts)| facts);
-            painted.extend(indented(INSIDE, inside.verbatim(facts, theme.muted())));
-        } else if row.status == "failed" {
+            let facts = row.facts().into_iter().filter(|(name, _)| *name != "Tool");
+            let facts: Vec<String> = facts
+                .map(|(name, value)| format!("{name}\n{value}"))
+                .collect();
+            let facts = facts.join("\n\n");
+            painted.extend(indented(INSIDE, inside.verbatim(&facts, theme.muted())));
+        } else if row.status == CallStatus::Failed {
             let result = row.call.result.as_deref().unwrap_or_default().trim();
             if let Some(why) = result.lines().next() {
                 painted.extend(indented(
@@ -783,11 +727,9 @@ impl Telling<'_> {
         // `changed` stands where the eye goes for what is new, and the rest of it reads after.
         let covers = task.change.as_ref().filter(|change| *change != "changed");
         let paths = task.paths.join(", ");
-        let facts = [&under, &paths, &task.proof].into_iter().chain(covers);
-        let facts: Vec<&str> = facts
-            .map(String::as_str)
-            .filter(|fact| !fact.is_empty())
-            .collect();
+        let facts = [under.as_str(), &paths, task.proof.words()];
+        let facts = facts.into_iter().chain(covers.map(String::as_str));
+        let facts: Vec<&str> = facts.filter(|fact| !fact.is_empty()).collect();
         let pen = self.pen.narrower(NUMBERED);
         painted.extend(indented(NUMBERED, pen.muted(&facts.join(" · "))));
         painted
@@ -820,12 +762,12 @@ impl Telling<'_> {
         if open {
             let link = theme.tone(Tone::Accent);
             let mut acts = self.pen.row().gap(NUMBERED);
-            if let Some(writing) = self.screen.writing() {
+            if let Some(words) = self.quotes(entry, choice) {
                 let quote = Stop::QuoteChoice {
                     entry: entry.to_string(),
                     choice: choice.id.clone(),
                 };
-                acts = acts.stop(quote, writing.quotes_as, link).gap(INSIDE);
+                acts = acts.stop(quote, words, link).gap(INSIDE);
             }
             let ask = Stop::AskChoice {
                 entry: entry.to_string(),
@@ -836,28 +778,18 @@ impl Telling<'_> {
         painted
     }
 
-    /// `How it works · 2 risks · 1 left out`, once the plan is here and when it says any of them.
+    /// The last row of a plan's card, once the plan is here.
     fn rest_of_the_plan(&self, entry: &str) -> Option<String> {
         let document = self.screen.document_of(entry)?;
-        let plan = &self.screen.reads.plan(&document)?.plan;
-        let counted = |count: usize, one: &str, many: &str| match count {
-            0 => None,
-            1 => Some(format!("1 {one}")),
-            _ => Some(format!("{count} {many}")),
-        };
-        let works = plan.design.is_some() || plan.description.is_some();
-        let says = [
-            works.then(|| "How it works".to_string()),
-            counted(plan.risks.len(), "risk", "risks"),
-            counted(plan.out_of_scope.len(), "left out", "left out"),
-        ];
-        let says: Vec<String> = says.into_iter().flatten().collect();
+        let read = self.screen.reads.plan(&document)?;
         // Every plan can be read whole, which is where a person says something about all of it.
-        Some(if says.is_empty() {
-            "The whole plan".to_string()
-        } else {
-            says.join(" · ")
-        })
+        Some(rest_says(&read.plan).unwrap_or_else(|| "The whole plan".to_string()))
+    }
+
+    /// What the button that quotes `choice` reads, while the box takes a quote.
+    fn quotes(&self, entry: &str, choice: &PlanChoice) -> Option<String> {
+        let quoted = self.screen.quoted_choice(entry, &choice.id)?;
+        Some(self.screen.writing()?.quoting().words(&quoted))
     }
 
     fn checks(&self, entry: &ThreadEntry) -> Vec<Piece> {
@@ -934,17 +866,13 @@ impl Telling<'_> {
             }
             let pen = self.pen.narrower(inside);
             let printed = if failure.output.trim().is_empty() {
-                pen.muted("It printed nothing.")
+                pen.muted(PRINTED_NOTHING)
             } else {
                 pen.verbatim(&failure.output, theme.body())
             };
             painted.extend(indented(inside, printed));
             let name = PieceId::part(id, format!("check {}", failure.name));
             pieces.push(Piece::new(name, painted));
-        }
-        if self.has_guide(id) {
-            let guide = rows(guide(self.pen, "the checks"));
-            pieces.push(Piece::new(PieceId::part(id, "guide"), guide));
         }
         pieces
     }
@@ -1032,6 +960,11 @@ impl Telling<'_> {
             };
             pieces.push(Piece::new(id, vec![self.pen.end(title)]).counted());
             pieces.extend(self.questions(entry, &card));
+        }
+        let recovery = recovery_says(&entry.body).join("\n");
+        if !recovery.is_empty() {
+            let says = rows(self.pen.muted(&recovery));
+            pieces.push(Piece::new(PieceId::part(&entry.id, "recovery"), says));
         }
         pieces
     }
@@ -1171,10 +1104,7 @@ impl Telling<'_> {
                 .between(left, counts(self.pen, file.added, file.removed))];
             if let Some(before) = &file.previous_path {
                 let pen = self.pen.narrower(NUMBERED);
-                painted.extend(indented(
-                    NUMBERED,
-                    pen.muted(&format!("moved from {before}")),
-                ));
+                painted.extend(indented(NUMBERED, pen.muted(&moved_says(before))));
             }
             let name = PieceId::part(id, format!("file {}", file.path));
             pieces.push(Piece::new(name, painted));
@@ -1229,8 +1159,7 @@ impl Telling<'_> {
             .row()
             .say(self.pen.clean(headline), theme.primary());
         if let Some(opened) = pull_request {
-            let number = format!("pull request #{}", opened.number);
-            left = left.gap(1).say(number, theme.muted());
+            left = left.gap(1).say(opened_says(opened), theme.muted());
         }
         let right = match receipt {
             Some(_) => self.pen.row().stop(Stop::Receipt, "Receipt", link),
@@ -1266,7 +1195,7 @@ impl Telling<'_> {
     }
 
     fn followed_by(&self, id: &str, run: &RunId) -> Piece {
-        let words = format!("Followed by {}", run.short_id());
+        let words = followed_says(run);
         let link = self.pen.theme.tone(Tone::Accent);
         let row = (self.pen.row()).stop(Stop::OtherRun(run.clone()), words, link);
         Piece::new(PieceId::Entry(id.to_string()), vec![self.pen.end(row)]).counted()
@@ -1328,12 +1257,8 @@ pub(super) fn choice_words(
     choice: &yunta_domain::document::PlanChoice,
 ) -> Vec<ratatui::text::Line<'static>> {
     let mut lines = pen.body(&choice.why);
-    if !choice.alternatives.is_empty() {
-        let passed_over = choice.alternatives.join(" · ");
-        lines.extend(pen.muted(&format!("Alternatives considered: {passed_over}")));
-    }
-    if !choice.answers.is_empty() {
-        lines.extend(pen.muted(&format!("Answers {}", choice.answers.join(", "))));
+    for says in choice_adds(choice) {
+        lines.extend(pen.muted(&says));
     }
     lines
 }
@@ -1362,16 +1287,6 @@ pub(super) fn notes_on(
         }
     }
     painted
-}
-
-/// How to go on after a failure of what a retry runs `again`, and where to try it without spending
-/// anything.
-fn guide(pen: Pen<'_>, again: &str) -> Vec<ratatui::text::Line<'static>> {
-    pen.muted(&format!(
-        "A retry runs {again} again on the same commit. To change the code, answer with what \
-         should change, or stop the run and start over.\n\
-         `yunta practice --failure` practices it in a project of its own, with no provider."
-    ))
 }
 
 /// `rows` as far in as what is inside a step.

@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::SharedString;
+use yunta_domain::code_folds::{self, planned_lines, Fold, LineKind};
 use yunta_domain::document::{split_lines, Part, Passage};
 use yunta_domain::id::Digest;
 use yunta_protocol::thread::{ChangedLine, ChangedLineKind};
@@ -15,15 +16,6 @@ use yunta_render::run_window::Quoted;
 use crate::run_window::Pointed;
 use crate::syntax::{highlight_lines, DiffLineKind, SyntaxSpan};
 use crate::views::run_window::piece::{Piece, Telling};
-
-/// The unchanged lines that stay in sight on each side of a change: what a patch gives.
-const AROUND_A_CHANGE: usize = 3;
-
-/// Fewer unchanged lines than this take the room their fold would.
-const WORTH_A_FOLD: usize = 6;
-
-/// A helper of fewer lines than this takes the room its fold would.
-const LONG_HELPER: usize = 4;
 
 /// Where the text of a line starts, past its number and its sign: what stands under a line
 /// starts there too.
@@ -99,17 +91,11 @@ pub(in crate::views::run_window) fn reaching(pointed: &Pointed, line: &Pointed) 
 
 /// What rests folded until a person opens it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Folds {
+pub(super) enum Folds<'a> {
     /// The long stretches a change left as they were.
     Unchanged,
-    /// The functions of a proof that are no test, so what a person signs comes first.
-    Helpers,
-}
-
-/// A stretch of lines on show, or one that rests folded.
-enum Stretch<'a> {
-    Shown(&'a [CodeLine]),
-    Folded { says: String, lines: &'a [CodeLine] },
+    /// The functions of a proof that are no test.
+    Helpers { path: &'a str, source: &'a str },
 }
 
 /// The lines of a whole file, or of a piece of code.
@@ -140,36 +126,19 @@ pub(super) fn lines_of_change(path: &str, lines: &[ChangedLine]) -> Rc<Vec<CodeL
 
 /// The lines of the code a plan proposes, which can be a patch.
 pub(super) fn lines_of_planned_code(path: &str, code: &str, part: Part) -> Rc<Vec<CodeLine>> {
-    let lines = split_lines(code);
-    let has = |head: &str| lines.iter().any(|line| line.starts_with(head));
-    let is_patch = lines.iter().any(|line| is_hunk(line)) || (has("--- ") && has("+++ "));
-    if !is_patch {
-        return lines_of_text(path, code, part);
-    }
-    let lines = lines.iter().enumerate().map(|(at, line)| {
-        let (kind, text) = if is_hunk(line) || line.starts_with("+++ ") || line.starts_with("--- ")
-        {
-            (DiffLineKind::HunkHeader, *line)
-        } else if let Some(text) = line.strip_prefix('+') {
-            (DiffLineKind::Added, text)
-        } else if let Some(text) = line.strip_prefix('-') {
-            (DiffLineKind::Removed, text)
-        } else {
-            (
-                DiffLineKind::Context,
-                line.strip_prefix(' ').unwrap_or(line),
-            )
+    let lines = planned_lines(code).into_iter().enumerate();
+    let lines = lines.map(|(at, line)| {
+        let kind = match line.kind {
+            LineKind::Context => DiffLineKind::Context,
+            LineKind::Added => DiffLineKind::Added,
+            LineKind::Removed => DiffLineKind::Removed,
+            LineKind::Hunk => DiffLineKind::HunkHeader,
         };
-        (kind, at + 1, None, text)
+        (kind, at + 1, None, line.text)
     });
     let mut lines = colored(path, lines.collect(), part);
     mark_what_changed(&mut lines);
     Rc::new(lines)
-}
-
-/// `@@ -1,4 +1,6 @@`
-fn is_hunk(line: &str) -> bool {
-    line.starts_with("@@ -") && line.get(4..).is_some_and(|rest| rest.contains(" @@"))
 }
 
 type Line<'a> = (DiffLineKind, usize, Option<usize>, &'a str);
@@ -259,112 +228,6 @@ fn what_differs(removed: &str, added: &str) -> (Option<Range<usize>>, Option<Ran
     (between(removed), between(added))
 }
 
-/// Folds the long stretches a change left as they were. A line `pinned` says a person chose, or
-/// that has a note, keeps its stretch open.
-fn unchanged(lines: &[CodeLine], pinned: impl Fn(&CodeLine) -> bool) -> Vec<Stretch<'_>> {
-    let runs = runs(lines);
-    let last = runs.len().saturating_sub(1);
-    let mut stretches = Vec::new();
-    for (at, run) in runs.into_iter().enumerate() {
-        let shown = lines.get(run).unwrap_or_default();
-        let around = |edge: bool| if edge { 0 } else { AROUND_A_CHANGE };
-        let from = around(at == 0).min(shown.len());
-        let to = shown.len().saturating_sub(around(at == last)).max(from);
-        let (before, rest) = shown.split_at(from);
-        let (hidden, after) = rest.split_at(to - from);
-        let is_context = shown.first().map(|line| line.kind) == Some(DiffLineKind::Context);
-        if !is_context || hidden.len() < WORTH_A_FOLD || hidden.iter().any(&pinned) {
-            stretches.push(Stretch::Shown(shown));
-            continue;
-        }
-        stretches.push(Stretch::Shown(before));
-        stretches.push(Stretch::Folded {
-            says: format!("{} unchanged lines", hidden.len()),
-            lines: hidden,
-        });
-        stretches.push(Stretch::Shown(after));
-    }
-    stretches
-}
-
-/// Folds the functions of a proof that are no test. It knows the languages whose functions are
-/// between braces, and leaves the others whole.
-fn helpers(lines: &[CodeLine], pinned: impl Fn(&CodeLine) -> bool) -> Vec<Stretch<'_>> {
-    let mut stretches = Vec::new();
-    let (mut from, mut at) = (0, 0);
-    let mut after_a_test_mark = false;
-    while let Some(line) = lines.get(at) {
-        let text = line.text.trim_start();
-        if starts_a_test(text) {
-            after_a_test_mark = true;
-            at += 1;
-            continue;
-        }
-        let starts = !after_a_test_mark && starts_a_function(text) && text.contains('{');
-        if !text.is_empty() && !text.starts_with("#[") {
-            after_a_test_mark = false;
-        }
-        let rest = lines.get(at..).unwrap_or_default();
-        let helper = starts.then(|| end_of_block(rest)).flatten();
-        let helper = helper.and_then(|end| rest.get(..=end)).unwrap_or_default();
-        if helper.len() < LONG_HELPER || helper.iter().any(&pinned) {
-            at += 1;
-            continue;
-        }
-        stretches.push(Stretch::Shown(lines.get(from..at).unwrap_or_default()));
-        let signature = text.split('{').next().unwrap_or(text).trim_end();
-        stretches.push(Stretch::Folded {
-            says: format!("{signature} · {} lines", helper.len()),
-            lines: helper,
-        });
-        at += helper.len();
-        from = at;
-    }
-    stretches.push(Stretch::Shown(lines.get(from..).unwrap_or_default()));
-    stretches
-}
-
-fn starts_a_test(text: &str) -> bool {
-    const MARKS: [&str; 8] = [
-        "#[test]",
-        "#[tokio::test",
-        "#[cfg(test)]",
-        "def test_",
-        "func Test",
-        "describe(",
-        "it(",
-        "test(",
-    ];
-    MARKS.iter().any(|mark| text.starts_with(mark))
-}
-
-fn starts_a_function(text: &str) -> bool {
-    let mut words = text.split_whitespace();
-    let Some(word) = words.find(|word| !word.starts_with("pub") && *word != "async") else {
-        return false;
-    };
-    let named = words.next().unwrap_or_default();
-    matches!(word, "fn" | "function" | "def" | "func") && !named.starts_with("test_")
-}
-
-/// The line where the braces that open in the first one close.
-fn end_of_block(lines: &[CodeLine]) -> Option<usize> {
-    let mut depth: i64 = 0;
-    for (at, line) in lines.iter().enumerate() {
-        for mark in line.text.chars() {
-            match mark {
-                '{' => depth += 1,
-                '}' => depth -= 1,
-                _ => {}
-            }
-        }
-        if depth <= 0 {
-            return (depth == 0).then_some(at);
-        }
-    }
-    None
-}
-
 /// Lines of a change side by side: what the base has, and what took its place.
 fn side_by_side(lines: &[CodeLine]) -> Vec<(Option<CodeLine>, Option<CodeLine>)> {
     let runs = runs(lines);
@@ -396,7 +259,7 @@ fn side_by_side(lines: &[CodeLine]) -> Vec<(Option<CodeLine>, Option<CodeLine>)>
 pub(super) struct Block<'a> {
     pub(super) name: &'a str,
     pub(super) lines: &'a [CodeLine],
-    pub(super) folds: Folds,
+    pub(super) folds: Folds<'a>,
     /// Side by side, which only a change can be.
     pub(super) split: bool,
     pub(super) document: Option<&'a Digest>,
@@ -408,33 +271,48 @@ pub(super) fn code(tell: &mut Telling, block: &Block) {
     let Some(part) = block.lines.first().map(|line| Rc::clone(&line.part)) else {
         return;
     };
-    let screen = tell.screen;
-    let pointed = screen.pointed().filter(|pointed| pointed.part == *part);
-    let noted = tell.has_notes_on(&part);
-    let stretches = {
-        let pinned = |line: &CodeLine| {
-            pointed.is_some_and(|pointed| line.is_in(pointed)) || (noted && is_noted(tell, line))
-        };
-        match block.folds {
-            Folds::Unchanged => unchanged(block.lines, pinned),
-            Folds::Helpers => helpers(block.lines, pinned),
+    let mut shown_to = 0;
+    for Fold { first, last, says } in folds_of(tell, block, &part) {
+        let before = block.lines.get(shown_to..first.saturating_sub(1));
+        shown(tell, block, before.unwrap_or_default());
+        let lines = block.lines.get(first.saturating_sub(1)..last);
+        let lines = lines.unwrap_or_default();
+        let starts = lines.first().map(|line| line.number).unwrap_or_default();
+        let name = format!("{}/fold:{starts}", block.name);
+        if tell.is_open(&tell.key(&name), false) {
+            shown(tell, block, lines);
+        } else {
+            tell.press(&name, 0., Piece::Folded(says.into()));
         }
-    };
-    for stretch in stretches {
-        match stretch {
-            Stretch::Shown(lines) => shown(tell, block, lines),
-            Stretch::Folded { says, lines } => {
-                let first = lines.first().map(|line| line.number).unwrap_or_default();
-                let name = format!("{}/fold:{first}", block.name);
-                if tell.is_open(&tell.key(&name), false) {
-                    shown(tell, block, lines);
-                } else {
-                    tell.press(&name, 0., Piece::Folded(says.into()));
-                }
-            }
-        }
+        shown_to = last;
     }
+    let rest = block.lines.get(shown_to..).unwrap_or_default();
+    shown(tell, block, rest);
     tell.notes_on(block.name, 6., &part, None);
+}
+
+/// What rests folded of `block`. A line a person chose, or that has a note, stays in sight.
+fn folds_of(tell: &Telling, block: &Block, part: &Part) -> Vec<Fold> {
+    let pointed = tell.screen.pointed();
+    let pointed = pointed.filter(|pointed| pointed.part == *part);
+    let noted = tell.has_notes_on(part);
+    let lines = block.lines.iter().enumerate();
+    let in_sight = lines.filter(|(_, line)| {
+        pointed.is_some_and(|pointed| line.is_in(pointed)) || (noted && is_noted(tell, line))
+    });
+    let in_sight: Vec<usize> = in_sight.map(|(at, _)| at + 1).collect();
+    match block.folds {
+        Folds::Unchanged => {
+            let kinds = block.lines.iter().map(|line| match line.kind {
+                DiffLineKind::Context => LineKind::Context,
+                DiffLineKind::Added => LineKind::Added,
+                DiffLineKind::Removed => LineKind::Removed,
+                DiffLineKind::HunkHeader => LineKind::Hunk,
+            });
+            code_folds::of_change(&kinds.collect::<Vec<_>>(), &in_sight)
+        }
+        Folds::Helpers { path, source } => code_folds::of_proof(path, source, &in_sight),
+    }
 }
 
 fn is_noted(tell: &Telling, line: &CodeLine) -> bool {
@@ -568,53 +446,6 @@ mod tests {
         assert!((lines.iter())
             .filter_map(CodeLine::place)
             .all(|at| !at.removed));
-    }
-
-    #[test]
-    fn a_long_stretch_left_alone_folds_and_a_pinned_one_does_not() {
-        let mut lines: Vec<(ChangedLineKind, usize, usize, &str)> = (1..=20)
-            .map(|at| (ChangedLineKind::Context, at, at, "same"))
-            .collect();
-        lines.push((ChangedLineKind::Added, 0, 21, "more"));
-        let lines = change(&lines);
-        let folded = |pinned: usize| {
-            unchanged(&lines, |line| line.number == pinned)
-                .iter()
-                .filter_map(|stretch| match stretch {
-                    Stretch::Folded { says, .. } => Some(says.clone()),
-                    Stretch::Shown(_) => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(folded(0), vec!["17 unchanged lines"]);
-        assert_eq!(folded(5), Vec::<String>::new());
-    }
-
-    /// What the functions of `text` that are no test fold to, between the lines that show.
-    fn folds(path: &str, text: &str) -> Vec<String> {
-        let lines = lines_of_text(path, text, Part::Plan);
-        let stretches = helpers(&lines, |_| false).into_iter();
-        let said = stretches.map(|stretch| match stretch {
-            Stretch::Shown(lines) => format!("{} shown", lines.len()),
-            Stretch::Folded { says, .. } => says,
-        });
-        said.collect()
-    }
-
-    #[test]
-    fn a_helper_of_a_proof_folds_and_its_test_does_not() {
-        let rust = "fn world() -> World {\n    a();\n    b()\n}\n\n#[test]\nfn it_holds() {\n    \
-                    a();\n    b();\n    c();\n}\n";
-        assert_eq!(
-            folds("tests/a.rs", rust),
-            ["0 shown", "fn world() -> World · 4 lines", "7 shown"]
-        );
-        let web = "function world() {\n  a();\n  b();\n}\n\ndescribe(\"it\", function () {\n  \
-                   a();\n  b();\n  c();\n});\n";
-        assert_eq!(
-            folds("tests/a.test.ts", web),
-            ["0 shown", "function world() · 4 lines", "6 shown"]
-        );
     }
 
     #[test]

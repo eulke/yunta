@@ -260,7 +260,7 @@ fn tasks_list(tasks: &[ThreadTask]) -> Block {
             .push_plain(format!(" · {} · ", task.title))
             .push_tone(tone, word);
         ListItem::new(says).child(note(line([
-            &task.proof,
+            task.proof.words(),
             task.change.as_deref().unwrap_or_default(),
             task.by.as_deref().unwrap_or_default(),
             task.commit.as_deref().map(short).unwrap_or_default(),
@@ -420,7 +420,7 @@ mod tests {
                 if *standing != PlanStanding::Replaced {
                     words.push(summary);
                     for task in tasks {
-                        words.extend([task.id.as_str(), &task.title, &task.proof]);
+                        words.extend([task.id.as_str(), &task.title, task.proof.words()]);
                         words.extend(task.change.as_deref());
                         words.extend(task.paths.iter().map(String::as_str));
                     }

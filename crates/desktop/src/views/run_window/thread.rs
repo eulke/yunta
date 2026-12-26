@@ -16,8 +16,9 @@ pub(super) use plan::why;
 
 use gpui::SharedString;
 use yunta_protocol::thread::ThreadEntryBody;
+use yunta_render::run_window::Quoting;
 
-use super::piece::{Does, Mark, Piece, Quoting, Telling, Title};
+use super::piece::{Does, Mark, Piece, Telling, Title};
 use super::roll::Row;
 use crate::run_window::{Evidence, RunScreen};
 use talk::Talks;
@@ -32,7 +33,11 @@ const FIRST: f32 = 18.;
 const LAST: f32 = 20.;
 
 /// The whole thread of `screen`, as it is.
-pub(super) fn rows(screen: &RunScreen, quoting: &Quoting, talks: &mut Talks) -> Vec<Row<Piece>> {
+pub(super) fn rows(
+    screen: &RunScreen,
+    quoting: Option<&Quoting>,
+    talks: &mut Talks,
+) -> Vec<Row<Piece>> {
     let mut tell = Telling::new(screen, quoting);
     let entries = screen.window.thread().map(|thread| &thread.entries);
     for entry in entries.into_iter().flatten() {

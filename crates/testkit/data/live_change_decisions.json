@@ -79,7 +79,7 @@
       "Apply the new runner from here"
     ],
     "after_rebind": [
-      "applied runners.builder  Latest Opus on Claude Code -> Gemini Neon on Antigravity"
+      "Applied runners.builder  Latest Opus on Claude Code -> Gemini Neon on Antigravity"
     ]
   },
   "cap": {
@@ -89,7 +89,7 @@
       "kind": "cap",
       "node": "sort",
       "open": true,
-      "question": "sort stopped: 30m 1s of wall time, over its cap of 30m",
+      "question": "sort stopped: 30m 1s of wall time, over its limit of 30m",
       "menu": [
         {
           "option": "grant",
@@ -100,7 +100,7 @@
           "settles_findings": {},
           "note_routing": [],
           "recommended": false,
-          "label": "Grant this node 7m 30s more",
+          "label": "Grant 7m 30s more",
           "grant": {
             "cap": "wall_time",
             "amount": "7m 30s",
@@ -124,11 +124,11 @@
       "notes": []
     },
     "lines": [
-      "sort stopped: 30m 1s of wall time, over its cap of 30m",
-      "Grant this node 7m 30s more"
+      "sort stopped: 30m 1s of wall time, over its limit of 30m",
+      "Grant 7m 30s more"
     ],
     "after_grant": [
-      "granted node sort 7m 30s more of wall time"
+      "Granted sort 7m 30s more of wall time"
     ]
   }
 }

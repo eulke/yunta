@@ -1,22 +1,20 @@
-//! Plan review and decision rendering on top of pure [`surco_core::Document`]
-//! blocks, proof-file helper folding, exact task finding matching, and shared
-//! confirmation prose formatters.
+//! A decision and a plan as a page: the [`surco_core::Document`] the CLI, MCP and the bridges draw,
+//! the line of each option, and what an answer brings with it before a person gives it.
 //!
-//! Keeps 1-based line numbers and item numbers identical in terminal cells and
-//! Markdown, folds helper functions in proof files (Rust, Go, JS/TS, Python)
-//! while preserving original file line numbers after every fold, opens any
-//! folded helper covered by a note, and extends the code cut of a long task
-//! change past any line referenced by a note.
+//! A line of code keeps the number a note names it by, whatever rests folded above it. A proof
+//! shows its tests with the other functions folded, less the ones a note is on. A long change is
+//! cut, and the cut moves past the last line that has a note.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use surco_core::{Block, CodeLine, CodeLineRole, Document, ListItem, RichText};
 use surco_tokens::Tone;
-use syn::visit::{self, Visit};
+use yunta_domain::code_folds::{self, Fold};
 use yunta_domain::document::{
-    FindingSeverity, Part, Passage, QuestionType, QuestionsDocument, TaskCriterion, TaskItem,
-    TasksDocument,
+    split_lines, FindingSeverity, Part, Passage, QuestionType, QuestionsDocument, TaskCriterion,
+    TaskItem, TasksDocument,
 };
+use yunta_domain::outline::BaseStatus;
 use yunta_protocol::methods::DecisionResolveResult;
 use yunta_protocol::thread::RunPlan;
 use yunta_protocol::views::{
@@ -29,915 +27,129 @@ use crate::blocks::{
     kv, kv_block, list_block, note, prose, section, section_toned, subsection, titled_doc,
 };
 use crate::model_picker::ModelChoice;
+use crate::run_window::evidence::finding_is_about;
 use crate::views::decision_kind_label;
 
-/// Active note mark highlighted while composing an inline passage note.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NoteHighlight<'a> {
-    pub part: &'a Part,
-    pub passage: Option<Passage>,
-}
+/// The lines of a change its task shows, less the ones a note needs past them.
+const LINES_OF_A_CHANGE: usize = 20;
 
-/// One row inside a numbered code block: either a real 1-based source line or a
-/// collapsed helper summary preserving original line numbering after the fold.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CodeRow {
-    Source {
-        number: usize,
-        text: String,
-        marked: bool,
-    },
-    Folded {
-        summary: String,
-    },
-}
-
-/// Inline note anchored immediately beneath a 1-based source line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InlineNote {
-    pub after_line: usize,
-    pub author_label: String,
-    pub text: String,
-}
-
-/// Structured numbered code block with original line numbers, optional cut notice,
-/// and anchored inline notes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NumberedCode {
-    pub path: String,
-    pub caption: Option<String>,
-    pub rows: Vec<CodeRow>,
-    pub total_lines: usize,
-    pub cut_note: Option<String>,
-    pub inline_notes: Vec<InlineNote>,
-}
-
-/// Default line cut for long change code snippets on a task card before note expansion.
-pub const DEFAULT_CHANGE_CUT: usize = 20;
-
-/// Minimum body lines required before folding a helper function in a proof file.
-const MIN_FOLDED_HELPER_LINES: usize = 2;
-
-/// Recognized source language for proof-file helper folding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProofLang {
-    Rust,
-    Go,
-    Python,
-    Script,
-}
-
-impl ProofLang {
-    fn of(path: &str) -> Option<Self> {
-        let ext = path.rsplit('.').next()?.to_ascii_lowercase();
-        match ext.as_str() {
-            "rs" => Some(Self::Rust),
-            "go" => Some(Self::Go),
-            "py" => Some(Self::Python),
-            "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => Some(Self::Script),
-            _ => None,
-        }
-    }
-
-    fn fence_tag(path: &str) -> Option<String> {
-        let ext = path.rsplit('.').next()?.to_ascii_lowercase();
-        let tag = match ext.as_str() {
-            "rs" => "rust",
-            "go" => "go",
-            "py" => "python",
-            "ts" | "tsx" | "mts" | "cts" => "typescript",
-            "js" | "jsx" | "mjs" | "cjs" => "javascript",
-            "yaml" | "yml" => "yaml",
-            "json" => "json",
-            "toml" => "toml",
-            "sh" | "bash" => "bash",
-            _ => return None,
-        };
-        Some(tag.to_string())
-    }
-}
-
-/// Returns `true` when `finding.location` specifically targets `task` by exact
-/// `task:<id>`, `proof:<id>`, `proof_file:<id>`, `change:<id>`, or one of
-/// `task.changes`'s file paths (`path` or `path:<line>`) rather than loose
-/// substring matching or cross-task path collisions.
-#[must_use]
-pub fn finding_relates_to_task(finding: &FindingView, task: &TaskItem) -> bool {
-    let Some(loc) = finding.location.as_deref() else {
-        return false;
+/// The tag a Markdown fence names the language of `path` with.
+fn fence_tag(path: &str) -> Option<String> {
+    let extension = path.rsplit('.').next()?.to_ascii_lowercase();
+    let tag = match extension.as_str() {
+        "rs" => "rust",
+        "go" => "go",
+        "py" => "python",
+        "ts" | "tsx" | "mts" | "cts" => "typescript",
+        "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        "yaml" | "yml" => "yaml",
+        "json" => "json",
+        "toml" => "toml",
+        "sh" | "bash" => "bash",
+        _ => return None,
     };
-    let id = task.id.as_str();
-    let matches_prefix = |prefix: &str| {
-        loc.strip_prefix(prefix)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':') || rest.starts_with('/'))
-    };
-    if loc.starts_with("task:")
-        || loc.starts_with("proof:")
-        || loc.starts_with("proof_file:")
-        || loc.starts_with("change:")
-    {
-        return matches_prefix(&format!("task:{id}"))
-            || matches_prefix(&format!("proof:{id}"))
-            || matches_prefix(&format!("proof_file:{id}"))
-            || matches_prefix(&format!("change:{id}"));
-    }
-    if loc == id {
-        return true;
-    }
-    task.changes.iter().any(|ch| {
-        loc == ch.at
-            || loc
-                .strip_prefix(&format!("{}:", ch.at))
-                .is_some_and(|rest| {
-                    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-')
-                })
-    })
+    Some(tag.to_string())
 }
 
-/// Folds non-test helper functions in a proof file while preserving exact 1-based
-/// original file line numbers on every shown line.
-#[must_use]
-pub fn fold_proof_file(path: &str, source: &str, open_lines: &BTreeSet<usize>) -> Vec<CodeRow> {
-    let raw_lines: Vec<&str> = source.lines().collect();
-    if raw_lines.is_empty() {
-        return Vec::new();
-    }
-    let Some(lang) = ProofLang::of(path) else {
-        return whole_rows(&raw_lines, open_lines);
-    };
+/// The notes on lines of one part of a plan.
+struct NotedLines<'a>(Vec<(Passage, &'a NoteView)>);
 
-    if lang == ProofLang::Rust {
-        if let Some(spans) = collect_rust_helper_spans(source, raw_lines.len()) {
-            return apply_fold_spans(&raw_lines, &spans, open_lines);
-        }
-    }
-
-    let mut rows = Vec::new();
-    let mut idx = 0usize;
-    while idx < raw_lines.len() {
-        if let Some((end_idx, hidden, summary)) =
-            detect_foldable_helper_lexed(&raw_lines, idx, lang, open_lines)
-        {
-            if hidden >= MIN_FOLDED_HELPER_LINES {
-                rows.push(CodeRow::Folded { summary });
-                idx = end_idx + 1;
-                continue;
-            }
-        }
-        if let Some(text) = raw_lines.get(idx) {
-            let number = idx + 1;
-            rows.push(CodeRow::Source {
-                number,
-                text: (*text).to_string(),
-                marked: open_lines.contains(&number),
-            });
-        }
-        idx += 1;
-    }
-    rows
-}
-
-fn whole_rows(raw_lines: &[&str], open_lines: &BTreeSet<usize>) -> Vec<CodeRow> {
-    raw_lines
-        .iter()
-        .enumerate()
-        .map(|(i, text)| CodeRow::Source {
-            number: i + 1,
-            text: (*text).to_string(),
-            marked: open_lines.contains(&(i + 1)),
-        })
-        .collect()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FoldSpan {
-    start_idx: usize,
-    end_idx: usize,
-}
-
-fn collect_rust_helper_spans(source: &str, line_count: usize) -> Option<Vec<FoldSpan>> {
-    let file = syn::parse_file(source).ok()?;
-    let mut visitor = RustHelperVisitor {
-        line_count,
-        spans: Vec::new(),
-    };
-    visitor.visit_file(&file);
-    visitor.spans.sort_by_key(|s| (s.start_idx, s.end_idx));
-    let mut filtered: Vec<FoldSpan> = Vec::with_capacity(visitor.spans.len());
-    for span in visitor.spans {
-        if filtered
-            .last()
-            .is_some_and(|prev| span.start_idx <= prev.end_idx)
-        {
-            continue;
-        }
-        filtered.push(span);
-    }
-    Some(filtered)
-}
-
-struct RustHelperVisitor {
-    line_count: usize,
-    spans: Vec<FoldSpan>,
-}
-
-impl RustHelperVisitor {
-    fn is_test_attr(attr: &syn::Attribute) -> bool {
-        attr.path().segments.last().is_some_and(|seg| {
-            let ident = seg.ident.to_string();
-            ident == "test" || ident.ends_with("_test") || ident == "rstest" || ident == "bench"
-        })
-    }
-}
-
-impl<'ast> Visit<'ast> for RustHelperVisitor {
-    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        if node.attrs.iter().any(Self::is_test_attr) {
-            return;
-        }
-        let mut start_line = node.sig.fn_token.span.start().line;
-        if let Some(tok) = &node.sig.constness {
-            start_line = start_line.min(tok.span.start().line);
-        }
-        if let Some(tok) = &node.sig.asyncness {
-            start_line = start_line.min(tok.span.start().line);
-        }
-        if let Some(tok) = &node.sig.unsafety {
-            start_line = start_line.min(tok.span.start().line);
-        }
-        if let Some(abi) = &node.sig.abi {
-            start_line = start_line.min(abi.extern_token.span.start().line);
-        }
-        match &node.vis {
-            syn::Visibility::Public(tok) => {
-                start_line = start_line.min(tok.span.start().line);
-            }
-            syn::Visibility::Restricted(res) => {
-                start_line = start_line.min(res.pub_token.span.start().line);
-            }
-            syn::Visibility::Inherited => {}
-        }
-        let end_line = node.block.brace_token.span.close().end().line;
-        if start_line >= 1 && end_line >= start_line && end_line <= self.line_count {
-            let start_idx = start_line - 1;
-            let end_idx = end_line - 1;
-            if end_idx.saturating_sub(start_idx) >= MIN_FOLDED_HELPER_LINES {
-                self.spans.push(FoldSpan { start_idx, end_idx });
-                return;
-            }
-        }
-        visit::visit_item_fn(self, node);
-    }
-}
-
-fn apply_fold_spans(
-    raw_lines: &[&str],
-    spans: &[FoldSpan],
-    open_lines: &BTreeSet<usize>,
-) -> Vec<CodeRow> {
-    let mut rows = Vec::new();
-    let mut idx = 0usize;
-    let mut span_cursor = 0usize;
-    while idx < raw_lines.len() {
-        while spans.get(span_cursor).is_some_and(|s| s.start_idx < idx) {
-            span_cursor += 1;
-        }
-        if let Some(&span) = spans.get(span_cursor).filter(|s| s.start_idx == idx) {
-            let note_inside =
-                ((span.start_idx + 1)..=(span.end_idx + 1)).any(|ln| open_lines.contains(&ln));
-            let hidden = span.end_idx.saturating_sub(span.start_idx);
-            if !note_inside && hidden >= MIN_FOLDED_HELPER_LINES {
-                let first = raw_lines.get(idx).copied().unwrap_or_default();
-                let head = first.trim_end().trim_end_matches('{').trim_end();
-                rows.push(CodeRow::Folded {
-                    summary: format!("{head} {{ ... {hidden} lines }}"),
-                });
-                idx = span.end_idx + 1;
-                span_cursor += 1;
-                continue;
-            }
-            span_cursor += 1;
-        }
-        if let Some(text) = raw_lines.get(idx) {
-            let number = idx + 1;
-            rows.push(CodeRow::Source {
-                number,
-                text: (*text).to_string(),
-                marked: open_lines.contains(&number),
-            });
-        }
-        idx += 1;
-    }
-    rows
-}
-
-fn detect_foldable_helper_lexed(
-    lines: &[&str],
-    idx: usize,
-    lang: ProofLang,
-    open_lines: &BTreeSet<usize>,
-) -> Option<(usize, usize, String)> {
-    let line = lines.get(idx)?;
-    let trimmed = line.trim_start();
-    if is_test_fn(lines, idx, lang) {
-        return None;
-    }
-
-    match lang {
-        ProofLang::Python => {
-            if !(trimmed.starts_with("def ") || trimmed.starts_with("async def ")) {
-                return None;
-            }
-            let header_end = find_python_header_end(lines, idx)?;
-            let base_indent = line.len().saturating_sub(trimmed.len());
-            let end = find_python_body_end(lines, header_end, base_indent);
-            let hidden = end.saturating_sub(idx);
-            let note_inside = ((idx + 1)..=(end + 1)).any(|ln| open_lines.contains(&ln));
-            if note_inside || hidden < MIN_FOLDED_HELPER_LINES {
-                return None;
-            }
-            Some((
-                end,
-                hidden,
-                format!("{} ... {hidden} lines", line.trim_end()),
-            ))
-        }
-        ProofLang::Rust | ProofLang::Go | ProofLang::Script => {
-            let is_fn_start = match lang {
-                ProofLang::Rust => {
-                    trimmed.starts_with("fn ")
-                        || trimmed.starts_with("pub fn ")
-                        || trimmed.starts_with("pub(crate) fn ")
-                        || trimmed.starts_with("pub(super) fn ")
-                        || trimmed.starts_with("async fn ")
-                        || trimmed.starts_with("pub async fn ")
-                }
-                ProofLang::Go => trimmed.starts_with("func "),
-                ProofLang::Script => {
-                    trimmed.starts_with("function ")
-                        || trimmed.starts_with("async function ")
-                        || trimmed.starts_with("export function ")
-                        || trimmed.starts_with("export async function ")
-                        || trimmed.starts_with("export default function ")
-                }
-                ProofLang::Python => false,
-            };
-            if !is_fn_start {
-                return None;
-            }
-            let end_idx = find_brace_block_end_lexed(lines, idx, lang)?;
-            let hidden = end_idx.saturating_sub(idx);
-            let note_inside = ((idx + 1)..=(end_idx + 1)).any(|ln| open_lines.contains(&ln));
-            if note_inside || hidden < MIN_FOLDED_HELPER_LINES {
-                return None;
-            }
-            let head = line.trim_end().trim_end_matches('{').trim_end();
-            Some((end_idx, hidden, format!("{head} {{ ... {hidden} lines }}")))
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LexState {
-    Code,
-    DoubleQuote,
-    SingleQuote,
-    Backtick { js_template: bool },
-    RawRust { hashes: usize },
-    BlockComment { depth: usize },
-}
-
-fn find_brace_block_end_lexed(lines: &[&str], start_idx: usize, lang: ProofLang) -> Option<usize> {
-    let mut state = LexState::Code;
-    let mut template_brace_stack: Vec<usize> = Vec::new();
-    let mut brace_depth: usize = 0;
-    let mut paren_depth: usize = 0;
-    let mut saw_body_open = false;
-
-    for (line_idx, raw) in lines.iter().enumerate().skip(start_idx) {
-        let bytes = raw.as_bytes();
-        let mut i = 0usize;
-        while let Some(&b) = bytes.get(i) {
-            match state {
-                LexState::Code => {
-                    if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-                        break;
-                    }
-                    if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                        state = LexState::BlockComment { depth: 1 };
-                        i += 2;
-                        continue;
-                    }
-                    if lang == ProofLang::Rust && b == b'r' {
-                        if let Some((hashes, next_i)) = try_rust_raw_string_start(bytes, i) {
-                            state = LexState::RawRust { hashes };
-                            i = next_i;
-                            continue;
-                        }
-                    }
-                    if b == b'"' {
-                        state = LexState::DoubleQuote;
-                        i += 1;
-                        continue;
-                    }
-                    if b == b'\'' {
-                        if lang == ProofLang::Rust {
-                            if let Some(next_i) = try_rust_char_literal_end(bytes, i) {
-                                i = next_i;
-                                continue;
-                            }
-                            i += 1;
-                            continue;
-                        }
-                        state = LexState::SingleQuote;
-                        i += 1;
-                        continue;
-                    }
-                    if b == b'`' && matches!(lang, ProofLang::Go | ProofLang::Script) {
-                        state = LexState::Backtick {
-                            js_template: lang == ProofLang::Script,
-                        };
-                        i += 1;
-                        continue;
-                    }
-                    match b {
-                        b'(' => paren_depth = paren_depth.saturating_add(1),
-                        b')' => paren_depth = paren_depth.saturating_sub(1),
-                        b';' if !saw_body_open && paren_depth == 0 => return None,
-                        b'{' => {
-                            if let Some(top) = template_brace_stack.last_mut() {
-                                *top = top.saturating_add(1);
-                            } else if saw_body_open || paren_depth == 0 {
-                                saw_body_open = true;
-                                brace_depth = brace_depth.saturating_add(1);
-                            }
-                        }
-                        b'}' => {
-                            if let Some(top) = template_brace_stack.last_mut() {
-                                if *top == 0 {
-                                    template_brace_stack.pop();
-                                    state = LexState::Backtick { js_template: true };
-                                } else {
-                                    *top -= 1;
-                                }
-                            } else if saw_body_open {
-                                brace_depth = brace_depth.saturating_sub(1);
-                                if brace_depth == 0 {
-                                    return Some(line_idx);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                    i += 1;
-                }
-                LexState::DoubleQuote => {
-                    if b == b'\\' {
-                        i = (i + 2).min(bytes.len());
-                    } else if b == b'"' {
-                        state = LexState::Code;
-                        i += 1;
-                    } else {
-                        i += 1;
-                    }
-                }
-                LexState::SingleQuote => {
-                    if b == b'\\' {
-                        i = (i + 2).min(bytes.len());
-                    } else if b == b'\'' {
-                        state = LexState::Code;
-                        i += 1;
-                    } else {
-                        i += 1;
-                    }
-                }
-                LexState::Backtick { js_template } => {
-                    if js_template && b == b'\\' {
-                        i = (i + 2).min(bytes.len());
-                    } else if js_template && b == b'$' && bytes.get(i + 1) == Some(&b'{') {
-                        template_brace_stack.push(0);
-                        state = LexState::Code;
-                        i += 2;
-                    } else if b == b'`' {
-                        state = LexState::Code;
-                        i += 1;
-                    } else {
-                        i += 1;
-                    }
-                }
-                LexState::RawRust { hashes } => {
-                    if b == b'"'
-                        && bytes
-                            .get(i + 1..i + 1 + hashes)
-                            .is_some_and(|slice| slice.iter().all(|&c| c == b'#'))
-                    {
-                        state = LexState::Code;
-                        i += 1 + hashes;
-                    } else {
-                        i += 1;
-                    }
-                }
-                LexState::BlockComment { depth } => {
-                    if lang == ProofLang::Rust && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                        state = LexState::BlockComment {
-                            depth: depth.saturating_add(1),
-                        };
-                        i += 2;
-                    } else if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                        if depth <= 1 {
-                            state = LexState::Code;
-                        } else {
-                            state = LexState::BlockComment { depth: depth - 1 };
-                        }
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn try_rust_raw_string_start(bytes: &[u8], idx: usize) -> Option<(usize, usize)> {
-    if let Some(&prev) = idx.checked_sub(1).and_then(|p| bytes.get(p)) {
-        if prev.is_ascii_alphanumeric() || prev == b'_' {
-            return None;
-        }
-    }
-    let mut j = idx + 1;
-    let mut hashes = 0usize;
-    while bytes.get(j) == Some(&b'#') {
-        hashes += 1;
-        j += 1;
-    }
-    if bytes.get(j) == Some(&b'"') {
-        Some((hashes, j + 1))
-    } else {
-        None
-    }
-}
-
-fn try_rust_char_literal_end(bytes: &[u8], idx: usize) -> Option<usize> {
-    let next = *bytes.get(idx + 1)?;
-    if next == b'\\' {
-        let mut j = idx + 2;
-        while let Some(&ch) = bytes.get(j) {
-            if ch == b'\'' {
-                return Some(j + 1);
-            }
-            if ch == b'\\' {
-                j += 2;
-            } else {
-                j += 1;
-            }
-        }
-        None
-    } else if bytes.get(idx + 2) == Some(&b'\'') {
-        Some(idx + 3)
-    } else {
-        None
-    }
-}
-
-fn find_python_header_end(lines: &[&str], start_idx: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut quote: Option<(u8, bool)> = None;
-    for (line_idx, raw) in lines.iter().enumerate().skip(start_idx) {
-        let bytes = raw.as_bytes();
-        let mut i = 0usize;
-        while let Some(&b) = bytes.get(i) {
-            if let Some((q, triple)) = quote {
-                if b == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                    continue;
-                }
-                if triple {
-                    if b == q && bytes.get(i + 1) == Some(&q) && bytes.get(i + 2) == Some(&q) {
-                        quote = None;
-                        i += 3;
-                        continue;
-                    }
-                } else if b == q {
-                    quote = None;
-                }
-                i += 1;
-                continue;
-            }
-            match b {
-                b'#' => break,
-                b'"' | b'\'' => {
-                    let triple = bytes.get(i + 1) == Some(&b) && bytes.get(i + 2) == Some(&b);
-                    quote = Some((b, triple));
-                    i += if triple { 3 } else { 1 };
-                }
-                b'(' | b'[' | b'{' => {
-                    depth = depth.saturating_add(1);
-                    i += 1;
-                }
-                b')' | b']' | b'}' => {
-                    depth = depth.saturating_sub(1);
-                    i += 1;
-                }
-                b':' if depth == 0 => {
-                    let rest = raw.get(i + 1..).unwrap_or_default().trim();
-                    if rest.is_empty() || rest.starts_with('#') {
-                        return Some(line_idx);
-                    }
-                    i += 1;
-                }
-                _ => i += 1,
-            }
-        }
-    }
-    None
-}
-
-fn find_python_body_end(lines: &[&str], header_end: usize, base_indent: usize) -> usize {
-    let mut end = header_end;
-    let mut triple_quote: Option<u8> = None;
-
-    for (j, next) in lines.iter().enumerate().skip(header_end + 1) {
-        if let Some(q) = triple_quote {
-            end = j;
-            let bytes = next.as_bytes();
-            let mut i = 0usize;
-            while let Some(&b) = bytes.get(i) {
-                if b == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                    continue;
-                }
-                if b == q && bytes.get(i + 1) == Some(&q) && bytes.get(i + 2) == Some(&q) {
-                    triple_quote = None;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-
-        let trimmed = next.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let indent = next.len().saturating_sub(next.trim_start().len());
-        if indent <= base_indent {
-            break;
-        }
-        end = j;
-
-        let bytes = next.as_bytes();
-        let mut i = 0usize;
-        let mut single_quote: Option<u8> = None;
-        while let Some(&b) = bytes.get(i) {
-            if let Some(q) = single_quote {
-                if b == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                    continue;
-                }
-                if b == q {
-                    single_quote = None;
-                }
-                i += 1;
-                continue;
-            }
-            if let Some(q) = triple_quote {
-                if b == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                    continue;
-                }
-                if b == q && bytes.get(i + 1) == Some(&q) && bytes.get(i + 2) == Some(&q) {
-                    triple_quote = None;
-                    i += 3;
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
-            if b == b'#' {
-                break;
-            }
-            if b == b'"' || b == b'\'' {
-                if bytes.get(i + 1) == Some(&b) && bytes.get(i + 2) == Some(&b) {
-                    triple_quote = Some(b);
-                    i += 3;
-                    continue;
-                }
-                single_quote = Some(b);
-            }
-            i += 1;
-        }
-    }
-    end
-}
-
-fn is_test_fn(lines: &[&str], idx: usize, lang: ProofLang) -> bool {
-    let cur = lines.get(idx).copied().unwrap_or_default().trim_start();
-    match lang {
-        ProofLang::Rust => {
-            if cur.starts_with("#[test]") || cur.contains("::test]") {
-                return true;
-            }
-            let start = idx.saturating_sub(3);
-            (start..idx).any(|i| {
-                lines
-                    .get(i)
-                    .is_some_and(|l| l.contains("#[test]") || l.contains("::test]"))
-            })
-        }
-        ProofLang::Python => cur.starts_with("def test_") || cur.starts_with("async def test_"),
-        ProofLang::Go => cur.starts_with("func Test") || cur.starts_with("func Benchmark"),
-        ProofLang::Script => cur.contains("test(") || cur.contains("it("),
-    }
-}
-
-/// Builds a [`NumberedCode`] block for a task change snippet, extending the
-/// cut past the highest line referenced by any note on that part.
-#[must_use]
-pub fn build_change_code(
-    path: &str,
-    caption: Option<String>,
-    source: &str,
-    part: &Part,
-    notes: &[NoteView],
-) -> NumberedCode {
-    build_change_code_highlighted(path, caption, source, part, notes, None)
-}
-
-/// Builds a [`NumberedCode`] block for a task change snippet, also marking and
-/// expanding past any active interactive [`NoteHighlight`].
-#[must_use]
-pub fn build_change_code_highlighted(
-    path: &str,
-    caption: Option<String>,
-    source: &str,
-    part: &Part,
-    notes: &[NoteView],
-    highlight: Option<NoteHighlight<'_>>,
-) -> NumberedCode {
-    let all_lines: Vec<&str> = source.lines().collect();
-    let total_lines = all_lines.len();
-    let (mut marked_lines, inline_notes, mut max_noted_line) = collect_code_notes(part, notes);
-    if let Some(hl) = highlight.filter(|h| h.part == part) {
-        if let Some(passage) = hl.passage {
-            let start = usize::try_from(passage.start).unwrap_or(1);
-            let end = usize::try_from(passage.end).unwrap_or(start);
-            for ln in start..=end {
-                marked_lines.insert(ln);
-            }
-            max_noted_line = max_noted_line.max(end);
-        }
-    }
-    let shown = if total_lines <= DEFAULT_CHANGE_CUT {
-        total_lines
-    } else {
-        DEFAULT_CHANGE_CUT.max(max_noted_line).min(total_lines)
-    };
-    let rows = all_lines
-        .iter()
-        .take(shown)
-        .enumerate()
-        .map(|(i, text)| CodeRow::Source {
-            number: i + 1,
-            text: (*text).to_string(),
-            marked: marked_lines.contains(&(i + 1)),
-        })
-        .collect();
-    let cut_note = (shown < total_lines).then(|| {
-        format!(
-            "showing lines 1..{shown} of {total_lines} ({} more lines)",
-            total_lines.saturating_sub(shown)
+impl<'a> NotedLines<'a> {
+    fn of(part: &Part, notes: &'a [NoteView]) -> Self {
+        let notes = notes.iter().filter(|note| note.part == *part);
+        Self(
+            notes
+                .filter_map(|note| Some((note.passage?, note)))
+                .collect(),
         )
-    });
-    NumberedCode {
-        path: path.to_string(),
-        caption,
-        rows,
-        total_lines,
-        cut_note,
-        inline_notes,
+    }
+
+    /// Every line a note quotes.
+    fn lines(&self) -> Vec<usize> {
+        let passages = self.0.iter();
+        passages
+            .flat_map(|(at, _)| at.start as usize..=at.end as usize)
+            .collect()
+    }
+
+    /// `line` marked when a note quotes it, with the notes that end there under it.
+    fn on(&self, number: u32, line: CodeLine) -> CodeLine {
+        let quoted = self.0.iter();
+        let mut quoted = quoted.filter(|(at, _)| (at.start..=at.end).contains(&number));
+        let line = if quoted.next().is_some() {
+            line.marked()
+        } else {
+            line
+        };
+        let under = self.0.iter().filter(|(at, _)| at.end == number);
+        let says: Vec<String> = under
+            .map(|(_, note)| format!("[{}] {}", author_note_label(&note.author), note.text))
+            .collect();
+        if says.is_empty() {
+            line
+        } else {
+            line.note(RichText::toned(Tone::Warning, says.join(" | ")))
+        }
     }
 }
 
-/// Builds a [`NumberedCode`] block for a proof file, folding helper functions
-/// unless a saved note or active [`NoteHighlight`] points inside them, and
-/// keeping exact original line numbers.
-#[must_use]
-pub fn build_proof_code_highlighted(
+/// The first `shown` lines of `source` with their numbers, and one row for each of `folds`.
+fn code_block(
     path: &str,
+    caption: String,
     source: &str,
-    part: &Part,
-    notes: &[NoteView],
-    highlight: Option<NoteHighlight<'_>>,
-) -> NumberedCode {
-    let (mut marked_lines, inline_notes, _max_noted_line) = collect_code_notes(part, notes);
-    if let Some(hl) = highlight.filter(|h| h.part == part) {
-        if let Some(passage) = hl.passage {
-            let start = usize::try_from(passage.start).unwrap_or(1);
-            let end = usize::try_from(passage.end).unwrap_or(start);
-            for ln in start..=end {
-                marked_lines.insert(ln);
+    shown: usize,
+    folds: &[Fold],
+    notes: &NotedLines<'_>,
+) -> Block {
+    let shown = split_lines(source).into_iter().take(shown);
+    let lines = (1_u32..).zip(shown).filter_map(|(number, text)| {
+        let fold = folds
+            .iter()
+            .find(|fold| fold.lines().contains(&(number as usize)));
+        match fold {
+            Some(fold) if fold.first == number as usize => {
+                Some(CodeLine::new(RichText::plain(&fold.says)).role(CodeLineRole::Folded))
             }
+            Some(_) => None,
+            None => Some(notes.on(number, CodeLine::new(RichText::plain(text)).number(number))),
         }
-    }
-    let total_lines = source.lines().count();
-    let rows = fold_proof_file(path, source, &marked_lines);
-    NumberedCode {
-        path: path.to_string(),
-        caption: Some("proof file".to_string()),
-        rows,
-        total_lines,
-        cut_note: None,
-        inline_notes,
+    });
+    Block::CodeBlock {
+        title: Some(path.to_string()),
+        caption: Some(caption),
+        language: fence_tag(path),
+        lines: lines.collect(),
     }
 }
 
-fn collect_code_notes(
-    part: &Part,
-    notes: &[NoteView],
-) -> (BTreeSet<usize>, Vec<InlineNote>, usize) {
-    let mut marked = BTreeSet::new();
-    let mut inline = Vec::new();
-    let mut max_line = 0usize;
-    for note_view in notes.iter().filter(|n| &n.part == part) {
-        if let Some(passage) = &note_view.passage {
-            let start = usize::try_from(passage.start).unwrap_or(1);
-            let end = usize::try_from(passage.end).unwrap_or(start);
-            for ln in start..=end {
-                marked.insert(ln);
-            }
-            max_line = max_line.max(end);
-            inline.push(InlineNote {
-                after_line: end,
-                author_label: author_note_label(&note_view.author),
-                text: note_view.text.clone(),
-            });
-        }
-    }
-    (marked, inline, max_line)
+/// The lines of a proof, its helpers folded unless a note is on them.
+fn proof_block(path: &str, source: &str, part: &Part, notes: &[NoteView]) -> Block {
+    let notes = NotedLines::of(part, notes);
+    let folds = code_folds::of_proof(path, source, &notes.lines());
+    let caption = "proof file".to_string();
+    code_block(path, caption, source, usize::MAX, &folds, &notes)
 }
 
-/// Formats a human-facing author label for a note.
-#[must_use]
-pub fn author_note_label(author: &str) -> String {
+/// The code a task proposes for `path`, cut after its first lines or the last one with a note.
+fn change_block(path: &str, what: &str, source: &str, part: &Part, notes: &[NoteView]) -> Block {
+    let notes = NotedLines::of(part, notes);
+    let total = split_lines(source).len();
+    let noted = notes.lines().into_iter().max().unwrap_or(0);
+    let shown = LINES_OF_A_CHANGE.max(noted).min(total);
+    let caption = match total - shown {
+        0 => what.to_string(),
+        more => format!("{what} (showing lines 1..{shown} of {total} ({more} more lines))"),
+    };
+    code_block(path, caption, source, shown, &[], &notes)
+}
+
+/// Who wrote a note, as a page that has only their name can say it.
+fn author_note_label(author: &str) -> String {
     if author.is_empty() || author == "person" || author == "local" {
         "your note".to_string()
     } else {
         format!("{author}'s note")
-    }
-}
-
-fn numbered_code_to_block(code: &NumberedCode) -> Block {
-    let mut notes_by_line: BTreeMap<usize, Vec<&InlineNote>> = BTreeMap::new();
-    for inline in &code.inline_notes {
-        notes_by_line
-            .entry(inline.after_line)
-            .or_default()
-            .push(inline);
-    }
-
-    let mut lines = Vec::with_capacity(code.rows.len());
-    for row in &code.rows {
-        match row {
-            CodeRow::Source {
-                number,
-                text,
-                marked,
-            } => {
-                let mut line = CodeLine::new(RichText::plain(text))
-                    .number(u32::try_from(*number).unwrap_or(u32::MAX));
-                if *marked {
-                    line = line.marked();
-                }
-                if let Some(anchored) = notes_by_line.get(number) {
-                    let combined = anchored
-                        .iter()
-                        .map(|n| format!("[{}] {}", n.author_label, n.text))
-                        .collect::<Vec<_>>()
-                        .join(" | ");
-                    line = line.note(RichText::toned(Tone::Warning, combined));
-                }
-                lines.push(line);
-            }
-            CodeRow::Folded { summary } => {
-                lines.push(CodeLine::new(RichText::plain(summary)).role(CodeLineRole::Folded));
-            }
-        }
-    }
-
-    let caption = match (&code.caption, &code.cut_note) {
-        (Some(cap), Some(cut)) => Some(format!("{cap} ({cut})")),
-        (Some(cap), None) => Some(cap.clone()),
-        (None, Some(cut)) => Some(cut.clone()),
-        (None, None) => None,
-    };
-
-    Block::CodeBlock {
-        title: Some(code.path.clone()),
-        caption,
-        language: ProofLang::fence_tag(&code.path),
-        lines,
     }
 }
 
@@ -1121,7 +333,7 @@ pub fn review_brief(view: &DecisionView) -> ReviewBrief {
             if total > 0 {
                 choice.recommended = false;
             }
-            let mut line = format_menu_entry(index + 1, &choice, view, ChosenBy::Id);
+            let mut line = format_menu_entry(index + 1, &choice, view);
             if failure {
                 match entry.option.as_str() {
                     "retry" => line.push_str(" · Retry on the same base"),
@@ -1170,7 +382,7 @@ pub fn render_decision(view: &DecisionView) -> Document {
     for proposed in view
         .base_criteria
         .iter()
-        .filter(|c| c.base_status == "pending")
+        .filter(|c| c.base_status == BaseStatus::Pending)
     {
         doc = doc.with(section(
             format!("Proposed check {}", proposed.criterion_id),
@@ -1230,9 +442,9 @@ pub fn runner_change_line(change: &RunnerChangeView) -> String {
     )
 }
 
-/// The lines every surface says after a resolution, in order: `applied runners.builder  Latest
+/// The lines every surface says after a resolution, in order: `Applied runners.builder  Latest
 /// Opus on Claude Code -> Gemini Neon on Antigravity` for each runner `rebind` applied, then the
-/// sentence of what `grant` raised, then `goes on with GPT 6.3 Astra · Low` for the model a person
+/// sentence of what `grant` raised, then `Goes on with GPT 6.3 Astra · Low` for the model a person
 /// picked for `retry`. They are the result's rows, never the rows the decision showed, because
 /// `rebind` applies the configuration as it stands when the answer is recorded. Empty when the
 /// answer applied none of them.
@@ -1242,9 +454,9 @@ pub fn applied_lines(resolved: &DecisionResolveResult) -> Vec<String> {
     resolved
         .rebound
         .iter()
-        .map(|change| format!("applied {}", runner_change_line(change)))
+        .map(|change| format!("Applied {}", runner_change_line(change)))
         .chain(resolved.granted.clone())
-        .chain(picked.map(|model| format!("goes on with {model}")))
+        .chain(picked.map(|model| format!("Goes on with {model}")))
         .collect()
 }
 
@@ -1286,7 +498,6 @@ fn build_prior_round_block(prior: &RoundComparisonView) -> Block {
             PartDiffState::Changed => "changed",
             PartDiffState::Gone => "gone",
             PartDiffState::Stands => "stands",
-            PartDiffState::Settled => "settled",
         };
         children.push(note(format!("part {part_key}: {label}")));
     }
@@ -1472,16 +683,17 @@ fn task_proof_summary_text(beside: &BesidePlan<'_>, task: &TaskItem) -> String {
 fn base_judgment_text<'a>(checks: impl IntoIterator<Item = &'a BaseCriterionView>) -> String {
     let (mut red, mut guards, mut judged, mut ahead) = (0_usize, 0_usize, 0_usize, 0_usize);
     for check in checks {
-        if check.base_status == "pending" {
-            ahead += 1;
-            continue;
+        match (check.is_guard, check.base_status) {
+            (_, BaseStatus::Pending) => {
+                ahead += 1;
+                continue;
+            }
+            (false, BaseStatus::Red) => red += 1,
+            (true, BaseStatus::Green) => guards += 1,
+            (_, BaseStatus::Red | BaseStatus::Green)
+            | (_, BaseStatus::Skipped | BaseStatus::NoResult) => {}
         }
         judged += 1;
-        match (check.is_guard, check.base_status.as_str()) {
-            (false, "red") => red += 1,
-            (true, "green") => guards += 1,
-            _ => {}
-        }
     }
     let said = format!("{red} red on base, {guards} guards green");
     match (judged, ahead) {
@@ -1496,7 +708,7 @@ fn build_task_full_block(beside: &BesidePlan<'_>, idx: usize, task: &TaskItem) -
     for f in beside
         .findings
         .iter()
-        .filter(|f| finding_relates_to_task(f, task))
+        .filter(|finding| finding_is_about(finding, task))
     {
         children.push(note(format!(
             "[{}] {}: {}",
@@ -1568,9 +780,7 @@ fn build_task_full_block(beside: &BesidePlan<'_>, idx: usize, task: &TaskItem) -
                 task: task.id.clone(),
                 path: proof_path.clone(),
             };
-            let code =
-                build_proof_code_highlighted(&proof_path, content, &part, beside.notes, None);
-            children.push(numbered_code_to_block(&code));
+            children.push(proof_block(&proof_path, content, &part, beside.notes));
         }
     }
 
@@ -1579,16 +789,14 @@ fn build_task_full_block(beside: &BesidePlan<'_>, idx: usize, task: &TaskItem) -
             task: task.id.clone(),
             path: change.at.clone(),
         };
-        let code_str = change.code.as_deref().unwrap_or_default();
-        let code = build_change_code_highlighted(
+        let code = change.code.as_deref().unwrap_or_default();
+        children.push(change_block(
             &change.at,
-            Some(change.what.clone()),
-            code_str,
+            &change.what,
+            code,
             &part,
             beside.notes,
-            None,
-        );
-        children.push(numbered_code_to_block(&code));
+        ));
     }
 
     let mut detail_rows = Vec::new();
@@ -1769,7 +977,7 @@ fn build_notes_block(notes: &[NoteView]) -> Block {
 fn build_decision_foot_block(view: &DecisionView) -> Block {
     let mut children = Vec::new();
     for (idx, entry) in view.menu.iter().enumerate() {
-        children.push(note(format_menu_entry(idx + 1, entry, view, ChosenBy::Id)));
+        children.push(note(format_menu_entry(idx + 1, entry, view)));
     }
     if let Some(resolved) = &view.resolved_option {
         let mut rows = vec![kv("chosen", resolved.as_str())];
@@ -1781,39 +989,12 @@ fn build_decision_foot_block(view: &DecisionView) -> Block {
     section_toned(Tone::Strong, "options", children)
 }
 
-/// How a person picks an option where its line is printed, which decides whether the line names
-/// the option's id beside the engine's label. Not the option's words: those are
-/// [`option_label`] on every surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChosenBy {
-    /// The person types the id (`yunta decide <run> rebind`): `1. Retry as it was (retry)`.
-    Id,
-    /// The person presses the line's digit: `1. Retry as it was`.
-    Digit,
-}
-
-/// The words an option reads with: the engine's label when the view gives one, else its id.
+/// One option of a decision for whoever types its id, as in `yunta decide <run> rebind`: its
+/// name, its id, and where it leads, where notes go and which findings it settles, or why it is
+/// not offered.
 #[must_use]
-pub fn option_label(entry: &DecisionMenuEntry) -> &str {
-    entry.label.as_deref().unwrap_or(entry.option.as_str())
-}
-
-/// Formats one option line from [`DecisionMenuEntry`] stating where it leads,
-/// where notes go, which findings it settles, or why it is unavailable.
-#[must_use]
-pub fn format_menu_entry(
-    ordinal: usize,
-    entry: &DecisionMenuEntry,
-    view: &DecisionView,
-    chosen_by: ChosenBy,
-) -> String {
-    let words = option_label(entry);
-    let mut parts = vec![match chosen_by {
-        ChosenBy::Id if entry.label.is_some() => {
-            format!("{ordinal}. {words} ({})", entry.option.as_str())
-        }
-        ChosenBy::Id | ChosenBy::Digit => format!("{ordinal}. {words}"),
-    }];
+pub fn format_menu_entry(ordinal: usize, entry: &DecisionMenuEntry, view: &DecisionView) -> String {
+    let mut parts = vec![format!("{ordinal}. {} ({})", entry.label, entry.option)];
     if !entry.offered {
         if let Some(reason) = &entry.not_offered_reason {
             parts.push(format!("[unavailable: {reason}]"));
@@ -1878,193 +1059,6 @@ pub fn format_menu_entry(
     parts.join(" - ")
 }
 
-/// Inline validation and disarm messages owned by `yunta-render` for Plan Review.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlanReviewMessage<'a> {
-    AnchorChangedOnRefresh,
-    AnchorShrankOnRefresh,
-    TargetChangedOnRefresh,
-    EmptyNoteText,
-    DecisionAlreadyResolved,
-    /// A withheld option was pressed; `option` is the words the menu shows it with.
-    OptionUnavailable {
-        option: &'a str,
-        reason: Option<&'a str>,
-    },
-    TerminalUnfocused,
-    TerminalTooSmall {
-        min_cols: u16,
-        min_rows: u16,
-    },
-    DaemonOfflineDisarmed,
-    DaemonDisconnectedDisarmed,
-    ResyncingDisarmed,
-    ReviewChangedDisarmed,
-    ReviewUnverifiedRevision,
-    ReviewUnverifiedPressRefresh,
-    ReviewSnapshotLagsLive,
-    NoteSaved,
-    ResyncIncomplete,
-    GateResolvedExternally,
-    SuspendedDisarmed,
-    /// Enter pressed before every consequence was read; `keys` are the keys that scroll them in
-    /// the state the field is in.
-    ReadRemainingConsequences {
-        keys: &'a str,
-    },
-    QuestionChoiceOutOfRange(usize),
-}
-
-/// Formats a user-facing Plan Review validation or disarm message.
-#[must_use]
-pub fn format_plan_review_message(msg: PlanReviewMessage<'_>) -> String {
-    match msg {
-        PlanReviewMessage::AnchorChangedOnRefresh => {
-            "Quoted line range changed on refresh; reselect passage before saving.".to_string()
-        }
-        PlanReviewMessage::AnchorShrankOnRefresh => {
-            "Quoted line range shrank on refresh; reselect passage before saving.".to_string()
-        }
-        PlanReviewMessage::TargetChangedOnRefresh => {
-            "Note target changed on refresh; reselect passage before saving.".to_string()
-        }
-        PlanReviewMessage::EmptyNoteText => "Enter note text before saving.".to_string(),
-        PlanReviewMessage::DecisionAlreadyResolved => {
-            "This decision is already resolved.".to_string()
-        }
-        PlanReviewMessage::OptionUnavailable { option, reason } => {
-            let detail = reason.unwrap_or("option is unavailable");
-            format!("{option} is unavailable: {detail}")
-        }
-        PlanReviewMessage::TerminalUnfocused => {
-            "Terminal is unfocused; focus the window before confirming.".to_string()
-        }
-        PlanReviewMessage::TerminalTooSmall { min_cols, min_rows } => {
-            format!(
-                "Terminal too small; resize to at least {min_cols}x{min_rows} before confirming."
-            )
-        }
-        PlanReviewMessage::DaemonOfflineDisarmed => {
-            "Daemon offline; confirmation disarmed until connection recovers.".to_string()
-        }
-        PlanReviewMessage::DaemonDisconnectedDisarmed => {
-            "Daemon disconnected; confirmation disarmed.".to_string()
-        }
-        PlanReviewMessage::ResyncingDisarmed => {
-            "Resyncing live stream; confirmation disarmed until snapshot catches up.".to_string()
-        }
-        PlanReviewMessage::ReviewChangedDisarmed => {
-            "Review changed since confirmation was armed; review again before confirming."
-                .to_string()
-        }
-        PlanReviewMessage::ReviewUnverifiedRevision => {
-            "Review revision is unverified; refreshing latest decision before confirming."
-                .to_string()
-        }
-        PlanReviewMessage::ReviewUnverifiedPressRefresh => {
-            "Review revision could not be verified; press r to refresh before confirming."
-                .to_string()
-        }
-        PlanReviewMessage::ReviewSnapshotLagsLive => {
-            "Review snapshot lags live run; refreshing latest decision.".to_string()
-        }
-        PlanReviewMessage::NoteSaved => "Note saved.".to_string(),
-        PlanReviewMessage::ResyncIncomplete => "Resync incomplete; press r to retry.".to_string(),
-        PlanReviewMessage::GateResolvedExternally => {
-            "Gate resolved externally; review is now read-only.".to_string()
-        }
-        PlanReviewMessage::SuspendedDisarmed => {
-            "Suspended; re-arm confirmation after returning.".to_string()
-        }
-        PlanReviewMessage::ReadRemainingConsequences { keys } => {
-            format!("Read remaining consequences ({keys})")
-        }
-        PlanReviewMessage::QuestionChoiceOutOfRange(digit) => {
-            format!(
-                "Choice {digit} is out of range for this question (press d to switch digits to decision options)."
-            )
-        }
-    }
-}
-
-/// Gate state displayed at the bottom of the Plan Review 2-step confirmation footer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConfirmFooterStatus<'a> {
-    DaemonOffline,
-    Resyncing,
-    TerminalUnfocused,
-    RevisionUnverified,
-    /// Unread consequences remain; `keys` scroll them in the state the field is in.
-    ReadRemaining {
-        remaining: usize,
-        sep: &'a str,
-        keys: &'a str,
-    },
-    Ready,
-}
-
-/// Formats the title banner of the Plan Review 2-step confirmation footer.
-#[must_use]
-pub fn format_confirm_footer_title(ordinal: usize, option: &str) -> String {
-    format!(" Confirm [{ordinal}] {option} ")
-}
-
-/// Formats the optional note input line inside the Plan Review 2-step confirmation footer.
-#[must_use]
-pub fn format_confirm_note_prompt(before: &str, after: &str) -> String {
-    format!("Note (optional): {before}|{after}")
-}
-
-/// Formats the amount input line of a `grant` inside the Plan Review 2-step confirmation footer:
-/// the option's words, so the person confirms what they read, then the amount as typed.
-#[must_use]
-pub fn format_confirm_amount_prompt(
-    entry: &DecisionMenuEntry,
-    before: &str,
-    after: &str,
-) -> String {
-    format!("{}: {before}|{after}", option_label(entry))
-}
-
-/// Formats the bottom gate status prompt of the Plan Review 2-step confirmation footer.
-#[must_use]
-pub fn format_confirm_footer_status(status: ConfirmFooterStatus<'_>) -> String {
-    match status {
-        ConfirmFooterStatus::DaemonOffline => "Daemon offline: confirmation blocked.".to_string(),
-        ConfirmFooterStatus::Resyncing => {
-            "Resyncing live stream: wait for catch-up before confirming.".to_string()
-        }
-        ConfirmFooterStatus::TerminalUnfocused => {
-            "Terminal unfocused: focus window before confirming.".to_string()
-        }
-        ConfirmFooterStatus::RevisionUnverified => {
-            "Review revision unverified: wait for refresh before confirming.".to_string()
-        }
-        ConfirmFooterStatus::ReadRemaining {
-            remaining,
-            sep,
-            keys,
-        } => {
-            format!("Read remaining consequences {sep} {keys} ({remaining} more)")
-        }
-        ConfirmFooterStatus::Ready => "Enter confirm decision | Esc cancel".to_string(),
-    }
-}
-
-/// Formats the validation refusal message when required decision questions remain unanswered.
-#[must_use]
-pub fn format_missing_required_questions(missing_ids: &[String]) -> String {
-    let noun = if missing_ids.len() == 1 {
-        "required question"
-    } else {
-        "required questions"
-    };
-    format!(
-        "Answer {noun} before confirming: {}",
-        missing_ids.join(", ")
-    )
-}
-
 /// What a note is on, with the lines it quotes.
 #[must_use]
 pub fn note_anchor(part: &Part, passage: Option<Passage>) -> String {
@@ -2109,9 +1103,8 @@ pub(crate) fn what_a_retry_repeats(view: &DecisionView) -> String {
     }
 }
 
-/// Builds the full list of consequence disclosure lines shown in a Plan Review
-/// 2-step confirmation footer so routing, proof restrictions, accepted major
-/// findings, and unopened places stay owned by `yunta-render`.
+/// What giving `entry` as the answer brings, for whoever confirms it from its id: the option, what
+/// it repeats, where each note goes, the findings it accepts and what of the plan stayed unread.
 #[must_use]
 pub fn format_confirm_consequences(
     ordinal: usize,
@@ -2119,39 +1112,12 @@ pub fn format_confirm_consequences(
     view: &DecisionView,
     unopened_places: &[String],
 ) -> Vec<String> {
-    format_confirm_consequences_with_answers(
-        ordinal,
-        entry,
-        view,
-        unopened_places,
-        None,
-        ChosenBy::Id,
-    )
-}
-
-/// Builds the full list of consequence disclosure lines shown in a Plan Review
-/// 2-step confirmation footer, including answered structured question counts when present.
-#[must_use]
-pub fn format_confirm_consequences_with_answers(
-    ordinal: usize,
-    entry: &DecisionMenuEntry,
-    view: &DecisionView,
-    unopened_places: &[String],
-    answered_questions: Option<(usize, usize)>,
-    chosen_by: ChosenBy,
-) -> Vec<String> {
-    let mut lines = vec![format_menu_entry(ordinal, entry, view, chosen_by)];
+    let mut lines = vec![format_menu_entry(ordinal, entry, view)];
     if view.kind == yunta_domain::event::DecisionKind::Failure {
         match entry.option.as_str() {
             "retry" => lines.push(what_a_retry_repeats(view)),
             "stop" => lines.push("Stop this run and keep the failure in its history.".into()),
             _ => {}
-        }
-    }
-    if let Some((answered, total)) = answered_questions {
-        if total > 0 {
-            let noun = if total == 1 { "question" } else { "questions" };
-            lines.push(format!("Answered {answered} of {total} {noun}."));
         }
     }
     lines.extend(entry.note_routing.iter().flat_map(note_destination_lines));
@@ -2220,8 +1186,6 @@ pub const fn finding_severity_label(sev: FindingSeverity) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yunta_domain::document::TaskChange;
-    use yunta_domain::id::TaskId;
 
     #[test]
     fn brief_distinguishes_forwarded_notes_and_skips_withheld_choices() {
@@ -2238,222 +1202,6 @@ mod tests {
         assert!(restricted.choices[0].contains("1 note stays in this review"));
         view.open = false;
         assert!(review_brief(&view).choices.is_empty());
-    }
-
-    #[test]
-    fn finding_relates_to_task_matches_exact_id_and_change_path_without_substring_false_positives()
-    {
-        let task = TaskItem {
-            id: TaskId::parse("auth").unwrap(),
-            title: "Auth".into(),
-            depends_on: Vec::new(),
-            criteria: Vec::new(),
-            unproven: None,
-            uses: Vec::new(),
-            changes: vec![TaskChange {
-                at: "src/auth.rs".into(),
-                what: "Fix auth".into(),
-                code: None,
-            }],
-            notes: None,
-            invariants: Vec::new(),
-            scope: Vec::new(),
-        };
-        let make_finding = |loc: &str| FindingView {
-            id: "F-1".into(),
-            severity: FindingSeverity::Major,
-            summary: "check".into(),
-            detail: None,
-            location: Some(loc.into()),
-            settled: false,
-            proposed_criterion: None,
-            answer: None,
-        };
-        assert!(finding_relates_to_task(&make_finding("task:auth"), &task));
-        assert!(finding_relates_to_task(
-            &make_finding("proof:auth:1"),
-            &task
-        ));
-        assert!(finding_relates_to_task(&make_finding("src/auth.rs"), &task));
-        assert!(!finding_relates_to_task(
-            &make_finding("task:auth-refresh"),
-            &task
-        ));
-        assert!(!finding_relates_to_task(
-            &make_finding("src/oauth.rs"),
-            &task
-        ));
-    }
-
-    #[test]
-    fn rust_syn_folding_handles_braces_in_strings_raw_strings_chars_comments_and_multiline_sig() {
-        let source = "\
-pub fn helper_with_braces(
-    input: &str,
-) -> String {
-    let a = \"}\";
-    let b = r#\"} not end\"#;
-    let c = '}';
-    // } line comment
-    /* } nested /* { */ */
-    format!(\"{input}{a}{b}{c}\")
-}
-
-#[tokio::test]
-async fn verifies_helper() {
-    assert!(!helper_with_braces(\"ok\").is_empty());
-}
-";
-        let rows = fold_proof_file("tests/proof.rs", source, &BTreeSet::new());
-        assert!(
-            rows.iter()
-                .any(|r| matches!(r, CodeRow::Folded { summary } if summary.contains("pub fn helper_with_braces(") && summary.contains("9 lines"))),
-            "expected entire 10-line helper folded accurately: {rows:?}"
-        );
-        assert!(
-            rows.iter()
-                .any(|r| matches!(r, CodeRow::Source { number: 12, text, .. } if text == "#[tokio::test]")),
-            "test attribute after helper must keep original line 12: {rows:?}"
-        );
-        assert!(
-            rows.iter()
-                .any(|r| matches!(r, CodeRow::Source { number: 14, text, .. } if text.contains("assert!"))),
-            "test body must remain unfolded at line 14: {rows:?}"
-        );
-    }
-
-    #[test]
-    fn go_and_script_folding_ignores_braces_in_raw_strings_templates_and_comments() {
-        let go_src = "\
-func makeFixture(
-    name string,
-) string {
-    raw := `}`
-    quoted := \"}\"
-    // }
-    return raw + quoted + name
-}
-
-func TestFixture(t *testing.T) {
-    _ = makeFixture(\"x\")
-}
-";
-        let go_rows = fold_proof_file("pkg/proof_test.go", go_src, &BTreeSet::new());
-        assert!(
-            go_rows
-                .iter()
-                .any(|r| matches!(r, CodeRow::Folded { summary } if summary.contains("7 lines"))),
-            "expected Go helper with raw backtick brace to fold cleanly: {go_rows:?}"
-        );
-        assert!(
-            go_rows
-                .iter()
-                .any(|r| matches!(r, CodeRow::Source { number: 10, text, .. } if text.starts_with("func TestFixture"))),
-            "Go test function must stay unfolded at line 10: {go_rows:?}"
-        );
-
-        let ts_src = "\
-export function buildFixture(
-    label: string,
-): string {
-    const tpl = `} ${label} {`;
-    /* } */
-    return tpl;
-}
-
-test('works', () => {
-    buildFixture('ok');
-});
-";
-        let ts_rows = fold_proof_file("tests/proof.test.ts", ts_src, &BTreeSet::new());
-        assert!(
-            ts_rows
-                .iter()
-                .any(|r| matches!(r, CodeRow::Folded { summary } if summary.contains("6 lines"))),
-            "expected TS helper with template literal braces to fold cleanly: {ts_rows:?}"
-        );
-        assert!(
-            ts_rows
-                .iter()
-                .any(|r| matches!(r, CodeRow::Source { number: 9, text, .. } if text.starts_with("test("))),
-            "TS test block must stay unfolded at line 9: {ts_rows:?}"
-        );
-    }
-
-    #[test]
-    fn python_folding_handles_multiline_signature_and_column_zero_triple_quoted_strings() {
-        let py_src = "\
-def build_payload(
-    name: str,
-) -> str:
-    doc = \"\"\"line one
-column zero inside docstring
-\"\"\"
-    return doc + name
-
-def test_payload():
-    assert build_payload('x')
-";
-        let py_rows = fold_proof_file("tests/test_proof.py", py_src, &BTreeSet::new());
-        assert!(
-            py_rows
-                .iter()
-                .any(|r| matches!(r, CodeRow::Folded { summary } if summary.contains("6 lines"))),
-            "expected Python helper with column-0 triple-quoted string to fold completely: {py_rows:?}"
-        );
-        assert!(
-            py_rows
-                .iter()
-                .any(|r| matches!(r, CodeRow::Source { number: 9, text, .. } if text.starts_with("def test_payload"))),
-            "Python test_ function must stay unfolded at line 9: {py_rows:?}"
-        );
-    }
-
-    #[test]
-    fn finding_relates_to_task_matches_exact_task_prefixes_and_file_line_without_cross_task_collision(
-    ) {
-        use yunta_domain::document::TaskChange;
-        use yunta_domain::id::TaskId;
-
-        let task1 = TaskItem {
-            id: TaskId::parse("t1").unwrap(),
-            title: "Task 1".into(),
-            scope: vec!["src/auth.rs".into()],
-            criteria: Vec::new(),
-            changes: vec![TaskChange {
-                at: "src/auth.rs".into(),
-                what: "update auth".into(),
-                code: None,
-            }],
-            uses: Vec::new(),
-            depends_on: Vec::new(),
-            invariants: Vec::new(),
-            notes: None,
-            unproven: None,
-        };
-        let mk = |loc: &str| FindingView {
-            id: "f1".into(),
-            severity: FindingSeverity::Major,
-            summary: "check".into(),
-            detail: None,
-            location: Some(loc.into()),
-            settled: false,
-            proposed_criterion: None,
-            answer: None,
-        };
-
-        assert!(finding_relates_to_task(&mk("task:t1"), &task1));
-        assert!(finding_relates_to_task(
-            &mk("change:t1:src/auth.rs"),
-            &task1
-        ));
-        assert!(finding_relates_to_task(&mk("src/auth.rs:42"), &task1));
-        assert!(finding_relates_to_task(&mk("src/auth.rs:10-20"), &task1));
-        assert!(!finding_relates_to_task(&mk("task:t10"), &task1));
-        assert!(
-            !finding_relates_to_task(&mk("change:t2:src/auth.rs"), &task1),
-            "must not false-positive when location explicitly targets another task id"
-        );
     }
 
     #[test]
@@ -2515,7 +1263,7 @@ def test_payload():
                 settles_findings: BTreeMap::new(),
                 note_routing: Vec::new(),
                 recommended: false,
-                label: None,
+                label: "Approve".into(),
                 grant: None,
             }],
             recommendation: None,
@@ -2580,14 +1328,7 @@ def test_payload():
             );
         }
 
-        let consequences = format_confirm_consequences_with_answers(
-            1,
-            &view.menu[0],
-            &view,
-            &[],
-            None,
-            ChosenBy::Id,
-        );
+        let consequences = format_confirm_consequences(1, &view.menu[0], &view, &[]);
         assert!(consequences
             .iter()
             .any(|line| line.contains("order-id = \"42\"")));
@@ -2608,14 +1349,8 @@ def test_payload():
             "empty operation_inputs must not render section:\n{empty_term}"
         );
         assert!(!empty_md.contains("Operation inputs"), "{empty_md}");
-        let empty_consequences = format_confirm_consequences_with_answers(
-            1,
-            &empty_view.menu[0],
-            &empty_view,
-            &[],
-            None,
-            ChosenBy::Id,
-        );
+        let empty_consequences =
+            format_confirm_consequences(1, &empty_view.menu[0], &empty_view, &[]);
         assert!(
             !empty_consequences
                 .iter()

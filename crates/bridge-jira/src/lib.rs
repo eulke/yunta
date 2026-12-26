@@ -57,7 +57,7 @@ use yunta_protocol::methods::{
     PublicEventRecord, RunIdParams,
 };
 use yunta_protocol::views::{DecisionView, RunView};
-use yunta_render::views::{failure_summary, stop_reason_label};
+use yunta_render::views::{checks_failed, failure_summary, stop_reason_label};
 
 pub use adf::markdown_to_adf;
 pub use api::{validate_issue_key, JiraApiClient, JiraApiConfig, JIRA_BRIDGE_PROPERTY_KEY};
@@ -250,7 +250,9 @@ fn jira_review(
         md.push_str(&format!("- **Run revision:** r{}\n", run.revision));
     }
     if failure {
-        if let Some(summary) = run.and_then(|r| failure_summary(r, Some(&decision.node))) {
+        let checks = checks_failed(&decision.node, decision.about_the_checks);
+        let step = || run.and_then(|run| failure_summary(run, Some(&decision.node)));
+        if let Some(summary) = checks.or_else(step) {
             md.push_str(&format!("- {summary}\n"));
         }
     }

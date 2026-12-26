@@ -31,6 +31,7 @@ import {
   outcomeRows,
   planSays,
   type Quoted,
+  quoteWords,
   type Reaction,
   RunWindow,
   restsFolded,
@@ -170,6 +171,9 @@ class Screen {
         return this.act({ kind: "write", text: step.text });
       case "quote":
         return this.act({ kind: "quote", place: quoted(step) });
+      case "quote_offers":
+        expect(quoteWords(this.writing(), step)).toBe(step.says);
+        return;
       case "keep_note":
         expect(this.writing().keepsNote).toBe(true);
         return this.act({ kind: "keep_note" });
@@ -787,7 +791,8 @@ function shownBox(seen: Writing): Record<keyof ShownBox, unknown> {
   }));
   return {
     to: seen.recipients.find(({ chosen }) => chosen)?.label ?? "",
-    recipients: seen.recipients.map(({ label }) => label),
+    asks: seen.asks,
+    recipients: seen.shownRecipients.map(({ label }) => label),
     done: texts(seen.done),
     heading: seen.heading ?? "",
     details: texts(seen.details),
@@ -800,6 +805,7 @@ function shownBox(seen: Writing): Record<keyof ShownBox, unknown> {
     placeholder: seen.placeholder,
     note: seen.note ?? "",
     buttons,
+    why_off: seen.whyOff,
     off: seen.off?.text ?? "",
   };
 }

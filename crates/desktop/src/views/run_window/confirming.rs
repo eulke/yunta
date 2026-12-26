@@ -8,12 +8,13 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    canvas, div, point, prelude::*, px, AnyElement, App, Context, Div, FontWeight, Pixels, Role,
+    canvas, div, point, prelude::*, px, AnyElement, Context, Div, FontWeight, Pixels, Role,
     ScrollHandle, SharedString, Stateful,
 };
 use yunta_domain::id::Timestamp;
 use yunta_render::run_window::{
     Acknowledge, Action, Confirmation, LimitForm, LineTone, NoteGoing, TonedLine, READ_AGAIN,
+    READ_TO_THE_END,
 };
 
 use super::choose::Value;
@@ -33,7 +34,7 @@ pub(super) const CONFIRMATION: &str = "run-confirmation";
 const TEXT_SHARE: f32 = 0.44;
 
 /// Its text counts as read this close to its end: zoom leaves fractions of a pixel.
-const READ_TO_THE_END: Pixels = px(4.);
+const NEAR_THE_END: Pixels = px(4.);
 
 /// How much of what is in sight one step forward leaves behind: a line stays, so the person finds
 /// where they were.
@@ -41,9 +42,6 @@ const STEP: f32 = 0.9;
 
 /// How far an arrow scrolls: two lines.
 const LINE_STEP: f32 = 40.;
-
-/// Says to go on before the button signs.
-const READ_ON: &str = "Read to the last line before you sign.";
 
 /// The text of a confirmation, and whether the person had the whole of it in front of them.
 pub(super) struct Signing {
@@ -65,7 +63,7 @@ impl Signing {
     /// Whether it is laid out with its end in sight.
     fn shows_its_end(scroll: &ScrollHandle) -> bool {
         let laid_out = scroll.bounds().size.height > px(0.);
-        laid_out && scroll.max_offset().y + scroll.offset().y <= READ_TO_THE_END
+        laid_out && scroll.max_offset().y + scroll.offset().y <= NEAR_THE_END
     }
 
     fn scroll_by(&self, down: Pixels) {
@@ -184,7 +182,7 @@ impl RunWindowView {
             .children(whole(unopened));
 
         let handle = self.handle(&CONFIRMATION.into(), cx);
-        let signs = self.signs(it, t, cx);
+        let signs = self.signs(it, t);
         let bar = self.signing_bar(it, t, cx);
         div()
             .id(CONFIRMATION)
@@ -232,23 +230,14 @@ impl RunWindowView {
         }));
     }
 
-    /// Whether the window says `why` under its title.
-    fn is_told_above(&self, why: &str, cx: &App) -> bool {
-        let now = self.store.read(cx).clock.now();
-        let header = self.screen(cx).and_then(|screen| screen.window.header(now));
-        let lines = header.map(|header| header.lines).unwrap_or_default();
-        self.shows_its_title() && lines.iter().any(|line| line.text == why)
-    }
-
     /// What it stands for, and why it cannot be signed.
-    fn signs(&self, it: &Confirmation, t: &DesktopTheme, cx: &App) -> Div {
+    fn signs(&self, it: &Confirmation, t: &DesktopTheme) -> Div {
         let now_it_arms = self.waits.arming.is_some();
         let why = match &it.blocked {
             // It arms before anybody could read why it is off.
             Some(_) if now_it_arms => None,
-            Some(blocked) if self.is_told_above(blocked, cx) => None,
             Some(blocked) => Some(blocked.clone()),
-            None => (!self.has_read()).then(|| READ_ON.to_string()),
+            None => (!self.has_read()).then(|| READ_TO_THE_END.to_string()),
         };
         let alert = it.refused.as_ref().map(|refused| {
             let refused = SharedString::from(refused.clone());
@@ -324,7 +313,7 @@ impl RunWindowView {
             let confirm = SharedString::from(it.confirm.clone());
             let why = match &it.blocked {
                 Some(blocked) => Some(blocked.clone()),
-                None => (!self.has_read()).then(|| READ_ON.to_string()),
+                None => (!self.has_read()).then(|| READ_TO_THE_END.to_string()),
             };
             let main = self
                 .signing_button("run-confirm", confirm.clone(), t, cx)

@@ -529,7 +529,7 @@ async fn a_grant_answers_what_the_engine_raised() {
         .unwrap();
         assert_eq!(
             resolved.granted.as_deref(),
-            Some("granted node draft 10m more of wall time")
+            Some("Granted draft 10m more of wall time")
         );
         assert!(resolved.rebound.is_empty());
         next = resolved
@@ -545,7 +545,7 @@ async fn a_grant_answers_what_the_engine_raised() {
             .unwrap();
     assert_eq!(
         resolved.granted.as_deref(),
-        Some("granted node draft 7m 30s more of wall time")
+        Some("Granted draft 7m 30s more of wall time")
     );
 }
 

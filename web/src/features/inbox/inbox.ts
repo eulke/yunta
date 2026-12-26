@@ -1,6 +1,7 @@
 import { decodeUlidTimestampMs, formatStopReason } from "../../lib/format";
 import { hasMinimumRole } from "../../protocol/client";
 import type { DecisionSummaryView, Role, RunView } from "../../protocol/generated";
+import { checksFailed } from "../runs/runView";
 
 export type InboxCase = {
   run: RunView;
@@ -19,7 +20,8 @@ function failureDetail(run: RunView, node: string) {
 
 export function caseTitle({ run, decision }: InboxCase) {
   if (!decision) return formatStopReason(run.stop_reason) ?? "Run stopped";
-  if (decision.kind === "failure") return failureDetail(run, decision.node);
+  if (decision.kind === "failure")
+    return checksFailed(decision) ?? failureDetail(run, decision.node);
   return run.request?.trim() || `Review ${decision.node}`;
 }
 

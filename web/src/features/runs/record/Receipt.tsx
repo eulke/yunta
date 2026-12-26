@@ -7,6 +7,16 @@ import type { Receipt, RunView } from "../../../protocol/generated";
 import { useRunReceipt, useRunVerify } from "../../../protocol/queries";
 import { CopyValue } from "../CopyValue";
 import { Reading } from "../evidence/Reading";
+import { Lines } from "../Lines";
+import {
+  acceptedSays,
+  diagnosticOf,
+  type ReceiptStanding,
+  receiptCovers,
+  receiptExplains,
+  receiptSays,
+  SENTENCES,
+} from "../recordWords";
 
 /** What the run signs about what it delivered, and whether the record still says the same. */
 export const ReceiptSection = memo(function ReceiptSection({ run }: { run: RunView }) {
@@ -15,8 +25,8 @@ export const ReceiptSection = memo(function ReceiptSection({ run }: { run: RunVi
   if (!run.receipt && error instanceof YuntaRpcError && error.code === "not_found") {
     return (
       <section>
-        <h3>No receipt yet</h3>
-        <p>The run issues one when it delivers.</p>
+        <h3>{SENTENCES.no_receipt}</h3>
+        <p>{SENTENCES.receipt_comes}</p>
         <button type="button" className="run-button run-small" onClick={() => void query.refetch()}>
           Check again
         </button>
@@ -38,14 +48,14 @@ function Issued({ run, receipt }: { run: RunView; receipt: Receipt }) {
   const json = JSON.stringify(receipt, null, 2);
   const reasons = report?.reasons ?? [];
   const { accepted_without_evidence: accepted = [], target } = receipt;
-  const heading =
+  const standing: ReceiptStanding =
     isError && !isFetching
-      ? "Could not verify the receipt"
+      ? "unavailable"
       : holds === undefined
-        ? "Verifying the receipt…"
+        ? "checking"
         : holds
-          ? "Verified receipt"
-          : "The receipt does not verify";
+          ? "verified"
+          : "failed";
   return (
     <>
       <section>
@@ -53,30 +63,21 @@ function Issued({ run, receipt }: { run: RunView; receipt: Receipt }) {
           <h3 className="run-verdict" data-holds={holds}>
             {holds === true ? <CheckCircle2 aria-hidden /> : null}
             {holds === false ? <TriangleAlert aria-hidden /> : null}
-            {heading}
+            {receiptSays(standing)}
           </h3>
         </div>
         <p>
-          {receipt.delivered_commit ? `Commit ${receipt.delivered_commit} · ` : ""}through event{" "}
-          {receipt.through} · {new Date(receipt.created_at).toLocaleString()}
+          {receiptCovers(receipt)} · {new Date(receipt.created_at).toLocaleString()}
         </p>
-        <p className="run-quiet">
-          Verifying compares what it recorded with the history of the run up to that event.
-        </p>
+        <p className="run-quiet">{SENTENCES.verifying}</p>
         {isError ? <ErrorBanner error={verify.error} /> : null}
+        <Lines lines={receiptExplains(standing)} />
         {holds === false ? (
-          <>
-            <p className="run-line" data-tone="bad">
-              Keep it as unverified. A change of the format of the events also breaks the match, so
-              compare what it recorded, and the version that issued it, before you conclude
-              anything.
-            </p>
-            <ul className="run-items">
-              {reasons.map((reason) => (
-                <li key={reason}>{reason}</li>
-              ))}
-            </ul>
-          </>
+          <ul className="run-items">
+            {reasons.map((reason) => (
+              <li key={reason}>{reason}</li>
+            ))}
+          </ul>
         ) : null}
         <div className="run-acts">
           {holds === false || isError ? (
@@ -90,7 +91,7 @@ function Issued({ run, receipt }: { run: RunView; receipt: Receipt }) {
             </button>
           ) : null}
           {holds === false && reasons.length > 0 ? (
-            <CopyValue label="Copy diagnostic" value={reasons.join("\n")} />
+            <CopyValue label="Copy diagnostic" value={diagnosticOf(run, reasons)} />
           ) : null}
           <CopyValue label="Copy digest" value={receipt.log_digest} />
           <CopyValue label="Copy JSON" value={json} />
@@ -108,10 +109,8 @@ function Issued({ run, receipt }: { run: RunView; receipt: Receipt }) {
         <section>
           <h3>Accepted without evidence</h3>
           <ul className="run-items">
-            {accepted.map(({ node, task, criterion, reason, accepted_by: by }) => (
-              <li key={`${node}:${task}:${criterion}`}>
-                {node} · {criterion} · {reason} · {by}
-              </li>
+            {accepted.map((one) => (
+              <li key={`${one.node}:${one.task}:${one.criterion}`}>{acceptedSays(one)}</li>
             ))}
           </ul>
         </section>

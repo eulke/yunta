@@ -8,7 +8,8 @@ use yunta_domain::document::{Part, PlanChoice};
 use yunta_domain::id::{DecisionId, Digest};
 use yunta_protocol::thread::{ChangedFile, ThreadTask, ThreadTaskState};
 use yunta_protocol::views::FindingView;
-use yunta_render::run_window::{Action, QuestionControl, QuestionRow, ANSWER};
+use yunta_render::run_window::evidence::short_commit;
+use yunta_render::run_window::{moved_says, Action, QuestionControl, QuestionRow, ANSWER};
 
 use super::{chevron, round_as_its_card, severity};
 use crate::run_window::Evidence;
@@ -16,7 +17,7 @@ use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::components::Icon;
 use crate::views::picker::focus_ring;
 use crate::views::run_window::fields::Field;
-use crate::views::run_window::piece::{short_commit, Does, Mark, Piece, Title};
+use crate::views::run_window::piece::{Does, Mark, Piece, Title};
 use crate::views::run_window::roll::Row;
 use crate::views::run_window::text::with_code;
 use crate::views::run_window::RunWindowView;
@@ -206,7 +207,7 @@ impl RunWindowView {
             None if is_new => "changed".to_string(),
             None => String::new(),
         };
-        let says = [&*task.proof, covers];
+        let says = [task.proof.words(), covers];
         let says: Vec<&str> = says.into_iter().filter(|part| !part.is_empty()).collect();
         let says = says.join(" · ");
         let paths = task.paths.join(", ");
@@ -369,7 +370,7 @@ impl RunWindowView {
         let here = self.is_on_show(&shows, cx);
         let counts: SharedString = format!("+{} −{}", file.added, file.removed).into();
         let before = file.previous_path.as_ref();
-        let before = before.map(|before| format!("moved from {before}"));
+        let before = before.map(|before| moved_says(before));
         let said = [Some(counts.to_string()), before.clone()];
         let said: Vec<String> = said.into_iter().flatten().collect();
         self.card_row(row, file.path.clone(), &shows, t, cx)

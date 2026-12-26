@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::check::CheckedWorkflow;
 use crate::document::DocumentKind;
-use crate::event::{DecisionKind, DecisionOption, RunOutcome, RunStatus};
+use crate::event::{CriterionVerdict, DecisionKind, DecisionOption, RunOutcome, RunStatus};
 use crate::expr::{collect_refs, ValueEnv};
 use crate::fold::{OpenDecision, RedChecks, RunState};
 use crate::id::{DecisionId, NodeId, NodePath, RunnerName, Timestamp};
@@ -151,6 +151,80 @@ pub struct EarlyDecision {
 pub struct EarlyAnswer {
     pub id: String,
     pub label: String,
+}
+
+/// What is known of the proof of a task. Its words are what the row of the task says, and they
+/// are its value on the wire too, so whoever paints one never words it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum TaskProof {
+    #[serde(rename = "no proof")]
+    Missing,
+    /// It has one, and nobody has judged it.
+    #[serde(rename = "with a proof")]
+    Unjudged,
+    /// The work goes on, and the proof says that it is not there yet.
+    #[serde(rename = "proof fails today")]
+    FailsToday,
+    #[serde(rename = "proof passes")]
+    Passes,
+    /// The work ended and the proof does not hold.
+    #[serde(rename = "proof fails")]
+    Fails,
+}
+
+impl TaskProof {
+    pub const ALL: [Self; 5] = [
+        Self::Missing,
+        Self::Unjudged,
+        Self::FailsToday,
+        Self::Passes,
+        Self::Fails,
+    ];
+
+    #[must_use]
+    pub const fn words(self) -> &'static str {
+        match self {
+            Self::Missing => "no proof",
+            Self::Unjudged => "with a proof",
+            Self::FailsToday => "proof fails today",
+            Self::Passes => "proof passes",
+            Self::Fails => "proof fails",
+        }
+    }
+}
+
+/// What a check of a plan gave on the commit the work starts from. Not [`CriterionVerdict`], which
+/// the log holds of every judgment, with its exit code or its reason: this one also says that
+/// nobody has run the check there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BaseStatus {
+    Pending,
+    Red,
+    Green,
+    Skipped,
+    NoResult,
+}
+
+impl BaseStatus {
+    pub const ALL: [Self; 5] = [
+        Self::Pending,
+        Self::Red,
+        Self::Green,
+        Self::Skipped,
+        Self::NoResult,
+    ];
+}
+
+impl From<&CriterionVerdict> for BaseStatus {
+    fn from(verdict: &CriterionVerdict) -> Self {
+        match verdict {
+            CriterionVerdict::Green => Self::Green,
+            CriterionVerdict::Red { .. } => Self::Red,
+            CriterionVerdict::Skipped { .. } => Self::Skipped,
+            CriterionVerdict::NoResult { .. } => Self::NoResult,
+        }
+    }
 }
 
 /// The route of a run, or of a request when `state` holds only its inputs, its answers and its
@@ -1477,6 +1551,13 @@ nodes:
     fn route(source: &str, given: &str) -> String {
         let (state, plan) = request(source, given);
         written(&stops(&state, &plan))
+    }
+
+    #[test]
+    fn the_proof_of_a_task_goes_over_the_wire_as_a_person_reads_it() {
+        for proof in TaskProof::ALL {
+            assert_eq!(serde_json::to_value(proof).unwrap(), proof.words());
+        }
     }
 
     #[test]

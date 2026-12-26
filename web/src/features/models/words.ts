@@ -30,6 +30,11 @@ export function counted(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`;
 }
 
+/** A count with its thousands apart: `1,234`. */
+export function grouped(count: number): string {
+  return count.toLocaleString("en-US");
+}
+
 /** `a`, `a and b`, `a, b and c`. */
 export function listed(names: ReadonlyArray<string>): string {
   return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;

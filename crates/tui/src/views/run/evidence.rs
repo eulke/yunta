@@ -9,44 +9,37 @@
 //! Everything here is painted from what the daemon said, so a sheet is painted again when that
 //! moves, when the pane has another width, or when something in it is folded another way.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use surco_tokens::Tone;
-use yunta_domain::document::{split_lines, Part, Passage, TaskCriterion, TaskItem};
-use yunta_domain::id::{DecisionId, Digest, FindingId, OptionId, TaskId};
+use yunta_domain::code_folds::{self, Fold, LineKind};
+use yunta_domain::document::{split_lines, Part, TaskItem};
+use yunta_domain::id::{DecisionId, Digest, FindingId, TaskId};
 use yunta_protocol::thread::{
-    ChangedLineKind, RunPlan, ThreadEntryBody, ThreadTask, ThreadTaskState,
+    ChangedLine, ChangedLineKind, RunPlan, ThreadEntryBody, ThreadTask, ThreadTaskState,
 };
-use yunta_protocol::views::{
-    BaseCriterionView, DecisionView, FindingView, NoteState, NoteView, PartDiffState,
-    WorkflowGraphView,
+use yunta_protocol::views::{FindingView, WorkflowGraphView};
+use yunta_render::plan::finding_severity_label;
+use yunta_render::run_window::evidence::{
+    beside_a_finding, cut_says, finding_adds, finding_is_about, findings_of, folds_of_a_change,
+    place_in_a_change, prepared_by, prepared_says, proof_files_of, proof_says, proofs_say,
+    proves_of, round_before, waits_for, NoteBefore, NOTHING_BEFORE_THIS_ROUND, NO_CHANGE,
+    NO_FINDINGS, NO_LINES, NO_PLAN, NO_TASK,
 };
-use yunta_render::plan::{
-    finding_relates_to_task, finding_severity_label, fold_proof_file, CodeRow,
-};
-use yunta_render::run_window::Quoted;
+use yunta_render::run_window::{moved_says, reading_says, unread_says};
 
 use super::pen::Pen;
 use super::record;
 use super::thread::{self, choice_words, counts, notes_on, severity_tone};
+use super::writing_box::line_tone;
 use crate::state::run::evidence::{About, Aim, Evidence, Held, Item, ItemAct, Mark, Sheet, Shown};
 use crate::state::run::laid::{Memo, Row};
 use crate::state::run::RunScreen;
 
-/// The unchanged lines that stay in sight on each side of a change: what a patch gives.
-const AROUND_A_CHANGE: usize = 3;
-
-/// Fewer unchanged lines than this take the room their fold would.
-const WORTH_A_FOLD: usize = 6;
-
 /// The cells what is under a thing with a name starts at.
 const INSIDE: usize = 2;
-
-/// The letters of a commit a person tells it by.
-const SHORT_COMMIT: usize = 7;
 
 /// What the app knows of the run besides what its window read.
 #[derive(Clone, Copy)]
@@ -101,7 +94,6 @@ pub(super) fn sheet(
         news: screen.news,
         live,
         notes: screen.window.notes(),
-        quotes_as: screen.writing().map(|writing| writing.quotes_as),
         has_graph: around.graph.is_some(),
         prices: around.prices,
     };
@@ -145,11 +137,6 @@ fn task_of<'a>(screen: &'a RunScreen, document: &Digest, task: &TaskId) -> Optio
     plans.next()?.iter().find(|held| held.id == *task)
 }
 
-/// The first letters of a commit.
-pub(super) fn short_commit(commit: &str) -> String {
-    commit.chars().take(SHORT_COMMIT).collect()
-}
-
 /// A sheet in the making.
 pub(super) struct Tells<'a> {
     pub(super) screen: &'a RunScreen,
@@ -160,10 +147,16 @@ pub(super) struct Tells<'a> {
 
 /// One line of code, with the number a note names it by.
 struct Code<'a> {
-    /// `+`, `-`, a space, or `@` for the head of a stretch of a patch.
-    sign: char,
+    kind: LineKind,
     number: usize,
     text: &'a str,
+}
+
+/// A line that no fold hides, by the number a note names it by.
+struct InSight {
+    line: u32,
+    /// It is a line the run took out, whose numbers are those of the file before.
+    removed: bool,
 }
 
 impl<'a> Tells<'a> {
@@ -300,13 +293,12 @@ impl<'a> Tells<'a> {
     /// What was read, or how the reading goes in its place.
     pub(super) fn read<T>(&mut self, held: Option<&'a Held<T>>, what: &str) -> Option<&'a T> {
         if let Some(error) = held.and_then(|held| held.problem.as_ref()) {
-            let says = format!("Could not read {what}. {}", error.fix);
-            self.toned(&says, Tone::Danger);
+            self.toned(&unread_says(what, error), Tone::Danger);
             self.act("Try again", ItemAct::TryAgain);
         }
         let here = held.and_then(|held| held.here.as_ref());
         if here.is_none() && held.is_none_or(|held| held.problem.is_none()) {
-            self.quiet(&format!("Reading {what}…"));
+            self.quiet(&reading_says(what));
         }
         here
     }
@@ -322,13 +314,12 @@ impl<'a> Tells<'a> {
         document: Option<&Digest>,
     ) {
         let theme = self.pen.theme;
-        let style = match line.sign {
-            '+' => theme.diff_added(false),
-            '-' => theme.diff_removed(false),
-            '@' => theme.muted(),
-            _ => theme.body(),
+        let (sign, style) = match line.kind {
+            LineKind::Added => ('+', theme.diff_added(false)),
+            LineKind::Removed => ('-', theme.diff_removed(false)),
+            LineKind::Hunk => (' ', theme.muted()),
+            LineKind::Context => (' ', theme.body()),
         };
-        let sign = if line.sign == '@' { ' ' } else { line.sign };
         let head = format!("{:>digits$} ", line.number);
         let before = head.len() + INSIDE;
         let pen = self.pen.narrower(before);
@@ -353,13 +344,13 @@ impl<'a> Tells<'a> {
                 part: part.clone(),
                 document: document.cloned(),
                 line: number,
-                removed: line.sign == '-' && matches!(part, Part::ChangedFile { .. }),
+                removed: line.kind == LineKind::Removed && matches!(part, Part::ChangedFile { .. }),
                 words: line.text.to_string(),
             }),
             does: None,
             still: false,
         });
-        self.notes(part, number.filter(|_| line.sign != '-'));
+        self.notes(part, number.filter(|_| line.kind != LineKind::Removed));
     }
 
     /// A stretch that rests folded, until somebody opens it.
@@ -372,127 +363,127 @@ impl<'a> Tells<'a> {
         });
     }
 
-    /// The lines of `part` that a person was taken to or wrote about, which no fold hides.
-    fn in_sight(&self, part: &Part) -> BTreeSet<usize> {
+    /// The lines of `part` that a person was taken to or wrote about.
+    fn in_sight(&self, part: &Part) -> Vec<InSight> {
         let aimed = self.open.aim.iter().filter(|aim| aim.part == *part);
-        let aimed = aimed.filter_map(|aim| aim.line).map(|line| line as usize);
+        let aimed = aimed.filter_map(|aim| {
+            Some(InSight {
+                line: aim.line?,
+                removed: aim.removed,
+            })
+        });
         let notes = self.screen.window.notes().into_iter();
         let noted = notes
             .filter(|note| note.part == *part)
             .filter_map(|note| note.passage)
-            .flat_map(|at: Passage| at.start as usize..=at.end as usize);
+            .flat_map(|at| at.start..=at.end)
+            .map(|line| InSight {
+                line,
+                removed: false,
+            });
         aimed.chain(noted).collect()
     }
 
-    fn code(&mut self, lines: &[Code<'_>], part: &Part, document: Option<&Digest>) {
-        let digits = digits(lines.iter().map(|line| line.number));
-        for line in lines {
-            self.code_line(line, digits, part, document);
-        }
+    /// The folds of `path` that somebody opened, by the first line of each.
+    fn opened(&self, path: &str) -> Vec<usize> {
+        let opened = self.open.unfolded.iter();
+        let opened = opened.filter_map(|name| name.strip_prefix(path)?.strip_prefix(':'));
+        opened.filter_map(|line| line.parse().ok()).collect()
     }
 
-    /// The code a plan proposes, painted as a patch only when it is one: a line of Markdown or of
-    /// a list starts with a sign too.
+    /// The lines of `path`, with a row for each stretch that rests folded.
+    fn code(
+        &mut self,
+        path: &str,
+        lines: &[Code<'_>],
+        folds: &[Fold],
+        part: &Part,
+        document: Option<&Digest>,
+    ) {
+        let last = lines.iter().map(|line| line.number).max().unwrap_or(0);
+        let digits = last.to_string().len();
+        let mut folds = folds.iter().peekable();
+        let mut hidden = 0;
+        for (at, line) in (1..).zip(lines) {
+            if let Some(fold) = folds.next_if(|fold| fold.first == at) {
+                self.folded(format!("{path}:{at}"), &fold.says);
+                hidden = fold.last;
+            }
+            if at > hidden {
+                self.code_line(line, digits, part, document);
+            }
+        }
+        self.notes(part, None);
+    }
+
+    /// The code a plan proposes.
     fn planned_code(&mut self, code: &str, part: &Part, document: &Digest) {
-        let lines = split_lines(code);
-        let has = |head: &str| lines.iter().any(|line| line.starts_with(head));
-        let is_patch = lines.iter().any(|line| is_hunk(line)) || (has("--- ") && has("+++ "));
-        let lines: Vec<Code<'_>> = (lines.iter().enumerate())
-            .map(|(at, line)| {
-                let heads = ["--- ", "+++ "];
-                let (sign, text) = if !is_patch {
-                    (' ', *line)
-                } else if is_hunk(line) || heads.iter().any(|head| line.starts_with(head)) {
-                    ('@', *line)
-                } else if let Some(text) = line.strip_prefix('+') {
-                    ('+', text)
-                } else if let Some(text) = line.strip_prefix('-') {
-                    ('-', text)
-                } else {
-                    (' ', line.strip_prefix(' ').unwrap_or(line))
-                };
-                Code {
-                    sign,
-                    number: at + 1,
-                    text,
-                }
+        let planned = code_folds::planned_lines(code);
+        let lines: Vec<Code<'_>> = (1..)
+            .zip(&planned)
+            .map(|(number, line)| Code {
+                kind: line.kind,
+                number,
+                text: line.text,
             })
             .collect();
-        self.code(&lines, part, Some(document));
-        self.notes(part, None);
+        self.code("", &lines, &[], part, Some(document));
     }
 
     /// The lines of a proof, with the functions of it that are no test folded.
     fn proof_file(&mut self, path: &str, source: &str, part: &Part, document: &Digest) {
-        let opened = self.open.unfolded.iter();
-        let opened = opened.filter_map(|name| name.strip_prefix(path)?.strip_prefix(':'));
-        let mut open: BTreeSet<usize> = opened.filter_map(|line| line.parse().ok()).collect();
-        open.extend(self.in_sight(part));
-        let digits = digits([split_lines(source).len()]);
-        let mut next = 1;
-        for row in fold_proof_file(path, source, &open) {
-            match row {
-                CodeRow::Source { number, text, .. } => {
-                    let line = Code {
-                        sign: ' ',
-                        number,
-                        text: &text,
-                    };
-                    self.code_line(&line, digits, part, Some(document));
-                    next = number + 1;
-                }
-                CodeRow::Folded { summary } => self.folded(format!("{path}:{next}"), &summary),
-            }
-        }
-        self.notes(part, None);
+        let mut in_sight = self.opened(path);
+        in_sight.extend(self.in_sight(part).iter().map(|at| at.line as usize));
+        let folds = code_folds::of_proof(path, source, &in_sight);
+        let lines: Vec<Code<'_>> = (1..)
+            .zip(split_lines(source))
+            .map(|(number, text)| Code {
+                kind: LineKind::Context,
+                number,
+                text,
+            })
+            .collect();
+        self.code(path, &lines, &folds, part, Some(document));
     }
 
     /// The lines of a file the run changed, with what it left alone far from a change folded.
-    fn change(&mut self, lines: &[Code<'_>], part: &Part) {
-        let digits = digits(lines.iter().map(|line| line.number));
-        let in_sight = self.in_sight(part);
-        let changed: Vec<usize> = (lines.iter().enumerate())
-            .filter(|(_, line)| line.sign != ' ')
-            .map(|(at, _)| at)
+    fn change(&mut self, path: &str, changed: &[ChangedLine], part: &Part) {
+        let lines: Vec<Code<'_>> = (changed.iter())
+            .map(|line| {
+                let (kind, number) = match line.kind {
+                    ChangedLineKind::Context => (LineKind::Context, line.new),
+                    ChangedLineKind::Added => (LineKind::Added, line.new),
+                    ChangedLineKind::Removed => (LineKind::Removed, line.old),
+                };
+                Code {
+                    kind,
+                    number: number.unwrap_or_default(),
+                    text: &line.text,
+                }
+            })
             .collect();
-        let mut at = 0;
-        while let Some(line) = lines.get(at) {
-            // Everything from here to the next change, less what stays around it.
-            let next = changed.partition_point(|changed| *changed < at);
-            let end = match changed.get(next) {
-                Some(change) => change.saturating_sub(AROUND_A_CHANGE),
-                None => lines.len(),
-            };
-            let after = next
-                .checked_sub(1)
-                .and_then(|before| changed.get(before))
-                .map_or(0, |change| change + 1 + AROUND_A_CHANGE);
-            let hidden = lines.get(at..end).unwrap_or_default();
-            let name = format!("{}", line.number);
-            let folds = line.sign == ' '
-                && at >= after
-                && hidden.len() >= WORTH_A_FOLD
-                && !hidden.iter().any(|line| in_sight.contains(&line.number))
-                && !self.open.unfolded.contains(&name);
-            if folds {
-                self.folded(name, &format!("{} unchanged lines", hidden.len()));
-                at = end;
-                continue;
-            }
-            // What was opened, or is too short to fold, goes whole.
-            let whole = if at >= after { end.max(at + 1) } else { at + 1 };
-            for line in lines.get(at..whole).unwrap_or_default() {
-                self.code_line(line, digits, part, None);
-            }
-            at = whole;
-        }
+        let held = self.in_sight(part);
+        let is_held = |line: &Code<'_>| {
+            let removed = line.kind == LineKind::Removed;
+            let mut held = held.iter();
+            held.any(|at| at.line as usize == line.number && at.removed == removed)
+        };
+        let mut in_sight = self.opened(path);
+        in_sight.extend(
+            (1..)
+                .zip(&lines)
+                .filter(|(_, line)| is_held(line))
+                .map(|(at, _)| at),
+        );
+        let folds = folds_of_a_change(changed, &in_sight);
+        self.code(path, &lines, &folds, part, None);
     }
 
     // A task.
 
     fn task(&mut self, memo: &mut Memo, document: &Digest, id: &TaskId) {
         let Some(task) = task_of(self.screen, document, id) else {
-            self.quiet("No plan of this run has it.");
+            self.quiet(NO_PLAN);
             return;
         };
         let held = self.screen.reads.plans.get(document);
@@ -514,7 +505,7 @@ impl<'a> Tells<'a> {
         if let Some(plan) = self.read(held, "the plan") {
             match planned {
                 Some(planned) => self.planned_task(document, plan, planned),
-                None => self.quiet("This plan does not have the task."),
+                None => self.quiet(NO_TASK),
             }
         }
         if task.sessions.is_empty() {
@@ -568,8 +559,8 @@ impl<'a> Tells<'a> {
                 }
             }
         }
-        let about: Vec<&FindingView> = (findings_of(self.screen).into_iter())
-            .filter(|finding| !finding.settled && finding_relates_to_task(finding, task))
+        let about: Vec<&FindingView> = (findings_of(self.screen.entries()).into_iter())
+            .filter(|finding| !finding.settled && finding_is_about(finding, task))
             .collect();
         for (at, finding) in about.into_iter().enumerate() {
             if at == 0 {
@@ -577,19 +568,9 @@ impl<'a> Tells<'a> {
             }
             self.rows(thread::finding_rows(self.pen, "", finding));
         }
-        let titles: BTreeMap<&TaskId, &str> = (plan.plan.tasks.iter())
-            .map(|task| (&task.id, task.title.as_str()))
-            .collect();
-        let waits: Vec<String> = (task.depends_on.iter())
-            .map(|one| {
-                titles
-                    .get(one)
-                    .map_or(one.to_string(), |title| (*title).to_string())
-            })
-            .collect();
         self.list("What it keeps true", &task.invariants, None);
         self.list("Where it may write", &task.scope, None);
-        self.list("What it waits for", &waits, None);
+        self.list("What it waits for", &waits_for(task, plan), None);
         self.list("What it uses", &task.uses, None);
         if let Some(notes) = &task.notes {
             self.heading("For its agent");
@@ -598,34 +579,27 @@ impl<'a> Tells<'a> {
     }
 
     fn what_proves_it(&mut self, document: &Digest, plan: &'a RunPlan, task: &'a TaskItem) {
-        let judged: Vec<&BaseCriterionView> = (plan.base_criteria.iter())
-            .filter(|one| one.task_id == task.id.as_str())
-            .collect();
         let part = Part::Proof {
             task: task.id.clone(),
         };
-        let mut files: Vec<&String> = Vec::new();
-        for (at, criterion) in task.criteria.iter().enumerate() {
+        for (at, criterion) in proves_of(task, plan).into_iter().enumerate() {
             if at == 0 {
                 self.heading("What proves it");
             }
-            let (proves, command, proof) = said_by(criterion);
-            files.extend(proof);
-            let on_the_base = format!(":c{}", at + 1);
-            let on_the_base = judged
-                .iter()
-                .find(|one| one.criterion_id.ends_with(&on_the_base));
             let theme = self.pen.theme;
             let pen = self.pen.narrower(INSIDE);
             let sign = Span::styled(format!("{} ", theme.sep()), theme.muted());
-            let mut rows = super::pen::after(sign, pen.body(proves));
+            let mut rows = super::pen::after(sign, pen.body(&criterion.proves));
             let code = Style {
                 fg: theme.primary().fg,
                 ..theme.muted()
             };
-            rows.extend(super::pen::indented(INSIDE, pen.verbatim(&command, code)));
-            if let Some(judged) = on_the_base {
-                rows.extend(super::pen::indented(INSIDE, pen.muted(&base_says(judged))));
+            rows.extend(super::pen::indented(
+                INSIDE,
+                pen.verbatim(&criterion.how, code),
+            ));
+            if let Some(before) = &criterion.before {
+                rows.extend(super::pen::indented(INSIDE, pen.muted(before)));
             }
             self.item(Item {
                 rows: rows.into_iter().map(|row| row.line).collect(),
@@ -634,24 +608,19 @@ impl<'a> Tells<'a> {
                     document: Some(document.clone()),
                     line: None,
                     removed: false,
-                    words: proves.to_string(),
+                    words: criterion.proves,
                 }),
                 does: None,
                 still: false,
             });
         }
         self.notes(&part, None);
-        files.extend(judged.iter().flat_map(|one| &one.proof_files));
-        let mut shown: BTreeSet<&String> = BTreeSet::new();
-        for path in files {
-            let Some(source) = plan.proof_files.get(path).filter(|_| shown.insert(path)) else {
-                continue;
-            };
+        for (path, source) in proof_files_of(task, plan) {
             self.space();
             self.lines(self.pen.verbatim(path, self.pen.theme.primary()), None);
             let part = Part::ProofFile {
                 task: task.id.clone(),
-                path: path.clone(),
+                path: path.to_string(),
             };
             self.proof_file(path, source, &part, document);
         }
@@ -669,23 +638,19 @@ impl<'a> Tells<'a> {
             .into_iter()
             .flatten()
             .collect();
-        let about_all = |words: &String| Mark {
-            part: Part::Plan,
-            document: Some(document.clone()),
-            line: None,
-            removed: false,
-            words: words.clone(),
-        };
         if let Some(whole) = texts.last() {
             self.heading("How it works");
-            let mark = about_all(whole);
+            let mark = Mark {
+                part: Part::Plan,
+                document: Some(document.clone()),
+                line: None,
+                removed: false,
+                words: (*whole).clone(),
+            };
             for text in &texts {
                 self.space();
                 self.lines(self.pen.body(text), Some(&mark));
             }
-        } else {
-            let mark = about_all(&plan.summary);
-            self.lines(self.pen.body(&plan.summary), Some(&mark));
         }
         self.notes(&Part::Plan, None);
         for (at, shape) in plan.shapes.iter().enumerate() {
@@ -729,9 +694,9 @@ impl<'a> Tells<'a> {
         self.list("Risks", &plan.risks, Some((&Part::Risks, document)));
         self.heading("Its proofs");
         self.say(&proofs_say(read));
-        if let Some(by) = prepared_by(self.screen, document) {
+        if let Some(by) = prepared_by(self.screen.entries(), document) {
             self.space();
-            self.quiet(&format!("Prepared by {by}"));
+            self.quiet(&prepared_says(by));
         }
     }
 
@@ -747,58 +712,38 @@ impl<'a> Tells<'a> {
             return;
         }
         let Some(file) = changes.files.iter().find(|file| file.path == path) else {
-            self.quiet("This run does not change the file.");
+            self.quiet(NO_CHANGE);
             return;
         };
         let mut row = counts(self.pen, file.added, file.removed);
         if let Some(before) = &file.previous_path {
-            let says = self.pen.clean(&format!(" · moved from {before}"));
+            let says = self.pen.clean(&format!(" · {}", moved_says(before)));
             row = row.say(says, self.pen.theme.muted());
         }
         self.lines(vec![self.pen.end(row).line], None);
         if file.lines.is_empty() {
-            self.quiet("It has no lines to show: only its name, its mode or its bytes changed.");
+            self.quiet(NO_LINES);
             return;
         }
         self.space();
         let part = Part::ChangedFile {
             path: path.to_string(),
         };
-        let lines: Vec<Code<'_>> = (file.lines.iter())
-            .map(|line| {
-                let (sign, number) = match line.kind {
-                    ChangedLineKind::Context => (' ', line.new),
-                    ChangedLineKind::Added => ('+', line.new),
-                    ChangedLineKind::Removed => ('-', line.old),
-                };
-                Code {
-                    sign,
-                    number: number.unwrap_or_default(),
-                    text: &line.text,
-                }
-            })
-            .collect();
-        self.change(&lines, &part);
-        self.notes(&part, None);
+        self.change(path, &file.lines, &part);
         if file.cut > 0 {
             self.space();
-            self.quiet(&format!(
-                "{} more lines are left out. Read the whole file in the run's branch.",
-                record::grouped(file.cut as u64)
-            ));
+            self.quiet(&cut_says(file.cut));
         }
     }
 
     // What the reviewers found.
 
     fn findings(&mut self) {
-        let mut findings = findings_of(self.screen);
+        let findings = findings_of(self.screen.entries());
         if findings.is_empty() {
-            self.quiet("No reviewer found anything.");
+            self.quiet(NO_FINDINGS);
             return;
         }
-        // The open ones first, each kind in the order it was found.
-        findings.sort_by_key(|finding| finding.settled);
         for finding in findings {
             self.space();
             self.finding(finding);
@@ -817,34 +762,23 @@ impl<'a> Tells<'a> {
             words: finding.summary.clone(),
         });
         let severity = finding_severity_label(finding.severity);
-        let settled = if finding.settled { " · settled" } else { "" };
         let head = (self.pen.row())
             .say(severity, theme.tone(severity_tone(finding.severity)))
             .gap(1)
-            .say(
-                self.pen.clean(&format!("{}{settled}", finding.id)),
-                theme.muted(),
-            );
+            .say(self.pen.clean(&beside_a_finding(finding)), theme.muted());
         self.lines(vec![self.pen.end(head).line], mark.as_ref());
         self.lines(self.pen.bold(&finding.summary), mark.as_ref());
         if let Some(detail) = &finding.detail {
             self.lines(self.pen.body(detail), mark.as_ref());
         }
         if let Some(at) = &finding.location {
-            match place_in_a_change(self.screen, at) {
+            match opens_at(self.screen, finding) {
                 Some(open) => self.act(at, ItemAct::Open(Box::new(open))),
                 None => self.quiet(at),
             }
         }
-        if let Some(check) = &finding.proposed_criterion {
-            let says = format!("It proposes to check: {check}");
-            self.lines(self.pen.muted(&says), mark.as_ref());
-        }
-        if let Some(answer) = &finding.answer {
-            self.lines(
-                self.pen.muted(&format!("Answered: {answer}")),
-                mark.as_ref(),
-            );
+        for more in finding_adds(finding) {
+            self.lines(self.pen.muted(&more), mark.as_ref());
         }
         if let Some(part) = &part {
             self.notes(part, None);
@@ -858,13 +792,14 @@ impl<'a> Tells<'a> {
         let Some(view) = self.read(held, "the round before") else {
             return;
         };
-        let Some(before) = &view.previous_round else {
-            self.quiet("Nothing came before this round.");
+        let Some(before) = round_before(view, self.screen.entries()) else {
+            self.quiet(NOTHING_BEFORE_THIS_ROUND);
             return;
         };
-        let took = option_words(view, &before.option_taken);
-        self.lines(self.pen.bold(&took), None);
-        if let Some(text) = &before.answer_text {
+        if let Some(took) = &before.took {
+            self.lines(self.pen.bold(took), None);
+        }
+        if let Some(text) = &before.text {
             self.say(text);
         }
         for (at, note) in before.notes.iter().enumerate() {
@@ -875,248 +810,34 @@ impl<'a> Tells<'a> {
             }
             self.what_became_of(note);
         }
-        let stands = |state: &PartDiffState| *state == PartDiffState::Stands;
-        let changed = before.part_changes.iter();
-        let (stay, moved): (Vec<_>, Vec<_>) = changed.partition(|(_, state)| stands(state));
-        let mut says: Vec<String> = (moved.into_iter())
-            .map(|(part, state)| {
-                let part = part.replacen(':', " ", 1).replace('_', " ");
-                format!("{part} · {}", came_of_it(*state))
-            })
-            .collect();
-        says.extend(match stay.len() {
-            0 => None,
-            1 => Some("1 more stands as it was".to_string()),
-            several => Some(format!("{several} more stand as they were")),
-        });
-        self.list("What changed since", &says, None);
+        self.list("What changed since", &before.moved, None);
     }
 
-    fn what_became_of(&mut self, note: &NoteView) {
-        let place = Quoted {
-            part: note.part.clone(),
-            passage: note.passage,
-            document: None,
-            removed: false,
-            words: String::new(),
-        };
-        let status = note.passage_status.map(came_of_it);
-        let status = status
-            .map(|status| format!(" · {status}"))
-            .unwrap_or_default();
-        self.quiet(&format!("{}{status}", place.place()));
-        self.say(&note.text);
-        self.quiet(&note.author);
-        if note.state == NoteState::ReachedNoSession {
-            self.toned("No agent read it.", Tone::Warning);
-        }
-        for answer in &note.answers {
-            let (followed, tone) = if answer.followed {
-                ("Followed", Tone::Default)
-            } else {
-                ("Not followed", Tone::Warning)
-            };
-            let commit = answer.commit.as_deref().map(short_commit);
-            let commit = commit
-                .map(|commit| format!(" in {commit}"))
-                .unwrap_or_default();
-            let lost = if answer.work_not_kept {
-                " Its work was not kept."
-            } else {
-                ""
-            };
-            self.toned(&format!("{followed}{commit}: {}{lost}", answer.text), tone);
+    fn what_became_of(&mut self, note: &NoteBefore) {
+        self.quiet(&note.place);
+        self.say(&note.words);
+        self.quiet(&note.by);
+        for line in &note.says {
+            self.toned(&line.text, line_tone(line.tone));
         }
     }
-}
-
-/// The cells the longest of `numbers` takes.
-fn digits(numbers: impl IntoIterator<Item = usize>) -> usize {
-    let last = numbers.into_iter().max().unwrap_or(0);
-    last.to_string().len()
-}
-
-/// `@@ -1,4 +1,6 @@`
-fn is_hunk(line: &str) -> bool {
-    line.strip_prefix("@@ -")
-        .is_some_and(|rest| rest.contains(" @@"))
 }
 
 fn planned<'a>(plan: &'a RunPlan, task: &TaskId) -> Option<&'a TaskItem> {
     plan.plan.tasks.iter().find(|held| held.id == *task)
 }
 
-fn proof_says(task: &ThreadTask) -> String {
-    let commit = task.commit.as_deref();
-    match task.proof.as_str() {
-        "no proof" => {
-            "It has no proof. Nothing but a reader can tell whether it is done.".to_string()
-        }
-        "with a proof" => {
-            "Nobody has judged its proof yet. The task closes when it passes.".to_string()
-        }
-        "proof fails today" => "Its proof fails today. The task closes when it passes.".to_string(),
-        "proof passes" => {
-            let since = commit.map(|commit| format!(" since commit {commit}"));
-            format!("Its proof passes{}.", since.unwrap_or_default())
-        }
-        proof => {
-            let at = commit.map(|commit| format!(", at commit {commit}"));
-            format!("Its {proof}{}.", at.unwrap_or_default())
-        }
-    }
-}
-
-/// What a criterion proves, how, and the files that do.
-fn said_by(criterion: &TaskCriterion) -> (&str, String, &[String]) {
-    match criterion {
-        TaskCriterion::Cmd {
-            cmd, proves, proof, ..
-        } => (proves, cmd.clone(), proof),
-        TaskCriterion::Run {
-            run, proves, proof, ..
-        } => (proves, run.to_string(), proof),
-        TaskCriterion::Gone {
-            gone,
-            in_glob,
-            proves,
-        } => (proves, format!("no {gone} in {in_glob}"), &[]),
-    }
-}
-
-fn base_says(judged: &BaseCriterionView) -> String {
-    let says = match judged.base_status.as_str() {
-        "pending" => "Nobody has judged it yet",
-        "red" => "Fails before the work",
-        "green" => "Passes before the work",
-        "skipped" => "Skipped before the work",
-        "no_result" => "Gave no result before the work",
-        other => other,
-    };
-    if judged.is_guard {
-        format!("{says}. It has to keep passing.")
-    } else {
-        says.to_string()
-    }
-}
-
-fn proofs_say(read: &RunPlan) -> String {
-    let tasks = &read.plan.tasks;
-    let proven = (tasks.iter())
-        .filter(|task| !task.criteria.is_empty() && task.unproven.is_none())
-        .count();
-    let noun = if tasks.len() == 1 {
-        "task has"
-    } else {
-        "tasks have"
-    };
-    let says = format!("{proven} of {} {noun} a proof.", tasks.len());
-    let count = |status: &str| {
-        let judged = read.base_criteria.iter();
-        judged.filter(|one| one.base_status == status).count()
-    };
-    let known = [
-        (count("red"), "fail before the work"),
-        (count("green"), "pass before it"),
-        (count("pending"), "wait for somebody to judge them"),
-    ];
-    let known: Vec<String> = (known.into_iter())
-        .filter(|(some, _)| *some > 0)
-        .map(|(some, words)| format!("{some} {words}"))
-        .collect();
-    if known.is_empty() {
-        says
-    } else {
-        format!("{says} Of their checks, {}.", known.join(", "))
-    }
-}
-
-/// Who wrote the plan: the last step of its node before it.
-fn prepared_by<'a>(screen: &'a RunScreen, document: &Digest) -> Option<&'a str> {
-    let entries = screen.entries();
-    let (at, node) =
-        (entries.iter().enumerate().rev()).find_map(|(at, entry)| match &entry.body {
-            ThreadEntryBody::Plan {
-                document: of, node, ..
-            } if of == document => Some((at, node)),
-            _ => None,
-        })?;
-    let before = entries.iter().take(at).rev();
-    let mut steps = before.filter_map(|entry| match &entry.body {
-        ThreadEntryBody::Step { node: of, by, .. } if of == node => Some(by.as_deref()),
-        _ => None,
+/// The evidence that shows where `finding` is, when the run changed that file.
+fn opens_at(screen: &RunScreen, finding: &FindingView) -> Option<Evidence> {
+    let (path, lines) = place_in_a_change(screen.entries(), finding)?;
+    let path = path.to_string();
+    let aim = lines.map(|lines| Aim {
+        part: Part::ChangedFile { path: path.clone() },
+        line: Some(lines.start),
+        removed: false,
     });
-    steps.next()?
-}
-
-/// Every finding of the run as its last review left it, in the order they were found.
-fn findings_of(screen: &RunScreen) -> Vec<&FindingView> {
-    let mut findings: Vec<&FindingView> = Vec::new();
-    for entry in screen.entries() {
-        let ThreadEntryBody::Step { findings: of, .. } = &entry.body else {
-            continue;
-        };
-        for finding in of {
-            match findings.iter_mut().find(|held| held.id == finding.id) {
-                Some(held) => *held = finding,
-                None => findings.push(finding),
-            }
-        }
-    }
-    findings
-}
-
-/// The evidence that shows `at`, when the run changed the file it is in.
-fn place_in_a_change(screen: &RunScreen, at: &str) -> Option<Evidence> {
-    let (path, line) = match at.rsplit_once(':') {
-        Some((path, lines)) => {
-            let first = lines.split('-').next().unwrap_or(lines);
-            first
-                .parse()
-                .map_or((at, None), |line: u32| (path, Some(line)))
-        }
-        None => (at, None),
-    };
-    let is_changed = screen.entries().iter().any(|entry| match &entry.body {
-        ThreadEntryBody::Changes { files, .. } => files.iter().any(|file| file.path == path),
-        _ => false,
-    });
-    let about = About::File {
-        path: path.to_string(),
-    };
-    is_changed.then(|| match line {
-        Some(line) => {
-            let aim = Aim {
-                part: Part::ChangedFile {
-                    path: path.to_string(),
-                },
-                line: Some(line),
-                removed: false,
-            };
-            Evidence::at(about, aim)
-        }
-        None => Evidence::new(about),
+    Some(Evidence {
+        aim,
+        ..Evidence::new(About::File { path })
     })
-}
-
-const fn came_of_it(state: PartDiffState) -> &'static str {
-    match state {
-        PartDiffState::New => "new",
-        PartDiffState::Changed => "changed",
-        PartDiffState::Gone => "gone",
-        PartDiffState::Stands => "stands as it was",
-        PartDiffState::Settled => "settled",
-    }
-}
-
-/// The option as the daemon words it, else its id in sentence case.
-fn option_words(view: &DecisionView, option: &OptionId) -> String {
-    let labelled = view.menu.iter().find(|entry| entry.option == *option);
-    if let Some(label) = labelled.and_then(|entry| entry.label.clone()) {
-        return label;
-    }
-    let spaced = option.as_str().replace(['_', '-'], " ");
-    let mut letters = spaced.chars();
-    let first = letters.next().map(|first| first.to_uppercase().to_string());
-    first.unwrap_or_default() + letters.as_str()
 }

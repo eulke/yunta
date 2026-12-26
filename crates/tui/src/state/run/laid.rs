@@ -434,14 +434,11 @@ pub(crate) enum How {
     /// Nothing in it folds.
     Still,
     Whole(bool),
-    /// A failure, with the way on under it or without.
-    Failure {
-        has_guide: bool,
-    },
     Plan {
         /// Which of its choices are open.
         choices: Vec<bool>,
-        quotes_as: Option<&'static str>,
+        /// What the button that quotes each of them reads, while the box takes a quote.
+        quotes: Vec<Option<String>>,
         rest: Option<String>,
         notes: Vec<KeptNote>,
     },

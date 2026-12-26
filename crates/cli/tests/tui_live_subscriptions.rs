@@ -331,7 +331,7 @@ nodes:
         person.reads(&["Enter Raise limit"]).await;
         person.presses(KeyCode::Enter);
         person
-            .reads(&["You granted the run 10,000 more weighted tokens"])
+            .reads(&["You granted the run 10,000 more tokens"])
             .await;
         let raised = |event: &yunta_domain::event::Event| {
             matches!(

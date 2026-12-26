@@ -15,13 +15,7 @@
 // The page alone lets go of its memory when it reloads, so this twin also gives what the person
 // wrote and did not send (`written`) and takes it back (`restore`).
 
-import {
-  capital,
-  formatOptionLabel,
-  formatRunnerChange,
-  partKey,
-  shortRunId,
-} from "../../lib/format";
+import { formatRunnerChange, partKey, shortRunId } from "../../lib/format";
 import { hasMinimumRole } from "../../protocol/client";
 import {
   type Addressee,
@@ -85,6 +79,7 @@ import {
 import { modelWords } from "../models/model";
 import type { ModelsView, PickerAction } from "../models/modelPicker";
 import { type ModelPill, NextModel, sameModelButton } from "../models/nextModel";
+import { grouped } from "../models/words";
 
 /** The button of the row of an open decision that is not in the box. */
 export const ANSWER = "Answer";
@@ -447,10 +442,14 @@ export interface KeptNote {
   readonly removable: boolean;
 }
 
+/** What the box asks of a person, which its sign shows beside the heading. */
+export type Asks = "nothing" | "decision" | "questions" | "failure";
+
 /** The box, from top to bottom. */
 export interface Writing {
   readonly kind: "writing";
   readonly to: AddresseeKind;
+  readonly asks: Asks;
   /** What the last act did, and why a start was refused. */
   readonly done: readonly TonedLine[];
   /** In bold: the question of a decision, `This run is stopped.` */
@@ -467,15 +466,31 @@ export interface Writing {
   readonly keepsNote: boolean;
   readonly text: string;
   readonly placeholder: string;
-  /** Everybody it can write to, the chosen one included. One alone is a label, not a choice. */
+  /** Everybody it can write to, the chosen one included. */
   readonly recipients: readonly Recipient[];
+  /**
+   * The recipients to show. One alone is a label and no choice, and only an agent needs it: what
+   * the box says over the text already tells whom an answer or another run is for.
+   */
+  readonly shownRecipients: readonly Recipient[];
   /** What to know before writing: `From this run's branch`. */
   readonly note: string | null;
+  /** In the order they stand: `Ask in side chat` first and apart, what goes forward last. */
   readonly buttons: readonly Button[];
   /** Why every button is off. */
   readonly off: TonedLine | null;
-  /** `Quote in note`, for the evidence to offer. */
-  readonly quotesAs: string;
+  /**
+   * Why each button that is off is, in the order they stand and after its name where another one
+   * stands beside it. Empty while `off` says it for all.
+   */
+  readonly whyOff: readonly string[];
+  /** What a quote becomes in the box. `quoteWords` says it on the button of a place. */
+  readonly quotesIn: "note" | "message" | "request";
+}
+
+/** What the button that takes `place` to the box reads: `Quoted in note` once the box holds it. */
+export function quoteWords({ quote, quotesIn }: Writing, place: At): string {
+  return `${quote === placeLabel(place) ? "Quoted" : "Quote"} in ${quotesIn}`;
 }
 
 export interface NoteGoing {
@@ -739,10 +754,6 @@ function counted(count: number, one: string, many: string): string {
   return count === 1 ? one : many;
 }
 
-function grouped(count: number): string {
-  return count.toLocaleString("en-US");
-}
-
 function samePassage(a: Passage | null | undefined, b: Passage | null | undefined): boolean {
   return a?.start === b?.start && a?.end === b?.end;
 }
@@ -886,6 +897,16 @@ export function checksSay(label: string, state: ChecksState, passed: number): st
 export function failureSays(failure: CheckFailure, attempt: number): string {
   const ended = failure.exit_code == null ? "did not finish" : `exit ${failure.exit_code}`;
   return `${ended} · attempt ${attempt}`;
+}
+
+/** What a check, a call or a command printed. */
+export function printedSays(output: string | null | undefined): string {
+  return output?.trim() ? output : "It printed nothing.";
+}
+
+/** An attempt of a step that failed before the one its row tells: `Attempt 1 failed · exit 101`. */
+export function attemptSays(attempt: number, exitCode: number | null | undefined): string {
+  return `Attempt ${attempt} failed${exitCode == null ? "" : ` · exit ${exitCode}`}`;
 }
 
 /** Under a person's words to an agent, once they are with it. */
@@ -1112,6 +1133,32 @@ function buttonOf(press: Press, label: string, held: Partial<Button> = {}): Butt
   };
 }
 
+/** What a quote becomes where each addressee reads it. */
+const QUOTES_IN: Readonly<Record<AddresseeKind["kind"], Writing["quotesIn"]>> = {
+  decision: "note",
+  session: "message",
+  next_agent: "message",
+  next_run: "request",
+};
+
+function isAnAgent({ kind }: AddresseeKind): boolean {
+  return kind === "session" || kind === "next_agent";
+}
+
+/**
+ * The reasons of the buttons that are off, each one once. That something has to be written shows by
+ * itself, so an empty box says it of no button that waits for words.
+ */
+function whyOff(to: AddresseeKind, buttons: readonly Button[], written: boolean): string[] {
+  const others = buttons.filter(({ press }) => press.kind !== "ask_in_side_chat");
+  const says = others.flatMap(({ press, label, off }) => {
+    const shows = written || press.kind === "option" || to.kind === "next_agent";
+    if (off === null || !shows) return [];
+    return [others.length > 1 ? `${label}: ${off}` : off];
+  });
+  return [...new Set(says)];
+}
+
 // ---- Tools.
 
 const STATUS: Readonly<Record<string, ToolRow["status"]>> = {
@@ -1169,6 +1216,29 @@ export function toolsSummary(calls: readonly ToolRow[]): string | null {
     .filter(({ count }) => count > 0)
     .map(({ status, count }) => `${count} ${status}`);
   return [`${calls.length} tools`, ...counts].join(" · ");
+}
+
+/** What the row of a call says at its end: how it stands, unless it finished, and its time. */
+export function callSays({ status, took }: ToolRow): string {
+  const stands = { running: status, finished: null, failed: status, incomplete: "no final status" };
+  return [stands[status], took].filter(Boolean).join(" · ");
+}
+
+/** Everything a call holds, name and value. One with no result says why. */
+export function callFacts({ call, status }: ToolRow): readonly (readonly [string, string])[] {
+  const missing = { running: "Waiting for the tool…", incomplete: "No final status received." };
+  const result =
+    !call.result?.trim() && (status === "running" || status === "incomplete")
+      ? missing[status]
+      : printedSays(call.result);
+  const facts: readonly (readonly [string, string | null | undefined])[] = [
+    ["Tool", call.name],
+    ["Command", call.command],
+    ["Arguments", call.arguments],
+    ["Exit code", call.exit_code == null ? null : String(call.exit_code)],
+    [status === "failed" ? "Error" : "Result", result],
+  ];
+  return facts.flatMap(([name, value]) => (value ? [[name, value] as const] : []));
 }
 
 /** Whether a group rests folded until a person opens it. A failed or running call always shows. */
@@ -1655,11 +1725,19 @@ function whatARetryRepeats(view: DecisionView): string {
     : `Repeats ${view.node} on the same commit. It can fail again.`;
 }
 
-/** Whether `entry` starts the step that failed and no other, which the line over it says. */
+/**
+ * Whether `entry` starts the step the decision is about and no other, which the box says already.
+ * A decision about the checks that failed before a step is not about that step.
+ */
 function repeatsItsStep(view: DecisionView, entry: DecisionMenuEntry): boolean {
   const [next, ...others] = entry.next_nodes ?? [];
-  const itsOwn = next === view.node && others.length === 0;
-  return view.kind === "failure" && itsOwn && !view.about_the_checks;
+  return next === view.node && others.length === 0 && !view.about_the_checks;
+}
+
+/** The step `entry` leads to, for the arrow of its button. */
+function leadsTo(view: DecisionView, entry: DecisionMenuEntry): string | null {
+  if (entry.to_node != null) return entry.to_node;
+  return repeatsItsStep(view, entry) ? null : (entry.next_nodes?.[0] ?? null);
 }
 
 /** What an option does to the run. */
@@ -1702,7 +1780,7 @@ function whatFollows(
     const of = last == null ? "" : ` of ${last}`;
     const round = next == null ? "" : ` (round ${next}${of}${final})`;
     lines.push(plain(`Goes back to ${entry.to_node}${round}.`));
-  } else if (entry.next_nodes?.length && !repeatsItsStep(view, entry)) {
+  } else if (entry.next_nodes?.length && !(failure && repeatsItsStep(view, entry))) {
     const count = entry.next_task_count;
     const tasks = count == null ? "" : ` (${count} ${counted(count, "task", "tasks")})`;
     lines.push(plain(`Goes on to ${entry.next_nodes.join(", ")}${tasks}.`));
@@ -2065,7 +2143,7 @@ export class RunWindow {
     const run = this.held;
     if (!run) return null;
     const lines: TonedLine[] = [];
-    const link = this.linkLine();
+    const link = this.linkState();
     if (link) lines.push(link);
     if (this.unread) lines.push(this.unreadLine(this.unread));
     if (waitsForAWorker(run)) {
@@ -2276,17 +2354,30 @@ export class RunWindow {
     return null;
   }
 
-  /** Why nothing can be sent, while something keeps the screen from the run. */
-  private linkLine(): TonedLine | null {
+  /** What keeps the screen from the run, for the header, which somebody who only reads has too. */
+  private linkState(): TonedLine | null {
     switch (this.link.kind) {
       case "online":
         return null;
       case "offline":
-        return caution("Disconnected. What you wrote stays here until you reconnect.");
+        return caution("Disconnected");
       case "resyncing":
         return caution("Reconnected. Catching up with the run.");
       case "maintenance":
-        return caution(`Yunta is in maintenance: ${this.link.reason} What you wrote stays here.`);
+        return caution(`Yunta is in maintenance: ${this.link.reason}`);
+    }
+  }
+
+  /** The same where a person writes or signs, with what becomes of their words. */
+  private linkLine(): TonedLine | null {
+    const state = this.linkState();
+    switch (this.link.kind) {
+      case "offline":
+        return caution("Disconnected. What you wrote stays here until you reconnect.");
+      case "maintenance":
+        return state && caution(`${state.text} What you wrote stays here.`);
+      default:
+        return state;
     }
   }
 
@@ -2319,15 +2410,15 @@ export class RunWindow {
     const buttons = this.buttons(run, to);
     const decision = to.to.kind === "decision" ? to.to.decision : null;
     const stopped = to.to.kind === "next_run" && run.status === "stopped";
-    const quotesAs = {
-      decision: "Quote in note",
-      session: "Quote in message",
-      next_agent: "Quote in message",
-      next_run: "Quote in request",
-    };
+    const recipients = this.addressees.map((listed) => ({
+      to: listed.to,
+      label: listed.label,
+      chosen: keyOf(listed.to) === keyOf(to.to),
+    }));
     return {
       kind: "writing",
       to: to.to,
+      asks: decision ? this.asksOf(decision) : "nothing",
       done: this.done,
       heading: decision ? this.questionOf(decision) : stopped ? "This run is stopped." : null,
       details: [
@@ -2343,18 +2434,16 @@ export class RunWindow {
       keepsNote: !!draft?.quote && draft.text.trim() !== "" && !off,
       text: draft?.text ?? "",
       placeholder: to.prompt,
-      recipients: this.addressees.map((listed) => ({
-        to: listed.to,
-        label: listed.label,
-        chosen: keyOf(listed.to) === keyOf(to.to),
-      })),
+      recipients,
+      shownRecipients: recipients.length > 1 || isAnAgent(to.to) ? recipients : [],
       // Of an agent that has not started, it is why nothing can be sent, and the button has it.
       note: to.to.kind === "next_agent" ? null : (to.note ?? null),
       buttons: off
         ? buttons.map((button) => ({ ...button, off: button.off ?? off.text }))
         : buttons,
       off,
-      quotesAs: quotesAs[to.to.kind],
+      whyOff: off ? [] : whyOff(to.to, buttons, !isEmpty(draft)),
+      quotesIn: QUOTES_IN[to.to.kind],
     };
   }
 
@@ -2373,7 +2462,7 @@ export class RunWindow {
   /** Who would read a message, by name: `builder`. */
   private agentInTheBox(): string | null {
     const to = this.addressee();
-    return to?.to.kind === "session" || to?.to.kind === "next_agent" ? nameIn(to.label) : null;
+    return to && isAnAgent(to.to) ? nameIn(to.label) : null;
   }
 
   private writeTo(to: AddresseeKind): Reaction {
@@ -2443,6 +2532,11 @@ export class RunWindow {
     }
     draft.quote = place;
     return focus("text");
+  }
+
+  private asksOf(decision: string): Asks {
+    const kind = this.decisionEntry(decision)?.decision_kind;
+    return kind === "questions" || kind === "failure" ? kind : "decision";
   }
 
   private kindOf(decision: string): DecisionKind | null {
@@ -2907,24 +3001,25 @@ export class RunWindow {
     return lines;
   }
 
+  /** The options of `decision`. The menu names first what goes forward, and it stands last. */
   private optionButtons(decision: string, written: boolean, asks: boolean): Button[] {
-    const menu = this.desks.get(decision)?.view?.menu ?? [];
-    const main = asks ? null : mainOption(menu, written);
-    return menu.flatMap((entry) => {
-      const words = formatOptionLabel(entry);
+    const view = this.desks.get(decision)?.view;
+    if (!view) return [];
+    const main = asks ? null : mainOption(view.menu, written);
+    return view.menu.toReversed().flatMap((entry) => {
+      const words = entry.label;
       const carries = written && entry.to_node != null;
       const option = buttonOf(
         { kind: "option", option: entry.option },
         carries ? `${words} with this note` : words,
         {
-          to: entry.to_node ?? entry.next_nodes?.[0] ?? null,
+          to: leadsTo(view, entry),
           main: main === entry.option,
           recommended: entry.recommended,
           off: entry.offered ? null : (entry.not_offered_reason ?? "It is not available."),
         },
       );
-      // What goes forward comes first among the options.
-      return entry.option === RETRY ? this.waysOn(option).toReversed() : [option];
+      return entry.option === RETRY ? this.waysOn(option) : [option];
     });
   }
 
@@ -3378,7 +3473,7 @@ export class RunWindow {
     if (!entry) return NOTHING;
     if (entry.offered) return this.pressOption(option, now);
     const reason = entry.not_offered_reason ?? "it is off";
-    this.done = [caution(`${formatOptionLabel(entry)} is unavailable: ${reason}`)];
+    this.done = [caution(`${entry.label} is unavailable: ${reason}`)];
     return NOTHING;
   }
 
@@ -3603,10 +3698,10 @@ export class RunWindow {
     const { asks } = this.confirming ?? {};
     this.confirming = null;
     const done: TonedLine[] = [
-      ...(result.rebound ?? []).map((change) => `applied ${formatRunnerChange(change)}`),
+      ...(result.rebound ?? []).map((change) => `Applied ${formatRunnerChange(change)}`),
       ...(result.granted ? [result.granted] : []),
-      ...(result.picked ? [`goes on with ${modelWords(result.picked)}`] : []),
-    ].map((text) => ({ tone: "good", text: capital(text) }));
+      ...(result.picked ? [`Goes on with ${modelWords(result.picked)}`] : []),
+    ].map((text) => ({ tone: "good", text }));
     if (asks?.kind === "answer") {
       if (asks.option === RETRY && result.run.status === "stopped") {
         done.push(plain(RETRY_WAITS));
@@ -3629,7 +3724,7 @@ export class RunWindow {
   /** `run.grant` raised the limit. */
   granted(result: RunGrantResult, now: number): Reaction {
     this.confirming = null;
-    this.done = [{ tone: "good", text: capital(result.granted) }];
+    this.done = [{ tone: "good", text: result.granted }];
     return this.runRead(result.run, now);
   }
 
@@ -3733,7 +3828,7 @@ export class RunWindow {
     const desk = chosen && this.desks.get(chosen.decision);
     if (!chosen || !desk) return null;
     const { decision, entry, view } = chosen;
-    const label = formatOptionLabel(entry);
+    const label = entry.label;
     const { text, notes } = this.whatGoes(decision, entry);
     const lines = whatFollows(view, entry, run, text);
     if (open.with) lines.push(reaches(open.with));

@@ -142,10 +142,7 @@ pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> 
         .filter(|entry| decision.open && entry.offered && !brief.needs_answers)
         .map(|entry| SlackButton {
             action_id: format!("yunta:decide:{}:{}", decision.id, entry.option),
-            label: truncate_slack_label(
-                yunta_render::plan::option_label(entry),
-                SLACK_LABEL_MAX_CHARS,
-            ),
+            label: truncate_slack_label(&entry.label, SLACK_LABEL_MAX_CHARS),
             value: format!("{}:{}:{}", decision.run, decision.id, entry.option),
         })
         .collect();
@@ -476,7 +473,7 @@ mod tests {
                 settles_findings,
                 note_routing,
                 recommended: false,
-                label: None,
+                label: "Approve".to_string(),
                 grant: None,
             }],
             recommendation: None,
@@ -594,7 +591,7 @@ mod tests {
                 settles_findings,
                 note_routing,
                 recommended: false,
-                label: None,
+                label: "Approve".to_string(),
                 grant: None,
             }],
             recommendation: None,
@@ -716,7 +713,7 @@ mod tests {
                 settles_findings: BTreeMap::new(),
                 note_routing: Vec::new(),
                 recommended: false,
-                label: None,
+                label: "Approve".to_string(),
                 grant: None,
             }],
             recommendation: None,

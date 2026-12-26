@@ -18,12 +18,13 @@ use yunta_domain::event::{
     StopReason,
 };
 use yunta_domain::fold::{fold, RunState};
-use yunta_domain::id::{DecisionId, Digest, NodePath, SessionId, TaskId, Timestamp};
+use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, SessionId, TaskId, Timestamp};
 use yunta_domain::outline::{step_name, RouteStop, RouteStopKind, RouteStopMark};
 use yunta_protocol::side_chat::ReferenceTarget;
 use yunta_protocol::thread::{RunPlan, RunThread, ThreadEntry, ThreadEntryBody};
 use yunta_protocol::views::{
-    BaseCriterionView, DecisionMenuEntry, DecisionView, RunView, SessionView, VoiceMessage,
+    BaseCriterionView, BaseStatus, DecisionMenuEntry, DecisionView, RunView, SessionView,
+    VoiceMessage,
 };
 use yunta_workspace::diff::{DiffLine, FileDiff};
 
@@ -703,7 +704,7 @@ impl Writer<'_> {
         let judged = judged_checks(&record.events, &task.id);
         for check in checks {
             let says = judged.get(check.criterion_id.as_str()).map_or_else(
-                || base_words(&check.base_status).to_string(),
+                || base_words(check.base_status).to_string(),
                 |verdict| verdict_words(verdict, self.quotes),
             );
             self.line(&format!(
@@ -871,18 +872,18 @@ impl Writer<'_> {
         let row = self.rows.decision(&decision.id);
         let mark = self.mark(format!("{label} decision"), row);
         let answer = answer_of(&self.record.events, &decision.id, self.quotes);
+        let with = |option: &OptionId| {
+            let mut menu = decision.menu.iter();
+            let entry = menu.find(|entry| &entry.option == option);
+            entry.map_or_else(String::new, |entry| {
+                format!(" with {}", self.quotes.of(&entry.label))
+            })
+        };
         let state = match (&decision.resolved_option, answer) {
-            (Some(option), Some((how, at))) => format!(
-                "Answered {} with {}, {how}.",
-                self.ago(at),
-                self.quotes.of(&option_label(decision, option.as_str())),
-            ),
-            (Some(option), None) => {
-                format!(
-                    "Answered with {}.",
-                    self.quotes.of(&option_label(decision, option.as_str()))
-                )
+            (Some(option), Some((how, at))) => {
+                format!("Answered {}{}, {how}.", self.ago(at), with(option))
             }
+            (Some(option), None) => format!("Answered{}.", with(option)),
             (None, _) if decision.open => "It waits for an answer.".to_string(),
             (None, _) => "It closed without an answer.".to_string(),
         };
@@ -918,12 +919,13 @@ impl Writer<'_> {
                 ));
             }
         }
-        if let Some(recommendation) = &decision.recommendation {
+        let mut menu = decision.menu.iter();
+        let recommended = menu.find(|entry| entry.recommended);
+        if let Some((recommendation, entry)) = decision.recommendation.as_ref().zip(recommended) {
             self.line(&format!(
                 "  `{}` recommends {} because {}",
                 recommendation.by,
-                self.quotes
-                    .of(&option_label(decision, recommendation.option.as_str())),
+                self.quotes.of(&entry.label),
                 self.quotes.start_of(&recommendation.reason, LONG_TEXT)
             ));
         }
@@ -946,8 +948,7 @@ impl Writer<'_> {
         for option in &decision.menu {
             self.line(&format!(
                 "  Answer {}: {}",
-                self.quotes
-                    .of(&option_label(decision, option.option.as_str())),
+                self.quotes.of(&option.label),
                 option_words(decision, option, self.quotes)
             ));
         }
@@ -1348,15 +1349,6 @@ fn decision_words(decision: &DecisionView) -> &'static str {
     }
 }
 
-fn option_label(decision: &DecisionView, option: &str) -> String {
-    decision
-        .menu
-        .iter()
-        .find(|entry| entry.option.as_str() == option)
-        .and_then(|entry| entry.label.clone())
-        .unwrap_or_else(|| option.to_string())
-}
-
 fn option_words(decision: &DecisionView, option: &DecisionMenuEntry, quotes: Quotes<'_>) -> String {
     if !option.offered {
         return option.not_offered_reason.as_ref().map_or_else(
@@ -1525,13 +1517,13 @@ fn verdict_words(verdict: &CriterionVerdict, quotes: Quotes<'_>) -> String {
     }
 }
 
-fn base_words(status: &str) -> &'static str {
+fn base_words(status: BaseStatus) -> &'static str {
     match status {
-        "green" => "It passed before the change.",
-        "red" => "It failed before the change, as it should.",
-        "skipped" => "It was skipped before the change.",
-        "no_result" => "It gave no result before the change.",
-        _ => "Nobody has run it yet.",
+        BaseStatus::Green => "It passed before the change.",
+        BaseStatus::Red => "It failed before the change, as it should.",
+        BaseStatus::Skipped => "It was skipped before the change.",
+        BaseStatus::NoResult => "It gave no result before the change.",
+        BaseStatus::Pending => "Nobody has run it yet.",
     }
 }
 

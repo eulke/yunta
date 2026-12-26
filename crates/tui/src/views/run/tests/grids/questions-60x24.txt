@@ -19,6 +19,6 @@
 │   1 of 3 answered                                        │
 │   Required: Who reads this guide?                        │
 │ Add a note to your answer…                               │
-│                                 1 [Send answers → brief] │
+│                                         1 [Send answers] │
 └──────────────────────────────────────────────────────────┘
   1 Answer  m Write  Tab Next  a Side chat  Esc Back  ? Keys

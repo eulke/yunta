@@ -25,9 +25,9 @@ use yunta_protocol::methods::{Method, PartNote};
 use yunta_protocol::thread::ThreadEntryBody;
 use yunta_render::run_window::{ANSWER, RESUME_FROM_CHECKPOINT, SEND_AGAIN, TAKE_BACK};
 use yunta_testkit::run_window::{
-    RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, ShownBox, ShownButton,
-    ShownCall, ShownChatBox, ShownChatRow, ShownConfirmation, ShownFocus, ShownGoing, ShownHeader,
-    ShownLimit, ShownMessage, ShownNote, ShownOpens, ShownQuestion, ShownSaid, Step,
+    RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, ShownAsks, ShownBox,
+    ShownButton, ShownCall, ShownChatBox, ShownChatRow, ShownConfirmation, ShownFocus, ShownGoing,
+    ShownHeader, ShownLimit, ShownMessage, ShownNote, ShownOpens, ShownQuestion, ShownSaid, Step,
 };
 
 use crate::daemon::{refusal, ScriptDaemon, Sent};
@@ -188,18 +188,14 @@ fn shown_buttons(painted: &[Painted]) -> Vec<ShownButton> {
     buttons
 }
 
-/// The options stand in the order the eye reads them, which is not the order of the script.
-fn by_label(mut buttons: Vec<ShownButton>) -> Vec<ShownButton> {
-    buttons.sort_by(|one, other| one.label.cmp(&other.label));
-    buttons
-}
-
 struct Driver<'a> {
     script: &'a RunWindowScript,
     desk: Desk,
     run: RunId,
     /// The person has the run in front of them.
     is_here: bool,
+    /// The daemon is back and holds the run the window reads again.
+    catches_up: bool,
     start_key: Option<String>,
 }
 
@@ -218,6 +214,7 @@ impl<'a> Driver<'a> {
             desk: Desk::open(daemon, height)?,
             run,
             is_here: false,
+            catches_up: false,
             start_key: None,
         })
     }
@@ -344,6 +341,12 @@ impl<'a> Driver<'a> {
 
     /// Presses what can be done with the place that is open: `Quote in note`, `Ask about this`.
     fn does_with_the_place(&mut self, place: &ScriptPlace, does: &str) -> Outcome {
+        let act = self.act_on_the_place(place, does)?;
+        self.desk.click(&act.id)
+    }
+
+    /// The button under `place`, open, that starts with `does`.
+    fn act_on_the_place(&mut self, place: &ScriptPlace, does: &str) -> Outcome<Painted> {
         self.opens_place(place)?;
         let holds = match &place.part {
             Part::Choice { id } => format!("choice:{id}/acts/"),
@@ -356,13 +359,13 @@ impl<'a> Driver<'a> {
             .filter(|at| at.is_under("run-thread") == in_the_thread)
             .collect();
         // Under the chosen lines there are some of their own.
+        let mut acts = acts.into_iter();
         let act = if place.passage.is_some() {
-            acts.last()
+            acts.next_back()
         } else {
-            acts.first()
+            acts.next()
         };
-        let act = act.ok_or_else(|| format!("nothing says `{does}`"))?;
-        self.desk.click(&act.id.clone())
+        act.ok_or_else(|| format!("nothing says `{does}`"))
     }
 
     fn answers(&mut self, decision: &DecisionId, question: &str, answer: Option<&str>) -> Outcome {
@@ -716,15 +719,24 @@ impl<'a> Driver<'a> {
     fn links(&mut self, state: ScriptLink, reason: &str) -> Outcome {
         let maintenance = (state == ScriptLink::Maintenance).then(|| reason.to_string());
         let daemon = std::sync::Arc::clone(&self.desk.daemon);
+        let caught_up = std::mem::take(&mut self.catches_up) && state == ScriptLink::Online;
+        if state == ScriptLink::Resyncing {
+            // Only a window that lost the daemon catches up when it is back.
+            self.links(ScriptLink::Offline, "")?;
+            daemon.served().holds = true;
+            self.catches_up = true;
+        }
         daemon.served().maintenance.clone_from(&maintenance);
-        if state == ScriptLink::Online {
+        if state == ScriptLink::Online && !caught_up {
             daemon.returns();
         }
         let reaches = match state {
-            ScriptLink::Offline | ScriptLink::Resyncing => {
+            ScriptLink::Offline => {
                 ConnectionState::Disconnected("The connection dropped.".to_string())
             }
-            ScriptLink::Online | ScriptLink::Maintenance => ConnectionState::Connected,
+            ScriptLink::Online | ScriptLink::Maintenance | ScriptLink::Resyncing => {
+                ConnectionState::Connected
+            }
         };
         let store = self.desk.store.clone();
         store.update(&mut self.desk.cx, |s, cx| {
@@ -733,7 +745,11 @@ impl<'a> Driver<'a> {
             cx.notify();
         });
         self.desk.settle()?;
-        if state != ScriptLink::Online {
+        if caught_up {
+            daemon.served().holds = false;
+            daemon.answer_reads();
+        }
+        if matches!(state, ScriptLink::Offline | ScriptLink::Maintenance) {
             daemon.drops();
         }
         self.desk.settle()
@@ -931,6 +947,10 @@ impl<'a> Driver<'a> {
     fn shows(&mut self, step: &Step) -> Outcome {
         match step {
             Step::HeaderShows(header) => self.header_shows(header),
+            Step::QuoteOffers(offer) => {
+                let act = self.act_on_the_place(&offer.place(), "Quote")?;
+                same(&act.label, &offer.says)
+            }
             Step::BoxShows(stated) => self.box_shows(stated),
             Step::NoBox { words } => {
                 if let Some(text) = self.text(true) {
@@ -1055,6 +1075,7 @@ impl<'a> Driver<'a> {
         let done = labels(self.numbered("run-done-"));
         stated("done", done, it.done.as_deref().map(heard).as_ref())?;
         stated("heading", heading, it.heading.as_ref())?;
+        stated("asks", self.asks(), it.asks.as_ref())?;
         let details = labels(self.numbered("run-asks-more-"));
         stated(
             "details",
@@ -1081,8 +1102,24 @@ impl<'a> Driver<'a> {
         if let Some(off) = &it.off {
             self.box_is_off(off, &bar)?;
         }
-        let bar = by_label(bar);
-        stated("buttons", bar, it.buttons.clone().map(by_label).as_ref())
+        stated("buttons", bar, it.buttons.as_ref())?;
+        let mut why = labels(self.numbered("run-why-"));
+        // The reason that holds the whole box stands in the same place.
+        why.retain(|why| Some(why) != it.off.as_ref());
+        stated("why off", why, it.why_off.as_deref().map(heard).as_ref())
+    }
+
+    /// The sign beside what the box asks, or nothing while it asks nothing.
+    fn asks(&mut self) -> ShownAsks {
+        let signs = [
+            ("run-asks-decision", ShownAsks::Decision),
+            ("run-asks-questions", ShownAsks::Questions),
+            ("run-asks-failure", ShownAsks::Failure),
+        ];
+        let sign = signs
+            .into_iter()
+            .find(|(sign, _)| self.desk.bounds(sign).is_some());
+        sign.map_or(ShownAsks::Nothing, |(_, asks)| asks)
     }
 
     /// Whether every button is off by one reason, which the window says once.
@@ -1100,7 +1137,10 @@ impl<'a> Driver<'a> {
         if off.is_empty() {
             return Ok(());
         }
-        same(&self.desk.times_told(off), &1)
+        // The title can say the same of a connection that is back, over its own row.
+        let mut why = labels(self.numbered("run-why-"));
+        why.retain(|why| why == off);
+        same(&why.len(), &1)
     }
 
     fn notes(&mut self) -> Outcome<Vec<ShownNote>> {
@@ -1431,7 +1471,7 @@ fn is_a_draft(label: &str) -> bool {
     !OFFERS.contains(&label)
 }
 
-/// `crates/a, failed, exit 1 · 3s` in its parts.
+/// `crates/a, failed, 3 s` in its parts.
 fn shown_call(call: &Painted) -> Outcome<ShownCall> {
     const STATUSES: [&str; 4] = ["running", "failed", "finished", "incomplete"];
     let parts: Vec<&str> = call.description.split(", ").collect();

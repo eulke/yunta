@@ -20,12 +20,12 @@ use yunta_protocol::thread::ThreadEntryBody;
 use yunta_render::model_picker::PickerAction;
 use yunta_render::run_window::{
     changes_say, checks_say, decision_says, failure_says, follows_say, message_says, outcome_rows,
-    plan_says, Action, Call, ChatAct, ChatRow, Confirmation, ExchangeView, Focus, Link, ModelAct,
-    Opens, OutgoingMessage, Quoted, Reaction, RunWindow, Said, Ticket, TonedLine, Writing,
-    WritingBox,
+    plan_says, Action, Asks, Call, ChatAct, ChatRow, Confirmation, ExchangeView, Focus, Link,
+    ModelAct, Opens, OutgoingMessage, Quoted, Reaction, RunWindow, Said, Ticket, TonedLine,
+    Writing, WritingBox,
 };
 use yunta_testkit::run_window::{
-    Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, ShownBox,
+    Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, ShownAsks, ShownBox,
     ShownButton, ShownCall, ShownChatBox, ShownChatRow, ShownConfirmation, ShownFocus, ShownGoing,
     ShownHeader, ShownLimit, ShownMessage, ShownNote, ShownOpens, ShownQuestion, ShownSaid, Step,
 };
@@ -216,6 +216,10 @@ impl<'a> Screen<'a> {
                 self.act(Action::Write(text.clone()))
             }
             Step::Quote(place) => self.act(Action::Quote(quoted(place))),
+            Step::QuoteOffers(offer) => same(
+                &self.writing()?.quoting().words(&quoted(&offer.place())),
+                &offer.says,
+            ),
             Step::DropQuote {} => self.act(Action::DropQuote),
             Step::KeepNote {} => {
                 same(&self.writing()?.keeps_note, &true)?;
@@ -784,14 +788,28 @@ impl<'a> Screen<'a> {
             placeholder,
             note,
             buttons,
+            why_off,
             off,
+            asks,
         } = shown;
         let seen = self.writing()?;
-        let listed = || seen.recipients.iter().map(|to| to.label.clone());
-        let mut chosen = seen.recipients.iter().filter(|to| to.chosen);
-        let chosen = chosen.next().map(|to| to.label.clone());
+        let thread = self.model.thread().ok_or("no thread shows")?;
+        let mut listed = thread.addressees.iter();
+        let chosen = listed.find(|listed| listed.to == seen.to);
+        let chosen = chosen.map(|listed| listed.label.clone());
         stated("to", chosen.unwrap_or_default(), to.as_ref())?;
-        stated("recipients", listed().collect(), recipients.as_ref())?;
+        let shown = seen.recipients.iter().map(|to| to.label.clone());
+        stated("recipients", shown.collect(), recipients.as_ref())?;
+        let marked: Vec<_> = seen.recipients.iter().filter(|to| to.chosen).collect();
+        same(&marked.iter().all(|marked| marked.to == seen.to), &true)?;
+        same(&marked.len(), &seen.recipients.len().min(1))?;
+        let asked = match seen.asks {
+            Asks::Nothing => ShownAsks::Nothing,
+            Asks::Decision => ShownAsks::Decision,
+            Asks::Questions => ShownAsks::Questions,
+            Asks::Failure => ShownAsks::Failure,
+        };
+        stated("asks", asked, asks.as_ref())?;
         stated("done", texts(&seen.done), done.as_ref())?;
         stated(
             "heading",
@@ -825,6 +843,7 @@ impl<'a> Screen<'a> {
             model: button.model.map(|pill| pill.label),
         });
         stated("buttons", offered.collect(), buttons.as_ref())?;
+        stated("why_off", seen.why_off, why_off.as_ref())?;
         let why = seen.off.map(|line| line.text);
         stated("off", why.unwrap_or_default(), off.as_ref())
     }
@@ -1018,7 +1037,7 @@ fn shown_said(said: Said) -> ShownSaid {
             calls: (group.calls.into_iter())
                 .map(|call| ShownCall {
                     about: call.about,
-                    status: call.status.to_string(),
+                    status: call.status.words().to_string(),
                     took: call.took,
                 })
                 .collect(),

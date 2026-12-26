@@ -9,6 +9,7 @@ import {
   useState,
 } from "react";
 import { flushSync } from "react-dom";
+import { fetchCodeReader } from "../../lib/codeReader";
 import { useKeyboardInset } from "../../lib/keyboardInset";
 import { settleAfterPress } from "../../lib/settleAfterPress";
 import { Box, writeInTheBox } from "./Box";
@@ -50,6 +51,7 @@ export function RunWindowScreen({
   search: EvidenceSearch;
 }) {
   const { model } = live;
+  useEffect(() => void fetchCodeReader(), []);
   useOnScreen(live);
   useKeyboardInset();
   useDecisionOfTheAddress(live, decision);

@@ -132,6 +132,8 @@ pub enum Step {
         text: String,
     },
     Quote(ScriptPlace),
+    /// What the button that takes the place to the box reads.
+    QuoteOffers(ScriptOffer),
     /// Takes the chip off.
     DropQuote {},
     /// `Keep note`.
@@ -447,6 +449,34 @@ pub struct ScriptPlace {
     pub words: String,
 }
 
+/// A [`ScriptPlace`] with what the button that quotes it reads.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptOffer {
+    part: Part,
+    #[serde(default)]
+    passage: Option<Passage>,
+    #[serde(default)]
+    document: Option<Digest>,
+    #[serde(default)]
+    removed: bool,
+    words: String,
+    pub says: String,
+}
+
+impl ScriptOffer {
+    #[must_use]
+    pub fn place(&self) -> ScriptPlace {
+        ScriptPlace {
+            part: self.part.clone(),
+            passage: self.passage,
+            document: self.document.clone(),
+            removed: self.removed,
+            words: self.words.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScriptLink {
@@ -485,14 +515,15 @@ pub struct ShownHeader {
     pub lines: Option<Vec<String>>,
 }
 
-/// What the box shows. The buttons are all of them, in order.
+/// What the box shows. The buttons are all of them, in the order they stand.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShownBox {
     /// The label of the addressee it writes to.
     pub to: Option<String>,
-    /// Every addressee, when there is more than one to choose from.
+    /// The ones it shows: none when what it asks already says whom the answer is for.
     pub recipients: Option<Vec<String>>,
+    pub asks: Option<ShownAsks>,
     pub done: Option<Vec<String>>,
     pub heading: Option<String>,
     pub details: Option<Vec<String>>,
@@ -508,8 +539,20 @@ pub struct ShownBox {
     pub placeholder: Option<String>,
     pub note: Option<String>,
     pub buttons: Option<Vec<ShownButton>>,
+    /// Why each button that is off is, one line each.
+    pub why_off: Option<Vec<String>>,
     /// Why every button is off.
     pub off: Option<String>,
+}
+
+/// What the box asks of a person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShownAsks {
+    Nothing,
+    Decision,
+    Questions,
+    Failure,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

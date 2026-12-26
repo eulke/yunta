@@ -9,9 +9,11 @@ use ratatui::Frame;
 use surco_tokens::Tone;
 use yunta_domain::event::{DecisionKind, RunStatus};
 use yunta_protocol::methods::{Method, Role};
+use yunta_protocol::views::DecisionSummaryView;
 use yunta_render::next_model::same_model_button;
 use yunta_render::views::{
-    decision_kind_label, run_status_label, run_status_tone, session_model, stop_reason_label,
+    checks_failed, decision_kind_label, run_status_label, run_status_tone, session_model,
+    stop_reason_label,
 };
 
 use crate::geometry::{display_width, hard_wrap_tokens, pad_to_width, truncate_to_width};
@@ -613,7 +615,10 @@ fn render_inspector(
             Tone::Muted,
         );
     }
-    if let Some(failure) = run.failures.iter().rev().find(|failure| {
+    let checks = |d: &DecisionSummaryView| checks_failed(&d.node, d.about_the_checks);
+    if let Some(checks) = row.decision.and_then(checks) {
+        add("", checks, Tone::Danger);
+    } else if let Some(failure) = run.failures.iter().rev().find(|failure| {
         row.decision
             .is_none_or(|d| d.kind == DecisionKind::Failure && d.node == failure.node)
     }) {

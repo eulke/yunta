@@ -1011,7 +1011,7 @@ pub struct RunGrantParams {
 pub struct RunGrantResult {
     pub run: RunView,
     /// The amount read back with its unit and its scope:
-    /// `granted node sort 7m 30s more of wall time`.
+    /// `Granted sort 7m 30s more of wall time`.
     pub granted: String,
 }
 
@@ -1210,7 +1210,7 @@ pub struct DecisionResolveResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rebound: Vec<RunnerChangeView>,
     /// What `grant` raised, in the sentence `run.grant` answers with:
-    /// `granted node sort 7m 30s more of wall time`.
+    /// `Granted sort 7m 30s more of wall time`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub granted: Option<String>,
     /// The model `retry` goes on with, when the person picked one.

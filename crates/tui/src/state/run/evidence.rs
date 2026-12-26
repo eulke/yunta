@@ -21,6 +21,7 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::thread::{RunChanges, RunPlan};
 use yunta_protocol::views::{DecisionView, VerifyReport};
+use yunta_render::run_window::record::event_says;
 use yunta_render::run_window::{KeptNote, Quoted};
 
 use super::laid::{Look, Stop};
@@ -216,7 +217,6 @@ pub(crate) struct Shown {
     /// The clock and what the agents said, where one of them is at work in it.
     pub(crate) live: Option<(Timestamp, u64)>,
     pub(crate) notes: Vec<KeptNote>,
-    pub(crate) quotes_as: Option<&'static str>,
     pub(crate) has_graph: bool,
     pub(crate) prices: Option<bool>,
 }
@@ -383,17 +383,6 @@ impl Recorded {
         let body = event.get("body")?;
         let word = |name: &str| body.get(name).and_then(Value::as_str).map(str::to_string);
         let kind = word("kind")?;
-        let visit = body.get("visit").and_then(Value::as_u64);
-        let more = match kind.as_str() {
-            "decision_resolved" => word("option"),
-            "run_finished" => word("outcome"),
-            "node_routed" => word("from")
-                .zip(word("to"))
-                .map(|(from, to)| format!("{from} → {to}")),
-            _ => visit
-                .filter(|visit| *visit > 1)
-                .map(|visit| format!("visit {visit}")),
-        };
         Some(Self {
             seq: event.get("seq")?.as_u64()?,
             at: event.get("at")?.as_i64()?,
@@ -403,11 +392,8 @@ impl Recorded {
             node: word("node"),
             decision: word("decision"),
             session: word("session"),
-            visit,
-            title: match more {
-                Some(more) => format!("{kind} {more}"),
-                None => kind.clone(),
-            },
+            visit: body.get("visit").and_then(Value::as_u64),
+            title: event_says(body)?,
             kind,
             json: serde_json::to_string_pretty(event).unwrap_or_default(),
         })

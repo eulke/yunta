@@ -10,10 +10,8 @@ use gpui::{
     canvas, div, prelude::*, relative, AnyElement, App, Context, Div, Entity, Focusable,
     FontWeight, Hsla, MouseButton, Role, SharedString, Stateful, Window,
 };
-use yunta_domain::event::DecisionKind;
-use yunta_protocol::thread::{AddresseeKind, ThreadEntryBody};
 use yunta_render::run_window::{
-    Action, Button, KeptNote, LineTone, NoteStanding, Press, TonedLine, Writing, WritingBox,
+    Action, Asks, Button, KeptNote, LineTone, NoteStanding, Press, TonedLine, Writing, WritingBox,
     UNCHECKED_INPUTS,
 };
 
@@ -39,15 +37,6 @@ const ASKED_SHADE: f32 = 0.55;
 
 /// The most rows of the inputs of an operation in sight, in pixels.
 const INPUTS_HEIGHT: f32 = 176.;
-
-/// The sign of what is asked, and how it stands.
-#[derive(Clone, Copy)]
-enum Asked {
-    Nothing,
-    Decides,
-    Questions,
-    Failed,
-}
 
 fn toned(tone: LineTone, text: impl Into<String>) -> TonedLine {
     TonedLine {
@@ -276,41 +265,6 @@ fn id_of(press: &Press) -> SharedString {
     }
 }
 
-/// Whether the reason of a button that is off needs a line: that something has to be written
-/// shows by itself.
-fn says_why(button: &Button, writing: &Writing) -> bool {
-    button.off.is_some()
-        && (matches!(button.press, Press::Option(_))
-            || matches!(writing.to, AddresseeKind::NextAgent { .. })
-            || !writing.text.trim().is_empty()
-            || writing.quote.is_some())
-}
-
-/// Why its buttons are off, each reason once and after the name of its button where another one
-/// stands beside it. What holds the whole window is `told_above`, under its title.
-fn reasons(writing: &Writing, buttons: &[&Button], told_above: bool) -> Vec<TonedLine> {
-    if let Some(off) = &writing.off {
-        return if told_above {
-            Vec::new()
-        } else {
-            vec![off.clone()]
-        };
-    }
-    let mut why: Vec<TonedLine> = Vec::new();
-    for button in buttons.iter().filter(|button| says_why(button, writing)) {
-        let off = button.off.as_deref().unwrap_or_default();
-        let words = if buttons.len() > 1 {
-            format!("{}: {off}", button.label)
-        } else {
-            off.to_string()
-        };
-        if !why.iter().any(|line| line.text == words) {
-            why.push(toned(LineTone::Plain, words));
-        }
-    }
-    why
-}
-
 impl RunWindowView {
     /// What stands at the bottom of the window. `gone` says how much of its way it went when the
     /// person comes from New run.
@@ -491,11 +445,31 @@ impl RunWindowView {
 
     fn asked(&mut self, writing: &Writing, t: &DesktopTheme, cx: &Context<Self>) -> Option<Div> {
         let (heading, painted) = with_code(writing.heading.as_deref()?, t);
-        let (icon, ink, shade) = match self.how_it_asks(writing, cx) {
-            Asked::Nothing => (Icon::Alert, t.ink_muted(), t.surface_subtle()),
-            Asked::Decides => (Icon::Waiting, t.tone_warning_fg(), t.tone_warning_bg()),
-            Asked::Questions => (Icon::Help, t.tone_warning_fg(), t.tone_warning_bg()),
-            Asked::Failed => (Icon::Alert, t.tone_danger_fg(), t.tone_danger_bg()),
+        let (sign, icon, ink, shade) = match writing.asks {
+            Asks::Nothing => (
+                "run-asks-nothing",
+                Icon::Alert,
+                t.ink_muted(),
+                t.surface_subtle(),
+            ),
+            Asks::Decision => (
+                "run-asks-decision",
+                Icon::Waiting,
+                t.tone_warning_fg(),
+                t.tone_warning_bg(),
+            ),
+            Asks::Questions => (
+                "run-asks-questions",
+                Icon::Help,
+                t.tone_warning_fg(),
+                t.tone_warning_bg(),
+            ),
+            Asks::Failure => (
+                "run-asks-failure",
+                Icon::Alert,
+                t.tone_danger_fg(),
+                t.tone_danger_bg(),
+            ),
         };
         let which = writing.which.as_ref().map(|(words, next)| {
             let goes = Does::Act(Action::GoTo(next.clone()));
@@ -535,33 +509,15 @@ impl RunWindowView {
                 .when(writing.done.is_empty(), |band| {
                     band.rounded_t(inner_corner(t))
                 })
-                .child(div().mt(t.scaled(3.)).child(icon.draw(t, 16., ink)))
+                .child(
+                    div()
+                        .debug_selector(move || sign.to_string())
+                        .mt(t.scaled(3.))
+                        .child(icon.draw(t, 16., ink)),
+                )
                 .child(said)
                 .children(which),
         )
-    }
-
-    pub(super) fn asks_questions(&self, writing: &Writing, cx: &Context<Self>) -> bool {
-        matches!(self.how_it_asks(writing, cx), Asked::Questions)
-    }
-
-    fn how_it_asks(&self, writing: &Writing, cx: &Context<Self>) -> Asked {
-        let AddresseeKind::Decision { decision } = &writing.to else {
-            return Asked::Nothing;
-        };
-        let kind = self.entries(cx).iter().find_map(|entry| match &entry.body {
-            ThreadEntryBody::Decision {
-                decision: of,
-                decision_kind,
-                ..
-            } if of == decision => Some(*decision_kind),
-            _ => None,
-        });
-        match kind {
-            Some(DecisionKind::Failure) => Asked::Failed,
-            Some(DecisionKind::Questions) => Asked::Questions,
-            _ => Asked::Decides,
-        }
     }
 
     fn note(&mut self, at: usize, note: &KeptNote, t: &DesktopTheme, cx: &Context<Self>) -> Div {
@@ -624,14 +580,13 @@ impl RunWindowView {
     /// Whom it goes to and what can be done with it.
     fn bar(&mut self, writing: &Writing, t: &DesktopTheme, cx: &mut Context<Self>) -> AnyElement {
         let narrow = self.shares.talk < NARROW_TALK;
-        let (aside, mut others): (Vec<&Button>, Vec<&Button>) =
+        let (aside, others): (Vec<&Button>, Vec<&Button>) =
             (writing.buttons.iter()).partition(|button| button.press == Press::AskInSideChat);
-        let why = reasons(writing, &others, self.shows_its_title());
-        // The daemon names first the option that goes forward, and it stands last, where Send
-        // does.
-        if matches!(writing.to, AddresseeKind::Decision { .. }) {
-            others.reverse();
-        }
+        let off = writing.why_off.iter();
+        let off = off.map(|why| toned(LineTone::Plain, why.clone()));
+        let mut why: Vec<TonedLine> = off.collect();
+        // The title says only how the connection stands, and here it says what becomes of the words.
+        why.extend(writing.off.clone());
         let why = (!why.is_empty()).then(|| {
             div()
                 .px(t.scaled(15.))
@@ -691,11 +646,6 @@ impl RunWindowView {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         if let [alone] = writing.recipients.as_slice() {
-            // What the box says over the text already tells whom an answer or another run is for.
-            let is_an_agent = matches!(
-                writing.to,
-                AddresseeKind::Session { .. } | AddresseeKind::NextAgent { .. }
-            );
             let label = SharedString::from(alone.label.clone());
             let said = div()
                 .id("run-to")
@@ -705,7 +655,7 @@ impl RunWindowView {
                 .text_size(t.scaled(13.))
                 .text_color(t.ink_muted())
                 .child(label);
-            return is_an_agent.then(|| said.into_any_element());
+            return Some(said.into_any_element());
         }
         if writing.recipients.is_empty() {
             return None;
@@ -833,73 +783,4 @@ fn read_only(says: &'static str, t: &DesktopTheme) -> AnyElement {
         .text_color(t.ink_muted())
         .child(says)
         .into_any_element()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn button(label: &str, press: Press, off: Option<&str>) -> Button {
-        Button {
-            press,
-            label: label.to_string(),
-            to: None,
-            main: false,
-            recommended: false,
-            off: off.map(str::to_string),
-            model: None,
-        }
-    }
-
-    fn writing(text: &str) -> Writing {
-        Writing {
-            to: AddresseeKind::NextRun { includes: None },
-            done: Vec::new(),
-            heading: None,
-            details: Vec::new(),
-            unchecked_inputs: BTreeMap::new(),
-            which: None,
-            amount: None,
-            notes: Vec::new(),
-            quote: None,
-            keeps_note: false,
-            text: text.to_string(),
-            placeholder: String::new(),
-            recipients: Vec::new(),
-            note: None,
-            buttons: Vec::new(),
-            off: None,
-            quotes_as: "Quote in request",
-        }
-    }
-
-    fn said(writing: &Writing, buttons: &[Button]) -> Vec<String> {
-        let buttons: Vec<&Button> = buttons.iter().collect();
-        let said = reasons(writing, &buttons, false)
-            .into_iter()
-            .map(|line| line.text);
-        said.collect()
-    }
-
-    #[test]
-    fn a_reason_is_said_once_and_only_when_it_does_not_show_by_itself() {
-        let resume = button("Resume", Press::Resume, Some("Write something first."));
-        let one = [resume.clone()];
-        assert!(said(&writing(""), &one).is_empty());
-        assert_eq!(said(&writing("more"), &one), ["Write something first."]);
-        let over = button("Start over", Press::StartOver, Some("Not now."));
-        assert_eq!(
-            said(&writing("more"), &[resume.clone(), over, resume]),
-            ["Resume: Write something first.", "Start over: Not now."]
-        );
-    }
-
-    #[test]
-    fn a_connection_that_is_down_is_the_only_reason() {
-        let mut writing = writing("more");
-        writing.off = Some(toned(LineTone::Bad, "Offline"));
-        let off = [button("Send", Press::Send, Some("Offline"))];
-        assert_eq!(said(&writing, &off), ["Offline"]);
-        assert!(reasons(&writing, &[&off[0]], true).is_empty());
-    }
 }

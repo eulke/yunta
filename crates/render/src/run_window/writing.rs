@@ -331,10 +331,20 @@ pub enum WritingBox {
     Confirming(Box<Confirmation>),
 }
 
+/// What the box asks of a person, which its sign shows beside the heading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asks {
+    Nothing,
+    Decision,
+    Questions,
+    Failure,
+}
+
 /// The box, from top to bottom.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Writing {
     pub to: AddresseeKind,
+    pub asks: Asks,
     /// What the last act did, and why a start was refused.
     pub done: Vec<TonedLine>,
     /// In bold: the question of a decision, `This run is stopped.`
@@ -351,15 +361,19 @@ pub struct Writing {
     pub keeps_note: bool,
     pub text: String,
     pub placeholder: String,
-    /// Everybody it can write to, the chosen one included. One alone is a label, not a choice.
+    /// The ones to show: all when there are several to choose from. One alone is a label and no
+    /// choice, and only an agent needs it: what the box says over the text already tells whom an
+    /// answer or another run is for.
     pub recipients: Vec<Recipient>,
     /// What to know before writing: `From this run's branch`.
     pub note: Option<String>,
+    /// In the order they stand: `Ask in side chat` first and apart, what goes forward last.
     pub buttons: Vec<Button>,
     /// Why every button is off.
     pub off: Option<TonedLine>,
-    /// `Quote in note`, for the evidence to offer.
-    pub quotes_as: &'static str,
+    /// Why each button that is off is, in the order they stand and after its name where another one
+    /// stands beside it. Empty while `off` says it for all.
+    pub why_off: Vec<String>,
 }
 
 impl Writing {
@@ -368,6 +382,70 @@ impl Writing {
     pub fn main(&self) -> Option<&Button> {
         self.buttons.iter().find(|button| button.main)
     }
+
+    /// What the box does with a place a person points at.
+    #[must_use]
+    pub fn quoting(&self) -> Quoting {
+        Quoting {
+            to: self.to.clone(),
+            held: self.quote.clone(),
+        }
+    }
+}
+
+/// Whom a quote goes to and the place the box holds. It moves less than the box, whose text
+/// changes with each letter, so a screen that draws the button in many places compares this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quoting {
+    to: AddresseeKind,
+    held: Option<String>,
+}
+
+impl Quoting {
+    /// What the button that takes `place` to the box reads: `Quote in note`, and `Quoted in note`
+    /// once the box holds it.
+    #[must_use]
+    pub fn words(&self, place: &Quoted) -> String {
+        let held = self.held.as_ref() == Some(&place.place());
+        let does = if held { "Quoted" } else { "Quote" };
+        let where_to = match &self.to {
+            AddresseeKind::Decision { .. } => "note",
+            AddresseeKind::Session { .. } | AddresseeKind::NextAgent { .. } => "message",
+            AddresseeKind::NextRun { .. } => "request",
+        };
+        format!("{does} in {where_to}")
+    }
+}
+
+/// The reasons of the buttons of a box that writes `to` somebody, each one once. That something has
+/// to be written shows by itself, so an empty box says it of no button that waits for words.
+fn why_off(to: &AddresseeKind, buttons: &[Button], written: bool) -> Vec<String> {
+    let aside = |button: &&Button| button.press == Press::AskInSideChat;
+    let others: Vec<&Button> = buttons.iter().filter(|button| !aside(button)).collect();
+    let waits = matches!(to, AddresseeKind::NextAgent { .. });
+    let mut says: Vec<String> = Vec::new();
+    for button in &others {
+        let shows = written || waits || matches!(button.press, Press::Option(_));
+        let Some(off) = button.off.as_ref().filter(|_| shows) else {
+            continue;
+        };
+        let why = if others.len() > 1 {
+            format!("{}: {off}", button.label)
+        } else {
+            off.clone()
+        };
+        if !says.contains(&why) {
+            says.push(why);
+        }
+    }
+    says
+}
+
+const fn is_an_agent(to: &AddresseeKind) -> bool {
+    matches!(
+        to,
+        AddresseeKind::Session { .. } | AddresseeKind::NextAgent { .. }
+    )
 }
 
 /// A text that asks for an answer rather than for work.
@@ -408,8 +486,11 @@ impl RunWindow {
     fn writing(&self, run: &RunView, to: &Addressee, now: Timestamp) -> Writing {
         let draft = self.draft(&to.to);
         let off = self.link_line();
+        let buttons = self.buttons(run, to);
+        let written = draft.is_some_and(|draft| !draft.is_empty());
         let mut writing = Writing {
             to: to.to.clone(),
+            asks: Asks::Nothing,
             done: self.done.clone(),
             heading: None,
             details: Vec::new(),
@@ -426,18 +507,21 @@ impl RunWindow {
             recipients: self.recipients(to),
             // Of an agent that has not started, it is why nothing can be sent, and the button has it.
             note: (to.note.clone()).filter(|_| !matches!(to.to, AddresseeKind::NextAgent { .. })),
-            buttons: self.buttons(run, to),
-            off: None,
-            quotes_as: match &to.to {
-                AddresseeKind::Decision { .. } => "Quote in note",
-                AddresseeKind::Session { .. } | AddresseeKind::NextAgent { .. } => {
-                    "Quote in message"
-                }
-                AddresseeKind::NextRun { .. } => "Quote in request",
+            why_off: if off.is_none() {
+                why_off(&to.to, &buttons, written)
+            } else {
+                Vec::new()
             },
+            buttons,
+            off: None,
         };
         match &to.to {
             AddresseeKind::Decision { decision } => {
+                writing.asks = match self.kind_of(decision) {
+                    Some(DecisionKind::Failure) => Asks::Failure,
+                    Some(DecisionKind::Questions) => Asks::Questions,
+                    _ => Asks::Decision,
+                };
                 writing.heading = Some(self.question_of(decision));
                 writing.details = self.decision_details(run, decision, now);
                 let view = self.desks.get(decision).and_then(|desk| desk.view.as_ref());
@@ -508,8 +592,12 @@ impl RunWindow {
     }
 
     fn recipients(&self, chosen: &Addressee) -> Vec<Recipient> {
-        let listed = self.addressees().iter();
+        let listed = self.addressees();
+        if listed.len() < 2 && !is_an_agent(&chosen.to) {
+            return Vec::new();
+        }
         listed
+            .iter()
             .map(|to| Recipient {
                 to: to.to.clone(),
                 label: to.label.clone(),
@@ -521,11 +609,7 @@ impl RunWindow {
     /// Who would read a message, by name: `builder`.
     pub(super) fn agent_in_the_box(&self) -> Option<&str> {
         let to = self.addressee()?;
-        let agent = matches!(
-            to.to,
-            AddresseeKind::Session { .. } | AddresseeKind::NextAgent { .. }
-        );
-        agent.then(|| name_in(&to.label))
+        is_an_agent(&to.to).then(|| name_in(&to.label))
     }
 
     pub(super) fn go_to(&mut self, decision: &DecisionId) -> Reaction {

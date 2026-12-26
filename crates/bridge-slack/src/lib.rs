@@ -984,11 +984,14 @@ async fn prepare_slack_public_event(
             card.plain_fallback = format!("{revision}\n{}", card.plain_fallback);
             card.blocks.insert(0, markdown_section_block(revision));
             if dec.kind == yunta_domain::event::DecisionKind::Failure {
-                let detail = yunta_render::views::failure_summary(&run, Some(&dec.node))
-                    .unwrap_or_else(|| {
-                        "Diagnostic unavailable. Inspect this step in Yunta.".into()
-                    });
-                let headline = format!("Step failed · {detail}");
+                let checks = yunta_render::views::checks_failed(&dec.node, dec.about_the_checks);
+                let headline = checks.unwrap_or_else(|| {
+                    let detail = yunta_render::views::failure_summary(&run, Some(&dec.node))
+                        .unwrap_or_else(|| {
+                            "Diagnostic unavailable. Inspect this step in Yunta.".into()
+                        });
+                    format!("Step failed · {detail}")
+                });
                 card.plain_fallback = format!("{headline}\n{}", card.plain_fallback);
                 card.blocks.insert(0, markdown_section_block(headline));
             }

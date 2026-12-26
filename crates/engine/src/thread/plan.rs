@@ -13,7 +13,9 @@ use yunta_domain::event::{CriterionJudgment, CriterionPhase, CriterionVerdict};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{DecisionId, Digest, NodePath, SessionId, TaskId, Timestamp};
 use yunta_domain::outline::PlansWritten;
-use yunta_protocol::thread::{PlanStanding, ThreadEntryBody, ThreadTask, ThreadTaskState};
+use yunta_protocol::thread::{
+    PlanStanding, TaskProof, ThreadEntryBody, ThreadTask, ThreadTaskState,
+};
 
 use super::step::Agent;
 use super::words::{self, Reads};
@@ -298,7 +300,7 @@ impl Written {
                 (Some(_), None) => ThreadTaskState::Waiting,
                 (Some(_), Some(work)) => work.state(run),
             },
-            proof: proof(&proofs, work).to_owned(),
+            proof: proof(&proofs, work),
             commit: work.and_then(|work| work.commit.clone()),
             by: work.and_then(|work| work.by.as_ref().map(Agent::to_string)),
             change: self.change(&task.id, reads),
@@ -383,12 +385,12 @@ pub(super) fn proofs(plan: &TasksDocument, spec: Option<&SpecDocument>) -> Strin
 
 /// What is known of a task's proof. Nobody runs it before an agent ends the work, so a plan at
 /// its gate says that there is one and nothing else.
-fn proof(proofs: &BTreeSet<String>, work: Option<&TaskWork>) -> &'static str {
+fn proof(proofs: &BTreeSet<String>, work: Option<&TaskWork>) -> TaskProof {
     if proofs.is_empty() {
-        return "no proof";
+        return TaskProof::Missing;
     }
     let Some(work) = work else {
-        return "with a proof";
+        return TaskProof::Unjudged;
     };
     let mut judged = work
         .judged
@@ -398,15 +400,15 @@ fn proof(proofs: &BTreeSet<String>, work: Option<&TaskWork>) -> &'static str {
     match work.stage {
         Stage::Done | Stage::Failed if judged.peek().is_some() => {
             if judged.all(|(_, green)| *green) {
-                "proof passes"
+                TaskProof::Passes
             } else {
-                "proof fails"
+                TaskProof::Fails
             }
         }
         Stage::Waiting | Stage::Working if !work.red_on_base.is_disjoint(proofs) => {
-            "proof fails today"
+            TaskProof::FailsToday
         }
-        _ => "with a proof",
+        _ => TaskProof::Unjudged,
     }
 }
 

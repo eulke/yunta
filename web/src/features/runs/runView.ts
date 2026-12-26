@@ -15,37 +15,54 @@ export function reviewLabel(d: DecisionSummaryView, canApprove: boolean) {
   if (d.kind === "failure") return "Review failure";
   return d.kind === "gate" || d.kind === "reopen" ? "Review changes" : "Review decision";
 }
+/**
+ * What a list says of a decision about the checks that failed before its step, which never started.
+ * `null` for any other decision, the failure of a step among them.
+ */
+export function checksFailed(decision: DecisionSummaryView): string | null {
+  return decision.about_the_checks ? `Checks failed before ${decision.node}` : null;
+}
 export function statusOf(run: RunView, d?: DecisionSummaryView, canApprove = false) {
   if (run.status === "waiting")
     return d && canApprove && d.can_resolve !== false ? "Needs you" : "Waiting for an approver";
   return run.outcome ? run.outcome.replaceAll("_", " ") : run.status;
 }
-/** A session of a step, or the seat it takes, and the model it runs on. */
+/** Who works in a step, and the model it runs on. */
 export interface StepAgent {
-  /** Which reviewer it is. `null` when the step has one session. */
+  /** The reviewer or the task it is. `null` where every session of the step runs the same. */
   role: string | null;
   model: InUse;
 }
 /**
- * What runs the step `node`: the last session of each of its seats in this visit, and what a seat
- * that has none yet starts with. A run whose steps say no seats has its sessions alone.
+ * What runs the step in this visit of it, or what it starts with until a session opens.
+ * Reviewers are told apart always, and tasks once their models differ.
  */
 export function agentsOf(run: RunView, { path, visits, seats = [] }: NodeRouteView): StepAgent[] {
   const ran = run.sessions.filter(({ node, visit }) => node === path && visit === visits);
-  const last = ran.at(-1);
-  if (seats.length === 0) return last ? [{ role: null, model: sessionInUse(last) }] : [];
-  const alone = seats.length === 1;
-  const isIn = (seat: SeatView, { runner, accounting }: SessionView) =>
-    alone || (accounting?.review_role ?? runner) === seat.role;
-  return seats.map((seat) => {
-    const session = ran.findLast((each) => isIn(seat, each));
-    return {
-      role: alone ? null : seat.role,
-      model: session
-        ? sessionInUse(session)
-        : { cli: seat.cli ?? null, words: seat.model, tookOver: null },
-    };
-  });
+  if (seats.length > 1) {
+    return seats.map((seat) => {
+      // One that had to start again works in the last of its sessions.
+      const session = ran.findLast((one) => sitsAs(one) === seat.role);
+      return { role: seat.role, model: session ? sessionInUse(session) : startsWith(seat) };
+    });
+  }
+  if (ran.length === 0) return seats.map((seat) => ({ role: null, model: startsWith(seat) }));
+  const used = ran.map(sessionInUse);
+  const [one] = used;
+  if (one && new Set(used.map((model) => JSON.stringify(model))).size === 1) {
+    return [{ role: null, model: one }];
+  }
+  return ran.map((session) => ({
+    role: session.accounting?.task ?? session.runner,
+    model: sessionInUse(session),
+  }));
+}
+/** The seat a session takes: the one it reviews as, which a fallback's runner is not. */
+function sitsAs({ runner, accounting }: SessionView): string {
+  return accounting?.review_role ?? runner;
+}
+function startsWith({ cli, model }: SeatView): InUse {
+  return { cli: cli ?? null, words: model, tookOver: null };
 }
 export function focusStep(run: RunView, d?: DecisionSummaryView) {
   return (
@@ -55,7 +72,8 @@ export function focusStep(run: RunView, d?: DecisionSummaryView) {
     run.route.nodes.findLast((n) => n.visits > 0)?.path
   );
 }
-export function stepState(run: RunView, path: string) {
+/** How a step stands. */
+export function stepState(run: RunView, path: string): string {
   const step = run.route.nodes.find((n) => n.path === path);
   const decision = run.decisions?.find(
     (d) => d.open && (d.node === path || step?.parked_by === d.id),
@@ -67,5 +85,5 @@ export function stepState(run: RunView, path: string) {
   if (!step?.in_walk && !step?.visits) return "Optional";
   if (!step.visits && (run.status === "finished" || run.status === "closed")) return "Not visited";
   if (step.status === "stopped") return "Stopped";
-  return step.status;
+  return step.status.replaceAll("_", " ");
 }

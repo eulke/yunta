@@ -652,7 +652,7 @@ async fn a_step_that_fails_again_and_again_counts_its_tries_until_it_reaches_its
         failed(1, "Retry step, you chose it").to_vec(),
         failed(2, "Retry step, you chose it").to_vec(),
         failed(3, "Retry step, you chose it").to_vec(),
-        vec!["report reached a limit. How should the run go on? | 3 node visits, at its cap of 3. | open".to_owned()],
+        vec!["report reached a limit. How should the run go on? | 3 visits, at its limit of 3. | open".to_owned()],
     ]
     .concat();
     assert_eq!(lines(&at_its_limit), expected);
@@ -661,8 +661,7 @@ async fn a_step_that_fails_again_and_again_counts_its_tries_until_it_reaches_its
     at.settles().await;
     let granted = lines(&at.thread(&run));
     assert!(
-        granted[expected.len() - 1]
-            .ends_with("| Granted node report 1 more node visits, you chose it"),
+        granted[expected.len() - 1].ends_with("| Granted report 1 more visit, you chose it"),
         "{granted:#?}"
     );
     assert!(

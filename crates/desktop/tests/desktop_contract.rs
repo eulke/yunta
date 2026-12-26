@@ -445,6 +445,7 @@ async fn target_transport_streams_live_unix_push_and_epoch_fences_daemon_switche
                                         node: NodePath::parse("plan-gate").unwrap(),
                                         kind: yunta_domain::event::DecisionKind::Gate,
                                         open: true,
+                                        about_the_checks: false,
                                         resolved_option: None,
                                         note_count: 0,
                                         expires_at: None,
@@ -854,6 +855,7 @@ async fn audit_regressions_menu_readonly_guard_live_staleness_and_input_safety(
                 node: NodePath::parse("clarify").unwrap(),
                 kind: DecisionKind::Questions,
                 open: answer.is_none(),
+                about_the_checks: false,
                 resolved_option: answer.map(|answer| OptionId::parse(answer).unwrap()),
                 note_count: 0,
                 expires_at: None,
@@ -5414,18 +5416,6 @@ fn resync_reconciles_deleted_runs_and_file_cache_isolates_worktrees() {
         "late full refresh must never regress a newer local run revision"
     );
 
-    // A late existing-run update for deleted run_a must NOT resurrect it.
-    let late_deleted = make_test_run(run_a.clone(), RunStatus::Stopped, "ship");
-    store.apply_existing_run_update(late_deleted);
-    assert!(
-        !store.sessions.contains_key(run_a.as_str()),
-        "a late update must not recreate a deleted session"
-    );
-    assert!(
-        !store.runs.iter().any(|r| r.id == run_a),
-        "apply_existing_run_update must never re-insert a deleted run"
-    );
-
     // Out-of-order older revision update must be rejected BEFORE mutating worktree metadata.
     let mut stale_rev = r_b;
     stale_rev.revision = 1;
@@ -5434,7 +5424,7 @@ fn resync_reconciles_deleted_runs_and_file_cache_isolates_worktrees() {
         mode: "worktree".to_string(),
         path: alpha_dir.display().to_string(),
     }];
-    store.apply_existing_run_update(stale_rev);
+    store.apply_run_update(stale_rev);
     assert_eq!(
         store
             .sessions
@@ -9930,6 +9920,7 @@ mod new_run_script {
             kind: DecisionKind::Gate,
             node: NodePath::parse("review").unwrap(),
             open: true,
+            about_the_checks: false,
             note_count: 0,
             resolved_option: None,
             expires_at: None,

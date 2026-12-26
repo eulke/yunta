@@ -1,14 +1,15 @@
 import { X } from "lucide-react";
 import { useMemo } from "react";
 import type { FindingView, RunThread } from "../../../protocol/generated";
+import { findingsOf, preparedBy, SENTENCES } from "../evidenceWords";
 import { RecordEvidence } from "../record/RecordEvidence";
 import { useRunScreen } from "../runScreen";
 import { useWindow } from "../useLiveRun";
 import { ChoiceWords } from "./ChoiceWords";
 import { type Chosen, type Evidence, planOf, proofsOf } from "./evidence";
 import { FileEvidence } from "./FileEvidence";
-import { FindingsEvidence, findingsOf } from "./FindingsEvidence";
-import { PlanEvidence, preparedBy } from "./PlanEvidence";
+import { FindingsEvidence } from "./FindingsEvidence";
+import { PlanEvidence } from "./PlanEvidence";
 import { RoundEvidence } from "./RoundEvidence";
 import { TaskEvidence } from "./TaskEvidence";
 
@@ -97,12 +98,12 @@ function Shown({
     return <FindingsEvidence findings={shown} />;
   }
   const plan = planOf(thread, evidence);
-  if (!plan) return <p className="run-quiet">No plan of this run has it.</p>;
+  if (!plan) return <p className="run-quiet">{SENTENCES.no_plan}</p>;
   if (evidence.kind === "plan") {
     return (
       <PlanEvidence
         plan={plan}
-        preparedBy={preparedBy(thread.entries, plan)}
+        preparedBy={preparedBy(thread.entries, plan.document)}
         section={evidence.section}
         chosen={chosen}
       />
@@ -134,8 +135,5 @@ function Shown({
 /** The same list while the thread stays the same. */
 function useFindings(thread: RunThread | null): readonly FindingView[] {
   const entries = thread?.entries;
-  return useMemo(
-    () => findingsOf((entries ?? []).flatMap(({ body }) => (body.kind === "step" ? [body] : []))),
-    [entries],
-  );
+  return useMemo(() => findingsOf(entries ?? []), [entries]);
 }

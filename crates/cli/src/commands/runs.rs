@@ -72,8 +72,8 @@ pub(super) fn terminal_summary(
     value: &Value,
 ) -> Option<String> {
     use yunta_render::views::{
-        node_status_tone, run_outcome_label, run_scope_label, run_status_tone, run_target_label,
-        stop_reason_label,
+        checks_failed, failure_summary, node_status_tone, run_outcome_label, run_scope_label,
+        run_status_tone, run_target_label, stop_reason_label,
     };
     use yunta_tui::geometry::sanitize_terminal_text as clean;
 
@@ -209,7 +209,11 @@ pub(super) fn terminal_summary(
             ),
         );
     }
-    if let Some(summary) = yunta_render::views::failure_summary(&run, None) {
+    let mut open = run.decisions.iter().filter(|held| held.open);
+    let checks = open.find_map(|held| checks_failed(&held.node, held.about_the_checks));
+    if let Some(checks) = checks {
+        line(Tone::Danger, checks);
+    } else if let Some(summary) = failure_summary(&run, None) {
         line(Tone::Danger, format!("Last failure  {summary}"));
     }
     if let Some(outcome) = run.outcome {
@@ -1111,7 +1115,7 @@ pub(super) async fn handle_resume(
         Err(mut err) => {
             if let Some(RunGrantResult { granted, .. }) = granted {
                 err.fix = format!(
-                    "{}. This command {granted}, and that stands: try again without --grant.",
+                    "{}. {granted}, and that stands: try again without --grant.",
                     err.fix.trim_end_matches('.')
                 );
             }
@@ -1463,7 +1467,7 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
         && decision.recommendation.is_none()
         && decision.launch_issues.is_empty()
     {
-        use yunta_render::plan::{format_menu_entry, ChosenBy};
+        use yunta_render::plan::format_menu_entry;
         let visit = snapshot
             .as_ref()
             .and_then(|r| r.route.nodes.iter().find(|n| n.path == decision.node))
@@ -1476,7 +1480,7 @@ async fn describe_decision(ctx: &CommandCtx<'_>, method: Method, value: Value) -
             yunta_tui::geometry::sanitize_terminal_text(&decision.question)
         );
         for (i, entry) in decision.menu.iter().enumerate() {
-            let label = format_menu_entry(i + 1, entry, &decision, ChosenBy::Id);
+            let label = format_menu_entry(i + 1, entry, &decision);
             out.stdout.push_str(&format!(
                 "  {}\n",
                 paint.word(

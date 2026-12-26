@@ -1049,7 +1049,7 @@ fn jira_truncation_closes_open_code_fence_so_adf_preserves_clickable_gatelink() 
             settles_findings: BTreeMap::new(),
             note_routing: Vec::new(),
             recommended: false,
-            label: None,
+            label: "Approve".to_string(),
             grant: None,
         }],
         recommendation: None,

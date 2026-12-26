@@ -7329,14 +7329,12 @@ name = "yunta-render"
 version = "0.2.0"
 dependencies = [
  "dot-writer",
- "proc-macro2",
  "serde",
  "serde_json",
  "surco-cli",
  "surco-core",
  "surco-markdown",
  "surco-tokens",
- "syn 2.0.119",
  "yunta-domain",
  "yunta-protocol",
  "yunta-testkit",

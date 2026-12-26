@@ -1,9 +1,9 @@
 import { memo } from "react";
 import type { FindingView } from "../../../protocol/generated";
+import { besideSays, findingAdds, placeIn, SENTENCES } from "../evidenceWords";
 import { PlainText } from "../PlainText";
 import { useRunScreen } from "../runScreen";
 import { Severity } from "../thread/FindingRow";
-import { chosenAt } from "./evidence";
 import { NotesOn, PlaceActs } from "./PlaceActs";
 
 /** What the reviewers found, whole. */
@@ -12,27 +12,18 @@ export const FindingsEvidence = memo(function FindingsEvidence({
 }: {
   findings: readonly FindingView[];
 }) {
-  if (findings.length === 0) return <p className="run-quiet">No reviewer found anything.</p>;
+  if (findings.length === 0) return <p className="run-quiet">{SENTENCES.no_findings}</p>;
   return findings.map((finding) => <Finding key={finding.id} finding={finding} />);
 });
 
 function Finding({ finding }: { finding: FindingView }) {
-  const {
-    id,
-    severity,
-    summary,
-    detail,
-    location,
-    answer,
-    settled,
-    proposed_criterion: check,
-  } = finding;
+  const { id, severity, summary, detail } = finding;
   const part = { kind: "finding", id } as const;
   return (
     <section>
       <p>
         <Severity of={severity} /> <code>{id}</code>
-        {settled ? " · settled" : ""}
+        {besideSays(finding).slice(id.length)}
       </p>
       <p>
         <b>
@@ -44,17 +35,12 @@ function Finding({ finding }: { finding: FindingView }) {
           <PlainText text={detail} />
         </p>
       ) : null}
-      {location ? <Place at={location} /> : null}
-      {check ? (
-        <p className="run-quiet">
-          It proposes to check: <PlainText text={check} />
+      <Place of={finding} />
+      {findingAdds(finding).map((says) => (
+        <p key={says} className="run-quiet">
+          <PlainText text={says} />
         </p>
-      ) : null}
-      {answer ? (
-        <p className="run-quiet">
-          Answered: <PlainText text={answer} />
-        </p>
-      ) : null}
+      ))}
       <NotesOn part={part} />
       <PlaceActs place={{ part, passage: null, document: null, removed: false, words: summary }} />
     </section>
@@ -62,34 +48,25 @@ function Finding({ finding }: { finding: FindingView }) {
 }
 
 /** Where a finding is. A file the run changed opens at its line. */
-function Place({ at }: { at: string }) {
+function Place({ of }: { of: FindingView }) {
   const { live, open } = useRunScreen();
-  const [, path = at, lines] = /^(.*?)(?::(\d+(?:-\d+)?))?$/.exec(at) ?? [];
-  const isChanged = live.model.thread?.entries.some(
-    ({ body }) => body.kind === "changes" && body.files.some((file) => file.path === path),
-  );
+  const { location } = of;
+  if (!location) return null;
+  const place = placeIn(live.model.thread?.entries ?? [], of);
+  const chosen = place?.lines ? { block: "", passage: place.lines } : null;
   return (
     <p>
-      {isChanged ? (
+      {place ? (
         <button
           type="button"
           className="run-link"
-          onClick={() => open({ kind: "file", path }, lines ? chosenAt({ lines }) : null)}
+          onClick={() => open({ kind: "file", path: place.path }, chosen)}
         >
-          <code>{at}</code>
+          <code>{location}</code>
         </button>
       ) : (
-        <code>{at}</code>
+        <code>{location}</code>
       )}
     </p>
   );
-}
-
-/** Every finding of the thread, as its last review left it: the open ones first. */
-export function findingsOf(
-  steps: readonly { readonly findings: readonly FindingView[] }[],
-): readonly FindingView[] {
-  const last = new Map(steps.flatMap(({ findings }) => findings).map((one) => [one.id, one]));
-  const all = [...last.values()];
-  return [...all.filter(({ settled }) => !settled), ...all.filter(({ settled }) => settled)];
 }

@@ -29,7 +29,7 @@ use yunta_domain::event::{
     StopReason,
 };
 use yunta_domain::fold::{fold, RunState};
-use yunta_domain::grant::{at_cap, granted};
+use yunta_domain::grant::{at_cap, granted, raised};
 use yunta_domain::id::{DecisionId, Digest, NodePath, RunId, SessionId, TaskId, Timestamp};
 use yunta_domain::outline::{
     self, beside, gate_question, step_name, stops, PlansWritten, Progress, PullRequestNews, Reader,
@@ -63,7 +63,7 @@ use plan::{Building, Stage, TaskWork, Written};
 pub(crate) use service::KeptThreads;
 pub use service::RunReader;
 use step::{Agent, End, Share, Work};
-use words::{capitalized, Reads};
+use words::Reads;
 
 /// Where a row goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1670,11 +1670,12 @@ impl<'a> Teller<'a> {
                 return;
             }
             EventBody::GrantRecorded { cap, amount, node } => {
-                let raised = granted(*cap, *amount, node.as_ref());
-                if self.came_of_an_answer(&capitalized(&raised)) {
+                let node = node.as_ref();
+                if self.came_of_an_answer(&granted(*cap, *amount, node)) {
                     return;
                 }
-                (true, raised, FactTone::Good)
+                let granted = format!("granted {}", raised(*cap, *amount, node));
+                (true, granted, FactTone::Good)
             }
             EventBody::RunnerRebound {
                 runner,

@@ -1485,9 +1485,9 @@ async fn handle_decision_resolve_call<T: McpTransport>(
         consequences.push(format!("Goes on with the model {model}"));
     }
     let failure = if dec.kind == yunta_domain::event::DecisionKind::Failure {
-        if let Some(summary) = yunta_render::views::failure_summary(&run, Some(&dec.node)) {
-            consequences.push(summary);
-        }
+        let checks = yunta_render::views::checks_failed(&dec.node, dec.about_the_checks);
+        let step = || yunta_render::views::failure_summary(&run, Some(&dec.node));
+        consequences.extend(checks.or_else(step));
         run.failures.iter().rev().find(|f| f.node == dec.node)
     } else {
         None
@@ -2252,15 +2252,15 @@ mod tests {
         let granted = yunta_protocol::methods::DecisionResolveResult {
             run: run.clone(),
             rebound: Vec::new(),
-            granted: Some("granted node sort 7m 30s more of wall time".into()),
+            granted: Some("Granted sort 7m 30s more of wall time".into()),
             picked: None,
         };
         for (result, applied) in [
             (
                 rebound,
-                "applied runners.builder  Latest Opus on Claude Code -> GPT 6.3 Astra on Codex",
+                "Applied runners.builder  Latest Opus on Claude Code -> GPT 6.3 Astra on Codex",
             ),
-            (granted, "granted node sort 7m 30s more of wall time"),
+            (granted, "Granted sort 7m 30s more of wall time"),
         ] {
             let val = serde_json::to_value(&result).unwrap();
             let md = render_result_markdown(Method::DecisionResolve, &val);
@@ -2291,7 +2291,7 @@ mod tests {
                         "id": params["decision_id"], "run": params["run_id"], "kind": "failure",
                         "node": "fix", "open": true, "question": "What now?",
                         "menu": [{
-                            "option": "retry", "offered": true, "next_nodes": [],
+                            "option": "retry", "label": "Retry step", "offered": true, "next_nodes": [],
                             "settles_findings": {}, "note_routing": [], "recommended": false,
                         }],
                     }),

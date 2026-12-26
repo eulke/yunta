@@ -190,7 +190,7 @@ export type BackupParams = {
 };
 
 export type BaseCriterionView = {
-  base_status: string;
+  base_status: BaseStatus;
   command: string;
   criterion_id: string;
   is_guard: boolean;
@@ -198,6 +198,8 @@ export type BaseCriterionView = {
   proves: string;
   task_id: string;
 };
+
+export type BaseStatus = "pending" | "red" | "green" | "skipped" | "no_result";
 
 export type BlobPresignGetParams = {
   digest: Digest;
@@ -567,7 +569,7 @@ export type DecisionMarkOpenedParams = {
 
 export type DecisionMenuEntry = {
   grant?: GrantProposalView | null | undefined;
-  label?: string | null | undefined;
+  label: string;
   max_rounds?: number | null | undefined;
   next_nodes?: Array<NodePath> | undefined;
   next_round?: number | null | undefined;
@@ -639,6 +641,7 @@ export type DecisionState = {
 };
 
 export type DecisionSummaryView = {
+  about_the_checks?: boolean | undefined;
   can_resolve?: boolean | null | undefined;
   expires_at?: Timestamp | null | undefined;
   id: DecisionId;
@@ -2388,7 +2391,7 @@ export type Part = {
   kind: "qualified_shown";
 };
 
-export type PartDiffState = "new" | "stands" | "changed" | "gone" | "settled";
+export type PartDiffState = "new" | "stands" | "changed" | "gone";
 
 export type PartNote = {
   part: Part;
@@ -3682,13 +3685,14 @@ export type TaskItem = {
   uses?: Array<string> | undefined;
 };
 
+export type TaskProof = "no proof" | "proof passes" | "with a proof" | "proof fails today" | "proof fails";
+
 export type TaskRepair = {
   previous_base: string;
   task_commit: string;
 };
 
 export type TaskView = {
-  carried_notes?: Array<NoteView> | undefined;
   commit?: string | null | undefined;
   id: string;
   status: string;
@@ -3829,7 +3833,7 @@ export type ThreadTask = {
   commit?: string | null | undefined;
   id: TaskId;
   paths: Array<string>;
-  proof: string;
+  proof: TaskProof;
   sessions: Array<SessionId>;
   state: ThreadTaskState;
   title: string;

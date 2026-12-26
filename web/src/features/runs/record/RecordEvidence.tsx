@@ -1,5 +1,6 @@
-import type { RunView } from "../../../protocol/generated";
+import type { RunThread, RunView } from "../../../protocol/generated";
 import { RECORD_SECTIONS, type RecordSection } from "../evidence/evidence";
+import { SENTENCES } from "../recordWords";
 import { useRunScreen } from "../runScreen";
 import { useWindow } from "../useLiveRun";
 import { Details } from "./Details";
@@ -19,13 +20,10 @@ const LABELS: Record<RecordSection, string> = {
 /** What the run wrote down: the thread is one reading of it, and this is all of it. */
 export function RecordEvidence({ section }: { section: RecordSection }) {
   const { live, open } = useRunScreen();
-  const { run } = useWindow(live);
+  const { run, thread } = useWindow(live);
   return (
     <>
-      <p>
-        The run’s own record, in order. The thread is drawn from it. Side chat questions never enter
-        it.
-      </p>
+      <p>{SENTENCES.record}</p>
       <nav className="run-tabs" aria-label="Sections of the record">
         {RECORD_SECTIONS.map((one) => (
           <button
@@ -38,12 +36,20 @@ export function RecordEvidence({ section }: { section: RecordSection }) {
           </button>
         ))}
       </nav>
-      {run ? <Section section={section} run={run} /> : null}
+      {run ? <Section section={section} run={run} thread={thread} /> : null}
     </>
   );
 }
 
-function Section({ section, run }: { section: RecordSection; run: RunView }) {
+function Section({
+  section,
+  run,
+  thread,
+}: {
+  section: RecordSection;
+  run: RunView;
+  thread: RunThread | null;
+}) {
   switch (section) {
     case "events":
       return <Events run={run} />;
@@ -52,7 +58,7 @@ function Section({ section, run }: { section: RecordSection; run: RunView }) {
     case "usage":
       return <Usage run={run} />;
     case "steps":
-      return <Steps run={run} />;
+      return <Steps run={run} thread={thread} />;
     case "details":
       return <Details run={run} />;
   }

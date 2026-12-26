@@ -146,63 +146,73 @@ export interface DomainWasmEngine {
   ): WasmNamingPreviewResult;
 }
 
+/** The generated bindings of `crates/domain-wasm`. */
+export type DomainWasmModule = typeof import("../wasm/yunta_domain_wasm.js");
+
 let engineOverride: DomainWasmEngine | null = null;
-let enginePromise: Promise<DomainWasmEngine> | null = null;
+let engine: DomainWasmEngine | null = null;
+let modulePromise: Promise<DomainWasmModule> | null = null;
 
 /** Test-only hook to inject a deterministic engine (or real Node WASM module) in Vitest. */
-export function setDomainWasmEngineForTest(engine: DomainWasmEngine | null): void {
-  engineOverride = engine;
-  if (!engine) {
-    enginePromise = null;
+export function setDomainWasmEngineForTest(override: DomainWasmEngine | null): void {
+  engineOverride = override;
+  if (!override) {
+    engine = null;
+    modulePromise = null;
   }
+}
+
+/** The module, fetched and instantiated the first time something of the page needs it. */
+export function loadDomainWasmModule(): Promise<DomainWasmModule> {
+  modulePromise ??= (async () => {
+    const [wasmMod, wasmUrlMod] = await Promise.all([
+      import("../wasm/yunta_domain_wasm.js"),
+      import("../wasm/yunta_domain_wasm_bg.wasm?url"),
+    ]);
+    await wasmMod.default({ module_or_path: wasmUrlMod.default });
+    return wasmMod;
+  })().catch((err: unknown) => {
+    // Clear cached rejection so transient network or fetch errors can recover on retry.
+    modulePromise = null;
+    throw err;
+  });
+  return modulePromise;
 }
 
 export async function loadDomainWasm(): Promise<DomainWasmEngine> {
   if (engineOverride) {
     return engineOverride;
   }
-  if (!enginePromise) {
-    enginePromise = (async () => {
-      const [wasmMod, wasmUrlMod] = await Promise.all([
-        import("../wasm/yunta_domain_wasm.js"),
-        import("../wasm/yunta_domain_wasm_bg.wasm?url"),
-      ]);
-      await wasmMod.default({ module_or_path: wasmUrlMod.default });
-      return {
-        parseAndCheckWorkflow(yaml: string, config?: Config | null): WasmWorkflowCheckResult {
-          const raw =
-            typeof wasmMod.parse_and_check_workflow_with_config === "function"
-              ? wasmMod.parse_and_check_workflow_with_config(
-                  yaml,
-                  config ? JSON.stringify(config) : "",
-                )
-              : wasmMod.parse_and_check_workflow(yaml);
-          return JSON.parse(raw) as WasmWorkflowCheckResult;
-        },
-        applyWorkflowEdit(
-          yaml: string,
-          edit: WorkflowEditOp | readonly WorkflowEditOp[],
-        ): WasmWorkflowEditResult {
-          return JSON.parse(
-            wasmMod.apply_workflow_edit(yaml, JSON.stringify(edit)),
-          ) as WasmWorkflowEditResult;
-        },
-        previewWorkspaceNaming(
-          config: WorkspaceNamingConfig,
-          fixture: WasmNamingFixture,
-        ): WasmNamingPreviewResult {
-          return JSON.parse(
-            wasmMod.preview_workspace_naming(JSON.stringify(config), JSON.stringify(fixture)),
-          ) as WasmNamingPreviewResult;
-        },
-      };
-    })().catch((err: unknown) => {
-      // Clear cached rejection so transient network or fetch errors can recover on retry.
-      enginePromise = null;
-      throw err;
-    });
-  }
-  return enginePromise;
+  engine ??= engineOf(await loadDomainWasmModule());
+  return engine;
+}
+
+function engineOf(wasmMod: DomainWasmModule): DomainWasmEngine {
+  return {
+    parseAndCheckWorkflow(yaml: string, config?: Config | null): WasmWorkflowCheckResult {
+      const raw =
+        typeof wasmMod.parse_and_check_workflow_with_config === "function"
+          ? wasmMod.parse_and_check_workflow_with_config(yaml, config ? JSON.stringify(config) : "")
+          : wasmMod.parse_and_check_workflow(yaml);
+      return JSON.parse(raw) as WasmWorkflowCheckResult;
+    },
+    applyWorkflowEdit(
+      yaml: string,
+      edit: WorkflowEditOp | readonly WorkflowEditOp[],
+    ): WasmWorkflowEditResult {
+      return JSON.parse(
+        wasmMod.apply_workflow_edit(yaml, JSON.stringify(edit)),
+      ) as WasmWorkflowEditResult;
+    },
+    previewWorkspaceNaming(
+      config: WorkspaceNamingConfig,
+      fixture: WasmNamingFixture,
+    ): WasmNamingPreviewResult {
+      return JSON.parse(
+        wasmMod.preview_workspace_naming(JSON.stringify(config), JSON.stringify(fixture)),
+      ) as WasmNamingPreviewResult;
+    },
+  };
 }
 
 export function defaultDetailForNodeKind(kind: string): string {

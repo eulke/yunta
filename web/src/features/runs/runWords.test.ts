@@ -1,0 +1,253 @@
+// What the evidence and the record say, beside what the terminal and the desktop say of the same
+// runs. `yunta-render` writes `run_words.json` from its own functions, so a sentence that changes
+// on one side alone fails here or there.
+//
+// Reached by: `crates/testkit/data/`, `crates/render/src/run_window/`, `crates/domain/src/code_folds.rs`.
+
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import { codeReaderFromDisk } from "../../lib/codeReaderFromDisk";
+import type {
+  BaseCriterionView,
+  ChangedLine,
+  DecisionView,
+  RunPlan,
+  RunTarget,
+  RunThread,
+  RunView,
+  TaskItem,
+  ThreadEntry,
+  ThreadTask,
+} from "../../protocol/generated";
+import { caseTitle } from "../inbox/inbox";
+import { type InUse, sessionInUse } from "../models/ModelInUse";
+import * as evidence from "./evidenceWords";
+import * as record from "./recordWords";
+import { agentsOf } from "./runView";
+
+interface State {
+  readonly state: string;
+  readonly run: RunView;
+  readonly thread: RunThread;
+  readonly decision: DecisionView | null;
+  readonly plan: RunPlan | null;
+}
+type Json = Readonly<Record<string, unknown>>;
+interface Words {
+  readonly runs: readonly (Json & { readonly state: string })[];
+  readonly tasks: readonly { readonly task: ThreadTask; readonly says: string }[];
+  readonly judged: readonly { readonly criterion: BaseCriterionView; readonly says: string }[];
+  readonly locations: {
+    readonly task: TaskItem;
+    readonly at: readonly { readonly location: string; readonly is_of_it: boolean }[];
+  };
+  readonly rounds: readonly {
+    readonly decision: DecisionView;
+    readonly entries: readonly ThreadEntry[];
+    readonly round: Json;
+  }[];
+  readonly costs: readonly {
+    readonly shows: boolean | null;
+    readonly tokens: number;
+    readonly says: string;
+  }[];
+  readonly steps: readonly { readonly run: RunView; readonly steps: readonly Json[] }[];
+  readonly receipts: readonly {
+    readonly standing: record.ReceiptStanding;
+    readonly says: string;
+    readonly explains: readonly Json[];
+  }[];
+  readonly targets: readonly {
+    readonly target: RunTarget;
+    readonly reads: string;
+    readonly writes: string;
+  }[];
+  readonly failures: readonly { readonly run: RunView; readonly says: string }[];
+  readonly sentences: Readonly<Record<string, string>>;
+  readonly code: readonly CodeCase[];
+}
+type CodeCase = { readonly name: string; readonly in_sight: readonly number[] } & {
+  readonly folds: readonly Json[];
+} & (
+    | { readonly kind: "proof"; readonly path: string; readonly text: string }
+    | { readonly kind: "planned"; readonly text: string; readonly lines: readonly Json[] }
+    | { readonly kind: "change"; readonly lines: readonly ChangedLine[] }
+  );
+
+function recorded<T>(name: string): T {
+  const data = join(dirname(fileURLToPath(import.meta.url)), "../../../../crates/testkit/data");
+  return JSON.parse(readFileSync(join(data, name), "utf8"));
+}
+
+const states = recorded<readonly State[]>("run_thread.json");
+const words = recorded<Words>("run_words.json");
+
+const modelSays = ({ words: model, tookOver }: InUse) =>
+  tookOver ? `${model}, because ${tookOver.from} ${tookOver.because}` : model;
+
+const bodies = (entries: readonly ThreadEntry[]) => entries.map(({ body }) => body);
+
+function plansSay(entries: readonly ThreadEntry[]) {
+  return bodies(entries).flatMap((body) =>
+    body.kind === "plan"
+      ? [
+          {
+            document: body.document,
+            prepared_by: evidence.preparedBy(entries, body.document),
+            tasks: body.tasks.map((task) => ({ task: task.id, says: evidence.proofSays(task) })),
+          },
+        ]
+      : [],
+  );
+}
+
+function planSays(plan: RunPlan, entries: readonly ThreadEntry[]) {
+  const open = evidence.findingsOf(entries).filter(({ settled }) => !settled);
+  return {
+    rest: evidence.restSays(plan),
+    proofs: evidence.proofsSay(plan),
+    tasks: plan.plan.tasks.map((task) => ({
+      task: task.id,
+      criteria: evidence.provesOf(task, plan),
+      proof_files: evidence.proofFilesOf(task, plan),
+      waits_for: evidence.waitsFor(task, plan),
+      findings: open.filter((one) => evidence.isAbout(one.location, task)).map(({ id }) => id),
+    })),
+  };
+}
+
+function findingsSay(entries: readonly ThreadEntry[]) {
+  return evidence.findingsOf(entries).map((finding) => {
+    const place = evidence.placeIn(entries, finding);
+    return {
+      id: finding.id,
+      severity: finding.severity,
+      beside: evidence.besideSays(finding),
+      place: place && { path: place.path, line: place.lines?.start ?? null },
+    };
+  });
+}
+
+function usageSays(run: RunView) {
+  const sessions = record.sessionCounts(run);
+  return {
+    facts: record.usageFacts(run, true),
+    uncertain: sessions.some(({ marks }) => marks.includes("uncertain")),
+    sessions: sessions.map(({ session, about, marks, counts, prompt }) => ({
+      session: session.id,
+      about,
+      marks,
+      model: modelSays(sessionInUse(session)),
+      counts: record.COUNT_NAMES.map((name, at) => ({ name, value: counts[at] })),
+      prompt,
+    })),
+  };
+}
+
+function stepsSay(run: RunView, entries: readonly ThreadEntry[]) {
+  return record.stepsInOrder(run).map((step) => ({
+    step: step.path,
+    says: record.stepSays(run, step),
+    agents: agentsOf(run, step).map(({ role, model }) => ({ role, model: modelSays(model) })),
+    decisions: run.decisions
+      .filter(({ node }) => node === step.path)
+      .map((one) => ({ decision: one.id, says: record.decisionCame(one, entries) })),
+  }));
+}
+
+function failuresSay(run: RunView) {
+  return run.decisions
+    .filter(({ open, kind }) => open && kind === "failure")
+    .map((decision) => ({ decision: decision.id, says: caseTitle({ run, decision, key: "" }) }));
+}
+
+describe("the words of a recorded run", () => {
+  it("covers every state", () => {
+    expect(words.runs.map(({ state }) => state)).toEqual(states.map(({ state }) => state));
+  });
+
+  it.each(states)("are the same on $state", ({ state, run, thread, decision, plan }) => {
+    const { entries } = thread;
+    expect({
+      state,
+      plans: plansSay(entries),
+      plan: plan && planSays(plan, entries),
+      findings: findingsSay(entries),
+      round: decision && evidence.roundBefore(decision, entries),
+      recovery:
+        bodies(entries)
+          .map((body) => (body.kind === "decision" ? evidence.recoverySays(body) : []))
+          .find(({ length }) => length > 0) ?? [],
+      failures: failuresSay(run),
+      usage: usageSays(run),
+      steps: stepsSay(run, entries),
+      failed_attempts: (run.failures ?? []).map(record.failedAttempt),
+      details: {
+        writes: record.detailsFacts(run, false),
+        reads: record.detailsFacts(run, true),
+      },
+    }).toEqual(words.runs.find((one) => one.state === state));
+  });
+});
+
+describe("the words no recorded run reaches", () => {
+  it.each(words.tasks)("say how a proof stands: $says", ({ task, says }) => {
+    expect(evidence.proofSays(task)).toBe(says);
+  });
+
+  it.each(words.judged)("say what a check gave: $says", ({ criterion, says }) => {
+    expect(evidence.baseSays(criterion)).toBe(says);
+  });
+
+  it.each(words.locations.at)("tell whether $location is of the task", ({ location, is_of_it }) => {
+    expect(evidence.isAbout(location, words.locations.task)).toBe(is_of_it);
+  });
+
+  it("tell what became of the round before", () => {
+    for (const { decision, entries, round } of words.rounds)
+      expect(evidence.roundBefore(decision, entries)).toEqual(round);
+  });
+
+  it.each(words.costs)("price $tokens tokens: $says", ({ shows, tokens, says }) => {
+    expect(record.costSays(shows, tokens)).toBe(says);
+  });
+
+  it("tell how each step stands and who did it", () => {
+    for (const { run, steps } of words.steps) expect(stepsSay(run, [])).toEqual(steps);
+  });
+
+  it.each(words.receipts)("tell a receipt: $says", ({ standing, says, explains }) => {
+    expect(record.receiptSays(standing)).toBe(says);
+    expect(record.receiptExplains(standing)).toEqual(explains);
+  });
+
+  it.each(words.targets)("tell what a run writes: $writes", ({ target, reads, writes }) => {
+    expect(record.readsSay(target)).toBe(reads);
+    expect(record.writesSay(target)).toBe(writes);
+  });
+
+  it.each(words.failures)("tell in a list what failed: $says", ({ run, says }) => {
+    expect(failuresSay(run).map((one) => one.says)).toEqual([says]);
+  });
+
+  it("are the same sentences", () => {
+    expect({ ...evidence.SENTENCES, ...record.SENTENCES }).toEqual(words.sentences);
+  });
+});
+
+describe("the code a person reads", () => {
+  const reader = codeReaderFromDisk();
+
+  it.each(words.code)("folds as every screen folds it: $name", (one) => {
+    if (one.kind === "proof") {
+      expect(reader.foldsOfProof(one.path, one.text, one.in_sight)).toEqual(one.folds);
+      return;
+    }
+    const lines = one.kind === "planned" ? reader.plannedLines(one.text) : one.lines;
+    if (one.kind === "planned") expect(lines).toEqual(one.lines);
+    const changed = lines.flatMap(({ kind }, at) => (kind === "context" ? [] : [at + 1]));
+    expect(reader.foldsOfChange(lines.length, changed, one.in_sight)).toEqual(one.folds);
+  });
+});

@@ -25,7 +25,7 @@ use crate::methods::PreflightMode;
 
 pub use yunta_domain::event::{RunTarget as RunTargetView, Surface as RunViewSurface};
 pub use yunta_domain::outline::{
-    EarlyAnswer, EarlyDecision, RouteStop, RouteStopKind, RouteStopMark, RunOutline,
+    BaseStatus, EarlyAnswer, EarlyDecision, RouteStop, RouteStopKind, RouteStopMark, RunOutline,
 };
 
 /// Paged list response carrying an opaque continuation cursor.
@@ -235,8 +235,6 @@ pub struct TaskView {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
-    #[serde(default)]
-    pub carried_notes: Vec<NoteView>,
 }
 
 /// Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).
@@ -249,6 +247,10 @@ pub struct DecisionSummaryView {
     pub kind: DecisionKind,
     pub node: NodePath,
     pub open: bool,
+    /// Whether the checks of a delivery failed and not the step at `node`, as
+    /// [`DecisionView::about_the_checks`] says it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub about_the_checks: bool,
     pub note_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_option: Option<OptionId>,
@@ -460,7 +462,7 @@ pub struct BaseCriterionView {
     pub proves: String,
     pub command: String,
     pub is_guard: bool,
-    pub base_status: String,
+    pub base_status: BaseStatus,
     #[serde(default)]
     pub proof_files: Vec<String>,
 }
@@ -492,8 +494,7 @@ pub struct DecisionMenuEntry {
     pub recommended: bool,
     /// What the option is called, in sentence case: as its workflow names it, or as the engine
     /// does, with the amount and scope a grant proposes. The thread says the same once it is taken.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
+    pub label: String,
     /// What a `grant` option proposes. Absent on every other option.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<GrantProposalView>,
@@ -563,7 +564,6 @@ pub enum PartDiffState {
     Stands,
     Changed,
     Gone,
-    Settled,
 }
 
 /// Comparison between the current gate round and the round before it.

@@ -20,10 +20,11 @@ use yunta_domain::workflow::{NodeKind, Workflow};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::thread::RunPlan;
 use yunta_protocol::views::{
-    BaseCriterionView, DecisionMenuEntry, DecisionSummaryView, DecisionView, DeliveryView,
-    DocumentDelivererView, FindingView, GrantProposalView, NodeRouteView, NoteAnswerView, NoteView,
-    PartDiffState, PullRequestView, RecommendationView, RoundComparisonView, RouteView, RunView,
-    SessionView, StatsView, TaskView, TreeView, UsageView, VerifyReport,
+    BaseCriterionView, BaseStatus, DecisionMenuEntry, DecisionSummaryView, DecisionView,
+    DeliveryView, DocumentDelivererView, FindingView, GrantProposalView, NodeRouteView,
+    NoteAnswerView, NoteView, PartDiffState, PullRequestView, RecommendationView,
+    RoundComparisonView, RouteView, RunView, SessionView, StatsView, TaskView, TreeView, UsageView,
+    VerifyReport,
 };
 use yunta_store::traits::BlobStore;
 
@@ -360,6 +361,8 @@ pub fn project_run_view(
                         kind: *decision_kind,
                         node: node.clone(),
                         open: true,
+                        about_the_checks: *decision_kind == DecisionKind::Failure
+                            && red_checks(events, node, ev.seq.get()).is_some(),
                         note_count: 0,
                         resolved_option: None,
                         expires_at: *expires_at,
@@ -409,7 +412,6 @@ pub fn project_run_view(
                                     title: id.into(),
                                     status: "pending".into(),
                                     commit: None,
-                                    carried_notes: Vec::new(),
                                 },
                             );
                         }
@@ -424,7 +426,6 @@ pub fn project_run_view(
                         title: task.to_string(),
                         status: "running".to_string(),
                         commit: None,
-                        carried_notes: Vec::new(),
                     },
                 );
             }
@@ -442,7 +443,6 @@ pub fn project_run_view(
                         title: task.to_string(),
                         status: "closed".to_string(),
                         commit: None,
-                        carried_notes: Vec::new(),
                     });
                 entry.status = if *passed {
                     "passed".to_string()
@@ -743,7 +743,7 @@ impl ShownSlotDocs {
                 proves: test.proves,
                 command: test.command,
                 is_guard: test.is_guard,
-                base_status: "pending".into(),
+                base_status: BaseStatus::Pending,
                 proof_files: proof.files.iter().map(|f| f.path.clone()).collect(),
             }),
         );
@@ -809,7 +809,7 @@ fn criteria_of(task: &TaskItem) -> impl Iterator<Item = BaseCriterionView> + '_ 
             proves: proves.clone(),
             command,
             is_guard: guard,
-            base_status: "pending".into(),
+            base_status: BaseStatus::Pending,
             proof_files: files,
         }
     })
@@ -828,13 +828,24 @@ pub(crate) fn promised(
     checks
 }
 
-fn base_status(verdict: &CriterionVerdict) -> &'static str {
-    match verdict {
-        CriterionVerdict::Green => "green",
-        CriterionVerdict::Red { .. } => "red",
-        CriterionVerdict::Skipped { .. } => "skipped",
-        CriterionVerdict::NoResult { .. } => "no_result",
-    }
+/// The checks of the delivery judged last for `node` before `opened`, while one of them did not
+/// pass: what a failure asked there is about, instead of the step itself.
+fn red_checks<'a>(
+    events: &'a [Event],
+    node: &NodePath,
+    opened: u64,
+) -> Option<&'a [CriterionJudgment]> {
+    let mut before = events.iter().rev().filter(|event| event.seq.get() < opened);
+    let judged = before.find_map(|event| match &event.body {
+        EventBody::DeliveryJudged {
+            delivery_point,
+            results,
+            ..
+        } if delivery_point == node.as_str() => Some(results),
+        _ => None,
+    })?;
+    let red = judged.iter().any(|check| !check.verdict.passed());
+    red.then_some(judged)
 }
 
 /// A plan accepted in the run, every check it promises, and the proofs written for it, whether
@@ -908,7 +919,7 @@ pub(crate) fn project_run_plan(
             } if digest == document => {
                 proof = spec_digest.as_ref().and_then(spec).or(proof);
                 for result in judged.remove(&(node, task)).into_iter().flatten() {
-                    on_base.insert(result.name.as_str(), base_status(&result.verdict));
+                    on_base.insert(result.name.as_str(), BaseStatus::from(&result.verdict));
                 }
             }
             _ => {}
@@ -922,7 +933,7 @@ pub(crate) fn project_run_plan(
     let mut base_criteria = promised(&plan, proof.as_ref());
     for check in &mut base_criteria {
         if let Some(status) = on_base.get(check.criterion_id.as_str()) {
-            check.base_status = (*status).into();
+            check.base_status = *status;
         }
     }
     Some(RunPlan {
@@ -1184,7 +1195,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
                             proves: r.name.clone(),
                             command: String::new(),
                             is_guard: !r.red_on_base,
-                            base_status: base_status(&r.verdict).into(),
+                            base_status: BaseStatus::from(&r.verdict),
                             proof_files: Vec::new(),
                         });
                     }
@@ -2704,7 +2715,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             settles_findings,
             note_routing: routing,
             recommended: gate_rec.is_some_and(|r| r.option == opt.id),
-            label: Some(label),
+            label,
             grant: grant.as_ref().map(GrantProposalView::from),
         });
     }
@@ -2957,20 +2968,8 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
     };
 
     let red_checks = (kind == DecisionKind::Failure)
-        .then(|| {
-            let before = events.iter().rev();
-            let mut before = before.filter(|event| event.seq.get() < target_opened_seq);
-            before.find_map(|event| match &event.body {
-                EventBody::DeliveryJudged {
-                    delivery_point,
-                    results,
-                    ..
-                } if delivery_point == node.as_str() => Some(results),
-                _ => None,
-            })
-        })
-        .flatten()
-        .filter(|results| results.iter().any(|one| !one.verdict.passed()));
+        .then(|| red_checks(events, &node, target_opened_seq))
+        .flatten();
 
     let mut question = if let Some(request) = request_question {
         request
@@ -2984,10 +2983,9 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
             format!("{} questions on {node}", qdoc.questions.len())
         }
     } else if kind == DecisionKind::Failure {
-        failure_asks(&red_checks.map_or_else(
-            || yunta_domain::outline::step_name(&node),
-            |results| checks_label(results),
-        ))
+        failure_asks(
+            &red_checks.map_or_else(|| yunta_domain::outline::step_name(&node), checks_label),
+        )
     } else {
         yunta_domain::outline::gate_question(gate_node_def, &node)
     };
@@ -3471,7 +3469,7 @@ mod tests {
             }),
         ]);
         let read = documents.read();
-        let said = |events: &[Event]| -> Vec<(String, String)> {
+        let said = |events: &[Event]| -> Vec<(String, BaseStatus)> {
             let shown = project_run_plan(&plan, events, &read).unwrap();
             assert_eq!(
                 shown.proof_files.keys().collect::<Vec<_>>(),
@@ -3482,14 +3480,17 @@ mod tests {
                 .map(|check| (check.proves, check.base_status))
                 .collect()
         };
-        let rows = |cap: &str, overflow: &str| {
+        let rows = |cap: BaseStatus, overflow: BaseStatus| {
             [
-                ("the wait has a cap".to_string(), cap.to_string()),
-                ("it never overflows".to_string(), overflow.to_string()),
+                ("the wait has a cap".to_string(), cap),
+                ("it never overflows".to_string(), overflow),
             ]
         };
-        assert_eq!(said(&events[..3]), rows("pending", "pending"));
-        assert_eq!(said(&events), rows("red", "green"));
+        assert_eq!(
+            said(&events[..3]),
+            rows(BaseStatus::Pending, BaseStatus::Pending)
+        );
+        assert_eq!(said(&events), rows(BaseStatus::Red, BaseStatus::Green));
     }
 
     #[test]

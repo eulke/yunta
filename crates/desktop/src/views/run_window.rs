@@ -48,7 +48,7 @@ use gpui::{
 };
 use yunta_domain::id::RunId;
 use yunta_protocol::thread::{ThreadEntry, ThreadEntryBody};
-use yunta_render::run_window::{Action, ChatAct, Focus, WritingBox};
+use yunta_render::run_window::{reading_says, Action, Asks, ChatAct, Focus, Quoting, WritingBox};
 
 use super::arrival::{is_arriving, way_gone, KeptParts};
 use super::components::{pane_width, Icon};
@@ -64,7 +64,7 @@ use confirming::Signing;
 use fields::{Field, TextField};
 use paint::TURN;
 use pane::Around;
-use piece::{Does, Piece, Quoting};
+use piece::{Does, Piece};
 use record::Narrowed;
 use roll::Roll;
 use text::Selection;
@@ -199,12 +199,12 @@ impl Shares {
 struct Written {
     revision: u64,
     voices: u64,
-    quoting: Quoting,
+    quoting: Option<Quoting>,
     evidence: Option<Evidence>,
     split: bool,
     narrow: Narrowed,
     receipt: Option<ReceiptCheck>,
-    knows_costs: bool,
+    shows_prices: Option<bool>,
     copied: Option<String>,
 }
 
@@ -664,18 +664,13 @@ impl RunWindowView {
 
     // Writing the rows.
 
-    fn quoting(&self, writing: &WritingBox) -> Quoting {
+    /// What the box does with a place a person points at. `None` where nobody writes.
+    fn quoting(&self, writing: &WritingBox) -> Option<Quoting> {
         match writing {
-            WritingBox::Writing(writing) => Quoting {
-                label: Some(writing.quotes_as),
-                held: writing.quote.clone(),
-            },
+            WritingBox::Writing(writing) => Some(writing.quoting()),
             // The box comes back when the person leaves the confirmation.
-            WritingBox::Confirming(_) => {
-                let before = self.written.as_ref().map(|written| written.quoting.clone());
-                before.unwrap_or_default()
-            }
-            WritingBox::Reading | WritingBox::ReadOnly(_) => Quoting::default(),
+            WritingBox::Confirming(_) => self.written.as_ref()?.quoting.clone(),
+            WritingBox::Reading | WritingBox::ReadOnly(_) => None,
         }
     }
 
@@ -695,7 +690,7 @@ impl RunWindowView {
             split: s.diff_mode == DiffViewMode::Split && self.shares.evidence_width() >= SPLIT_FITS,
             narrow: self.narrow.clone(),
             receipt: run.and_then(|run| s.inbox.check(run)).cloned(),
-            knows_costs: s.metrics_summary.is_some(),
+            shows_prices: record::shows_prices(s),
             copied: self.copied.as_ref().map(|(words, _)| words.clone()),
             evidence,
         };
@@ -711,7 +706,7 @@ impl RunWindowView {
         let had: BTreeSet<SharedString> = (self.thread.rows().iter())
             .map(|row| row.of.clone())
             .collect();
-        let rows = thread::rows(screen, &written.quoting, &mut self.talks);
+        let rows = thread::rows(screen, written.quoting.as_ref(), &mut self.talks);
         self.thread.lay(rows, cx);
         if !self.starts {
             let now = cx.background_executor().now();
@@ -732,7 +727,7 @@ impl RunWindowView {
                     lines: &mut self.lines,
                     narrow: &written.narrow,
                 };
-                evidence::rows(screen, evidence, &written.quoting, &mut desk)
+                evidence::rows(screen, evidence, written.quoting.as_ref(), &mut desk)
             }
             None => Vec::new(),
         };
@@ -1266,7 +1261,7 @@ impl RunWindowView {
 
     /// What the page says while it knows nothing of the run.
     fn reading_the_run(&self, t: &DesktopTheme) -> Div {
-        let says = "Reading the run…";
+        let says = SharedString::from(reading_says("the run"));
         div()
             .size_full()
             .flex()
@@ -1276,7 +1271,7 @@ impl RunWindowView {
                 div()
                     .id("run-waits")
                     .role(Role::Status)
-                    .aria_label(says)
+                    .aria_label(says.clone())
                     .text_size(t.scaled(13.))
                     .text_color(t.ink_muted())
                     .child(says),
@@ -1390,7 +1385,7 @@ impl Render for RunWindowView {
         };
         let least = match &writing {
             _ if covers => EVIDENCE_LEAST,
-            WritingBox::Writing(writing) if self.asks_questions(writing, cx) => THREAD_LEAST,
+            WritingBox::Writing(writing) if writing.asks == Asks::Questions => THREAD_LEAST,
             _ => 0.,
         };
         // A thread nobody can tell has nothing to write about.

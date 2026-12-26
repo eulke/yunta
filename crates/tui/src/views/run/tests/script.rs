@@ -34,23 +34,24 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use yunta_domain::document::{Part, TasksDocument};
 use yunta_domain::id::{SessionId, TaskId, Timestamp};
+use yunta_domain::outline::TaskProof;
 use yunta_protocol::methods::{
     DecisionGetParams, DecisionResolveResult, RunGrantResult, RunIdParams, SideChatGetParams,
 };
 use yunta_protocol::side_chat::SideChat;
 use yunta_protocol::thread::{
-    AddresseeKind, ChangedFile, ChangedLine, ChangedLineKind, FileChange, RunChanges, RunPlan,
-    ThreadEntry, ThreadEntryBody, ThreadTask, ThreadTaskState,
+    ChangedFile, ChangedLine, ChangedLineKind, FileChange, RunChanges, RunPlan, ThreadEntry,
+    ThreadEntryBody, ThreadTask, ThreadTaskState,
 };
 use yunta_protocol::views::RunView;
 use yunta_render::plan::format_operation_input_entry;
 use yunta_render::run_window::{
     changes_say, checks_say, decision_says, failure_says, follows_say, message_says, outcome_rows,
-    plan_says, Call, ChatRow, Confirmation, ExchangeView, OutgoingMessage, QuestionControl, Said,
-    Ticket, TonedLine, Writing, WritingBox,
+    plan_says, Asks, Call, ChatRow, Confirmation, ExchangeView, OutgoingMessage, QuestionControl,
+    Said, Ticket, TonedLine, Writing, WritingBox,
 };
 use yunta_testkit::run_window::{
-    Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, ShownBox,
+    Moment, RunWindowScript, ScriptCase, ScriptLink, ScriptPlace, SentAnswer, ShownAsks, ShownBox,
     ShownButton, ShownCall, ShownChatBox, ShownChatRow, ShownConfirmation, ShownFocus, ShownGoing,
     ShownHeader, ShownLimit, ShownMessage, ShownNote, ShownOpens, ShownQuestion, ShownSaid, Step,
 };
@@ -232,6 +233,7 @@ impl<'a> Driver<'a> {
             Step::Quote(place) | Step::AskAbout(place) => {
                 matches!(place.part, Part::ChangedFile { .. })
             }
+            Step::QuoteOffers(offer) => matches!(offer.place().part, Part::ChangedFile { .. }),
             _ => false,
         });
         let here = moment(script, &case.at, changed)?;
@@ -581,6 +583,11 @@ impl<'a> Driver<'a> {
                 self.type_whole(text)?;
             }
             Step::Quote(place) => self.point_at(place, 'n')?,
+            Step::QuoteOffers(offer) => {
+                self.stand_on(&offer.place(), 'n')?;
+                let seen = self.at.look();
+                seen.says(seen.keys(), &offer.says)?;
+            }
             Step::DropQuote {} => {
                 self.go_to_the_run()?;
                 self.walk("×", &|stop| *stop == Stop::DropQuote)?;
@@ -927,8 +934,17 @@ impl<'a> Driver<'a> {
         self.walk("", &is)
     }
 
-    /// Goes to `place` in the evidence and presses `key` on it.
+    /// Goes to `place` and presses `key` on it, or the button that does the same on a choice.
     fn point_at(&mut self, place: &ScriptPlace, key: char) -> Outcome {
+        self.stand_on(place, key)?;
+        self.press(match place.part {
+            Part::Choice { .. } => KeyCode::Enter,
+            _ => KeyCode::Char(key),
+        })
+    }
+
+    /// Goes to `place` in the evidence, or to the button of a choice that does what `key` does.
+    fn stand_on(&mut self, place: &ScriptPlace, key: char) -> Outcome {
         self.go_to_the_thread()?;
         if let Part::Choice { id } = &place.part {
             self.walk_to_the_choice(id)?;
@@ -950,8 +966,7 @@ impl<'a> Driver<'a> {
                 Stop::AskChoice { choice, .. } => !quotes && choice == id,
                 _ => false,
             };
-            self.walk("", &is)?;
-            return self.press(KeyCode::Enter);
+            return self.walk("", &is);
         }
         self.walk_to_the_card(&place.part)?;
         self.press(KeyCode::Enter)?;
@@ -964,8 +979,7 @@ impl<'a> Driver<'a> {
         };
         self.press_until(KeyCode::Down, "the place", is_there)?;
         let words = self.at.screen()?.item().and_then(|item| item.mark.clone());
-        same(&words.map(|mark| mark.words).as_ref(), &Some(&place.words))?;
-        self.press(KeyCode::Char(key))
+        same(&words.map(|mark| mark.words).as_ref(), &Some(&place.words))
     }
 
     fn answer_question(&mut self, id: &str, answer: Option<&str>) -> Outcome {
@@ -1606,6 +1620,7 @@ impl<'a> Driver<'a> {
         let ShownBox {
             to,
             recipients,
+            asks,
             done,
             heading,
             details,
@@ -1618,6 +1633,7 @@ impl<'a> Driver<'a> {
             placeholder,
             note,
             buttons,
+            why_off,
             off,
         } = shown;
         let held = self.writing()?.clone();
@@ -1627,18 +1643,23 @@ impl<'a> Driver<'a> {
         let scrolls = |words: &[&str]| whole.says_in_order(&all, words.iter().copied());
 
         let labels = || held.recipients.iter().map(|to| to.label.clone());
-        let mut chosen = held.recipients.iter().filter(|to| to.chosen);
-        let chosen = chosen.next().map(|to| to.label.clone()).unwrap_or_default();
-        let agent = matches!(
-            held.to,
-            AddresseeKind::Session { .. } | AddresseeKind::NextAgent { .. }
-        );
-        if agent || held.recipients.len() > 1 {
-            stays(&chosen)?;
+        for chosen in held.recipients.iter().filter(|to| to.chosen) {
+            stays(&chosen.label)?;
         }
-        stated("to", chosen, to.as_ref())?;
+        let window = &self.at.screen()?.window;
+        let thread = window.thread().ok_or("no thread shows")?;
+        let writes_to = thread.addressees.iter().find(|listed| listed.to == held.to);
+        let writes_to = writes_to.map(|listed| listed.label.clone());
+        stated("to", writes_to.unwrap_or_default(), to.as_ref())?;
         stated("recipients", labels().collect(), recipients.as_ref())?;
         self.lists_its_recipients()?;
+        let asked = match held.asks {
+            Asks::Nothing => ShownAsks::Nothing,
+            Asks::Decision => ShownAsks::Decision,
+            Asks::Questions => ShownAsks::Questions,
+            Asks::Failure => ShownAsks::Failure,
+        };
+        stated("asks", asked, asks.as_ref())?;
 
         stated("done", texts(&held.done), done.as_ref())?;
         stated("details", texts(&held.details), details.as_ref())?;
@@ -1712,7 +1733,14 @@ impl<'a> Driver<'a> {
             };
             stays(&format!("{}{}{more}", button.label, to.unwrap_or_default()))?;
         }
+        // As they stand, from the left of the first row to the right of the last.
+        let labels: Vec<&str> = offered.iter().map(|button| button.label.as_str()).collect();
+        here.says_in_order(&the_box, labels)?;
         stated("buttons", offered, buttons.as_ref())?;
+        for why in &held.why_off {
+            stays(why)?;
+        }
+        stated("why_off", held.why_off, why_off.as_ref())?;
         let why = held.off.map(|line| line.text).unwrap_or_default();
         stays(&why)?;
         stated("off", why, off.as_ref())
@@ -2038,16 +2066,16 @@ fn moment(script: &RunWindowScript, name: &str, changed: bool) -> Result<Moment,
 
 fn proposed(task: &yunta_domain::document::TaskItem) -> ThreadTask {
     let proof = if task.criteria.is_empty() {
-        "no proof"
+        TaskProof::Missing
     } else {
-        "proof fails today"
+        TaskProof::FailsToday
     };
     ThreadTask {
         id: task.id.clone(),
         title: task.title.clone(),
         paths: task.scope.clone(),
         state: ThreadTaskState::Proposed,
-        proof: proof.to_string(),
+        proof,
         commit: None,
         by: None,
         change: None,
@@ -2136,7 +2164,7 @@ fn shown_said(said: Said) -> ShownSaid {
             calls: (group.calls.into_iter())
                 .map(|call| ShownCall {
                     about: call.about,
-                    status: call.status.to_string(),
+                    status: call.status.words().to_string(),
                     took: call.took,
                 })
                 .collect(),

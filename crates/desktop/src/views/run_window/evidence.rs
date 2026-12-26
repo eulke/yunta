@@ -17,9 +17,10 @@ use gpui::SharedString;
 use yunta_domain::document::Part;
 use yunta_domain::id::Digest;
 use yunta_protocol::thread::{RunChanges, ThreadEntry, ThreadEntryBody};
-use yunta_protocol::views::FindingView;
+use yunta_render::run_window::evidence::{cut_says, CHOOSE_A_LINE, NO_CHANGE, NO_LINES, NO_PLAN};
+use yunta_render::run_window::{moved_says, reading_says, unread_says, Quoting};
 
-use super::piece::{Does, Piece, Quoting, Telling, Voice};
+use super::piece::{Does, Piece, Telling, Voice};
 use super::record;
 use super::roll::Row;
 use super::thread::talk::Talks;
@@ -117,7 +118,7 @@ pub(super) fn title(screen: &RunScreen, evidence: &Evidence) -> SharedString {
 pub(super) fn rows(
     screen: &RunScreen,
     evidence: &Evidence,
-    quoting: &Quoting,
+    quoting: Option<&Quoting>,
     desk: &mut Desk,
 ) -> Vec<Row<Piece>> {
     let mut tell = Telling::new(screen, quoting);
@@ -151,7 +152,7 @@ pub(super) fn rows(
     rows
 }
 
-fn entries(screen: &RunScreen) -> &[ThreadEntry] {
+pub(super) fn entries(screen: &RunScreen) -> &[ThreadEntry] {
     (screen.window.thread()).map_or(&[], |thread| thread.entries.as_slice())
 }
 
@@ -176,20 +177,19 @@ fn choice_in<'a>(
 }
 
 fn nowhere(tell: &mut Telling) {
-    tell.say("nowhere", 0., Voice::Soft, "No plan of this run has it.");
+    tell.say("nowhere", 0., Voice::Soft, NO_PLAN);
 }
 
 /// The document of `paper`, or how its reading goes. `what` names it: `the plan`.
 pub(super) fn read<T>(tell: &mut Telling, paper: Option<&Paper<T>>, what: &str) -> Option<Arc<T>> {
     let unread = paper.and_then(|paper| paper.unread.as_ref());
     if let Some(error) = unread {
-        let says = format!("Could not read {what}. {}", error.fix);
-        tell.say("unread", 8., Voice::Bad, says);
+        tell.say("unread", 8., Voice::Bad, unread_says(what, error));
         tell.buttons("again", 8., vec![("Try again".into(), Does::ReadAgain)]);
     }
     let here = paper.and_then(|paper| paper.here.clone());
     if here.is_none() && unread.is_none() {
-        tell.say("reading", 8., Voice::Soft, format!("Reading {what}…"));
+        tell.say("reading", 8., Voice::Soft, reading_says(what));
     }
     here
 }
@@ -204,8 +204,7 @@ fn file(tell: &mut Telling, desk: &mut Desk, path: &str) {
         return;
     }
     let Some(file) = changes.files.iter().find(|file| file.path == path) else {
-        let says = "This run does not change the file.";
-        tell.say("unchanged", 8., Voice::Soft, says);
+        tell.say("unchanged", 8., Voice::Soft, NO_CHANGE);
         return;
     };
     let moved = file.previous_path.as_ref();
@@ -216,15 +215,14 @@ fn file(tell: &mut Telling, desk: &mut Desk, path: &str) {
             added: file.added,
             removed: file.removed,
             beside: moved
-                .map(|before| format!(" · moved from {before}"))
+                .map(|before| format!(" · {}", moved_says(before)))
                 .unwrap_or_default()
                 .into(),
         },
     );
     let lines = desk.codes.of_change(path, &changes);
     if lines.is_empty() {
-        let says = "It has no lines to show: only its name, its mode or its bytes changed.";
-        tell.say("empty", 6., Voice::Soft, says);
+        tell.say("empty", 6., Voice::Soft, NO_LINES);
         return;
     }
     let run = tell.screen.window.run().map(|run| &run.id);
@@ -235,8 +233,7 @@ fn file(tell: &mut Telling, desk: &mut Desk, path: &str) {
         let opens = Does::OpenInEditor(path.to_string());
         tell.buttons("editor", 6., vec![("Open in editor".into(), opens)]);
     }
-    let says = "Choose a line to quote it or to ask about it.";
-    tell.say("choose", 6., Voice::Soft, says);
+    tell.say("choose", 6., Voice::Soft, CHOOSE_A_LINE);
     let block = Block {
         name: "code",
         lines: &lines,
@@ -246,11 +243,7 @@ fn file(tell: &mut Telling, desk: &mut Desk, path: &str) {
     };
     tell.spaced(8., |tell| code::code(tell, &block));
     if file.cut > 0 {
-        let says = format!(
-            "{} more lines are left out. Read the whole file in the run’s branch.",
-            file.cut
-        );
-        tell.say("cut", 8., Voice::Soft, says);
+        tell.say("cut", 8., Voice::Soft, cut_says(file.cut));
     }
 }
 
@@ -276,7 +269,7 @@ fn planned_code(
         name,
         lines: &lines,
         folds: if proof {
-            Folds::Helpers
+            Folds::Helpers { path, source: text }
         } else {
             Folds::Unchanged
         },
@@ -284,21 +277,4 @@ fn planned_code(
         document: Some(document),
     };
     tell.spaced(4., |tell| code::code(tell, &block));
-}
-
-/// Every finding of the thread as its last review left it, the open ones first.
-fn findings(screen: &RunScreen) -> Vec<&FindingView> {
-    let mut last: BTreeMap<&str, &FindingView> = BTreeMap::new();
-    for entry in entries(screen) {
-        if let ThreadEntryBody::Step { findings, .. } = &entry.body {
-            last.extend(
-                findings
-                    .iter()
-                    .map(|finding| (finding.id.as_str(), finding)),
-            );
-        }
-    }
-    let (settled, open): (Vec<&FindingView>, Vec<&FindingView>) =
-        last.into_values().partition(|finding| finding.settled);
-    open.into_iter().chain(settled).collect()
 }

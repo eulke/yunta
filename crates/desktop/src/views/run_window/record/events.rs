@@ -7,6 +7,8 @@ use gpui::SharedString;
 use serde_json::Value;
 use yunta_domain::event::Event;
 use yunta_protocol::views::RunView;
+use yunta_render::run_window::record::{event_says, NO_EVENTS};
+use yunta_render::run_window::{reading_says, unread_says};
 
 use super::on_the_clock;
 use crate::run_window::RunScreen;
@@ -51,11 +53,10 @@ pub(in crate::views::run_window) fn filters(
 pub(super) fn events(tell: &mut Telling, desk: &mut Desk, run: &RunView) {
     let held = &tell.screen.shelf.events;
     if let Some(error) = &held.unread {
-        let says = format!("Could not read the events. {}", error.fix);
-        tell.say("unread", 8., Voice::Bad, says);
+        tell.say("unread", 8., Voice::Bad, unread_says("the events", error));
         tell.buttons("again", 8., vec![("Try again".into(), Does::ReadAgain)]);
     } else if held.held.is_empty() {
-        tell.say("reading", 8., Voice::Soft, "Reading the events…");
+        tell.say("reading", 8., Voice::Soft, reading_says("the events"));
     }
     if held.goes_further_back() {
         let label = "Show earlier events".into();
@@ -83,8 +84,7 @@ pub(super) fn events(tell: &mut Telling, desk: &mut Desk, run: &RunView) {
         }
     }
     if !any && !held.held.is_empty() {
-        let says = "No events match these filters.";
-        tell.say("none", 8., Voice::Soft, says);
+        tell.say("none", 8., Voice::Soft, NO_EVENTS);
     }
 }
 
@@ -104,24 +104,10 @@ fn line(event: &Event, run: &RunView) -> EventLine {
         (decision.map(|held| held.node.to_string()))
             .or_else(|| session.map(|held| held.node.to_string()))
     });
-    // What tells it from another one of its kind.
-    let apart = match kind {
-        "decision_resolved" => word("option").map(str::to_string),
-        "node_routed" => word("from")
-            .zip(word("to"))
-            .map(|(from, to)| format!("{from} → {to}")),
-        "run_finished" => word("outcome").map(str::to_string),
-        _ => (body.get("visit").and_then(Value::as_u64))
-            .filter(|visit| *visit > 1)
-            .map(|visit| format!("visit {visit}")),
-    };
     EventLine {
         seq: event.seq.get(),
         kind: kind.to_string().into(),
-        title: match apart {
-            Some(apart) => format!("{kind} {apart}").into(),
-            None => kind.to_string().into(),
-        },
+        title: event_says(&body).unwrap_or_else(|| kind.to_string()).into(),
         step: step.map(Into::into),
         by: format!("{} · {}", event.actor.id, on_the_clock(event.at)).into(),
     }

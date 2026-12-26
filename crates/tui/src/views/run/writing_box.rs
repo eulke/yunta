@@ -12,12 +12,10 @@ use std::sync::Arc;
 use ratatui::style::Modifier;
 use ratatui::text::Span;
 use surco_tokens::Tone;
-use yunta_domain::event::DecisionKind;
-use yunta_protocol::thread::AddresseeKind;
 use yunta_render::plan::format_operation_input_entry;
 use yunta_render::run_window::{
-    Acknowledge, Button, Confirmation, KeptNote, LimitForm, LineTone, NoteGoing, NoteStanding,
-    Press, TonedLine, Writing, WritingBox, READ_AGAIN, UNCHECKED_INPUTS,
+    Acknowledge, Asks, Button, Confirmation, KeptNote, LimitForm, LineTone, NoteGoing,
+    NoteStanding, Press, TonedLine, Writing, WritingBox, READ_AGAIN, UNCHECKED_INPUTS,
 };
 
 use super::super::text_box::written_text;
@@ -145,7 +143,7 @@ impl Paints<'_> {
 
     /// What the box says about its heading, in line with the words after the sign.
     fn under_the_heading(&self, writing: &Writing) -> Vec<Row> {
-        let (sign, _) = self.sign_of(&writing.to);
+        let (sign, _) = self.sign_of(writing.asks);
         let by = match &writing.heading {
             Some(_) if !sign.is_empty() => display_width(sign) + 1,
             _ => 0,
@@ -166,7 +164,7 @@ impl Paints<'_> {
             desk.corner = Some(self.pen.end(row));
         }
         if let Some(heading) = &writing.heading {
-            let (sign, tone) = self.sign_of(&writing.to);
+            let (sign, tone) = self.sign_of(writing.asks);
             self.about(&mut desk, sign, tone, heading);
         }
         desk.scroll("done", self.toned(&writing.done));
@@ -223,8 +221,8 @@ impl Paints<'_> {
         if let Some(off) = &writing.off {
             desk.stays.extend(self.toned(std::slice::from_ref(off)));
         } else {
-            for why in why_off(writing) {
-                desk.stays.extend(rows(self.pen.muted(&why)));
+            for why in &writing.why_off {
+                desk.stays.extend(rows(self.pen.muted(why)));
             }
         }
         desk.stays.extend(self.bar(writing));
@@ -240,21 +238,13 @@ impl Paints<'_> {
         }
     }
 
-    /// What asks: a decision, a failure, some questions, or a run that stands still.
-    fn sign_of(&self, to: &AddresseeKind) -> (&'static str, Tone) {
+    fn sign_of(&self, asks: Asks) -> (&'static str, Tone) {
         let theme = self.pen.theme;
-        let AddresseeKind::Decision { decision } = to else {
-            return (theme.node_glyph("stopped"), Tone::Muted);
-        };
-        let run = self.screen.window.run();
-        let mut decisions = run.iter().flat_map(|run| &run.decisions);
-        match decisions
-            .find(|held| held.id == *decision)
-            .map(|held| held.kind)
-        {
-            Some(DecisionKind::Failure) => ("!", Tone::Danger),
-            Some(DecisionKind::Questions) => ("?", Tone::Warning),
-            _ => (theme.node_glyph("waiting"), Tone::Warning),
+        match asks {
+            Asks::Nothing => (theme.node_glyph("stopped"), Tone::Muted),
+            Asks::Decision => (theme.node_glyph("waiting"), Tone::Warning),
+            Asks::Questions => ("?", Tone::Warning),
+            Asks::Failure => ("!", Tone::Danger),
         }
     }
 
@@ -340,8 +330,7 @@ impl Paints<'_> {
         self.pen.row().stop(stop, words, theme.button(main))
     }
 
-    /// Whom it goes to at the left, and what can be done with it at the right, with the way
-    /// forward last.
+    /// Whom it goes to at the left, and what can be done with it at the right.
     fn bar(&self, writing: &Writing) -> Vec<Row> {
         let theme = self.pen.theme;
         let mut left: Vec<RowInk> = Vec::new();
@@ -351,18 +340,8 @@ impl Paints<'_> {
             let words = format!("{} {}", self.pen.clean(label), theme.opens_glyph());
             left.push(self.pen.row().stop(Stop::Recipient, words, theme.muted()));
         } else if let Some(alone) = writing.recipients.first() {
-            // What stands over the text already tells whom an answer or another run is for.
-            let agent = matches!(
-                writing.to,
-                AddresseeKind::Session { .. } | AddresseeKind::NextAgent { .. }
-            );
-            if agent {
-                left.push(
-                    self.pen
-                        .row()
-                        .say(self.pen.clean(&alone.label), theme.muted()),
-                );
-            }
+            let label = self.pen.clean(&alone.label);
+            left.push(self.pen.row().say(label, theme.muted()));
         }
         if let Some(note) = &writing.note {
             left.push(self.pen.row().say(self.pen.clean(note), theme.muted()));
@@ -370,12 +349,8 @@ impl Paints<'_> {
         let aside = |button: &&Button| button.press == Press::AskInSideChat;
         let button = |button: &Button| self.act(writing, button);
         left.extend(writing.buttons.iter().filter(aside).map(button));
-        let mut right: Vec<&Button> = writing.buttons.iter().filter(|held| !aside(held)).collect();
-        // A decision says first what goes forward.
-        if matches!(writing.to, AddresseeKind::Decision { .. }) {
-            right.reverse();
-        }
-        let right = right.into_iter().flat_map(|held| self.way(writing, held));
+        let right = writing.buttons.iter().filter(|held| !aside(held));
+        let right = right.flat_map(|held| self.way(writing, held));
         self.sides(left, right.collect())
     }
 
@@ -617,32 +592,4 @@ pub(super) fn whole_row(stop: Stop, row: Row) -> Row {
         }],
         ..row
     }
-}
-
-/// Why each button that does nothing does nothing, where it does not show by itself: that
-/// something has to be written does.
-fn why_off(writing: &Writing) -> Vec<String> {
-    let others: Vec<&Button> = (writing.buttons.iter())
-        .filter(|button| button.press != Press::AskInSideChat)
-        .collect();
-    let wrote = !writing.text.trim().is_empty() || writing.quote.is_some();
-    let waits = matches!(writing.to, AddresseeKind::NextAgent { .. });
-    let mut says: Vec<String> = Vec::new();
-    for button in &others {
-        let Some(off) = &button.off else {
-            continue;
-        };
-        if !(wrote || waits || matches!(button.press, Press::Option(_))) {
-            continue;
-        }
-        let why = if others.len() > 1 {
-            format!("{}: {off}", button.label)
-        } else {
-            off.clone()
-        };
-        if !says.contains(&why) {
-            says.push(why);
-        }
-    }
-    says
 }

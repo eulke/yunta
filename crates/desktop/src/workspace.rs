@@ -2355,22 +2355,9 @@ impl DesktopStore {
     /// Applies a single live `RunView` update without clobbering any local editor/draft continuity,
     /// inserting the run if it is newly created (such as `run.start` or live subscription pushes).
     pub fn apply_run_update(&mut self, run: RunView) {
-        self.apply_run_update_inner(run, true);
-    }
-
-    /// Applies an update strictly to an already-tracked run (used by late lifecycle and resolve
-    /// RPC responses so a response racing with `RunDeleted` can never resurrect a deleted run).
-    pub fn apply_existing_run_update(&mut self, run: RunView) {
-        self.apply_run_update_inner(run, false);
-    }
-
-    fn apply_run_update_inner(&mut self, run: RunView, allow_insert: bool) {
-        if let Some(existing) = self.runs.iter().find(|r| r.id == run.id) {
-            // Reject stale out-of-order updates before mutating any derived state.
-            if run.revision < existing.revision {
-                return;
-            }
-        } else if !allow_insert {
+        // Reject stale out-of-order updates before mutating any derived state.
+        let is_stale = |held: &RunView| held.id == run.id && run.revision < held.revision;
+        if self.runs.iter().any(is_stale) {
             return;
         }
 

@@ -12,6 +12,7 @@ use surco_tokens::Space;
 use yunta_domain::event::{DecisionKind, RunStatus};
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::{DecisionSummaryView, DecisionView, PartDiffState, RunView};
+use yunta_render::views::checks_failed;
 
 use super::components::{badge, heading, plural, run_identity, stage_name, stages, Icon};
 use super::factory_views::{run_destination, small_btn};
@@ -701,7 +702,11 @@ impl Desk<'_> {
                 title = d.question.clone();
             }
             if summary.kind == DecisionKind::Failure {
-                if let Some(f) = run.failures.iter().rev().find(|f| f.node == summary.node) {
+                let checks = checks_failed(&summary.node, summary.about_the_checks);
+                let mut attempts = run.failures.iter().rev();
+                if let Some(checks) = checks {
+                    meta.push(checks);
+                } else if let Some(f) = attempts.find(|f| f.node == summary.node) {
                     meta.push(attempt_summary(f));
                 } else {
                     meta.push(format!("{} failed", summary.node));

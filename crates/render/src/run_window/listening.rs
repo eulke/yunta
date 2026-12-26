@@ -9,8 +9,9 @@
 
 use yunta_protocol::views::{Page, ToolCallView, VoiceMessage};
 
+use super::evidence::PRINTED_NOTHING;
 use super::*;
-use crate::voice::{duration, preview, status, Group};
+use crate::voice::{duration, preview, CallStatus, Group};
 
 /// A session that works and says nothing for five seconds may be talking to another daemon of
 /// the same server, whose live frames never come here.
@@ -170,8 +171,7 @@ pub struct ToolGroup {
 pub struct ToolRow {
     cursor: yunta_protocol::views::VoiceCursor,
     pub call: ToolCallView,
-    /// `running`, `finished`, `failed` or `incomplete`.
-    pub status: &'static str,
+    pub status: CallStatus,
     /// The command, the file or the search it is about. Empty when nobody said.
     pub about: String,
     /// `1.2 s`.
@@ -182,11 +182,53 @@ impl ToolRow {
     fn of(frame: &VoiceMessage, call: &ToolCallView) -> Self {
         Self {
             cursor: frame.cursor(),
-            status: status(&frame.kind),
+            status: CallStatus::of(&frame.kind),
             about: preview(call),
             took: call.duration_ms.map(duration),
             call: call.clone(),
         }
+    }
+
+    /// The end of its row: how it stands, unless it finished, and how long it took.
+    #[must_use]
+    pub fn says(&self) -> String {
+        let stands = match self.status {
+            CallStatus::Finished => None,
+            CallStatus::Incomplete => Some("no final status"),
+            status @ (CallStatus::Running | CallStatus::Failed) => Some(status.words()),
+        };
+        let says = [stands, self.took.as_deref()];
+        says.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    }
+
+    /// Everything it holds, name and value. One with no result says why.
+    #[must_use]
+    pub fn facts(&self) -> Vec<(&'static str, String)> {
+        let result = self.call.result.as_deref();
+        let result = result.filter(|result| !result.trim().is_empty());
+        let result = result.unwrap_or(match self.status {
+            CallStatus::Running => "Waiting for the tool…",
+            CallStatus::Incomplete => "No final status received.",
+            CallStatus::Finished | CallStatus::Failed => PRINTED_NOTHING,
+        });
+        let ended = match self.status {
+            CallStatus::Failed => "Error",
+            CallStatus::Running | CallStatus::Finished | CallStatus::Incomplete => "Result",
+        };
+        let facts = [
+            ("Tool", Some(self.call.name.clone())),
+            ("Command", self.call.command.clone()),
+            ("Arguments", self.call.arguments.clone()),
+            (
+                "Exit code",
+                self.call.exit_code.map(|code| code.to_string()),
+            ),
+            (ended, Some(result.to_string())),
+        ];
+        let said = facts
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value.filter(|value| !value.is_empty())?)));
+        said.collect()
     }
 }
 
@@ -205,7 +247,11 @@ impl ToolGroup {
     /// shows.
     #[must_use]
     pub fn rests_folded(&self) -> bool {
-        self.calls.len() > SHOWN_WHOLE && self.calls.iter().all(|call| call.status == "finished")
+        self.calls.len() > SHOWN_WHOLE
+            && self
+                .calls
+                .iter()
+                .all(|call| call.status == CallStatus::Finished)
     }
 }
 
@@ -216,6 +262,18 @@ pub struct LiveLine {
     pub does: String,
     /// `active now`, `active 12 s ago`.
     pub beat: String,
+}
+
+impl LiveLine {
+    /// What it does, in words, before its first tool too.
+    #[must_use]
+    pub fn says(&self) -> &str {
+        if self.does.is_empty() {
+            "Working"
+        } else {
+            &self.does
+        }
+    }
 }
 
 impl RunWindow {
@@ -386,7 +444,7 @@ impl RunWindow {
     #[must_use]
     pub fn voice_problem(&self, session: &SessionId) -> Option<String> {
         let error = self.listening.get(session)?.unread.as_ref()?;
-        Some(format!("Could not read what it said. {}", error.fix))
+        Some(unread_says("what it said", error))
     }
 
     /// What `session` is at, for the row of a step that works.
@@ -402,7 +460,7 @@ impl RunWindow {
         let mut calls = frames.filter_map(|frame| Some((frame, frame.tool_call.as_deref()?)));
         let does = calls
             .next()
-            .map(|(frame, call)| doing(call, status(&frame.kind)));
+            .map(|(frame, call)| doing(call, CallStatus::of(&frame.kind)));
         Some(LiveLine {
             does: does.unwrap_or_default(),
             beat: saying::beat(heard, now),
@@ -411,7 +469,7 @@ impl RunWindow {
 }
 
 /// What a call does, in a line. A command runs, and any other tool goes by its own name.
-fn doing(call: &ToolCallView, status: &str) -> String {
+fn doing(call: &ToolCallView, status: CallStatus) -> String {
     let about = preview(call);
     let is_command = call.command.is_some() && !about.is_empty();
     let what = match (is_command, about.is_empty()) {
@@ -420,9 +478,9 @@ fn doing(call: &ToolCallView, status: &str) -> String {
         (false, false) => format!("{} {about}", call.name),
     };
     match status {
-        "failed" => format!("Failed: {what}"),
+        CallStatus::Failed => format!("Failed: {what}"),
         _ if !is_command => what,
-        "running" => format!("Running {what}"),
-        _ => format!("Ran {what}"),
+        CallStatus::Running => format!("Running {what}"),
+        CallStatus::Finished | CallStatus::Incomplete => format!("Ran {what}"),
     }
 }

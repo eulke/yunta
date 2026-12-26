@@ -266,7 +266,7 @@ fn coming_back_reads_again_what_a_decision_offers() {
     let effects = watched.at.app.on_focus(false);
     watched.gets(effects);
     let retry = view.menu.first_mut().expect("it offers something");
-    retry.label = Some("Retry with what changed".to_string());
+    retry.label = "Retry with what changed".to_string();
     watched.run.decision = Some(view);
     let effects = watched.at.app.on_focus(true);
     watched.gets(effects);

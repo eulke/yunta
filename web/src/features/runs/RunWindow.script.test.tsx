@@ -25,6 +25,7 @@ import { queryKeys } from "../../protocol/queries";
 import { openPicker, runInPicker } from "../models/pickerOnScreen";
 import {
   ANSWER,
+  type Asks,
   READ_AGAIN,
   READING_OPTIONS,
   RESUME_FROM_CHECKPOINT,
@@ -130,9 +131,12 @@ function shownButton(button: HTMLElement) {
   };
 }
 
-/** The options stand in the order the eye reads them, which is not the order of the script. */
-function byLabel<T extends { label?: string }>(buttons: T[]): T[] {
-  return buttons.toSorted((one_, other) => ((one_.label ?? "") < (other.label ?? "") ? -1 : 1));
+/** What the sign beside the heading of the box tells a person. */
+function signOf(box: HTMLElement): Asks {
+  const sign = box.querySelector(".run-asked > svg");
+  if (sign?.matches(".lucide-diamond")) return "decision";
+  if (sign?.matches(".lucide-circle-question-mark")) return "questions";
+  return box.querySelector(".run-asked[data-tone=bad]") ? "failure" : "nothing";
 }
 
 function shownNote(note: HTMLElement): Required<ShownNote> {
@@ -443,6 +447,10 @@ class Driver {
       case "ask_about":
         await this.open(step);
         return this.click(this.act(step, /^Ask about this/));
+      case "quote_offers":
+        await this.open(step);
+        expect(words(this.act(step, /^Quoted? in /))).toBe(step.says);
+        return;
       case "drop_quote":
         return this.click(this.button("Remove quote", this.box()));
       case "keep_note":
@@ -704,9 +712,10 @@ class Driver {
     const status = { version: "0.1.0", live_runs: 1, waiting_runs: 0 };
     const maintenance = state === "maintenance" ? { maintenance_reason: reason } : {};
     daemon.answers["daemon.status"] = () => ({ ...status, ...maintenance });
-    if (state === "online") daemon.returns();
-    else daemon.drops();
     await act(async () => {
+      if (state === "online") daemon.returns();
+      else if (state === "resyncing") daemon.resyncs();
+      else daemon.drops();
       onlineManager.setOnline(state !== "offline");
       queries.setQueryData(queryKeys.daemonStatus, { ...status, ...maintenance } as never);
     });
@@ -944,20 +953,22 @@ class Driver {
     expect(document.getElementById("run-confirmation"), "the box confirms").toBeNull();
     const box = this.box();
     const select = box.querySelector("select[aria-label=Recipient]") as HTMLSelectElement | null;
-    // What passes in a moment stands beside whom the box writes to, and not under what it asks.
-    const said = all(".run-to", box).map(words);
-    const passes = said.filter((it) => it === READING_OPTIONS);
     const recipients = select
       ? [...select.options].map(words)
-      : said.filter((it) => it !== READING_OPTIONS);
+      : all(".run-to:not(.run-passing)", box).map(words);
+    // What passes in a moment stands beside whom the box writes to, and not under what it asks.
+    const passing = all(".run-passing", box).map(words);
+    const reads = (it: string) => it === READING_OPTIONS;
+    const why = all(".run-why .run-line:not([data-tone])", box).map(words);
     const to = select ? words(select.selectedOptions[0]) : recipients[0];
     const off = all(".run-why .run-line[data-tone]", box).map(words).join(" ");
     const seen: Record<keyof ShownBox, unknown> = {
+      asks: signOf(box),
       to,
       recipients,
       done: all(".run-done .run-line", box).map(words),
       heading: words(box.querySelector(".run-asked h2")),
-      details: [...all(".run-asked .run-line", box).map(words), ...passes],
+      details: [...all(".run-asked .run-line", box).map(words), ...passing.filter(reads)],
       unchecked_inputs: shownInputs(box),
       which: words(box.querySelector(".run-asked > .run-link")),
       amount: box.querySelector<HTMLInputElement>(".run-amount input")?.value ?? "",
@@ -966,7 +977,8 @@ class Driver {
       text: this.text.value,
       placeholder: this.text.placeholder,
       note: words(box.querySelector(".run-from")),
-      buttons: byLabel(all(".run-bar .run-button", box).map(shownButton)),
+      buttons: all(".run-bar .run-button", box).map(shownButton),
+      why_off: [...why, ...passing.filter((it) => !reads(it))],
       off,
     };
     const { buttons, notes, ...rest } = stated;
@@ -978,9 +990,7 @@ class Driver {
         step: "box_shows",
         ...rest,
         ...(isSaid ? { to: undefined } : {}),
-        ...(buttons
-          ? { buttons: byLabel(buttons.map((button) => ({ ...BUTTON, ...button }))) }
-          : {}),
+        ...(buttons ? { buttons: buttons.map((button) => ({ ...BUTTON, ...button })) } : {}),
         ...(notes ? { notes: notes.map((note) => ({ ...NOTE, ...note })) } : {}),
       } as { step: "box_shows" },
       seen,

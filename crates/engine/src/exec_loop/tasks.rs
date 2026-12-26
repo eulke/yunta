@@ -4056,7 +4056,7 @@ nodes:
             .iter()
             .any(|criterion| criterion.command == test.cmd
                 && criterion.proves == test.proves
-                && criterion.base_status == "pending"));
+                && criterion.base_status == yunta_protocol::views::BaseStatus::Pending));
         let mut joined = checked.clone();
         let approve = joined.workflow.nodes[&NodeId::parse("approve").unwrap()].clone();
         let NodeKind::Gate(first) = approve.kind else {

@@ -2,7 +2,7 @@
 
 use yunta_domain::document::{Part, Passage, PlanChoice, TasksDocument};
 use yunta_domain::id::Digest;
-use yunta_protocol::thread::{RunPlan, ThreadEntryBody};
+use yunta_render::run_window::evidence::{prepared_by, prepared_says, proofs_say};
 use yunta_render::run_window::Quoted;
 
 use super::{entries, planned_code, read, Desk};
@@ -48,9 +48,8 @@ pub(super) fn rest(tell: &mut Telling, desk: &mut Desk, document: &Digest) {
     listed(tell, document, risks, &plan.risks);
     tell.heading("proofs", SECTION, "Its proofs");
     tell.say("proofs/say", 4., Voice::Body, proofs_say(&held));
-    if let Some(by) = prepared_by(tell, document) {
-        let says = format!("Prepared by {by}");
-        tell.say("prepared", SECTION, Voice::Soft, says);
+    if let Some(by) = prepared_by(entries(tell.screen), document) {
+        tell.say("prepared", SECTION, Voice::Soft, prepared_says(by));
     }
 }
 
@@ -116,61 +115,5 @@ fn listed(
             };
             tell.acts(&format!("{row}/acts"), 4., place);
         }
-    }
-}
-
-/// Who wrote the plan: the last step of its node before it.
-fn prepared_by(tell: &Telling, document: &Digest) -> Option<String> {
-    let entries = entries(tell.screen);
-    let (at, node) =
-        entries
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(at, entry)| match &entry.body {
-                ThreadEntryBody::Plan {
-                    document: held,
-                    node,
-                    ..
-                } if held == document => Some((at, node)),
-                _ => None,
-            })?;
-    let before = entries.iter().take(at).rev();
-    before
-        .filter_map(|entry| match &entry.body {
-            ThreadEntryBody::Step { node: held, by, .. } if held == node => Some(by.clone()),
-            _ => None,
-        })
-        .next()?
-}
-
-fn proofs_say(held: &RunPlan) -> String {
-    let tasks = &held.plan.tasks;
-    let proven = (tasks.iter())
-        .filter(|task| !task.criteria.is_empty() && task.unproven.is_none())
-        .count();
-    let noun = if tasks.len() == 1 {
-        "task has"
-    } else {
-        "tasks have"
-    };
-    let says = format!("{proven} of {} {noun} a proof.", tasks.len());
-    let count = |status: &str| {
-        let judged = held.base_criteria.iter();
-        judged.filter(|one| one.base_status == status).count()
-    };
-    let known: Vec<String> = [
-        (count("red"), "fail before the work"),
-        (count("green"), "pass before it"),
-        (count("pending"), "wait for somebody to judge them"),
-    ]
-    .into_iter()
-    .filter(|(some, _)| *some > 0)
-    .map(|(some, words)| format!("{some} {words}"))
-    .collect();
-    if known.is_empty() {
-        says
-    } else {
-        format!("{says} Of their checks, {}.", known.join(", "))
     }
 }

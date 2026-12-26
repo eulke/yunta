@@ -1,4 +1,5 @@
 import type { ChangedLine } from "../protocol/generated";
+import type { CodeReader, Fold } from "./codeReader";
 
 /** A stretch of the text of a line, by character. */
 export interface InlineRange {
@@ -85,27 +86,14 @@ function row(kind: CodeRow["kind"], number: number, text: string): CodeRow {
   return { kind, number, base: false, old: null, text };
 }
 
-const HUNK_HEADER = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/;
-
 /**
  * The lines of the code a plan proposes, which can be a patch. They keep the number they have in
  * that text, since it is what a note on them names.
  */
-export function rowsOfPlannedCode(code: string): CodeRow[] {
-  const lines = splitLines(code);
-  const starts = (head: string) => lines.some((line) => line.startsWith(head));
-  const isPatch =
-    lines.some((line) => HUNK_HEADER.test(line)) || (starts("--- ") && starts("+++ "));
-  if (!isPatch) return rowsOfText(code);
-  const rows = lines.map((line, at) => {
-    if (HUNK_HEADER.test(line) || line.startsWith("+++ ") || line.startsWith("--- ")) {
-      return row("hunk", at + 1, line);
-    }
-    if (line.startsWith("+")) return row("added", at + 1, line.slice(1));
-    if (line.startsWith("-")) return row("removed", at + 1, line.slice(1));
-    return row("context", at + 1, line.startsWith(" ") ? line.slice(1) : line);
-  });
-  return withEmphasis(rows);
+export function rowsOfPlannedCode(code: string, reader: CodeReader): CodeRow[] {
+  return withEmphasis(
+    reader.plannedLines(code).map(({ kind, text }, at) => row(kind, at + 1, text)),
+  );
 }
 
 /** The lines of a file a run changed. */
@@ -181,83 +169,41 @@ export function sideBySide(rows: readonly CodeRow[]): CodePair[] {
   return pairs;
 }
 
-/** The unchanged lines that stay in sight on each side of a change: what a patch gives. */
-const AROUND_A_CHANGE = 3;
-/** Fewer unchanged lines than this take the room their fold would. */
-const WORTH_A_FOLD = 6;
-
-/** A pinned row never folds: a person chose it, or it has a note. */
-type Pinned = (row: CodeRow) => boolean;
-
-/** Folds the long stretches a change left as they were. Code that changes nothing stays whole. */
-export function foldUnchanged(rows: readonly CodeRow[], pinned: Pinned): readonly CodeEntry[] {
-  const runs = runsOf(rows);
-  if (runs.length < 2) return rows;
-  return runs.flatMap((run, at): CodeEntry[] => {
-    if (run[0]?.kind !== "context") return run;
-    const from = at === 0 ? 0 : AROUND_A_CHANGE;
-    const to = run.length - (at === runs.length - 1 ? 0 : AROUND_A_CHANGE);
-    const hidden = run.slice(from, to);
-    if (hidden.length < WORTH_A_FOLD || hidden.some(pinned)) return run;
-    const says = `${hidden.length} unchanged lines`;
-    return [...run.slice(0, from), foldOf(hidden, says), ...run.slice(to)];
-  });
-}
-
-function foldOf(rows: readonly CodeRow[], says: string): CodeFold {
-  return { id: `${rows[0]?.number}-${rows.at(-1)?.number}`, says, rows };
-}
-
-const TEST_START =
-  /^\s*(#\[(?:tokio::)?test\b|#\[cfg\(test\)\]|def test_|func Test|it\(|test\(|describe\()/;
-const FUNCTION_START =
-  /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn\s+[a-zA-Z0-9_]+|function\s+[a-zA-Z0-9_]+|def\s+[a-zA-Z0-9_]+|func\s+[a-zA-Z0-9_]+)/;
-/** A helper of fewer lines than this takes the room its fold would. */
-const LONG_HELPER = 4;
-
-/**
- * Folds the functions of a proof that are no test, so that what a person signs comes first. It
- * knows the languages whose functions are between braces, and leaves the others whole.
- */
-export function foldHelpers(rows: readonly CodeRow[], pinned: Pinned): CodeEntry[] {
-  const entries: CodeEntry[] = [];
-  let afterATestMark = false;
+/** `rows` with `folds` in the place of the ones they hide. A fold counts the rows from 1. */
+export function foldRows(rows: readonly CodeRow[], folds: readonly Fold[]): readonly CodeEntry[] {
+  const entries: CodeEntry[][] = [];
   let at = 0;
-  while (at < rows.length) {
-    const one = rows[at];
-    if (!one) break;
-    const { text } = one;
-    if (TEST_START.test(text)) {
-      afterATestMark = true;
-      entries.push(one);
-      at++;
-      continue;
-    }
-    const starts = !afterATestMark && FUNCTION_START.test(text) && !/\btest_/i.test(text);
-    if (text.trim() !== "" && !text.trim().startsWith("#[")) afterATestMark = false;
-    const end = starts && text.includes("{") ? endOfBlock(rows, at) : null;
-    const helper = end === null ? [] : rows.slice(at, end + 1);
-    if (end !== null && helper.length >= LONG_HELPER && !helper.some(pinned)) {
-      const signature = (text.split("{", 1)[0] ?? text).trim();
-      entries.push(foldOf(helper, `${signature} · ${helper.length} lines`));
-      at = end + 1;
-      continue;
-    }
-    entries.push(one);
-    at++;
+  for (const { first, last, says } of folds) {
+    const hidden = rows.slice(first - 1, last);
+    const id = `${hidden[0]?.number}-${hidden.at(-1)?.number}`;
+    entries.push(rows.slice(at, first - 1), [{ id, says, rows: hidden }]);
+    at = last;
   }
-  return entries;
+  entries.push(rows.slice(at));
+  return entries.flat();
 }
 
-/** The row where the braces that open at `from` close, or `null` when they do not. */
-function endOfBlock(rows: readonly CodeRow[], from: number): number | null {
-  let depth = 0;
-  for (let at = from; at < rows.length; at++) {
-    for (const mark of rows[at]?.text ?? "") {
-      if (mark === "{") depth++;
-      else if (mark === "}") depth--;
-    }
-    if (depth <= 0) return depth === 0 ? at : null;
+/** The code a person reads: a proof, what a plan writes, or what the run changed in a file. */
+export type Code =
+  | { readonly kind: "proof" | "planned"; readonly text: string }
+  | { readonly kind: "change"; readonly lines: readonly ChangedLine[] };
+
+/** The lines of a piece of code, and what of them rests folded while others stay in sight. */
+export interface ReadCode {
+  readonly rows: readonly CodeRow[];
+  readonly folds: (inSight: readonly number[]) => readonly Fold[];
+}
+
+export function readCode(path: string, code: Code, reader: CodeReader): ReadCode {
+  if (code.kind === "proof") {
+    const { text } = code;
+    return {
+      rows: rowsOfText(text),
+      folds: (inSight) => reader.foldsOfProof(path, text, inSight),
+    };
   }
-  return null;
+  const rows =
+    code.kind === "change" ? rowsOfChange(code.lines) : rowsOfPlannedCode(code.text, reader);
+  const changed = rows.flatMap(({ kind }, at) => (kind === "context" ? [] : [at + 1]));
+  return { rows, folds: (inSight) => reader.foldsOfChange(rows.length, changed, inSight) };
 }

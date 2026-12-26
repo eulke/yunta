@@ -1,5 +1,5 @@
 import type { ThreadEntry, ThreadEntryBody } from "../../../protocol/generated";
-import { checksSay, failureSays } from "../runWindow";
+import { checksSay, failureSays, printedSays } from "../runWindow";
 import { Fact } from "./Fact";
 import { Mark } from "./Mark";
 import { Elapsed } from "./StepRow";
@@ -51,7 +51,7 @@ export function Checks({
                   {failure.name} <span>{failureSays(failure, attempt)}</span>
                 </h3>
               )}
-              <pre className="run-output">{failure.output || "It printed nothing."}</pre>
+              <pre className="run-output">{printedSays(failure.output)}</pre>
             </div>
           ))}
         </section>

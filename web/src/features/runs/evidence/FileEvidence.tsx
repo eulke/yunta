@@ -1,7 +1,7 @@
-import { memo, useMemo } from "react";
-import { rowsOfChange } from "../../../lib/diff";
+import { memo } from "react";
 import type { FileChange } from "../../../protocol/generated";
 import { useRunChanges } from "../../../protocol/queries";
+import { cutSays, SENTENCES } from "../evidenceWords";
 import { useRunScreen } from "../runScreen";
 import { Counts } from "../thread/ChangesCard";
 import { useOfWindow } from "../useLiveRun";
@@ -25,7 +25,7 @@ export const FileEvidence = memo(function FileEvidence({
       {({ files, unavailable }) => {
         const file = files.find((one) => one.path === path);
         if (unavailable) return <p className="run-quiet">{unavailable}</p>;
-        if (!file) return <p className="run-quiet">This run does not change the file.</p>;
+        if (!file) return <p className="run-quiet">{SENTENCES.no_change}</p>;
         return <Change file={file} chosen={chosen} />;
       }}
     </Reading>
@@ -34,7 +34,6 @@ export const FileEvidence = memo(function FileEvidence({
 
 function Change({ file, chosen }: { file: FileChange; chosen: Chosen | null }) {
   const { path, previous_path: before, lines, cut } = file;
-  const rows = useMemo(() => rowsOfChange(lines), [lines]);
   return (
     <>
       <p>
@@ -46,28 +45,20 @@ function Change({ file, chosen }: { file: FileChange; chosen: Chosen | null }) {
           </>
         ) : null}
       </p>
-      {rows.length > 0 ? (
+      {lines.length > 0 ? (
         <p>Choose a line to quote it or to ask about it.</p>
       ) : (
-        <p className="run-quiet">
-          It has no lines to show: only its name, its mode or its bytes changed.
-        </p>
+        <p className="run-quiet">{SENTENCES.no_lines}</p>
       )}
       <QuotableCode
         path={path}
-        rows={rows}
-        folds="unchanged"
-        isChange
+        code={{ kind: "change", lines }}
         part={{ kind: "changed_file", path }}
         document={null}
         block=""
         chosen={chosen}
       />
-      {cut > 0 ? (
-        <p className="run-quiet">
-          {cut.toLocaleString()} more lines are left out. Read the whole file in the run’s branch.
-        </p>
-      ) : null}
+      {cut > 0 ? <p className="run-quiet">{cutSays(cut)}</p> : null}
     </>
   );
 }

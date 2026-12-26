@@ -16,7 +16,7 @@ use yunta_domain::document::{PlanChoice, TasksDocument};
 use yunta_domain::event::{DecisionKind, RunFollows};
 use yunta_domain::id::{DecisionId, Digest, NodePath, RunId, SessionId, TaskId, Timestamp};
 
-pub use yunta_domain::outline::Outlook;
+pub use yunta_domain::outline::{Outlook, TaskProof};
 
 use crate::views::{BaseCriterionView, DeliveryView, FindingView, PullRequestView};
 
@@ -270,8 +270,7 @@ pub struct ThreadTask {
     pub title: String,
     pub paths: Vec<String>,
     pub state: ThreadTaskState,
-    /// `proof fails today`, `proof passes`, `no proof`.
-    pub proof: String,
+    pub proof: TaskProof,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

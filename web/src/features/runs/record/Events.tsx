@@ -2,6 +2,7 @@ import { memo, useState } from "react";
 import type { Event, RunView } from "../../../protocol/generated";
 import { useRunEvents } from "../../../protocol/queries";
 import { Reading } from "../evidence/Reading";
+import { eventSays, SENTENCES } from "../recordWords";
 
 /** How many events show at once: more than a screen, and few enough to paint in a frame. */
 const PAGE = 200;
@@ -45,9 +46,7 @@ export const Events = memo(function Events({ run }: { run: RunView }) {
                 ))}
               </select>
             </div>
-            {chosen.length === 0 ? (
-              <p className="run-quiet">No events match these filters.</p>
-            ) : null}
+            {chosen.length === 0 ? <p className="run-quiet">{SENTENCES.no_events}</p> : null}
             {earlier > 0 ? (
               <button type="button" className="run-link" onClick={() => setShown(shown + PAGE)}>
                 Show {Math.min(earlier, PAGE)} earlier events
@@ -76,7 +75,7 @@ const OneEvent = memo(
           <summary>
             <i>{event.seq}</i>
             <span>
-              <code>{titleOf(event)}</code>
+              <code>{eventSays(event)}</code>
               {node ? <code className="run-event-step">{node}</code> : null}
               <small>
                 {event.actor.id} ·{" "}
@@ -100,20 +99,4 @@ function nodeOf({ body }: Event, run: RunView): string | undefined {
   if ("decision" in body) return run.decisions.find(({ id }) => id === body.decision)?.node;
   if ("session" in body) return run.sessions.find(({ id }) => id === body.session)?.node;
   return undefined;
-}
-
-/** Its kind, with what tells one from another of the same kind. */
-function titleOf({ body }: Event): string {
-  switch (body.kind) {
-    case "decision_resolved":
-      return `${body.kind} ${body.option}`;
-    case "node_routed":
-      return `${body.kind} ${body.from} → ${body.to}`;
-    case "run_finished":
-      return `${body.kind} ${body.outcome}`;
-    default:
-      return "visit" in body && typeof body.visit === "number" && body.visit > 1
-        ? `${body.kind} visit ${body.visit}`
-        : body.kind;
-  }
 }

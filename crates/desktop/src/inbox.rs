@@ -341,16 +341,7 @@ pub fn stop_summary(reason: Option<&StopReason>) -> String {
             format!("Engine fault {fault_id}. Check the daemon before resuming.")
         }
         Some(StopReason::Cap { cap }) => {
-            use yunta_domain::event::CapKind;
-            let limit = match cap {
-                CapKind::Tokens => "tokens",
-                CapKind::SessionTokens => "session tokens",
-                CapKind::WallTime => "elapsed time",
-                CapKind::Visits => "node visits",
-                CapKind::Memory => "memory",
-                CapKind::Processes => "processes",
-                CapKind::Disk => "disk space",
-            };
+            let limit = cap.noun();
             format!("Limit reached for {limit}. Review the allowance before resuming.")
         }
         None => "Stopped · Reason unavailable".into(),

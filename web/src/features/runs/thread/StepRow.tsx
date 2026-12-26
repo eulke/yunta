@@ -1,14 +1,13 @@
 import { ChevronDown } from "lucide-react";
 import { useRef } from "react";
-import type { ThreadEntry, ThreadEntryBody } from "../../../protocol/generated";
+import type { ThreadEntry } from "../../../protocol/generated";
+import { emptySays, type Step } from "../evidenceWords";
 import { useRunScreen } from "../runScreen";
-import { span } from "../runWindow";
+import { attemptSays, span } from "../runWindow";
 import { useClock, useWindow } from "../useLiveRun";
 import { FindingRow } from "./FindingRow";
 import { Mark } from "./Mark";
 import { SessionTalk } from "./SessionTalk";
-
-export type Step = Extract<ThreadEntryBody, { kind: "step" }>;
 
 /** The work of one agent or command: a line, with everything it said and did inside. */
 export function StepRow({
@@ -89,13 +88,6 @@ function StepInside({ step }: { step: Step }) {
   );
 }
 
-function emptySays({ does, state }: Step): string {
-  if (state === "working") {
-    return does === "agent" ? "Its agent is starting." : "Nothing printed yet.";
-  }
-  return does === "agent" ? "Its agent said nothing." : "It printed nothing.";
-}
-
 /** The attempts of this visit that failed before the one the row tells. */
 function EarlierAttempts({ step }: { step: Step }) {
   const run = useWindow(useRunScreen().live).run;
@@ -111,10 +103,7 @@ function EarlierAttempts({ step }: { step: Step }) {
         // biome-ignore lint/suspicious/noArrayIndexKey: the attempts of a visit only grow
         <li key={at}>
           <Mark state="failed" />
-          <span>
-            Attempt {at + 1} failed
-            {failure.exit_code == null ? "" : ` · exit ${failure.exit_code}`}
-          </span>
+          <span>{attemptSays(at + 1, failure.exit_code)}</span>
         </li>
       ))}
     </ul>

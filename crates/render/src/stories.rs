@@ -29,7 +29,7 @@ use crate::views::{
 /// runner in the project file: the drift and the three options a screen paints.
 #[must_use]
 pub fn sample_rebind_decision() -> DecisionView {
-    let entry = |id: &str, label: Option<&str>| DecisionMenuEntry {
+    let entry = |id: &str, label: &str| DecisionMenuEntry {
         option: OptionId::parse(id).unwrap_or_else(|_| OptionId::example()),
         offered: true,
         not_offered_reason: None,
@@ -41,7 +41,7 @@ pub fn sample_rebind_decision() -> DecisionView {
         settles_findings: BTreeMap::new(),
         note_routing: Vec::new(),
         recommended: false,
-        label: label.map(str::to_string),
+        label: label.to_string(),
         grant: None,
     };
     let mut view = sample_plan_review_decision();
@@ -52,9 +52,9 @@ pub fn sample_rebind_decision() -> DecisionView {
                      has no fallback. Wait and retry, or go on with another model."
             .into();
     view.menu = vec![
-        entry("retry", Some(yunta_domain::drift::RETRY_AS_IT_WAS_LABEL)),
-        entry("rebind", Some(yunta_domain::drift::REBIND_LABEL)),
-        entry("stop", Some("Stop run")),
+        entry("retry", yunta_domain::drift::RETRY_AS_IT_WAS_LABEL),
+        entry("rebind", yunta_domain::drift::REBIND_LABEL),
+        entry("stop", "Stop run"),
     ];
     view.recommendation = None;
     view.plan = None;
@@ -204,7 +204,7 @@ fn verifies_total() {
                     builder_cannot_edit_proof: false,
                 }],
                 recommended: true,
-                label: None,
+                label: "Approve plan".into(),
                 grant: None,
             },
             DecisionMenuEntry {
@@ -219,7 +219,7 @@ fn verifies_total() {
                 settles_findings: BTreeMap::new(),
                 note_routing: Vec::new(),
                 recommended: false,
-                label: None,
+                label: "Adjust plan".into(),
                 grant: None,
             },
         ],
@@ -237,7 +237,7 @@ fn verifies_total() {
             proves: "Flag parses cleanly and routes to person store".into(),
             command: "test".into(),
             is_guard: false,
-            base_status: "red".into(),
+            base_status: yunta_domain::outline::BaseStatus::Red,
             proof_files: vec!["tests/pack_proof.rs".into()],
         }],
         proof_files,

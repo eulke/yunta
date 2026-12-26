@@ -397,7 +397,7 @@ nodes:
             let rebound = String::from_utf8_lossy(&rebound.stdout);
             assert!(
                 rebound.contains(
-                    "applied runners.builder  Latest Opus on Claude Code -> GPT 5.3 Codex"
+                    "Applied runners.builder  Latest Opus on Claude Code -> GPT 5.3 Codex"
                 ),
                 "the answer names what it applied: {rebound}"
             );
@@ -858,11 +858,11 @@ nodes:
         for (args, granted) in [
             (
                 vec!["decide", run.as_str(), "grant"],
-                "granted node draft 7m 30s more of wall time",
+                "Granted draft 7m 30s more of wall time",
             ),
             (
                 vec!["decide", run.as_str(), "grant", "--text", "10m"],
-                "granted node draft 10m more of wall time",
+                "Granted draft 10m more of wall time",
             ),
         ] {
             let decided = run_bin_async(&sock, &proj, &args, &envs).await;
@@ -946,7 +946,7 @@ nodes:
         );
         let said = String::from_utf8_lossy(&granted.stdout);
         assert!(
-            said.contains("granted node plan-gate 10m more of wall time"),
+            said.contains("Granted plan-gate 10m more of wall time"),
             "the answer says the grant in the person's notation: {said}"
         );
         assert_eq!(wall_time_grants(), [600_000]);

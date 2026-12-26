@@ -170,6 +170,15 @@ describe("Work decisions", () => {
     expect(link.getAttribute("href")).toContain("/decisions/allowed");
     expect(screen.getByText("Needs you")).toBeTruthy();
   });
+
+  it("says that checks failed before a step that never started, and gives it no attempt", async () => {
+    const checks = { ...restricted, id: "checks", node: "ship", about_the_checks: true };
+    renderPending([{ ...checks, kind: "failure" }]);
+    const says = await screen.findByText("Checks failed before ship");
+    expect(says.parentElement?.textContent).toBe(
+      "Checks failed before ship · Waiting for an approver",
+    );
+  });
 });
 
 describe("the menu of a stopped run on the work page", () => {

@@ -29,6 +29,6 @@
      ┌ ◆ Allow change to edit docs/webhooks.md? ────────────────────────────────────────────────────────┐
      │   The request changes a sentence of the guide, and it is in docs/webhooks.md.                    │
      │ Add a note to your answer…                                                                       │
-     │                                                          2 [Deny → change]  1 [Approve → change] │
+     │                                                                            2 [Deny]  1 [Approve] │
      └──────────────────────────────────────────────────────────────────────────────────────────────────┘
   1 2 Answer  m Write  Tab Next  a Side chat  r Record  Esc Back  ? Keys

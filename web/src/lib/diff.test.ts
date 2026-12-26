@@ -1,13 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { RunView } from "../protocol/generated";
+import { codeReaderFromDisk } from "./codeReaderFromDisk";
 import {
+  type Code,
   type CodeEntry,
   computeIntralineRanges,
-  foldHelpers,
-  foldUnchanged,
+  foldRows,
   isFold,
+  readCode,
   rowsOfChange,
-  rowsOfPlannedCode,
+  rowsOfPlannedCode as rowsOfPlannedCodeBy,
   rowsOfText,
   sideBySide,
 } from "./diff";
@@ -15,7 +17,8 @@ import { formatRelativeExpiry, groupRuns, shortRunId } from "./format";
 
 const words = (entries: readonly CodeEntry[]) =>
   entries.map((entry) => (isFold(entry) ? entry.says : entry.text));
-const nobodyPins = () => false;
+const reader = codeReaderFromDisk();
+const rowsOfPlannedCode = (code: string) => rowsOfPlannedCodeBy(code, reader);
 
 describe("the lines of a plan's code", () => {
   it("reads a patch, and tells what changed inside a line", () => {
@@ -120,15 +123,40 @@ describe("a change side by side", () => {
   });
 });
 
-describe("the stretches a change left alone", () => {
+describe("what rests folded", () => {
   const lines = (count: number, from = 1) =>
     Array.from({ length: count }, (_, at) => ` line ${from + at}`);
-  const change = [...lines(12), "+added", ...lines(12, 13)];
-  const rows = rowsOfPlannedCode(["@@ -1,24 +1,25 @@", ...change].join("\n")).slice(1);
+  const change: Code = {
+    kind: "planned",
+    text: ["@@ -1,24 +1,25 @@", ...lines(12), "+added", ...lines(12, 13)].join("\n"),
+  };
+  const proof: Code = {
+    kind: "proof",
+    text: [
+      "fn make_fixture() -> usize {",
+      "    let a = 1;",
+      "    let b = 2;",
+      "    a + b",
+      "}",
+      "",
+      "#[test]",
+      "fn adds_the_fixture() {",
+      "    assert_eq!(make_fixture(), 3);",
+      "}",
+    ].join("\n"),
+  };
+  const shown = (code: Code, inSight: readonly number[] = []) => {
+    const { rows, folds } = readCode("tests/fixture.rs", code, reader);
+    return foldRows(rows, folds(inSight));
+  };
 
-  it("fold, but for three lines at each side of the change", () => {
-    expect(words(foldUnchanged(rows, nobodyPins))).toEqual([
-      "9 unchanged lines",
+  it("stands in the place of the lines it hides", () => {
+    expect(words(shown(change))).toEqual([
+      "@@ -1,24 +1,25 @@",
+      "line 1",
+      "line 2",
+      "line 3",
+      "6 unchanged lines",
       "line 10",
       "line 11",
       "line 12",
@@ -140,45 +168,19 @@ describe("the stretches a change left alone", () => {
     ]);
   });
 
-  it("stay open where a person chose a line or left a note", () => {
-    const open = foldUnchanged(rows, ({ text }) => text === "line 4");
-    expect(words(open).slice(0, 4)).toEqual(["line 1", "line 2", "line 3", "line 4"]);
-    expect(words(open).at(-1)).toBe("9 unchanged lines");
-  });
-
-  it("stay whole in code that changes nothing", () => {
-    const plain = rowsOfText(lines(40).join("\n"));
-    expect(foldUnchanged(plain, nobodyPins)).toEqual(plain);
-  });
-});
-
-describe("the helpers of a proof", () => {
-  const proof = [
-    "fn make_fixture() -> usize {",
-    "    let a = 1;",
-    "    let b = 2;",
-    "    a + b",
-    "}",
-    "",
-    "#[test]",
-    "fn adds_the_fixture() {",
-    "    assert_eq!(make_fixture(), 3);",
-    "}",
-  ].join("\n");
-
-  it("fold under their signature, and every line keeps its number", () => {
-    const [helper, ...rest] = foldHelpers(rowsOfText(proof), nobodyPins);
-    expect(helper && isFold(helper) ? [helper.id, helper.says] : null).toEqual([
+  it("leaves every line with its number, and gives the ones it hides", () => {
+    const [helper, ...rest] = shown(proof);
+    expect(helper && isFold(helper) ? [helper.id, helper.says, helper.rows.length] : null).toEqual([
       "1-5",
       "fn make_fixture() -> usize · 5 lines",
+      5,
     ]);
-    expect(words(rest)).toEqual(proof.split("\n").slice(5));
     expect(rest.map((entry) => (isFold(entry) ? null : entry.number))).toEqual([6, 7, 8, 9, 10]);
   });
 
-  it("stay open under a note", () => {
-    const rows = rowsOfText(proof);
-    expect(foldHelpers(rows, ({ number }) => number === 3)).toEqual(rows);
+  it("hides no line that has to stay in sight", () => {
+    expect(shown(proof, [3]).some(isFold)).toBe(false);
+    expect(words(shown(change, [5]))).not.toContain("6 unchanged lines");
   });
 });
 

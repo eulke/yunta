@@ -19,6 +19,6 @@
 ┌ ? Who reads this table? ────────────── 1 of 2 decisions ─┐
 │   check · reviewer waits for the answer.                 │
 │ Add a note to your answer…                               │
-│ Answer check · reviewer ▾       1 [Send answers → check] │
+│ Answer check · reviewer ▾               1 [Send answers] │
 └──────────────────────────────────────────────────────────┘
   1 Answer  m Write  Tab Next  a Side chat  Esc Back  ? Keys

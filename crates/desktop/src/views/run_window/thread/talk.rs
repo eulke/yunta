@@ -10,6 +10,7 @@ use std::rc::Rc;
 use gpui::SharedString;
 use yunta_domain::id::SessionId;
 use yunta_render::run_window::{Action, Said, ToolGroup, ToolRow};
+use yunta_render::voice::CallStatus;
 
 use super::super::piece::{Does, Piece, Telling, Voice};
 use super::super::roll::Row;
@@ -270,7 +271,7 @@ fn tools(
     }
     if works {
         // The line of a session at work says what it runs.
-        shown.retain(|call| call.status != "running");
+        shown.retain(|call| call.status != CallStatus::Running);
     }
     for (at, call) in shown.into_iter().enumerate() {
         one_call(tell, &format!("{name}/{at}"), call, air);
@@ -292,29 +293,9 @@ fn one_call(tell: &mut Telling, name: &str, call: &ToolRow, above: f32) {
     if !open {
         return;
     }
-    let held = &call.call;
-    let failed = call.status == "failed";
-    let result = (held.result.as_deref())
-        .filter(|result| !result.trim().is_empty())
-        .unwrap_or(match call.status {
-            "running" => "Waiting for the tool…",
-            "incomplete" => "No final status received.",
-            _ => "It printed nothing.",
-        });
-    let exit = held.exit_code.map(|code| code.to_string());
-    let facts: [(&str, Option<&str>); 5] = [
-        ("Tool", Some(&held.name)),
-        ("Command", held.command.as_deref()),
-        ("Arguments", held.arguments.as_deref()),
-        ("Exit code", exit.as_deref()),
-        (if failed { "Error" } else { "Result" }, Some(result)),
-    ];
-    for (fact, value) in facts {
-        let Some(value) = value else {
-            continue;
-        };
+    for (fact, value) in call.facts() {
         tell.say(&format!("{name}/{fact}"), 6., Voice::Soft, fact);
-        printed(tell, &format!("{name}/{fact}/text"), value, 2.);
+        printed(tell, &format!("{name}/{fact}/text"), &value, 2.);
     }
 }
 

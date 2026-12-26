@@ -77,4 +77,9 @@ describe("Inbox", () => {
     expect(title(failed, "other")).toContain("Details unavailable");
     expect(title(run("older"), "check")).toContain("Details unavailable");
   });
+  it("says the checks failed of a step that never started", () => {
+    const decision = { ...gate("1"), node: "ship", about_the_checks: true };
+    const view = run("g", { decisions: [decision] });
+    expect(caseTitle({ run: view, decision, key: "g" })).toBe("Checks failed before ship");
+  });
 });

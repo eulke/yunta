@@ -59,7 +59,7 @@ import {
   useRuns,
   useWorkspaceAccess,
 } from "../../protocol/queries";
-import { focusStep, reviewLabel, runDecision, statusOf } from "../runs/runView";
+import { checksFailed, focusStep, reviewLabel, runDecision, statusOf } from "../runs/runView";
 import { InitiativesTab } from "./InitiativesTab";
 import { MergeQueueTab } from "./MergeQueueTab";
 import { WorkItems } from "./WorkItems";
@@ -800,6 +800,7 @@ function RunListRow({
   const openDecision = runDecision(run, canApprove);
   const historyState = { runList: { filters, id: run.id } };
   const incident = openDecision?.kind === "failure";
+  const checks = openDecision ? checksFailed(openDecision) : null;
   const failed = run.failures?.findLast((f) => !openDecision || f.node === openDecision.node);
   const live = run.status === "running" && run.sessions.some((s) => s.active && !s.parked);
   const stopReasonText = formatStopReason(run.stop_reason);
@@ -951,10 +952,10 @@ function RunListRow({
                         : "font-medium text-ink-body"
                   }
                 >
-                  {incident ? "Step failed" : statusOf(run, openDecision, canApprove)}
+                  {checks ?? (incident ? "Step failed" : statusOf(run, openDecision, canApprove))}
                 </span>
-                {node && <> · {node}</>}
-                {failed && (incident || run.status === "stopped") ? (
+                {node && !checks && <> · {node}</>}
+                {failed && !checks && (incident || run.status === "stopped") ? (
                   <span>
                     {" "}
                     · Attempt {failed.visit}

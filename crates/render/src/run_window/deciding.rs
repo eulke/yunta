@@ -512,10 +512,7 @@ impl RunWindow {
                 _ => Vec::new(),
             });
         } else if let Some(error) = &desk.unread {
-            lines.push(TonedLine::bad(format!(
-                "Could not read what it offers. {}",
-                error.fix
-            )));
+            lines.push(TonedLine::bad(unread_says("what it offers", error)));
         } else {
             lines.push(TonedLine::plain(READING_OPTIONS));
         }
@@ -531,6 +528,7 @@ impl RunWindow {
         lines
     }
 
+    /// The options of `decision`. The menu names first what goes forward, and it stands last.
     pub(super) fn option_buttons(
         &self,
         decision: &DecisionId,
@@ -542,10 +540,9 @@ impl RunWindow {
             return Vec::new();
         };
         let main = main_option(&view.menu, written).filter(|_| !asks);
-        let options = view.menu.iter().flat_map(|entry| {
-            let words = option_words(&entry.option, entry.label.as_deref());
+        let options = view.menu.iter().rev().flat_map(|entry| {
+            let words = entry.label.clone();
             let carries = written && entry.to_node.is_some();
-            let to = entry.to_node.as_ref().or_else(|| entry.next_nodes.first());
             let option = Button {
                 press: Press::Option(entry.option.clone()),
                 label: if carries {
@@ -553,7 +550,7 @@ impl RunWindow {
                 } else {
                     words
                 },
-                to: to.map(ToString::to_string),
+                to: leads_to(view, entry).map(ToString::to_string),
                 main: main == Some(&entry.option),
                 recommended: entry.recommended,
                 off: (!entry.offered).then(|| {
@@ -562,13 +559,11 @@ impl RunWindow {
                 }),
                 model: None,
             };
-            if entry.option.as_str() != RETRY {
-                return vec![option];
+            if entry.option.as_str() == RETRY {
+                self.ways_on(option)
+            } else {
+                vec![option]
             }
-            // What goes forward comes first among the options.
-            let mut ways_on = self.ways_on(option);
-            ways_on.reverse();
-            ways_on
         });
         options.collect()
     }
@@ -909,6 +904,20 @@ impl RunWindow {
             _ => Reaction::default(),
         }
     }
+}
+
+/// Whether `entry` starts the step the decision is about and no other, which the box says already.
+/// A decision about the checks that failed before a step is not about that step.
+pub(super) fn repeats_its_step(view: &DecisionView, entry: &DecisionMenuEntry) -> bool {
+    let its_own = matches!(entry.next_nodes.as_slice(), [next] if *next == view.node);
+    its_own && !view.about_the_checks
+}
+
+/// The step `entry` leads to, which its button names after an arrow.
+fn leads_to<'a>(view: &DecisionView, entry: &'a DecisionMenuEntry) -> Option<&'a NodePath> {
+    let next = || entry.next_nodes.first();
+    let next = next().filter(|_| !repeats_its_step(view, entry));
+    entry.to_node.as_ref().or(next)
 }
 
 /// The option the box's own key presses. With words it is the one that sends work back, since it

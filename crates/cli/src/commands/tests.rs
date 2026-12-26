@@ -1276,6 +1276,27 @@ async fn terminal_status_explains_waiting_access_while_pipes_keep_the_run_view()
     );
 }
 
+/// The step the checks stand before never started, so the run has no failure of it to tell.
+/// Reached by: `crates/render/src/views.rs`, `crates/testkit/data/run_thread.json`
+#[cfg(unix)]
+#[tokio::test]
+async fn status_says_that_the_checks_failed_and_before_which_step() {
+    let recorded = yunta_testkit::run_thread::RecordedRun::in_state("checks_failed").unwrap();
+    let id = recorded.run.id.as_str();
+    let args = argv(&["status", id, "--no-tui", "--color", "never"]);
+    let tx = RecordingTransport::new(json!(recorded.run));
+    let mut tty = StreamContext::non_tty();
+    tty.stdout_tty = true;
+    let out = run_cli_with_context(&args, &tx, tty).await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    let says = out.stdout;
+    assert!(says.contains("\nChecks failed before ship\n"), "{says}");
+    assert!(!says.contains("Last failure"), "{says}");
+    let pipe = run_cli_with_context(&args, &tx, StreamContext::non_tty()).await;
+    let says = pipe.stdout;
+    assert!(says.contains("Checks failed before ship"), "{says}");
+}
+
 #[tokio::test]
 async fn run_detach_returns_immediately_while_non_detach_follows_until_settled() {
     let preflight = json!({
@@ -3181,6 +3202,7 @@ async fn a_failure_of_the_checks_is_not_told_as_one_of_the_step() {
         kind: decision.kind,
         node: decision.node.clone(),
         open: true,
+        about_the_checks: false,
         can_resolve: Some(true),
         note_count: 0,
         resolved_option: None,
@@ -3283,6 +3305,7 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
         kind: DecisionKind::Gate,
         node: NodePath::parse("untrusted-entry").unwrap(),
         open: true,
+        about_the_checks: false,
         can_resolve: Some(true),
         note_count: 0,
         resolved_option: None,
@@ -3313,7 +3336,7 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
                 settles_findings: BTreeMap::new(),
                 note_routing: vec![],
                 recommended: false,
-                label: None,
+                label: "Approve".to_string(),
                 grant: None,
             }],
             recommendation: None,
@@ -4740,8 +4763,8 @@ async fn a_retry_sends_the_model_it_goes_on_with() {
         "id": decision, "run": run, "kind": "failure", "node": "fix", "open": true,
         "question": "fix failed: quota exhausted", "stopped_on": stopped_on(),
         "menu": [{
-            "option": "retry", "offered": true, "next_nodes": [], "settles_findings": {},
-            "note_routing": [], "recommended": false,
+            "option": "retry", "label": "Retry step", "offered": true, "next_nodes": [],
+            "settles_findings": {}, "note_routing": [], "recommended": false,
         }],
     });
     let answer = [
@@ -4837,7 +4860,7 @@ async fn a_grant_whose_resume_is_refused_says_that_it_stands() {
     let run = RunId::example();
     let granted = json!({
         "run": sample_run_view(RunStatus::Stopped),
-        "granted": "granted the run 5 more node visits",
+        "granted": "Granted the run 5 more visits",
     });
     let refusal = ProtocolError::invalid("unknown_model", "Claude Code has no Opus 9.");
     for json in [false, true] {
@@ -4851,7 +4874,7 @@ async fn a_grant_whose_resume_is_refused_says_that_it_stands() {
         let said = words.collect::<Vec<_>>().join(" ");
         assert!(
             said.contains(
-                "Claude Code has no Opus 9. This command granted the run 5 more node visits, \
+                "Claude Code has no Opus 9. Granted the run 5 more visits, \
                  and that stands: try again without --grant."
             ),
             "{said}"

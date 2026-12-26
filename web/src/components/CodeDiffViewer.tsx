@@ -11,12 +11,12 @@ import {
   useRef,
   useState,
 } from "react";
+import type { Fold } from "../lib/codeReader";
 import {
   type CodeEntry,
   type CodePair,
   type CodeRow,
-  foldHelpers,
-  foldUnchanged,
+  foldRows,
   type InlineRange,
   isFold,
   sideBySide,
@@ -44,8 +44,8 @@ export interface CodeDiffViewerProps {
   /** Names the block and tells its language. */
   path: string;
   rows: readonly CodeRow[];
-  /** What rests folded: the long stretches a change left alone, or the helpers of a proof. */
-  folds: "unchanged" | "helpers";
+  /** What rests folded of the rows, counted from 1, while the ones it gets stay in sight. */
+  folds: (inSight: readonly number[]) => readonly Fold[];
   /** Whether it can stand side by side: the lines of a change. */
   isChange?: boolean;
   chosen: ChosenLines | null;
@@ -77,8 +77,9 @@ export const CodeDiffViewer = memo(function CodeDiffViewer({
   const tokens = useTokens(path, rows);
 
   const entries = useMemo(() => {
-    const pinned = (row: CodeRow) => isIn(chosen, row) || Boolean(noteOn?.(row));
-    return folds === "helpers" ? foldHelpers(rows, pinned) : foldUnchanged(rows, pinned);
+    // A person chose it, or it has a note.
+    const inSight = rows.flatMap((row, at) => (isIn(chosen, row) || noteOn?.(row) ? [at + 1] : []));
+    return foldRows(rows, folds(inSight));
   }, [rows, folds, chosen, noteOn]);
 
   // Lines that an address or a citation chose come into sight. The ones a person points at are.

@@ -1,34 +1,54 @@
 import { useCallback, useMemo } from "react";
 import { type ChosenLines, CodeDiffViewer, wordsOf } from "../../../components/CodeDiffViewer";
-import type { CodeRow } from "../../../lib/diff";
+import { useCodeReader } from "../../../lib/codeReader";
+import { type Code, type CodeRow, type ReadCode, readCode } from "../../../lib/diff";
 import { partKey } from "../../../lib/format";
 import type { Part } from "../../../protocol/generated";
 import { useRunScreen } from "../runScreen";
 import { BASE_LINES, type Chosen } from "./evidence";
 import { Note, PlaceActs, useNotesOn } from "./PlaceActs";
 
-/** Lines of code a person quotes and asks about, with the notes on them. */
-export function QuotableCode({
-  path,
-  rows,
-  folds,
-  isChange = false,
-  part,
-  document,
-  block,
-  chosen,
-}: {
+interface Quotable {
   path: string;
-  rows: readonly CodeRow[];
-  folds: "unchanged" | "helpers";
-  isChange?: boolean;
   part: Part;
   document: string | null;
   /** Its name in the address, among the blocks of the evidence. */
   block: string;
   /** What is chosen in it. */
   chosen: Chosen | null;
-}) {
+}
+
+/** Lines of code a person quotes and asks about, with the notes on them. */
+export function QuotableCode({ code, ...quotable }: Quotable & { code: Code }) {
+  const reader = useCodeReader();
+  const { path } = quotable;
+  // The same lines until they are others: everything painted under them follows.
+  const { kind } = code;
+  const held = code.kind === "change" ? code.lines : code.text;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `kind` and `held` are what `code` is
+  const read = useMemo(
+    () => (reader ? readCode(path, code, reader) : null),
+    [reader, path, kind, held],
+  );
+  if (!read) {
+    return (
+      <p role="status" className="run-quiet">
+        Reading the code…
+      </p>
+    );
+  }
+  return <QuotableLines {...quotable} read={read} isChange={kind === "change"} />;
+}
+
+function QuotableLines({
+  path,
+  read: { rows, folds },
+  isChange,
+  part,
+  document,
+  block,
+  chosen,
+}: Quotable & { read: ReadCode; isChange: boolean }) {
   const { choose } = useRunScreen();
   const lines = useMemo<ChosenLines | null>(
     () => (chosen ? { base: chosen.block === BASE_LINES, passage: chosen.passage } : null),

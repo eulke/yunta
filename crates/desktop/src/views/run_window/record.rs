@@ -10,19 +10,17 @@ mod usage;
 use gpui::SharedString;
 use jiff::tz::TimeZone;
 use yunta_domain::id::Timestamp;
+use yunta_render::run_window::record::{Fact, RECORD};
 
 pub(super) use events::{filters, Lines, Narrowed};
+pub(super) use usage::shows_prices;
 
 use super::evidence::Desk;
-use super::piece::{Telling, Voice};
+use super::piece::{NamedValue, Telling, Voice};
 use crate::run_window::RecordSection;
 
-/// What the page opens with, whatever its section.
-const INTRO: &str = "The run’s own record, in order. The thread is drawn from it. Side chat \
-                     questions never enter it.";
-
 pub(super) fn record(tell: &mut Telling, desk: &mut Desk, section: RecordSection) {
-    tell.say("intro", 0., Voice::Soft, INTRO);
+    tell.say("intro", 0., Voice::Soft, RECORD);
     let Some(run) = tell.screen.window.run() else {
         return;
     };
@@ -55,17 +53,17 @@ fn said_in(at: Timestamp, zone: TimeZone) -> String {
     }
 }
 
-/// `1234567` as `1,234,567`.
-fn grouped(count: u64) -> String {
-    let digits = count.to_string();
-    let mut said = String::with_capacity(digits.len() + digits.len() / 3);
-    for (at, digit) in digits.chars().enumerate() {
-        if at > 0 && (digits.len() - at).is_multiple_of(3) {
-            said.push(',');
+/// Facts as rows of names and values.
+fn named(facts: Vec<Fact>) -> Vec<NamedValue> {
+    let named = facts.into_iter().map(|fact| {
+        let value = NamedValue::new(fact.name, fact.value);
+        if fact.code {
+            value.mono()
+        } else {
+            value
         }
-        said.push(digit);
-    }
-    said
+    });
+    named.collect()
 }
 
 #[cfg(test)]
@@ -78,11 +76,5 @@ mod tests {
         assert_eq!(said_in(at, TimeZone::UTC), "Dec 24, 12:03:05");
         let three_hours_behind = TimeZone::fixed(jiff::tz::offset(-3));
         assert_eq!(said_in(at, three_hours_behind), "Dec 24, 09:03:05");
-    }
-
-    #[test]
-    fn a_count_is_said_by_thousands() {
-        let said = [0, 999, 1_000, 1_234_567].map(grouped);
-        assert_eq!(said, ["0", "999", "1,000", "1,234,567"]);
     }
 }

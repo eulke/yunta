@@ -10260,6 +10260,7 @@ mod run_change_tests {
             kind: DecisionKind::Gate,
             node: NodePath::parse("approve").expect("a node path"),
             open: true,
+            about_the_checks: false,
             can_resolve: None,
             note_count: 0,
             resolved_option: None,

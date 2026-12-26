@@ -462,7 +462,7 @@ pub fn line(entry: &ThreadEntry) -> String {
                     "; {}{by} {}, {}{change}",
                     task.id,
                     word(&task.state),
-                    task.proof
+                    task.proof.words()
                 )
             });
             let tasks: String = tasks.collect();

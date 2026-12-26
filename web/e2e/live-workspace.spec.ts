@@ -1173,10 +1173,10 @@ nodes:
     await expect(
       box.getByRole("heading", { name: "sort reached a limit. How should the run go on?" }),
     ).toBeVisible();
-    await expect(box.getByText("3 node visits, at its cap of 3.")).toBeVisible();
+    await expect(box.getByText("3 visits, at its limit of 3.")).toBeVisible();
     await expect(box.getByRole("textbox").first()).toHaveValue(amount);
     await signs(label);
-    await expect(box.getByText(/^Granted node sort /)).toBeVisible({ timeout: 10_000 });
+    await expect(box.getByText(/^Granted sort /)).toBeVisible({ timeout: 10_000 });
 
     // The granted visit runs the node again, which fails again: the run then stops.
     answered.push(decisionId);

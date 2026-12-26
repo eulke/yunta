@@ -1,9 +1,10 @@
 //! A plan with the state of its tasks. One that another round replaced is a line.
 
 use gpui::SharedString;
-use yunta_domain::document::{Part, PlanChoice, TasksDocument};
+use yunta_domain::document::{Part, PlanChoice};
 use yunta_domain::id::Digest;
 use yunta_protocol::thread::{PlanStanding, ThreadEntryBody};
+use yunta_render::run_window::evidence::{choice_adds, rest_says};
 use yunta_render::run_window::{plan_says, Quoted};
 
 use super::{fact, put_title, show, title, ENTRY};
@@ -75,9 +76,16 @@ pub(super) fn plan(tell: &mut Telling, body: &ThreadEntryBody) {
                 why(tell, &name, document, choice);
             }
         }
-        if let Some(says) = whole.and_then(|whole| the_rest(&whole.plan)) {
+        if let Some(says) = whole.and_then(|whole| rest_says(&whole.plan)) {
             let document = document.clone();
-            tell.press("rest", 0., Piece::Rest { document, says });
+            tell.press(
+                "rest",
+                0.,
+                Piece::Rest {
+                    document,
+                    says: says.into(),
+                },
+            );
         }
     });
 }
@@ -93,14 +101,8 @@ pub(in crate::views::run_window) fn why(
         id: choice.id.clone(),
     };
     tell.say(&format!("{name}/why"), 4., Voice::Body, choice.why.clone());
-    if !choice.alternatives.is_empty() {
-        let others = choice.alternatives.join(" · ");
-        let says = format!("Alternatives considered: {others}");
-        tell.say(&format!("{name}/others"), 4., Voice::Soft, says);
-    }
-    if !choice.answers.is_empty() {
-        let says = format!("Answers {}", choice.answers.join(", "));
-        tell.say(&format!("{name}/answers"), 4., Voice::Soft, says);
+    for (at, says) in choice_adds(choice).into_iter().enumerate() {
+        tell.say(&format!("{name}/adds:{at}"), 4., Voice::Soft, says);
     }
     tell.notes_on(name, 6., &part, None);
     let place = Quoted {
@@ -111,24 +113,4 @@ pub(in crate::views::run_window) fn why(
         words: choice.choice.clone(),
     };
     tell.acts(&format!("{name}/acts"), 8., place);
-}
-
-/// What the card leaves out: `How it works · 2 risks · 1 left out`.
-fn the_rest(plan: &TasksDocument) -> Option<SharedString> {
-    let explains = plan.design.is_some() || plan.description.is_some();
-    let risks = match plan.risks.len() {
-        0 => None,
-        1 => Some("1 risk".to_string()),
-        many => Some(format!("{many} risks")),
-    };
-    let left = plan.out_of_scope.len();
-    let says: Vec<String> = [
-        explains.then(|| "How it works".to_string()),
-        risks,
-        (left > 0).then(|| format!("{left} left out")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    (!says.is_empty()).then(|| says.join(" · ").into())
 }

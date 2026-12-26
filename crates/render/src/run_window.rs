@@ -15,6 +15,9 @@
 //! - `listening`: what the agents say, kept rows and live frames as one conversation.
 //! - `asking`: the side chat, which reads the run and never touches it.
 //! - `saying`: the words of the thread's entries that the daemon sends as facts.
+//! - [`evidence`]: what stands beside the thread says: a task and its proof, a finding, the round
+//!   before.
+//! - [`record`]: what the record of the run says: what it spent, its steps, its receipt.
 //!
 //! The daemon decides who can do what: a reader writes to the addressees `run.thread` lists and
 //! to nobody else. What a person typed stays with its addressee, so an entry that arrives, a
@@ -37,8 +40,10 @@
 mod asking;
 mod confirming;
 mod deciding;
+pub mod evidence;
 mod going_on;
 mod listening;
+pub mod record;
 mod saying;
 mod writing;
 
@@ -74,18 +79,21 @@ pub use deciding::{
 pub use going_on::ModelAct;
 pub use listening::{LiveLine, Said, ToolGroup, ToolRow, SILENT_AFTER_MS};
 pub use saying::{
-    changes_say, checks_say, decision_says, failure_says, files_say, follows_say, lines_changed,
-    message_says, outcome_rows, plan_says, span,
+    changes_say, checks_say, decision_says, failure_says, files_say, followed_says, follows_say,
+    lines_changed, message_says, moved_says, opened_says, outcome_rows, plan_says, reading_says,
+    span, unread_says,
 };
 pub use writing::{
-    AmountField, Button, MessageState, OutgoingMessage, Press, Quoted, Recipient, Writing,
-    WritingBox,
+    AmountField, Asks, Button, MessageState, OutgoingMessage, Press, Quoted, Quoting, Recipient,
+    Writing, WritingBox,
 };
 
 /// The button of the row of an open decision that is not in the box.
 pub const ANSWER: &str = "Answer";
 /// The button that reads the run again after it moved under a confirmation.
 pub const READ_AGAIN: &str = "Read again";
+/// Beside the button that signs, while the end of what it signs was not in sight.
+pub const READ_TO_THE_END: &str = "Read to the last line before you sign.";
 /// The two buttons of a message that did not arrive.
 pub const SEND_AGAIN: &str = "Send again";
 pub const TAKE_BACK: &str = "Edit";
@@ -408,7 +416,7 @@ impl Reading {
 }
 
 fn unread_line(error: &ProtocolError) -> TonedLine {
-    TonedLine::bad(format!("Could not read the run. {}", error.fix))
+    TonedLine::bad(unread_says("the run", error))
 }
 
 /// The window of one run, for one reader.
@@ -691,7 +699,7 @@ impl RunWindow {
         let offers_checkpoint = self.allows(&RunAct::ResumeFromCheckpoint);
         let lost = run.worker_recovery.as_ref();
         let mut lines: Vec<TonedLine> = Vec::new();
-        lines.extend(self.link_line());
+        lines.extend(self.link_state());
         lines.extend(self.unread.as_ref().map(unread_line));
         if let Some(recovery) = lost.filter(|_| confirming::waits_for_a_worker(run)) {
             lines.push(TonedLine::caution(format!(
@@ -955,18 +963,30 @@ impl RunWindow {
         asked.or_else(read).cloned().unwrap_or_default()
     }
 
-    /// Why nothing can be sent, while something keeps the screen from the run.
+    /// What keeps the screen from the run, for the header, which somebody who only reads has too.
+    fn link_state(&self) -> Option<TonedLine> {
+        let says = match &self.link {
+            Link::Online => return None,
+            Link::Offline => "Disconnected".to_string(),
+            Link::Resyncing => "Reconnected. Catching up with the run.".to_string(),
+            Link::Maintenance { reason } => format!("Yunta is in maintenance: {reason}"),
+        };
+        Some(TonedLine::caution(says))
+    }
+
+    /// The same where a person writes or signs, with what becomes of their words. The header may be
+    /// out of sight there, so it is said whole.
     fn link_line(&self) -> Option<TonedLine> {
-        match &self.link {
-            Link::Online => None,
-            Link::Offline => Some(TonedLine::caution(
-                "Disconnected. What you wrote stays here until you reconnect.",
-            )),
-            Link::Resyncing => Some(TonedLine::caution("Reconnected. Catching up with the run.")),
-            Link::Maintenance { reason } => Some(TonedLine::caution(format!(
-                "Yunta is in maintenance: {reason} What you wrote stays here."
-            ))),
-        }
+        let state = self.link_state()?;
+        Some(match &self.link {
+            Link::Offline => {
+                TonedLine::caution("Disconnected. What you wrote stays here until you reconnect.")
+            }
+            Link::Maintenance { .. } => {
+                TonedLine::caution(format!("{} What you wrote stays here.", state.text))
+            }
+            Link::Online | Link::Resyncing => state,
+        })
     }
 }
 
@@ -976,7 +996,7 @@ fn stop_words(reason: &StopReason, now: Timestamp) -> Option<String> {
     Some(match reason {
         StopReason::Person => return None,
         StopReason::Cap { cap } => {
-            format!("It reached its limit {}.", saying::limit_of(*cap))
+            format!("It reached its limit of {}.", cap.noun())
         }
         StopReason::ProviderLimit { come_back_at }
             if come_back_at.as_millis() > now.as_millis() =>
@@ -991,18 +1011,6 @@ fn stop_words(reason: &StopReason, now: Timestamp) -> Option<String> {
             format!("Something failed inside Yunta ({fault_id}).")
         }
     })
-}
-
-/// The words on an option, in sentence case as the thread says the one that was taken: the
-/// daemon's when it gives some, else its id.
-#[must_use]
-pub fn option_words(option: &OptionId, label: Option<&str>) -> String {
-    let words = label.map_or_else(|| option.as_str().replace(['_', '-'], " "), str::to_string);
-    let mut letters = words.chars();
-    match letters.next() {
-        Some(first) => first.to_uppercase().chain(letters).collect(),
-        None => words,
-    }
 }
 
 /// `one` for a single thing, `many` for any other count.

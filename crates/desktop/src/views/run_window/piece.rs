@@ -15,7 +15,7 @@ use yunta_domain::id::{DecisionId, Digest, RunId, SessionId, Timestamp};
 use yunta_protocol::thread::{ChangedFile, FactTone, StepState, ThreadTask};
 use yunta_protocol::views::FindingView;
 use yunta_render::run_window::{
-    Action, ChatAct, KeptNote, LineTone, NoteStanding, QuestionRow, Quoted, ToolRow,
+    Action, ChatAct, KeptNote, LineTone, NoteStanding, QuestionRow, Quoted, Quoting, ToolRow,
 };
 
 use super::evidence::code::CodeLine;
@@ -29,14 +29,6 @@ pub(super) const SECTION: f32 = 18.;
 
 /// Under the words of a card, before the line that parts them from what follows.
 const BEFORE_A_RULE: f32 = 12.;
-
-/// Enough letters of a commit to tell it from the others of a run, as `git` prints it.
-const SHORT_COMMIT: usize = 7;
-
-/// A commit as a person says it.
-pub(super) fn short_commit(commit: &str) -> String {
-    commit.chars().take(SHORT_COMMIT).collect()
-}
 
 /// What a press on a control does.
 #[derive(Debug, Clone, PartialEq)]
@@ -117,6 +109,16 @@ impl From<StepState> for Mark {
             StepState::Done => Self::Done,
             StepState::Failed => Self::Failed,
             StepState::Stopped => Self::Stopped,
+        }
+    }
+}
+
+impl From<LineTone> for Voice {
+    fn from(tone: LineTone) -> Self {
+        match tone {
+            LineTone::Plain | LineTone::Good => Self::Body,
+            LineTone::Caution => Self::Caution,
+            LineTone::Bad => Self::Bad,
         }
     }
 }
@@ -391,19 +393,11 @@ pub(super) struct EventLine {
     pub(super) by: SharedString,
 }
 
-/// What the box does with something a person points at.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct Quoting {
-    /// `Quote in note`. `None` where nobody writes.
-    pub(super) label: Option<&'static str>,
-    /// The place it holds.
-    pub(super) held: Option<String>,
-}
-
 /// Writes the rows of one column, from top to bottom.
 pub(super) struct Telling<'a> {
     pub(super) screen: &'a RunScreen,
-    quoting: &'a Quoting,
+    /// `None` where nobody writes.
+    quoting: Option<&'a Quoting>,
     notes: Vec<KeptNote>,
     of: SharedString,
     inset: f32,
@@ -411,7 +405,7 @@ pub(super) struct Telling<'a> {
 }
 
 impl<'a> Telling<'a> {
-    pub(super) fn new(screen: &'a RunScreen, quoting: &'a Quoting) -> Self {
+    pub(super) fn new(screen: &'a RunScreen, quoting: Option<&'a Quoting>) -> Self {
         Self {
             screen,
             quoting,
@@ -488,14 +482,9 @@ impl<'a> Telling<'a> {
     /// What a person does with `place`: takes it to the box, or asks about it.
     pub(super) fn acts(&mut self, name: &str, above: f32, place: Quoted) {
         let mut buttons = Vec::new();
-        if let Some(label) = self.quoting.label {
-            let held = self.quoting.held.as_deref() == Some(place.place().as_str());
-            let label = if held {
-                label.replacen("Quote", "Quoted", 1)
-            } else {
-                label.to_string()
-            };
-            buttons.push((label.into(), Does::Act(Action::Quote(place.clone()))));
+        if let Some(quoting) = self.quoting {
+            let label = quoting.words(&place).into();
+            buttons.push((label, Does::Act(Action::Quote(place.clone()))));
         }
         let ask = Does::Act(Action::Chat(ChatAct::About(place)));
         buttons.push(("Ask about this".into(), ask));

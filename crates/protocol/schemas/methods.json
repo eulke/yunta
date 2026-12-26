@@ -4101,6 +4101,10 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "about_the_checks": {
+                "description": "Whether the checks of a delivery failed and not the step at `node`, as\n[`DecisionView::about_the_checks`] says it.",
+                "type": "boolean"
+              },
               "can_resolve": {
                 "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
                 "type": [
@@ -4289,10 +4293,6 @@
             ],
             "type": "string"
           },
-          "FindingId": {
-            "description": "Unique ULID identifier of a review finding.",
-            "type": "string"
-          },
           "FindingSeverity": {
             "description": "Severity of a review finding, ordered from most severe to least severe.",
             "enum": [
@@ -4475,422 +4475,9 @@
             ],
             "type": "object"
           },
-          "NoteAnswerView": {
-            "description": "One session's answer to a carried person note.",
-            "properties": {
-              "commit": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "followed": {
-                "type": "boolean"
-              },
-              "session_id": {
-                "$ref": "#/$defs/SessionId"
-              },
-              "task_id": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "text": {
-                "type": "string"
-              },
-              "work_not_kept": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "session_id",
-              "followed",
-              "text",
-              "work_not_kept"
-            ],
-            "type": "object"
-          },
-          "NoteState": {
-            "description": "Derived delivery state of a person's note after a gate is answered.",
-            "enum": [
-              "pending",
-              "waiting_for_task",
-              "carried",
-              "reached_no_session"
-            ],
-            "type": "string"
-          },
-          "NoteView": {
-            "description": "One person note attached to a gate decision, hydrated with lines and answers.",
-            "properties": {
-              "answers": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/NoteAnswerView"
-                },
-                "type": "array"
-              },
-              "author": {
-                "type": "string"
-              },
-              "index": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "mine": {
-                "default": false,
-                "description": "The reader wrote it, whichever of their names it is under.",
-                "type": "boolean"
-              },
-              "part": {
-                "$ref": "#/$defs/Part"
-              },
-              "passage": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Passage"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "passage_status": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/PartDiffState"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "quoted_lines": {
-                "default": [],
-                "items": {
-                  "maxItems": 2,
-                  "minItems": 2,
-                  "prefixItems": [
-                    {
-                      "format": "uint",
-                      "minimum": 0,
-                      "type": "integer"
-                    },
-                    {
-                      "type": "string"
-                    }
-                  ],
-                  "type": "array"
-                },
-                "type": "array"
-              },
-              "state": {
-                "$ref": "#/$defs/NoteState"
-              },
-              "text": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "index",
-              "author",
-              "part",
-              "text",
-              "state"
-            ],
-            "type": "object"
-          },
           "OptionId": {
             "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
-          },
-          "Part": {
-            "description": "Closed set of addressable parts of a document or gate `shows` item.",
-            "oneOf": [
-              {
-                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
-                "properties": {
-                  "kind": {
-                    "const": "decision",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "plan",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "task",
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "change",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "shape",
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "name"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "proof",
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "proof_file",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "choices",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "id": {
-                    "$ref": "#/$defs/TaskId"
-                  },
-                  "kind": {
-                    "const": "choice",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "id"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "out_of_scope",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "risks",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "findings",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "id": {
-                    "$ref": "#/$defs/FindingId"
-                  },
-                  "kind": {
-                    "const": "finding",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "id"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "changed_file",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "index": {
-                    "format": "uint32",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "kind": {
-                    "const": "shown",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "index"
-                ],
-                "type": "object"
-              },
-              {
-                "description": "Disambiguated part inside the `index`-th shown item (`shown:<n>#<part>`).",
-                "properties": {
-                  "index": {
-                    "format": "uint32",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "inner": {
-                    "$ref": "#/$defs/Part"
-                  },
-                  "kind": {
-                    "const": "qualified_shown",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "index",
-                  "inner"
-                ],
-                "type": "object"
-              }
-            ]
-          },
-          "PartDiffState": {
-            "description": "Status of a part or passage when comparing two rounds of the same gate.",
-            "enum": [
-              "new",
-              "stands",
-              "changed",
-              "gone",
-              "settled"
-            ],
-            "type": "string"
-          },
-          "Passage": {
-            "description": "Inclusive 1-based range of consecutive lines or list items inside a [`Part`].\n\nNot Surco's `Span`, which is a styled text run.",
-            "properties": {
-              "end": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "start": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "start",
-              "end"
-            ],
-            "type": "object"
           },
           "ProjectId": {
             "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
@@ -5615,20 +5202,9 @@
             ],
             "type": "object"
           },
-          "TaskId": {
-            "description": "Identifier of a task inside a tasks document or choice inside a plan.",
-            "type": "string"
-          },
           "TaskView": {
             "description": "Folded state of one task within a `tasks` node.",
             "properties": {
-              "carried_notes": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/NoteView"
-                },
-                "type": "array"
-              },
               "commit": {
                 "type": [
                   "string",
@@ -6086,6 +5662,10 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "about_the_checks": {
+                "description": "Whether the checks of a delivery failed and not the step at `node`, as\n[`DecisionView::about_the_checks`] says it.",
+                "type": "boolean"
+              },
               "can_resolve": {
                 "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
                 "type": [
@@ -6274,10 +5854,6 @@
             ],
             "type": "string"
           },
-          "FindingId": {
-            "description": "Unique ULID identifier of a review finding.",
-            "type": "string"
-          },
           "FindingSeverity": {
             "description": "Severity of a review finding, ordered from most severe to least severe.",
             "enum": [
@@ -6460,422 +6036,9 @@
             ],
             "type": "object"
           },
-          "NoteAnswerView": {
-            "description": "One session's answer to a carried person note.",
-            "properties": {
-              "commit": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "followed": {
-                "type": "boolean"
-              },
-              "session_id": {
-                "$ref": "#/$defs/SessionId"
-              },
-              "task_id": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "text": {
-                "type": "string"
-              },
-              "work_not_kept": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "session_id",
-              "followed",
-              "text",
-              "work_not_kept"
-            ],
-            "type": "object"
-          },
-          "NoteState": {
-            "description": "Derived delivery state of a person's note after a gate is answered.",
-            "enum": [
-              "pending",
-              "waiting_for_task",
-              "carried",
-              "reached_no_session"
-            ],
-            "type": "string"
-          },
-          "NoteView": {
-            "description": "One person note attached to a gate decision, hydrated with lines and answers.",
-            "properties": {
-              "answers": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/NoteAnswerView"
-                },
-                "type": "array"
-              },
-              "author": {
-                "type": "string"
-              },
-              "index": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "mine": {
-                "default": false,
-                "description": "The reader wrote it, whichever of their names it is under.",
-                "type": "boolean"
-              },
-              "part": {
-                "$ref": "#/$defs/Part"
-              },
-              "passage": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Passage"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "passage_status": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/PartDiffState"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "quoted_lines": {
-                "default": [],
-                "items": {
-                  "maxItems": 2,
-                  "minItems": 2,
-                  "prefixItems": [
-                    {
-                      "format": "uint",
-                      "minimum": 0,
-                      "type": "integer"
-                    },
-                    {
-                      "type": "string"
-                    }
-                  ],
-                  "type": "array"
-                },
-                "type": "array"
-              },
-              "state": {
-                "$ref": "#/$defs/NoteState"
-              },
-              "text": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "index",
-              "author",
-              "part",
-              "text",
-              "state"
-            ],
-            "type": "object"
-          },
           "OptionId": {
             "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
-          },
-          "Part": {
-            "description": "Closed set of addressable parts of a document or gate `shows` item.",
-            "oneOf": [
-              {
-                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
-                "properties": {
-                  "kind": {
-                    "const": "decision",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "plan",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "task",
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "change",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "shape",
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "name"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "proof",
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "proof_file",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "choices",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "id": {
-                    "$ref": "#/$defs/TaskId"
-                  },
-                  "kind": {
-                    "const": "choice",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "id"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "out_of_scope",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "risks",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "findings",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "id": {
-                    "$ref": "#/$defs/FindingId"
-                  },
-                  "kind": {
-                    "const": "finding",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "id"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "changed_file",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "index": {
-                    "format": "uint32",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "kind": {
-                    "const": "shown",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "index"
-                ],
-                "type": "object"
-              },
-              {
-                "description": "Disambiguated part inside the `index`-th shown item (`shown:<n>#<part>`).",
-                "properties": {
-                  "index": {
-                    "format": "uint32",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "inner": {
-                    "$ref": "#/$defs/Part"
-                  },
-                  "kind": {
-                    "const": "qualified_shown",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "index",
-                  "inner"
-                ],
-                "type": "object"
-              }
-            ]
-          },
-          "PartDiffState": {
-            "description": "Status of a part or passage when comparing two rounds of the same gate.",
-            "enum": [
-              "new",
-              "stands",
-              "changed",
-              "gone",
-              "settled"
-            ],
-            "type": "string"
-          },
-          "Passage": {
-            "description": "Inclusive 1-based range of consecutive lines or list items inside a [`Part`].\n\nNot Surco's `Span`, which is a styled text run.",
-            "properties": {
-              "end": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "start": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "start",
-              "end"
-            ],
-            "type": "object"
           },
           "ProjectId": {
             "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
@@ -7600,20 +6763,9 @@
             ],
             "type": "object"
           },
-          "TaskId": {
-            "description": "Identifier of a task inside a tasks document or choice inside a plan.",
-            "type": "string"
-          },
           "TaskView": {
             "description": "Folded state of one task within a `tasks` node.",
             "properties": {
-              "carried_notes": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/NoteView"
-                },
-                "type": "array"
-              },
               "commit": {
                 "type": [
                   "string",
@@ -8085,6 +7237,10 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "about_the_checks": {
+                "description": "Whether the checks of a delivery failed and not the step at `node`, as\n[`DecisionView::about_the_checks`] says it.",
+                "type": "boolean"
+              },
               "can_resolve": {
                 "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
                 "type": [
@@ -8273,10 +7429,6 @@
             ],
             "type": "string"
           },
-          "FindingId": {
-            "description": "Unique ULID identifier of a review finding.",
-            "type": "string"
-          },
           "FindingSeverity": {
             "description": "Severity of a review finding, ordered from most severe to least severe.",
             "enum": [
@@ -8459,422 +7611,9 @@
             ],
             "type": "object"
           },
-          "NoteAnswerView": {
-            "description": "One session's answer to a carried person note.",
-            "properties": {
-              "commit": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "followed": {
-                "type": "boolean"
-              },
-              "session_id": {
-                "$ref": "#/$defs/SessionId"
-              },
-              "task_id": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "text": {
-                "type": "string"
-              },
-              "work_not_kept": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "session_id",
-              "followed",
-              "text",
-              "work_not_kept"
-            ],
-            "type": "object"
-          },
-          "NoteState": {
-            "description": "Derived delivery state of a person's note after a gate is answered.",
-            "enum": [
-              "pending",
-              "waiting_for_task",
-              "carried",
-              "reached_no_session"
-            ],
-            "type": "string"
-          },
-          "NoteView": {
-            "description": "One person note attached to a gate decision, hydrated with lines and answers.",
-            "properties": {
-              "answers": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/NoteAnswerView"
-                },
-                "type": "array"
-              },
-              "author": {
-                "type": "string"
-              },
-              "index": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "mine": {
-                "default": false,
-                "description": "The reader wrote it, whichever of their names it is under.",
-                "type": "boolean"
-              },
-              "part": {
-                "$ref": "#/$defs/Part"
-              },
-              "passage": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Passage"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "passage_status": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/PartDiffState"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "quoted_lines": {
-                "default": [],
-                "items": {
-                  "maxItems": 2,
-                  "minItems": 2,
-                  "prefixItems": [
-                    {
-                      "format": "uint",
-                      "minimum": 0,
-                      "type": "integer"
-                    },
-                    {
-                      "type": "string"
-                    }
-                  ],
-                  "type": "array"
-                },
-                "type": "array"
-              },
-              "state": {
-                "$ref": "#/$defs/NoteState"
-              },
-              "text": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "index",
-              "author",
-              "part",
-              "text",
-              "state"
-            ],
-            "type": "object"
-          },
           "OptionId": {
             "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
-          },
-          "Part": {
-            "description": "Closed set of addressable parts of a document or gate `shows` item.",
-            "oneOf": [
-              {
-                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
-                "properties": {
-                  "kind": {
-                    "const": "decision",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "plan",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "task",
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "change",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "shape",
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "name"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "proof",
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "proof_file",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "choices",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "id": {
-                    "$ref": "#/$defs/TaskId"
-                  },
-                  "kind": {
-                    "const": "choice",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "id"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "out_of_scope",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "risks",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "findings",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "id": {
-                    "$ref": "#/$defs/FindingId"
-                  },
-                  "kind": {
-                    "const": "finding",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "id"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "changed_file",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "index": {
-                    "format": "uint32",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "kind": {
-                    "const": "shown",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "index"
-                ],
-                "type": "object"
-              },
-              {
-                "description": "Disambiguated part inside the `index`-th shown item (`shown:<n>#<part>`).",
-                "properties": {
-                  "index": {
-                    "format": "uint32",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "inner": {
-                    "$ref": "#/$defs/Part"
-                  },
-                  "kind": {
-                    "const": "qualified_shown",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "index",
-                  "inner"
-                ],
-                "type": "object"
-              }
-            ]
-          },
-          "PartDiffState": {
-            "description": "Status of a part or passage when comparing two rounds of the same gate.",
-            "enum": [
-              "new",
-              "stands",
-              "changed",
-              "gone",
-              "settled"
-            ],
-            "type": "string"
-          },
-          "Passage": {
-            "description": "Inclusive 1-based range of consecutive lines or list items inside a [`Part`].\n\nNot Surco's `Span`, which is a styled text run.",
-            "properties": {
-              "end": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "start": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "start",
-              "end"
-            ],
-            "type": "object"
           },
           "ProjectId": {
             "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
@@ -9797,20 +8536,9 @@
             ],
             "type": "object"
           },
-          "TaskId": {
-            "description": "Identifier of a task inside a tasks document or choice inside a plan.",
-            "type": "string"
-          },
           "TaskView": {
             "description": "Folded state of one task within a `tasks` node.",
             "properties": {
-              "carried_notes": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/NoteView"
-                },
-                "type": "array"
-              },
               "commit": {
                 "type": [
                   "string",
@@ -10121,6 +8849,10 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "about_the_checks": {
+                "description": "Whether the checks of a delivery failed and not the step at `node`, as\n[`DecisionView::about_the_checks`] says it.",
+                "type": "boolean"
+              },
               "can_resolve": {
                 "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
                 "type": [
@@ -10309,10 +9041,6 @@
             ],
             "type": "string"
           },
-          "FindingId": {
-            "description": "Unique ULID identifier of a review finding.",
-            "type": "string"
-          },
           "FindingSeverity": {
             "description": "Severity of a review finding, ordered from most severe to least severe.",
             "enum": [
@@ -10495,422 +9223,9 @@
             ],
             "type": "object"
           },
-          "NoteAnswerView": {
-            "description": "One session's answer to a carried person note.",
-            "properties": {
-              "commit": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "followed": {
-                "type": "boolean"
-              },
-              "session_id": {
-                "$ref": "#/$defs/SessionId"
-              },
-              "task_id": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "text": {
-                "type": "string"
-              },
-              "work_not_kept": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "session_id",
-              "followed",
-              "text",
-              "work_not_kept"
-            ],
-            "type": "object"
-          },
-          "NoteState": {
-            "description": "Derived delivery state of a person's note after a gate is answered.",
-            "enum": [
-              "pending",
-              "waiting_for_task",
-              "carried",
-              "reached_no_session"
-            ],
-            "type": "string"
-          },
-          "NoteView": {
-            "description": "One person note attached to a gate decision, hydrated with lines and answers.",
-            "properties": {
-              "answers": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/NoteAnswerView"
-                },
-                "type": "array"
-              },
-              "author": {
-                "type": "string"
-              },
-              "index": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "mine": {
-                "default": false,
-                "description": "The reader wrote it, whichever of their names it is under.",
-                "type": "boolean"
-              },
-              "part": {
-                "$ref": "#/$defs/Part"
-              },
-              "passage": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Passage"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "passage_status": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/PartDiffState"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "quoted_lines": {
-                "default": [],
-                "items": {
-                  "maxItems": 2,
-                  "minItems": 2,
-                  "prefixItems": [
-                    {
-                      "format": "uint",
-                      "minimum": 0,
-                      "type": "integer"
-                    },
-                    {
-                      "type": "string"
-                    }
-                  ],
-                  "type": "array"
-                },
-                "type": "array"
-              },
-              "state": {
-                "$ref": "#/$defs/NoteState"
-              },
-              "text": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "index",
-              "author",
-              "part",
-              "text",
-              "state"
-            ],
-            "type": "object"
-          },
           "OptionId": {
             "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
-          },
-          "Part": {
-            "description": "Closed set of addressable parts of a document or gate `shows` item.",
-            "oneOf": [
-              {
-                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
-                "properties": {
-                  "kind": {
-                    "const": "decision",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "plan",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "task",
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "change",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "shape",
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "name"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "proof",
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "proof_file",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "choices",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "id": {
-                    "$ref": "#/$defs/TaskId"
-                  },
-                  "kind": {
-                    "const": "choice",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "id"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "out_of_scope",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "risks",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "findings",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "id": {
-                    "$ref": "#/$defs/FindingId"
-                  },
-                  "kind": {
-                    "const": "finding",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "id"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "changed_file",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "index": {
-                    "format": "uint32",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "kind": {
-                    "const": "shown",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "index"
-                ],
-                "type": "object"
-              },
-              {
-                "description": "Disambiguated part inside the `index`-th shown item (`shown:<n>#<part>`).",
-                "properties": {
-                  "index": {
-                    "format": "uint32",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "inner": {
-                    "$ref": "#/$defs/Part"
-                  },
-                  "kind": {
-                    "const": "qualified_shown",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "index",
-                  "inner"
-                ],
-                "type": "object"
-              }
-            ]
-          },
-          "PartDiffState": {
-            "description": "Status of a part or passage when comparing two rounds of the same gate.",
-            "enum": [
-              "new",
-              "stands",
-              "changed",
-              "gone",
-              "settled"
-            ],
-            "type": "string"
-          },
-          "Passage": {
-            "description": "Inclusive 1-based range of consecutive lines or list items inside a [`Part`].\n\nNot Surco's `Span`, which is a styled text run.",
-            "properties": {
-              "end": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "start": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "start",
-              "end"
-            ],
-            "type": "object"
           },
           "ProjectId": {
             "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
@@ -11635,20 +9950,9 @@
             ],
             "type": "object"
           },
-          "TaskId": {
-            "description": "Identifier of a task inside a tasks document or choice inside a plan.",
-            "type": "string"
-          },
           "TaskView": {
             "description": "Folded state of one task within a `tasks` node.",
             "properties": {
-              "carried_notes": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/NoteView"
-                },
-                "type": "array"
-              },
               "commit": {
                 "type": [
                   "string",
@@ -12233,6 +10537,10 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "about_the_checks": {
+                "description": "Whether the checks of a delivery failed and not the step at `node`, as\n[`DecisionView::about_the_checks`] says it.",
+                "type": "boolean"
+              },
               "can_resolve": {
                 "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
                 "type": [
@@ -12421,10 +10729,6 @@
             ],
             "type": "string"
           },
-          "FindingId": {
-            "description": "Unique ULID identifier of a review finding.",
-            "type": "string"
-          },
           "FindingSeverity": {
             "description": "Severity of a review finding, ordered from most severe to least severe.",
             "enum": [
@@ -12607,422 +10911,9 @@
             ],
             "type": "object"
           },
-          "NoteAnswerView": {
-            "description": "One session's answer to a carried person note.",
-            "properties": {
-              "commit": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "followed": {
-                "type": "boolean"
-              },
-              "session_id": {
-                "$ref": "#/$defs/SessionId"
-              },
-              "task_id": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "text": {
-                "type": "string"
-              },
-              "work_not_kept": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "session_id",
-              "followed",
-              "text",
-              "work_not_kept"
-            ],
-            "type": "object"
-          },
-          "NoteState": {
-            "description": "Derived delivery state of a person's note after a gate is answered.",
-            "enum": [
-              "pending",
-              "waiting_for_task",
-              "carried",
-              "reached_no_session"
-            ],
-            "type": "string"
-          },
-          "NoteView": {
-            "description": "One person note attached to a gate decision, hydrated with lines and answers.",
-            "properties": {
-              "answers": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/NoteAnswerView"
-                },
-                "type": "array"
-              },
-              "author": {
-                "type": "string"
-              },
-              "index": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "mine": {
-                "default": false,
-                "description": "The reader wrote it, whichever of their names it is under.",
-                "type": "boolean"
-              },
-              "part": {
-                "$ref": "#/$defs/Part"
-              },
-              "passage": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Passage"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "passage_status": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/PartDiffState"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "quoted_lines": {
-                "default": [],
-                "items": {
-                  "maxItems": 2,
-                  "minItems": 2,
-                  "prefixItems": [
-                    {
-                      "format": "uint",
-                      "minimum": 0,
-                      "type": "integer"
-                    },
-                    {
-                      "type": "string"
-                    }
-                  ],
-                  "type": "array"
-                },
-                "type": "array"
-              },
-              "state": {
-                "$ref": "#/$defs/NoteState"
-              },
-              "text": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "index",
-              "author",
-              "part",
-              "text",
-              "state"
-            ],
-            "type": "object"
-          },
           "OptionId": {
             "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
-          },
-          "Part": {
-            "description": "Closed set of addressable parts of a document or gate `shows` item.",
-            "oneOf": [
-              {
-                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
-                "properties": {
-                  "kind": {
-                    "const": "decision",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "plan",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "task",
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "change",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "shape",
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "name"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "proof",
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "proof_file",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "choices",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "id": {
-                    "$ref": "#/$defs/TaskId"
-                  },
-                  "kind": {
-                    "const": "choice",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "id"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "out_of_scope",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "risks",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "findings",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "id": {
-                    "$ref": "#/$defs/FindingId"
-                  },
-                  "kind": {
-                    "const": "finding",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "id"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "changed_file",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "index": {
-                    "format": "uint32",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "kind": {
-                    "const": "shown",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "index"
-                ],
-                "type": "object"
-              },
-              {
-                "description": "Disambiguated part inside the `index`-th shown item (`shown:<n>#<part>`).",
-                "properties": {
-                  "index": {
-                    "format": "uint32",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "inner": {
-                    "$ref": "#/$defs/Part"
-                  },
-                  "kind": {
-                    "const": "qualified_shown",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "index",
-                  "inner"
-                ],
-                "type": "object"
-              }
-            ]
-          },
-          "PartDiffState": {
-            "description": "Status of a part or passage when comparing two rounds of the same gate.",
-            "enum": [
-              "new",
-              "stands",
-              "changed",
-              "gone",
-              "settled"
-            ],
-            "type": "string"
-          },
-          "Passage": {
-            "description": "Inclusive 1-based range of consecutive lines or list items inside a [`Part`].\n\nNot Surco's `Span`, which is a styled text run.",
-            "properties": {
-              "end": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "start": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "start",
-              "end"
-            ],
-            "type": "object"
           },
           "ProjectId": {
             "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
@@ -13747,20 +11638,9 @@
             ],
             "type": "object"
           },
-          "TaskId": {
-            "description": "Identifier of a task inside a tasks document or choice inside a plan.",
-            "type": "string"
-          },
           "TaskView": {
             "description": "Folded state of one task within a `tasks` node.",
             "properties": {
-              "carried_notes": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/NoteView"
-                },
-                "type": "array"
-              },
               "commit": {
                 "type": [
                   "string",
@@ -14248,6 +12128,10 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "about_the_checks": {
+                "description": "Whether the checks of a delivery failed and not the step at `node`, as\n[`DecisionView::about_the_checks`] says it.",
+                "type": "boolean"
+              },
               "can_resolve": {
                 "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
                 "type": [
@@ -14436,10 +12320,6 @@
             ],
             "type": "string"
           },
-          "FindingId": {
-            "description": "Unique ULID identifier of a review finding.",
-            "type": "string"
-          },
           "FindingSeverity": {
             "description": "Severity of a review finding, ordered from most severe to least severe.",
             "enum": [
@@ -14622,422 +12502,9 @@
             ],
             "type": "object"
           },
-          "NoteAnswerView": {
-            "description": "One session's answer to a carried person note.",
-            "properties": {
-              "commit": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "followed": {
-                "type": "boolean"
-              },
-              "session_id": {
-                "$ref": "#/$defs/SessionId"
-              },
-              "task_id": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "text": {
-                "type": "string"
-              },
-              "work_not_kept": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "session_id",
-              "followed",
-              "text",
-              "work_not_kept"
-            ],
-            "type": "object"
-          },
-          "NoteState": {
-            "description": "Derived delivery state of a person's note after a gate is answered.",
-            "enum": [
-              "pending",
-              "waiting_for_task",
-              "carried",
-              "reached_no_session"
-            ],
-            "type": "string"
-          },
-          "NoteView": {
-            "description": "One person note attached to a gate decision, hydrated with lines and answers.",
-            "properties": {
-              "answers": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/NoteAnswerView"
-                },
-                "type": "array"
-              },
-              "author": {
-                "type": "string"
-              },
-              "index": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "mine": {
-                "default": false,
-                "description": "The reader wrote it, whichever of their names it is under.",
-                "type": "boolean"
-              },
-              "part": {
-                "$ref": "#/$defs/Part"
-              },
-              "passage": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Passage"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "passage_status": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/PartDiffState"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "quoted_lines": {
-                "default": [],
-                "items": {
-                  "maxItems": 2,
-                  "minItems": 2,
-                  "prefixItems": [
-                    {
-                      "format": "uint",
-                      "minimum": 0,
-                      "type": "integer"
-                    },
-                    {
-                      "type": "string"
-                    }
-                  ],
-                  "type": "array"
-                },
-                "type": "array"
-              },
-              "state": {
-                "$ref": "#/$defs/NoteState"
-              },
-              "text": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "index",
-              "author",
-              "part",
-              "text",
-              "state"
-            ],
-            "type": "object"
-          },
           "OptionId": {
             "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
-          },
-          "Part": {
-            "description": "Closed set of addressable parts of a document or gate `shows` item.",
-            "oneOf": [
-              {
-                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
-                "properties": {
-                  "kind": {
-                    "const": "decision",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "plan",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "task",
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "change",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "shape",
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "name"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "proof",
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "proof_file",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "choices",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "id": {
-                    "$ref": "#/$defs/TaskId"
-                  },
-                  "kind": {
-                    "const": "choice",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "id"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "out_of_scope",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "risks",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "findings",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "id": {
-                    "$ref": "#/$defs/FindingId"
-                  },
-                  "kind": {
-                    "const": "finding",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "id"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "changed_file",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "index": {
-                    "format": "uint32",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "kind": {
-                    "const": "shown",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "index"
-                ],
-                "type": "object"
-              },
-              {
-                "description": "Disambiguated part inside the `index`-th shown item (`shown:<n>#<part>`).",
-                "properties": {
-                  "index": {
-                    "format": "uint32",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "inner": {
-                    "$ref": "#/$defs/Part"
-                  },
-                  "kind": {
-                    "const": "qualified_shown",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "index",
-                  "inner"
-                ],
-                "type": "object"
-              }
-            ]
-          },
-          "PartDiffState": {
-            "description": "Status of a part or passage when comparing two rounds of the same gate.",
-            "enum": [
-              "new",
-              "stands",
-              "changed",
-              "gone",
-              "settled"
-            ],
-            "type": "string"
-          },
-          "Passage": {
-            "description": "Inclusive 1-based range of consecutive lines or list items inside a [`Part`].\n\nNot Surco's `Span`, which is a styled text run.",
-            "properties": {
-              "end": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "start": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "start",
-              "end"
-            ],
-            "type": "object"
           },
           "ProjectId": {
             "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
@@ -15762,20 +13229,9 @@
             ],
             "type": "object"
           },
-          "TaskId": {
-            "description": "Identifier of a task inside a tasks document or choice inside a plan.",
-            "type": "string"
-          },
           "TaskView": {
             "description": "Folded state of one task within a `tasks` node.",
             "properties": {
-              "carried_notes": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/NoteView"
-                },
-                "type": "array"
-              },
               "commit": {
                 "type": [
                   "string",
@@ -16506,6 +13962,10 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "about_the_checks": {
+                "description": "Whether the checks of a delivery failed and not the step at `node`, as\n[`DecisionView::about_the_checks`] says it.",
+                "type": "boolean"
+              },
               "can_resolve": {
                 "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
                 "type": [
@@ -16694,10 +14154,6 @@
             ],
             "type": "string"
           },
-          "FindingId": {
-            "description": "Unique ULID identifier of a review finding.",
-            "type": "string"
-          },
           "FindingSeverity": {
             "description": "Severity of a review finding, ordered from most severe to least severe.",
             "enum": [
@@ -16880,422 +14336,9 @@
             ],
             "type": "object"
           },
-          "NoteAnswerView": {
-            "description": "One session's answer to a carried person note.",
-            "properties": {
-              "commit": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "followed": {
-                "type": "boolean"
-              },
-              "session_id": {
-                "$ref": "#/$defs/SessionId"
-              },
-              "task_id": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "text": {
-                "type": "string"
-              },
-              "work_not_kept": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "session_id",
-              "followed",
-              "text",
-              "work_not_kept"
-            ],
-            "type": "object"
-          },
-          "NoteState": {
-            "description": "Derived delivery state of a person's note after a gate is answered.",
-            "enum": [
-              "pending",
-              "waiting_for_task",
-              "carried",
-              "reached_no_session"
-            ],
-            "type": "string"
-          },
-          "NoteView": {
-            "description": "One person note attached to a gate decision, hydrated with lines and answers.",
-            "properties": {
-              "answers": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/NoteAnswerView"
-                },
-                "type": "array"
-              },
-              "author": {
-                "type": "string"
-              },
-              "index": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "mine": {
-                "default": false,
-                "description": "The reader wrote it, whichever of their names it is under.",
-                "type": "boolean"
-              },
-              "part": {
-                "$ref": "#/$defs/Part"
-              },
-              "passage": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Passage"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "passage_status": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/PartDiffState"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "quoted_lines": {
-                "default": [],
-                "items": {
-                  "maxItems": 2,
-                  "minItems": 2,
-                  "prefixItems": [
-                    {
-                      "format": "uint",
-                      "minimum": 0,
-                      "type": "integer"
-                    },
-                    {
-                      "type": "string"
-                    }
-                  ],
-                  "type": "array"
-                },
-                "type": "array"
-              },
-              "state": {
-                "$ref": "#/$defs/NoteState"
-              },
-              "text": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "index",
-              "author",
-              "part",
-              "text",
-              "state"
-            ],
-            "type": "object"
-          },
           "OptionId": {
             "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
-          },
-          "Part": {
-            "description": "Closed set of addressable parts of a document or gate `shows` item.",
-            "oneOf": [
-              {
-                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
-                "properties": {
-                  "kind": {
-                    "const": "decision",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "plan",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "task",
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "change",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "shape",
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "name"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "proof",
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "proof_file",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "choices",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "id": {
-                    "$ref": "#/$defs/TaskId"
-                  },
-                  "kind": {
-                    "const": "choice",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "id"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "out_of_scope",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "risks",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "findings",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "id": {
-                    "$ref": "#/$defs/FindingId"
-                  },
-                  "kind": {
-                    "const": "finding",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "id"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "changed_file",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "index": {
-                    "format": "uint32",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "kind": {
-                    "const": "shown",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "index"
-                ],
-                "type": "object"
-              },
-              {
-                "description": "Disambiguated part inside the `index`-th shown item (`shown:<n>#<part>`).",
-                "properties": {
-                  "index": {
-                    "format": "uint32",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "inner": {
-                    "$ref": "#/$defs/Part"
-                  },
-                  "kind": {
-                    "const": "qualified_shown",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "index",
-                  "inner"
-                ],
-                "type": "object"
-              }
-            ]
-          },
-          "PartDiffState": {
-            "description": "Status of a part or passage when comparing two rounds of the same gate.",
-            "enum": [
-              "new",
-              "stands",
-              "changed",
-              "gone",
-              "settled"
-            ],
-            "type": "string"
-          },
-          "Passage": {
-            "description": "Inclusive 1-based range of consecutive lines or list items inside a [`Part`].\n\nNot Surco's `Span`, which is a styled text run.",
-            "properties": {
-              "end": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "start": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "start",
-              "end"
-            ],
-            "type": "object"
           },
           "ProjectId": {
             "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
@@ -18218,20 +15261,9 @@
             ],
             "type": "object"
           },
-          "TaskId": {
-            "description": "Identifier of a task inside a tasks document or choice inside a plan.",
-            "type": "string"
-          },
           "TaskView": {
             "description": "Folded state of one task within a `tasks` node.",
             "properties": {
-              "carried_notes": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/NoteView"
-                },
-                "type": "array"
-              },
               "commit": {
                 "type": [
                   "string",
@@ -18394,7 +15426,7 @@
         "description": "Result of `run.grant`: the run the grant raised, and what it raised in a person's words.",
         "properties": {
           "granted": {
-            "description": "The amount read back with its unit and its scope:\n`granted node sort 7m 30s more of wall time`.",
+            "description": "The amount read back with its unit and its scope:\n`Granted sort 7m 30s more of wall time`.",
             "type": "string"
           },
           "run": {
@@ -18508,6 +15540,10 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "about_the_checks": {
+                "description": "Whether the checks of a delivery failed and not the step at `node`, as\n[`DecisionView::about_the_checks`] says it.",
+                "type": "boolean"
+              },
               "can_resolve": {
                 "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
                 "type": [
@@ -18696,10 +15732,6 @@
             ],
             "type": "string"
           },
-          "FindingId": {
-            "description": "Unique ULID identifier of a review finding.",
-            "type": "string"
-          },
           "FindingSeverity": {
             "description": "Severity of a review finding, ordered from most severe to least severe.",
             "enum": [
@@ -18882,422 +15914,9 @@
             ],
             "type": "object"
           },
-          "NoteAnswerView": {
-            "description": "One session's answer to a carried person note.",
-            "properties": {
-              "commit": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "followed": {
-                "type": "boolean"
-              },
-              "session_id": {
-                "$ref": "#/$defs/SessionId"
-              },
-              "task_id": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "text": {
-                "type": "string"
-              },
-              "work_not_kept": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "session_id",
-              "followed",
-              "text",
-              "work_not_kept"
-            ],
-            "type": "object"
-          },
-          "NoteState": {
-            "description": "Derived delivery state of a person's note after a gate is answered.",
-            "enum": [
-              "pending",
-              "waiting_for_task",
-              "carried",
-              "reached_no_session"
-            ],
-            "type": "string"
-          },
-          "NoteView": {
-            "description": "One person note attached to a gate decision, hydrated with lines and answers.",
-            "properties": {
-              "answers": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/NoteAnswerView"
-                },
-                "type": "array"
-              },
-              "author": {
-                "type": "string"
-              },
-              "index": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "mine": {
-                "default": false,
-                "description": "The reader wrote it, whichever of their names it is under.",
-                "type": "boolean"
-              },
-              "part": {
-                "$ref": "#/$defs/Part"
-              },
-              "passage": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Passage"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "passage_status": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/PartDiffState"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "quoted_lines": {
-                "default": [],
-                "items": {
-                  "maxItems": 2,
-                  "minItems": 2,
-                  "prefixItems": [
-                    {
-                      "format": "uint",
-                      "minimum": 0,
-                      "type": "integer"
-                    },
-                    {
-                      "type": "string"
-                    }
-                  ],
-                  "type": "array"
-                },
-                "type": "array"
-              },
-              "state": {
-                "$ref": "#/$defs/NoteState"
-              },
-              "text": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "index",
-              "author",
-              "part",
-              "text",
-              "state"
-            ],
-            "type": "object"
-          },
           "OptionId": {
             "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
-          },
-          "Part": {
-            "description": "Closed set of addressable parts of a document or gate `shows` item.",
-            "oneOf": [
-              {
-                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
-                "properties": {
-                  "kind": {
-                    "const": "decision",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "plan",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "task",
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "change",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "shape",
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "name"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "proof",
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "proof_file",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "choices",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "id": {
-                    "$ref": "#/$defs/TaskId"
-                  },
-                  "kind": {
-                    "const": "choice",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "id"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "out_of_scope",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "risks",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "findings",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "id": {
-                    "$ref": "#/$defs/FindingId"
-                  },
-                  "kind": {
-                    "const": "finding",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "id"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "changed_file",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "index": {
-                    "format": "uint32",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "kind": {
-                    "const": "shown",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "index"
-                ],
-                "type": "object"
-              },
-              {
-                "description": "Disambiguated part inside the `index`-th shown item (`shown:<n>#<part>`).",
-                "properties": {
-                  "index": {
-                    "format": "uint32",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "inner": {
-                    "$ref": "#/$defs/Part"
-                  },
-                  "kind": {
-                    "const": "qualified_shown",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "index",
-                  "inner"
-                ],
-                "type": "object"
-              }
-            ]
-          },
-          "PartDiffState": {
-            "description": "Status of a part or passage when comparing two rounds of the same gate.",
-            "enum": [
-              "new",
-              "stands",
-              "changed",
-              "gone",
-              "settled"
-            ],
-            "type": "string"
-          },
-          "Passage": {
-            "description": "Inclusive 1-based range of consecutive lines or list items inside a [`Part`].\n\nNot Surco's `Span`, which is a styled text run.",
-            "properties": {
-              "end": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "start": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "start",
-              "end"
-            ],
-            "type": "object"
           },
           "ProjectId": {
             "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
@@ -20022,20 +16641,9 @@
             ],
             "type": "object"
           },
-          "TaskId": {
-            "description": "Identifier of a task inside a tasks document or choice inside a plan.",
-            "type": "string"
-          },
           "TaskView": {
             "description": "Folded state of one task within a `tasks` node.",
             "properties": {
-              "carried_notes": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/NoteView"
-                },
-                "type": "array"
-              },
               "commit": {
                 "type": [
                   "string",
@@ -29353,6 +25961,33 @@
             "description": "Identifier of a task inside a tasks document or choice inside a plan.",
             "type": "string"
           },
+          "TaskProof": {
+            "description": "What is known of the proof of a task. Its words are what the row of the task says, and they\nare its value on the wire too, so whoever paints one never words it.",
+            "oneOf": [
+              {
+                "enum": [
+                  "no proof",
+                  "proof passes"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "with a proof",
+                "description": "It has one, and nobody has judged it.",
+                "type": "string"
+              },
+              {
+                "const": "proof fails today",
+                "description": "The work goes on, and the proof says that it is not there yet.",
+                "type": "string"
+              },
+              {
+                "const": "proof fails",
+                "description": "The work ended and the proof does not hold.",
+                "type": "string"
+              }
+            ]
+          },
           "ThreadEntry": {
             "description": "One row of the thread.",
             "properties": {
@@ -29890,8 +26525,7 @@
                 "type": "array"
               },
               "proof": {
-                "description": "`proof fails today`, `proof passes`, `no proof`.",
-                "type": "string"
+                "$ref": "#/$defs/TaskProof"
               },
               "sessions": {
                 "items": {
@@ -30237,7 +26871,7 @@
             "description": "Base judgment result for one criterion shown on a plan review gate.",
             "properties": {
               "base_status": {
-                "type": "string"
+                "$ref": "#/$defs/BaseStatus"
               },
               "command": {
                 "type": "string"
@@ -30271,6 +26905,17 @@
               "base_status"
             ],
             "type": "object"
+          },
+          "BaseStatus": {
+            "description": "What a check of a plan gave on the commit the work starts from. Not [`CriterionVerdict`], which\nthe log holds of every judgment, with its exit code or its reason: this one also says that\nnobody has run the check there.",
+            "enum": [
+              "pending",
+              "red",
+              "green",
+              "skipped",
+              "no_result"
+            ],
+            "type": "string"
           },
           "CommandName": {
             "description": "Identifier of a configured project command.",
@@ -30882,6 +27527,10 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "about_the_checks": {
+                "description": "Whether the checks of a delivery failed and not the step at `node`, as\n[`DecisionView::about_the_checks`] says it.",
+                "type": "boolean"
+              },
               "can_resolve": {
                 "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
                 "type": [
@@ -31346,7 +27995,7 @@
             "description": "Base judgment result for one criterion shown on a plan review gate.",
             "properties": {
               "base_status": {
-                "type": "string"
+                "$ref": "#/$defs/BaseStatus"
               },
               "command": {
                 "type": "string"
@@ -31380,6 +28029,17 @@
               "base_status"
             ],
             "type": "object"
+          },
+          "BaseStatus": {
+            "description": "What a check of a plan gave on the commit the work starts from. Not [`CriterionVerdict`], which\nthe log holds of every judgment, with its exit code or its reason: this one also says that\nnobody has run the check there.",
+            "enum": [
+              "pending",
+              "red",
+              "green",
+              "skipped",
+              "no_result"
+            ],
+            "type": "string"
           },
           "CapKind": {
             "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
@@ -31487,10 +28147,7 @@
               },
               "label": {
                 "description": "What the option is called, in sentence case: as its workflow names it, or as the engine\ndoes, with the amount and scope a grant proposes. The thread says the same once it is taken.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": "string"
               },
               "max_rounds": {
                 "format": "uint32",
@@ -31570,7 +28227,8 @@
             "required": [
               "option",
               "offered",
-              "recommended"
+              "recommended",
+              "label"
             ],
             "type": "object"
           },
@@ -32236,8 +28894,7 @@
               "new",
               "stands",
               "changed",
-              "gone",
-              "settled"
+              "gone"
             ],
             "type": "string"
           },
@@ -33407,7 +30064,7 @@
             "description": "Base judgment result for one criterion shown on a plan review gate.",
             "properties": {
               "base_status": {
-                "type": "string"
+                "$ref": "#/$defs/BaseStatus"
               },
               "command": {
                 "type": "string"
@@ -33441,6 +30098,17 @@
               "base_status"
             ],
             "type": "object"
+          },
+          "BaseStatus": {
+            "description": "What a check of a plan gave on the commit the work starts from. Not [`CriterionVerdict`], which\nthe log holds of every judgment, with its exit code or its reason: this one also says that\nnobody has run the check there.",
+            "enum": [
+              "pending",
+              "red",
+              "green",
+              "skipped",
+              "no_result"
+            ],
+            "type": "string"
           },
           "CapKind": {
             "description": "A limit that stops a node when the node reaches it. Each variant's amount, in a failure and\nin a grant, is in the unit named here; a person writes and reads it in the cap's\n`grant::Notation` instead.",
@@ -33548,10 +30216,7 @@
               },
               "label": {
                 "description": "What the option is called, in sentence case: as its workflow names it, or as the engine\ndoes, with the amount and scope a grant proposes. The thread says the same once it is taken.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": "string"
               },
               "max_rounds": {
                 "format": "uint32",
@@ -33631,7 +30296,8 @@
             "required": [
               "option",
               "offered",
-              "recommended"
+              "recommended",
+              "label"
             ],
             "type": "object"
           },
@@ -34297,8 +30963,7 @@
               "new",
               "stands",
               "changed",
-              "gone",
-              "settled"
+              "gone"
             ],
             "type": "string"
           },
@@ -35629,6 +32294,10 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "about_the_checks": {
+                "description": "Whether the checks of a delivery failed and not the step at `node`, as\n[`DecisionView::about_the_checks`] says it.",
+                "type": "boolean"
+              },
               "can_resolve": {
                 "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
                 "type": [
@@ -35817,10 +32486,6 @@
             ],
             "type": "string"
           },
-          "FindingId": {
-            "description": "Unique ULID identifier of a review finding.",
-            "type": "string"
-          },
           "FindingSeverity": {
             "description": "Severity of a review finding, ordered from most severe to least severe.",
             "enum": [
@@ -36003,422 +32668,9 @@
             ],
             "type": "object"
           },
-          "NoteAnswerView": {
-            "description": "One session's answer to a carried person note.",
-            "properties": {
-              "commit": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "followed": {
-                "type": "boolean"
-              },
-              "session_id": {
-                "$ref": "#/$defs/SessionId"
-              },
-              "task_id": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "text": {
-                "type": "string"
-              },
-              "work_not_kept": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "session_id",
-              "followed",
-              "text",
-              "work_not_kept"
-            ],
-            "type": "object"
-          },
-          "NoteState": {
-            "description": "Derived delivery state of a person's note after a gate is answered.",
-            "enum": [
-              "pending",
-              "waiting_for_task",
-              "carried",
-              "reached_no_session"
-            ],
-            "type": "string"
-          },
-          "NoteView": {
-            "description": "One person note attached to a gate decision, hydrated with lines and answers.",
-            "properties": {
-              "answers": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/NoteAnswerView"
-                },
-                "type": "array"
-              },
-              "author": {
-                "type": "string"
-              },
-              "index": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "mine": {
-                "default": false,
-                "description": "The reader wrote it, whichever of their names it is under.",
-                "type": "boolean"
-              },
-              "part": {
-                "$ref": "#/$defs/Part"
-              },
-              "passage": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Passage"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "passage_status": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/PartDiffState"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "quoted_lines": {
-                "default": [],
-                "items": {
-                  "maxItems": 2,
-                  "minItems": 2,
-                  "prefixItems": [
-                    {
-                      "format": "uint",
-                      "minimum": 0,
-                      "type": "integer"
-                    },
-                    {
-                      "type": "string"
-                    }
-                  ],
-                  "type": "array"
-                },
-                "type": "array"
-              },
-              "state": {
-                "$ref": "#/$defs/NoteState"
-              },
-              "text": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "index",
-              "author",
-              "part",
-              "text",
-              "state"
-            ],
-            "type": "object"
-          },
           "OptionId": {
             "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
-          },
-          "Part": {
-            "description": "Closed set of addressable parts of a document or gate `shows` item.",
-            "oneOf": [
-              {
-                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
-                "properties": {
-                  "kind": {
-                    "const": "decision",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "plan",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "task",
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "change",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "shape",
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "name"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "proof",
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "proof_file",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "choices",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "id": {
-                    "$ref": "#/$defs/TaskId"
-                  },
-                  "kind": {
-                    "const": "choice",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "id"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "out_of_scope",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "risks",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "findings",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "id": {
-                    "$ref": "#/$defs/FindingId"
-                  },
-                  "kind": {
-                    "const": "finding",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "id"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "changed_file",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "index": {
-                    "format": "uint32",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "kind": {
-                    "const": "shown",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "index"
-                ],
-                "type": "object"
-              },
-              {
-                "description": "Disambiguated part inside the `index`-th shown item (`shown:<n>#<part>`).",
-                "properties": {
-                  "index": {
-                    "format": "uint32",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "inner": {
-                    "$ref": "#/$defs/Part"
-                  },
-                  "kind": {
-                    "const": "qualified_shown",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "index",
-                  "inner"
-                ],
-                "type": "object"
-              }
-            ]
-          },
-          "PartDiffState": {
-            "description": "Status of a part or passage when comparing two rounds of the same gate.",
-            "enum": [
-              "new",
-              "stands",
-              "changed",
-              "gone",
-              "settled"
-            ],
-            "type": "string"
-          },
-          "Passage": {
-            "description": "Inclusive 1-based range of consecutive lines or list items inside a [`Part`].\n\nNot Surco's `Span`, which is a styled text run.",
-            "properties": {
-              "end": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "start": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "start",
-              "end"
-            ],
-            "type": "object"
           },
           "ProjectId": {
             "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
@@ -37364,20 +33616,9 @@
             ],
             "type": "object"
           },
-          "TaskId": {
-            "description": "Identifier of a task inside a tasks document or choice inside a plan.",
-            "type": "string"
-          },
           "TaskView": {
             "description": "Folded state of one task within a `tasks` node.",
             "properties": {
-              "carried_notes": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/NoteView"
-                },
-                "type": "array"
-              },
               "commit": {
                 "type": [
                   "string",
@@ -37540,7 +33781,7 @@
         "description": "Result of `decision.resolve`: the run once the answer is recorded, and what the answer applied\nto it as the engine recorded it. Not what the decision showed: `rebind` applies the\nconfiguration as it stands when the answer is recorded, and `grant` the amount as the engine\nread it. An answer sent again reads the same.",
         "properties": {
           "granted": {
-            "description": "What `grant` raised, in the sentence `run.grant` answers with:\n`granted node sort 7m 30s more of wall time`.",
+            "description": "What `grant` raised, in the sentence `run.grant` answers with:\n`Granted sort 7m 30s more of wall time`.",
             "type": [
               "string",
               "null"
@@ -64048,6 +60289,10 @@
           "DecisionSummaryView": {
             "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
             "properties": {
+              "about_the_checks": {
+                "description": "Whether the checks of a delivery failed and not the step at `node`, as\n[`DecisionView::about_the_checks`] says it.",
+                "type": "boolean"
+              },
               "can_resolve": {
                 "description": "The caller may resolve this decision. Shared notifications omit caller permissions.",
                 "type": [
@@ -64234,10 +60479,6 @@
               "infra",
               "launch_refused"
             ],
-            "type": "string"
-          },
-          "FindingId": {
-            "description": "Unique ULID identifier of a review finding.",
             "type": "string"
           },
           "FindingSeverity": {
@@ -64599,422 +60840,9 @@
             ],
             "type": "object"
           },
-          "NoteAnswerView": {
-            "description": "One session's answer to a carried person note.",
-            "properties": {
-              "commit": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "followed": {
-                "type": "boolean"
-              },
-              "session_id": {
-                "$ref": "#/$defs/SessionId"
-              },
-              "task_id": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "text": {
-                "type": "string"
-              },
-              "work_not_kept": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "session_id",
-              "followed",
-              "text",
-              "work_not_kept"
-            ],
-            "type": "object"
-          },
-          "NoteState": {
-            "description": "Derived delivery state of a person's note after a gate is answered.",
-            "enum": [
-              "pending",
-              "waiting_for_task",
-              "carried",
-              "reached_no_session"
-            ],
-            "type": "string"
-          },
-          "NoteView": {
-            "description": "One person note attached to a gate decision, hydrated with lines and answers.",
-            "properties": {
-              "answers": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/NoteAnswerView"
-                },
-                "type": "array"
-              },
-              "author": {
-                "type": "string"
-              },
-              "index": {
-                "format": "uint",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "mine": {
-                "default": false,
-                "description": "The reader wrote it, whichever of their names it is under.",
-                "type": "boolean"
-              },
-              "part": {
-                "$ref": "#/$defs/Part"
-              },
-              "passage": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Passage"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "passage_status": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/PartDiffState"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "quoted_lines": {
-                "default": [],
-                "items": {
-                  "maxItems": 2,
-                  "minItems": 2,
-                  "prefixItems": [
-                    {
-                      "format": "uint",
-                      "minimum": 0,
-                      "type": "integer"
-                    },
-                    {
-                      "type": "string"
-                    }
-                  ],
-                  "type": "array"
-                },
-                "type": "array"
-              },
-              "state": {
-                "$ref": "#/$defs/NoteState"
-              },
-              "text": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "index",
-              "author",
-              "part",
-              "text",
-              "state"
-            ],
-            "type": "object"
-          },
           "OptionId": {
             "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
-          },
-          "Part": {
-            "description": "Closed set of addressable parts of a document or gate `shows` item.",
-            "oneOf": [
-              {
-                "description": "The decision as a whole: what a person writes with an answer that sends work back. It\ncomes first, so an agent meets it before the notes on single parts.",
-                "properties": {
-                  "kind": {
-                    "const": "decision",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "plan",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "task",
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "change",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "shape",
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "name"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "proof",
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "proof_file",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/TaskId"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "task",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "choices",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "id": {
-                    "$ref": "#/$defs/TaskId"
-                  },
-                  "kind": {
-                    "const": "choice",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "id"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "out_of_scope",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "risks",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "findings",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "id": {
-                    "$ref": "#/$defs/FindingId"
-                  },
-                  "kind": {
-                    "const": "finding",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "id"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "const": "changed_file",
-                    "type": "string"
-                  },
-                  "path": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "path"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
-                  "index": {
-                    "format": "uint32",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "kind": {
-                    "const": "shown",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "index"
-                ],
-                "type": "object"
-              },
-              {
-                "description": "Disambiguated part inside the `index`-th shown item (`shown:<n>#<part>`).",
-                "properties": {
-                  "index": {
-                    "format": "uint32",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "inner": {
-                    "$ref": "#/$defs/Part"
-                  },
-                  "kind": {
-                    "const": "qualified_shown",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "index",
-                  "inner"
-                ],
-                "type": "object"
-              }
-            ]
-          },
-          "PartDiffState": {
-            "description": "Status of a part or passage when comparing two rounds of the same gate.",
-            "enum": [
-              "new",
-              "stands",
-              "changed",
-              "gone",
-              "settled"
-            ],
-            "type": "string"
-          },
-          "Passage": {
-            "description": "Inclusive 1-based range of consecutive lines or list items inside a [`Part`].\n\nNot Surco's `Span`, which is a styled text run.",
-            "properties": {
-              "end": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "start": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "start",
-              "end"
-            ],
-            "type": "object"
           },
           "ProjectId": {
             "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
@@ -65959,20 +61787,9 @@
             ],
             "type": "object"
           },
-          "TaskId": {
-            "description": "Identifier of a task inside a tasks document or choice inside a plan.",
-            "type": "string"
-          },
           "TaskView": {
             "description": "Folded state of one task within a `tasks` node.",
             "properties": {
-              "carried_notes": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/NoteView"
-                },
-                "type": "array"
-              },
               "commit": {
                 "type": [
                   "string",

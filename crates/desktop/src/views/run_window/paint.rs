@@ -15,6 +15,7 @@ use yunta_domain::config::KnownCli;
 use yunta_domain::document::FindingSeverity;
 use yunta_protocol::thread::StepState;
 use yunta_render::run_window::{span, LineTone, ToolRow};
+use yunta_render::voice::CallStatus;
 
 use super::piece::{Aside, Does, EventLine, Mark, NamedValue, Piece, StepLine, Voice};
 use super::roll::{Frame, Row};
@@ -37,9 +38,6 @@ const NAMES_WIDTH: f32 = 118.;
 
 /// How round a card is: a little less than the box a person writes in, which stands out more.
 const CARD_CORNER: f32 = 10.;
-
-/// What an agent does between two tools.
-const WORKING: &str = "Working";
 
 /// The steps of one turn of a mark that turns.
 pub(super) const TURN: usize = 10;
@@ -787,7 +785,7 @@ impl RunWindowView {
         let screen = s.run_screen(&self.run);
         let line = screen?.window.live_line(session, now)?;
         let runs = !line.does.is_empty();
-        let does = SharedString::from(if runs { line.does } else { WORKING.to_string() });
+        let does = SharedString::from(line.says().to_string());
         let line = div()
             .id(key.clone())
             .role(Role::Label)
@@ -821,17 +819,15 @@ impl RunWindowView {
             open: !open,
         };
         let mark = match call.status {
-            "running" => Mark::Working,
-            "failed" => Mark::Failed,
-            "finished" => Mark::Done,
-            _ => Mark::Stopped,
+            CallStatus::Running => Mark::Working,
+            CallStatus::Failed => Mark::Failed,
+            CallStatus::Finished => Mark::Done,
+            CallStatus::Incomplete => Mark::Stopped,
         };
-        let exit = call.call.exit_code.filter(|_| mark == Mark::Failed);
-        let exit = exit.map(|code| format!("exit {code}"));
-        let beside: Vec<String> = [exit, call.took.clone()].into_iter().flatten().collect();
-        let beside = beside.join(" · ");
+        let beside = call.says();
         let name = SharedString::from(call.call.name.clone());
-        let said = [&*call.about, call.status, &*beside];
+        let took = call.took.as_deref().unwrap_or_default();
+        let said = [&*call.about, call.status.words(), took];
         let said: Vec<&str> = said.into_iter().filter(|part| !part.is_empty()).collect();
         let sign = self.mark(mark, 14., t);
         self.control(&row.key, Role::Button, name.clone(), &turn, t, cx)

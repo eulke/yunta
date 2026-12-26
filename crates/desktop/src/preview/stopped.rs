@@ -47,6 +47,7 @@ pub(crate) fn runs() -> Vec<RunView> {
             kind: DecisionKind::Failure,
             node: SORT.node(),
             open: true,
+            about_the_checks: false,
             note_count: 0,
             resolved_option: None,
             expires_at: None,
@@ -77,7 +78,7 @@ pub(crate) fn runs() -> Vec<RunView> {
 
 /// What the run that asks wants to know.
 pub(crate) fn question() -> DecisionView {
-    let option = |id: &str| DecisionMenuEntry {
+    let option = |id: &str, label: &str| DecisionMenuEntry {
         option: OptionId::parse(id).unwrap_or_else(|_| OptionId::example()),
         offered: true,
         not_offered_reason: None,
@@ -89,7 +90,7 @@ pub(crate) fn question() -> DecisionView {
         settles_findings: BTreeMap::new(),
         note_routing: Vec::new(),
         recommended: false,
-        label: None,
+        label: label.to_string(),
         grant: None,
     };
     DecisionView {
@@ -103,7 +104,7 @@ pub(crate) fn question() -> DecisionView {
              no fallback. Wait and retry, or go on with another model.",
             SORT.path, SORT.runner
         ),
-        menu: vec![option("retry"), option("stop")],
+        menu: vec![option("retry", "Retry step"), option("stop", "Stop run")],
         recommendation: None,
         plan: None,
         questions: None,

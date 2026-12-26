@@ -65,7 +65,7 @@ pub(super) struct Answer {
     pub(super) how: DecisionResolutionHow,
     pub(super) option: OptionId,
     pub(super) text: Option<Digest>,
-    /// What the engine did with it, when the option says less: `granted sort 3 more node visits`.
+    /// What the engine did with it, when the option says less: `Granted sort 3 more visits`.
     pub(super) applied: Option<String>,
 }
 

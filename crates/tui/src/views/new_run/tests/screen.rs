@@ -470,6 +470,7 @@ fn a_run_that_asks_before_any_agent_works_opens_on_what_it_asks() {
                 kind: DecisionKind::Gate,
                 node: NodePath::parse("review").expect("the gate has a path"),
                 open: true,
+                about_the_checks: false,
                 note_count: 0,
                 resolved_option: None,
                 expires_at: None,

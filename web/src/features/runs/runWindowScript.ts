@@ -29,7 +29,7 @@ import type {
   ThreadEntry,
   VoiceMessage,
 } from "../../protocol/generated";
-import type { Focus, Link } from "./runWindow";
+import type { Asks, Focus, Link } from "./runWindow";
 
 /** A place of the evidence. */
 export interface ScriptPlace {
@@ -77,7 +77,9 @@ export interface ShownNote {
 }
 
 export interface ShownBox {
+  asks?: Asks;
   to?: string;
+  /** The ones it shows: none when what it asks already says whom the answer is for. */
   recipients?: string[];
   done?: string[];
   heading?: string;
@@ -90,7 +92,9 @@ export interface ShownBox {
   text?: string;
   placeholder?: string;
   note?: string;
+  /** In the order they stand. */
   buttons?: ShownButton[];
+  why_off?: string[];
   off?: string;
 }
 
@@ -179,6 +183,8 @@ export type Step =
   | { step: "write_to"; to: string }
   | { step: "write"; text: string }
   | ({ step: "quote" } & ScriptPlace)
+  /** What the button that takes the place to the box reads. */
+  | ({ step: "quote_offers"; says: string } & ScriptPlace)
   | { step: "drop_quote" }
   | { step: "keep_note" }
   | { step: "open_note"; place: string }

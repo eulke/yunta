@@ -5,7 +5,7 @@
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
       Cap the delay at 30 seconds 1 of 4                                                       Esc Close
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
-     ▸Its proof passes since commit 8b3e2f24dd2c5277c1b66b121be850cfe45232ae.
+     ▸Its proof passes since commit 8b3e2f2.
 
       What proves it
       · Attempt 9 waits 30 seconds, not 512
@@ -13,7 +13,7 @@
         Skipped before the work
       · Attempts 0 to 4 keep the waits they have today
         grep -q 'attempt.factor()' src/retry.rs
-        Nobody has judged it yet. It has to keep passing.
+        Nobody has judged it yet, and has to keep passing
 
       tests/caps_at_thirty_seconds.sh
       1   #!/bin/sh

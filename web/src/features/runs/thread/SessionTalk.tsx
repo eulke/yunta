@@ -2,7 +2,14 @@ import { ChevronDown, SquareTerminal } from "lucide-react";
 import { memo, useState } from "react";
 import { PlainText } from "../PlainText";
 import { useRunScreen } from "../runScreen";
-import { restsFolded, type Said, type ToolRow, toolsSummary } from "../runWindow";
+import {
+  callFacts,
+  callSays,
+  restsFolded,
+  type Said,
+  type ToolRow,
+  toolsSummary,
+} from "../runWindow";
 import { useClock, useSaid } from "../useLiveRun";
 import { Mark } from "./Mark";
 
@@ -103,12 +110,6 @@ function callKey({ frame, call }: ToolRow): string {
   return [frame.turn, call.id].join(":");
 }
 
-const CALL_WORDS: Record<ToolRow["status"], string> = {
-  running: "running",
-  finished: "finished",
-  failed: "failed",
-  incomplete: "no final status",
-};
 const CALL_MARKS = {
   running: "working",
   finished: "done",
@@ -116,16 +117,9 @@ const CALL_MARKS = {
   incomplete: "stopped",
 } as const;
 
-function OneCall({ call: { call, status, about, took } }: { call: ToolRow }) {
-  const failed = status === "failed";
-  const hint = failed ? call.result?.trim().split("\n")[0] : null;
-  const facts: readonly (readonly [string, string | null | undefined])[] = [
-    ["Tool", call.name],
-    ["Command", call.command],
-    ["Arguments", call.arguments],
-    ["Exit code", call.exit_code == null ? null : String(call.exit_code)],
-    [failed ? "Error" : "Result", call.result || resultMissing(status)],
-  ];
+function OneCall({ call: row }: { call: ToolRow }) {
+  const { call, status, about } = row;
+  const hint = status === "failed" ? call.result?.trim().split("\n")[0] : null;
   return (
     <details className="run-call" data-status={status}>
       <summary>
@@ -134,34 +128,19 @@ function OneCall({ call: { call, status, about, took } }: { call: ToolRow }) {
           {call.name}
           {about ? <code>{about}</code> : null}
         </span>
-        <span className="run-time">
-          {[status === "finished" ? null : CALL_WORDS[status], took].filter(Boolean).join(" · ")}
-        </span>
+        <span className="run-time">{callSays(row)}</span>
         {hint ? <span className="run-call-hint">{hint}</span> : null}
       </summary>
       <dl>
-        {facts.map(([name, value]) =>
-          value ? (
-            <div key={name}>
-              <dt>{name}</dt>
-              <dd>
-                <pre>{value}</pre>
-              </dd>
-            </div>
-          ) : null,
-        )}
+        {callFacts(row).map(([name, value]) => (
+          <div key={name}>
+            <dt>{name}</dt>
+            <dd>
+              <pre>{value}</pre>
+            </dd>
+          </div>
+        ))}
       </dl>
     </details>
   );
-}
-
-function resultMissing(status: ToolRow["status"]): string {
-  switch (status) {
-    case "running":
-      return "Waiting for the tool…";
-    case "incomplete":
-      return "No final status received.";
-    default:
-      return "It printed nothing.";
-  }
 }

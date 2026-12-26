@@ -156,7 +156,7 @@ fn choices(at: &Project, run: &RunId) -> Vec<String> {
     let decision = at.open(run).decision;
     let view = at.engine.get_decision(run, &decision).unwrap();
     let choice = view.menu.iter().map(|option| {
-        let name = option.label.as_deref().unwrap();
+        let name = option.label.as_str();
         let steps: Vec<&str> = option
             .to_node
             .iter()
@@ -297,7 +297,7 @@ async fn an_option_of_the_engine_says_what_it_does_and_which_step_goes_on() {
     at.settles().await;
     assert_eq!(
         choices(&at, &run),
-        ["Grant this node 1 more -> report", "Stop run -> "]
+        ["Grant 1 more visit -> report", "Stop run -> "]
     );
 
     let asks = at.runs("brief", Some(SMALL_REQUEST)).await;

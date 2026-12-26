@@ -13,6 +13,8 @@ import {
 } from "@tanstack/react-router";
 import { act, configure, render } from "@testing-library/react";
 import { vi } from "vitest";
+import { holdCodeReader } from "../../lib/codeReader";
+import { codeReaderFromDisk } from "../../lib/codeReaderFromDisk";
 import { ActiveProjectProvider } from "../../lib/project";
 import { YuntaRpcError, yuntaClient } from "../../protocol/client";
 import {
@@ -28,6 +30,8 @@ import { draftsOf } from "../new-run/drafts";
 import type { EvidenceSearch } from "./evidence/evidence";
 import { RunWindowPage } from "./RunWindowPage";
 import { type Moment, momentCalled, named, SCRIPT, type VoicePage } from "./runWindowScript";
+
+holdCodeReader(codeReaderFromDisk());
 
 // Colours are the highlighter's own matter, and loading it is time each test would wait.
 vi.mock("../../lib/highlighter", () => ({
@@ -116,6 +120,9 @@ export class RunDaemon {
   private socket: FakeSocket | null = null;
   /** The first read after a drop comes before the page says it is back. */
   private comesBack = false;
+  /** That read, while the page catches up with it. */
+  private catchesUp = false;
+  private caught: Asked | null = null;
   readonly answers: Record<string, (params: never) => unknown> = {
     "daemon.status": () => ({ version: "0.1.0", live_runs: 1, waiting_runs: 0 }),
     "run.list": () => ({ items: [this.at.run] }),
@@ -165,6 +172,10 @@ export class RunDaemon {
       const isFirst = document.querySelector(".run-window") === null;
       const isBack = this.comesBack && method === "run.get";
       if (isBack) this.comesBack = false;
+      if (this.catchesUp && method === "run.get") {
+        this.caught = asked;
+        return;
+      }
       const counts = method !== "run.voice" || this.counted.has(params.session_id);
       if (isFirst && method === "run.get") {
         // The page reads the run to know who may do what, and the window reads it again. A daemon
@@ -310,10 +321,21 @@ export class RunDaemon {
     this.unanswered = [];
     this.held = [];
     this.comesBack = false;
+    this.catchesUp = false;
+    this.caught = null;
+  }
+
+  /** It answers again, all but the read the page catches up with. */
+  resyncs(): void {
+    this.drops();
+    this.catchesUp = true;
   }
 
   returns(): void {
-    this.comesBack = true;
+    this.catchesUp = false;
+    if (this.caught) this.answerRead(this.caught);
+    else this.comesBack = true;
+    this.caught = null;
   }
 }
 
@@ -327,7 +349,7 @@ function withParts(moment: Moment): Moment {
       id,
       title,
       paths: [path],
-      proof: "with a proof",
+      proof: "with a proof" as const,
       state,
       sessions: [],
     }));

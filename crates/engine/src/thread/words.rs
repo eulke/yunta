@@ -491,8 +491,8 @@ mod tests {
             ),
             (
                 DecisionKind::Cap,
-                "grant this node 1 more",
-                "Grant this node 1 more",
+                "grant 1 more visit",
+                "Grant 1 more visit",
                 None,
             ),
         ] {

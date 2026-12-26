@@ -14,7 +14,7 @@ use crate::blocks::{
 };
 use crate::plan::{append_plan_places, BesidePlan};
 use crate::views::session_model;
-use crate::voice;
+use crate::voice::{self, CallStatus};
 
 /// Renders what agents said and did, one section for each session, in the order they began. A
 /// session of `sessions` is named after who worked; any other by its id.
@@ -47,7 +47,7 @@ pub fn render_run_voice(messages: &[VoiceMessage], sessions: &[SessionView]) -> 
 
 fn spoken_blocks(message: &VoiceMessage) -> Vec<Block> {
     if let Some(tool) = &message.tool_call {
-        return vec![note(tool_line(tool, voice::status(&message.kind)))];
+        return vec![note(tool_line(tool, CallStatus::of(&message.kind)))];
     }
     message
         .text
@@ -59,13 +59,13 @@ fn spoken_blocks(message: &VoiceMessage) -> Vec<Block> {
 }
 
 /// `Bash  cargo test  failed, exit 101, 1.2 s`.
-fn tool_line(tool: &ToolCallView, status: &str) -> String {
+fn tool_line(tool: &ToolCallView, status: CallStatus) -> String {
     let mut line = tool.name.clone();
     let preview = voice::preview(tool);
     if !preview.is_empty() {
         line.push_str(&format!("  {preview}"));
     }
-    line.push_str(&format!("  {status}"));
+    line.push_str(&format!("  {}", status.words()));
     if let Some(code) = tool.exit_code.filter(|code| *code != 0) {
         line.push_str(&format!(", exit {code}"));
     }

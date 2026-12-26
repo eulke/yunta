@@ -10,7 +10,7 @@ use yunta_render::run_window::{
 
 use super::fields::Field;
 use super::header::{sentences, status};
-use super::piece::{Does, Mark, Piece, Quoting, Telling, Voice};
+use super::piece::{Does, Mark, Piece, Telling, Voice};
 use super::roll::Row;
 use super::text::{Spot, Words};
 use super::writing::{chip, keeps_the_focus};
@@ -36,8 +36,7 @@ fn name(at: usize) -> String {
 
 /// The rows of the chat. `copied` is what a person just copied, whose button says so.
 pub(super) fn rows(screen: &RunScreen, copied: Option<&str>) -> Vec<Row<Piece>> {
-    let quoting = Quoting::default();
-    let mut tell = Telling::new(screen, &quoting);
+    let mut tell = Telling::new(screen, None);
     tell.part("chat-intro");
     tell.say("", OVER_A_QUESTION, Voice::Soft, SIDE_CHAT_INTRO);
     for (at, row) in screen.window.side_chat().into_iter().enumerate() {

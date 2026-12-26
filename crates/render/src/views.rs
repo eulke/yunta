@@ -69,6 +69,14 @@ pub fn failure_summary(run: &RunView, node: Option<&NodePath>) -> Option<String>
     Some(parts.join(" · "))
 }
 
+/// What a list says of a decision about the checks that failed before the step `node`:
+/// `Checks failed before ship`. The step never started, so the run has no failure of it. `None`
+/// for any other decision.
+#[must_use]
+pub fn checks_failed(node: &NodePath, about_the_checks: bool) -> Option<String> {
+    about_the_checks.then(|| format!("Checks failed before {node}"))
+}
+
 fn short_repository_id(id: &yunta_domain::id::ProjectId) -> &str {
     let raw = id.as_str();
     let hex = raw.strip_prefix("sha256:").unwrap_or(raw);
@@ -276,7 +284,9 @@ pub fn render_run_status(run: &RunView) -> Document {
         facts.push(kv_code("branch", branch));
     }
     append_followed_run(&mut facts, run.follows.as_ref());
-    if let Some(detail) = failure_summary(run, None) {
+    let mut open = run.decisions.iter().filter(|held| held.open);
+    let checks = open.find_map(|held| checks_failed(&held.node, held.about_the_checks));
+    if let Some(detail) = checks.or_else(|| failure_summary(run, None)) {
         facts.push(kv("last failure", detail));
     }
     if let Some(reason) = &run.stop_reason {

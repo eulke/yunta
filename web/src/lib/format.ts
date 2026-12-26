@@ -1,11 +1,4 @@
-import type {
-  DecisionMenuEntry,
-  Part,
-  RunnerChangeView,
-  RunStatus,
-  RunView,
-  StopReason,
-} from "../protocol/generated";
+import type { Part, RunnerChangeView, RunStatus, RunView, StopReason } from "../protocol/generated";
 
 const CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /** As many letters as git itself shows, which tell the commits of a repository apart. */
@@ -22,21 +15,6 @@ export function decodeUlidTimestampMs(id: string): number | null {
     ts = ts * 32 + digit;
   }
   return Number.isFinite(ts) && ts > 0 ? ts : null;
-}
-
-/** `text` with a capital first. */
-export function capital(text: string): string {
-  return text.charAt(0).toUpperCase() + text.slice(1);
-}
-
-/**
- * The words an option reads as, in sentence case as the thread says the one that was taken: the
- * engine's `label` when the view carries one, else its id (`changes_requested` reads
- * `Changes requested`).
- */
-export function formatOptionLabel(entry: Pick<DecisionMenuEntry, "option" | "label">): string {
-  const words = entry.label || entry.option.replaceAll(/[_-]+/g, " ").trim() || entry.option;
-  return capital(words);
 }
 
 /** One runner a `rebind` would apply: `runners.builder  Latest Opus on Claude Code -> GPT 6.2 Sol on Codex`. */

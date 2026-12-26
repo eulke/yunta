@@ -570,20 +570,17 @@
         {
           "id": "cap",
           "title": "Cap the delay at 30 seconds",
-          "status": "pending",
-          "carried_notes": []
+          "status": "pending"
         },
         {
           "id": "docs",
           "title": "State the cap in the webhook guide",
-          "status": "pending",
-          "carried_notes": []
+          "status": "pending"
         },
         {
           "id": "overflow",
           "title": "Stop attempt 64 from overflowing",
-          "status": "pending",
-          "carried_notes": []
+          "status": "pending"
         }
       ],
       "decisions": [
@@ -1543,20 +1540,17 @@
         {
           "id": "cap",
           "title": "Cap the delay at 30 seconds",
-          "status": "pending",
-          "carried_notes": []
+          "status": "pending"
         },
         {
           "id": "docs",
           "title": "State the cap in the webhook guide",
-          "status": "pending",
-          "carried_notes": []
+          "status": "pending"
         },
         {
           "id": "overflow",
           "title": "Stop attempt 64 from overflowing",
-          "status": "pending",
-          "carried_notes": []
+          "status": "pending"
         }
       ],
       "decisions": [
@@ -2828,20 +2822,17 @@
           "id": "cap",
           "title": "Cap the delay at 30 seconds",
           "status": "passed",
-          "commit": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-          "carried_notes": []
+          "commit": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae"
         },
         {
           "id": "docs",
           "title": "State the cap in the webhook guide",
-          "status": "running",
-          "carried_notes": []
+          "status": "running"
         },
         {
           "id": "overflow",
           "title": "Stop attempt 64 from overflowing",
-          "status": "running",
-          "carried_notes": []
+          "status": "running"
         }
       ],
       "decisions": [
@@ -4089,22 +4080,19 @@
           "id": "cap",
           "title": "Cap the delay at 30 seconds",
           "status": "passed",
-          "commit": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-          "carried_notes": []
+          "commit": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae"
         },
         {
           "id": "docs",
           "title": "State the cap in the webhook guide",
           "status": "passed",
-          "commit": "fb7334afe2e9445cb9dc31f707241f87cc36c8e1",
-          "carried_notes": []
+          "commit": "fb7334afe2e9445cb9dc31f707241f87cc36c8e1"
         },
         {
           "id": "overflow",
           "title": "Stop attempt 64 from overflowing",
           "status": "passed",
-          "commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-          "carried_notes": []
+          "commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
         }
       ],
       "decisions": [
@@ -4130,6 +4118,7 @@
           "kind": "failure",
           "node": "ship",
           "open": true,
+          "about_the_checks": true,
           "note_count": 0
         }
       ],
@@ -5640,22 +5629,19 @@
           "id": "cap",
           "title": "Cap the delay at 30 seconds",
           "status": "passed",
-          "commit": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-          "carried_notes": []
+          "commit": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae"
         },
         {
           "id": "docs",
           "title": "State the cap in the webhook guide",
           "status": "passed",
-          "commit": "fb7334afe2e9445cb9dc31f707241f87cc36c8e1",
-          "carried_notes": []
+          "commit": "fb7334afe2e9445cb9dc31f707241f87cc36c8e1"
         },
         {
           "id": "overflow",
           "title": "Stop attempt 64 from overflowing",
           "status": "passed",
-          "commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-          "carried_notes": []
+          "commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
         }
       ],
       "decisions": [
@@ -5680,6 +5666,7 @@
           "kind": "failure",
           "node": "ship",
           "open": false,
+          "about_the_checks": true,
           "note_count": 0,
           "resolved_option": "retry"
         },
@@ -7785,22 +7772,19 @@
           "id": "cap",
           "title": "Cap the delay at 30 seconds",
           "status": "passed",
-          "commit": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae",
-          "carried_notes": []
+          "commit": "8b3e2f24dd2c5277c1b66b121be850cfe45232ae"
         },
         {
           "id": "docs",
           "title": "State the cap in the webhook guide",
           "status": "passed",
-          "commit": "fb7334afe2e9445cb9dc31f707241f87cc36c8e1",
-          "carried_notes": []
+          "commit": "fb7334afe2e9445cb9dc31f707241f87cc36c8e1"
         },
         {
           "id": "overflow",
           "title": "Stop attempt 64 from overflowing",
           "status": "passed",
-          "commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd",
-          "carried_notes": []
+          "commit": "60d4c8be6577327bf7d8ce5b05266abda2804edd"
         }
       ],
       "decisions": [
@@ -7825,6 +7809,7 @@
           "kind": "failure",
           "node": "ship",
           "open": false,
+          "about_the_checks": true,
           "note_count": 0,
           "resolved_option": "retry"
         },
@@ -10230,7 +10215,7 @@
             "decision_kind": "cap",
             "node": "report",
             "question": "report reached a limit. How should the run go on?",
-            "detail": "3 node visits, at its cap of 3.",
+            "detail": "3 visits, at its limit of 3.",
             "state": {
               "kind": "open"
             }
@@ -10254,7 +10239,7 @@
       "kind": "cap",
       "node": "report",
       "open": true,
-      "question": "report stopped: 3 node visits, at its cap of 3",
+      "question": "report stopped: 3 visits, at its limit of 3",
       "menu": [
         {
           "option": "grant",
@@ -10265,7 +10250,7 @@
           "settles_findings": {},
           "note_routing": [],
           "recommended": false,
-          "label": "Grant this node 1 more",
+          "label": "Grant 1 more visit",
           "grant": {
             "cap": "visits",
             "amount": "1",

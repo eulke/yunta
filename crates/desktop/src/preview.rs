@@ -28,7 +28,7 @@ use yunta_domain::merge_queue::{MergeQueueItem, MergeQueueItemState, MergeQueueM
 use yunta_domain::metrics::{
     EconomicsMetrics, FlowMetrics, HarnessHealthMetrics, MetricsSummaryView, QualityReworkMetrics,
 };
-use yunta_domain::outline::{RouteStop, RouteStopKind, RouteStopMark};
+use yunta_domain::outline::{BaseStatus, RouteStop, RouteStopKind, RouteStopMark};
 use yunta_domain::routing::{
     AutomationConditions, AutomationRule, AutomationSource, WorkspaceWorkflowEntry,
 };
@@ -167,14 +167,12 @@ pub fn build_preview_dataset() -> PreviewDataset {
                 title: "Clamp exponential retry backoff with saturating_pow".to_string(),
                 status: "planned".to_string(),
                 commit: None,
-                carried_notes: Vec::new(),
             },
             TaskView {
                 id: task_webhook.as_str().to_string(),
                 title: "Deduplicate Stripe webhooks by stripe_event_id".to_string(),
                 status: "planned".to_string(),
                 commit: None,
-                carried_notes: Vec::new(),
             },
         ],
         decisions: vec![DecisionSummaryView {
@@ -183,6 +181,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             kind: DecisionKind::Gate,
             node: node_gate.clone(),
             open: true,
+            about_the_checks: false,
             note_count: 1,
             resolved_option: None,
             expires_at: None,
@@ -288,7 +287,6 @@ pub fn build_preview_dataset() -> PreviewDataset {
             title: "Emit histogram buckets per tenant quota".to_string(),
             status: "running".to_string(),
             commit: None,
-            carried_notes: Vec::new(),
         }],
         decisions: Vec::new(),
         findings: Vec::new(),
@@ -511,7 +509,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                 option: opt_approve.clone(),
                 offered: true,
                 not_offered_reason: None,
-                label: None,
+                label: "Approve plan".to_string(),
                 grant: None,
                 to_node: Some(node_impl.clone()),
                 next_round: None,
@@ -532,7 +530,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
                 option: opt_adjust.clone(),
                 offered: true,
                 not_offered_reason: None,
-                label: None,
+                label: "Adjust plan".to_string(),
                 grant: None,
                 to_node: Some(node_plan),
                 next_round: Some(3),
@@ -560,7 +558,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
             proves: "Backoff never overflows u64 and caps at 30s".to_string(),
             command: "cargo test -p payments retry_backoff".to_string(),
             is_guard: false,
-            base_status: "failed_as_expected".to_string(),
+            base_status: BaseStatus::Red,
             proof_files: vec!["tests/retry_backoff.rs".to_string()],
         }],
         proof_files,

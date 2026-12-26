@@ -7,10 +7,10 @@
 use std::path::Path;
 
 use yunta_protocol::thread::{DecisionState, PlanStanding, ThreadEntryBody};
+use yunta_render::run_window::evidence::short_commit;
 use yunta_render::run_window::{checks_say, failure_says};
 use yunta_testkit::run_thread::RecordedRun;
 
-use super::super::evidence::short_commit;
 use super::recorded::{one_answer, Watched};
 use super::script::entry_lines;
 use super::*;
@@ -154,7 +154,7 @@ fn words_of(entry: &ThreadEntryBody) -> Vec<String> {
                 words.extend(
                     tasks
                         .iter()
-                        .flat_map(|task| [task.title.clone(), task.proof.clone()]),
+                        .flat_map(|task| [task.title.clone(), task.proof.words().to_string()]),
                 );
                 words.extend(choices.iter().map(|choice| choice.choice.clone()));
             }

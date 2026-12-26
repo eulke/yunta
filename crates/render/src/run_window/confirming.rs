@@ -14,12 +14,11 @@ use yunta_protocol::methods::{DecisionGetParams, DecisionResolveParams, RunGrant
 use yunta_protocol::methods::{DecisionResolveResult, PartNote};
 use yunta_protocol::views::{ConfigDriftView, DecisionMenuEntry, DecisionView, NoteDestination};
 
-use super::deciding::{drift_lines, open_major_findings, Place};
+use super::deciding::{drift_lines, open_major_findings, repeats_its_step, Place};
 use super::going_on::NextPick;
 use super::writing::{key, place_label};
 use super::*;
 use crate::plan::{applied_lines, finding_severity_label, what_a_retry_repeats};
-use crate::words::capital;
 
 /// A key pressed twice by a tired hand falls inside 400 ms, and a person who read a line does
 /// not.
@@ -334,7 +333,7 @@ impl RunWindow {
         let reason = entry.not_offered_reason.as_deref().unwrap_or("it is off");
         self.done = vec![TonedLine::caution(format!(
             "{} is unavailable: {reason}",
-            option_words(option, entry.label.as_deref())
+            entry.label
         ))];
         Reaction::default()
     }
@@ -686,7 +685,7 @@ impl RunWindow {
         let asks = self.confirming.take().map(|confirming| confirming.asks);
         self.done = applied_lines(&result)
             .into_iter()
-            .map(|line| TonedLine::toned(LineTone::Good, capital(&line)))
+            .map(|line| TonedLine::toned(LineTone::Good, line))
             .collect();
         if let Some(Asking::Answer { decision, option }) = asks {
             if option.as_str() == RETRY && result.run.status == RunStatus::Stopped {
@@ -709,7 +708,7 @@ impl RunWindow {
     /// `run.grant` raised the limit.
     pub fn granted(&mut self, result: RunGrantResult, now: Timestamp) -> Reaction {
         self.confirming = None;
-        self.done = vec![TonedLine::toned(LineTone::Good, capital(&result.granted))];
+        self.done = vec![TonedLine::toned(LineTone::Good, result.granted)];
         self.run_read(result.run, now)
     }
 
@@ -799,7 +798,7 @@ impl RunWindow {
         } else if open.moved {
             fixed("The run moved while this was open. Read it again before you sign.")
         } else if let Some(error) = &open.unread {
-            Some(format!("Could not read the decision. {}", error.fix))
+            Some(unread_says("the decision", error))
         } else if open.waits_for.is_some() {
             fixed("Reading what follows from it…")
         } else if let Some(missing) = self.missing_questions(open) {
@@ -845,9 +844,8 @@ impl RunWindow {
             it.confirm = "Continue".to_string();
             it.lines.push(TonedLine::plain(with.reaches()));
         } else {
-            let label = option_words(&entry.option, entry.label.as_deref());
-            it.title = format!("Confirm: {label}");
-            it.confirm = label;
+            it.title = format!("Confirm: {}", entry.label);
+            it.confirm = entry.label.clone();
         }
         let others = self.open_decisions().len().saturating_sub(1);
         if others > 0 {
@@ -975,8 +973,8 @@ impl RunWindow {
                 lines.extend(with.map(|with| TonedLine::plain(with.reaches())));
                 if let Some(StopReason::Cap { cap }) = &run.stop_reason {
                     lines.push(TonedLine::caution(format!(
-                        "It stopped at its limit {}. Raise it first, or it stops there again.",
-                        saying::limit_of(*cap)
+                        "It stopped at its limit of {}. Raise it first, or it stops there again.",
+                        cap.noun()
                     )));
                 }
                 let next = self.addressees().iter().map(|to| &to.to);
@@ -1102,12 +1100,6 @@ fn signs(run: &RunView, revision: Option<u64>) -> String {
     format!("{workflow} · {short} · revision {revision}")
 }
 
-/// Whether `entry` starts the step that failed and no other, which the line over it says.
-fn repeats_its_step(view: &DecisionView, entry: &DecisionMenuEntry) -> bool {
-    let its_own = matches!(entry.next_nodes.as_slice(), [next] if *next == view.node);
-    view.kind == DecisionKind::Failure && its_own && !view.about_the_checks
-}
-
 /// What an option does to the run.
 fn what_follows(
     view: &DecisionView,
@@ -1117,6 +1109,8 @@ fn what_follows(
 ) -> Vec<TonedLine> {
     let mut lines = Vec::new();
     let option = entry.option.as_str();
+    // The line over it says that a failed step repeats.
+    let is_said = view.kind == DecisionKind::Failure && repeats_its_step(view, entry);
     match (view.kind, option) {
         (DecisionKind::Failure, RETRY) if run.status == RunStatus::Stopped => {
             lines.push(TonedLine::plain(
@@ -1149,8 +1143,8 @@ fn what_follows(
         let amount = amount.unwrap_or(&grant.amount);
         let whose = (grant.node.as_ref()).map_or("the run".to_string(), |node| format!("{node}"));
         lines.push(TonedLine::plain(format!(
-            "Adds {amount} to the limit {} of {whose}.",
-            saying::limit_of(grant.cap)
+            "Adds {amount} to the limit of {} of {whose}.",
+            grant.cap.noun()
         )));
     }
     if let Some(back) = &entry.to_node {
@@ -1163,7 +1157,7 @@ fn what_follows(
             (None, _) => String::new(),
         };
         lines.push(TonedLine::plain(format!("Goes back to {back}{round}.")));
-    } else if !entry.next_nodes.is_empty() && !repeats_its_step(view, entry) {
+    } else if !entry.next_nodes.is_empty() && !is_said {
         let next: Vec<&str> = entry.next_nodes.iter().map(NodePath::as_str).collect();
         let tasks = entry.next_task_count.map(|count| {
             let noun = counted(count, "task", "tasks");

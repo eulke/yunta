@@ -5,7 +5,8 @@ import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { type CodeRow, rowsOfChange, rowsOfText } from "../lib/diff";
+import { codeReaderFromDisk } from "../lib/codeReaderFromDisk";
+import { type ReadCode, readCode } from "../lib/diff";
 import type { FileChange } from "../protocol/generated";
 import { type ChosenLines, CodeDiffViewer, wordsOf } from "./CodeDiffViewer";
 
@@ -14,6 +15,7 @@ vi.mock("../lib/highlighter", () => ({
     lines.map((content) => [{ content, color: "red" }]),
 }));
 
+const reader = codeReaderFromDisk();
 const CHANGE: FileChange["lines"] = [
   { kind: "context", old: 1, new: 1, text: "fn check() {" },
   { kind: "removed", old: 2, text: "    let a = 1;" },
@@ -28,13 +30,13 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function Reads({ rows, path }: { rows: readonly CodeRow[]; path: string }) {
+function Reads({ rows, folds, path }: ReadCode & { path: string }) {
   const [chosen, setChosen] = useState<ChosenLines | null>(null);
   return (
     <CodeDiffViewer
       path={path}
       rows={rows}
-      folds="unchanged"
+      folds={folds}
       isChange
       chosen={chosen}
       onChoose={setChosen}
@@ -44,7 +46,7 @@ function Reads({ rows, path }: { rows: readonly CodeRow[]; path: string }) {
 }
 
 /** Shows the code in a block `width` pixels wide, and says what is chosen in it. */
-async function read(rows: readonly CodeRow[] = rowsOfChange(CHANGE), width = 500) {
+async function read(lines: FileChange["lines"] = CHANGE, width = 500) {
   vi.stubGlobal(
     "ResizeObserver",
     class {
@@ -53,7 +55,8 @@ async function read(rows: readonly CodeRow[] = rowsOfChange(CHANGE), width = 500
     },
   );
   vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(width);
-  const shown = render(<Reads rows={rows} path="src/check.rs" />);
+  const code = readCode("src/check.rs", { kind: "change", lines }, reader);
+  const shown = render(<Reads {...code} path="src/check.rs" />);
   await act(async () => {});
   return {
     ...shown,
@@ -124,14 +127,14 @@ describe("what it shows", () => {
       new: at + 10,
       text: `line ${at + 10}`,
     }));
-    const { user } = await read(rowsOfChange([...CHANGE, ...around]));
+    const { user } = await read([...CHANGE, ...around]);
     expect(screen.queryByText("line 30")).toBeNull();
     await user.click(screen.getByRole("button", { name: /unchanged/ }));
     expect(screen.getByText("line 30")).toBeTruthy();
   });
 
   it("stands side by side where two columns fit, unless the person says otherwise", async () => {
-    const { user, container } = await read(rowsOfChange(CHANGE), 1_100);
+    const { user, container } = await read(CHANGE, 1_100);
     const sides = () =>
       [...container.querySelectorAll(".code-pair")].map((pair) =>
         [...pair.querySelectorAll(".code-line")].map(
@@ -148,13 +151,14 @@ describe("what it shows", () => {
   });
 
   it("offers no layout where two columns do not fit", async () => {
-    await read(rowsOfChange(CHANGE), 1_000);
+    await read(CHANGE, 1_000);
     expect(screen.queryByRole("group", { name: "Layout of the change" })).toBeNull();
   });
 
   it("paints another file at once, and none of the colors of the one before", async () => {
-    const { rerender } = await read(rowsOfText("fn alpha_only() {}"));
-    rerender(<Reads rows={rowsOfText("fn beta_only() {}")} path="src/beta.rs" />);
+    const { rerender } = await read([{ kind: "added", new: 1, text: "fn alpha_only() {}" }]);
+    const beta = { kind: "proof", text: "fn beta_only() {}" } as const;
+    rerender(<Reads {...readCode("src/beta.rs", beta, reader)} path="src/beta.rs" />);
     expect(screen.getByText("fn beta_only() {}")).toBeTruthy();
     expect(screen.queryByText(/alpha_only/)).toBeNull();
     await act(async () => {});

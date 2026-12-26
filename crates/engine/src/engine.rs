@@ -20018,10 +20018,7 @@ fn show_live_drift(view: &mut DecisionView, host: &HostConfig, state: &RunState,
                     drift.refusal.as_ref().map(|refusal| refusal.fix.clone());
             }
             "retry" if offered => {
-                entry.label = Some(option_name(
-                    view.kind,
-                    yunta_domain::drift::RETRY_AS_IT_WAS_LABEL,
-                ));
+                entry.label = option_name(view.kind, yunta_domain::drift::RETRY_AS_IT_WAS_LABEL);
             }
             _ => {}
         }
@@ -20052,7 +20049,7 @@ fn show_offered_grant(view: &mut DecisionView, offered: Result<GrantProposal, Pr
     {
         match &offered {
             Ok(proposal) => {
-                entry.label = Some(option_name(view.kind, &proposal.label()));
+                entry.label = option_name(view.kind, &proposal.label());
                 entry.grant = Some(GrantProposalView::from(proposal));
             }
             Err(refusal) => {

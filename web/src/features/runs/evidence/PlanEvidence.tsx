@@ -1,10 +1,9 @@
-import { memo, type ReactNode, useLayoutEffect, useMemo, useRef } from "react";
-import { rowsOfPlannedCode } from "../../../lib/diff";
-import type { Part, PlanShape, RunPlan, ThreadEntry } from "../../../protocol/generated";
+import { memo, type ReactNode, useLayoutEffect, useRef } from "react";
+import type { Part, PlanShape } from "../../../protocol/generated";
 import { useRunPlan } from "../../../protocol/queries";
+import { type Plan, proofsSay } from "../evidenceWords";
 import { PlainText } from "../PlainText";
 import { useRunScreen } from "../runScreen";
-import type { Plan } from "../thread/PlanCard";
 import { ChoiceWords } from "./ChoiceWords";
 import { type Chosen, type PlanSection, proofsOf } from "./evidence";
 import { NotesOn, PlaceActs } from "./PlaceActs";
@@ -28,7 +27,8 @@ export const PlanEvidence = memo(function PlanEvidence({
   const query = useRunPlan(live.model.id, document, proofsOf(tasks));
   return (
     <Reading query={query} what="the plan">
-      {({ plan, ...proofs }) => {
+      {(read) => {
+        const { plan } = read;
         const { design, description, shapes = [], risks = [], out_of_scope: left = [] } = plan;
         const asked = (one: PlanSection) => one === section;
         const items = (one: "risks" | "out_of_scope", all: readonly string[]) => (
@@ -85,7 +85,7 @@ export const PlanEvidence = memo(function PlanEvidence({
               {items("risks", risks)}
             </Section>
             <Section title="Its proofs">
-              <p>{proofsSay(plan.tasks, proofs)}</p>
+              <p>{proofsSay(read)}</p>
             </Section>
             {preparedBy ? <p className="run-quiet">Prepared by {preparedBy}</p> : null}
           </>
@@ -94,29 +94,6 @@ export const PlanEvidence = memo(function PlanEvidence({
     </Reading>
   );
 });
-
-/** Who wrote the plan of `entry`: the last step of its node before it. */
-export function preparedBy(entries: readonly ThreadEntry[], plan: Plan): string | null {
-  const at = entries.findIndex(({ body }) => body === plan);
-  const wrote = entries
-    .slice(0, at)
-    .findLast(({ body }) => body.kind === "step" && body.node === plan.node);
-  return wrote?.body.kind === "step" ? (wrote.body.by ?? null) : null;
-}
-
-function proofsSay(tasks: RunPlan["plan"]["tasks"], { base_criteria }: Omit<RunPlan, "plan">) {
-  const proven = tasks.filter(({ criteria, unproven }) => criteria.length > 0 && !unproven).length;
-  const says = `${proven} of ${tasks.length} ${tasks.length === 1 ? "task has" : "tasks have"} a proof.`;
-  const count = (status: string) =>
-    base_criteria.filter(({ base_status }) => base_status === status).length;
-  const known = [
-    [count("red"), "fail before the work"],
-    [count("green"), "pass before it"],
-    [count("pending"), "wait for somebody to judge them"],
-  ] as const;
-  const told = known.filter(([some]) => some > 0).map(([some, words]) => `${some} ${words}`);
-  return told.length > 0 ? `${says} Of their checks, ${told.join(", ")}.` : says;
-}
 
 function Section({
   title,
@@ -193,7 +170,6 @@ function Shape({
   shape: PlanShape;
   chosen: Chosen | null;
 }) {
-  const rows = useMemo(() => rowsOfPlannedCode(code ?? ""), [code]);
   const block = `shape:${name}`;
   return (
     <>
@@ -203,8 +179,7 @@ function Shape({
       {code ? (
         <QuotableCode
           path={file}
-          rows={rows}
-          folds="unchanged"
+          code={{ kind: "planned", text: code }}
           part={{ kind: "shape", name }}
           document={document}
           block={block}

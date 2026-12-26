@@ -339,7 +339,7 @@
         "decision": "01J0000000000000000000CAP1",
         "decision_kind": "cap",
         "node": "build",
-        "question": "build stopped: 30m 1s of wall time, over its cap of 30m",
+        "question": "build stopped: 30m 1s of wall time, over its limit of 30m",
         "detail": "",
         "state": { "kind": "open", "deadline": { "at": 1766581200000, "takes": "Stop run" } }
       }
@@ -971,10 +971,17 @@
       "open": true,
       "question": "tests failed. How should the run go on?",
       "menu": [
-        { "option": "retry", "offered": true, "recommended": false, "label": "Retry step" },
+        {
+          "option": "retry",
+          "offered": true,
+          "next_nodes": ["tests"],
+          "recommended": false,
+          "label": "Retry step"
+        },
         {
           "option": "rebind",
           "offered": false,
+          "next_nodes": ["tests"],
           "recommended": false,
           "label": "Apply the new runner from here",
           "not_offered_reason": "the configuration no longer defines runner `builder`; define it again, then apply it"
@@ -990,10 +997,17 @@
       "open": true,
       "question": "tests failed. How should the run go on?",
       "menu": [
-        { "option": "retry", "offered": true, "recommended": false, "label": "Retry as it was" },
+        {
+          "option": "retry",
+          "offered": true,
+          "next_nodes": ["tests"],
+          "recommended": false,
+          "label": "Retry as it was"
+        },
         {
           "option": "rebind",
           "offered": true,
+          "next_nodes": ["tests"],
           "recommended": false,
           "label": "Apply the new runner from here"
         },
@@ -1018,10 +1032,17 @@
       "open": true,
       "question": "tests failed. How should the run go on?",
       "menu": [
-        { "option": "retry", "offered": true, "recommended": false, "label": "Retry as it was" },
+        {
+          "option": "retry",
+          "offered": true,
+          "next_nodes": ["tests"],
+          "recommended": false,
+          "label": "Retry as it was"
+        },
         {
           "option": "rebind",
           "offered": true,
+          "next_nodes": ["tests"],
           "recommended": false,
           "label": "Apply the new runner from here"
         },
@@ -1046,7 +1067,13 @@
       "open": true,
       "question": "Claude Code ran out of quota. How should the run go on?",
       "menu": [
-        { "option": "retry", "offered": true, "recommended": false, "label": "Retry step" },
+        {
+          "option": "retry",
+          "offered": true,
+          "next_nodes": ["plan"],
+          "recommended": false,
+          "label": "Retry step"
+        },
         { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
       ],
       "stopped_on": {
@@ -1070,7 +1097,13 @@
       "open": true,
       "question": "plan failed. How should the run go on?",
       "menu": [
-        { "option": "retry", "offered": true, "recommended": false, "label": "Retry step" },
+        {
+          "option": "retry",
+          "offered": true,
+          "next_nodes": ["plan"],
+          "recommended": false,
+          "label": "Retry step"
+        },
         { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
       ],
       "stopped_on": {
@@ -1094,7 +1127,13 @@
       "open": true,
       "question": "plan failed. How should the run go on?",
       "menu": [
-        { "option": "retry", "offered": true, "recommended": false, "label": "Retry step" },
+        {
+          "option": "retry",
+          "offered": true,
+          "next_nodes": ["plan"],
+          "recommended": false,
+          "label": "Retry step"
+        },
         { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
       ],
       "stopped_on": { "step": "plan", "runner": "builder", "provider": "claude" }
@@ -1107,7 +1146,13 @@
       "open": true,
       "question": "review failed. How should the run go on?",
       "menu": [
-        { "option": "retry", "offered": true, "recommended": false, "label": "Retry step" },
+        {
+          "option": "retry",
+          "offered": true,
+          "next_nodes": ["review"],
+          "recommended": false,
+          "label": "Retry step"
+        },
         { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
       ],
       "stopped_on": {
@@ -1145,7 +1190,13 @@
       "question": "tests failed. How should the run go on?",
       "about_the_checks": true,
       "menu": [
-        { "option": "retry", "offered": true, "recommended": false, "label": "Retry the checks" },
+        {
+          "option": "retry",
+          "offered": true,
+          "next_nodes": ["ship-gate"],
+          "recommended": false,
+          "label": "Retry the checks"
+        },
         { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
       ]
     },
@@ -1167,13 +1218,13 @@
       "kind": "cap",
       "node": "build",
       "open": true,
-      "question": "build stopped: 30m 1s of wall time, over its cap of 30m",
+      "question": "build stopped: 30m 1s of wall time, over its limit of 30m",
       "menu": [
         {
           "option": "grant",
           "offered": true,
           "recommended": false,
-          "label": "grant this node 7m 30s more",
+          "label": "Grant 7m 30s more",
           "grant": { "cap": "wall_time", "amount": "7m 30s", "node": "build" }
         },
         { "option": "stop", "offered": true, "recommended": false, "label": "Stop run" }
@@ -2705,13 +2756,15 @@
         {
           "step": "box_shows",
           "to": "To cap · builder",
+          "asks": "nothing",
           "recipients": ["To cap · builder", "To overflow · builder"],
           "text": "",
           "placeholder": "Message builder…",
           "buttons": [
             { "label": "Interrupt turn…" },
             { "label": "Send", "main": true, "off": "Write a message first." }
-          ]
+          ],
+          "why_off": []
         },
         { "step": "write", "text": "Keep the constant private." },
         {
@@ -2878,10 +2931,12 @@
         {
           "step": "box_shows",
           "to": "To build · builder",
+          "recipients": ["To build · builder"],
           "buttons": [
             { "label": "Ask in side chat" },
             { "label": "Send", "main": true, "off": "builder has not started yet" }
-          ]
+          ],
+          "why_off": ["builder has not started yet"]
         },
         { "step": "press", "button": "Send" },
         { "step": "nothing_sent" },
@@ -2929,6 +2984,13 @@
       "steps": [
         { "step": "open" },
         { "step": "write", "text": "Why this one?" },
+        {
+          "step": "quote_offers",
+          "part": { "kind": "changed_file", "path": "src/retry.rs" },
+          "passage": { "start": 8, "end": 8 },
+          "words": "    .min(MAX_RETRY_DELAY_MS)",
+          "says": "Quote in message"
+        },
         {
           "step": "quote",
           "part": { "kind": "changed_file", "path": "src/retry.rs" },
@@ -2978,7 +3040,7 @@
     },
     {
       "name": "nothing_is_sent_without_a_connection",
-      "rule": "The box keeps its words, turns its buttons off and says why.",
+      "rule": "The box keeps its words, turns its buttons off and says why. The header says the state alone, which a reader has too.",
       "at": "building",
       "steps": [
         { "step": "open" },
@@ -2987,8 +3049,10 @@
         {
           "step": "box_shows",
           "text": "Keep the constant private.",
+          "why_off": [],
           "off": "Disconnected. What you wrote stays here until you reconnect."
         },
+        { "step": "header_shows", "lines": ["Disconnected"] },
         { "step": "press", "button": "Send" },
         { "step": "nothing_sent" },
         { "step": "link", "state": "maintenance", "reason": "The database is being moved." },
@@ -2996,6 +3060,13 @@
           "step": "box_shows",
           "off": "Yunta is in maintenance: The database is being moved. What you wrote stays here."
         },
+        {
+          "step": "header_shows",
+          "lines": ["Yunta is in maintenance: The database is being moved."]
+        },
+        { "step": "link", "state": "resyncing" },
+        { "step": "header_shows", "lines": ["Reconnected. Catching up with the run."] },
+        { "step": "box_shows", "off": "Reconnected. Catching up with the run." },
         { "step": "link", "state": "online" },
         { "step": "box_shows", "text": "Keep the constant private.", "off": "" },
         { "step": "press", "button": "Send" },
@@ -3168,7 +3239,7 @@
     },
     {
       "name": "a_decision_shows_its_question_and_options",
-      "rule": "The box holds the question, what to look at first, and the options with where they lead.",
+      "rule": "The box holds the question, what to look at first, and the options with where they lead, the one that goes forward last.",
       "at": "plan_gate",
       "steps": [
         { "step": "open" },
@@ -3182,6 +3253,8 @@
         {
           "step": "box_shows",
           "to": "Answer plan-gate",
+          "recipients": [],
+          "asks": "decision",
           "heading": "Approve the plan?",
           "details": [
             "2 tasks. review recommends Approve plan: It covers the request.",
@@ -3190,9 +3263,10 @@
           "which": "",
           "placeholder": "What should change in the plan?",
           "buttons": [
-            { "label": "Approve plan", "to": "build", "main": true, "recommended": true },
-            { "label": "Adjust plan", "to": "plan" }
-          ]
+            { "label": "Adjust plan", "to": "plan" },
+            { "label": "Approve plan", "to": "build", "main": true, "recommended": true }
+          ],
+          "why_off": []
         },
         { "step": "thread_starts_at", "entry": "plan:plan:1" }
       ]
@@ -3208,17 +3282,24 @@
           "step": "box_shows",
           "buttons": [
             { "label": "Ask in side chat" },
-            { "label": "Approve plan", "to": "build", "main": false, "recommended": true },
-            { "label": "Adjust plan with this note", "to": "plan", "main": true }
+            { "label": "Adjust plan with this note", "to": "plan", "main": true },
+            { "label": "Approve plan", "to": "build", "main": false, "recommended": true }
           ]
         },
         { "step": "write", "text": "" },
         {
           "step": "box_shows",
           "buttons": [
-            { "label": "Approve plan", "to": "build", "main": true, "recommended": true },
-            { "label": "Adjust plan", "to": "plan" }
+            { "label": "Adjust plan", "to": "plan" },
+            { "label": "Approve plan", "to": "build", "main": true, "recommended": true }
           ]
+        },
+        {
+          "step": "quote_offers",
+          "part": { "kind": "task", "task": "overflow" },
+          "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "words": "Stop the overflow at attempt 64",
+          "says": "Quote in note"
         },
         {
           "step": "quote",
@@ -3227,12 +3308,19 @@
           "words": "Stop the overflow at attempt 64"
         },
         {
+          "step": "quote_offers",
+          "part": { "kind": "task", "task": "overflow" },
+          "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "words": "Stop the overflow at attempt 64",
+          "says": "Quoted in note"
+        },
+        {
           "step": "box_shows",
           "quote": "task overflow",
           "text": "",
           "buttons": [
-            { "label": "Approve plan", "to": "build", "main": false, "recommended": true },
-            { "label": "Adjust plan with this note", "to": "plan", "main": true }
+            { "label": "Adjust plan with this note", "to": "plan", "main": true },
+            { "label": "Approve plan", "to": "build", "main": false, "recommended": true }
           ]
         }
       ]
@@ -3643,15 +3731,17 @@
         { "step": "open" },
         {
           "step": "box_shows",
+          "asks": "failure",
           "details": ["Exit 101 · attempt 1. Retry runs the same step again on the same commit."],
           "buttons": [
-            { "label": "Retry step", "main": true },
+            { "label": "Stop run" },
             {
               "label": "Apply the new runner from here",
               "off": "the configuration no longer defines runner `builder`; define it again, then apply it"
             },
-            { "label": "Stop run" }
-          ]
+            { "label": "Retry step", "main": true }
+          ],
+          "why_off": ["Apply the new runner from here: the configuration no longer defines runner `builder`; define it again, then apply it"]
         },
         { "step": "press", "button": "Apply the new runner from here" },
         {
@@ -3698,12 +3788,18 @@
         {
           "step": "box_shows",
           "details": ["Retry runs the checks again on the same commit."],
-          "buttons": [{ "label": "Retry the checks", "main": true }, { "label": "Stop run" }]
+          "buttons": [
+            { "label": "Stop run" },
+            { "label": "Retry the checks", "to": "ship-gate", "main": true }
+          ]
         },
         { "step": "press", "button": "Retry the checks" },
         {
           "step": "confirmation_shows",
-          "lines": ["Repeats the checks on the same commit. They can fail again."]
+          "lines": [
+            "Repeats the checks on the same commit. They can fail again.",
+            "Goes on to ship-gate."
+          ]
         },
         { "step": "nothing_sent" }
       ]
@@ -3850,8 +3946,8 @@
           "step": "box_shows",
           "details": ["4 files, 214 checks passed.", "1 major finding is still open."],
           "buttons": [
-            { "label": "Ship pull request", "main": true },
-            { "label": "Revise plan", "to": "plan" }
+            { "label": "Revise plan", "to": "plan" },
+            { "label": "Ship pull request", "main": true }
           ]
         },
         { "step": "press", "button": "Ship pull request" },
@@ -4130,6 +4226,7 @@
         { "step": "open" },
         {
           "step": "box_shows",
+          "asks": "questions",
           "details": ["1 of 3 answered", "Required: Keep the jitter?", "Deadline reached"]
         },
         {
@@ -4214,7 +4311,7 @@
     },
     {
       "name": "a_grant_carries_its_amount_alone",
-      "rule": "The amount has its own field, and what the person wrote stays out of it. An option reads in sentence case however the daemon words it.",
+      "rule": "The amount has its own field, and what the person wrote stays out of it.",
       "at": "capped",
       "steps": [
         { "step": "open" },
@@ -4224,13 +4321,13 @@
           "amount": "7m 30s",
           "details": ["Answers itself with Stop run in 3 h"],
           "buttons": [
-            { "label": "Grant this node 7m 30s more", "main": true },
-            { "label": "Stop run" }
+            { "label": "Stop run" },
+            { "label": "Grant 7m 30s more", "main": true }
           ]
         },
         { "step": "set_amount", "amount": "15m" },
         { "step": "write", "text": "It was close." },
-        { "step": "press", "button": "Grant this node 7m 30s more" },
+        { "step": "press", "button": "Grant 7m 30s more" },
         { "step": "wait", "ms": 400 },
         {
           "step": "confirmation_shows",
@@ -4251,9 +4348,9 @@
         {
           "step": "answered",
           "to": "building",
-          "granted": "granted node build 15m more of wall time"
+          "granted": "Granted build 15m more of wall time"
         },
-        { "step": "box_shows", "done": ["Granted node build 15m more of wall time"] },
+        { "step": "box_shows", "done": ["Granted build 15m more of wall time"] },
         { "step": "run_moves", "to": "delivered" },
         { "step": "box_shows", "done": [] }
       ]
@@ -4417,9 +4514,9 @@
             "The plan step was using Opus 5.6, and builder has no fallback. Wait and retry, or go on with another model."
           ],
           "buttons": [
-            { "label": "Continue", "main": true, "model": "GPT 6.2 Sol · High" },
+            { "label": "Stop run" },
             { "label": "Retry step" },
-            { "label": "Stop run" }
+            { "label": "Continue", "main": true, "model": "GPT 6.2 Sol · High" }
           ]
         },
         { "step": "press", "button": "Retry step" },
@@ -4509,8 +4606,8 @@
           "step": "box_shows",
           "heading": "plan failed. How should the run go on?",
           "buttons": [
-            { "label": "Retry step", "main": true, "model": "Opus 5.6 · High" },
-            { "label": "Stop run" }
+            { "label": "Stop run" },
+            { "label": "Retry step", "main": true, "model": "Opus 5.6 · High" }
           ]
         }
       ]
@@ -4524,9 +4621,9 @@
         {
           "step": "box_shows",
           "buttons": [
-            { "label": "Continue", "model": "Opus 5.6 · High" },
+            { "label": "Stop run" },
             { "label": "Retry step", "main": true },
-            { "label": "Stop run" }
+            { "label": "Continue", "model": "Opus 5.6 · High" }
           ]
         },
         { "step": "open_models" },
@@ -4535,9 +4632,9 @@
         {
           "step": "box_shows",
           "buttons": [
-            { "label": "Continue", "main": true, "model": "Opus 5.6 · High" },
+            { "label": "Stop run" },
             { "label": "Retry step" },
-            { "label": "Stop run" }
+            { "label": "Continue", "main": true, "model": "Opus 5.6 · High" }
           ]
         }
       ]
@@ -4551,8 +4648,8 @@
         {
           "step": "box_shows",
           "buttons": [
-            { "label": "Retry step", "main": true, "model": "Opus 5.6 · High" },
-            { "label": "Stop run" }
+            { "label": "Stop run" },
+            { "label": "Retry step", "main": true, "model": "Opus 5.6 · High" }
           ]
         },
         { "step": "open_models" },
@@ -4783,9 +4880,9 @@
         {
           "step": "granted",
           "to": "stopped",
-          "granted": "granted node build 10m more of wall time"
+          "granted": "Granted build 10m more of wall time"
         },
-        { "step": "box_shows", "done": ["Granted node build 10m more of wall time"] }
+        { "step": "box_shows", "done": ["Granted build 10m more of wall time"] }
       ]
     },
     {
@@ -4887,7 +4984,8 @@
               "main": true,
               "off": "Say what should change next first."
             }
-          ]
+          ],
+          "why_off": []
         },
         { "step": "write", "text": "Log every capped delay." },
         { "step": "press", "button": "Start follow-up" },
@@ -4898,7 +4996,8 @@
           "buttons": [
             { "label": "Ask in side chat" },
             { "label": "Start follow-up", "main": true, "off": "Starting…" }
-          ]
+          ],
+          "why_off": ["Starting…"]
         },
         { "step": "press", "button": "Start follow-up" },
         { "step": "nothing_sent" },
@@ -5016,7 +5115,7 @@
         { "step": "link", "state": "offline" },
         {
           "step": "header_shows",
-          "lines": ["Disconnected. What you wrote stays here until you reconnect."]
+          "lines": ["Disconnected"]
         },
         { "step": "hold_reads" },
         { "step": "link", "state": "online" },

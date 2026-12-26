@@ -5,7 +5,7 @@
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
       Record 5 of 5                                                                            Esc Close
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
-     ▸The run's own record, in order. The thread is drawn from it. Side chat questions never enter it.
+     ▸The run’s own record, in order. The thread is drawn from it. Side chat questions never enter it.
 
       Events  Receipt  Usage  Steps  [Details]
 

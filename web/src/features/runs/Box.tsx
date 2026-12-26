@@ -23,10 +23,12 @@ import { keepFocus, oncePerPress } from "./presses";
 import { MESSAGE_FIELD } from "./runPage";
 import { useRunScreen } from "./runScreen";
 import {
+  type Asks,
   type Button,
   type KeptNote,
   NOBODY_WORKS,
   READING_OPTIONS,
+  type TonedLine,
   UNCHECKED_INPUTS,
   type Writing,
 } from "./runWindow";
@@ -170,7 +172,7 @@ function Above({ box }: { box: Writing }) {
 function Asked({ box }: { box: Writing }) {
   const { live } = useRunScreen();
   const { heading, details, which } = box;
-  const [Sign, tone] = signOf(box, live.model.thread?.entries ?? []);
+  const [Sign, tone] = SIGNS[box.asks];
   return (
     <div className="run-asked" data-tone={tone}>
       <Sign aria-hidden />
@@ -193,25 +195,12 @@ function Asked({ box }: { box: Writing }) {
   );
 }
 
-type AskedTone = "caution" | "bad" | "plain";
-
-function signOf(
-  { to }: Writing,
-  entries: NonNullable<ReturnType<typeof useWindow>["thread"]>["entries"],
-): readonly [LucideIcon, AskedTone] {
-  if (to.kind !== "decision") return [CircleAlert, "plain"];
-  const asks = entries.flatMap(({ body }) =>
-    body.kind === "decision" && body.decision === to.decision ? [body.decision_kind] : [],
-  )[0];
-  switch (asks) {
-    case "failure":
-      return [CircleAlert, "bad"];
-    case "questions":
-      return [CircleHelp, "caution"];
-    default:
-      return [Diamond, "caution"];
-  }
-}
+const SIGNS: Readonly<Record<Asks, readonly [LucideIcon, "caution" | "bad" | "plain"]>> = {
+  nothing: [CircleAlert, "plain"],
+  decision: [Diamond, "caution"],
+  questions: [CircleHelp, "caution"],
+  failure: [CircleAlert, "bad"],
+};
 
 function NoteRow({ note }: { note: KeptNote }) {
   const { live } = useRunScreen();
@@ -256,17 +245,12 @@ function NoteRow({ note }: { note: KeptNote }) {
 
 /** Whom it goes to and what can be done with it. */
 function Bar({ box }: { box: Writing }) {
-  const { recipients, buttons, note, off, to } = box;
+  const { buttons, note, off, to, whyOff } = box;
   const aside = buttons.filter(({ press }) => press.kind === "ask_in_side_chat");
-  const others = buttons.filter(({ press }) => press.kind !== "ask_in_side_chat");
-  // The daemon names first the option that goes forward, and it stands last, where Send does.
-  const ends = to.kind === "decision" ? others.toReversed() : others;
-  const why = [...new Set(others.filter((button) => saysWhyOff(button, box)).map(whyOff(others)))];
+  const ends = buttons.filter(({ press }) => press.kind !== "ask_in_side_chat");
   // What passes in a moment stands where there is room for it, so that the box keeps its size.
-  const passes =
-    to.kind === "next_agent"
-      ? why.splice(0)
-      : box.details.flatMap(({ text }) => (text === READING_OPTIONS ? [text] : []));
+  const waits = to.kind === "next_agent";
+  const passes = waits ? whyOff : box.details.flatMap(readsOptions);
   return (
     <>
       {off ? (
@@ -274,9 +258,9 @@ function Bar({ box }: { box: Writing }) {
           <Lines lines={[off]} />
         </div>
       ) : null}
-      {!off && why.length > 0 ? (
+      {!waits && whyOff.length > 0 ? (
         <div className="run-why">
-          {why.map((words) => (
+          {whyOff.map((words) => (
             <p key={words} className="run-line">
               <PlainText text={words} />
             </p>
@@ -289,7 +273,7 @@ function Bar({ box }: { box: Writing }) {
           {off
             ? null
             : passes.map((words) => (
-                <span key={words} className="run-to">
+                <span key={words} className="run-to run-passing">
                   {words}
                 </span>
               ))}
@@ -303,7 +287,7 @@ function Bar({ box }: { box: Writing }) {
         {aside.map((button) => (
           <BoxButton key={button.label} button={button} box={box} />
         ))}
-        {recipients.length > 0 ? <span className="run-spring" /> : null}
+        <span className="run-spring" />
         {ends.map((button) =>
           button.model ? (
             // One key for all, so its picker stays open when a pick hands it to another button.
@@ -324,20 +308,12 @@ function keyOf({ press }: Button): string {
   return press.kind === "option" ? `option:${press.option}` : press.kind;
 }
 
-/** Whether the reason needs a line: that something has to be written shows by itself. */
-function saysWhyOff({ off, press }: Button, { text, quote, to }: Writing): boolean {
-  if (off === null) return false;
-  return (
-    press.kind === "option" || to.kind === "next_agent" || text.trim() !== "" || quote !== null
-  );
+/** The line that says the options are on their way, which stands in the bar and not in the text. */
+function readsOptions({ text }: TonedLine): readonly string[] {
+  return text === READING_OPTIONS ? [text] : [];
 }
 
-/** The reason, after the name of its button where another one stands beside it. */
-function whyOff(buttons: readonly Button[]) {
-  return ({ label, off }: Button) => (buttons.length > 1 ? `${label}: ${off}` : (off ?? ""));
-}
-
-function Recipients({ box: { recipients, to } }: { box: Writing }) {
+function Recipients({ box: { shownRecipients: recipients } }: { box: Writing }) {
   const { live } = useRunScreen();
   if (recipients.length > 1) {
     return (
@@ -359,9 +335,11 @@ function Recipients({ box: { recipients, to } }: { box: Writing }) {
       </span>
     );
   }
-  // What the box says over the text already tells whom an answer or another run is for.
-  const alone = to.kind === "session" || to.kind === "next_agent" ? recipients[0]?.label : null;
-  return alone ? <span className="run-to">{alone}</span> : null;
+  return recipients.map(({ label }) => (
+    <span key={label} className="run-to">
+      {label}
+    </span>
+  ));
 }
 
 function BoxButton({ button, box }: { button: Button; box: Writing }) {

@@ -5,10 +5,11 @@
 // Reached by: `web/src/features/runs/runView.ts`, `web/src/features/models/ModelInUse.tsx`,
 // `crates/protocol/src/views.rs`.
 
-import { cleanup, within } from "@testing-library/react";
+import { act, cleanup, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { NodeRouteView, RouteStop, SessionView } from "../../../protocol/generated";
 import {
+  type Asked,
   Layout,
   offScreen,
   onScreen,
@@ -102,4 +103,42 @@ it("say the model they start with, whose it is among several, and then the one o
   expect(review).toContain("reviewer Opus 5.6 · High");
   expect(review).toContain("reviewer-2 Antigravity default");
   expect(ship).toBe("shippending");
+});
+
+/** Its thread takes longer than everything else a page reads. */
+class SlowThread extends RunDaemon {
+  private readonly late: Asked[] = [];
+
+  protected override answerRead(asked: Asked): void {
+    if (asked.method === "run.thread") this.late.push(asked);
+    else super.answerRead(asked);
+  }
+
+  threadArrives(): void {
+    for (const asked of this.late.splice(0)) super.answerRead(asked);
+  }
+}
+
+it("name what was decided, and lead to their place, as soon as the thread is read", async () => {
+  onScreen();
+  new Layout();
+  const daemon = new SlowThread("building");
+  const [approved] = daemon.at.thread.entries.flatMap(({ body }) =>
+    body.kind === "decision" ? [body] : [],
+  );
+  if (!approved) throw new Error("the script has no answered decision while it builds");
+  const { decision: id, node } = approved;
+  Object.assign(daemon.at.run, {
+    route: { nodes: [step(node, { kind: "gate", status: "finished", visits: 1 })], stops: [] },
+    decisions: [{ id, node, kind: "gate", open: false, note_count: 0 }],
+  });
+  daemon.answers["workflow.graph"] = () => ({ nodes: [], edges: [] });
+  renderRunApp(daemon, `${RUN_ADDRESS}?record=steps`);
+  await settle();
+  expect(screen.getByRole("link", { name: "Decided" })).toBeTruthy();
+
+  await act(async () => daemon.threadArrives());
+  await settle();
+  expect(screen.getByRole("link", { name: "Decided: Approve plan" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: node })).toBeTruthy();
 });

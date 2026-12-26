@@ -1,13 +1,11 @@
 import { useState } from "react";
-import type { ThreadEntryBody } from "../../../protocol/generated";
+import { type Decision, recoverySays } from "../evidenceWords";
 import { PlainText } from "../PlainText";
 import { useRunScreen } from "../runScreen";
 import { ANSWER, decisionSays, type QuestionRow } from "../runWindow";
 import { useWindow } from "../useLiveRun";
 import { Fact } from "./Fact";
 import { AnswerBubble } from "./PersonSays";
-
-type Decision = Extract<ThreadEntryBody, { kind: "decision" }>;
 
 /**
  * A decision of the run. What an open one asks stands in the box, so the thread shows only its
@@ -31,21 +29,21 @@ export function DecisionEntry({ decision }: { decision: Decision }) {
     <>
       <WaitingRow decision={decision} />
       {decision.decision_kind === "questions" ? <Questions decision={decision.decision} /> : null}
-      {decision.decision_kind === "failure" ? <RecoveryGuide /> : null}
+      <RecoveryGuide says={recoverySays(decision)} />
     </>
   );
 }
 
-/** How to go on while a failure waits, and where to try it without spending anything. */
-function RecoveryGuide() {
+function RecoveryGuide({ says }: { says: readonly string[] }) {
+  if (says.length === 0) return null;
   return (
     <details className="run-guide">
       <summary>How to recover</summary>
-      <p>To change the code, answer with what should change, or stop the run and start over.</p>
-      <p>
-        <code>yunta practice --failure</code> practices it in a project of its own, with no
-        provider.
-      </p>
+      {says.map((one) => (
+        <p key={one}>
+          <PlainText text={one} />
+        </p>
+      ))}
     </details>
   );
 }

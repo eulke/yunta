@@ -19,7 +19,7 @@ use surco_tty::{KeyCode, KeyEvent, KeyModifiers};
 use yunta_domain::id::DecisionId;
 use yunta_protocol::thread::AddresseeKind;
 use yunta_render::run_window::{
-    Action, Button, ChatAct, MenuAct, Press, WritingBox, ANSWER, READ_AGAIN,
+    Action, Button, ChatAct, MenuAct, Press, Writing, WritingBox, ANSWER, READ_AGAIN,
     RESUME_FROM_CHECKPOINT, SEND_AGAIN, TAKE_BACK,
 };
 
@@ -438,11 +438,7 @@ impl RunScreen {
         let Some(writing) = self.writing().filter(|writing| writing.off.is_none()) else {
             return;
         };
-        let options = writing
-            .buttons
-            .iter()
-            .filter(|button| matches!(button.press, Press::Option(_)));
-        let options: Vec<_> = options.zip('1'..='9').collect();
+        let options = numbered(writing);
         for (button, digit) in &options {
             table.list(
                 digit.to_string(),
@@ -658,8 +654,13 @@ impl RunScreen {
             table.row("Enter", &[key(KeyCode::Enter)], word, Does::Item);
         }
         let marked = item.is_some_and(|item| item.mark.is_some());
-        if let (true, Some(writing)) = (marked, self.writing()) {
-            table.row("n", &[letter('n')], writing.quotes_as, Does::Quote);
+        if let (Some(place), Some(writing)) = (self.quoted(), self.writing()) {
+            table.row(
+                "n",
+                &[letter('n')],
+                writing.quoting().words(&place),
+                Does::Quote,
+            );
         }
         if marked {
             table.row("a", &[letter('a')], "Ask about this", Does::AskAbout);
@@ -873,7 +874,10 @@ impl RunScreen {
             Stop::SendAgain(_) => words(SEND_AGAIN),
             Stop::TakeBack(_) => words(TAKE_BACK),
             Stop::RoundBefore(_) => words("Open the round before"),
-            Stop::QuoteChoice { .. } => self.writing().map(|writing| writing.quotes_as.into()),
+            Stop::QuoteChoice { entry, choice } => {
+                let place = self.quoted_choice(entry, choice)?;
+                Some(self.writing()?.quoting().words(&place).into())
+            }
             Stop::AskChoice { .. } => words("Ask about this"),
             Stop::Question { .. } => words("Write the answer"),
             Stop::Value { chosen, .. } => words(if *chosen { "Take it back" } else { "Choose" }),
@@ -1140,9 +1144,16 @@ impl RunScreen {
         let WritingBox::Writing(writing) = &self.desk else {
             return None;
         };
-        let options = writing.buttons.iter().map(|button| &button.press);
-        let mut options = options.filter(|press| matches!(press, Press::Option(_)));
-        let at = options.position(|held| held == press)?;
-        ('1'..='9').nth(at)
+        let mut options = numbered(writing).into_iter();
+        let (_, digit) = options.find(|(button, _)| button.press == *press)?;
+        Some(digit)
     }
+}
+
+/// The options of `writing` with the digit that presses each. They count as the decision names
+/// them, so `1` goes forward here as it does on the command line, though that one stands last.
+fn numbered(writing: &Writing) -> Vec<(&Button, char)> {
+    let options = writing.buttons.iter().rev();
+    let options = options.filter(|button| matches!(button.press, Press::Option(_)));
+    options.zip('1'..='9').collect()
 }

@@ -8,7 +8,7 @@ Crates separate workflow semantics, OS confinement, provider drivers, the daemon
 |---|---|---|
 | `yunta-provider-catalog` | Static CLI profiles (`wasm32`) | nothing in workspace |
 | `yunta-domain` | IDs, docs, YAML edits, expr, shell, policy, launch, drift, grants, naming, knowledge, metrics, learning, RAG, envs, queue, cluster, initiatives (`wasm32`) | `provider-catalog` |
-| `yunta-domain-wasm` | WebAssembly bindings for workflow check, YAML edits, and naming previews (`wasm32`) | `domain` |
+| `yunta-domain-wasm` | WebAssembly bindings: workflow check, YAML edits, naming previews, code folds (`wasm32`) | `domain` |
 | `yunta-contract` | Session rules, refusals, per-node run tools, contract compiler, and schema publisher | `domain` |
 | `yunta-store` | `EventStore`/`BlobStore`, `ControlStore`/`BlobBackend`, SQLite & Postgres (`LISTEN`), SigV4 S3 blobs, projections, kept words, side chats, backups | `domain` |
 | `yunta-sandbox` | `Confinement`, Seatbelt & `bwrap`, `HostPaths`, `CaBundle`, probe, hardlink audit, egress proxy, redactor, process sweep, Compose envs | `domain` |
@@ -36,7 +36,7 @@ Crates separate workflow semantics, OS confinement, provider drivers, the daemon
 
 - `yunta-domain` holds workflow parsing, checking, expressions, events, `fold`, and `next` with zero async/I/O deps (`wasm32`).
 - Presentation crates (`render`, `tui`, `desktop`, `mcp`, bridges) talk only via `yunta-client`/`yunta-protocol`.
-- Browser UI lives in `web/` (React + Vite), embeds into `yunta` via `target/web-dist/`, and loads `yunta-domain-wasm` lazily for Studio checks and edits.
+- Browser UI lives in `web/` (React + Vite), embeds into `yunta` via `target/web-dist/`, and loads `yunta-domain-wasm` lazily for Studio and a run's code.
 - Heavy UI hosts stay out of `[workspace].default-members` so routine builds stay fast.
 
 ## Product rules

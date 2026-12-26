@@ -1669,7 +1669,7 @@ fi
             });
             let _ = stage1_tx.send(());
             pty.wait_for("the limit somebody raised", |scr| {
-                (scr.contents()).contains("You granted the run 10,000 more weighted tokens")
+                (scr.contents()).contains("You granted the run 10,000 more tokens")
             });
             let _ = stage2_tx.send(());
             pty.wait_for("what the agent says", |scr| {

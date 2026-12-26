@@ -7421,19 +7421,16 @@ nodes:
     let view = engine.get_decision(&run.id, &decision).unwrap();
     assert_eq!(
         view.question,
-        "sort stopped: 800 weighted tokens, over its cap of 500"
+        "sort stopped: 800 weighted tokens, over its limit of 500"
     );
-    let menu: Vec<(&str, Option<&str>)> = view
+    let menu: Vec<(&str, &str)> = view
         .menu
         .iter()
-        .map(|e| (e.option.as_str(), e.label.as_deref()))
+        .map(|e| (e.option.as_str(), e.label.as_str()))
         .collect();
     assert_eq!(
         menu,
-        [
-            ("grant", Some("Grant this node 300 more")),
-            ("stop", Some("Stop run"))
-        ]
+        [("grant", "Grant 300 more tokens"), ("stop", "Stop run")]
     );
     let proposal = view.menu[0].grant.as_ref().unwrap();
     assert_eq!(
@@ -7598,10 +7595,10 @@ async fn a_memory_grant_typed_as_a_size_applies_its_bytes_and_none_applies_the_p
     let view = engine.get_decision(&run.id, &first).unwrap();
     assert_eq!(
         view.question,
-        "draft stopped: 2049MiB of memory, over its cap of 2GiB"
+        "draft stopped: 2049MiB of memory, over its limit of 2GiB"
     );
     let entry = &view.menu[0];
-    assert_eq!(entry.label.as_deref(), Some("Grant this node 512MiB more"));
+    assert_eq!(entry.label, "Grant 512MiB more");
     assert_eq!(entry.grant.as_ref().unwrap().amount, "512MiB");
 
     let grant = |decision: DecisionId, text: Option<&str>| DecisionResolveParams {
@@ -7930,7 +7927,7 @@ async fn a_tokens_grant_proposes_only_what_the_organization_ceiling_leaves() {
         offer(&entry),
         (
             true,
-            Some("Grant the run 20,000 more".to_string()),
+            "Grant the run 20,000 more tokens".to_string(),
             Some((CapKind::Tokens, "20000".to_string()))
         )
     );
@@ -7945,7 +7942,7 @@ async fn a_tokens_grant_proposes_only_what_the_organization_ceiling_leaves() {
         offer(&entry),
         (
             true,
-            Some("Grant the run 10,000 more".to_string()),
+            "Grant the run 10,000 more tokens".to_string(),
             Some((CapKind::Tokens, "10000".to_string()))
         )
     );
@@ -10660,7 +10657,7 @@ nodes:
         let decision = engine.get_decision(&run.id, id).unwrap();
         assert_eq!(
             decision.question,
-            "review stopped: 100 weighted tokens, over its cap of 90"
+            "review stopped: 100 weighted tokens, over its limit of 90"
         );
         let grant = decision
             .menu

@@ -1,9 +1,9 @@
 //! A decision of the run. What an open one asks stands in the box, so the thread shows only its
 //! questions, which are answered here, or the way to one that has none while another is in the box.
 
-use yunta_domain::event::DecisionKind;
 use yunta_domain::id::DecisionId;
 use yunta_protocol::thread::{DecisionState, ThreadEntryBody};
+use yunta_render::run_window::evidence::recovery_says;
 use yunta_render::run_window::{decision_says, QuestionControl, QuestionsCard};
 
 use super::{fact, person, put_title, title, ENTRY};
@@ -12,7 +12,6 @@ use crate::views::run_window::piece::{Mark, Piece, Telling, Voice};
 pub(super) fn decision(tell: &mut Telling, body: &ThreadEntryBody) {
     let ThreadEntryBody::Decision {
         decision,
-        decision_kind,
         question,
         detail,
         caution,
@@ -49,15 +48,16 @@ pub(super) fn decision(tell: &mut Telling, body: &ThreadEntryBody) {
                     tell.press("answer", 0., piece);
                 });
             }
-            if *decision_kind == DecisionKind::Failure {
-                how_to_recover(tell);
-            }
+            how_to_recover(tell, recovery_says(body));
         }
     }
 }
 
 /// How to go on while a failure waits, and where to try it without spending anything.
-fn how_to_recover(tell: &mut Telling) {
+fn how_to_recover(tell: &mut Telling, ways: &[&'static str]) {
+    if ways.is_empty() {
+        return;
+    }
     let name = "recover";
     let open = tell.is_open(&tell.key(name), false);
     let label = "How to recover".into();
@@ -65,12 +65,8 @@ fn how_to_recover(tell: &mut Telling) {
     if !open {
         return;
     }
-    let ways = [
-        "To change the code, answer with what should change, or stop the run and start over.",
-        "`yunta practice --failure` practices it in a project of its own, with no provider.",
-    ];
-    for (at, way) in ways.into_iter().enumerate() {
-        tell.say(&format!("{name}/{at}"), 4., Voice::Soft, way);
+    for (at, way) in ways.iter().enumerate() {
+        tell.say(&format!("{name}/{at}"), 4., Voice::Soft, *way);
     }
 }
 

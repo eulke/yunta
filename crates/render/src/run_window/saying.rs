@@ -2,11 +2,13 @@
 //! knows (a summary, a headline, who answered); a count, a duration or a pair of facts that a
 //! row puts together is worded here once.
 
-use yunta_domain::event::{CapKind, RunFollows};
-use yunta_domain::id::Timestamp;
+use yunta_domain::event::RunFollows;
+use yunta_domain::id::{RunId, Timestamp};
+use yunta_protocol::error::ProtocolError;
 use yunta_protocol::thread::{
     ChangedFile, CheckFailure, ChecksState, DecisionState, PlanStanding, ThreadEntryBody,
 };
+use yunta_protocol::views::PullRequestView;
 
 use crate::views::whose_change;
 
@@ -66,17 +68,17 @@ pub(super) fn beat(heard: Timestamp, now: Timestamp) -> String {
     format!("active {} ago", about(silent))
 }
 
-/// What a limit counts, after `its limit`.
-pub(super) const fn limit_of(cap: CapKind) -> &'static str {
-    match cap {
-        CapKind::Tokens => "of weighted tokens",
-        CapKind::SessionTokens => "of weighted tokens in one session",
-        CapKind::WallTime => "of wall time",
-        CapKind::Visits => "of step visits",
-        CapKind::Memory => "of memory",
-        CapKind::Processes => "of processes",
-        CapKind::Disk => "of disk space",
-    }
+/// In place of something the daemon was asked for, until it comes: `Reading the plan…`.
+#[must_use]
+pub fn reading_says(what: &str) -> String {
+    format!("Reading {what}…")
+}
+
+/// In place of something that could not be read, with what to do about it: `Could not read the
+/// plan. Check the connection.`
+#[must_use]
+pub fn unread_says(what: &str, error: &ProtocolError) -> String {
+    format!("Could not read {what}. {}", error.fix)
 }
 
 /// The lines under a request that follows another run: the one that opens that run, and whose
@@ -86,6 +88,24 @@ pub fn follows_say(follows: &RunFollows) -> Vec<String> {
     let mut lines = vec![format!("Follows {}", follows.run.short_id())];
     lines.extend(whose_change(follows).map(|change| format!("Includes {change}")));
     lines
+}
+
+/// The way to the run that went on from this one: `Followed by 7Q2K`.
+#[must_use]
+pub fn followed_says(run: &RunId) -> String {
+    format!("Followed by {}", run.short_id())
+}
+
+/// Beside a file that had another path at the base: `moved from src/old.rs`.
+#[must_use]
+pub fn moved_says(before: &str) -> String {
+    format!("moved from {before}")
+}
+
+/// Beside how the run ended, when it opened one: `pull request #42`.
+#[must_use]
+pub fn opened_says(opened: &PullRequestView) -> String {
+    format!("pull request #{}", opened.number)
 }
 
 /// What was changed, in so many files and lines: `4 files · +36 −4`.

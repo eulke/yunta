@@ -1,20 +1,34 @@
 import { Link } from "@tanstack/react-router";
 import { memo, useState } from "react";
 import { ErrorBanner } from "../../../components/StateNotice";
-import { shortCommit } from "../../../lib/format";
-import type { Event, NodeRouteView, RunView } from "../../../protocol/generated";
+import type { Event, NodeRouteView, RunThread, RunView } from "../../../protocol/generated";
 import { useRunEvents, useWorkflowGraph } from "../../../protocol/queries";
 import { ModelInUse } from "../../models/ModelInUse";
+import {
+  decidedAt,
+  decisionCame,
+  failedAttempt,
+  stepSays,
+  stepsInOrder,
+  taskSays,
+  visitsSay,
+} from "../recordWords";
 import { useRunScreen } from "../runScreen";
-import { agentsOf, stepState } from "../runView";
+import { agentsOf } from "../runView";
 import { StepsMap } from "./StepsMap";
 
 /** Every step of the workflow, the ones the run left out too, and what became of each. */
-export const Steps = memo(function Steps({ run }: { run: RunView }) {
+export const Steps = memo(function Steps({
+  run,
+  thread,
+}: {
+  run: RunView;
+  /** `null` until it is read: it names what was decided, and each step leads to its place in it. */
+  thread: RunThread | null;
+}) {
   const events = useRunEvents(run.id).data?.items ?? [];
   const graph = useWorkflowGraph(null, run.id);
   const [map, setMap] = useState(false);
-  const steps = inTheOrderOfTheRail(run);
   return (
     <>
       {graph.isError ? (
@@ -32,8 +46,8 @@ export const Steps = memo(function Steps({ run }: { run: RunView }) {
       ) : null}
       {map && graph.data ? <StepsMap graph={graph.data} run={run} /> : null}
       <ol className="run-steps">
-        {steps.map((step) => (
-          <OneStep key={step.path} step={step} run={run} events={events} />
+        {stepsInOrder(run).map((step) => (
+          <OneStep key={step.path} step={step} run={run} thread={thread} events={events} />
         ))}
       </ol>
       {run.tasks.length > 0 ? (
@@ -42,12 +56,10 @@ export const Steps = memo(function Steps({ run }: { run: RunView }) {
             Tasks <span>{run.tasks.length}</span>
           </h3>
           <ul className="run-items">
-            {run.tasks.map(({ id, title, status, commit }) => (
-              <li key={id}>
-                {title}
-                <small>
-                  {[id, status, commit && shortCommit(commit)].filter(Boolean).join(" · ")}
-                </small>
+            {run.tasks.map((task) => (
+              <li key={task.id}>
+                {task.title}
+                <small>{taskSays(task)}</small>
               </li>
             ))}
           </ul>
@@ -59,15 +71,17 @@ export const Steps = memo(function Steps({ run }: { run: RunView }) {
             Failed attempts <span>{run.failures.length}</span>
           </h3>
           <ul className="run-items">
-            {run.failures.map(({ at, node, visit, kind, exit_code: exit }) => (
-              <li key={`${node}:${visit}:${at}`}>
-                {node} · attempt {visit}
-                <small>
-                  {new Date(at).toLocaleString()} · {kind.replaceAll("_", " ")}
-                  {exit == null ? "" : ` · exit ${exit}`}
-                </small>
-              </li>
-            ))}
+            {run.failures.map((failure) => {
+              const { title, says } = failedAttempt(failure);
+              return (
+                <li key={`${title}:${failure.at}`}>
+                  {title}
+                  <small>
+                    {new Date(failure.at).toLocaleString()} · {says}
+                  </small>
+                </li>
+              );
+            })}
           </ul>
         </section>
       ) : null}
@@ -75,30 +89,21 @@ export const Steps = memo(function Steps({ run }: { run: RunView }) {
   );
 });
 
-/** The steps as the rail of the window has them, and after them the ones it leaves out. */
-function inTheOrderOfTheRail({ route: { nodes, stops = [] } }: RunView): NodeRouteView[] {
-  const order = ({ path }: NodeRouteView) => {
-    const at = stops.findIndex(({ node }) => node === path);
-    return at < 0 ? stops.length : at;
-  };
-  return nodes.toSorted((one, other) => order(one) - order(other));
-}
-
 function OneStep({
   step,
   run,
+  thread,
   events,
 }: {
   step: NodeRouteView;
   run: RunView;
+  thread: RunThread | null;
   events: readonly Event[];
 }) {
-  const { path, visits, excluded_reason: why } = step;
+  const { path } = step;
   const { live, goTo } = useRunScreen();
   const entry = live.model.entryOf(path);
-  const began = events.flatMap(({ seq, body }) =>
-    body.kind === "node_started" && body.node === path ? [{ visit: body.visit, seq }] : [],
-  );
+  const visits = visitsSay(path, events);
   const decisions = run.decisions.filter(({ node }) => node === path);
   return (
     <li>
@@ -111,39 +116,26 @@ function OneStep({
           <b>{path}</b>
         )}
       </p>
-      <small>
-        {[stepState(run, path), visits > 1 ? `${visits} visits` : "", why ?? ""]
-          .filter(Boolean)
-          .join(" · ")}
-      </small>
+      <small>{stepSays(run, step)}</small>
       {agentsOf(run, step).map(({ role, model }) => (
         <small key={role}>
           {role === null ? null : <span>{role} </span>}
           <ModelInUse of={model} />
         </small>
       ))}
-      {began.length > 1 ? (
-        <small>{began.map(({ visit, seq }) => `Visit ${visit} at event ${seq}`).join(" · ")}</small>
-      ) : null}
-      {decisions.map(({ id, open, resolved_option: option }) => (
-        <small key={id}>
+      {visits ? <small>{visits}</small> : null}
+      {decisions.map((decision) => (
+        <small key={decision.id}>
           <Link
             to="/runs/$runId/decisions/$decisionId"
-            params={{ runId: run.id, decisionId: id }}
+            params={{ runId: run.id, decisionId: decision.id }}
             className="run-link"
           >
-            {open ? "Open decision" : `Decided: ${option ?? "closed"}`}
+            {decisionCame(decision, thread?.entries ?? [])}
           </Link>
-          {resolvedAt(events, id)}
+          {decidedAt(decision.id, events)}
         </small>
       ))}
     </li>
   );
-}
-
-function resolvedAt(events: readonly Event[], decision: string): string {
-  const resolved = events.find(
-    ({ body }) => body.kind === "decision_resolved" && body.decision === decision,
-  );
-  return resolved ? ` at event ${resolved.seq}` : "";
 }

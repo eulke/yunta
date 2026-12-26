@@ -4477,6 +4477,7 @@ pub fn seeded_app() -> TuiApp {
             kind: DecisionKind::Gate,
             node: dec_seeded.node.clone(),
             open: true,
+            about_the_checks: false,
             note_count: dec_seeded.notes.len(),
             resolved_option: None,
             expires_at: None,

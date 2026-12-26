@@ -2,11 +2,12 @@
 
 use yunta_domain::id::RunId;
 use yunta_protocol::thread::{ChangedFile, ThreadEntryBody};
-use yunta_render::run_window::{changes_say, outcome_rows};
+use yunta_render::run_window::evidence::short_commit;
+use yunta_render::run_window::{changes_say, followed_says, opened_says, outcome_rows};
 
 use super::{put_title, show, title, ENTRY};
 use crate::run_window::{Evidence, RecordSection};
-use crate::views::run_window::piece::{short_commit, Does, NamedValue, Piece, Telling, Title};
+use crate::views::run_window::piece::{Does, NamedValue, Piece, Telling, Title};
 
 pub(super) fn changes(tell: &mut Telling, files: &[ChangedFile]) {
     tell.card(ENTRY, |tell| {
@@ -32,7 +33,7 @@ pub(super) fn outcome(tell: &mut Telling, body: &ThreadEntryBody) {
         return;
     };
     let opened = pull_request.as_ref();
-    let beside = opened.map(|opened| format!("pull request #{}", opened.number));
+    let beside = opened.map(opened_says);
     let its_receipt = || {
         let record = show(Evidence::Record(RecordSection::Receipt));
         ("Receipt".into(), record)
@@ -67,7 +68,7 @@ pub(super) fn outcome(tell: &mut Telling, body: &ThreadEntryBody) {
 
 pub(super) fn followed_by(tell: &mut Telling, run: &RunId) {
     let piece = Piece::Link {
-        label: format!("Followed by {}", run.short_id()).into(),
+        label: followed_says(run).into(),
         does: Does::OpenRun(run.clone()),
     };
     tell.press("run", ENTRY, piece);

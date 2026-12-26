@@ -30,6 +30,7 @@ use yunta_protocol::views::{
     DaemonNoticeTone, DaemonStatusView, ExpectedRevision, MigrationSeverity, PendingMigrationView,
 };
 use yunta_render::model_picker::LOOK_FOR_NEW_MODELS;
+use yunta_render::views::checks_failed;
 
 use crate::connection::DaemonConnection;
 use crate::run_window::RunAsk;
@@ -1106,8 +1107,9 @@ impl FactoryWorkspaceView {
                         d.kind == yunta_domain::event::DecisionKind::Failure && f.node == d.node
                     })
                 });
-                let detail = failure
-                    .map(crate::inbox::attempt_summary)
+                let detail = decision
+                    .and_then(|d| checks_failed(&d.node, d.about_the_checks))
+                    .or_else(|| failure.map(crate::inbox::attempt_summary))
                     .or_else(|| decision.map(|d| format!("Awaiting review · {}", d.node)))
                     .unwrap_or_else(|| crate::workspace::format_run_progress(run));
                 let label = decision.map_or("Open", |d| {

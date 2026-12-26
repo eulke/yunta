@@ -2,6 +2,7 @@
 
 use gpui::SharedString;
 use yunta_protocol::thread::{ChecksState, ThreadEntry, ThreadEntryBody};
+use yunta_render::run_window::evidence::PRINTED_NOTHING;
 use yunta_render::run_window::{checks_say, failure_says};
 
 use super::talk::printed;
@@ -56,7 +57,7 @@ pub(super) fn checks(tell: &mut Telling, entry: &ThreadEntry) {
                         tell.put(&name, 0., heading);
                     }
                     let output = if failure.output.is_empty() {
-                        "It printed nothing."
+                        PRINTED_NOTHING
                     } else {
                         &failure.output
                     };

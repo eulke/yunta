@@ -140,13 +140,14 @@ fn stopped(on: &StoppedSessionView, asks: Asks) -> (RunView, DecisionView) {
                 kind: DecisionKind::Failure,
                 node: on.step.clone(),
                 open: true,
+                about_the_checks: false,
                 note_count: 0,
                 resolved_option: None,
                 expires_at: None,
             }];
         }
     }
-    let option = |id: &str| DecisionMenuEntry {
+    let option = |id: &str, label: &str| DecisionMenuEntry {
         option: OptionId::parse(id).unwrap(),
         offered: true,
         not_offered_reason: None,
@@ -158,7 +159,7 @@ fn stopped(on: &StoppedSessionView, asks: Asks) -> (RunView, DecisionView) {
         settles_findings: BTreeMap::new(),
         note_routing: Vec::new(),
         recommended: false,
-        label: None,
+        label: label.to_string(),
         grant: None,
     };
     let decision = DecisionView {
@@ -168,7 +169,7 @@ fn stopped(on: &StoppedSessionView, asks: Asks) -> (RunView, DecisionView) {
         node: on.step.clone(),
         open: true,
         question: "The session stopped.".to_string(),
-        menu: vec![option("retry"), option("stop")],
+        menu: vec![option("retry", "Retry step"), option("stop", "Stop run")],
         recommendation: None,
         plan: None,
         questions: None,

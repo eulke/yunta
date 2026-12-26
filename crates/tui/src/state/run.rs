@@ -42,8 +42,8 @@ use yunta_protocol::thread::{
 use yunta_protocol::views::{Page, ProviderModelsView, ProviderStatusView, RunView, VoiceMessage};
 use yunta_render::model_picker::{ModelRef, ModelsView, PickerAction};
 use yunta_render::run_window::{
-    Action, Call, ChatAct, ChatRow, Confirmation, Focus, Link, MenuAct, ModelAct, NoteGoing, Opens,
-    Press, Quoted, Reaction, RunWindow, TonedLine, Writing, WritingBox,
+    unread_says, Action, Call, ChatAct, ChatRow, Confirmation, Focus, Link, MenuAct, ModelAct,
+    NoteGoing, Opens, Press, Quoted, Reaction, RunWindow, TonedLine, Writing, WritingBox,
 };
 
 use crate::intent::TextEditBuffer;
@@ -483,7 +483,7 @@ impl RunScreen {
                 Err(error) => {
                     // Its header says it once there is a header.
                     if window.run().is_none() {
-                        self.says = Some(format!("Could not read the run. {}", error.fix));
+                        self.says = Some(unread_says("the run", &error));
                     }
                     window.run_unread(error)
                 }
@@ -1366,7 +1366,7 @@ impl RunScreen {
         self.sheet.quoted(self.evidence.as_ref()?.range())
     }
 
-    fn quoted_choice(&self, entry: &str, choice: &TaskId) -> Option<Quoted> {
+    pub(crate) fn quoted_choice(&self, entry: &str, choice: &TaskId) -> Option<Quoted> {
         let entry = self.entries().iter().find(|held| held.id == entry)?;
         let ThreadEntryBody::Plan {
             document, choices, ..
@@ -1975,7 +1975,7 @@ fn finding(id: &str) -> Evidence {
 fn proofs_of(tasks: &[ThreadTask]) -> String {
     let proofs = tasks
         .iter()
-        .map(|task| format!("{}:{}", task.id, task.proof));
+        .map(|task| format!("{}:{}", task.id, task.proof.words()));
     proofs.collect::<Vec<_>>().join(",")
 }
 

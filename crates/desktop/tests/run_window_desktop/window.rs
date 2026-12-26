@@ -553,16 +553,17 @@ fn a_daemon_that_goes_away_is_looked_for_until_it_is_back() -> Outcome {
     Ok(())
 }
 
-/// A lost connection holds the whole window, which says so once: under the title, or over the
-/// buttons while what a person reads takes the place of the title.
+/// A lost connection holds the whole window. The title says that it is lost, and what becomes of
+/// the words is said once, where a person writes or signs, which may be all there is in sight.
 #[test]
-fn a_lost_connection_is_said_once() -> Outcome {
+fn a_lost_connection_says_once_what_becomes_of_the_words() -> Outcome {
     let is_lost = |seen: &mut Seen| {
         seen.desk.daemon.goes_away();
         seen.desk.settle()
     };
     let mut seen = Seen::at("plan_gate", TALL)?;
     is_lost(&mut seen)?;
+    assert_eq!(seen.desk.label("run-line-0"), "Disconnected");
     assert_eq!(seen.desk.times_told("Disconnected."), 1, "over the text");
     let send = seen.desk.at("run-option-approve")?;
     assert!(send.description.starts_with("Disconnected."), "{send:?}");
@@ -877,6 +878,7 @@ fn the_record_says_the_models_of_the_steps() -> Outcome {
         let run = &mut served.at.run;
         let mut review = run.sessions[0].clone();
         review.node = "review".parse().map_err(|_| "a path")?;
+        review.visit = 1;
         review.model_name = "GPT 6.2 Sol".to_string();
         review.effort = Some("medium".to_string());
         review.took_over = Some(TookOverView {
@@ -886,7 +888,9 @@ fn the_record_says_the_models_of_the_steps() -> Outcome {
         run.sessions.push(review);
         let mut nodes = run.route.nodes.iter_mut();
         let review = nodes.find(|node| is_reviewed(node));
-        review.expect("the step is there").seats.truncate(1);
+        let review = review.expect("the step is there");
+        review.visits = 1;
+        review.seats.truncate(1);
         run.revision += 1;
         run.clone()
     };

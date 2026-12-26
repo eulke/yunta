@@ -1,8 +1,8 @@
 //! The work of one agent or command: a line, with everything it said and did inside.
 
 use gpui::SharedString;
-use yunta_domain::event::FailureKind;
-use yunta_protocol::thread::{StepDoes, StepState, ThreadEntry, ThreadEntryBody};
+use yunta_protocol::thread::{StepState, ThreadEntry, ThreadEntryBody};
+use yunta_render::run_window::evidence::{earlier_attempts, empty_says};
 
 use super::talk::{printed, Talks};
 use super::ENTRY;
@@ -50,8 +50,17 @@ pub(super) fn step(tell: &mut Telling, talks: &mut Talks, entry: &ThreadEntry) {
         return;
     }
     tell.inside(INSIDE, |tell| {
-        let failed = *state == StepState::Failed;
-        earlier_attempts(tell, node, *visit, failed);
+        let attempts = (tell.screen.window.run())
+            .map(|run| earlier_attempts(run, node, *visit, *state))
+            .unwrap_or_default();
+        for (at, says) in attempts.into_iter().enumerate() {
+            let piece = Piece::Fact {
+                mark: Mark::Failed,
+                name: SharedString::default(),
+                text: says.into(),
+            };
+            tell.put(&format!("attempt:{at}"), NEXT, piece);
+        }
         let last = sessions.last();
         for session in sessions {
             let works = *state == StepState::Working && Some(session) == last;
@@ -68,42 +77,4 @@ pub(super) fn step(tell: &mut Telling, talks: &mut Talks, entry: &ThreadEntry) {
             tell.say("empty", NEXT, Voice::Soft, empty_says(*does, *state));
         }
     });
-}
-
-const fn empty_says(does: StepDoes, state: StepState) -> &'static str {
-    match (does, state) {
-        (StepDoes::Agent, StepState::Working) => "Its agent is starting.",
-        (_, StepState::Working) => "Nothing printed yet.",
-        (StepDoes::Agent, _) => "Its agent said nothing.",
-        _ => "It printed nothing.",
-    }
-}
-
-/// The attempts of this visit that failed before the one the row tells.
-fn earlier_attempts(
-    tell: &mut Telling,
-    node: &yunta_domain::id::NodePath,
-    visit: u32,
-    failed: bool,
-) {
-    let run = tell.screen.window.run();
-    let of_visit = run.iter().flat_map(|run| &run.failures);
-    let of_visit: Vec<Option<i32>> = of_visit
-        .filter(|failure| failure.node == *node && failure.visit == visit)
-        // A step out of visits also failed, and tried nothing.
-        .filter(|failure| failure.kind != FailureKind::Cap)
-        .map(|failure| failure.exit_code)
-        .collect();
-    let earlier = of_visit.len().saturating_sub(usize::from(failed));
-    for (at, exit) in of_visit.into_iter().take(earlier).enumerate() {
-        let exit = exit
-            .map(|exit| format!(" · exit {exit}"))
-            .unwrap_or_default();
-        let piece = Piece::Fact {
-            mark: Mark::Failed,
-            name: SharedString::default(),
-            text: format!("Attempt {} failed{exit}", at + 1).into(),
-        };
-        tell.put(&format!("attempt:{at}"), NEXT, piece);
-    }
 }

@@ -1,22 +1,16 @@
 import { ChevronDown } from "lucide-react";
 import { useRef } from "react";
 import { shortCommit } from "../../../lib/format";
-import type {
-  PlanChoice,
-  ThreadEntry,
-  ThreadEntryBody,
-  ThreadTask,
-} from "../../../protocol/generated";
+import type { PlanChoice, ThreadEntry, ThreadTask } from "../../../protocol/generated";
 import { useRunPlan } from "../../../protocol/queries";
 import { ChoiceWords } from "../evidence/ChoiceWords";
 import { proofsOf } from "../evidence/evidence";
+import { type Plan, restSays } from "../evidenceWords";
 import { PlainText } from "../PlainText";
 import { useRunScreen } from "../runScreen";
 import { planSays } from "../runWindow";
 import { Fact } from "./Fact";
 import { Mark } from "./Mark";
-
-export type Plan = Extract<ThreadEntryBody, { kind: "plan" }>;
 
 /**
  * A plan with the state of its tasks. One that another round replaced is a line, unless it `stays`
@@ -156,21 +150,15 @@ function ChoiceRow({
 function RestOfThePlan({ document, proofs }: { document: string; proofs: string }) {
   const { live, open } = useRunScreen();
   const { data } = useRunPlan(live.model.id, document, proofs);
-  if (!data) return null;
-  const { design, description, risks = [], out_of_scope: left = [] } = data.plan;
-  const says = [
-    design || description ? "How it works" : null,
-    risks.length > 0 ? `${risks.length} ${risks.length === 1 ? "risk" : "risks"}` : null,
-    left.length > 0 ? `${left.length} left out` : null,
-  ].filter(Boolean);
-  if (says.length === 0) return null;
+  const says = data ? restSays(data) : null;
+  if (says === null) return null;
   return (
     <button
       type="button"
       className="run-row run-rest"
       onClick={() => open({ kind: "plan", document, section: null })}
     >
-      {says.join(" · ")}
+      {says}
     </button>
   );
 }
