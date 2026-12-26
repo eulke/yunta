@@ -28,7 +28,7 @@ import {
 import { formatDurationMs } from "../health/healthData";
 import { baselineCents } from "../health/healthHistory";
 import { ContinueWith } from "../models/ContinueWith";
-import { ModelInUse } from "../models/ModelInUse";
+import { ModelFigure } from "../models/ModelFigure";
 import { modelWords } from "../models/model";
 import { sameModelButton } from "../models/nextModel";
 import { alone, figureOf } from "../models/relay";
@@ -37,6 +37,7 @@ import { RunConversation } from "./RunConversation";
 import { CopyValue, RunReceipt } from "./RunReceipt";
 import { RunTimeline } from "./RunTimeline";
 import { focusStep, nextAgent, runDecision, runRail, statusOf } from "./runView";
+import { useStartWarnings } from "./startWarnings";
 
 export type RunDetailTab = "map" | "logs" | "receipt" | "events";
 
@@ -54,7 +55,7 @@ export function RunDetailPage({
   tab?: RunDetailTab | undefined;
 }) {
   const navigate = useNavigate();
-  const source = useLocation({ select: (l) => l.state.runList });
+  const { runList: source, talk } = useLocation({ select: (l) => l.state });
   const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
   const policy = usePolicyStatus(workspaceReady);
   const showCost =
@@ -93,7 +94,8 @@ export function RunDetailPage({
     return { run: run.id };
   })();
 
-  const [initial, setInitial] = useState<RunDetailTab>();
+  // Who comes back to a place in a conversation comes back to it, whatever the run does by now.
+  const [initial, setInitial] = useState<RunDetailTab | undefined>(talk && "logs");
   const [eventStep, setEventStep] = useState<string>();
   const hasDecision = run?.decisions.some((d) => d.open);
   const hasAgent =
@@ -117,6 +119,7 @@ export function RunDetailPage({
     run?.target?.workspace,
   );
   const mutations = useRunMutations();
+  const startWarnings = useStartWarnings(runId);
 
   const access = useWorkspaceAccess(workspaceReady, { run });
   const canRun = access.canStart && hasMinimumRole(initQuery.data?.role, "runner");
@@ -191,6 +194,7 @@ export function RunDetailPage({
   const withTheSameModel = sameModelButton(run);
   const resumed =
     mutations.resumeRun.data?.run.id === run.id ? mutations.resumeRun.data : undefined;
+  const warnings = [...new Set([...startWarnings, ...(resumed?.warnings ?? [])])];
   const goOn = (model: Pick<RunResumeParams, "model"> = {}) =>
     mutations.resumeRun.mutate({ run_id: run.id, ...model });
   const prepareCorrection = () => void navigate({ to: "/new", search: { corrects: run.id } });
@@ -463,12 +467,12 @@ export function RunDetailPage({
           <ErrorBanner error={mutations.resumeRun.error} />
         </div>
       ) : null}
-      {resumed?.picked || resumed?.warnings?.length ? (
+      {resumed?.picked || warnings.length > 0 ? (
         <div role="status" className="mt-4 mb-2 grid gap-1 text-label">
-          {resumed.picked && run.status !== "stopped" ? (
+          {resumed?.picked && run.status !== "stopped" ? (
             <p className="text-tone-success-fg">Goes on with {modelWords(resumed.picked)}</p>
           ) : null}
-          {resumed.warnings?.map((warning) => (
+          {warnings.map((warning) => (
             <p key={warning} className="text-tone-warning-fg">
               <Words of={warning} />
             </p>
@@ -662,7 +666,7 @@ export function RunDetailPage({
                               {a.uncertain ? " · uncertain" : ""}
                             </th>
                             <td className="px-2 text-left whitespace-nowrap">
-                              <ModelInUse of={figureOf(alone(s))} />
+                              <ModelFigure of={figureOf(alone(s))} />
                             </td>
                             {Object.entries({
                               visit: s.visit,

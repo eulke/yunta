@@ -38,7 +38,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function renderSettings(scope: SettingsScope, queryClient: QueryClient) {
+function renderSettings(scope: SettingsScope, queryClient: QueryClient, search = "") {
   const rootRoute = createRootRoute({
     component: () => <SettingsPage scope={scope} />,
   });
@@ -49,7 +49,7 @@ function renderSettings(scope: SettingsScope, queryClient: QueryClient) {
   });
   const router = createRouter({
     routeTree: rootRoute.addChildren([settingsRoute]),
-    history: createMemoryHistory({ initialEntries: [`/settings/${scope}`] }),
+    history: createMemoryHistory({ initialEntries: [`/settings/${scope}${search}`] }),
   });
 
   return render(
@@ -129,6 +129,7 @@ function mountFields(
     adoption_max_level: 3,
     providers_allow: ["claude"],
   },
+  search = "",
 ) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   let disk: ConfigSourceView = { scope: "project", source: SOURCE, revision: "rev-a" };
@@ -164,7 +165,7 @@ function mountFields(
     if (method === "provider.status") return statusesOf() as never;
     return {} as never;
   });
-  renderSettings(scope, client);
+  renderSettings(scope, client, search);
   return { call, client };
 }
 
@@ -527,10 +528,11 @@ describe("SettingsPage", () => {
     const mountRunners = (
       runners: Record<string, unknown>,
       refuses: (edits: ConfigEdit[]) => string[] | undefined = () => undefined,
+      { search, role }: { search?: string; role?: "admin" | "runner" } = {},
     ) => {
       let written = runners;
       let drafts = 0;
-      return mountFields(({ source, edits = [] }) => {
+      const preview = ({ source, edits = [] }: ConfigEditParams): ConfigForm => {
         const path = refuses(edits);
         if (path)
           throw new YuntaRpcError({
@@ -549,7 +551,8 @@ describe("SettingsPage", () => {
           source: drafts ? `${SOURCE}# draft ${drafts}\n` : source,
           fields: [BASE],
         };
-      });
+      };
+      return mountFields(preview, role, undefined, undefined, search);
     };
     const button = (name: string | RegExp) =>
       screen.getByRole<HTMLButtonElement>("button", { name });
@@ -647,6 +650,27 @@ describe("SettingsPage", () => {
       expect(screen.queryByRole("textbox", { name: "Runner name" })).toBeNull();
       expect(screen.queryByText("unsaved")).toBeNull();
       expect(await screen.findByRole("button", { name: /^Model for builder: / })).toBeTruthy();
+    });
+
+    it("open on who takes over from the one the address names, with the person in it", async () => {
+      const runners = { builder: { provider: "claude", model: "opus" } };
+      mountRunners(runners, undefined, { search: "?takes_over_from=builder" });
+      const list = await screen.findByRole("dialog", { name: "If builder can't run" });
+      expect(list.contains(document.activeElement)).toBe(true);
+      await userEvent.keyboard("{Escape}");
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(document.activeElement).toBe(button(/^If builder can't run: /));
+    });
+
+    it.each<[string, string, "admin" | "runner"]>([
+      ["the address names one that is not there", "spare", "admin"],
+      ["the person may only read them", "builder", "runner"],
+    ])("open on their table when %s", async (_when, runner, role) => {
+      const runners = { builder: { provider: "claude", model: "opus" } };
+      mountRunners(runners, undefined, { search: `?takes_over_from=${runner}`, role });
+      const title = await screen.findByRole("heading", { name: "Runners" });
+      await waitFor(() => expect(document.activeElement).toBe(title));
+      expect(screen.queryByRole("dialog")).toBeNull();
     });
 
     it("are found by what their rule reads and by what it stands for today", async () => {

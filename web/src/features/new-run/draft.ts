@@ -7,6 +7,7 @@ import type {
   WorkflowSummaryView,
 } from "../../protocol/generated";
 import { queryKeys } from "../../protocol/queries";
+import { keepStartWarnings } from "../runs/startWarnings";
 import type { Action, Call, DaemonError, Focus, NewRun, Question, Reaction } from "./newRun";
 
 /**
@@ -141,7 +142,9 @@ export class Draft {
   private async start(params: RunStartParams): Promise<void> {
     let run: RunView;
     try {
-      run = await yuntaClient.call("run.start", params);
+      const { warnings = [], ...started } = await yuntaClient.call("run.start", params);
+      run = started;
+      keepStartWarnings(this.queries, run.id, this.model.notShown(warnings));
     } catch (error) {
       this.react(this.model.startFailed(daemonError(error)));
       return;

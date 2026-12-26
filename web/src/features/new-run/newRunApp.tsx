@@ -15,15 +15,14 @@ import { render } from "@testing-library/react";
 import { vi } from "vitest";
 import { type ProjectChoice, ProjectChoicesContext } from "../../components/projectChoices";
 import { ActiveProjectProvider, useActiveProject } from "../../lib/project";
+import { ThemeProvider } from "../../lib/theme";
 import { yuntaClient } from "../../protocol/client";
 import { type InitializeResult, PROTOCOL_VERSION, type RunRequest } from "../../protocol/generated";
-import { useInitialize } from "../../protocol/queries";
+import { RealtimeProvider, useInitialize } from "../../protocol/queries";
+import { RunDetailPage } from "../runs/RunDetailPage";
 import { SetupReturn } from "../work/SetupReturn";
 import { NewRunPage, type NewRunSearch } from "./NewRunPage";
 import { SCRIPT, scriptLists, scriptSummaries } from "./newRunScript";
-
-// The run's page has its own suites, and loading it here is time each test would wait.
-vi.mock("../runs/runPage", () => ({ MESSAGE_FIELD: "run-message", RunPage: () => null }));
 
 export const ADMIN: InitializeResult = {
   protocol_version: PROTOCOL_VERSION,
@@ -63,6 +62,9 @@ export class DaemonStub {
     "project.get": () => SCRIPT.project,
     "run.list": () => ({ items: SCRIPT.recent_runs }),
     "provider.models": () => scriptLists(),
+    "policy.status": () => ({ policy: null }),
+    "run.events": () => ({ items: [] }),
+    "workflow.graph": () => ({ workflow: "", nodes: [], edges: [] }),
     "project.init": ({ dry_run }) => ({
       project: SCRIPT.project.name,
       config_yaml: "version: 1\n",
@@ -92,6 +94,12 @@ export class DaemonStub {
   sentTo(method: Sent["method"]): Sent[] {
     return this.sent.filter((sent) => sent.method === method);
   }
+}
+
+/** A connection to the daemon that never opens, so nothing comes but what a test answers. */
+class ClosedSocket {
+  readonly readyState = WebSocket.CONNECTING;
+  close() {}
 }
 
 /** The shell: links to the screen and away from it, the switch of projects, and the way back. */
@@ -127,11 +135,16 @@ export function renderApp(at = "/work", projects: readonly ProjectChoice[] = [])
     }),
     component: () => <NewRunPage {...newRun.useSearch()} />,
   });
+  const run = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/runs/$runId",
+    component: () => <RunDetailPage runId={run.useParams().runId} />,
+  });
   const router = createRouter({
     routeTree: rootRoute.addChildren([
       newRun,
+      run,
       page("/work"),
-      page("/runs/$runId"),
       page("/providers"),
       page("/settings/$scope"),
       page("/daemon"),
@@ -143,11 +156,15 @@ export function renderApp(at = "/work", projects: readonly ProjectChoice[] = [])
   });
   const queries = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
-    <QueryClientProvider client={queries}>
-      <ActiveProjectProvider>
-        <RouterProvider router={router} />
-      </ActiveProjectProvider>
-    </QueryClientProvider>,
+    <ThemeProvider>
+      <QueryClientProvider client={queries}>
+        <ActiveProjectProvider>
+          <RealtimeProvider wsFactory={() => new ClosedSocket() as unknown as WebSocket}>
+            <RouterProvider router={router} />
+          </RealtimeProvider>
+        </ActiveProjectProvider>
+      </QueryClientProvider>
+    </ThemeProvider>,
   );
   return { router, queries };
 }

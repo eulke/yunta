@@ -4,7 +4,7 @@ import { Circle, CircleAlert, CircleCheck, CircleDot, Diamond } from "lucide-rea
 import { useEffect, useMemo, useRef, useState } from "react";
 import { rowAction } from "../../components/RunAction";
 import type { Event, RunView, WorkflowGraphView } from "../../protocol/generated";
-import { ModelInUse } from "../models/ModelInUse";
+import { ModelFigure } from "../models/ModelFigure";
 import { stepAgents } from "../models/relay";
 import { focusStep, stepState } from "./runView";
 
@@ -271,7 +271,7 @@ export function RunTimeline({
                   {stepAgents(run.sessions, n).map(({ role, figure }) => (
                     <p key={role} className="mt-0.5 text-caption text-ink-muted">
                       {role ? <span className="mr-1.5 text-ink-body">{role} </span> : null}
-                      <ModelInUse of={figure} />
+                      <ModelFigure of={figure} />
                     </p>
                   ))}
                 </div>

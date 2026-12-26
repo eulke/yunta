@@ -1,39 +1,65 @@
 import { Check, ChevronRight, CircleAlert, CircleDashed, Terminal, Wrench } from "lucide-react";
 import { useId, useState } from "react";
 import type { ToolCallView, VoiceMessage } from "../../protocol/generated";
-import type { Author, Relay, ThreadLine } from "../models/relay";
+import { type Author, plainFigure, type Relay, type ThreadLine } from "../models/relay";
 
 type Call = VoiceMessage & { tool_call: ToolCallView };
-type Block =
-  | { kind: "message"; frame: VoiceMessage; author: Author | null }
-  /** Another model comes in after the frame `after`, or before the first one. */
-  | { kind: "relay"; relay: Relay; after: number | undefined }
-  | { kind: "tools"; calls: Call[] }
-  | { kind: "outgoing"; seq: number };
+
+/** A line of a conversation with what tells it from the others, whatever comes before or after. */
+type PlacedLine = ThreadLine<VoiceMessage> & { readonly place: string };
+
+/** What a conversation paints in one piece. */
+export type Block = {
+  readonly place: string;
+  /** Whether the dashed line of a relay runs beside it. */
+  readonly along: boolean;
+} & (
+  | { readonly kind: "message"; readonly frame: VoiceMessage; readonly author: Author | null }
+  /** Another model comes in. */
+  | { readonly kind: "relay"; readonly relay: Relay }
+  | { readonly kind: "tools"; readonly calls: Call[] }
+  /** What a person sent once the line `place` was there. */
+  | { readonly kind: "sent" }
+);
 
 function isCall(frame: VoiceMessage): frame is Call {
   return !!frame.tool_call && frame.kind.startsWith("tool_");
 }
 
+/**
+ * Two sessions of a conversation repeat a `seq`, so a frame is told by both. A relay is told by its
+ * words: the answer it stands over can come later than itself.
+ */
+export function placed(lines: readonly ThreadLine<VoiceMessage>[]): PlacedLine[] {
+  const seen = new Map<string, number>();
+  return lines.map((line) => {
+    if (line.kind === "said") {
+      return { ...line, place: `${line.frame.session_id}:${line.frame.seq}` };
+    }
+    const words = `${line.session}:${plainFigure(line.figure)}`;
+    const before = seen.get(words) ?? 0;
+    seen.set(words, before + 1);
+    return { ...line, place: `${words}:${before}` };
+  });
+}
+
 // Keep the start's place, including messages sent while a call is running. A snapshot
 // can replay the outcome without its start, or interleave it with another call.
 export function conversationBlocks(
-  lines: readonly ThreadLine<VoiceMessage>[],
-  sent: Set<number | undefined>,
+  lines: readonly PlacedLine[],
+  sent: ReadonlySet<string | undefined>,
 ): Block[] {
   const blocks: Block[] = [];
   const seen = new Map<string, { group: Call[]; index: number }>();
-  let after: number | undefined;
   for (const line of lines) {
+    const { place } = line;
+    const along = line.kind === "relay" || line.along;
     if (line.kind === "relay") {
-      blocks.push({ kind: "relay", relay: line, after });
-      continue;
-    }
-    const { frame, author } = line;
-    after = frame.seq;
-    if (!isCall(frame)) {
-      blocks.push({ kind: "message", frame, author });
+      blocks.push({ kind: "relay", place, along, relay: line });
+    } else if (!isCall(line.frame)) {
+      blocks.push({ kind: "message", place, along, frame: line.frame, author: line.author });
     } else {
+      const { frame } = line;
       const key = callKey(frame);
       const original = seen.get(key);
       if (original) {
@@ -41,16 +67,19 @@ export function conversationBlocks(
           original.group[original.index] = frame;
       } else {
         const last = blocks.at(-1);
-        const group =
-          last?.kind === "tools" && last.calls[0]?.turn === frame.turn ? last.calls : [];
-        if (!group.length) blocks.push({ kind: "tools", calls: group });
+        const group = last?.kind === "tools" && isOfOneTurn(last.calls[0], frame) ? last.calls : [];
+        if (!group.length) blocks.push({ kind: "tools", place, along, calls: group });
         seen.set(key, { group, index: group.length });
         group.push(frame);
       }
     }
-    if (sent.has(frame.seq)) blocks.push({ kind: "outgoing", seq: frame.seq });
+    if (sent.has(place)) blocks.push({ kind: "sent", place, along });
   }
   return blocks;
+}
+
+function isOfOneTurn(one: Call | undefined, other: Call): boolean {
+  return one?.session_id === other.session_id && one.turn === other.turn;
 }
 
 export function callKey({ session_id, turn, tool_call }: Call) {
@@ -192,7 +221,7 @@ export function ToolGroup({ calls, active }: { calls: Call[]; active: boolean })
     calls.length === 1 ||
     (expanded ?? (calls.length < 3 || counts.get("Finished") !== calls.length));
   return (
-    <div className="sm:ml-8 text-label border-l border-border-subtle pl-1 min-w-0">
+    <div className="tool-group text-label min-w-0">
       {calls.length > 1 && (
         <button
           type="button"

@@ -156,6 +156,12 @@
     transform: translateX(var(--slides-from, 10px));
   }
 }
+.picker :is(h3, .picker-sheet-head) + .picker-list {
+  border-top: 1px solid transparent;
+}
+.picker :is(h3, .picker-sheet-head) + .picker-list[data-scrolled="true"] {
+  border-color: var(--line);
+}
 .picker-list[data-more="true"] {
   mask-image: linear-gradient(#000 calc(100% - 34px), transparent);
 }

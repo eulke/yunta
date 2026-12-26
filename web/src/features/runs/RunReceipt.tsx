@@ -6,7 +6,7 @@ import { shortRunId } from "../../lib/format";
 import { YuntaRpcError } from "../../protocol/client";
 import type { Receipt, RunView } from "../../protocol/generated";
 import { useRunReceipt, useRunVerify } from "../../protocol/queries";
-import { ModelInUse } from "../models/ModelInUse";
+import { ModelFigure } from "../models/ModelFigure";
 import { conversations, type Figure, figureOf, plainFigure } from "../models/relay";
 
 export function CopyValue({ value, label }: { value: string; label: string }) {
@@ -143,9 +143,14 @@ export function RunReceipt({ run }: { run: RunView }) {
           <h3 className="font-semibold">Models</h3>
           <ul className="space-y-1">
             {models.map(([key, figure]) => (
-              <li key={key}>
-                <ModelInUse of={figure} />
-                {figure.label ? <span className="text-ink-muted"> {figure.label}</span> : null}
+              <li key={key} className="flex flex-wrap items-center gap-x-2.5">
+                <ModelFigure of={figure} />
+                {figure.label ? (
+                  <>
+                    {" "}
+                    <span className="text-ink-muted">{figure.label}</span>
+                  </>
+                ) : null}
               </li>
             ))}
           </ul>

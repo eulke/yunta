@@ -1,7 +1,22 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterContextProvider,
+} from "@tanstack/react-router";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render as renderAlone,
+  screen,
+  within,
+} from "@testing-library/react";
+import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { RunView, StandInView, VoiceMessage } from "../../protocol/generated";
+import type { RunView, SessionView, StandInView, VoiceMessage } from "../../protocol/generated";
 import { RunConversation } from "./RunConversation";
 
 const { send, interrupt, frames, voices } = vi.hoisted(() => ({
@@ -25,6 +40,19 @@ vi.mock("../../protocol/queries", () => ({
           { seq: 2, kind: "tool", text: "Retry (started): submit", session_id: "two" },
         ],
 }));
+
+const root = createRootRoute();
+const settings = createRoute({ getParentRoute: () => root, path: "/settings/$scope" });
+const router = createRouter({
+  routeTree: root.addChildren([settings]),
+  history: createMemoryHistory({ initialEntries: ["/runs/task"] }),
+});
+const render = (page: ReactNode) =>
+  renderAlone(page, {
+    wrapper: ({ children }) => (
+      <RouterContextProvider router={router}>{children}</RouterContextProvider>
+    ),
+  });
 
 const sessions = ["one", "two"].map((id, index) => ({
   id,
@@ -325,65 +353,246 @@ const says = (
 });
 const authorOf = (text: string) => screen.getByText(text).previousElementSibling?.textContent;
 
+const HAIKU: StandInView = { model_name: "Haiku 5.5", from: "Opus 5.6", because: "flagged" };
+/** What the session `one` says of itself, over what `sessions` says. */
+type Facts = Partial<SessionView>;
+/** The page of a run whose step `step-0` ran `chain`, each on from the one before. */
+function talk(...chain: [Facts, ...Facts[]]) {
+  const ids = ["one", "two", "three"];
+  const all = chain.map((facts, at) => ({
+    ...sessions[0],
+    id: ids[at],
+    active: at === chain.length - 1,
+    ...(at > 0 ? { goes_on_from: ids[at - 1] } : {}),
+    ...facts,
+  }));
+  const run = { id: "task", status: "running", sessions: all } as unknown as RunView;
+  return <RunConversation run={run} connected shown canRun showEvents={vi.fn()} />;
+}
+const FLAGGED = "Opus 5.6 does not take requests flagged as unsafe.";
+/** `next` takes over on Codex, as one of the list of the role does. */
+const ON_CODEX: Facts = {
+  runner: "spare",
+  cli: "codex",
+  provider: "codex",
+  model: "gpt-6.2-sol",
+  model_name: "GPT 6.2 Sol",
+  took_over: { from: "Opus 5.6", because: "flagged" },
+};
+const relay = (name: string) => screen.getByRole("button", { name });
+/** Where the dashed line runs beside what `element` is of, as the page draws it. */
+const lineBeside = (element: HTMLElement) =>
+  element.closest<HTMLElement>("[data-line]")?.dataset.line;
+
 // A swap changes no answer written before it, and nothing after it changes who wrote what: not the
 // way back to the first model, not the end of the session.
 //
-// Reached by: `web/src/features/models/relay.ts`, `web/src/features/models/ModelInUse.tsx`
+// Reached by: `web/src/features/models/relay.ts`, `web/src/features/models/ModelFigure.tsx`
 it("keeps the author of each answer, and says who answers now at the head", () => {
-  const stand_in: StandInView = {
-    model_name: "Opus 4.8",
-    from: "Fable 5.2",
-    because: "flagged",
-  };
   frames.push(
-    says(1, "Fable wrote this"),
-    says(2, "Opus wrote this", stand_in),
+    says(1, "Opus wrote this"),
+    says(2, "Haiku wrote this", HAIKU),
     call(3, 3, "tool_finished", "test api"),
-    says(4, "And this", stand_in),
+    says(4, "And this", HAIKU),
   );
-  const talk = (active: boolean, model: Partial<RunView["sessions"][number]>) => {
-    const session = { ...sessions[0], active, model_name: "Fable 5.2", ...model };
-    const run = { id: "task", status: active ? "running" : "finished", sessions: [session] };
-    return <RunConversation run={run as RunView} connected shown canRun showEvents={vi.fn()} />;
-  };
   const theyKeepTheirAuthors = () => {
-    expect(authorOf("Fable wrote this")).toBe("testerstep-0 · Fable 5.2");
-    expect(authorOf("Opus wrote this")).toBe("testerstep-0 · Opus 4.8");
-    expect(authorOf("And this")).toBe("testerstep-0 · Opus 4.8");
+    expect(authorOf("Opus wrote this")).toBe("tester step-0 · Opus 5.6");
+    expect(authorOf("Haiku wrote this")).toBe("tester step-0 · Haiku 5.5");
+    expect(authorOf("And this")).toBe("tester step-0 · Haiku 5.5");
   };
-  const whatHappened = () => screen.getAllByText(/Claude Code/).map((line) => line.textContent);
-  const flagged = "Fable 5.2 does not take requests flagged as unsafe. Claude Code chose Opus 4.8";
-
-  const view = render(talk(true, { stand_in }));
+  const view = render(talk({ stand_in: { ...HAIKU, effort: "low" } }));
   theyKeepTheirAuthors();
-  expect(whatHappened()).toEqual([`${flagged}.`]);
-  expect(screen.getByRole("img", { name: "Fable 5.2 then Opus 4.8" })).toBeTruthy();
-  frames.push(says(5, "Fable is back"));
-  view.rerender(talk(false, { earlier_stand_ins: [stand_in] }));
+  expect(screen.getByText("· Low").closest(".model-figure")?.textContent).toBe(
+    "Opus 5.6 then Haiku 5.5 · Low",
+  );
+  frames.push(says(5, "Opus is back"));
+  view.rerender(talk({ active: false, earlier_stand_ins: [HAIKU] }));
   theyKeepTheirAuthors();
-  expect(authorOf("Fable is back")).toBe("testerstep-0 · Fable 5.2");
-  expect(whatHappened()).toEqual([`${flagged} for this one.`]);
-  expect(screen.getByText("Fable 5.2 · High")).toBeTruthy();
-  expect(screen.queryByRole("img", { name: /Opus 4.8/ })).toBeNull();
+  expect(authorOf("Opus is back")).toBe("tester step-0 · Opus 5.6");
+  expect(screen.getByText("Opus 5.6 · High")).toBeTruthy();
 });
 
 // Reached by: `web/src/features/models/relay.ts`
-it("says where the next model of a role goes on with the work of a session", () => {
-  const goes_on = { goes_on_from: "one", took_over: { from: "Opus 5.6", because: "out_of_quota" } };
-  const next = { ...sessions[1], node: "step-0", cli: "codex", model_name: "GPT 6.2 Sol" };
-  const run = {
-    id: "task",
-    status: "running",
-    sessions: [
-      { ...sessions[0], active: false },
-      { ...next, ...goes_on },
+describe("a change of model", () => {
+  it("is a relay that opens on what happened, and leads to who takes over the next time", () => {
+    frames.push(says(1, "Opus wrote this"), says(2, "Haiku wrote this", HAIKU));
+    render(talk({ stand_in: HAIKU }));
+    const button = relay("Opus 5.6 then Haiku 5.5, flagged request");
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("link", { name: "Choose who takes over" })).toBeNull();
+    fireEvent.click(button);
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    const link = screen.getByRole("link", { name: "Choose who takes over" });
+    expect(link.closest("p")?.textContent).toBe(
+      `${FLAGGED} Claude Code chose Haiku 5.5. Choose who takes over`,
+    );
+    expect(link.getAttribute("href")).toBe("/settings/project?takes_over_from=tester");
+    fireEvent.click(button);
+    expect(screen.queryByRole("link", { name: "Choose who takes over" })).toBeNull();
+  });
+
+  it.each<[string, Facts, string]>([
+    ["when nobody takes over from the reviewer", { distinct: "model" }, "flagged request"],
+    [
+      "when the CLI changed for a reason of its own",
+      { stand_in: { ...HAIKU, because: "overloaded" } },
+      "overloaded",
     ],
-  } as unknown as RunView;
-  frames.push(says(1, "Opus wrote this"), says(1, "Sol wrote this", undefined, "two"));
-  render(<RunConversation run={run} connected shown canRun showEvents={vi.fn()} />);
-  expect(authorOf("Sol wrote this")).toBe("testerstep-0 · GPT 6.2 Sol");
-  expect(screen.getByRole("img", { name: "Opus 5.6 then GPT 6.2 Sol · High" })).toBeTruthy();
-  const goesOn =
-    "Opus 5.6 ran out of quota. tester goes on with GPT 6.2 Sol, which gets the files as they are and a summary.";
-  expect(screen.getByText(goesOn)).toBeTruthy();
+  ])("offers no choice %s", (_when, facts, label) => {
+    render(talk({ stand_in: HAIKU, ...facts }));
+    fireEvent.click(relay(`Opus 5.6 then Haiku 5.5, ${label}`));
+    expect(screen.getByText(/Claude Code chose Haiku 5.5\.$/)).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Choose who takes over" })).toBeNull();
+  });
+
+  it("runs a line along everything until the model a person picked is back", async () => {
+    send.mockResolvedValue({ ok: true });
+    frames.push(says(1, "Opus wrote this"), says(2, "Haiku wrote this", HAIKU));
+    const view = render(talk({ stand_in: HAIKU }));
+    write("Go on");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await screen.findByText(/You · Accepted by Yunta/);
+    frames.push(call(3, 3, "tool_finished", "test api"));
+    view.rerender(talk({ stand_in: HAIKU }));
+    const swap = () => relay("Opus 5.6 then Haiku 5.5, flagged request");
+    expect(lineBeside(screen.getByText("Opus wrote this"))).toBeUndefined();
+    expect(lineBeside(swap())).toBe("on");
+    expect(lineBeside(screen.getByText("Haiku wrote this"))).toBe("on");
+    expect(lineBeside(screen.getByText("Go on"))).toBe("on");
+    expect(lineBeside(screen.getByText("test api", { selector: "summary *" }))).toBe("fades");
+
+    frames.push(says(4, "Done", HAIKU), says(5, "Opus is back"));
+    view.rerender(talk({ earlier_stand_ins: [HAIKU] }));
+    expect(lineBeside(screen.getByText("test api", { selector: "summary *" }))).toBe("on");
+    expect(lineBeside(screen.getByText("Done"))).toBe("ends");
+    expect(lineBeside(screen.getByText("Opus is back"))).toBeUndefined();
+  });
+
+  it("puts what a person says after a change under it, before the other model answers", async () => {
+    send.mockResolvedValue({ ok: true });
+    frames.push(says(1, "Opus wrote this"));
+    render(talk({ stand_in: HAIKU }));
+    write("Go on");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await screen.findByText(/You · Accepted by Yunta/);
+    const log = screen.getByRole("log").textContent ?? "";
+    expect(log.indexOf("flagged request")).toBeGreaterThan(log.indexOf("Opus wrote this"));
+    expect(log.indexOf("Go on")).toBeGreaterThan(log.indexOf("flagged request"));
+  });
+
+  it("is told once, in the log, and stays as it is while the page is drawn again", () => {
+    frames.push(says(1, "Opus wrote this"));
+    const view = render(talk({}));
+    view.rerender(talk({ stand_in: HAIKU }));
+    const button = relay("Opus 5.6 then Haiku 5.5, flagged request");
+    expect(screen.getByRole("log").contains(button)).toBe(true);
+    expect(button.closest("[data-fresh=true]")).toBeTruthy();
+    fireEvent.click(button);
+    frames.push(says(2, "Haiku wrote this", HAIKU), says(3, "Opus is back"));
+    view.rerender(talk({ earlier_stand_ins: [HAIKU] }));
+    // A node that is put there again is read out again, and one that is told elsewhere is told twice.
+    expect(relay("Opus 5.6 then Haiku 5.5, flagged request")).toBe(button);
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText(/chose Haiku 5.5 for this one\./)).toBeTruthy();
+    for (const status of screen.queryAllByRole("status")) {
+      expect(status.textContent).not.toMatch(/Haiku/);
+    }
+  });
+
+  it("does not move when it was there before the person came", () => {
+    const view = render(talk({ stand_in: HAIKU }));
+    frames.push(says(1, "Opus wrote this"), says(2, "Haiku wrote this", HAIKU));
+    view.rerender(talk({ stand_in: HAIKU }));
+    const button = relay("Opus 5.6 then Haiku 5.5, flagged request");
+    expect(button.closest("[data-fresh=true]")).toBeNull();
+  });
+
+  it("keeps the end in view as its line makes the conversation longer", () => {
+    frames.push(says(1, "Opus wrote this"));
+    const view = render(talk({}));
+    const log = screen.getByRole("log");
+    Object.defineProperty(log, "scrollHeight", { value: 900, configurable: true });
+    view.rerender(talk({ stand_in: HAIKU }));
+    expect(log.scrollTop).toBe(900);
+  });
+});
+
+describe("a conversation that another session goes on with", () => {
+  const chooser = () => screen.getByRole<HTMLSelectElement>("combobox");
+  const names = () =>
+    within(chooser())
+      .getAllByRole("option")
+      .map((option) => option.textContent);
+
+  it("stays one, whose box writes to the session at work and loses nothing", async () => {
+    send.mockResolvedValue({ ok: true });
+    frames.push(says(1, "Opus wrote this"));
+    const view = render(talk({}));
+    write("Keep the audit log");
+    frames.push(says(1, "Sol wrote this", undefined, "two"));
+    view.rerender(talk({}, ON_CODEX));
+    expect(names()).toEqual(["tester · step-0 · visit 1 · draft"]);
+    expect(screen.getByText("Opus wrote this")).toBeTruthy();
+    expect(authorOf("Sol wrote this")).toBe("tester step-0 · GPT 6.2 Sol");
+    expect(draft().value).toBe("Keep the audit log");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(send).toHaveBeenCalledWith({
+      run_id: "task",
+      session_id: "two",
+      message: "Keep the audit log",
+    });
+    await screen.findByText(/You · Accepted by Yunta/);
+    const log = screen.getByRole("log").textContent ?? "";
+    expect(log.indexOf("Keep the audit log")).toBeGreaterThan(log.indexOf("Sol wrote this"));
+  });
+
+  it("says who goes on, with nobody to choose: the person chose already", () => {
+    render(talk({}, ON_CODEX));
+    fireEvent.click(relay("Opus 5.6 then GPT 6.2 Sol, flagged request"));
+    expect(
+      screen.getByText(
+        `${FLAGGED} tester goes on with GPT 6.2 Sol, which gets the files as they are and a summary.`,
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Choose who takes over" })).toBeNull();
+  });
+
+  it("leads to the list of the role it began with, whoever took over since", () => {
+    const sol: StandInView = {
+      model_name: "GPT 6.2 Sol",
+      from: "GPT 6.3 Astra",
+      because: "flagged",
+    };
+    render(talk({}, { ...ON_CODEX, model_name: "GPT 6.3 Astra", stand_in: sol }));
+    fireEvent.click(relay("GPT 6.3 Astra then GPT 6.2 Sol, flagged request"));
+    const link = screen.getByRole("link", { name: "Choose who takes over" });
+    expect(link.getAttribute("href")).toBe("/settings/project?takes_over_from=tester");
+  });
+
+  it("keeps the tools of its sessions apart, and calls none of an ended one running", () => {
+    frames.push(call(1, 1, "tool_started", "test api"), {
+      ...call(1, 1, "tool_started", "test web"),
+      session_id: "two",
+    });
+    render(talk({}, { model_name: "Opus 5.6" }));
+    expect(screen.getAllByText("Run command")).toHaveLength(2);
+    expect(screen.queryByText("2 tools")).toBeNull();
+    expect(screen.getByText("Incomplete")).toBeTruthy();
+    expect(screen.getByText("Running")).toBeTruthy();
+  });
+
+  it("tells by the end of its ID only two that read the same", () => {
+    const of = (id: string, node: string) => ({ ...sessions[0], id, node });
+    const run = {
+      id: "task",
+      status: "running",
+      sessions: [of("01ABCDEF", "build"), of("01UVWXYZ", "build"), of("01GHIJKL", "docs")],
+    } as unknown as RunView;
+    render(<RunConversation run={run} connected shown canRun showEvents={vi.fn()} />);
+    expect(names()).toEqual([
+      "tester · build · visit 1 · ABCDEF",
+      "tester · build · visit 1 · UVWXYZ",
+      "tester · docs · visit 1",
+    ]);
+  });
 });

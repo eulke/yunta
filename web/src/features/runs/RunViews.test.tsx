@@ -96,8 +96,8 @@ describe("Run status and evidence", () => {
     const models = within(screen.getByRole("list")).getAllByRole("listitem");
     expect(models.map((model) => model.textContent)).toEqual([
       "Opus 9.9",
-      "Opus 9.9 → Haiku 5.5 not available",
-      "Opus 9.9 → GPT 6.2 Sol out of quota",
+      "Opus 9.9 then Haiku 5.5 not available",
+      "Opus 9.9 then GPT 6.2 Sol out of quota",
     ]);
   });
   it("distinguishes missing, unreadable, failed, pending and verified receipts", async () => {

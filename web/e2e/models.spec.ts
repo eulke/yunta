@@ -207,7 +207,7 @@ test("keeps the model a person picked when its CLI goes on with another, and say
   await yunta.start({ flagged: "claude-opus-5-6" });
   await newRunOf(page, "tidy");
   await start(page);
-  await finishedOn(page, { tidy: "Opus 5.6 → Haiku 5.5" });
+  await finishedOn(page, { tidy: "Opus 5.6 then Haiku 5.5" });
 
   // A cell that gives its room away to the other columns breaks a name by its letters.
   await page.getByText("Token usage by session").click();
@@ -222,10 +222,63 @@ test("keeps the model a person picked when its CLI goes on with another, and say
   await page.getByRole("tab", { name: "Live" }).click();
   const answers = page.getByRole("tabpanel", { name: "Live" });
   await expect(answers).toContainText("tidy · Opus 5.6I read the request.");
-  await expect(answers).toContainText(
-    "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Haiku 5.5.",
-  );
   await expect(answers).toContainText("tidy · Haiku 5.5The summary is in.");
+  const relay = answers.getByRole("button", {
+    name: "Opus 5.6 then Haiku 5.5, flagged request",
+  });
+  await expect(relay).toHaveAttribute("aria-expanded", "false");
+  await relay.click();
+  await expect(answers).toContainText(
+    "Opus 5.6 does not take requests flagged as unsafe. Claude Code chose Haiku 5.5. Choose who takes over",
+  );
+});
+
+// The dashed line of a relay stands where the marks do, so what is read keeps clear of it.
+test("leads from a change of model to who takes over the next time, and back to its place", async ({
+  page,
+  yunta,
+}) => {
+  await yunta.start({ flagged: "claude-opus-5-6" });
+  await newRunOf(page, "tidy");
+  await start(page);
+  await finishedOn(page, { tidy: "Opus 5.6 then Haiku 5.5" });
+  await page.getByRole("tab", { name: "Live" }).click();
+  const relay = page.getByRole("button", { name: /^Opus 5.6 then Haiku 5.5/ });
+  await relay.click();
+  const { left } = await relay.evaluate((it) => it.getBoundingClientRect());
+  for (const words of ["I read the request.", "The summary is in.", /^Opus 5.6 does not take/]) {
+    const box = await page
+      .getByRole("log")
+      .getByText(words)
+      .evaluate((it) => {
+        const text = document.createRange();
+        text.selectNodeContents(it);
+        return text.getBoundingClientRect().left;
+      });
+    expect(box - left).toBeCloseTo(32, 0);
+  }
+
+  const choose = page.getByRole("link", { name: "Choose who takes over" });
+  // A window whose first screen of Settings ends over the runners.
+  await page.setViewportSize({ width: page.viewportSize()?.width ?? 0, height: 620 });
+  await choose.click();
+  const list = page.getByRole("dialog", { name: "If builder can't run" });
+  await expect(list).toContainText(
+    "The run stops and waits for you. On a flagged request, Claude Code goes on with a model it chooses.",
+  );
+  await expect(list.locator(":focus")).toHaveCount(1);
+  await expect(page.locator(".runner-fallbacks button").first()).toBeInViewport();
+  await list.getByRole("button", { name: "Another model" }).click();
+  await list.getByRole("radio", { name: "GPT 6.3 Astra" }).click();
+  await expect(list.getByRole("listitem")).toContainText("GPT 6.3 Astra · High");
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.getByText("Configuration saved.", { exact: true })).toBeVisible();
+  expect(yunta.config()).toContain("codex/gpt-6.3-astra");
+
+  await page.goBack();
+  await expect(choose).toBeFocused();
+  await expect(choose).toBeInViewport();
 });
 
 test("goes on with another model when the one in use runs out of quota", async ({

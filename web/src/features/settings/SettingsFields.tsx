@@ -1,6 +1,13 @@
-import { useLocation } from "@tanstack/react-router";
+import { useLocation, useNavigate, useSearch } from "@tanstack/react-router";
 import { Search } from "lucide-react";
-import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { Button } from "../../components/ui";
 import type { Config, ConfigField, ConfigForm } from "../../protocol/generated";
 import { IF_IT_CANNOT_RUN } from "../models/runnerSettings";
@@ -131,21 +138,41 @@ export function SettingsFields({
     ]),
   );
   const hash = useLocation({ select: (location) => location.hash });
+  const { takes_over_from: runner } = useSearch({ strict: false });
+  const leadsToRunners = hash === "runners" || runner !== undefined;
   const sectionRef = useRef<HTMLDivElement>(null);
-  const [chosen, choose] = useState(hash === "runners" ? "Runners" : sections[0]);
+  const [chosen, choose] = useState(leadsToRunners ? "Runners" : sections[0]);
   const [filter, setFilter] = useState("");
+  const navigate = useNavigate();
+  // The form is read by the time an effect runs, so the list of a runner can open.
+  const openList = useEffectEvent((name: string) => {
+    if (canEdit) runners.act({ kind: "open_fallbacks", runner: name });
+    return runners.settings.model.openView(0) !== null;
+  });
+  // The list opens beside its control, which can be under the edge of the window. The address stops
+  // naming it, or it would open again each time these fields come back on screen.
+  const showList = useEffectEvent((name: string) => {
+    const path = JSON.stringify(["runners", name, "fallback"]);
+    [...(sectionRef.current?.querySelectorAll<HTMLElement>("[data-setting-path]") ?? [])]
+      .find((control) => control.dataset.settingPath === path)
+      ?.scrollIntoView?.({ block: "center" });
+    void navigate({ to: ".", search: {}, replace: true, resetScroll: false });
+  });
   useEffect(() => {
-    if (hash !== "runners") return;
+    if (!leadsToRunners) return;
     choose("Runners");
     setFilter("");
+    const opened = runner !== undefined && openList(runner) ? runner : undefined;
+    // The rows are on screen by the next frame.
     const frame = requestAnimationFrame(() => {
+      if (opened !== undefined) return showList(opened);
       sectionRef.current
         ?.querySelector<HTMLElement>("[data-group-title=runners]")
         ?.focus({ preventScroll: true });
       sectionRef.current?.scrollIntoView?.({ block: "start" });
     });
     return () => cancelAnimationFrame(frame);
-  }, [hash]);
+  }, [leadsToRunners, runner]);
   const query = filter.trim().toLowerCase();
   const searching = query !== "";
   // A search finds a runner by what it runs today, which the lists say.
