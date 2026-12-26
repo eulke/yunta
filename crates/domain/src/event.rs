@@ -624,11 +624,14 @@ impl Failure {
         }
     }
 
-    /// Whether a workflow's `on_failure` may take this failure, under its own key or `*`. A
-    /// session lost to a cause that [`SessionFailureCause::hands_over`], once nobody was left in
-    /// its line, never takes a route or an automatic retry: the cause is the account's, the
-    /// organization's or the model's, not the step's, and a retry meets it again. Its failure
-    /// decision opens, where a person can pick another model or apply another runner.
+    /// The keys of a workflow's `on_failure` that may take this failure, the nearest first: its own
+    /// kind, then `*`. A session lost to a cause that [`SessionFailureCause::hands_over`], once
+    /// nobody was left in its line, never takes a route or an automatic retry: the cause is the
+    /// account's, the organization's or the model's, not the step's, and a retry meets it again. Its
+    /// failure decision opens, where a person can pick another model or apply another runner.
+    ///
+    /// Reviews that share a model take only a route written for that. No work is at fault, so `*`
+    /// would send good work back, or make the same review again on the same model.
     ///
     /// A refused launch does take a route, because a workflow may send it to another node. An
     /// automatic retry of one is bounded by the route's count. When the refusal came before the
@@ -636,8 +639,13 @@ impl Failure {
     /// same refusal; when a check that closes a session was refused, the retry runs that
     /// session again before it meets the refusal.
     #[must_use]
-    pub fn takes_workflow_route(&self) -> bool {
-        !matches!(self, Self::Session { cause } if cause.hands_over())
+    pub fn route_keys(&self) -> Vec<&'static str> {
+        let own = self.kind().as_str();
+        match self {
+            Self::Session { cause } if cause.hands_over() => Vec::new(),
+            Self::Independence { .. } => vec![own],
+            _ => vec![own, "*"],
+        }
     }
 }
 

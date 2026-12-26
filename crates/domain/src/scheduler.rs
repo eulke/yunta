@@ -1479,19 +1479,12 @@ fn route_failed_node(
     active_walk: &BTreeSet<NodeId>,
     env: &MapValueEnv,
 ) -> Option<Step> {
-    let key = failure.kind().as_str();
-    let route = failure
-        .takes_workflow_route()
-        .then(|| {
-            node.common
-                .on_failure
-                .get(key)
-                .or_else(|| node.common.on_failure.get("*"))
-                .or_else(|| plan.workflow.defaults.on_failure.get(key))
-                .or_else(|| plan.workflow.defaults.on_failure.get("*"))
-                .map(|(_, r)| r)
-        })
-        .flatten();
+    let keys = failure.route_keys();
+    let written = [&node.common.on_failure, &plan.workflow.defaults.on_failure];
+    let route = written
+        .into_iter()
+        .find_map(|routes| keys.iter().find_map(|key| routes.get(*key)))
+        .map(|(_, route)| route);
 
     match route {
         Some(FailureRoute::Retry { max }) if ns.consecutive_failures <= *max => {
@@ -1529,7 +1522,7 @@ fn route_failed_node(
                     from: path.clone(),
                     to: target_path,
                     round: used + 1,
-                    rule: key.to_string(),
+                    rule: failure.kind().as_str().to_string(),
                 });
             }
             Some(open_failure_decision_step(
@@ -2759,50 +2752,20 @@ nodes:
     /// Reached by: `crates/domain/src/event.rs`
     #[test]
     fn an_account_refusal_skips_every_route_and_asks_the_person() {
-        let node = NodePath::parse("draft").unwrap();
-        let failed = |cause| {
-            replay(&[
-                mk_ev(1, base_created()),
-                mk_ev(
-                    2,
-                    EventBody::NodeStarted {
-                        node: node.clone(),
-                        visit: 1,
-                        base_commit: "a".repeat(40),
-                        reads: vec![],
-                        owed_by_route: None,
-                        run_changed_digest: None,
-                    },
-                ),
-                mk_ev(
-                    3,
-                    EventBody::NodeFailed {
-                        node: node.clone(),
-                        visit: 1,
-                        failure: Failure::Session { cause },
-                        retry_at: None,
-                    },
-                ),
-            ])
-        };
         for (node_route, default_route) in [
             ("on_failure: {session: {retry: 3}}", r#"{"*": ask}"#),
             (r#"on_failure: {"*": {retry: 3}}"#, r#"{"*": ask}"#),
             ("", r#"{session: {retry: 3}, "*": ask}"#),
             ("", r#"{"*": {retry: 3}}"#),
         ] {
-            let workflow = parse_workflow(&format!(
-                "version: 1\ndefaults: {{runner: builder, on_failure: {default_route}}}\nnodes:\n  draft:\n    kind: agent\n    prompt: Draft\n    outputs: {{summary: text}}\n    {node_route}\n"
-            ))
-            .unwrap();
-            let plan = check_workflow(workflow, &test_cfg(), &CheckContext::default()).unwrap();
+            let next = |cause| after_failing(node_route, default_route, Failure::Session { cause });
             for cause in [
                 SessionFailureCause::QuotaExhausted,
                 SessionFailureCause::RefusedAuthentication,
                 SessionFailureCause::RefusedModel,
                 SessionFailureCause::FlaggedRequest,
             ] {
-                let steps = next(&failed(cause.clone()), &plan);
+                let steps = next(cause.clone());
                 assert!(
                     matches!(steps.as_slice(), [Step::OpenFailureDecision { menu, .. }]
                         if menu.iter().map(|o| o.id.as_str()).collect::<Vec<_>>()
@@ -2810,14 +2773,82 @@ nodes:
                     "{node_route} {default_route} {cause:?}: {steps:?}"
                 );
             }
-            let retried = next(&failed(SessionFailureCause::Died), &plan);
+            let retried = next(SessionFailureCause::Died);
             assert!(
-                retried
-                    .iter()
-                    .any(|step| matches!(step, Step::RunAgent { .. } | Step::LeaseTree { .. })),
+                goes_again(&retried),
                 "{node_route} {default_route}: a died session takes the route: {retried:?}"
             );
         }
+    }
+
+    /// No work is at fault when the reviews of a step share a model. A route for every failure
+    /// would send good work back, or make the same review again on the same model, so it does not
+    /// take that one. A route written for it does, wherever it is.
+    ///
+    /// Reached by: `crates/domain/src/event.rs`
+    #[test]
+    fn reviews_that_share_a_model_take_only_a_route_written_for_that() {
+        let alike = || Failure::Independence {
+            reason: "Both ran on Sonnet 5.6.".to_owned(),
+        };
+        for (node_route, default_route, is_taken) in [
+            (r#"on_failure: {"*": {retry: 3}}"#, r#"{"*": ask}"#, false),
+            ("", r#"{"*": {retry: 3}}"#, false),
+            (
+                "on_failure: {independence: {retry: 3}}",
+                r#"{"*": ask}"#,
+                true,
+            ),
+            ("", r#"{independence: {retry: 3}, "*": ask}"#, true),
+            (
+                r#"on_failure: {"*": ask}"#,
+                r#"{independence: {retry: 3}, "*": ask}"#,
+                true,
+            ),
+        ] {
+            let steps = after_failing(node_route, default_route, alike());
+            assert_eq!(
+                goes_again(&steps),
+                is_taken,
+                "{node_route} {default_route}: {steps:?}"
+            );
+        }
+    }
+
+    /// What comes after the only step of a workflow fails for the first time, where the step and
+    /// the defaults have these routes.
+    fn after_failing(node_route: &str, default_route: &str, failure: Failure) -> Vec<Step> {
+        let workflow = parse_workflow(&format!(
+            "version: 1\ndefaults: {{runner: builder, on_failure: {default_route}}}\nnodes:\n  draft:\n    kind: agent\n    prompt: Draft\n    outputs: {{summary: text}}\n    {node_route}\n"
+        ))
+        .unwrap();
+        let plan = check_workflow(workflow, &test_cfg(), &CheckContext::default()).unwrap();
+        let node = NodePath::parse("draft").unwrap();
+        let started = EventBody::NodeStarted {
+            node: node.clone(),
+            visit: 1,
+            base_commit: "a".repeat(40),
+            reads: vec![],
+            owed_by_route: None,
+            run_changed_digest: None,
+        };
+        let failed = EventBody::NodeFailed {
+            node,
+            visit: 1,
+            failure,
+            retry_at: None,
+        };
+        let log = [
+            mk_ev(1, base_created()),
+            mk_ev(2, started),
+            mk_ev(3, failed),
+        ];
+        next(&replay(&log), &plan)
+    }
+
+    fn goes_again(steps: &[Step]) -> bool {
+        let mut steps = steps.iter();
+        steps.any(|step| matches!(step, Step::RunAgent { .. } | Step::LeaseTree { .. }))
     }
 
     /// Reached by: `crates/domain/src/fold.rs`, `crates/engine/src/exec_loop/tasks.rs`
