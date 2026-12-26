@@ -138,6 +138,7 @@ fn ask_and_press_ctrl_c(root: &Path, repo: &Path, args: &[&str], words: &str) ->
         .unwrap();
     let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_yunta"));
     command.cwd(repo);
+    command.env("HOME", root.join("home"));
     command.arg("--socket");
     command.arg(root.join("daemon.sock"));
     command.args(args);
@@ -210,6 +211,7 @@ async fn ctrl_c_stops_an_answer_that_grows() {
 
         let again = Command::new(env!("CARGO_BIN_EXE_yunta"))
             .current_dir(&repo)
+            .env("HOME", place.join("home"))
             .arg("--socket")
             .arg(place.join("daemon.sock"))
             .args(["ask", run.as_str()])

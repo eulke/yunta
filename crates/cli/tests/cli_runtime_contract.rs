@@ -151,6 +151,7 @@ nodes:
     ) -> std::process::Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_yunta"));
         cmd.current_dir(cwd)
+            .env("HOME", sock.with_file_name("home"))
             .arg("--socket")
             .arg(sock)
             .args(args)
@@ -740,6 +741,7 @@ nodes:
         let mut command = Command::new(env!("CARGO_BIN_EXE_yunta"));
         command
             .current_dir(&proj)
+            .env("HOME", &home)
             .arg("--socket")
             .arg(&sock)
             .args(["run", "rebind", "Draft it"])
@@ -1432,6 +1434,7 @@ nodes:
                 .expect("openpty");
             let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_yunta"));
             cmd.cwd(&proj_c);
+            cmd.env("HOME", sock_c.with_file_name("home"));
             cmd.arg("--socket");
             cmd.arg(&sock_c);
             cmd.arg("--tsv");
@@ -1562,6 +1565,7 @@ nodes:
         tokio::task::spawn_blocking(move || {
             let mut child = Command::new(env!("CARGO_BIN_EXE_yunta"))
                 .current_dir(&proj_c)
+                .env("HOME", proj_c.with_file_name("home"))
                 .args(["completions", "bash"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -1759,6 +1763,7 @@ nodes:
         tokio::task::spawn_blocking(move || {
             let mut child = Command::new(env!("CARGO_BIN_EXE_yunta"))
                 .current_dir(&proj_c)
+                .env("HOME", sock_c.with_file_name("home"))
                 .arg("--socket")
                 .arg(&sock_c)
                 .args(["--tsv", "list", "--runs"])
@@ -1843,6 +1848,7 @@ nodes:
                 .expect("openpty");
             let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_yunta"));
             cmd.cwd(&proj_c);
+            cmd.env("HOME", sock_c.with_file_name("home"));
             cmd.arg("--socket");
             cmd.arg(&sock_c);
             cmd.args(["status", &slow_id_c, "--follow"]);
@@ -1917,6 +1923,7 @@ nodes:
             move || {
                 Command::new(env!("CARGO_BIN_EXE_yunta"))
                     .current_dir(&proj_c)
+                    .env("HOME", sock_c.with_file_name("home"))
                     .env_remove("YUNTA_SERVER")
                     .env_remove("YUNTA_TOKEN")
                     .arg("--socket")
