@@ -1,14 +1,20 @@
 //! Shared window chrome, route indicators and run identity. Route chips use the
 //! daemon's walk, including the node holding a decision even if it is on standby.
 
-use gpui::{div, prelude::*, svg, Div, ElementId, FontWeight, Hsla, SharedString, Stateful, Svg};
+use std::time::Duration;
+
+use gpui::{
+    div, percentage, prelude::*, svg, App, Div, ElementId, FontWeight, Hsla, SharedString,
+    Stateful, Svg, Transformation, Window,
+};
 use yunta_domain::config::KnownCli;
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::NodePath;
 use yunta_domain::relay::Figure;
 use yunta_protocol::views::RunView;
 
-use crate::theme::DesktopTheme;
+use super::arrival::time_gone;
+use crate::theme::{eased, DesktopTheme};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Icon {
@@ -114,6 +120,48 @@ impl Icon {
             .size(t.scaled(size))
             .flex_shrink_0()
             .text_color(color)
+    }
+}
+
+/// Long enough to see which way a chevron turns.
+const TURN: Duration = Duration::from_millis(160);
+
+/// The chevron of a line that opens what is under it. It turns down when the line opens and back
+/// when it closes, and stands still where it was open or closed when it came on screen.
+#[derive(IntoElement)]
+pub(crate) struct Chevron {
+    pub(crate) id: ElementId,
+    pub(crate) open: bool,
+    pub(crate) size: f32,
+    pub(crate) theme: DesktopTheme,
+}
+
+impl RenderOnce for Chevron {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            id,
+            open,
+            size,
+            theme: t,
+        } = self;
+        let turn = window.use_keyed_state(id, cx, |_, _| (open, None));
+        let (was_open, since) = *turn.read(cx);
+        let since = if was_open == open {
+            since
+        } else {
+            let now = Some(cx.background_executor().now());
+            turn.update(cx, |turn, _| *turn = (open, now));
+            now
+        };
+        let gone = time_gone(since, TURN, cx);
+        if gone.is_some() {
+            window.request_animation_frame();
+        }
+        let gone = gone.map_or(1., |gone| eased(t.tokens.motion.standard, gone));
+        let down = if open { gone } else { 1. - gone };
+        Icon::Next
+            .draw(&t, size, t.ink_muted())
+            .with_transformation(Transformation::rotate(percentage(0.25 * down)))
     }
 }
 

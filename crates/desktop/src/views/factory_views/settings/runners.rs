@@ -15,21 +15,22 @@ use gpui::{
 use yunta_domain::settings::{ConfigEdit, ConfigForm};
 use yunta_protocol::methods::ModelRefresh;
 use yunta_protocol::views::ProviderModelsView;
-use yunta_render::model_picker::CHOOSE_A_MODEL;
+use yunta_render::model_picker::{ModelRef, CHOOSE_A_MODEL, SEARCH_MODELS};
 use yunta_render::runner_settings::{
-    FallbackKind, FallbackList, FallbackRow, OpenView, ProviderRule, RulePicker, RuleState,
-    RunnerRef, RunnerRow, RunnerSettings, RunnersAction, ADD_RUNNER, FALLBACKS_IN_ORDER,
-    FROM_OTHER_LAYERS, IF_IT_CANNOT_RUN, SEARCH_OR_TYPE,
+    FallbackKind, FallbackList, FallbackModels, FallbackRow, OpenView, ProviderRule, RulePicker,
+    RuleState, RunnerRef, RunnerRow, RunnerSettings, RunnersAction, ADD_RUNNER, ANOTHER_MODEL,
+    FALLBACKS_IN_ORDER, FROM_OTHER_LAYERS, IF_IT_CANNOT_RUN, SEARCH_OR_TYPE,
 };
 
 use super::{layer, Layer};
 use crate::actions::DismissOverlay;
 use crate::connection::DaemonConnection;
 use crate::theme::DesktopTheme;
-use crate::views::components::{heading, marked, Icon};
+use crate::views::components::{heading, marked, Chevron, Icon};
 use crate::views::factory_views::*;
 use crate::views::model_picker::{
-    least_height, model_panel, Does, Foot, Head, HoldsModelPicker, ModelPanel, Shown,
+    least_height, list, model_panel, search_row, walk_models, Does, Foot, Head, HoldsModelPicker,
+    ModelPanel, Shown,
 };
 use crate::views::picker::{
     self, beside, entering, field_outline, focus_ring, group_heading, icon_place, panel_body,
@@ -58,6 +59,10 @@ const ADD: &str = "settings-add-runners";
 const NAME: &str = "new-runner-name";
 const NEW_MODEL: &str = "new-runner-model";
 const FALLBACKS: &str = "runner-fallbacks";
+const ANOTHER: &str = "fallbacks-another";
+
+/// Room for the heading of a provider and four of its models, whatever the list over them holds.
+const LEAST_MODELS: f32 = 166.;
 
 /// Edits for the draft of the layer on screen.
 pub(in crate::views::factory_views) struct RunnerEdits(pub(super) Vec<ConfigEdit>);
@@ -71,6 +76,9 @@ pub(in crate::views::factory_views) struct RunnersView {
     /// The control whose panel is open.
     opened: Option<SharedString>,
     fallbacks: ScrollHandle,
+    /// The models that list can take.
+    to_add: Entity<ModelsToAdd>,
+    _to_add_events: Subscription,
     /// The page the table is on.
     page: ScrollHandle,
     /// What Tab walks in the open list of fallbacks.
@@ -100,6 +108,28 @@ pub(super) struct Place {
 
 impl EventEmitter<RunnerEdits> for RunnersView {}
 
+/// The models a list of fallbacks can take, with a search, a scroll and a focus of their own. The
+/// ones of a rule are in [`RunnersView::models`].
+struct ModelsToAdd {
+    models: ModelPanel,
+}
+
+impl EventEmitter<Does<ModelRef>> for ModelsToAdd {}
+
+impl HoldsModelPicker for ModelsToAdd {
+    type Pick = ModelRef;
+
+    const ARROWS_PICK: bool = false;
+
+    fn model_panel(&mut self) -> &mut ModelPanel {
+        &mut self.models
+    }
+
+    fn take(&mut self, does: Does<ModelRef>, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(does);
+    }
+}
+
 impl RunnersView {
     pub(in crate::views::factory_views) fn new(
         store: Entity<DesktopStore>,
@@ -127,8 +157,20 @@ impl RunnersView {
             TextInputEvent::Cancelled => view.cancel(window, cx),
             TextInputEvent::Left(_) => {}
         });
+        let to_add = cx.new(|cx| ModelsToAdd {
+            models: ModelPanel::new(theme, window, cx),
+        });
+        cx.observe(&to_add, |_, _, cx| cx.notify()).detach();
+        let to_add_events = cx.subscribe_in(&to_add, window, |view, _, does, window, cx| {
+            if let Does::Picks(action) = does {
+                let action = RunnersAction::FallbackModels(action.clone());
+                view.act_in_models_to_add(action, window, cx);
+            }
+        });
         Self {
             models: ModelPanel::new(theme, window, cx),
+            to_add,
+            _to_add_events: to_add_events,
             store,
             connection,
             layers: BTreeMap::new(),
@@ -357,11 +399,49 @@ impl RunnersView {
         self.held(cx)?.settings.open_view(now)
     }
 
+    fn open_list(&self, cx: &App) -> Option<FallbackList> {
+        match self.open_view(cx)? {
+            OpenView::Fallbacks(list) => Some(list),
+            OpenView::Rule(_) => None,
+        }
+    }
+
+    fn opens_models_to_add(&self, cx: &App) -> bool {
+        self.open_list(cx).is_some_and(|list| list.models.is_some())
+    }
+
+    /// Opens the models the list can take, or closes them.
+    fn toggle_models_to_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.act(RunnersAction::AnotherModel, cx);
+        if self.opens_models_to_add(cx) {
+            self.to_add.update(cx, |to_add, _| to_add.models.open());
+        } else {
+            self.handle(&ANOTHER.into(), cx).focus(window, cx);
+        }
+    }
+
+    /// Takes a step among the models the list can take. One that was picked is the last of the
+    /// list, and its models close.
+    fn act_in_models_to_add(
+        &mut self,
+        action: RunnersAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.act(action, cx);
+        let Some(list) = self.open_list(cx).filter(|list| list.models.is_none()) else {
+            return;
+        };
+        if let Some(added) = list.entries.last() {
+            self.handle(&remove_id(&added.name), cx).focus(window, cx);
+        }
+    }
+
     /// Focuses the first thing a person can do in the list of fallbacks.
     fn land(&mut self, list: &FallbackList, window: &mut Window, cx: &mut Context<Self>) {
         let first = match (list.entries.as_slice(), list.others.first()) {
             ([], Some(other)) => add_id(&other.name),
-            ([], None) => FALLBACKS.into(),
+            ([], None) => ANOTHER.into(),
             ([first, ..], _) if list.moves => down_id(&first.name),
             ([first, ..], _) => remove_id(&first.name),
         };
@@ -379,7 +459,7 @@ impl RunnersView {
         self.act(action, cx);
         if let Some(then) = then {
             self.handle(&then, cx).focus(window, cx);
-        } else if let Some(OpenView::Fallbacks(list)) = self.open_view(cx) {
+        } else if let Some(list) = self.open_list(cx) {
             self.land(&list, window, cx);
         }
     }
@@ -466,7 +546,7 @@ impl RunnersView {
                 Some(OpenView::Rule(rule)) => {
                     model_panel(view, shown(*rule), &room, &t, window, cx)
                 }
-                Some(OpenView::Fallbacks(list)) => view.fallback_panel(list, &room, &t, cx),
+                Some(OpenView::Fallbacks(list)) => view.fallback_panel(list, &room, &t, window, cx),
                 None => gpui::Empty.into_any_element(),
             })
         });
@@ -562,7 +642,8 @@ impl RunnersView {
             .when(editable, |line| {
                 line.child(Icon::Down.draw(t, 14., t.ink_muted()))
             });
-        self.with_panel(&id, beside(control), t, cx)
+        let control = beside(control).at_least(least_height(t));
+        self.with_panel(&id, control, t, cx)
     }
 
     /// The field with the name of the runner being added.
@@ -713,6 +794,7 @@ impl RunnersView {
         list: FallbackList,
         room: &Room,
         t: &DesktopTheme,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.stops.clear();
@@ -725,19 +807,22 @@ impl RunnersView {
         if let Some(empty) = list.empty {
             rows.push(reads("fallbacks-empty", empty, t));
         }
-        if !list.others.is_empty() {
-            rows.push(picker::separator(t).into_any_element());
-            rows.push(reads("fallbacks-add", list.add, t));
-        }
+        rows.push(picker::separator(t).into_any_element());
+        rows.push(reads("fallbacks-add", list.add, t));
         for other in &list.others {
             rows.push(self.other_row(other, t, cx));
         }
+        rows.push(self.another_row(list.models.is_some(), t, cx));
+        let models = list
+            .models
+            .map(|models| self.models_to_add(models, t, window, cx));
         let place = self.handle(&FALLBACKS.into(), cx);
         let control = room.control;
         let panel = picker::panel(FALLBACKS, &list.title, room, t)
             .track_focus(&place)
             .child(panel_heading(list.title, t))
             .child(panel_body(&self.fallbacks, rows, t))
+            .children(models)
             .child(
                 div()
                     .flex_shrink_0()
@@ -762,16 +847,89 @@ impl RunnersView {
                 }),
             )
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key != "tab" {
-                    return;
+                if event.keystroke.key == "tab" {
+                    cx.stop_propagation();
+                    picker::walk_stops(&view.stops, !event.keystroke.modifiers.shift, window, cx);
+                } else if view.opens_models_to_add(cx) {
+                    view.to_add
+                        .update(cx, |to_add, cx| walk_models(to_add, event, window, cx));
                 }
-                cx.stop_propagation();
-                picker::walk_stops(&view.stops, !event.keystroke.modifiers.shift, window, cx);
             }))
             .on_action(cx.listener(|view, _: &DismissOverlay, window, cx| {
-                view.finish_panel(window, cx);
+                if view.opens_models_to_add(cx) {
+                    view.toggle_models_to_add(window, cx);
+                } else {
+                    view.finish_panel(window, cx);
+                }
             }));
         entering(panel, "runner-fallbacks-entry", t)
+    }
+
+    /// The line that opens the models of every provider, for a list that takes one of them.
+    fn another_row(&mut self, open: bool, t: &DesktopTheme, cx: &Context<Self>) -> AnyElement {
+        let handle = self.handle(&ANOTHER.into(), cx);
+        self.stops.push(handle.clone());
+        let chevron = Chevron {
+            id: "fallbacks-another-chevron".into(),
+            open,
+            size: 14.,
+            theme: *t,
+        };
+        div()
+            .id(ANOTHER)
+            .role(Role::Button)
+            .aria_label(ANOTHER_MODEL)
+            .aria_expanded(open)
+            .debug_selector(|| ANOTHER.into())
+            .track_focus(&handle)
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .min_h(t.scaled(36.))
+            .px(t.scaled(8.))
+            .rounded(t.scaled(7.))
+            .text_size(t.scaled(13.))
+            .text_color(t.ink_primary())
+            .cursor_pointer()
+            .hover(|line| line.bg(t.control_active()))
+            .focus_visible(|line| line.shadow(focus_ring(t)))
+            .child(ANOTHER_MODEL)
+            .child(chevron)
+            .on_click(cx.listener(|view, _, window, cx| view.toggle_models_to_add(window, cx)))
+            .into_any_element()
+    }
+
+    /// The models of every provider under [`Self::another_row`], as the pickers show them.
+    fn models_to_add(
+        &mut self,
+        shown: FallbackModels,
+        t: &DesktopTheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let FallbackModels {
+            search,
+            sections,
+            no_match,
+        } = shown;
+        let (body, stops) = self.to_add.update(cx, |to_add, cx| {
+            to_add.models.forget_links();
+            let search = search_row(to_add, SEARCH_MODELS, search, t, window, cx);
+            let list = list(to_add, sections, no_match, t, window, cx);
+            let body = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(t.scaled(LEAST_MODELS))
+                .border_t_1()
+                .border_color(t.border_default())
+                .child(search)
+                .child(list);
+            (body, to_add.models.links())
+        });
+        self.stops.extend(stops);
+        body
     }
 
     /// The entry at `at`, which moves up and down when there is a `last` one to move it to.

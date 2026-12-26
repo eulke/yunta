@@ -8,6 +8,8 @@
 //!
 //! The keys work the same in all of them. Up and down pick the next model as they move, left and
 //! right change its effort, `/` goes to the search, Enter is done and Escape goes one level back.
+//! Only where a pick acts at once do the arrows move without it, see
+//! [`HoldsModelPicker::ARROWS_PICK`].
 //! Tab walks the search, the list, the effort and the links in the order they are painted, and
 //! comes round. The list is one stop and so is the effort: the focus is on what is picked.
 //!
@@ -78,6 +80,10 @@ pub(crate) enum Does<P> {
 pub(crate) trait HoldsModelPicker: Sized + 'static {
     /// What a row stands for.
     type Pick: Clone + 'static;
+
+    /// Whether the arrows pick each row they come to. In a list where a pick does something and
+    /// closes the rows, they only move the focus, and Enter picks.
+    const ARROWS_PICK: bool = true;
 
     fn model_panel(&mut self) -> &mut ModelPanel;
 
@@ -156,6 +162,10 @@ pub(crate) struct ModelPanel {
     links: BTreeMap<SharedString, FocusHandle>,
     /// What Tab walks, in the order it is painted.
     stops: Vec<FocusHandle>,
+    /// The rows a person can pick, in the order they are painted.
+    free: Vec<Place>,
+    /// Where the arrows left the focus of a list in which nothing is picked.
+    at: Option<Place>,
     /// How many lines the list had when it was last painted.
     lines: usize,
     /// Whether the picked row is on screen.
@@ -173,6 +183,9 @@ enum Landing {
     /// The pick moved: as little as leaves it in sight.
     Follows,
 }
+
+/// Where a row is: its provider, and which of its rows on screen.
+type Place = (ProviderId, usize);
 
 /// Where a row and the heading over it are among the lines that scroll.
 #[derive(Debug, Clone, Copy)]
@@ -198,7 +211,9 @@ impl ModelPanel {
                 window,
                 |view: &mut V, _, event, window, cx| match event {
                     TextInputEvent::Changed(text) => {
-                        view.model_panel().scroll.set_offset(point(px(0.), px(0.)));
+                        let panel = view.model_panel();
+                        panel.scroll.set_offset(point(px(0.), px(0.)));
+                        panel.at = None;
                         let search = PickerAction::Search(text.clone());
                         view.take(Does::Picks(search), window, cx);
                     }
@@ -216,6 +231,8 @@ impl ModelPanel {
             effort: handle(),
             links: BTreeMap::new(),
             stops: Vec::new(),
+            free: Vec::new(),
+            at: None,
             lines: 0,
             shows_pick: false,
             landing: None,
@@ -227,6 +244,7 @@ impl ModelPanel {
     /// Lands on the choice in force the next time it is painted.
     pub(crate) fn open(&mut self) {
         self.scroll = ScrollHandle::new();
+        self.at = None;
         self.landing = Some(Landing::Opens);
     }
 
@@ -243,6 +261,19 @@ impl ModelPanel {
 
     pub(crate) fn forget_links(&mut self) {
         self.stops.clear();
+    }
+
+    /// Moves the focus of the list to the next row a person can pick, or to the one before. It
+    /// stays at the ends.
+    fn step(&mut self, forth: bool) {
+        let on = self.at.as_ref();
+        let on = on.and_then(|at| self.free.iter().position(|row| row == at));
+        let on = on.unwrap_or(0);
+        let next = if forth { on + 1 } else { on.saturating_sub(1) };
+        if let Some(next) = self.free.get(next) {
+            self.at = Some(next.clone());
+            self.landing = Some(Landing::Follows);
+        }
     }
 
     /// The focus of the link `id`, the next stop of Tab.
@@ -381,7 +412,29 @@ fn walk<V: HoldsModelPicker>(
     cx: &mut Context<V>,
 ) {
     let stroke = &event.keystroke;
-    if stroke.modifiers.platform || stroke.modifiers.control || stroke.modifiers.alt {
+    if stroke.key == "tab" && is_plain(event) {
+        cx.stop_propagation();
+        let stops = &view.model_panel().stops;
+        picker::walk_stops(stops, !stroke.modifiers.shift, window, cx);
+        return;
+    }
+    walk_models(view, event, window, cx);
+}
+
+fn is_plain(event: &KeyDownEvent) -> bool {
+    let held = &event.keystroke.modifiers;
+    !(held.platform || held.control || held.alt)
+}
+
+/// What the keys do in the search, the list and the effort of `view`. Tab is of the panel they are
+/// in.
+pub(crate) fn walk_models<V: HoldsModelPicker>(
+    view: &mut V,
+    event: &KeyDownEvent,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    if !is_plain(event) {
         return;
     }
     let panel = view.model_panel();
@@ -390,18 +443,14 @@ fn walk<V: HoldsModelPicker>(
     let in_search = search.is_focused(window);
     let in_list = panel.list.is_focused(window);
     let in_effort = panel.effort.is_focused(window);
-    let action = match stroke.key.as_str() {
-        "tab" => {
-            cx.stop_propagation();
-            picker::walk_stops(&panel.stops, !stroke.modifiers.shift, window, cx);
-            return;
-        }
+    let action = match event.keystroke.key.as_str() {
         "/" if searches && !in_search => {
             cx.stop_propagation();
             search.focus(window, cx);
             return;
         }
-        "enter" if in_list || in_effort => {
+        // Where the arrows only move, Enter presses the row they came to.
+        "enter" if (in_list && V::ARROWS_PICK) || in_effort => {
             cx.stop_propagation();
             act(view, Does::Finishes, window, cx);
             return;
@@ -411,11 +460,17 @@ fn walk<V: HoldsModelPicker>(
             let list = panel.list.clone();
             // The arrow lands on the pick when it is on screen, and picks the first row when not.
             if panel.stops.contains(&list) {
-                if !panel.shows_pick {
+                if V::ARROWS_PICK && !panel.shows_pick {
                     act(view, Does::Picks(PickerAction::PickNext), window, cx);
                 }
                 list.focus(window, cx);
             }
+            return;
+        }
+        key @ ("down" | "up") if in_list && !V::ARROWS_PICK => {
+            cx.stop_propagation();
+            panel.step(key == "down");
+            cx.notify();
             return;
         }
         "down" if in_list => PickerAction::PickNext,
@@ -457,7 +512,7 @@ fn pressed<V: HoldsModelPicker>(
         })
 }
 
-fn search_row<V: HoldsModelPicker>(
+pub(crate) fn search_row<V: HoldsModelPicker>(
     view: &mut V,
     reads: &'static str,
     text: String,
@@ -574,19 +629,20 @@ fn tabs<V: HoldsModelPicker>(view: &mut V, on: Tab, t: &DesktopTheme, cx: &Conte
         .children(tabs)
 }
 
-/// The row the focus of the list is on, by its section and its place there: the picked one on
-/// screen, else the first a person can pick. Says whether it is the picked one.
-fn row_in_focus<P>(sections: &[Section<P>]) -> Option<(usize, usize, bool)> {
+/// The row the focus of the list is on, and whether it is the picked one: that one when it is on
+/// screen, else the one the arrows came `to`, else the first a person can pick.
+fn row_in_focus<P>(sections: &[Section<P>], to: Option<&Place>) -> Option<(Place, bool)> {
     let rows = || {
-        sections.iter().enumerate().flat_map(|(at, section)| {
+        sections.iter().flat_map(|section| {
             let rows = section.shown().enumerate();
-            rows.map(move |(row, shown)| (at, row, shown))
+            rows.map(|(at, row)| ((section.provider.clone(), at), row))
         })
     };
-    let picked = rows().find(|(_, _, row)| row.picked);
-    let free = || rows().find(|(_, _, row)| row.forbidden.is_none());
-    let (at, row, shown) = picked.or_else(free)?;
-    Some((at, row, shown.picked))
+    let picked = rows().find(|(_, row)| row.picked);
+    let free = || rows().filter(|(_, row)| row.forbidden.is_none());
+    let came_to = || free().find(|(place, _)| Some(place) == to);
+    let (place, row) = picked.or_else(came_to).or_else(|| free().next())?;
+    Some((place, row.picked))
 }
 
 /// One model. `list` is the focus of the whole list, which the row has while it is `on`.
@@ -686,8 +742,8 @@ fn row<V: HoldsModelPicker>(
                 .map(|line| {
                     let pick = Does::Picks(PickerAction::Pick(picks));
                     pressed(line, cx, move |view, window, cx| {
-                        act(view, pick.clone(), window, cx);
                         list.focus(window, cx);
+                        act(view, pick.clone(), window, cx);
                     })
                 })
         })
@@ -775,7 +831,7 @@ fn fold<V: HoldsModelPicker>(
         })
 }
 
-fn list<V: HoldsModelPicker>(
+pub(crate) fn list<V: HoldsModelPicker>(
     view: &mut V,
     sections: Vec<Section<V::Pick>>,
     no_match: Option<String>,
@@ -783,8 +839,10 @@ fn list<V: HoldsModelPicker>(
     window: &mut Window,
     cx: &mut Context<V>,
 ) -> Stateful<Div> {
-    let focused = row_in_focus(&sections);
-    let handle = view.model_panel().list.clone();
+    let panel = view.model_panel();
+    let focused = row_in_focus(&sections, panel.at.as_ref());
+    let handle = panel.list.clone();
+    let mut free = Vec::new();
     let mut lines: Vec<AnyElement> = Vec::new();
     let mut headings: Vec<usize> = Vec::new();
     let mut names: Vec<Div> = Vec::new();
@@ -808,8 +866,12 @@ fn list<V: HoldsModelPicker>(
                 .into_any_element(),
         );
         let mut shown = 0;
-        let mut push = |view: &mut V, lines: &mut Vec<AnyElement>, row, older| {
-            let on = focused.is_some_and(|(of, on, _)| (of, on) == (at, shown));
+        let mut push = |view: &mut V, lines: &mut Vec<AnyElement>, row: Row<V::Pick>, older| {
+            let place = (section.provider.clone(), shown);
+            let on = focused.as_ref().is_some_and(|(on, _)| *on == place);
+            if row.forbidden.is_none() {
+                free.push(place);
+            }
             if on {
                 view.model_panel().stops.push(handle.clone());
                 spot = Some(Spot {
@@ -855,7 +917,8 @@ fn list<V: HoldsModelPicker>(
                 .into_any_element(),
         );
     }
-    let shows_pick = focused.is_some_and(|(_, _, picked)| picked);
+    view.model_panel().free = free;
+    let shows_pick = focused.is_some_and(|(_, picked)| picked);
     settle(view, lines.len(), spot, shows_pick, t, window, cx);
     let panel = view.model_panel();
     let stuck = panel.stuck(&headings, t.scaled(HEADING_HEIGHT));

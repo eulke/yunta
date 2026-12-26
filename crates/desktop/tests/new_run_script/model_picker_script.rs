@@ -695,6 +695,63 @@ fn a_runner_being_added_is_in_sight(cx: &mut TestAppContext) {
     );
 }
 
+/// A person who never touches the pointer adds a model to a list. A pick is written at once, so the
+/// arrows go over the models without one, and Escape closes them before it closes the list.
+///
+/// Reached by: `crates/render/src/runner_settings.rs`,
+/// `crates/testkit/data/model_picker_script.json`
+#[gpui::test]
+fn the_keys_add_another_model(cx: &mut TestAppContext) {
+    let script = ModelPickerScript::load().expect("the model picker script parses");
+    let mut cases = layers(&script).filter(|(case, _)| case.opens_the_models_of_a_list());
+    let (case, place) = cases.next().expect("one opens the models of a list");
+    let layer = Arc::new(Layer::new(&script, place));
+    let mut desk = settings_desk(cx, &script, case, &layer);
+    desk.click("runner-fallback-builder");
+    let written = desk.draft(DesktopScope::Project);
+    let to_another = |desk: &mut Desk| {
+        // More presses than the list has controls.
+        for _ in 0..20 {
+            if desk.at("fallbacks-another").focused {
+                return;
+            }
+            desk.press("tab");
+        }
+        panic!("Tab never gets to it");
+    };
+
+    to_another(&mut desk);
+    desk.press("enter");
+    let first = desk.focused();
+    assert_eq!(first.role, "RadioButton");
+    desk.press("down");
+    let second = desk.focused();
+    assert_eq!(second.role, "RadioButton");
+    assert_ne!(first.id, second.id, "an arrow moves");
+    desk.press("up up");
+    assert_eq!(desk.focused().id, first.id, "it stays at the end");
+    desk.press("down");
+    assert_eq!(desk.draft(DesktopScope::Project), written, "and picks none");
+
+    desk.press("enter");
+    assert!(!desk.shows_models());
+    assert_ne!(desk.draft(DesktopScope::Project), written);
+    let added = format!("fallback-remove-{}", second.label);
+    assert_eq!(desk.focused().id, added);
+
+    to_another(&mut desk);
+    desk.press("enter /");
+    let mut painted = desk.painted().into_iter();
+    let searching = painted.any(|at| at.focused && at.label == "Search models");
+    assert!(searching, "`/` goes to the search");
+    desk.press("escape");
+    assert!(!desk.shows_models());
+    assert!(desk.at("fallbacks-another").focused);
+    desk.press("escape");
+    assert_eq!(desk.find("runner-fallbacks"), None);
+    assert!(desk.at("runner-fallback-builder").focused);
+}
+
 /// A person who never touches the pointer picks a model, asks to go on and confirms it.
 ///
 /// Reached by: `crates/render/src/next_model.rs`
