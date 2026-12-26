@@ -937,7 +937,9 @@ fn read_target(tool: &str, input: &Value) -> Option<PathBuf> {
         let part = part.as_os_str().to_string_lossy();
         !part.contains(['*', '?', '[', '{'])
     });
-    Some(Path::new(place).join(named.collect::<PathBuf>()))
+    let mut target = PathBuf::from(place);
+    target.extend(named);
+    Some(target)
 }
 
 fn is_claude_write_tool(name: &str) -> bool {
@@ -1262,6 +1264,9 @@ mod tests {
             ("Glob", json!({ "pattern": "*", "path": "~" })),
             ("LS", json!({ "path": dir.path() })),
         ];
+        let link = json!({ "file_path": tree.join("link") });
+        let (told, _) = evaluate_claude_tool("Read", &link, &some);
+        assert_eq!(told.as_deref(), tree.join("link").to_str());
         for (tool, input) in &inside {
             let decision = check_claude_tool_policy(tool, input, &some);
             assert_eq!(decision, PermissionDecision::Allow, "{tool} {input}");
