@@ -322,7 +322,7 @@ nodes:
         person.reads(&["Act on it", "Needs you"]).await;
         let status = || engine.get_run(&run.id).unwrap().status;
 
-        person.presses(KeyCode::Char('g'));
+        person.takes_key('g', "Raise a limit").await;
         person
             .reads(&["Raise a limit", "Say how much to add."])
             .await;
@@ -360,7 +360,7 @@ nodes:
             ),
         ] {
             let before = status();
-            person.presses(KeyCode::Char(key));
+            person.takes_key(key, confirm).await;
             person.reads(&[&format!("Enter {confirm}")]).await;
             person.presses(KeyCode::Esc);
             assert_eq!(status(), before, "`{key}` and Esc");

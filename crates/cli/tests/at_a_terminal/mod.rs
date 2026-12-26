@@ -77,6 +77,23 @@ impl Person {
         let _ = self.grid();
     }
 
+    /// Presses `key` once the list of keys says that it does `what`. What a run did and what can be
+    /// done to it are two reads of the daemon, so the words that call for a key can come before the
+    /// key does anything.
+    pub async fn takes_key(&mut self, key: char, what: &str) {
+        self.presses(KeyCode::Char('?'));
+        let does = |cell: &str| {
+            let after_the_key = cell.trim().strip_prefix(key);
+            after_the_key.is_some_and(|says| says.starts_with(' ') && says.trim().starts_with(what))
+        };
+        self.reads_until(&format!("`{key}` beside {what:?}"), |grid| {
+            grid.lines().any(|row| row.split('│').any(does))
+        })
+        .await;
+        self.presses(KeyCode::Esc);
+        self.presses(KeyCode::Char(key));
+    }
+
     pub fn types(&mut self, words: &str) {
         for letter in words.chars() {
             self.presses(KeyCode::Char(letter));
