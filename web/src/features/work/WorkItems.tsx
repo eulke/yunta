@@ -12,6 +12,7 @@ import {
   type SemanticTone,
   TonePill,
 } from "../../components/ui";
+import { Words } from "../../components/Words";
 import { formatRelativeAge, shortRunId } from "../../lib/format";
 import { useActiveProject } from "../../lib/project";
 import { getAvailableOperationContracts } from "../../lib/workspaceAccess";
@@ -1395,7 +1396,7 @@ function WorkItemRow({
             ))}
             {report?.warnings.map((warning) => (
               <p key={warning} className="text-label text-tone-warning-fg">
-                {warning}
+                <Words of={warning} />
               </p>
             ))}
             {response.isError ? <ErrorBanner error={response.error} /> : null}

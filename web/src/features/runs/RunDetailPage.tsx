@@ -7,6 +7,7 @@ import { RunAction, RunTabs, rowAction } from "../../components/RunAction";
 import { RunTarget } from "../../components/RunTarget";
 import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
 import { Button, TonePill } from "../../components/ui";
+import { Words } from "../../components/Words";
 import { formatStopReason, formatTokens, shortRunId } from "../../lib/format";
 import { runStatusTone } from "../../lib/ui-helpers";
 import { hasMinimumRole } from "../../protocol/client";
@@ -460,13 +461,13 @@ export function RunDetailPage({
         </div>
       ) : null}
       {resumed?.picked || resumed?.warnings?.length ? (
-        <div role="status" className="mt-4 grid gap-1 text-label">
+        <div role="status" className="mt-4 mb-2 grid gap-1 text-label">
           {resumed.picked && run.status !== "stopped" ? (
             <p className="text-tone-success-fg">Goes on with {modelWords(resumed.picked)}</p>
           ) : null}
           {resumed.warnings?.map((warning) => (
             <p key={warning} className="text-tone-warning-fg">
-              {warning}
+              <Words of={warning} />
             </p>
           ))}
         </div>

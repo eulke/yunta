@@ -14,6 +14,7 @@ import { CodeDiffViewer } from "../../components/CodeDiffViewer";
 import { RunStages } from "../../components/RunStages";
 import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
 import { Button, EvidenceDrawer, TonePill } from "../../components/ui";
+import { Words } from "../../components/Words";
 import { splitNumberedLines } from "../../lib/diff";
 import { decisionDraftStore, useDecisionDraft } from "../../lib/drafts";
 import {
@@ -799,7 +800,7 @@ export function DecisionDeskPage({
             )}
             {answered?.warnings?.map((warning) => (
               <span key={warning} className="text-tone-warning-fg">
-                {warning}
+                <Words of={warning} />
               </span>
             ))}
             {decision.kind === "failure" &&

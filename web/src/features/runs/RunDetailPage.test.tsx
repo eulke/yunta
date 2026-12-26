@@ -342,7 +342,8 @@ describe("the way on from a stopped run", () => {
     await screen.findByRole("button", { name: /^Continue with GPT 6.3 Astra/ });
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     expect(await screen.findByText("Goes on with Haiku 9.9 · High")).toBeTruthy();
-    expect(screen.getByText(warning)).toBeTruthy();
+    const id = screen.getByText("claude-haiku-9-9", { selector: "code" });
+    expect(id.parentElement?.textContent).toBe(warning.replaceAll("`", ""));
     expect(await screen.findByRole("button", { name: /^stop$/i })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
   });
