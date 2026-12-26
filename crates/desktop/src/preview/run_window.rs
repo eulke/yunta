@@ -343,5 +343,19 @@ mod tests {
         let stays = sessions.iter().filter(|it| it.stand_in.is_some());
         let took_over = sessions.iter().filter(|it| it.took_over.is_some());
         assert_eq!((went.count(), stays.count(), took_over.count()), (1, 1, 1));
+
+        let plans = of_others.thread.entries.iter().filter_map(|entry| {
+            let ThreadEntryBody::Plan { tasks, .. } = &entry.body else {
+                return None;
+            };
+            Some(tasks)
+        });
+        let works: Vec<_> = plans.flatten().filter_map(|it| it.by.as_deref()).collect();
+        let relays = [
+            "builder · Opus 5.6 · High",
+            "builder · Opus 5.6 → Opus 4.8",
+            "builder · Opus 5.6 → GPT 6.3 Astra",
+        ];
+        assert_eq!(works, relays, "a task says who its step says");
     }
 }
