@@ -24,6 +24,7 @@ use yunta_domain::id::{NodePath, OptionId, ProviderId, RunId, TaskId, Timestamp}
 use yunta_domain::launch::GatewaySource;
 use yunta_domain::model::{models, ListedModel, ProviderModels};
 use yunta_domain::policy::OrgPolicy;
+use yunta_domain::session_model::RelayCause;
 use yunta_engine::engine::{Clock, Engine, GatewayTokenRequest};
 use yunta_engine::side_chat::{Person, Reader};
 use yunta_engine::thread::RunReader;
@@ -40,9 +41,9 @@ use yunta_protocol::views::RunView;
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
 use yunta_providers::launch::{BuiltinGateway, ModelApi};
 use yunta_providers::port::{
-    classify_provider_error, BoxFuture, PermissionDecision, ProviderError, ProviderRuntime,
-    Session, SessionControl, SessionEnd, SessionEvent, SessionFailureCause, SessionSpec,
-    StopReason, ToolDetails, ToolPhase, Turn, Usage,
+    classify_provider_error, BoxFuture, ModelReport, PermissionDecision, ProviderError,
+    ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent, SessionFailureCause,
+    SessionSpec, StopReason, ToolDetails, ToolPhase, Turn, Usage,
 };
 use yunta_sandbox::confinement::{wrap_command, Confinement, Network};
 use yunta_sandbox::process::ConfinedChild;
@@ -285,6 +286,17 @@ impl Cli {
             })
             .await
             .unwrap();
+    }
+
+    /// Its CLI says that `model` answers from here on, because the question was flagged.
+    async fn moves_to(&self, model: &str) {
+        let report = ModelReport {
+            because: Some(RelayCause::Flagged),
+            instead_of: self.spec.model.clone(),
+            ..ModelReport::of(model)
+        };
+        let moves = SessionEvent::model(self.spec.policy.as_ref(), report);
+        self.events.send(moves).await.unwrap();
     }
 
     async fn ends(&self, usage: Option<Usage>) {
@@ -1708,6 +1720,68 @@ async fn the_organization_and_the_project_decide_who_answers() {
     }));
     let chat = world.daemon.side_chat(world.id(), &me, None).await.unwrap();
     assert_eq!(chat.unavailable.unwrap().code, "side_chat_project_ceiling");
+}
+
+/// An answer has one author. When the CLI moves to another model in the middle, what the first one
+/// wrote goes, and the answer says who wrote it and why. The next one is by the model that answers
+/// questions again.
+///
+/// Reached by: `crates/engine/src/side_chat/session.rs`, `crates/domain/src/session_model.rs`
+#[tokio::test]
+async fn an_answer_of_another_model_says_who_wrote_it() {
+    let mut world = World::at_the_gate().await;
+    let me = local();
+    world.asks(&me, "Is it safe?").await;
+    let cli = world.cli().await;
+    cli.says("Let me look at").await;
+    cli.moves_to("claude-opus-4-8").await;
+    cli.says("The parser skips what it cannot read.").await;
+    cli.ends(None).await;
+    let chat = world.sees_the_end(&me).await;
+    let told = last(&chat);
+    assert_eq!(told.answer, "The parser skips what it cannot read.");
+    let by = told.stand_in.as_ref().unwrap();
+    assert_eq!(
+        (by.model_name.as_str(), by.from.as_str(), by.because),
+        ("Opus 4.8", "Haiku 5.5", Some(RelayCause::Flagged))
+    );
+
+    world.asks(&me, "And the lexer?").await;
+    let cli = world.cli().await;
+    cli.says("It reads bytes.").await;
+    cli.ends(None).await;
+    let chat = world.sees_the_end(&me).await;
+    assert_eq!(last(&chat).stand_in, None);
+}
+
+/// Nothing of a model the organization does not allow is shown: the question ends there, and says
+/// which model it was.
+///
+/// Reached by: `crates/engine/src/side_chat/session.rs`, `crates/engine/src/exec_loop/session_policy.rs`
+#[tokio::test]
+async fn a_model_the_organization_does_not_allow_answers_no_question() {
+    let mut world = World::at_the_gate().await;
+    let me = local();
+    world.daemon.set_active_policy(Some(OrgPolicy {
+        models_allow: vec!["haiku".to_string()],
+        ..OrgPolicy::default()
+    }));
+    world.asks(&me, "Is it safe?").await;
+    let cli = world.cli().await;
+    cli.says("Let me look.").await;
+    cli.moves_to("claude-opus-4-8").await;
+    let chat = world.sees_the_end(&me).await;
+    assert!(cli.is_closed());
+    let told = last(&chat);
+    let ExchangeState::Failed { reason, fix } = &told.state else {
+        panic!("{told:?}");
+    };
+    assert!(reason.contains("Opus 4.8"), "{reason}");
+    assert!(
+        reason.contains("not allowed by organization policy"),
+        "{reason}"
+    );
+    assert!(fix.contains("`side_chat.runner`"), "{fix}");
 }
 
 /// The box of Linux cannot let a question refresh Codex's login, so there it answers with a key.

@@ -12,9 +12,9 @@ use yunta_domain::document::{Receipt, ReceiptSession};
 use yunta_domain::id::Digest;
 use yunta_domain::launch::SessionLaunch;
 use yunta_protocol::methods::{Method, PreflightMode, RunRequest};
-use yunta_protocol::views::{NodeRouteView, SessionView};
+use yunta_protocol::views::{NodeRouteView, SessionView, VoiceMessage};
 use yunta_render::method_views::{
-    render_config_value, render_method_result, render_run_node_status,
+    render_config_value, render_method_result, render_run_node_status, render_run_voice,
 };
 use yunta_render::views::{
     render_launch_plan, render_preflight, render_receipt, render_receipt_pr_document,
@@ -280,6 +280,64 @@ fn a_run_says_who_answers_in_each_conversation_and_why() {
     ];
     assert_eq!(table(&step, "| Session "), rows, "{step}");
     assert_eq!(step.matches("GPT 6.1 Terra").count(), 1, "{step}");
+}
+
+/// What a step said reads as its conversations. A line says which model comes in and why, and
+/// another one which model is back.
+///
+/// Reached by: `crates/domain/src/relay.rs`, `crates/render/src/relay.rs`
+#[test]
+fn a_transcript_says_where_another_model_comes_in_and_where_it_leaves() {
+    let moved = json!({ "model_name": "Opus 4.8", "from": "Opus 5.6", "because": "flagged" });
+    let builder = json!({
+        "provider": "claude",
+        "cli": "claude",
+        "effort": "high",
+        "earlier_stand_ins": [&moved],
+    });
+    let sessions = [
+        session(1, "Opus 5.6", builder),
+        session(2, "GPT 6.2 Sol", json!({ "effort": "low" })),
+    ];
+    let mut seq = 0;
+    let mut said = |session: u8, text: &str, more: Value| -> VoiceMessage {
+        seq += 1;
+        let mut message = json!({
+            "run_id": "01JABCDEFGHJKMNPQRSTVWXYRN",
+            "session_id": format!("01JABCDEFGHJKMNPQRSTVWXY0{session}"),
+            "seq": seq,
+            "first_seq": seq,
+            "at": 1_786_096_800_000_i64 + seq,
+            "kind": "voice",
+            "text": text,
+        });
+        if let (Value::Object(message), Value::Object(more)) = (&mut message, more) {
+            message.extend(more);
+        }
+        serde_json::from_value(message).expect("a message")
+    };
+    let said = [
+        said(1, "I read the policy first.", json!({})),
+        said(2, "It holds.", json!({})),
+        said(1, "I changed it.", json!({ "stand_in": moved })),
+        said(1, "Both paths hold.", json!({})),
+        said(9, "Nobody says who I am.", json!({})),
+    ];
+    let page = surco_markdown::page(&render_run_voice(&said, &sessions));
+    let told = [
+        "# What the agent said",
+        "## builder · Opus 5.6 + Opus 4.8 (flagged request)",
+        "I read the policy first.",
+        "Opus 5.6 → Opus 4.8 (flagged request)",
+        "I changed it.",
+        "Opus 5.6",
+        "Both paths hold.",
+        "## builder · GPT 6.2 Sol · Low",
+        "It holds.",
+        "## session 01JABCDEFGHJKMNPQRSTVWXY09",
+        "Nobody says who I am.",
+    ];
+    assert_eq!(page, told.join("\n\n"));
 }
 
 /// Both texts of a receipt say each conversation by its two ends and why. The one a pull request
