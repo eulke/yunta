@@ -135,6 +135,7 @@ impl Driver<'_> {
         self.tell(News::RunStarted {
             screen,
             run: run.clone(),
+            warnings: Vec::new(),
         });
         run
     }
@@ -306,6 +307,26 @@ fn an_empty_message_box_turns_to_the_next_agent_and_a_written_one_stays_with_its
     next(&mut driver, 3, "review");
     assert!(driver.shows("Visit ended · draft kept"));
     assert!(!driver.shows("To review"));
+}
+
+/// A person who went elsewhere while the run started has no page of it to read, so what its start
+/// warned of is said where they are.
+#[test]
+fn a_start_warns_a_person_who_left_where_they_are() {
+    let (script, theme) = (load(), TuiTheme::plain_unicode());
+    let mut driver = on_screen(&script, &theme, WIDE, "acme/build");
+    driver.writes(TEXT);
+    driver.press(KeyCode::Enter);
+    driver.press(KeyCode::Esc);
+    let (screen, request) = driver.starting.take().expect("a start is in flight");
+    let run = driver.started(&request);
+    driver.tell(News::RunStarted {
+        screen,
+        run,
+        warnings: vec!["Codex does not list `gpt-7`.".to_owned()],
+    });
+    assert_eq!(driver.app.screen, ScreenId::Runs);
+    assert!(driver.shows("warning: Codex does not list"));
 }
 
 #[test]

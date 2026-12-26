@@ -42,14 +42,17 @@ const MIN_MESSAGE_TEXT_ROWS: usize = 2;
 
 /// The message about the run on display, each line wrapped to the width of `area`. A message
 /// longer than its share of the screen ends with a row that says how many rows it leaves out.
-fn message_rows(app: &TuiApp, area: Rect) -> (Vec<String>, Tone) {
+fn message_rows(app: &TuiApp, area: Rect, theme: &TuiTheme) -> (Vec<String>, Tone) {
     let on_display = app.run_message.as_ref().filter(|message| {
         app.active_run
             .as_ref()
             .is_some_and(|run| run.id == message.run)
     });
     let (lines, tone) = match on_display.map(|message| &message.words) {
-        Some(RunWords::Said(lines)) => (lines.clone(), Tone::Muted),
+        Some(RunWords::Said(lines)) => {
+            let lines = lines.iter().map(|line| theme.said(line));
+            (lines.collect(), Tone::Muted)
+        }
         Some(RunWords::Refused(err)) => (vec![error_line(err)], Tone::Danger),
         None => return (Vec::new(), Tone::Muted),
     };
@@ -63,7 +66,8 @@ fn message_rows(app: &TuiApp, area: Rect) -> (Vec<String>, Tone) {
         let left_out = rows.len() - shown;
         rows.truncate(shown);
         rows.push(format!(
-            "… {left_out} more rows (enlarge the terminal to read them)"
+            "{} {left_out} more rows (enlarge the terminal to read them)",
+            theme.ellipsis()
         ));
     }
     (rows, tone)
@@ -95,7 +99,7 @@ fn header_lines(app: &TuiApp, area: Rect, theme: &TuiTheme) -> Header {
     let picks_at = lines.len();
     lines.extend(goes_on_line(app, w, theme));
     lines.push(tab_line(app, theme));
-    let (words, tone) = message_rows(app, area);
+    let (words, tone) = message_rows(app, area, theme);
     let words = words.into_iter();
     lines.extend(words.map(|row| Line::from(Span::styled(row, theme.tone(tone)))));
     Header { lines, picks_at }

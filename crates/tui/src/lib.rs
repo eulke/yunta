@@ -3840,7 +3840,9 @@ nodes:
         assert_eq!(app.active_run.as_ref(), Some(&run));
         let text = paint(&mut app);
         assert!(text.contains("goes on with Haiku 9.9 · High"), "{text}");
-        assert!(text.contains(&format!("warning: {warning}")), "{text}");
+        // A terminal has no typeface for the code the backticks mark.
+        let warning = format!("warning: {}", warning.replace('`', ""));
+        assert!(text.contains(&warning), "{text}");
     }
 
     fn runner_change(runner: &str, from: Option<&str>, to: &str) -> RunnerChangeView {

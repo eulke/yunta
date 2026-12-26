@@ -3408,9 +3408,11 @@ impl TuiApp {
                     Err(err) => self.last_error = Some(err),
                 }
             }
-            News::RunStarted { screen, run } => {
-                effects.extend(self.take_started_run(&screen, &run));
-            }
+            News::RunStarted {
+                screen,
+                run,
+                warnings,
+            } => effects.extend(self.take_started_run(&screen, &run, warnings)),
             News::RunLoaded(run) => {
                 let run_id = run.id.clone();
                 if !self.upsert_run(run.clone()) {
@@ -7510,6 +7512,7 @@ mod voice_tests {
         let _ = app.apply_news(News::RunStarted {
             screen: crate::intent::NewRunId::Project(None),
             run: delayed_run.clone(),
+            warnings: Vec::new(),
         });
         assert_eq!(
             app.screen,

@@ -397,6 +397,13 @@ impl TuiTheme {
         }
     }
 
+    /// What the engine says, as a terminal shows it. The backticks mark code for a surface that has
+    /// a typeface for it.
+    #[must_use]
+    pub fn said(&self, text: &str) -> String {
+        self.words(&text.replace('`', ""))
+    }
+
     /// Selected passage bar glyph (`┃` or `#`).
     #[must_use]
     pub const fn passage_bar(&self) -> &'static str {
