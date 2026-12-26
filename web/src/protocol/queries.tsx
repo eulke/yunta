@@ -694,7 +694,12 @@ export function useRuns(
 export function useRun(runId: string, enabled = true) {
   return useQuery({
     queryKey: queryKeys.run(runId),
-    queryFn: () => yuntaClient.call("run.get", { run_id: runId }),
+    queryFn: async ({ client, queryKey }) => {
+      const run = await yuntaClient.call("run.get", { run_id: runId });
+      // The daemon may have told of a later state while this answer was on its way.
+      const held = client.getQueryData<RunView>(queryKey);
+      return held && held.revision > run.revision ? held : run;
+    },
     enabled: enabled && runId.length > 0,
     staleTime: 5_000,
     // Active counters can advance without a durable event or a new revision.
