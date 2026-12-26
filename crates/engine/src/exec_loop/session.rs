@@ -5,7 +5,7 @@
 //! the chain was refused, the visit fails with the last refusal and its failure decision asks the
 //! person.
 //!
-//! A CLI can move a session to another model by itself. When [`SessionPolicy`] turns that model
+//! A CLI can move a session to another model by itself. When `SessionPolicy` turns that model
 //! down, the session takes nothing of it and ends, and the next one of the chain goes on.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -2127,7 +2127,7 @@ impl OpenTaskSession {
     }
 }
 
-/// How a turn stopped, as the log keeps it. Absent for one whose process ended first.
+/// How a turn stopped, as the log keeps it. `stop` is `None` when the process ended first.
 fn how_it_stopped(stop: Option<&ProviderStopReason>) -> String {
     match stop {
         Some(ProviderStopReason::EndTurn) => "end_turn".to_string(),

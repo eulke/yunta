@@ -147,7 +147,7 @@ pub struct ExchangeView {
     /// `Reading the diff`, while nothing is written yet.
     pub reading: Option<String>,
     pub answer: String,
-    /// Who wrote it, as [`written_by`] says.
+    /// Who wrote it, when that is not the model that answers the chat now.
     pub by: Option<String>,
     pub cites: Vec<RunReference>,
     /// `Add to my note`, or what it does with what the box takes. Absent without a draft or a

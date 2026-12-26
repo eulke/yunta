@@ -1090,8 +1090,10 @@ fn comment_outcome(
 enum Relayed {
     /// `/yunta run` asked for a run.
     Submitted(IngestionSubmitResult),
-    /// The run took the command.
-    Ran { verb: String, applied: Applied },
+    Ran {
+        verb: String,
+        applied: Applied,
+    },
 }
 
 async fn relay_command(

@@ -239,8 +239,7 @@ pub struct RunnerVersions {
     pub fallback: BTreeMap<FallbackModel, ExactModel>,
 }
 
-/// The models of one run: what each runner's definition stood for when the run started, and what
-/// people picked instead.
+/// The models of one run: the versions it fixed for each runner, and what people picked instead.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunModels {
     /// By runner, for a session that loads what the run's do by default. One of which no list
@@ -561,7 +560,6 @@ impl FallbackModel {
 }
 
 impl RunnerConfig {
-    /// The models in its list.
     pub fn fallback_models(&self) -> impl Iterator<Item = &FallbackModel> {
         self.fallback.iter().filter_map(|each| match each {
             Fallback::Runner(_) => None,
@@ -569,7 +567,6 @@ impl RunnerConfig {
         })
     }
 
-    /// The runners in its list.
     pub fn fallback_runners(&self) -> impl Iterator<Item = &RunnerName> {
         self.fallback.iter().filter_map(|each| match each {
             Fallback::Runner(name) => Some(name),

@@ -228,7 +228,6 @@ impl<'a, S: SessionRecord> Conversation<'a, S> {
         self.rest.last().map_or(self.first, |turn| turn.session)
     }
 
-    /// Its sessions, in order.
     pub fn sessions(&self) -> impl Iterator<Item = &'a S> + '_ {
         self.turns().map(|turn| turn.session)
     }

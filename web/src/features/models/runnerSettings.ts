@@ -1028,7 +1028,6 @@ export class RunnerSettings {
     );
   }
 
-  /** The fallbacks of `entry`, the one of `name`. */
   private fallbacksOf(name: string, entry: Entry): ReadonlyArray<FallbackRow> {
     const list = this.listOf(entry);
     return list.map((next, at) => {

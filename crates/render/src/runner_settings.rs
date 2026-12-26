@@ -1194,7 +1194,6 @@ impl RunnerSettings {
             .collect()
     }
 
-    /// The fallbacks of `entry`, the one of `name`.
     fn fallbacks(&self, name: &str, entry: &Entry) -> Vec<FallbackRow> {
         let list = self.list_of(entry);
         let rows = list.iter().enumerate();
@@ -1346,7 +1345,6 @@ impl RunnerSettings {
         self.lists.offered(provider, configured)
     }
 
-    /// The rule `entry` has.
     fn rule_of(&self, entry: &Entry) -> Option<ProviderRule> {
         Some(self.rule(entry.provider.as_ref()?, entry.model.as_deref()))
     }

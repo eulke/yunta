@@ -1162,7 +1162,6 @@ fn with_execution(mut doc: Document, report: &PreflightReport, preview: bool) ->
     ))
 }
 
-/// The model a session of `runner` starts with.
 fn starts_with(runner: &ExecutionRunner) -> String {
     runs(
         runner.model.as_ref(),

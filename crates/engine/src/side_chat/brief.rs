@@ -350,7 +350,6 @@ struct Writer<'a> {
     desk: Vec<DeskFile>,
     references: References,
     took: BTreeMap<NodePath, Vec<VisitTime>>,
-    /// Who works in each session.
     workers: BTreeMap<SessionId, Worker>,
     stood_still: StoodStill,
 }

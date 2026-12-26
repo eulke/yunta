@@ -881,7 +881,7 @@ async fn a_session_says_that_its_reviewer_must_differ() {
 }
 
 /// A session says which reviewer it is as it opens, before its CLI says anything, so no screen
-/// joins it to the work of another one, or names it by its runner, until its first turn.
+/// joins it to the work of another one or names it by its runner.
 ///
 /// Reached by: `crates/engine/src/projection.rs`, `crates/domain/src/relay.rs`
 #[tokio::test]
@@ -3156,7 +3156,6 @@ async fn the_organization_judges_the_exact_version() {
 const ASTRA: &str = "gpt-6.3-astra";
 const SOL: &str = "gpt-6.2-sol";
 
-/// [`BUILD`] on `runner`.
 fn build_on(runner: &str) -> String {
     BUILD.replace("runner: builder", &format!("runner: {runner}"))
 }

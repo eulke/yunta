@@ -91,7 +91,6 @@ pub(super) struct Files {
     /// The run's own tree, while it exists.
     code: Option<PathBuf>,
     git: HermeticGit,
-    /// The one of the session that reads them.
     gate: SessionGate,
 }
 

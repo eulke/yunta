@@ -7,9 +7,8 @@
 //! a loss are counted on. A review is by every model that wrote part of it.
 //!
 //! A view names what a session ran from the session's own record, and what a step starts with
-//! from [`RunModels::candidates`](yunta_domain::model::RunModels::candidates), the reading its
-//! launch uses. Why a session handed its work over comes from the cause its loss recorded, never
-//! from the text of the CLI.
+//! from [`RunModels::start`], the reading its launch uses. Why a session handed its work over
+//! comes from the cause its loss recorded, never from the text of the CLI.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

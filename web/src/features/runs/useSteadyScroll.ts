@@ -260,7 +260,6 @@ class SteadyScroll {
   }
 }
 
-/** A steady scroll for the pane it is attached to. */
 export function useSteadyScroll(): SteadyScroll {
   const held = useRef<SteadyScroll>(null);
   held.current ??= new SteadyScroll();

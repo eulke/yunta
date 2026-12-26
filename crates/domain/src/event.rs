@@ -1130,7 +1130,7 @@ pub enum EventBody {
         runner_name: Option<crate::id::RunnerName>,
         /// The session whose work this one goes on with, without a person starting it again: the
         /// one it took over from, or the one that a question, a restart of the daemon or a failed
-        /// native resume cut. Absent for one that starts at the top of its line.
+        /// native resume cut. Absent for one that begins the work.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         goes_on_from: Option<SessionId>,
         /// How the CLI was launched: the host config in force, which a run never freezes.

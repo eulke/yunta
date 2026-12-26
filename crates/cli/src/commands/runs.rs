@@ -37,10 +37,10 @@ const FOLLOW_PUSH_RESYNC_MS: u64 = 2_000;
 /// waiting gate.
 const EXIT_WAITING_GATE: u8 = 3;
 
-/// Exit code returned when the run an attached `run`, `resume` or `status --follow` followed
-/// stopped because the engine failed to drive it: the code of any error the command meets, so a
-/// script that checks the code sees the failure. The run's view, printed as any settled run's,
-/// names the stop.
+/// Exit code returned when the run an attached `run`, `resume`, `decide` or `status --follow`
+/// followed stopped because the engine failed to drive it: the code of any error the command
+/// meets, so a script that checks the code sees the failure. The run's view, printed as any
+/// settled run's, names the stop.
 const EXIT_ENGINE_FAULT: u8 = 1;
 
 /// Exit code returned when `SIGINT` interrupts a live CLI observation.

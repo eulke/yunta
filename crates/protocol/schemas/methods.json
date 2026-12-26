@@ -19336,7 +19336,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The session whose work this one goes on with, without a person starting it again: the\none it took over from, or the one that a question, a restart of the daemon or a failed\nnative resume cut. Absent for one that starts at the top of its line."
+                    "description": "The session whose work this one goes on with, without a person starting it again: the\none it took over from, or the one that a question, a restart of the daemon or a failed\nnative resume cut. Absent for one that begins the work."
                   },
                   "kind": {
                     "const": "session_opened",
@@ -24038,7 +24038,7 @@
             "type": "string"
           },
           "RunModels": {
-            "description": "The models of one run: what each runner's definition stood for when the run started, and what\npeople picked instead.",
+            "description": "The models of one run: the versions it fixed for each runner, and what people picked instead.",
             "properties": {
               "picks": {
                 "description": "Oldest first. The last one that names a session is the one it runs with.",
@@ -56364,7 +56364,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The session whose work this one goes on with, without a person starting it again: the\none it took over from, or the one that a question, a restart of the daemon or a failed\nnative resume cut. Absent for one that starts at the top of its line."
+                    "description": "The session whose work this one goes on with, without a person starting it again: the\none it took over from, or the one that a question, a restart of the daemon or a failed\nnative resume cut. Absent for one that begins the work."
                   },
                   "kind": {
                     "const": "session_opened",
@@ -61066,7 +61066,7 @@
             "type": "string"
           },
           "RunModels": {
-            "description": "The models of one run: what each runner's definition stood for when the run started, and what\npeople picked instead.",
+            "description": "The models of one run: the versions it fixed for each runner, and what people picked instead.",
             "properties": {
               "picks": {
                 "description": "Oldest first. The last one that names a session is the one it runs with.",

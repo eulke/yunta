@@ -9,7 +9,7 @@ import { OpenRows, useRunScreen } from "./runScreen";
 
 /**
  * Where another model comes in: who stopped and who goes on, with what happened under it once a
- * person opens it. Nothing else of the window says that.
+ * person opens it.
  */
 export function ModelRelay({
   id,

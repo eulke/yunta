@@ -1080,8 +1080,10 @@ enum Relayed {
     Submitted(IngestionSubmitResult),
     /// A note goes on after its line, so nothing was added: the rest would be lost.
     NoteOfSeveralLines,
-    /// The run took the command.
-    Ran { run_id: RunId, applied: Applied },
+    Ran {
+        run_id: RunId,
+        applied: Applied,
+    },
 }
 
 async fn relay_command(

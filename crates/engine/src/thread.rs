@@ -458,7 +458,6 @@ struct FailedTry {
 struct Teller<'a> {
     from: &'a Sources<'a>,
     notes: DecisionNotes,
-    /// Who works in each session.
     workers: BTreeMap<SessionId, Worker>,
     /// `Includes the change of a run`, for one that starts from it.
     includes: Option<String>,
