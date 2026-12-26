@@ -11,6 +11,7 @@
 //! - `new_run`: the New run screens the app holds, one per daemon, workspace and project, and one per correction.
 //! - `next_model`: The model a stopped session goes on with, shared by every window that shows it.
 //! - `preview`: Deterministic offline seeded preview dataset used only with `--preview`.
+//! - `relays`: The changes of model of the runs on screen: which ones a person opened, and which ones happened while they were there.
 //! - `syntax`: Tree-sitter multi-language syntax highlighter and unified/split diff engine mapped to `surco-tokens`.
 //! - `terminal`: Embedded `cfg(unix)` worktree PTY terminal (`portable-pty` + `vt100`) and remote/Windows fallback.
 //! - `theme`: Direct `surco-tokens` to GPUI color, typography, shadow, spacing, syntax, and ANSI palette mapper.
