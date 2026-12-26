@@ -126,6 +126,55 @@ pub struct CloseHold {
     pub release: Arc<Notify>,
 }
 
+/// Two signals around the opening of each session of the providers [`OpenHold::factory`] makes:
+/// they raise `opening` once a drive opens a session, and open it only after the test raises
+/// `release`, so a test holds a step without a clock. Each signal keeps its permit, so neither
+/// side must be waiting first.
+#[derive(Debug, Clone, Default)]
+pub struct OpenHold {
+    pub opening: Arc<Notify>,
+    pub release: Arc<Notify>,
+}
+
+impl OpenHold {
+    /// A factory for `Engine::set_provider_factory` whose providers fulfill every node like
+    /// [`ProtocolTestMode::AutoFulfill`], each session once `release` lets it open.
+    #[must_use]
+    pub fn factory(&self) -> Arc<dyn Fn(ProviderKind) -> Box<dyn ProviderRuntime> + Send + Sync> {
+        let hold = self.clone();
+        let trace = TestProviderTrace::new();
+        Arc::new(move |kind| {
+            Box::new(HeldProvider {
+                hold: hold.clone(),
+                inner: ProtocolTestProvider::new(
+                    kind,
+                    ProtocolTestMode::AutoFulfill,
+                    Arc::clone(&trace),
+                ),
+            })
+        })
+    }
+}
+
+struct HeldProvider {
+    hold: OpenHold,
+    inner: ProtocolTestProvider,
+}
+
+impl ProviderRuntime for HeldProvider {
+    fn kind(&self) -> ProviderKind {
+        self.inner.kind()
+    }
+
+    fn open<'a>(&'a self, spec: SessionSpec) -> BoxFuture<'a, Result<Session, ProviderError>> {
+        Box::pin(async move {
+            self.hold.opening.notify_one();
+            self.hold.release.notified().await;
+            self.inner.open(spec).await
+        })
+    }
+}
+
 /// Protocol-speaking test double implementing [`ProviderRuntime`] over the real `RunToolServer` socket.
 pub struct ProtocolTestProvider {
     kind: ProviderKind,

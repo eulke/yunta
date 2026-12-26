@@ -21,7 +21,7 @@ const GRID: (u16, u16) = (120, 40);
 
 /// How long the daemon has to do what a person waits to read, in seconds. A step runs a real
 /// command and a real commit, on a machine that runs other tests at the same time.
-const DAEMON_SECS: u64 = 20;
+pub const DAEMON_SECS: u64 = 20;
 
 /// The most times Tab is pressed on the way to something.
 const MOST_TABS: usize = 60;

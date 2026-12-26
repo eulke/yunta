@@ -1292,43 +1292,15 @@ async fn enterprise_workspace_journey_from_team_grants_through_operation_initiat
 /// Reached by: `crates/server/src/dispatch.rs`, `crates/server/src/dispatch/work.rs`, `crates/server/src/dispatch/initiative_ops.rs`, `crates/engine/src/engine.rs`.
 #[tokio::test]
 async fn workspace_detached_start_preserves_target_idempotency_and_launch_refusals() {
-    use futures_util::future::BoxFuture;
     use std::time::Duration;
-    use tokio::sync::{broadcast, Notify};
+    use tokio::sync::broadcast;
     use yunta_domain::event::RunStatus;
     use yunta_domain::id::RunId;
     use yunta_protocol::views::{PreflightIssueKind, PreflightReport, SubscriptionEvent};
-    use yunta_providers::declaration::ProviderKind;
-    use yunta_providers::port::{ProviderError, ProviderRuntime, Session, SessionSpec};
-    use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
+    use yunta_testkit::agent_double::OpenHold;
 
     /// Upper bound on waiting for a held provider session or detached run settlement.
     const WAIT_BOUND: Duration = Duration::from_secs(30);
-
-    #[derive(Clone, Default)]
-    struct Hold {
-        opening: Arc<Notify>,
-        release: Arc<Notify>,
-    }
-
-    struct HeldProvider {
-        hold: Hold,
-        inner: ProtocolTestProvider,
-    }
-
-    impl ProviderRuntime for HeldProvider {
-        fn kind(&self) -> ProviderKind {
-            self.inner.kind()
-        }
-
-        fn open<'a>(&'a self, spec: SessionSpec) -> BoxFuture<'a, Result<Session, ProviderError>> {
-            Box::pin(async move {
-                self.hold.opening.notify_one();
-                self.hold.release.notified().await;
-                self.inner.open(spec).await
-            })
-        }
-    }
 
     let (tmp, d, _) = fixture().await;
     let shop_root = tmp.path().join("shop");
@@ -1355,19 +1327,8 @@ nodes:
     )
     .unwrap();
 
-    let hold = Hold::default();
-    let trace = TestProviderTrace::new();
-    let provider_hold = hold.clone();
-    d.engine().set_provider_factory(Arc::new(move |kind| {
-        Box::new(HeldProvider {
-            hold: provider_hold.clone(),
-            inner: ProtocolTestProvider::new(
-                kind,
-                ProtocolTestMode::AutoFulfill,
-                Arc::clone(&trace),
-            ),
-        })
-    }));
+    let hold = OpenHold::default();
+    d.engine().set_provider_factory(hold.factory());
     let d = Arc::new(d);
     d.attach_self(&d);
 

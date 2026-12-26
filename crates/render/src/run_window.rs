@@ -236,8 +236,8 @@ pub enum Call {
     Start(Box<RunStartParams>),
     /// `run.sync`, answered by [`RunWindow::run_read`].
     Sync(RunIdParams),
-    /// `side_chat.get`, on a connection of its own when it waits. Answered by
-    /// [`RunWindow::chat_read`].
+    /// `side_chat.get`, answered by [`RunWindow::chat_read`]: with an `after`, once the chat says
+    /// more.
     ReadChat(SideChatGetParams),
     /// `side_chat.ask`, answered by [`RunWindow::question_taken`].
     Ask(SideChatAskParams),

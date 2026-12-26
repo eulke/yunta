@@ -22,12 +22,11 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::broadcast;
 use yunta_domain::event::{RunStatus, StopReason, Surface};
 use yunta_domain::id::{RunId, Timestamp};
 use yunta_engine::engine::{Clock, Engine};
@@ -36,12 +35,10 @@ use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{PreflightMode, RunPreflightParams, RunRequest};
 use yunta_protocol::rpc::{RpcId, RpcNotification, RpcRequest};
 use yunta_protocol::views::{PreflightIssueKind, PreflightReport, RunView, SubscriptionEvent};
-use yunta_providers::declaration::ProviderKind;
-use yunta_providers::port::{ProviderError, ProviderRuntime, Session, SessionSpec};
 use yunta_server::auth::{AuthContext, WEB_SESSION_COOKIE_NAME};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
-use yunta_testkit::agent_double::{ProtocolTestMode, ProtocolTestProvider, TestProviderTrace};
+use yunta_testkit::agent_double::OpenHold;
 
 /// How long a test waits for a call to answer, a session to open or a run to settle before it
 /// fails: a drive of these workflows takes well under a second, so only a wait that would never
@@ -95,42 +92,13 @@ nodes:
     script: "true"
 "#;
 
-/// Two signals around the opening of each agent session: the provider raises `opening` once a
-/// drive opens a session, and opens it only after the test raises `release`. Each signal keeps
-/// its permit, so neither side must be waiting first.
-#[derive(Clone, Default)]
-struct Hold {
-    opening: Arc<Notify>,
-    release: Arc<Notify>,
-}
-
-/// A provider that fulfills every node, each session once [`Hold::release`] lets it open.
-struct HeldProvider {
-    hold: Hold,
-    inner: ProtocolTestProvider,
-}
-
-impl ProviderRuntime for HeldProvider {
-    fn kind(&self) -> ProviderKind {
-        self.inner.kind()
-    }
-
-    fn open<'a>(&'a self, spec: SessionSpec) -> BoxFuture<'a, Result<Session, ProviderError>> {
-        Box::pin(async move {
-            self.hold.opening.notify_one();
-            self.hold.release.notified().await;
-            self.inner.open(spec).await
-        })
-    }
-}
-
 /// A repository with the workflows `held`, `calls` and `leaf`, served by a dispatcher that owns
 /// itself as a daemon's does, and whose agent sessions open as [`Fixture::hold`] lets them.
 struct Fixture {
     tmp: TempDir,
     engine: Arc<Engine>,
     disp: Arc<Dispatcher>,
-    hold: Hold,
+    hold: OpenHold,
 }
 
 fn fixture() -> Fixture {
@@ -171,19 +139,8 @@ fn fixture() -> Fixture {
         )
         .unwrap(),
     );
-    let hold = Hold::default();
-    let trace = TestProviderTrace::new();
-    let provider_hold = hold.clone();
-    engine.set_provider_factory(Arc::new(move |kind| {
-        Box::new(HeldProvider {
-            hold: provider_hold.clone(),
-            inner: ProtocolTestProvider::new(
-                kind,
-                ProtocolTestMode::AutoFulfill,
-                Arc::clone(&trace),
-            ),
-        })
-    }));
+    let hold = OpenHold::default();
+    engine.set_provider_factory(hold.factory());
     let disp = Arc::new(
         Dispatcher::new(
             Arc::clone(&engine),
@@ -251,7 +208,7 @@ async fn settled(told: &mut broadcast::Receiver<RpcNotification>, run: &RunId) -
 }
 
 /// The run's first node opening its session, which the test then holds until it releases it.
-async fn opened(hold: &Hold) {
+async fn opened(hold: &OpenHold) {
     within(
         "the run's first node opening its session",
         hold.opening.notified(),

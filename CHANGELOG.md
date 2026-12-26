@@ -11,6 +11,7 @@ All notable product releases of Yunta are documented here.
 - `run.thread` returns the thread in the words every screen shows, `run.plan` the plan with what is known of each proof, and `run.changes` the files and their lines. `yunta read <run-id>` prints the thread, a step with `--step <node>` and the plan with `--plan`. `yunta changes <run-id> [path]` prints the files, or the lines of one. MCP has `run_thread`, `run_plan` and `run_changes`.
 - `session.steer` takes an `idempotency_key`, as `run.start` does. A message sent again under its key is recorded once.
 - The daemon carries out each request it receives, even when whoever sent it goes away. Before, reloading the page that resumed a run left that run with nobody driving it.
+- The daemon works on everything a client asks at the same time. Before, the terminal UI and the desktop app stood still behind the slowest answer, such as a CLI that lists its models or a run that went on after **Refresh pull request**.
 - `run.resume` takes `return_after_commit`, as `run.start` does. The screens use it, so a run that goes on shows at once. `yunta resume` waits for the run to finish, stop or need a decision.
 - The steps New run shows stay under the run's title and say how far it is: which one works, which one waits for you, which one failed, and where a stopped run was.
 - A finding opens with what its reviewer wrote about it. The screens showed its title alone.
@@ -69,7 +70,7 @@ All notable product releases of Yunta are documented here.
 - **Notes of a task:** a task in a run's view no longer has `carried_notes`. `run.thread` returns the notes of each answer in its decision.
 - **Reading outside your home:** with `permissions.read.mode: allowlist`, a session reads no directory at the top of the file system but the ones the operating system runs from. Mounted disks and directories of your own, such as `/Volumes` or `/data`, were readable. Name one in `permissions.read.allow` of a trusted layer if a session needs it.
 - **Stored state:** a store gains the tables that hold what agents say and each person's side chat, its projections carry version 3 and are rebuilt, and an earlier release does not open it after that. Back it up before you upgrade.
-- **Protocol version:** `protocol_version` is `5`. Update the daemon and its clients together, because a client that sends an earlier one is refused at `initialize` with `incompatible`. Build a client of your own again from the published schemas or SDK.
+- **Protocol version:** `protocol_version` is `5`. Update the daemon and its clients together, because a client that sends an earlier one is refused at `initialize` with `incompatible`. Build a client of your own again from the published schemas or SDK. On a Unix socket or a WebSocket, answers can come in another order than their requests, so match each one by its `id`.
 
 ## 0.2.0
 

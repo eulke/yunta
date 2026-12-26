@@ -248,17 +248,6 @@ pub trait DesktopTransport: Send + Sync {
         })
     }
 
-    /// Invokes a read that is answered once something happens, on a connection of its own: on the
-    /// shared one, every other call would wait behind it. Whoever drops it hangs up.
-    fn invoke_waiting<'a>(
-        &'a self,
-        expected_gen: u64,
-        method: Method,
-        params: Value,
-    ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
-        self.invoke_for_generation(expected_gen, method, params)
-    }
-
     /// Updates the preferred local `project_root` advertised during Unix daemon handshakes.
     fn set_project_root(&self, _root: Option<PathBuf>) {}
 
@@ -1040,42 +1029,6 @@ impl DesktopTransport for TargetDesktopTransport {
 
     fn current_generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
-    }
-
-    fn invoke_waiting<'a>(
-        &'a self,
-        expected_gen: u64,
-        method: Method,
-        params: Value,
-    ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
-        Box::pin(async move {
-            let (cur_gen, target) = self.active_snapshot();
-            if cur_gen != expected_gen {
-                return Err(daemon_switched_err("before target dispatch"));
-            }
-            match target {
-                #[cfg(unix)]
-                DaemonTarget::LocalSocket { path, .. } => {
-                    let client = yunta_client::socket::UnixSocketClient::connect(
-                        &path,
-                        "yunta-desktop",
-                        env!("CARGO_PKG_VERSION"),
-                        Surface::Desktop,
-                    )
-                    .await?;
-                    client.call_raw(method.name(), params).await
-                }
-                DaemonTarget::RemoteHttp {
-                    endpoint, token, ..
-                } => {
-                    // Every HTTP call is a request of its own, apart from the shared WebSocket.
-                    let http = (self.http_connection(expected_gen, &endpoint, &token).await)
-                        .map_err(|error| *error)?;
-                    http.call_raw(method.name(), params).await
-                }
-                target => (self.invoke_with_snapshot(expected_gen, target, method, params)).await,
-            }
-        })
     }
 
     fn connected_role(&self) -> Option<Role> {

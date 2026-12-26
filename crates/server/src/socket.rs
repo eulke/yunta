@@ -18,6 +18,8 @@ use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcId, RpcResponse, MAX_RPC_FRA
 
 use crate::dispatch::{Dispatcher, LocalProjectContext};
 use crate::maintenance::DaemonService;
+#[cfg(unix)]
+use crate::requests::{changes_its_connection, Requests};
 
 /// Default interval between socket-inode liveness checks (5 seconds detects deleted temp dirs promptly without overhead).
 pub const DEFAULT_WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -438,15 +440,21 @@ impl LocalDaemon {
                             let mut subscribed: HashSet<String> = HashSet::new();
                             let mut surface = Surface::Cli;
                             let mut local_project_ctx: Option<LocalProjectContext> = None;
+                            let mut requests = Requests::default();
 
-                            loop {
+                            'connected: loop {
                                 if svc_conn.is_shutting_down() {
                                     break;
                                 }
                                 tokio::select! {
                                     biased;
                                     _ = conn_shutdown.recv() => break,
-                                    maybe_line = lines.next() => {
+                                    Some(answer) = requests.next_answer() => {
+                                        if write_json_line(&mut write_half, &answer).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    maybe_line = lines.next(), if requests.has_room() => {
                                         let line = match maybe_line {
                                             Some(Ok(line)) => line,
                                             Some(Err(LinesCodecError::MaxLineLengthExceeded)) => {
@@ -469,6 +477,22 @@ impl LocalDaemon {
                                         }
                                         let mut post_subscribe: Option<SubscribeParams> = None;
                                         let resp = match parse_frame(trimmed.as_bytes()) {
+                                            Ok(RpcFrame::Request(req))
+                                                if !changes_its_connection(&req.method) =>
+                                            {
+                                                let service = Arc::clone(&svc_conn);
+                                                let project = local_project_ctx.clone();
+                                                requests.start(req.id.clone(), async move {
+                                                    service
+                                                        .handle_local_with_project_root(
+                                                            req,
+                                                            surface,
+                                                            project.as_ref(),
+                                                        )
+                                                        .await
+                                                });
+                                                continue;
+                                            }
                                             Ok(RpcFrame::Request(req)) => {
                                                 let pending_init = (req.method == "initialize")
                                                     .then(|| {
@@ -556,7 +580,7 @@ impl LocalDaemon {
                                                 .build_initial_subscription_frames(&local_auth, &sub);
                                             for notif in initial_frames {
                                                 if write_json_line(&mut write_half, &notif).await.is_err() {
-                                                    return;
+                                                    break 'connected;
                                                 }
                                             }
                                         }
@@ -624,6 +648,13 @@ impl LocalDaemon {
                                         }
                                     }
                                 }
+                            }
+                            // Nothing more is read or told. What was asked is still answered, to a
+                            // client that stopped writing or before a daemon that stops is gone,
+                            // and until then this client counts as connected.
+                            while let Some(answer) = requests.next_answer().await {
+                                // best-effort: whoever hung up hears no answer.
+                                let _ = write_json_line(&mut write_half, &answer).await;
                             }
                         });
                     }

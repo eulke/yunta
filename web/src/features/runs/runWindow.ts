@@ -309,7 +309,7 @@ export type Call =
   | { readonly kind: "start"; readonly params: RunStartParams }
   /** `run.sync`, answered by `runRead`. */
   | { readonly kind: "sync"; readonly params: RunIdParams }
-  /** `side_chat.get`, on a connection of its own when it waits. Answered by `chatRead`. */
+  /** `side_chat.get`, answered by `chatRead`: with an `after`, once the chat says more. */
   | { readonly kind: "read_chat"; readonly params: SideChatGetParams }
   /** `side_chat.ask`, answered by `questionTaken`. */
   | { readonly kind: "ask"; readonly params: SideChatAskParams }
