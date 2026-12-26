@@ -195,10 +195,9 @@ impl<'a> Screen<'a> {
     }
 
     fn decision(&mut self, ticket: Ticket, asked: &DecisionGetParams) -> Result<Reaction, String> {
-        let mut held = self.at.decisions.iter();
-        Ok(match held.find(|view| view.id == asked.decision_id) {
-            Some(view) => self.model.decision_read(ticket, view.clone(), self.now),
-            None => self
+        Ok(match self.at.decision(&asked.decision_id) {
+            Ok(view) => self.model.decision_read(ticket, view.clone(), self.now),
+            Err(_) => self
                 .model
                 .decision_unread(ticket, refusal("not_found", "It is closed.")),
         })
@@ -365,10 +364,15 @@ impl<'a> Screen<'a> {
                 self.holds = true;
                 return Ok(());
             }
-            Step::AnswerReads {} => {
+            Step::AnswerReads { as_at } => {
+                let now = self.at.clone();
+                if let Some(then) = as_at {
+                    self.at = self.script.moment(then)?;
+                }
                 for read in std::mem::take(&mut self.waiting) {
                     self.answer(read)?;
                 }
+                self.at = now;
                 return Ok(());
             }
             Step::FailReads { fix } => {
@@ -418,14 +422,15 @@ impl<'a> Screen<'a> {
                 Call::Steer(ticket, _) => self.model.message_accepted(ticket),
                 other => return Err(format!("{other:?}")),
             },
-            Step::NoteKept { decision } => {
-                match self.next(|call| matches!(call, Call::KeepNote(..)))? {
-                    Call::KeepNote(ticket, _) => {
-                        let view = self.script.decision(decision)?;
-                        self.model.note_kept(ticket, view)
-                    }
-                    other => return Err(format!("{other:?}")),
-                }
+            Step::NoteKept { to } => {
+                let Call::KeepNote(ticket, params) =
+                    self.next(|call| matches!(call, Call::KeepNote(..)))?
+                else {
+                    return Err("no note waits".to_string());
+                };
+                self.at = self.script.moment(to)?;
+                let view = self.at.decision(&params.decision_id)?.clone();
+                self.model.note_kept(ticket, view)
             }
             Step::Refuse { code, fix } => {
                 let error = ProtocolError::new(*code, None, fix.clone());

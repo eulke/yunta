@@ -96,6 +96,7 @@ pub(crate) fn question() -> DecisionView {
     DecisionView {
         id: question_id(),
         run: run_id(ASKS),
+        revision: 1,
         kind: DecisionKind::Failure,
         node: SORT.node(),
         open: true,

@@ -255,8 +255,12 @@ export class RunDaemon {
     return named(SCRIPT.voices, before ?? this.voices.get(session_id) ?? "nothing");
   }
 
-  answerReads(): void {
+  /** Answers what it kept, with the run as it was at `asAt` when that is given. */
+  answerReads(asAt?: string): void {
+    const now = this.at;
+    if (asAt) this.at = momentCalled(asAt);
     for (const asked of this.held.splice(0)) this.answerRead(asked);
+    this.at = now;
   }
 
   failReads(fix: string): void {

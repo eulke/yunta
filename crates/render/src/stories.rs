@@ -176,6 +176,7 @@ fn verifies_total() {
     DecisionView {
         id: DecisionId::parse("D-001").unwrap_or_else(|_| DecisionId::example()),
         run: RunId::parse("R-001").unwrap_or_else(|_| RunId::example()),
+        revision: 1,
         kind: DecisionKind::Gate,
         node: NodePath::parse("approve-plan").unwrap_or_else(|_| NodePath::example()),
         open: true,

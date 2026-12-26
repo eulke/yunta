@@ -60,7 +60,8 @@ pub struct RunWindowScript {
     /// The entries of the thread and the addressees, by the names a moment lists them with.
     entries: BTreeMap<String, ThreadEntry>,
     addressees: BTreeMap<String, Addressee>,
-    decisions: BTreeMap<String, DecisionView>,
+    /// What `decision.get` answers, but for the revision it is read at, which a moment says.
+    decisions: BTreeMap<String, Map<String, Value>>,
     moments: BTreeMap<String, ScriptMoment>,
     /// What `run.voice` answers. A page is read further back at the page its cursor names.
     voices: BTreeMap<String, Page<VoiceMessage>>,
@@ -243,7 +244,11 @@ pub enum Step {
     /// moment on.
     HoldReads {},
     /// Every read that waits is answered. Those the answers cause wait again.
-    AnswerReads {},
+    AnswerReads {
+        /// The moment the daemon did them at, for answers the run went past on their way.
+        #[serde(default)]
+        as_at: Option<String>,
+    },
     FailReads {
         fix: String,
     },
@@ -255,9 +260,10 @@ pub enum Step {
     /// Answers the `decision.get` that carries words with [`Moment::read_with_words`].
     WordsWouldGo(WordsGo),
     AcceptMessage {},
-    /// `decision.note` is kept: the decision is `decision`.
+    /// `decision.note` is recorded and leaves the run at `to`. The screen learns that the run
+    /// moved from [`Step::RunMoves`], or from what it reads.
     NoteKept {
-        decision: String,
+        to: String,
     },
     /// Refuses the oldest request that waits, whatever its method.
     Refuse {
@@ -493,6 +499,15 @@ pub struct WordsGo {
 }
 
 impl Moment {
+    /// # Errors
+    ///
+    /// Returns that the run has no such decision open.
+    pub fn decision(&self, decision: &DecisionId) -> Result<&DecisionView, String> {
+        let mut held = self.decisions.iter();
+        held.find(|view| view.id == *decision)
+            .ok_or_else(|| format!("`{decision}` is not open"))
+    }
+
     /// What the daemon answers when it is asked about `decision` with words that would do `words`.
     ///
     /// # Errors
@@ -503,9 +518,7 @@ impl Moment {
         decision: &DecisionId,
         words: &WordsGo,
     ) -> Result<DecisionView, String> {
-        let mut held = self.decisions.iter();
-        let view = held.find(|view| view.id == *decision);
-        let mut view = view.ok_or("the decision is not open")?.clone();
+        let mut view = self.decision(decision)?.clone();
         for (option, routes) in &words.by_option {
             let mut menu = view.menu.iter_mut();
             let entry = menu.find(|entry| entry.option.as_str() == option);
@@ -875,18 +888,18 @@ impl RunWindowScript {
                     .collect::<Result<_, _>>()?,
             },
             decisions: decisions
-                .map(|decision| self.decision(decision))
+                .map(|decision| self.decision(decision, run.revision))
                 .collect::<Result<_, _>>()?,
             models,
             run,
         })
     }
 
-    /// # Errors
-    ///
-    /// Returns that the script has no decision of this name.
-    pub fn decision(&self, name: &str) -> Result<DecisionView, String> {
-        named(&self.decisions, name).cloned()
+    fn decision(&self, name: &str, revision: u64) -> Result<DecisionView, String> {
+        let mut decision = named(&self.decisions, name)?.clone();
+        decision.insert("revision".to_string(), revision.into());
+        serde_json::from_value(Value::Object(decision))
+            .map_err(|error| format!("the decision `{name}`: {error}"))
     }
 
     /// # Errors
@@ -942,8 +955,9 @@ mod tests {
                     | Step::Answered { to, .. }
                     | Step::Acted { to }
                     | Step::Granted { to, .. }
+                    | Step::NoteKept { to }
+                    | Step::AnswerReads { as_at: Some(to) }
                     | Step::LateAnswer { of: to } => script.moment(to).map(drop),
-                    Step::NoteKept { decision } => script.decision(decision).map(drop),
                     Step::Keeps { voice, .. } => script.voice(voice).map(drop),
                     Step::ChatIs { chat } => script.chat(chat).map(drop),
                     _ => Ok(()),

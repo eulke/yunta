@@ -263,6 +263,9 @@ pub struct DecisionSummaryView {
 pub struct DecisionView {
     pub id: DecisionId,
     pub run: RunId,
+    /// The revision of the run this was read at. An answer that carries it as `expected_revision`
+    /// is recorded only while the run still stands there.
+    pub revision: u64,
     pub kind: DecisionKind,
     pub node: NodePath,
     pub open: bool,

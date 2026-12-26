@@ -1165,6 +1165,42 @@ async fn the_text_of_an_answer_that_sends_work_back_reaches_the_agent_that_does_
     );
 }
 
+/// A decision says the revision it was read at, and an answer signed for it counts only while the
+/// run still stands there: a note anybody leaves in between has to be read first.
+///
+/// Reached by: `crates/engine/src/projection.rs`
+#[tokio::test]
+async fn an_answer_counts_while_the_run_stands_where_its_decision_was_read() {
+    let at = PlanAtItsGate::open().await;
+    let gate = open_decision(&at.run);
+    let read = at.engine.get_decision(&at.run.id, &gate).unwrap();
+    assert_eq!(read.revision, at.run.revision);
+    let noted = at
+        .engine
+        .note_decision(
+            &DecisionNoteParams {
+                run_id: at.run.id.clone(),
+                decision_id: gate,
+                part: Part::Plan,
+                passage: None,
+                text: "Say it in the summary too.".into(),
+                delegated_actor: None,
+            },
+            alice(),
+        )
+        .unwrap();
+
+    let mut answer = PlanAtItsGate::answer(&at.run, "adjust", "Start from the tests.");
+    answer.expected_revision = Some(read.revision);
+    let refused = at.engine.resolve_decision(&answer, alice()).await;
+    assert_eq!(
+        refused.unwrap_err().rule.as_deref(),
+        Some("stale_review_revision")
+    );
+    answer.expected_revision = Some(noted.revision);
+    at.engine.resolve_decision(&answer, alice()).await.unwrap();
+}
+
 /// The agent reads the notes after the words on the whole decision.
 #[tokio::test]
 async fn notes_sent_with_an_answer_are_recorded_with_it_or_not_at_all() {

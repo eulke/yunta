@@ -241,12 +241,12 @@ export type Step =
   | { step: "run_moves"; to: string }
   | { step: "late_answer"; of: string }
   | { step: "hold_reads" }
-  | { step: "answer_reads" }
+  | { step: "answer_reads"; as_at?: string }
   | { step: "fail_reads"; fix: string }
   | { step: "link"; state: Link["kind"]; reason?: string }
   | ({ step: "words_would_go" } & WordsGo)
   | { step: "accept_message" }
-  | { step: "note_kept"; decision: string }
+  | { step: "note_kept"; to: string }
   | { step: "refuse"; code: ErrorCode; fix: string }
   | { step: "answered"; to: string; granted?: string; picked?: ExactModel }
   | { step: "acted"; to: string }
@@ -317,8 +317,8 @@ interface Script {
   models: ProviderModelsView[];
   entries: Record<string, ThreadEntry>;
   addressees: Record<string, Addressee>;
-  /** What `decision.get` answers. */
-  decisions: Record<string, DecisionView>;
+  /** What `decision.get` answers, but for the revision it is read at, which a moment says. */
+  decisions: Record<string, Omit<DecisionView, "revision">>;
   moments: Record<
     string,
     {
@@ -385,6 +385,12 @@ export class SentWords {
   }
 }
 
+export function decisionAt({ decisions }: Pick<Moment, "decisions">, decision: string) {
+  const held = decisions.find(({ id }) => id === decision);
+  if (!held) throw new Error(`\`${decision}\` is not open`);
+  return structuredClone(held);
+}
+
 /**
  * What the daemon answers when it is asked about `decision` with words that would do `words`.
  */
@@ -393,9 +399,7 @@ export function readWithWords(
   decision: string,
   { by_option = {}, amount }: WordsGo,
 ): DecisionView {
-  const held = decisions.find(({ id }) => id === decision);
-  if (!held) throw new Error(`\`${decision}\` is not open`);
-  const view = structuredClone(held);
+  const view = decisionAt({ decisions }, decision);
   for (const [option, routes] of Object.entries(by_option)) {
     const entry = view.menu.find((offered) => offered.option === option);
     if (!entry) throw new Error(`the menu has no \`${option}\``);
@@ -431,7 +435,10 @@ export function momentCalled(name: string): Moment {
       entries: moment.entries.map((entry) => named(SCRIPT.entries, entry)),
       addressees: moment.addressees.map((to) => named(SCRIPT.addressees, to)),
     },
-    decisions: (moment.decisions ?? []).map((decision) => named(SCRIPT.decisions, decision)),
+    decisions: (moment.decisions ?? []).map((decision) => ({
+      ...named(SCRIPT.decisions, decision),
+      revision: run.revision,
+    })),
     models: structuredClone(SCRIPT.models).map((list) =>
       list.provider === moment.out_of_quota ? { ...list, out_of_quota_at: SCRIPT.now } : list,
     ),

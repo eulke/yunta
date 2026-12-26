@@ -500,6 +500,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
     let decision_view = DecisionView {
         id: dec_plan.clone(),
         run: run_pay.clone(),
+        revision: 4,
         kind: DecisionKind::Gate,
         node: node_gate,
         open: true,

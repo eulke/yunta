@@ -2046,6 +2046,7 @@ mod tests {
         DecisionView {
             id: DecisionId::from_parts(100, 1),
             run: RunId::from_parts(100, 2),
+            revision: 1,
             kind: DecisionKind::Gate,
             node: NodePath::parse("review").unwrap(),
             open: true,

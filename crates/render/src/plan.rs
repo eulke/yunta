@@ -1247,6 +1247,7 @@ mod tests {
         let view = DecisionView {
             id: DecisionId::example(),
             run: RunId::example(),
+            revision: 1,
             kind: DecisionKind::Gate,
             node: NodePath::parse("untrusted-entry").unwrap(),
             open: true,

@@ -29713,6 +29713,12 @@
               "null"
             ]
           },
+          "revision": {
+            "description": "The revision of the run this was read at. An answer that carries it as `expected_revision`\nis recorded only while the run still stands there.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "run": {
             "$ref": "#/$defs/RunId"
           },
@@ -29731,6 +29737,7 @@
         "required": [
           "id",
           "run",
+          "revision",
           "kind",
           "node",
           "open",
@@ -31834,6 +31841,12 @@
               "null"
             ]
           },
+          "revision": {
+            "description": "The revision of the run this was read at. An answer that carries it as `expected_revision`\nis recorded only while the run still stands there.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "run": {
             "$ref": "#/$defs/RunId"
           },
@@ -31852,6 +31865,7 @@
         "required": [
           "id",
           "run",
+          "revision",
           "kind",
           "node",
           "open",

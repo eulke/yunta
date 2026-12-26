@@ -1460,7 +1460,7 @@ mod tests {
     fn review_distinguishes_unmet_checks_and_new_heads() {
         let mut run = make_github_run_view(&RunId::example(), RunStatus::Waiting, 42);
         let decision: yunta_protocol::views::DecisionView = serde_json::from_value(json!({
-            "id": yunta_domain::id::DecisionId::example(), "run": run.id,
+            "id": yunta_domain::id::DecisionId::example(), "run": run.id, "revision": run.revision,
             "node": "check", "kind":"failure", "open":true,
             "question":"private command output", "menu":[]
         }))

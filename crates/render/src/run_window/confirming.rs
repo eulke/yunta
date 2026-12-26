@@ -2,10 +2,11 @@
 //!
 //! An answer stands for one revision of the run. It is read with `decision.get` and the very words
 //! that would go with it, and is signed against the revision that read stood on, so nobody signs a
-//! destination they did not see. Whatever changes under it makes it unsignable: a run that moved
-//! asks to be read again, and an offer that changed (the option's consequences, or the
-//! configuration `rebind` applies) closes it, since the person chose something that is no longer
-//! there. An act on a run that stands still is signed the same way.
+//! destination they did not see. The run says part of it too, so a window whose run is older waits
+//! for that one. Whatever changes under it makes it unsignable: a run that went past it asks to be
+//! read again, and an offer that changed (the option's consequences, or the configuration `rebind`
+//! applies) closes it, since the person chose something that is no longer there. An act on a run
+//! that stands still is signed the same way, for the revision it was opened on.
 //!
 //! What a person does to a run while it works stands for none. To stop it means the same whatever
 //! it did since, and a run that moves several times a second would never let itself be stopped.
@@ -38,6 +39,9 @@ pub const ARMED_AFTER_MS: i64 = 400;
 
 pub(super) const RETRY_WAITS: &str = "Retry recorded. No new attempt starts until you resume.";
 const ALREADY_ANSWERED: &str = "What you were about to sign is already answered.";
+const MOVED: &str = "The run moved while this was open. Read it again before you sign.";
+const NOBODY_KNOWS: &str = "Nobody knows whether it counted. Read it again before you sign.";
+const DROPPED: &str = "The connection dropped before Yunta answered.";
 
 /// How many characters of a checkpoint tell it from another on a line.
 const SHORT_DIGEST_CHARS: usize = 12;
@@ -148,15 +152,17 @@ pub(super) struct Confirming {
     asks: Asking,
     /// When the last thing it says appeared.
     since: Timestamp,
-    /// The revision of the run it stands for. `None` for an act that stands for none.
+    /// The revision of the run it stands for: the one an answer was read at, and the one an act was
+    /// opened on. `None` for an act that stands for none.
     revision: Option<u64>,
-    /// The read of the decision with the words that go, while it is on its way.
+    /// The read of the decision with the words that go, while it is on its way. Until it arrives
+    /// nobody knows which revision the answer stands for.
     waits_for: Option<Ticket>,
     /// Its answer.
     shown: Option<DecisionView>,
     chose: Option<Offer>,
-    unread: Option<ProtocolError>,
-    moved: bool,
+    /// Why it has to be read again, whatever revision the run held here is at.
+    outdated: Option<String>,
     pub(super) accepted: bool,
     signed: Option<Signed>,
     refused: Option<ProtocolError>,
@@ -178,8 +184,7 @@ impl Confirming {
             waits_for: None,
             shown: None,
             chose: None,
-            unread: None,
-            moved: false,
+            outdated: None,
             accepted: false,
             signed: None,
             refused: None,
@@ -197,6 +202,16 @@ impl Confirming {
             Asking::Act(act) => Some(act),
             Asking::Answer { .. } => None,
         }
+    }
+
+    /// It was read at a later revision than the run held here, which is at `held`.
+    fn waits_for_its_run(&self, held: Option<u64>) -> bool {
+        self.revision > held
+    }
+
+    /// The run held here, at `held`, went past the revision it stands for.
+    fn is_outrun(&self, held: Option<u64>) -> bool {
+        self.revision.is_some() && self.revision < held && self.waits_for.is_none()
     }
 
     /// The daemon has not answered to what was signed.
@@ -457,28 +472,43 @@ impl RunWindow {
         confirming.is_some_and(|confirming| confirming.waits_for == Some(ticket))
     }
 
-    pub(super) fn confirmation_read(&mut self, view: DecisionView, now: Timestamp) {
+    pub(super) fn confirmation_read(&mut self, view: DecisionView, now: Timestamp) -> Reaction {
         let Some(confirming) = &mut self.confirming else {
-            return;
+            return Reaction::default();
         };
         let Asking::Answer { option, .. } = &confirming.asks else {
-            return;
+            return Reaction::default();
         };
         let offer = Offer::of(&view, option);
         confirming.waits_for = None;
-        confirming.unread = None;
         confirming.since = now;
+        confirming.revision = Some(view.revision);
         confirming.shown = Some(view);
         // `Read again` forgets what was chosen, so whatever it reads is what is on offer.
         let chose = confirming.chose.take().or_else(|| offer.clone());
         confirming.chose = chose;
         self.close_unless_offered(offer);
+        let held = self.revision();
+        let open = self.confirming.as_ref();
+        if open.is_some_and(|open| open.waits_for_its_run(held)) && self.run_reading.ask() {
+            return Reaction::send(Call::ReadRun(self.this_run()));
+        }
+        Reaction::default()
     }
 
-    pub(super) fn confirmation_unread(&mut self, error: ProtocolError) {
+    pub(super) fn confirmation_unread(&mut self, error: &ProtocolError) {
         if let Some(confirming) = &mut self.confirming {
             confirming.waits_for = None;
-            confirming.unread = Some(error);
+            confirming.outdated = Some(unread_says("the decision", error));
+        }
+    }
+
+    /// The run could not be read, and nobody is reading it again.
+    pub(super) fn the_run_is_unread(&mut self, error: &ProtocolError) {
+        let held = self.revision();
+        let waits = |open: &&mut Confirming| open.waits_for_its_run(held);
+        if let Some(confirming) = self.confirming.as_mut().filter(waits) {
+            confirming.outdated = Some(unread_says("the run", error));
         }
     }
 
@@ -515,16 +545,20 @@ impl RunWindow {
         }
     }
 
-    /// The run has another revision. What it no longer allows closes, and what stands for a
-    /// revision waits to be read again. What is being sent moves the run by itself.
-    pub(super) fn the_run_moved(&mut self) {
+    /// The run has another revision. What it no longer allows closes. What is being sent moves the
+    /// run by itself.
+    pub(super) fn the_run_moved(&mut self, now: Timestamp) {
+        let at = self.revision();
         let Some(confirming) = &mut self.confirming else {
             return;
         };
         if confirming.signed.is_some() {
             return;
         }
-        confirming.moved |= confirming.revision.is_some();
+        if confirming.revision == at {
+            // The run it waited for is here, and what the run says of it shows from now on.
+            confirming.since = now;
+        }
         let asks = confirming.asks.clone();
         let with = confirming.with.clone();
         let gone = match &asks {
@@ -581,19 +615,18 @@ impl RunWindow {
     /// Nobody knows what happened to what was on its way. What the daemon did is known, and the
     /// thread that was to tell it does not come.
     pub(super) fn the_link_dropped(&mut self) {
-        const DROPPED: &str = "The connection dropped before Yunta answered.";
         if self.left_at().is_some() {
             self.leave_what_is_done();
         }
+        let dropped =
+            ProtocolError::new(yunta_protocol::error::ErrorCode::Unavailable, None, DROPPED);
         let signed = self.confirming.as_mut().and_then(|confirming| {
-            confirming.moved = true;
-            confirming.waits_for = None;
+            if confirming.waits_for.take().is_some() {
+                confirming.outdated = Some(unread_says("the decision", &dropped));
+            }
             let signed = confirming.signed.take()?;
-            confirming.refused = Some(ProtocolError::new(
-                yunta_protocol::error::ErrorCode::Unavailable,
-                None,
-                DROPPED,
-            ));
+            confirming.outdated = Some(NOBODY_KNOWS.to_string());
+            confirming.refused = Some(dropped);
             Some(signed)
         });
         if let Some(words) = signed.and_then(|signed| signed.words) {
@@ -669,7 +702,13 @@ impl RunWindow {
 
     fn asks_to_be_read_again(&self) -> bool {
         let open = self.confirming.as_ref();
-        open.is_some_and(|open| open.moved || open.unread.is_some())
+        open.is_some_and(|open| self.why_read_again(open).is_some())
+    }
+
+    /// Why nobody signs `open` before reading it again.
+    fn why_read_again(&self, open: &Confirming) -> Option<String> {
+        let moved = open.is_outrun(self.revision()).then(|| MOVED.to_string());
+        moved.or_else(|| open.outdated.clone())
     }
 
     // The amounts.
@@ -972,12 +1011,10 @@ impl RunWindow {
     /// A refusal because the run moved leaves only reading it again.
     pub fn refused(&mut self, error: ProtocolError) -> Reaction {
         let behind = error.code == yunta_protocol::error::ErrorCode::Conflict;
-        let revision = self.revision();
         match &mut self.confirming {
             Some(confirming) if confirming.is_on_its_way() => {
                 confirming.signed = None;
-                let stood_for = confirming.revision;
-                confirming.moved |= behind || stood_for.is_some() && stood_for != revision;
+                confirming.outdated = behind.then(|| MOVED.to_string());
                 confirming.refused = Some(error);
                 self.follow_up_refused |= confirming.act() == Some(&RunAct::StartOver);
                 if behind && self.run_reading.ask() {
@@ -1028,14 +1065,11 @@ impl RunWindow {
 
     fn blocked(&self, open: &Confirming, now: Timestamp, armed_at: Timestamp) -> Option<String> {
         let link = self.link_line().map(|line| line.text);
+        let stops = link.or_else(|| self.why_read_again(open));
         let fixed = |words: &str| Some(words.to_string());
-        if link.is_some() {
-            link
-        } else if open.moved {
-            fixed("The run moved while this was open. Read it again before you sign.")
-        } else if let Some(error) = &open.unread {
-            Some(unread_says("the decision", error))
-        } else if open.waits_for.is_some() {
+        if stops.is_some() {
+            stops
+        } else if open.waits_for.is_some() || open.waits_for_its_run(self.revision()) {
             fixed("Reading what follows from it…")
         } else if let Some(missing) = self.missing_questions(open) {
             Some(missing)

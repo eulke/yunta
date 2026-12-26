@@ -116,6 +116,8 @@ const RETRY = "retry";
 /** What a grant is called while its amount is the one a person wrote and the daemon has not read. */
 const GRANT_AS_WRITTEN = "Grant this amount";
 const DROPPED = "The connection dropped before Yunta answered.";
+const MOVED = "The run moved while this was open. Read it again before you sign.";
+const NOBODY_KNOWS = "Nobody knows whether it counted. Read it again before you sign.";
 /** Why words for a decision went nowhere, when somebody else's answer closed it. */
 const ANSWERED_BEFORE = "It was answered before you sent this.";
 const ALREADY_ANSWERED = "What you were about to sign is already answered.";
@@ -845,6 +847,11 @@ function about(ms: number): string {
   return `${Math.floor(secs / 86_400)} d`;
 }
 
+/** In place of something that could not be read, with what to do about it. */
+function unreadSays(what: string, { fix }: Pick<ProtocolError, "fix">): string {
+  return `Could not read ${what}. ${fix}`;
+}
+
 /** When something that is to come comes: `in 3 h`, or `any moment` once its time is past. */
 function due(at: number, now: number): string {
   return at > now ? `in ${about(at - now)}` : "any moment";
@@ -1571,10 +1578,11 @@ class Desk {
   }
 
   /**
-   * The decision as the daemon has it. A note it holds is no longer on its way, whatever happened to
-   * the answer.
+   * The decision as the daemon has it, unless a later one is here: reads and kept notes are answered
+   * in any order. A note it holds is no longer on its way, whatever happened to the answer.
    */
   shows(view: DecisionView) {
+    if (this.view && this.view.revision > view.revision) return;
     const mine = (view.notes ?? []).filter((held) => held.mine);
     this.keeping = this.keeping.filter(
       ({ place, text }) => !mine.some((held) => samePlace(held, place) && held.text === text),
@@ -1757,16 +1765,22 @@ interface Confirming {
   readonly asks: Asking;
   /** When the last thing it says appeared. */
   since: number;
-  /** The revision of the run it stands for. `null` for an act that stands for none. */
-  readonly revision: number | null;
-  /** The read of the decision with the words that go, while it is on its way. */
+  /**
+   * The revision of the run it stands for: the one an answer was read at, and the one an act was
+   * opened on. `null` for an act that stands for none.
+   */
+  revision: number | null;
+  /**
+   * The read of the decision with the words that go, while it is on its way. Until it arrives nobody
+   * knows which revision the answer stands for.
+   */
   waitsFor: Ticket | null;
   /** Its answer. */
   shown: DecisionView | null;
   /** What the person chose, by `offerOf`. */
   chose: string | null;
-  unread: ProtocolError | null;
-  moved: boolean;
+  /** Why it has to be read again, whatever revision the run held here is at. */
+  outdated: string | null;
   accepted: boolean;
   signed: Signed | null;
   refused: string | null;
@@ -1808,14 +1822,23 @@ function confirmingOf(
     waitsFor: null,
     shown: null,
     chose: null,
-    unread: null,
-    moved: false,
+    outdated: null,
     accepted: false,
     signed: null,
     refused: null,
     limit: { cap: "tokens", node: null, amount: "" },
     with: goesOnWith,
   };
+}
+
+/** It was read at a later revision than the run `held` here. */
+function waitsForItsRun({ revision }: Confirming, held: RunView | null): boolean {
+  return revision !== null && (held === null || revision > held.revision);
+}
+
+/** The run `held` here went past the revision it stands for. */
+function isOutrun({ revision, waitsFor }: Confirming, held: RunView | null): boolean {
+  return revision !== null && held !== null && revision < held.revision && waitsFor === null;
 }
 
 /**
@@ -2221,7 +2244,7 @@ export class RunWindow {
     if (same) return again;
     let decisions = NOTHING;
     if (before?.revision !== run.revision) {
-      this.theRunMoved();
+      this.theRunMoved(now);
       decisions = all(this.readDecisions(), this.askAfterAnswers());
     }
     return all(again, decisions, this.readThread(), this.readTheSilent(now));
@@ -2230,7 +2253,9 @@ export class RunWindow {
   /** The run could not be read. What is on screen stays. */
   runUnread(error: ProtocolError): Reaction {
     this.unread = error;
-    return this.runReading.done() ? this.readRun() : NOTHING;
+    if (this.runReading.done()) return this.readRun();
+    this.theRunIsUnread(error);
+    return NOTHING;
   }
 
   /**
@@ -2307,8 +2332,8 @@ export class RunWindow {
     };
   }
 
-  private unreadLine({ fix }: ProtocolError): TonedLine {
-    return bad(`Could not read the run. ${fix}`);
+  private unreadLine(error: ProtocolError): TonedLine {
+    return bad(unreadSays("the run", error));
   }
 
   /** The line of the header that says why there is no thread, while there is none to show. */
@@ -3189,8 +3214,8 @@ export class RunWindow {
     }
     if (this.confirming?.waitsFor === ticket) {
       this.desk(view.id).shows(view);
-      this.confirmationRead(this.confirming, view, now);
-      return this.theBoxShows();
+      const reads = this.confirmationRead(this.confirming, view, now);
+      return all(reads, this.theBoxShows());
     }
     const desk = this.desk(view.id);
     if (desk.asked !== ticket) return NOTHING;
@@ -3210,7 +3235,7 @@ export class RunWindow {
     }
     if (this.confirming?.waitsFor === ticket) {
       this.confirming.waitsFor = null;
-      this.confirming.unread = error;
+      this.confirming.outdated = unreadSays("the decision", error);
       return NOTHING;
     }
     for (const [decision, desk] of this.desks) {
@@ -3248,7 +3273,7 @@ export class RunWindow {
       if (view.kind === "failure") lines.push(...driftLines(view.config_drift));
       if (view.kind === "scope" || view.kind === "contest") lines.push(...budgetRisk(view, run));
     } else if (desk.unread) {
-      lines.push(bad(`Could not read what it offers. ${desk.unread.fix}`));
+      lines.push(bad(unreadSays("what it offers", desk.unread)));
     } else {
       lines.push(plain(READING_OPTIONS));
     }
@@ -3810,17 +3835,26 @@ export class RunWindow {
     return this.chosenEntry()?.entry.grant?.written ?? null;
   }
 
-  private confirmationRead(confirming: Confirming, view: DecisionView, now: number) {
+  private confirmationRead(confirming: Confirming, view: DecisionView, now: number): Reaction {
     const { asks } = confirming;
-    if (asks.kind !== "answer") return;
+    if (asks.kind !== "answer") return NOTHING;
     const offer = offerOf(view, asks.option);
     confirming.waitsFor = null;
-    confirming.unread = null;
     confirming.since = now;
+    confirming.revision = view.revision;
     confirming.shown = view;
     // `Read again` forgets what was chosen, so whatever it reads is what is on offer.
     confirming.chose ??= offer;
     this.closeUnlessOffered(offer, view, asks.option);
+    return this.confirming && waitsForItsRun(this.confirming, this.held) ? this.readRun() : NOTHING;
+  }
+
+  /** The run could not be read, and nobody is reading it again. */
+  private theRunIsUnread(error: ProtocolError) {
+    const { confirming } = this;
+    if (confirming && waitsForItsRun(confirming, this.held)) {
+      confirming.outdated = unreadSays("the run", error);
+    }
   }
 
   /** A read of `decision` arrived beside the confirmation's own. */
@@ -3841,13 +3875,14 @@ export class RunWindow {
   }
 
   /**
-   * The run has another revision. What it no longer allows closes, and what stands for a revision
-   * waits to be read again. What is being sent moves the run by itself.
+   * The run has another revision. What it no longer allows closes. What is being sent moves the run by
+   * itself.
    */
-  private theRunMoved() {
+  private theRunMoved(now: number) {
     const { confirming } = this;
     if (!confirming || this.isSigning()) return;
-    confirming.moved ||= confirming.revision !== null;
+    // The run it waited for is here, and what the run says of it shows from now on.
+    if (confirming.revision === this.held?.revision) confirming.since = now;
     const { asks } = confirming;
     const applies =
       asks.kind === "answer" ? this.openDecisions().includes(asks.decision) : this.allows(asks.act);
@@ -3893,12 +3928,17 @@ export class RunWindow {
     if (this.leftAt() !== null) this.leaveWhatIsDone();
     const { confirming } = this;
     if (confirming) {
-      const { signed } = confirming;
-      confirming.moved = true;
-      confirming.waitsFor = null;
-      if (signed) confirming.refused = DROPPED;
-      confirming.signed = null;
-      if (signed?.words) this.leavesTheBoxUnsent(signed.words, DROPPED);
+      const { signed, waitsFor } = confirming;
+      if (waitsFor !== null) {
+        confirming.waitsFor = null;
+        confirming.outdated = unreadSays("the decision", { fix: DROPPED });
+      }
+      if (signed) {
+        confirming.signed = null;
+        confirming.outdated = NOBODY_KNOWS;
+        confirming.refused = DROPPED;
+        if (signed.words) this.leavesTheBoxUnsent(signed.words, DROPPED);
+      }
     }
     if (this.startsAFollowUp) this.done = [bad(DROPPED)];
     this.startsAFollowUp = false;
@@ -3939,12 +3979,17 @@ export class RunWindow {
   private readAgain(now: number): Reaction {
     const { confirming } = this;
     if (!confirming || this.link.kind !== "online" || this.isSigning()) return NOTHING;
-    if (!confirming.moved && !confirming.unread) return NOTHING;
+    if (this.whyReadAgain(confirming) === null) return NOTHING;
     this.confirming = {
       ...confirmingOf(confirming.asks, this.held?.revision ?? null, now, confirming.with),
       limit: confirming.limit,
     };
     return this.readWithTheWords();
+  }
+
+  /** Why nobody signs `open` before reading it again. */
+  private whyReadAgain(open: Confirming): string | null {
+    return isOutrun(open, this.held) ? MOVED : open.outdated;
   }
 
   private setAmount(amount: string): Reaction {
@@ -4168,9 +4213,8 @@ export class RunWindow {
     const { confirming } = this;
     if (confirming?.signed?.left === null) {
       const behind = error.code === "conflict";
-      const { revision } = confirming;
       confirming.signed = null;
-      confirming.moved ||= behind || (revision !== null && revision !== this.held?.revision);
+      confirming.outdated = behind ? MOVED : null;
       confirming.refused = error.fix;
       const { asks } = confirming;
       if (asks.kind === "act" && asks.act.kind === "start_over") this.followUpRefused = true;
@@ -4208,18 +4252,18 @@ export class RunWindow {
       signs: signs(run, confirming.revision),
       blocked: this.blocked(confirming, now, armedAt),
       armedAt,
-      readsAgain: confirming.moved || confirming.unread !== null,
+      readsAgain: this.whyReadAgain(confirming) !== null,
       refused: confirming.refused,
       sending: false,
     };
   }
 
   private blocked(open: Confirming, now: number, armedAt: number): string | null {
-    const link = this.linkLine();
-    if (link) return link.text;
-    if (open.moved) return "The run moved while this was open. Read it again before you sign.";
-    if (open.unread) return `Could not read the decision. ${open.unread.fix}`;
-    if (open.waitsFor !== null) return "Reading what follows from it…";
+    const stops = this.linkLine()?.text ?? this.whyReadAgain(open);
+    if (stops) return stops;
+    if (open.waitsFor !== null || waitsForItsRun(open, this.held)) {
+      return "Reading what follows from it…";
+    }
     if (open.asks.kind === "answer") {
       const desk = this.desks.get(open.asks.decision);
       const missing = desk?.missing() ?? [];
@@ -4539,7 +4583,7 @@ export class RunWindow {
   /** Why what `session` said could not be read. What was read before stays. */
   voiceProblem(session: string): string | null {
     const unread = this.listening.get(session)?.unread;
-    return unread ? `Could not read what it said. ${unread.fix}` : null;
+    return unread ? unreadSays("what it said", unread) : null;
   }
 
   liveLine(session: string, now: number): LiveLine | null {

@@ -2987,6 +2987,7 @@ fn owner_approval_operation_inputs_work_review_and_decision_contract_holds(
                             Ok(serde_json::to_value(DecisionView {
                                 id: ext_dec_id,
                                 run: owner_run_id,
+                                revision: 1,
                                 kind: DecisionKind::Gate,
                                 node: NodePath::parse("external-data-gate").unwrap(),
                                 open: true,

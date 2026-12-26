@@ -642,7 +642,7 @@ impl RunWindow {
             return reaction;
         }
         if moved {
-            self.the_run_moved();
+            self.the_run_moved(now);
             reaction = reaction
                 .and(self.read_decisions())
                 .and(self.ask_after_answers());
@@ -654,8 +654,12 @@ impl RunWindow {
 
     /// The run or its thread could not be read. What is on screen stays.
     pub fn run_unread(&mut self, error: ProtocolError) -> Reaction {
+        let again = self.run_reading.done();
+        if !again {
+            self.the_run_is_unread(&error);
+        }
         self.unread = Some(error);
-        if self.run_reading.done() {
+        if again {
             return Reaction::send(Call::ReadRun(self.this_run()));
         }
         Reaction::default()

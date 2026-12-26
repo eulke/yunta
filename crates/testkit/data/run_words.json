@@ -7343,6 +7343,7 @@
       "decision": {
         "id": "01KZDTMM80DACV9CFQFQ8GETTG",
         "run": "01KZDTMM80HZSMF1BSKSECB43W",
+        "revision": 41,
         "kind": "gate",
         "node": "approve-plan",
         "open": true,
@@ -7716,6 +7717,7 @@
       "decision": {
         "id": "01KZDTMM80DACV9CFQFQ8GETTG",
         "run": "01KZDTMM80HZSMF1BSKSECB43W",
+        "revision": 41,
         "kind": "gate",
         "node": "approve-plan",
         "open": true,
@@ -8171,6 +8173,7 @@
       "decision": {
         "id": "01KZDTMM80DACV9CFQFQ8GETTG",
         "run": "01KZDTMM80HZSMF1BSKSECB43W",
+        "revision": 41,
         "kind": "gate",
         "node": "approve-plan",
         "open": true,

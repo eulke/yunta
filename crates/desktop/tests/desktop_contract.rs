@@ -7599,6 +7599,7 @@ mod new_run_script {
                     Method::DecisionGet => Ok(json!({
                         "id": params["decision_id"],
                         "run": params["run_id"],
+                        "revision": 1,
                         "kind": "gate",
                         "node": "review",
                         "open": true,

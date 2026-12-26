@@ -676,6 +676,7 @@ export type DecisionView = {
   recommendation?: RecommendationView | null | undefined;
   resolved_option?: OptionId | null | undefined;
   resolved_text?: string | null | undefined;
+  revision: number;
   run: RunId;
   stopped_on?: StoppedSessionView | null | undefined;
 };

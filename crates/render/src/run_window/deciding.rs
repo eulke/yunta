@@ -208,9 +208,14 @@ impl Desk {
         })
     }
 
-    /// The decision as the daemon has it. A note it holds is no longer on its way, whatever
-    /// happened to the answer.
+    /// The decision as the daemon has it, unless a later one is here: reads and kept notes are
+    /// answered in any order. A note it holds is no longer on its way, whatever happened to the
+    /// answer.
     fn shows(&mut self, view: DecisionView) {
+        let later = |held: &DecisionView| held.revision > view.revision;
+        if self.view.as_ref().is_some_and(later) {
+            return;
+        }
         self.keeping.retain(|note| {
             let mut held = view.notes.iter().filter(|held| held.mine);
             !held.any(|held| {
@@ -514,8 +519,8 @@ impl RunWindow {
         }
         if self.confirmation_waits_for(ticket) {
             self.desk(&decision).shows(view.clone());
-            self.confirmation_read(view, now);
-            return self.the_box_shows();
+            let reads = self.confirmation_read(view, now);
+            return reads.and(self.the_box_shows());
         }
         let desk = self.desk(&decision);
         if desk.asked != Some(ticket) {
@@ -542,7 +547,7 @@ impl RunWindow {
             return Reaction::default();
         }
         if self.confirmation_waits_for(ticket) {
-            self.confirmation_unread(error);
+            self.confirmation_unread(&error);
             return Reaction::default();
         }
         let asked = (self.desks.iter()).find(|(_, desk)| desk.asked == Some(ticket));

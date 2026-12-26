@@ -457,6 +457,7 @@ mod tests {
         let decision = DecisionView {
             id: DecisionId::example(),
             run: RunId::example(),
+            revision: 1,
             kind: DecisionKind::Gate,
             node: NodePath::parse("approve").expect("node"),
             open: true,
@@ -575,6 +576,7 @@ mod tests {
         let decision = DecisionView {
             id: DecisionId::example(),
             run: RunId::example(),
+            revision: 1,
             kind: DecisionKind::Gate,
             node: NodePath::parse("approve").expect("node"),
             open: true,
@@ -697,6 +699,7 @@ mod tests {
         let decision = DecisionView {
             id: DecisionId::example(),
             run: RunId::example(),
+            revision: 1,
             kind: DecisionKind::Gate,
             node: NodePath::parse("approve").expect("node"),
             open: true,

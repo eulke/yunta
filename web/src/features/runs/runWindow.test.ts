@@ -42,6 +42,7 @@ import {
   type Written,
 } from "./runWindow";
 import {
+  decisionAt,
   type Moment,
   momentCalled,
   named,
@@ -322,9 +323,13 @@ class Screen {
       case "hold_reads":
         this.holds = true;
         return;
-      case "answer_reads":
+      case "answer_reads": {
+        const now = this.at;
+        if (step.as_at) this.at = momentCalled(step.as_at);
         for (const read of this.takeWaiting()) this.answer(read);
+        this.at = now;
         return;
+      }
       case "fail_reads":
         for (const read of this.takeWaiting()) {
           this.react(this.failed(read, refusal("unavailable", step.fix)));
@@ -350,8 +355,9 @@ class Screen {
       case "accept_message":
         return this.react(model.messageAccepted(this.next("steer").ticket));
       case "note_kept": {
-        const { ticket } = this.next("keep_note");
-        return this.react(model.noteKept(ticket, named(SCRIPT.decisions, step.decision)));
+        const { ticket, params } = this.next("keep_note");
+        this.at = momentCalled(step.to);
+        return this.react(model.noteKept(ticket, decisionAt(this.at, params.decision_id)));
       }
       case "refuse": {
         const error = refusal(step.code, step.fix);

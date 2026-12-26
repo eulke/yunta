@@ -2999,6 +2999,7 @@ pub(crate) fn project_decision_view_with_slots<B: BlobStore>(
         DecisionView {
             id: decision_id.clone(),
             run: run_id.clone(),
+            revision: events.last().map_or(0, |event| event.seq.get()),
             kind,
             node: node.clone(),
             open,

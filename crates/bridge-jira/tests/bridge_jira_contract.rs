@@ -1033,6 +1033,7 @@ fn jira_truncation_closes_open_code_fence_so_adf_preserves_clickable_gatelink() 
     let dec = DecisionView {
         id: DecisionId::example(),
         run: RunId::example(),
+        revision: 1,
         kind: DecisionKind::Gate,
         node: NodePath::parse("approve").unwrap(),
         open: true,

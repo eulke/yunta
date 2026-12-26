@@ -3343,6 +3343,7 @@ async fn cli_work_show_and_decide_render_quoted_operation_inputs_when_present_an
         serde_json::to_value(DecisionView {
             id: dec_id.clone(),
             run: run_id.clone(),
+            revision: run.revision,
             kind: DecisionKind::Gate,
             node: NodePath::parse("untrusted-entry").unwrap(),
             open: true,
@@ -4783,7 +4784,7 @@ async fn a_retry_sends_the_model_it_goes_on_with() {
     let run = id.as_str();
     let decision = yunta_domain::id::DecisionId::from_parts(100, 10);
     let asked = json!({
-        "id": decision, "run": run, "kind": "failure", "node": "fix", "open": true,
+        "id": decision, "run": run, "revision": 1, "kind": "failure", "node": "fix", "open": true,
         "question": "fix failed: quota exhausted", "stopped_on": stopped_on(),
         "menu": [{
             "option": "retry", "label": "Retry step", "offered": true, "next_nodes": [],

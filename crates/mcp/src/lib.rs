@@ -2288,7 +2288,8 @@ mod tests {
                 Ok(match method {
                     Method::RunGet => json!(a_running_run()),
                     Method::DecisionGet => json!({
-                        "id": params["decision_id"], "run": params["run_id"], "kind": "failure",
+                        "id": params["decision_id"], "run": params["run_id"],
+                        "revision": a_running_run().revision, "kind": "failure",
                         "node": "fix", "open": true, "question": "What now?",
                         "menu": [{
                             "option": "retry", "label": "Retry step", "offered": true, "next_nodes": [],

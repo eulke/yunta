@@ -459,6 +459,7 @@ describe("AppShell maintenance gating and auth retry", () => {
         return {
           id: "gate",
           run: "shop",
+          revision: 1,
           node: "release",
           open: true,
           kind: "gate",

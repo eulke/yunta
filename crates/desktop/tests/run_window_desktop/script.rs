@@ -21,7 +21,7 @@ use yunta_domain::document::Part;
 use yunta_domain::event::CapKind;
 use yunta_domain::id::{DecisionId, RunId, SessionId};
 use yunta_domain::model::ModelPick;
-use yunta_protocol::methods::{DecisionGetParams, Method, PartNote};
+use yunta_protocol::methods::{DecisionGetParams, DecisionNoteParams, Method, PartNote};
 use yunta_protocol::thread::ThreadEntryBody;
 use yunta_render::run_window::{ANSWER, RESUME_FROM_CHECKPOINT, SEND_AGAIN, TAKE_BACK};
 use yunta_testkit::run_window::{
@@ -611,7 +611,14 @@ impl<'a> Driver<'a> {
             }
             Step::LateAnswer { of } => daemon.push_run(&self.script.moment(of)?.run)?,
             Step::HoldReads {} => daemon.served().holds = true,
-            Step::AnswerReads {} => daemon.answer_reads(),
+            Step::AnswerReads { as_at } => {
+                let now = daemon.served().at.clone();
+                if let Some(then) = as_at {
+                    daemon.goes_to(then)?;
+                }
+                daemon.answer_reads();
+                daemon.served().at = now;
+            }
             Step::FailReads { fix } => daemon.fail_reads(fix),
             Step::Link { state, reason } => return self.links(*state, reason),
             Step::WordsWouldGo(words) => {
@@ -626,9 +633,14 @@ impl<'a> Driver<'a> {
             Step::AcceptMessage {} => {
                 daemon.answer(&[Method::SessionSteer], |_| Ok(json!({ "ok": true })))?;
             }
-            Step::NoteKept { decision } => {
-                let kept = self.script.decision(decision)?;
-                daemon.answer(&[Method::DecisionNote], |_| Ok(json!(kept)))?;
+            Step::NoteKept { to } => {
+                daemon.goes_to(to)?;
+                daemon.answer(&[Method::DecisionNote], |params| {
+                    let noted: DecisionNoteParams = serde_json::from_value(params.clone())
+                        .map_err(|error| error.to_string())?;
+                    let served = daemon.served();
+                    Ok(json!(served.at.decision(&noted.decision_id)?))
+                })?;
             }
             Step::Refuse { code, fix } => daemon.refuse(refusal(*code, fix))?,
             Step::Answered {

@@ -1547,6 +1547,27 @@
       "addressees": ["plan_gate"],
       "decisions": ["plan_noted"]
     },
+    "plan_gate_without_the_note": {
+      "run": {
+        "revision": 12,
+        "status": "waiting",
+        "decisions": [
+          {
+            "id": "01J0000000000000000000P1AN",
+            "kind": "gate",
+            "node": "plan-gate",
+            "open": true,
+            "note_count": 0,
+            "can_resolve": true
+          }
+        ]
+      },
+      "outlook": { "text": "Nothing is written until you answer" },
+      "says": "The plan is ready for you",
+      "entries": ["request", "planned", "plan", "plan_gate"],
+      "addressees": ["plan_gate"],
+      "decisions": ["plan"]
+    },
     "plan_gate_for_another": {
       "run": {
         "revision": 10,
@@ -4112,6 +4133,201 @@
       ]
     },
     {
+      "name": "an_answer_after_a_note_stands_for_the_run_it_left",
+      "rule": "An answer stands for the revision it was read at, so what a person did just before is no run that moved.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
+        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
+        {
+          "step": "quote",
+          "part": { "kind": "task", "task": "cap" },
+          "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "words": "Cap the delay at one minute"
+        },
+        { "step": "write", "text": "Name the constant." },
+        { "step": "keep_note" },
+        {
+          "step": "note_sent",
+          "part": { "kind": "task", "task": "cap" },
+          "text": "Name the constant."
+        },
+        { "step": "note_kept", "to": "plan_gate_noted" },
+        { "step": "press", "button": "Adjust plan" },
+        { "step": "run_moves", "to": "plan_gate_noted" },
+        {
+          "step": "confirmation_shows",
+          "signs": "fragua · RETRY1 · revision 11",
+          "blocked": "Arming confirmation…",
+          "reads_again": false
+        },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirm" },
+        {
+          "step": "answer_sent",
+          "decision": "01J0000000000000000000P1AN",
+          "option": "adjust",
+          "revision": 11
+        },
+        { "step": "answered", "to": "planning_again" }
+      ]
+    },
+    {
+      "name": "an_answer_is_signed_once_the_run_it_was_read_at_arrives",
+      "rule": "The confirmation is said from the decision and from the run, and both have to stand on one revision.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
+        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
+        {
+          "step": "quote",
+          "part": { "kind": "task", "task": "cap" },
+          "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "words": "Cap the delay at one minute"
+        },
+        { "step": "write", "text": "Name the constant." },
+        { "step": "keep_note" },
+        {
+          "step": "note_sent",
+          "part": { "kind": "task", "task": "cap" },
+          "text": "Name the constant."
+        },
+        { "step": "hold_reads" },
+        { "step": "note_kept", "to": "plan_gate_noted" },
+        { "step": "press", "button": "Adjust plan" },
+        { "step": "reads_sent", "methods": ["decision.get"] },
+        { "step": "answer_reads" },
+        { "step": "reads_sent", "methods": ["run.get"] },
+        { "step": "wait", "ms": 400 },
+        {
+          "step": "confirmation_shows",
+          "signs": "fragua · RETRY1 · revision 11",
+          "blocked": "Reading what follows from it…",
+          "reads_again": false
+        },
+        { "step": "confirm" },
+        { "step": "nothing_sent" },
+        { "step": "answer_reads" },
+        { "step": "confirmation_shows", "blocked": "Arming confirmation…", "reads_again": false },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirmation_shows", "blocked": "" }
+      ]
+    },
+    {
+      "name": "a_confirmation_whose_run_cannot_be_read_offers_to_read_again",
+      "rule": "It never waits for a read that failed.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
+        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
+        {
+          "step": "quote",
+          "part": { "kind": "task", "task": "cap" },
+          "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "words": "Cap the delay at one minute"
+        },
+        { "step": "write", "text": "Name the constant." },
+        { "step": "keep_note" },
+        {
+          "step": "note_sent",
+          "part": { "kind": "task", "task": "cap" },
+          "text": "Name the constant."
+        },
+        { "step": "hold_reads" },
+        { "step": "note_kept", "to": "plan_gate_noted" },
+        { "step": "press", "button": "Adjust plan" },
+        { "step": "answer_reads" },
+        { "step": "fail_reads", "fix": "Try again in a minute." },
+        {
+          "step": "confirmation_shows",
+          "blocked": "Could not read the run. Try again in a minute.",
+          "reads_again": true
+        },
+        { "step": "read_again" },
+        {
+          "step": "confirmation_shows",
+          "blocked": "Reading what follows from it…",
+          "reads_again": false
+        },
+        { "step": "answer_reads" },
+        { "step": "answer_reads" },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirmation_shows", "signs": "fragua · RETRY1 · revision 11", "blocked": "" }
+      ]
+    },
+    {
+      "name": "a_run_that_moves_before_its_decision_is_read_takes_nothing_away",
+      "rule": "Until the read arrives nobody saw what they would sign, and it brings the run as it moved.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
+        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
+        { "step": "hold_reads" },
+        { "step": "press", "button": "Approve plan" },
+        { "step": "reads_sent", "methods": ["decision.get"] },
+        { "step": "run_moves", "to": "plan_gate_noted_by_leo" },
+        {
+          "step": "confirmation_shows",
+          "blocked": "Reading what follows from it…",
+          "reads_again": false
+        },
+        { "step": "answer_reads" },
+        { "step": "wait", "ms": 400 },
+        {
+          "step": "confirmation_shows",
+          "signs": "fragua · RETRY1 · revision 11",
+          "blocked": "",
+          "reads_again": false
+        },
+        { "step": "confirm" },
+        {
+          "step": "answer_sent",
+          "decision": "01J0000000000000000000P1AN",
+          "option": "approve",
+          "revision": 11
+        },
+        { "step": "answered", "to": "building" }
+      ]
+    },
+    {
+      "name": "a_decision_read_before_the_run_moved_is_read_again",
+      "rule": "An answer that comes late is about the run it was read at, and the run went past it.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
+        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
+        { "step": "hold_reads" },
+        { "step": "press", "button": "Approve plan" },
+        { "step": "run_moves", "to": "plan_gate_noted_by_leo" },
+        { "step": "answer_reads", "as_at": "plan_gate" },
+        {
+          "step": "confirmation_shows",
+          "signs": "fragua · RETRY1 · revision 10",
+          "blocked": "The run moved while this was open. Read it again before you sign.",
+          "reads_again": true
+        },
+        { "step": "read_again" },
+        { "step": "answer_reads" },
+        { "step": "wait", "ms": 400 },
+        {
+          "step": "confirmation_shows",
+          "signs": "fragua · RETRY1 · revision 11",
+          "blocked": "",
+          "reads_again": false
+        }
+      ]
+    },
+    {
       "name": "an_offer_that_changes_closes_its_confirmation",
       "rule": "A person who comes back to a configuration that changed again chooses again.",
       "at": "failed_and_drifted",
@@ -4410,6 +4626,10 @@
         { "step": "read_again" },
         { "step": "nothing_sent" },
         { "step": "link", "state": "online" },
+        {
+          "step": "confirmation_shows",
+          "blocked": "Nobody knows whether it counted. Read it again before you sign."
+        },
         { "step": "read_again" },
         { "step": "wait", "ms": 400 },
         { "step": "confirm" },
@@ -4420,6 +4640,75 @@
           "revision": 10
         },
         { "step": "answered", "to": "building" }
+      ]
+    },
+    {
+      "name": "a_confirmation_stands_while_its_run_does",
+      "rule": "A connection that dropped and came back to the same revision takes nothing away.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
+        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
+        { "step": "press", "button": "Approve plan" },
+        { "step": "wait", "ms": 400 },
+        { "step": "link", "state": "offline" },
+        {
+          "step": "confirmation_shows",
+          "blocked": "Disconnected. What you wrote stays here until you reconnect.",
+          "reads_again": false
+        },
+        { "step": "confirm" },
+        { "step": "nothing_sent" },
+        { "step": "link", "state": "online" },
+        { "step": "confirmation_shows", "blocked": "", "reads_again": false },
+        { "step": "confirm" },
+        {
+          "step": "answer_sent",
+          "decision": "01J0000000000000000000P1AN",
+          "option": "approve",
+          "revision": 10
+        },
+        { "step": "answered", "to": "building" }
+      ]
+    },
+    {
+      "name": "a_read_the_connection_dropped_with_is_done_again",
+      "rule": "Its answer never comes, and the confirmation says so.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "open_place", "part": { "kind": "task", "task": "cap" } },
+        { "step": "open_place", "part": { "kind": "task", "task": "overflow" } },
+        { "step": "open_place", "part": { "kind": "choice", "id": "where" } },
+        { "step": "write", "text": "Prove attempt 64." },
+        { "step": "press", "button": "Adjust plan with this note" },
+        { "step": "words_read", "text": "Prove attempt 64." },
+        { "step": "link", "state": "offline" },
+        { "step": "link", "state": "online" },
+        {
+          "step": "confirmation_shows",
+          "blocked": "Could not read the decision. The connection dropped before Yunta answered.",
+          "reads_again": true
+        },
+        { "step": "read_again" },
+        { "step": "words_read", "text": "Prove attempt 64." },
+        {
+          "step": "words_would_go",
+          "by_option": {
+            "adjust": [
+              {
+                "part": { "kind": "decision" },
+                "target_kind": "node",
+                "target_name": "plan",
+                "builder_cannot_edit_proof": false
+              }
+            ]
+          }
+        },
+        { "step": "wait", "ms": 400 },
+        { "step": "confirmation_shows", "blocked": "", "reads_again": false }
       ]
     },
     {
@@ -4892,7 +5181,7 @@
             }
           ]
         },
-        { "step": "note_kept", "decision": "plan_noted" },
+        { "step": "note_kept", "to": "plan_gate_noted" },
         { "step": "box_shows", "notes": [{ "place": "task cap", "words": "Name the constant." }] },
         { "step": "open_note", "place": "task cap", "words": "Name the constant." },
         { "step": "box_shows", "quote": "task cap", "text": "Name the constant." },
@@ -4900,8 +5189,36 @@
         { "step": "box_shows", "quote": "", "text": "Name the constant." },
         { "step": "remove_note", "place": "task cap", "words": "Name the constant." },
         { "step": "note_sent", "part": { "kind": "task", "task": "cap" }, "text": "" },
-        { "step": "note_kept", "decision": "plan" },
+        { "step": "note_kept", "to": "plan_gate_without_the_note" },
         { "step": "box_shows", "notes": [] }
+      ]
+    },
+    {
+      "name": "a_note_kept_stays_when_an_older_read_arrives",
+      "rule": "A decision read before the note was kept does not take it away.",
+      "at": "plan_gate",
+      "steps": [
+        { "step": "open" },
+        { "step": "hold_reads" },
+        { "step": "leave" },
+        { "step": "open" },
+        { "step": "reads_sent", "methods": ["run.get", "run.thread", "decision.get"] },
+        {
+          "step": "quote",
+          "part": { "kind": "task", "task": "cap" },
+          "document": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "words": "Cap the delay at one minute"
+        },
+        { "step": "write", "text": "Name the constant." },
+        { "step": "keep_note" },
+        {
+          "step": "note_sent",
+          "part": { "kind": "task", "task": "cap" },
+          "text": "Name the constant."
+        },
+        { "step": "note_kept", "to": "plan_gate_noted" },
+        { "step": "answer_reads", "as_at": "plan_gate" },
+        { "step": "box_shows", "notes": [{ "place": "task cap", "words": "Name the constant." }] }
       ]
     },
     {

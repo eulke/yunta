@@ -164,6 +164,7 @@ fn stopped(on: &StoppedSessionView, asks: Asks) -> (RunView, DecisionView) {
     let decision = DecisionView {
         id,
         run: run.id.clone(),
+        revision: run.revision,
         kind: DecisionKind::Failure,
         node: on.step.clone(),
         open: true,

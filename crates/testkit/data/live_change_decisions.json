@@ -3,6 +3,7 @@
     "view": {
       "id": "01ARZ3NDEKTSV4RRFFQ69G5FD1",
       "run": "01ARZ3NDEKTSV4RRFFQ69G5FR1",
+      "revision": 4,
       "kind": "failure",
       "node": "builder",
       "open": true,
@@ -86,6 +87,7 @@
     "view": {
       "id": "01ARZ3NDEKTSV4RRFFQ69G5FD2",
       "run": "01ARZ3NDEKTSV4RRFFQ69G5FR2",
+      "revision": 4,
       "kind": "cap",
       "node": "sort",
       "open": true,

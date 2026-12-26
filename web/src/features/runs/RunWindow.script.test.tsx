@@ -45,8 +45,8 @@ import {
   settle,
 } from "./runWindowApp";
 import {
+  decisionAt,
   momentCalled,
-  named,
   readWithWords,
   SCRIPT,
   type ScriptCase,
@@ -645,7 +645,7 @@ class Driver {
         daemon.holds = true;
         return;
       case "answer_reads":
-        return says(() => daemon.answerReads());
+        return says(() => daemon.answerReads(step.as_at));
       case "fail_reads":
         return says(() => daemon.failReads(step.fix));
       case "link":
@@ -657,8 +657,11 @@ class Driver {
       }
       case "accept_message":
         return says(() => next("session.steer").answer({ status: "accepted" }));
-      case "note_kept":
-        return says(() => next("decision.note").answer(named(SCRIPT.decisions, step.decision)));
+      case "note_kept": {
+        const asked = next("decision.note");
+        daemon.at = momentCalled(step.to);
+        return says(() => asked.answer(decisionAt(daemon.at, asked.params.decision_id)));
+      }
       case "refuse": {
         const asked = daemon.next(({ method }) => !method.startsWith("side_chat."));
         return says(() => asked.refuse(refusal(step.code, step.fix)));

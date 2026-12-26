@@ -1104,10 +1104,15 @@ impl<'a> Driver<'a> {
                 self.holds = true;
                 Ok(())
             }
-            Step::AnswerReads {} => {
+            Step::AnswerReads { as_at } => {
+                let now = self.here.clone();
+                if let Some(then) = as_at {
+                    self.moves(then)?;
+                }
                 for read in std::mem::take(&mut self.waiting) {
                     self.answer(read)?;
                 }
+                self.here = now;
                 Ok(())
             }
             Step::FailReads { fix } => {
@@ -1129,10 +1134,14 @@ impl<'a> Driver<'a> {
                 let call = self.next(|call| matches!(call, Call::Steer(..)))?;
                 self.tell_answer(call.into(), Ok(json!({})))
             }
-            Step::NoteKept { decision } => {
+            Step::NoteKept { to } => {
                 let call = self.next(|call| matches!(call, Call::KeepNote(..)))?;
-                let view = self.script.decision(decision)?;
-                self.tell_answer(call.into(), Ok(value(view)))
+                let Call::KeepNote(_, params) = &call else {
+                    return Err("no note waits".to_string());
+                };
+                self.moves(to)?;
+                let view = value(self.here.decision(&params.decision_id)?);
+                self.tell_answer(call.into(), Ok(view))
             }
             Step::Refuse { code, fix } => {
                 let call = self.next(|call| !matches!(call, Call::Ask(_) | Call::StopChat(_)))?;
@@ -2077,13 +2086,10 @@ fn read_method(call: &Call) -> Option<&'static str> {
     }
 }
 
-/// The plan of the script, which one decision holds.
+/// The plan of the script, which the decision about it holds while it is open.
 fn plan(script: &RunWindowScript, here: &Moment) -> Option<TasksDocument> {
-    let here = here
-        .decisions
-        .iter()
-        .find_map(|decision| decision.plan.clone());
-    here.or_else(|| script.decision("plan").ok()?.plan)
+    let of = |moment: &Moment| moment.decisions.iter().find_map(|open| open.plan.clone());
+    of(here).or_else(|| of(&script.moment("plan_gate").ok()?))
 }
 
 /// The run at the moment called `name`, with what the daemon lists of its plan and its changes.

@@ -619,8 +619,11 @@ fn a_lost_connection_says_once_what_becomes_of_the_words() -> Outcome {
         1,
         "over what is to sign"
     );
-    let again = seen.desk.at("run-read-again")?;
-    assert!(again.description.starts_with("Disconnected."), "{again:?}");
+    let confirm = seen.desk.at("run-confirm")?;
+    assert!(
+        confirm.description.starts_with("Disconnected."),
+        "{confirm:?}"
+    );
 
     let mut seen = Seen::at("plan_gate", TALL)?;
     seen.desk.is_this_big(SMALLEST.0, SMALLEST.1)?;
