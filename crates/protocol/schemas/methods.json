@@ -7169,6 +7169,13 @@
               "string",
               "null"
             ]
+          },
+          "ticket": {
+            "description": "Only the runs of this ticket, named by its fingerprint in any case: those it started and,\nfor a GitHub number, those whose pull request it is.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "title": "RunListParams",

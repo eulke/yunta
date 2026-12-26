@@ -2769,7 +2769,10 @@ impl Dispatcher {
                 if let Some(ref exp) = explicit_proj {
                     require_project_access(auth, exp, "list runs in project")?;
                 }
-                let mut runs = self.engine.list_runs()?;
+                let mut runs = match &p.ticket {
+                    Some(ticket) => self.engine.runs_of_ticket(ticket)?,
+                    None => self.engine.list_runs()?,
+                };
                 runs.retain(|r| self.run_visible(&catalog, auth, &r.id));
                 let project_filter = explicit_proj.as_deref().or(auth.project.as_deref());
                 if let Some(scoped) = project_filter {

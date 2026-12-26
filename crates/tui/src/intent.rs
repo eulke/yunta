@@ -318,16 +318,13 @@ impl Effect {
     pub fn to_rpc_params(&self) -> Value {
         match self {
             Self::ListRuns { all } => to_json(RunListParams {
-                cursor: None,
-                limit: None,
                 all: *all,
-                project: None,
+                ..RunListParams::default()
             }),
             Self::ListProjectRuns { project } => to_json(RunListParams {
-                cursor: None,
-                limit: None,
                 all: true,
                 project: Some(project.clone()),
+                ..RunListParams::default()
             }),
             Self::GetProject { project } => to_json(ProjectParams {
                 name: project.clone(),

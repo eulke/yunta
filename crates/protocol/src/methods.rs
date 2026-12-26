@@ -975,6 +975,10 @@ pub struct RunListParams {
     pub all: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Only the runs of this ticket, named by its fingerprint in any case: those it started and,
+    /// for a GitHub number, those whose pull request it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<String>,
 }
 
 /// What a stopped run goes on with.

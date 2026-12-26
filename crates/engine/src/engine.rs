@@ -17,7 +17,7 @@ use yunta_domain::config::{
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{
     Actor, CapKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event, EventBody,
-    RunFollows, RunStatus, StopReason,
+    PublicEvent, RunFollows, RunStatus, StopReason,
 };
 use yunta_domain::fold::{fold, ActiveCallFrame, RunState};
 use yunta_domain::grant::GrantProposal;
@@ -43,6 +43,7 @@ use yunta_domain::naming::{resolve_workspace_names, ResolvedWorkspaceNames};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::rag::RagReplayKey;
 use yunta_domain::scheduler::{next, next_for_call, prefix_step, project_call_state, Step};
+use yunta_domain::ticket::GitHubTicket;
 use yunta_domain::workflow::{parse_workflow, NodeKind, PromptSource, Workflow};
 use yunta_exec::command::run_confined_command;
 use yunta_forge::port::{ForgeFactory, ForgePort, StaticForgeFactory};
@@ -908,6 +909,10 @@ const DEFAULT_MAX_OBJECT_BYTES: u64 = MAX_STORED_OUTPUT_BYTES;
 
 /// Room for the plans and answers of a few hundred runs, which every list of runs reads (8 MiB).
 const RECENT_BLOB_BYTES: usize = 8 * 1024 * 1024;
+
+/// Public events read at a time when the whole feed is looked at. One page holds what a few hundred
+/// runs published, so most servers read one or two and none holds its whole feed in memory.
+const PUBLIC_FEED_PAGE: u32 = 2_000;
 
 /// Default confined command timeout in seconds for `command` nodes and `box.run`.
 const COMMAND_NODE_TIMEOUT_SECS: u64 = DEFAULT_CMD_TIMEOUT_SECS;
@@ -12458,6 +12463,68 @@ impl Engine {
             }
         }
         Ok(out)
+    }
+
+    /// Lists the runs of `ticket`, named by its fingerprint in any case: those it started and, for
+    /// a GitHub number, those whose pull request it is.
+    ///
+    /// Builds a view of those runs alone. What tells them apart is read from the first event of
+    /// each run and from the public feed, because the view of a run reads its whole log.
+    pub fn runs_of_ticket(&self, ticket: &str) -> Result<Vec<RunView>, ProtocolError> {
+        let ticket = ticket.trim();
+        let number = GitHubTicket::from_fingerprint(ticket);
+        let opened = match &number {
+            Some(number) => self.runs_that_opened(number)?,
+            None => BTreeSet::new(),
+        };
+        let started_by = |fingerprint: &Option<String>| {
+            fingerprint
+                .as_deref()
+                .is_some_and(|named| named.trim().eq_ignore_ascii_case(ticket))
+        };
+        let mut runs = Vec::new();
+        for summary in self.store.list_runs().map_err(store_err)? {
+            if !opened.contains(&summary.run) {
+                let first = self.store.events_for_run_page(&summary.run, 0, Some(1));
+                let (first, _) = first.map_err(store_err)?;
+                let started = first.first().is_some_and(|event| match &event.body {
+                    EventBody::RunCreated {
+                        work_item_fingerprint,
+                        ..
+                    } => started_by(work_item_fingerprint),
+                    _ => false,
+                });
+                if !started {
+                    continue;
+                }
+            }
+            if let Ok(run) = self.get_run(&summary.run) {
+                runs.push(run);
+            }
+        }
+        Ok(runs)
+    }
+
+    /// The runs that opened the pull request `ticket` names.
+    fn runs_that_opened(&self, ticket: &GitHubTicket) -> Result<BTreeSet<RunId>, ProtocolError> {
+        let mut runs = BTreeSet::new();
+        let mut read = 0;
+        loop {
+            let page = self.store.public_events_since(read, PUBLIC_FEED_PAGE);
+            let page = page.map_err(store_err)?;
+            let Some(last) = page.last() else {
+                return Ok(runs);
+            };
+            read = last.position;
+            runs.extend(page.into_iter().filter_map(|row| match row.event {
+                PublicEvent::PullRequestOpened { url, .. }
+                    if GitHubTicket::from_url(&url).as_ref() == Some(ticket) =>
+                {
+                    Some(row.run)
+                }
+                _ => None,
+            }));
+        }
     }
 
     /// Returns all raw events for `run_id`.

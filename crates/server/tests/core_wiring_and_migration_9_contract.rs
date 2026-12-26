@@ -1608,8 +1608,7 @@ async fn multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_contract()
         json!(RunListParams {
             all: true,
             limit: Some(1),
-            cursor: None,
-            project: None,
+            ..RunListParams::default()
         }),
     )
     .await;
@@ -1623,7 +1622,7 @@ async fn multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_contract()
             all: true,
             limit: Some(1),
             cursor: p1.next_cursor,
-            project: None,
+            ..RunListParams::default()
         }),
     )
     .await;

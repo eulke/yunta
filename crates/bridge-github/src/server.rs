@@ -889,10 +889,8 @@ async fn resolve_run_for_issue_or_pr(
         .call(
             "run.list",
             &RunListParams {
-                cursor: None,
                 limit: Some(MAX_GITHUB_NONTERMINAL_SNAPSHOT),
-                all: false,
-                project: None,
+                ..RunListParams::default()
             },
         )
         .await?;
@@ -983,7 +981,7 @@ async fn resolve_run_for_issue_or_pr(
                         cursor: cursor.clone(),
                         limit: Some(100),
                         all: true,
-                        project: None,
+                        ..RunListParams::default()
                     },
                 )
                 .await?;

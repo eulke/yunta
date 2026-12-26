@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use yunta_domain::{
-    event::{RunStatus, Surface},
-    id::Timestamp,
+    event::{Actor, EventBody, RunStatus, Surface},
+    id::{Digest, RunId, Timestamp},
 };
 use yunta_engine::engine::Engine;
 use yunta_forge::port::InMemoryForge;
@@ -1568,4 +1568,137 @@ async fn a_team_request_is_answered_without_waiting_for_its_run() {
     let ended = rpc_ok(&d, &alice, "work.list", json!({"target": asked["id"]})).await;
     assert_eq!(ended["items"][0]["run_id"], started["run_id"]);
     assert_eq!(ended["items"][0]["status"], "finished", "{ended:#}");
+}
+
+/// Starts a run of `project` for the ticket `fingerprint` names, waiting for a person to let it in.
+async fn run_for_ticket(d: &Dispatcher, fingerprint: &str, project: &str) -> RunId {
+    let known: Vec<RunId> = d
+        .engine()
+        .list_runs()
+        .unwrap()
+        .into_iter()
+        .map(|run| run.id)
+        .collect();
+    let envelope = json!({
+        "source": fingerprint.split(':').next().unwrap().to_lowercase(),
+        "external_id": fingerprint,
+        "fingerprint": fingerprint,
+        "idempotency_key": format!("{fingerprint}/{project}"),
+        "target": {"project_id": project, "workflow": "review"},
+        "payload": {"title": "Fix the cart"},
+    });
+    admin(d, "ingestion.submit", json!({"envelope": envelope})).await;
+    let started = d.engine().list_runs().unwrap();
+    let new = started
+        .into_iter()
+        .find(|run| !known.contains(&run.id))
+        .unwrap();
+    assert_eq!(new.status, RunStatus::Waiting);
+    new.id
+}
+
+/// `run.list` with a ticket answers the runs that ticket started, whatever the case of its
+/// fingerprint, and the run whose pull request has its number. It answers no run of another ticket,
+/// and what limits the list without a ticket limits it with one.
+/// Reached by: `crates/engine/src/engine.rs`, `crates/server/src/dispatch.rs`, `crates/domain/src/ticket.rs`.
+#[tokio::test]
+async fn a_ticket_lists_the_runs_it_started_and_the_run_of_its_pull_request() {
+    let (_tmp, d) = registered_repos().await;
+    let in_shop = run_for_ticket(&d, "github:Acme/App#7", "shop").await;
+    let in_mobile = run_for_ticket(&d, "github:acme/app#7", "mobile").await;
+    let opened_it = run_for_ticket(&d, "github:acme/app#3", "shop").await;
+    let opened_another = run_for_ticket(&d, "github:acme/other#3", "shop").await;
+    run_for_ticket(&d, "github:acme/app#70", "shop").await;
+    run_for_ticket(&d, "github:acme/other#7", "shop").await;
+    let in_jira = run_for_ticket(&d, "jira:acme:PAY-7", "shop").await;
+    for (run, repository) in [
+        (&opened_it, "acme/app"),
+        (&opened_another, "acme/other-app"),
+    ] {
+        let opened = EventBody::PullRequestOpened {
+            number: 7,
+            url: format!("https://github.com/{repository}/pull/7"),
+            receipt: Digest::of_bytes(b"receipt"),
+            head_branch: "yunta/fix".into(),
+            base_branch: "main".into(),
+        };
+        d.engine()
+            .store_arc()
+            .append_next_batch(
+                run,
+                Timestamp::from_millis(1_760_000_000_001),
+                vec![(Actor::engine(), opened)],
+            )
+            .unwrap();
+    }
+
+    let list = async |auth: &AuthContext, params: Value| -> Vec<String> {
+        let page = rpc_ok(&d, auth, "run.list", params).await;
+        let runs = page["items"].as_array().unwrap().iter();
+        let mut runs: Vec<_> = runs
+            .map(|run| run["id"].as_str().unwrap().to_owned())
+            .collect();
+        runs.sort();
+        runs
+    };
+    let ids = |runs: &[&RunId]| -> Vec<String> {
+        let mut runs: Vec<_> = runs.iter().map(|run| run.to_string()).collect();
+        runs.sort();
+        runs
+    };
+    let everybody = user("admin", Role::Admin);
+    for ticket in ["github:acme/app#7", "GitHub:ACME/app#7"] {
+        assert_eq!(
+            list(&everybody, json!({"ticket": ticket})).await,
+            ids(&[&in_shop, &in_mobile, &opened_it]),
+            "{ticket}"
+        );
+    }
+    assert_eq!(
+        list(&everybody, json!({"ticket": "jira:Acme:pay-7"})).await,
+        ids(&[&in_jira])
+    );
+    assert_eq!(
+        list(&everybody, json!({"ticket": "github:acme/app#8"})).await,
+        ids(&[])
+    );
+
+    let ticket = "github:acme/app#7";
+    assert_eq!(
+        list(&everybody, json!({"ticket": ticket, "project": "mobile"})).await,
+        ids(&[&in_mobile])
+    );
+    let of_shop = AuthContext::remote_principal("ci".into(), Role::Admin, Some("shop".into()));
+    assert_eq!(
+        list(&of_shop, json!({"ticket": ticket})).await,
+        ids(&[&in_shop, &opened_it])
+    );
+
+    admin(&d, "run.close", json!({"run_id": in_shop})).await;
+    assert_eq!(
+        list(&everybody, json!({"ticket": ticket})).await,
+        ids(&[&in_mobile, &opened_it])
+    );
+    assert_eq!(
+        list(&everybody, json!({"ticket": ticket, "all": true})).await,
+        ids(&[&in_shop, &in_mobile, &opened_it])
+    );
+
+    admin(
+        &d,
+        "workspace.save",
+        json!({"workspace": {
+            "id": "apps", "name": "Apps", "projects": ["shop", "mobile"],
+            "members": [{"subject": "bob", "project": "mobile", "access": "read"}]
+        }}),
+    )
+    .await;
+    assert_eq!(
+        list(
+            &user("bob", Role::Viewer),
+            json!({"ticket": ticket, "all": true})
+        )
+        .await,
+        ids(&[&in_mobile])
+    );
 }

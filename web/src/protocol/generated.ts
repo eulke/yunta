@@ -3149,6 +3149,7 @@ export type RunListParams = {
   cursor?: string | null | undefined;
   limit?: number | null | undefined;
   project?: string | null | undefined;
+  ticket?: string | null | undefined;
 };
 
 export type RunModels = {

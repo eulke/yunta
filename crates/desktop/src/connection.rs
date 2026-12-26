@@ -1141,9 +1141,8 @@ async fn fetch_all_runs_pages(
                 Method::RunList,
                 json!(RunListParams {
                     cursor: cursor.clone(),
-                    limit: None,
                     all: true,
-                    project: None,
+                    ..RunListParams::default()
                 }),
             )
             .await?;
