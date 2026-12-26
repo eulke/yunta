@@ -1846,17 +1846,22 @@ impl RunOnGitHub {
     /// The status the bridge answers GitHub with once the person comments `text` on the issue.
     /// The same `comment` is the same delivery.
     async fn comments(&self, comment: u64, text: &str) -> u16 {
-        let alice = serde_json::json!({ "id": 10, "login": "alice", "type": "User" });
+        self.comments_as("alice", comment, text).await
+    }
+
+    /// As [`Self::comments`], from the GitHub account `login`. The bridge knows only `alice`.
+    async fn comments_as(&self, login: &str, comment: u64, text: &str) -> u16 {
+        let person = serde_json::json!({ "id": 10, "login": login, "type": "User" });
         let body = serde_json::json!({
             "action": "created",
             "repository": { "full_name": "acme/app" },
-            "sender": alice,
+            "sender": person,
             "issue": { "number": 42, "title": "Add feature" },
             "comment": {
                 "id": comment,
                 "body": text,
                 "author_association": "MEMBER",
-                "user": alice,
+                "user": person,
             },
         });
         let body = body.to_string();
@@ -1964,9 +1969,118 @@ async fn a_command_on_github_leaves_one_comment_with_what_it_applied() {
     github.stop().await;
 }
 
+/// The comment that answers a command with `lines`, each as code.
+fn answer(lines: &[&str]) -> String {
+    let items: String = lines.iter().map(|line| format!("- `{line}`\n")).collect();
+    format!("{items}\n<!-- yunta:bridge-github -->")
+}
+
+/// A person whose command is refused reads why on the same issue, in one comment that names the
+/// command: one nobody can read, a model and a step that are not there, a decision somebody
+/// answered first. The words are the ones the shell prints, and the delivery counts as handled.
+/// The run keeps its log, and the same delivery again says nothing and runs nothing, even when
+/// the command would be taken by then. A person the bridge does not know is told nothing.
+///
+/// Reached by: `crates/client/src/bridge.rs`, `crates/bridge-github/src/server.rs`, `crates/render/src/plan.rs`, `crates/server/src/dispatch.rs`
+#[tokio::test]
+async fn a_command_refused_on_github_is_answered_there_once() {
+    let (sent, mut said) = tokio::sync::mpsc::unbounded_channel();
+    let github = RunOnGitHub::with(axum::routing::post(
+        move |axum::extract::Path(number): axum::extract::Path<u64>,
+              axum::Json(body): axum::Json<serde_json::Value>| async move {
+            if let Some(answer) = answer_to_a_command(&body) {
+                sent.send((number, answer)).unwrap();
+            }
+            let made = axum::Json(serde_json::json!({ "id": 1 }));
+            (axum::http::StatusCode::CREATED, made)
+        },
+    ))
+    .await;
+    let log = || github.engine.events_for_run(&github.run).unwrap().len();
+    let decision = github.engine.get_run(&github.run).unwrap().decisions[0]
+        .id
+        .clone();
+    let before = log();
+
+    let early = "/yunta resume --model claude/claude-haiku-5-5";
+    let no_node = format!(
+        "fix: run '{}' has no node 'nowhere'; name a node of its workflow",
+        github.run
+    );
+    let refused = [
+        (
+            "/yunta stopp",
+            vec![
+                "invalid [invalid_bridge_command]: /yunta stopp",
+                "fix: error: unrecognized subcommand 'stopp'",
+                "tip: a similar subcommand exists: 'stop'",
+                "Usage: /yunta [OPTIONS] <COMMAND>",
+            ],
+        ),
+        (
+            "Not that one.\n\n/yunta decide retry --model acme/haiku the quota is out",
+            vec![
+                "invalid [unknown_provider]: /yunta decide retry --model acme/haiku the quota is \
+                 out",
+                "fix: There is no provider 'acme'. Use one of: claude, codex, antigravity.",
+            ],
+        ),
+        (
+            "/yunta grant 5 --cap visits --node nowhere",
+            vec![
+                "invalid [unknown_node]: /yunta grant 5 --cap visits --node nowhere",
+                &no_node,
+            ],
+        ),
+        (
+            early,
+            vec![
+                "invalid [failure_waits]: /yunta resume --model claude/claude-haiku-5-5",
+                "fix: plan failed and waits for an answer. Answer it with retry and the model.",
+            ],
+        ),
+    ];
+    for (delivery, (command, lines)) in (1..).zip(refused) {
+        assert_eq!(github.comments(delivery, command).await, 200, "{command}");
+        assert_eq!(
+            within("GitHub getting why a command is refused", said.recv()).await,
+            Some((42, answer(&lines)))
+        );
+        assert_eq!(github.comments(delivery, command).await, 409, "{command}");
+    }
+    assert_eq!(github.comments_as("mallory", 11, "/yunta stopp").await, 400);
+    assert_eq!(github.comments_as("mallory", 12, "/yunta stop").await, 403);
+    assert_eq!(log(), before, "a refused command changes nothing");
+
+    let retry = "/yunta decide retry --model claude/claude-haiku-5-5";
+    assert_eq!(github.comments(21, retry).await, 200);
+    let goes_on = answer(&["goes on with Haiku 5.5"]);
+    assert_eq!(
+        within("GitHub getting what the retry applied", said.recv()).await,
+        Some((42, goes_on)),
+        "nothing was said of a delivery sent again, or to a person the bridge does not know"
+    );
+    github.works().await;
+    let late = format!("/yunta decide --decision {decision} stop");
+    assert_eq!(github.comments(22, &late).await, 200);
+    let title = format!("conflict [decision_already_resolved]: {late}");
+    let why = format!("fix: decision '{decision}' was already answered with 'retry' by 'alice'");
+    assert_eq!(
+        within("GitHub getting who answered first", said.recv()).await,
+        Some((42, answer(&[&title, &why])))
+    );
+
+    assert_eq!(github.comments(23, "/yunta stop").await, 200);
+    let stopped = log();
+    assert_eq!(github.comments(4, early).await, 409);
+    assert_eq!(log(), stopped, "a refused command does not run later");
+    assert!(said.try_recv().is_err(), "nothing else is said");
+    github.stop().await;
+}
+
 /// GitHub that is slow to take the comment on what a command applied, and then refuses it,
 /// changes nothing: the bridge answers the delivery at once, and the same delivery again neither
-/// runs the command nor comments a second time.
+/// runs the command nor comments a second time. The same holds for a command that is refused.
 ///
 /// Reached by: `crates/bridge-github/src/server.rs`, `crates/server/src/dispatch.rs`
 #[tokio::test]
@@ -2008,5 +2122,22 @@ async fn a_comment_github_refuses_changes_nothing_of_its_command() {
     .await;
     let comment = "- `granted the run 7 more node visits`\n\n<!-- yunta:bridge-github -->";
     assert_eq!(said.as_deref(), Some(comment));
+
+    let refused = "/yunta grant 5 --cap bananas";
+    let log = github.engine.events_for_run(&github.run).unwrap().len();
+    assert_eq!(github.comments(3, refused).await, 200);
+    let said = within("the bridge saying why the grant is refused", tried.recv()).await;
+    let lines = [
+        "invalid [invalid_cap]: /yunta grant 5 --cap bananas",
+        "fix: unknown cap 'bananas'; expected one of tokens, session_tokens, wall_time, visits, \
+         memory, processes, disk",
+    ];
+    assert_eq!(said, Some(answer(&lines)));
+    assert_eq!(github.comments(3, refused).await, 409);
+    refuses.notify_waiters();
+    assert_eq!(github.comments(3, refused).await, 409);
+    let after = github.engine.events_for_run(&github.run).unwrap().len();
+    assert_eq!(after, log, "a refused command changes nothing");
+    assert!(tried.try_recv().is_err(), "nothing else is said");
     github.stop().await;
 }
