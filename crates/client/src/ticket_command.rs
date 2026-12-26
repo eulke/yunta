@@ -1,0 +1,508 @@
+//! A `/yunta` command written on a ticket, and the run it goes to.
+//!
+//! One ticket can have a run in each of several projects. A command that names no run goes by what
+//! the runs are doing: `stop` means one that works or waits, `resume` one that stopped, `decide` the
+//! one that waits for the answer. When several fit, nothing is sent: the ticket gets a question with
+//! the person's own command once per run. Taking the newest run instead would send an answer or a
+//! message to work the person did not mean, and nobody would see it.
+//!
+//! Every ticket connector uses it. It reaches neither the daemon nor the ticket: the connector reads
+//! the runs of the ticket, sends the command and posts the question.
+
+use yunta_domain::event::RunStatus;
+use yunta_domain::id::{RunId, RunRef, RunRefMatch};
+use yunta_protocol::error::ProtocolError;
+use yunta_protocol::views::RunView;
+
+use crate::bridge::{command_line, parse_bridge_command_args_with_run, BridgeCommand};
+
+/// The flag that names a run on a ticket.
+const RUN_FLAG: &str = "--run";
+
+/// Bytes of a question that repeats the command for each run. Jira takes 32,768 characters in a
+/// comment, and a connector adds its own mark after the question.
+const LONGEST_QUESTION: usize = 30_000;
+
+/// A command as a person wrote it on a ticket, with the run they named, if any.
+/// Not [`BridgeCommand`], which says what to do and not to which run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketCommand {
+    pub command: BridgeCommand,
+    /// The id of a run or its last characters.
+    pub run: Option<String>,
+    /// What follows `/yunta`, without the flag that names a run. A question repeats it.
+    line: String,
+}
+
+/// Where a command goes among the runs of its ticket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunChoice {
+    Run(RunId),
+    /// Nothing is sent, and the ticket gets this question.
+    Ask(RunQuestion),
+}
+
+/// What the ticket gets when a command does not say which of its runs it means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunQuestion {
+    /// Why nothing was sent: `several_runs` or `unknown_run`.
+    pub reason: &'static str,
+    /// Markdown, with the command to send for each run.
+    pub text: String,
+}
+
+impl TicketCommand {
+    /// Reads the first command line of a comment, outside its code blocks. `None` when it has none.
+    ///
+    /// `--run` is read before the words of a command begin and also at the end of the line, where a
+    /// person tends to add it. In the middle of the words it is one of them.
+    pub fn read(comment: &str) -> Result<Option<Self>, ProtocolError> {
+        let Some(line) = command_line(comment)? else {
+            return Ok(None);
+        };
+        let (named, command) = parse_bridge_command_args_with_run(line)?;
+        let starts_a_run = matches!(command, BridgeCommand::Run { .. });
+        if named.is_some() && starts_a_run {
+            return Err(ProtocolError::invalid(
+                "unsupported_run_flag",
+                "`/yunta run` starts a run of its own, so it takes no `--run`",
+            ));
+        }
+        let mut words = shlex::split(line).unwrap_or_default();
+        let place = match named {
+            Some(_) => words.iter().position(|word| is_run_flag(word)),
+            None if starts_a_run => None,
+            None => run_flag_at_the_end(&words),
+        };
+        let Some(place) = place else {
+            return Ok(Some(Self {
+                command,
+                run: None,
+                line: line.trim().to_owned(),
+            }));
+        };
+        let run = take_run_flag(&mut words, place);
+        let line = shlex::try_join(words.iter().map(String::as_str))
+            .map_err(|error| ProtocolError::invalid("invalid_bridge_command", error.to_string()))?;
+        let (_, command) = parse_bridge_command_args_with_run(&line)?;
+        Ok(Some(Self { command, run, line }))
+    }
+
+    /// Chooses among `runs`, the runs of the ticket in any order. `None` when it has none.
+    ///
+    /// With no run the command fits, it goes to the newest one and the daemon says why that run
+    /// cannot take it.
+    #[must_use]
+    pub fn choose_run(&self, runs: &[RunView]) -> Option<RunChoice> {
+        let mut runs: Vec<&RunView> = runs.iter().collect();
+        runs.sort_by(|a, b| b.id.cmp(&a.id));
+        let newest = runs.first()?;
+        let fitting: Vec<&RunView> = runs.iter().copied().filter(|run| self.fits(run)).collect();
+        if let Some(named) = &self.run {
+            let ids = runs.iter().map(|run| run.id.clone());
+            let found = RunRef::parse(named).map(|named| named.resolve_unique(ids));
+            if let Ok(RunRefMatch::Unique(run)) = found {
+                return Some(RunChoice::Run(run));
+            }
+            let opening = "The `--run` of this command does not name one of this ticket's runs, so nothing was sent.";
+            let offered = if fitting.is_empty() { &runs } else { &fitting };
+            return Some(RunChoice::Ask(RunQuestion {
+                reason: "unknown_run",
+                text: self.question(opening, offered),
+            }));
+        }
+        Some(match fitting.as_slice() {
+            [] => RunChoice::Run(newest.id.clone()),
+            [only] => RunChoice::Run(only.id.clone()),
+            several => {
+                let opening = format!(
+                    "This ticket has {} runs that can take this command, so nothing was sent.",
+                    several.len()
+                );
+                RunChoice::Ask(RunQuestion {
+                    reason: "several_runs",
+                    text: self.question(&opening, several),
+                })
+            }
+        })
+    }
+
+    /// Whether the state of `run` is one this command acts on.
+    fn fits(&self, run: &RunView) -> bool {
+        match &self.command {
+            BridgeCommand::Decide { decision, .. } | BridgeCommand::Note { decision, .. } => {
+                (run.decisions.iter()).any(|held| match decision {
+                    Some(decision) => held.id == *decision,
+                    None => held.open,
+                })
+            }
+            BridgeCommand::Stop => matches!(run.status, RunStatus::Running | RunStatus::Waiting),
+            BridgeCommand::Resume { .. } => run.status == RunStatus::Stopped,
+            // Words sent to the wrong run make an agent do the wrong thing, so `say` counts every
+            // run that is not over, also those with no agent at work.
+            BridgeCommand::Say { .. } | BridgeCommand::Close | BridgeCommand::Grant { .. } => {
+                !run.status.is_final()
+            }
+            BridgeCommand::Run { .. } => false,
+        }
+    }
+
+    /// One line per run. Each command stands inside its line and not at the start of one, where a
+    /// connector that reads its own comment back would take it for a person's.
+    fn question(&self, opening: &str, runs: &[&RunView]) -> String {
+        let list = |ask: &str, command: &dyn Fn(&str) -> String| {
+            let mut text = format!("{opening} {ask}\n");
+            for run in runs {
+                text.push_str(&format!(
+                    "\n- {} is {}: {}",
+                    run_name(run),
+                    run.status.as_str(),
+                    code(&command(run.id.short_id()))
+                ));
+            }
+            text
+        };
+        let whole = list("Send it again for the run you mean:", &|run| {
+            format!("/yunta {RUN_FLAG} {run} {}", self.line)
+        });
+        if whole.len() <= LONGEST_QUESTION {
+            return whole;
+        }
+        list(
+            "Send it again with the flag of the run you mean, right after `/yunta`:",
+            &|run| format!("{RUN_FLAG} {run}"),
+        )
+    }
+}
+
+/// How a comment on a ticket names a run: its short id, its project and its workflow, because the
+/// ticket can have a run in another project.
+#[must_use]
+pub fn run_name(run: &RunView) -> String {
+    let project = run.project.as_ref().map(|project| format!("`{project}`, "));
+    format!(
+        "`{}` ({}`{}`)",
+        run.id.short_id(),
+        project.unwrap_or_default(),
+        run.workflow
+    )
+}
+
+fn is_run_flag(word: &str) -> bool {
+    word == RUN_FLAG || is_whole_run_flag(word)
+}
+
+fn is_whole_run_flag(word: &str) -> bool {
+    word.strip_prefix(RUN_FLAG)
+        .is_some_and(|rest| rest.starts_with('='))
+}
+
+/// The place of a `--run` that ends the line and names what can be a run.
+fn run_flag_at_the_end(words: &[String]) -> Option<usize> {
+    let last = words.len().checked_sub(1)?;
+    let place = if is_whole_run_flag(words.get(last)?) {
+        last
+    } else {
+        last.checked_sub(1)
+            .filter(|place| words.get(*place).is_some_and(|word| word == RUN_FLAG))?
+    };
+    let named = take_run_flag(&mut words.to_vec(), place)?;
+    RunRef::parse(named).is_ok().then_some(place)
+}
+
+fn take_run_flag(words: &mut Vec<String>, place: usize) -> Option<String> {
+    let flag = words.remove(place);
+    match flag.split_once('=') {
+        Some((_, named)) => Some(named.to_owned()),
+        None => (place < words.len()).then(|| words.remove(place)),
+    }
+}
+
+/// `text` as inline code, inside more backticks than it holds together.
+fn code(text: &str) -> String {
+    let held = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(held + 1);
+    if held == 0 {
+        format!("{fence}{text}{fence}")
+    } else {
+        format!("{fence} {text} {fence}")
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use yunta_domain::document::TokenTotals;
+    use yunta_domain::id::DecisionId;
+
+    /// A run of a ticket: its project, its status and its decisions, each with whether it is open.
+    type Of<'a> = (&'a str, RunStatus, &'a [(&'a DecisionId, bool)]);
+
+    /// The runs of a ticket, oldest first.
+    fn runs(of: &[Of]) -> Vec<RunView> {
+        let run = |(place, (project, status, decisions)): (usize, &Of)| {
+            let decision = |(id, open): &(&DecisionId, bool)| json!({"id": id, "kind": "gate", "node": "approve", "open": open, "note_count": 0});
+            let decisions: Vec<_> = decisions.iter().map(decision).collect();
+            let usage = json!({
+                "tokens": TokenTotals::default(), "weighted_tokens": 0, "cap": 0,
+                "cache_hit_rate": 0.0,
+            });
+            serde_json::from_value(json!({
+                "id": id(place), "revision": 1, "workflow": "yunta/fix", "status": status,
+                "base_sha": "", "head_commit": "", "route": {"nodes": []}, "tasks": [],
+                "decisions": decisions, "findings": [], "sessions": [], "usage": usage, "trees": [],
+                "delivery": [], "project": project,
+            }))
+            .unwrap()
+        };
+        of.iter().enumerate().map(run).collect()
+    }
+
+    fn id(place: usize) -> RunId {
+        RunId::parse(format!("01JGT5Z0Q7W8E9R4F2K9QA00{place:02}")).unwrap()
+    }
+
+    fn read(line: &str) -> TicketCommand {
+        TicketCommand::read(line).unwrap().unwrap()
+    }
+
+    fn goes_to(run: &RunId) -> Option<RunChoice> {
+        Some(RunChoice::Run(run.clone()))
+    }
+
+    /// The commands a question offers, one per line of a run.
+    fn offered(choice: &Option<RunChoice>, reason: &str) -> Vec<String> {
+        let Some(RunChoice::Ask(question)) = choice else {
+            panic!("no question: {choice:?}");
+        };
+        assert_eq!(question.reason, reason);
+        let lines = question.text.lines().filter(|line| line.starts_with("- "));
+        lines
+            .map(|line| {
+                let (_, command) = line.split_once(": ").unwrap();
+                command.trim_matches('`').trim().to_owned()
+            })
+            .collect()
+    }
+
+    /// Without `--run`, a command goes to the one run of the ticket whose state it acts on, asks when
+    /// several fit and goes to the newest when none does.
+    /// Reached by: `crates/bridge-github/src/server.rs`, `crates/bridge-jira/src/lib.rs`
+    #[test]
+    fn a_command_goes_by_what_the_runs_of_the_ticket_are_doing() {
+        use RunStatus::{Closed, Finished, Running, Stopped, Waiting};
+        let (first, second) = (
+            DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap(),
+            DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAW").unwrap(),
+        );
+        let decide = format!("/yunta decide --decision {first} approve");
+        let note = format!("/yunta note --decision {first} plan Keep it small");
+
+        let at_work = runs(&[
+            ("shop", Waiting, &[(&first, true)]),
+            ("mobile", Running, &[(&second, false)]),
+            ("api", Stopped, &[]),
+            ("web", Finished, &[]),
+        ]);
+        let shop_and_mobile = vec![id(1), id(0)];
+        let not_over = vec![id(2), id(1), id(0)];
+        for (line, expected) in [
+            ("/yunta decide approve", vec![id(0)]),
+            ("/yunta note plan Keep it small", vec![id(0)]),
+            (&decide, vec![id(0)]),
+            (&note, vec![id(0)]),
+            ("/yunta resume", vec![id(2)]),
+            ("/yunta stop", shop_and_mobile),
+            ("/yunta say hold on", not_over.clone()),
+            ("/yunta close", not_over.clone()),
+            ("/yunta grant 50000", not_over),
+        ] {
+            let choice = read(line).choose_run(&at_work);
+            if let [only] = expected.as_slice() {
+                assert_eq!(choice, goes_to(only), "{line}");
+                continue;
+            }
+            let named = offered(&choice, "several_runs");
+            let named: Vec<_> = named.iter().map(|line| read(line)).collect();
+            let answers: Vec<_> = named
+                .iter()
+                .map(|named| named.choose_run(&at_work))
+                .collect();
+            let expected: Vec<_> = expected.iter().map(goes_to).collect();
+            assert_eq!(answers, expected, "{line}");
+        }
+
+        // A run that holds an answered decision still gets the command that names it.
+        let answered = runs(&[
+            ("shop", Running, &[(&first, false)]),
+            ("mobile", Waiting, &[(&second, true)]),
+        ]);
+        assert_eq!(read(&decide).choose_run(&answered), goes_to(&id(0)));
+
+        let over = runs(&[("shop", Finished, &[]), ("mobile", Closed, &[])]);
+        for line in ["/yunta stop", "/yunta say hold on", "/yunta decide approve"] {
+            assert_eq!(read(line).choose_run(&over), goes_to(&id(1)), "{line}");
+        }
+        assert_eq!(read("/yunta stop").choose_run(&[]), None);
+    }
+
+    /// `--run` finds a run of the ticket by its id or its last characters, whatever its state, and
+    /// asks when it finds none.
+    /// Reached by: `crates/bridge-github/src/server.rs`, `crates/bridge-jira/src/lib.rs`
+    #[test]
+    fn a_named_run_is_one_of_the_ticket_or_a_question() {
+        let of_ticket = runs(&[
+            ("shop", RunStatus::Finished, &[]),
+            ("mobile", RunStatus::Running, &[]),
+            ("api", RunStatus::Waiting, &[]),
+        ]);
+        for named in [id(0).as_str(), id(0).short_id(), "qa0000", "0000"] {
+            assert_eq!(
+                read(&format!("/yunta stop --run {named}")).choose_run(&of_ticket),
+                goes_to(&id(0)),
+                "{named}"
+            );
+        }
+        for named in ["VWXY01", "not-a-run", "A000"] {
+            let choice = read(&format!("/yunta --run {named} stop")).choose_run(&of_ticket);
+            assert_eq!(
+                offered(&choice, "unknown_run"),
+                ["/yunta --run QA0002 stop", "/yunta --run QA0001 stop"],
+                "{named}"
+            );
+        }
+        // With no run the command fits, the question shows the runs there are.
+        let choice = read("/yunta resume --run VWXY01").choose_run(&of_ticket);
+        assert_eq!(offered(&choice, "unknown_run").len(), 3);
+        assert_eq!(read("/yunta stop --run VWXY01").choose_run(&[]), None);
+    }
+
+    /// The question says of each run what a person needs to tell it from the others, and holds no
+    /// line a connector takes for a command.
+    /// Reached by: `crates/bridge-github/src/server.rs`, `crates/bridge-jira/src/lib.rs`
+    #[test]
+    fn a_question_names_each_run_with_its_command() {
+        let mut of_ticket = runs(&[
+            ("shop", RunStatus::Running, &[]),
+            ("mobile", RunStatus::Waiting, &[]),
+        ]);
+        let Some(RunChoice::Ask(question)) = read("Wait.\n/yunta stop").choose_run(&of_ticket)
+        else {
+            panic!("two runs are at work");
+        };
+        assert_eq!(
+            question.text,
+            "This ticket has 2 runs that can take this command, so nothing was sent. \
+             Send it again for the run you mean:\n\
+             \n- `QA0001` (`mobile`, `yunta/fix`) is waiting: `/yunta --run QA0001 stop`\
+             \n- `QA0000` (`shop`, `yunta/fix`) is running: `/yunta --run QA0000 stop`"
+        );
+        assert_eq!(TicketCommand::read(&question.text).unwrap(), None);
+
+        // A command too long to repeat is asked for with its flag alone.
+        let long = format!("/yunta say {}", "word ".repeat(LONGEST_QUESTION / 5));
+        let choice = read(&long).choose_run(&of_ticket);
+        assert_eq!(
+            offered(&choice, "several_runs"),
+            ["--run QA0001", "--run QA0000"]
+        );
+
+        let run = of_ticket.first_mut().unwrap();
+        run.project = None;
+        assert_eq!(run_name(run), "`QA0000` (`yunta/fix`)");
+    }
+
+    /// Whatever the words of a command, the line a question offers reads back as that command for
+    /// that run.
+    /// Reached by: `crates/client/src/bridge.rs`
+    #[test]
+    fn an_offered_command_reads_back_as_the_same_command() {
+        let of_ticket = runs(&[
+            ("shop", RunStatus::Running, &[]),
+            ("mobile", RunStatus::Running, &[]),
+        ]);
+        for written in [
+            "stop",
+            "close",
+            "grant '1h 30m' --cap wall-time --node build",
+            "say hold on",
+            "say --interrupt",
+            "say --interrupt --session build it\\'s \"not ready\"",
+            "say use --strict and --run to pick one",
+            "say -- --session is a word here",
+            "say run `cargo test` and ``this``",
+            "say $HOME * ~ ! ; | & (x) \\\\ \"a  b\"",
+            "say '#42' is the one",
+        ] {
+            for line in [
+                format!("/yunta {written}"),
+                format!("/yunta --run VWXY01 {written}"),
+                format!("/yunta --run=VWXY01 {written}"),
+            ] {
+                let command = read(&line);
+                let Some(RunChoice::Ask(question)) = command.choose_run(&of_ticket) else {
+                    panic!("two runs are at work: {line}");
+                };
+                for (run, offered) in ["QA0001", "QA0000"]
+                    .iter()
+                    .zip(question.text.lines().skip(2))
+                {
+                    let (_, code) = offered.split_once(": `").unwrap();
+                    let again = read(code.trim_matches('`').trim());
+                    assert_eq!(again.command, command.command, "{offered}");
+                    assert_eq!(again.run.as_deref(), Some(*run), "{offered}");
+                }
+            }
+        }
+    }
+
+    /// Where a person can write `--run`: before the words, or after them at the end of the line.
+    /// Reached by: `crates/client/src/bridge.rs`
+    #[test]
+    fn a_run_is_named_before_the_words_or_at_the_end() {
+        let said = |line: &str| {
+            let read = read(line);
+            let BridgeCommand::Say { message, .. } = read.command else {
+                panic!("not a message: {line}");
+            };
+            (read.run, message.unwrap())
+        };
+        let named = Some("4F2K9Q".to_owned());
+        for line in [
+            "/yunta --run 4F2K9Q say hold on",
+            "/yunta say --run 4F2K9Q hold on",
+            "/yunta say --run=4F2K9Q hold on",
+            "/yunta say hold on --run 4F2K9Q",
+            "/yunta say hold on --run=4F2K9Q",
+        ] {
+            assert_eq!(said(line), (named.clone(), "hold on".into()), "{line}");
+        }
+        for (line, words) in [
+            (
+                "/yunta say add --run 4F2K9Q to the help",
+                "add --run 4F2K9Q to the help",
+            ),
+            ("/yunta say explain --run", "explain --run"),
+            ("/yunta say explain --run please", "explain --run please"),
+            ("/yunta say 'explain --run 4F2K9Q'", "explain --run 4F2K9Q"),
+        ] {
+            assert_eq!(said(line), (None, words.into()), "{line}");
+        }
+        for line in [
+            "/yunta decide approve --run 4F2K9Q looks good",
+            "/yunta decide approve looks good --run 4F2K9Q",
+            "/yunta note plan Keep it small --run 4F2K9Q",
+            "/yunta stop --run 4F2K9Q",
+            "/yunta grant 50000 --run 4F2K9Q --node build",
+        ] {
+            assert_eq!(read(line).run, named, "{line}");
+        }
+
+        let refused = TicketCommand::read("/yunta run --run 4F2K9Q yunta/fix").unwrap_err();
+        assert_eq!(refused.rule.as_deref(), Some("unsupported_run_flag"));
+        assert!(TicketCommand::read("/yunta --run '' stop").is_err());
+        assert_eq!(TicketCommand::read("Looks good to me").unwrap(), None);
+    }
+}

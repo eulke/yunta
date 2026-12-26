@@ -25,10 +25,10 @@ use yunta_protocol::methods::{
     AckResult, DecisionNoteParams, DecisionResolveParams, DecisionResolveResult,
     DecisionSubmission, DelegatedActor, EventsAckParams, EventsSincePage, EventsSinceParams,
     PublicEventRecord, ResumeSubmission, Role, RunActionParams, RunGrantParams, RunGrantResult,
-    RunIdParams, RunResumeParams, SessionMessageParams, TokenCreateParams, TokenCreatedView,
-    TokenPurpose,
+    RunIdParams, RunListParams, RunResumeParams, SessionMessageParams, TokenCreateParams,
+    TokenCreatedView, TokenPurpose,
 };
-use yunta_protocol::views::{DecisionView, RunView};
+use yunta_protocol::views::{DecisionView, Page, RunView};
 
 use crate::http::HttpClient;
 
@@ -260,6 +260,13 @@ enum RawBridgeSubcommand {
 ///
 /// Returns `Ok(None)` when no `/yunta` command line is present.
 pub fn parse_bridge_command(body: &str) -> Result<Option<BridgeCommand>, ProtocolError> {
+    command_line(body)?
+        .map(parse_bridge_command_args)
+        .transpose()
+}
+
+/// What follows `/yunta` on the first line of `body` that begins with it, outside code blocks.
+pub(crate) fn command_line(body: &str) -> Result<Option<&str>, ProtocolError> {
     let mut in_fence = false;
     for raw_line in body.lines() {
         let trimmed = raw_line.trim();
@@ -274,7 +281,7 @@ pub fn parse_bridge_command(body: &str) -> Result<Option<BridgeCommand>, Protoco
             .strip_prefix("/yunta ")
             .or_else(|| trimmed.strip_prefix("/yunta\t"))
         {
-            return parse_bridge_command_args(rest).map(Some);
+            return Ok(Some(rest));
         }
         if trimmed == "/yunta" {
             return Err(ProtocolError::invalid(
@@ -306,7 +313,7 @@ fn read_model(written: Option<String>) -> Result<Option<ModelPick>, ProtocolErro
 }
 
 /// Parses the argument string following `/yunta` alongside an optional global `--run <ref>`
-/// selector (used by channel-level Slack slash commands where Slack omits `thread_ts`).
+/// selector, for a Slack channel, where Slack omits `thread_ts`, and for a ticket.
 pub fn parse_bridge_command_args_with_run(
     args_str: &str,
 ) -> Result<(Option<String>, BridgeCommand), ProtocolError> {
@@ -515,6 +522,22 @@ pub enum BridgeCommandOutcome {
     CapGranted {
         granted: String,
     },
+}
+
+/// The runs of the ticket named by `fingerprint`, over or not. A connector asks each time instead
+/// of keeping them: the daemon's log says it, also after a restart and for a run another surface
+/// started.
+pub async fn runs_of_ticket(
+    client: &HttpClient,
+    fingerprint: String,
+) -> Result<Vec<RunView>, ProtocolError> {
+    let of_ticket = RunListParams {
+        all: true,
+        ticket: Some(fingerprint),
+        ..RunListParams::default()
+    };
+    let runs: Page<RunView> = client.call("run.list", &of_ticket).await?;
+    Ok(runs.items)
 }
 
 /// Resolves the target open decision on `run_id`, refusing with a clear listing
