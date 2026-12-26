@@ -71,9 +71,9 @@ pub(crate) struct Place {
     pub(crate) loads: LoadsPolicy,
     pub(crate) seats: Vec<Seat>,
     pub(crate) distinct: Option<Distinct>,
-    /// What each reviewer whose review stays ran, by its role: no pick reaches it, and the others
-    /// must differ from it. Empty but in the check of a live run, which fills it.
-    pub(crate) reviewed: BTreeMap<RunnerName, ExactModel>,
+    /// The models that wrote each review that stays, by its reviewer's role: no pick reaches it,
+    /// and the others must differ from it. Empty but in the check of a live run, which fills it.
+    pub(crate) reviewed: BTreeMap<RunnerName, Vec<ExactModel>>,
 }
 
 /// One session a step opens and the models it can launch with, in order.

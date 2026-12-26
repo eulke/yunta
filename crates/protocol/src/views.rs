@@ -305,7 +305,7 @@ pub struct DecisionView {
     pub stopped_on: Option<StoppedSessionView>,
 }
 
-/// The session a run cannot go on with, so a person can pick another model for it.
+/// The step a run cannot go on with, so a person can pick another model for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StoppedSessionView {
     pub step: NodePath,
@@ -315,8 +315,10 @@ pub struct StoppedSessionView {
     /// takes several reviewers from it, and they must differ.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<RunnerName>,
+    /// The provider of `model`.
     pub provider: ProviderId,
-    /// The model it ran, when the run knows it.
+    /// The model a plain retry starts on, when the run knows it: the first one of the step's line,
+    /// whoever ran last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ExactModel>,
     /// The models a provider refused the last time this run asked for them, so no screen proposes

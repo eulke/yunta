@@ -2644,13 +2644,13 @@ async fn a_link_that_makes_no_sense_is_no_link() {
     };
     engine.worker_append_events(&batch).unwrap();
     let run = engine.get_run(&run.id).unwrap();
-    let ours = &run.sessions[2..];
+    let ours = &run.sessions[..7];
     let from: Vec<_> = ours.iter().map(|it| it.goes_on_from.clone()).collect();
     assert_eq!(
         from,
         [None, Some(id(1)), None, None, None, None, Some(id(6))]
     );
-    let took: Vec<_> = takeovers(&run).split_off(2);
+    let took = &takeovers(&run)[..7];
     let from_the_first = Some(("Opus 5.6", RelayCause::OutOfQuota));
     assert_eq!(took, [None, from_the_first, None, None, None, None, None]);
 }
@@ -2684,8 +2684,8 @@ async fn a_review_is_by_every_model_that_wrote_part_of_it() {
     let asks = failure(&engine, &run);
     assert_eq!(
         asks.question,
-        "review failed: reviewer-alt and reviewer both ran on Haiku 5.5, and this step asks for \
-         different models."
+        "review failed: reviewer-alt and reviewer both ran on Claude Haiku 5.5, and this step asks \
+         for different models."
     );
     assert_eq!(asks.stopped_on.unwrap().runner.as_str(), "reviewer");
 }

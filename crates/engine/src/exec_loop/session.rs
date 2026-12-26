@@ -55,13 +55,13 @@ use crate::exec_loop::confinement::{
     expand_protected_paths_with_judges, hard_unconditional_protected_patterns,
     resolve_declared_secrets, ProviderNetwork, SessionBoxInput,
 };
+use crate::exec_loop::cut::{CutSession, Next};
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased};
 use crate::exec_loop::prompt::{
-    build_compiled_visit_prompt, build_handover_digest, build_parked_resume_turn_prompt,
+    build_compiled_visit_prompt, build_handover_digest, build_resumed_turn_prompt,
     build_system_rules, collect_carried_notes, collect_recommended_gate_menus,
-    collect_resolved_parked_context, find_parked_resume_candidate, line_of_the_step,
-    load_and_render_prompt, load_node_skills, resolve_context_reads, resolve_runner_chain,
-    resolve_scope_patterns, ParkedResumeCandidate, ResolvedRunner,
+    collect_resolved_parked_context, line_of_the_step, load_and_render_prompt, load_node_skills,
+    resolve_context_reads, resolve_runner_chain, resolve_scope_patterns, ResolvedRunner,
 };
 use crate::exec_loop::witness::{CertificateCheck, LoginChange, LoginWatch};
 use crate::exec_loop::{
@@ -72,6 +72,7 @@ use crate::model_picks::Reviewers;
 use crate::model_views::{reviews_done, reviews_of, Reviews, SessionModels, UNSAID};
 use crate::reach::Place;
 use crate::refusal::LaunchFailure;
+use crate::session_links::{SessionLinks, Work};
 use crate::tools::session_handler::{
     CarriedNoteInfo, CommandEvalTarget, SessionRunToolHandler, SessionToolRuntime, SessionToolState,
 };
@@ -135,6 +136,54 @@ fn matches_review_checkout(engine: &Engine, tree: &std::path::Path, candidate: &
         && matches!(git.is_dirty(tree), Ok(false))
 }
 
+/// The turns of `events`, by session and start, that never left for their CLI, so that what they
+/// carried was not told to anybody.
+fn turns_not_sent(events: &[Event]) -> BTreeSet<(&SessionId, u64)> {
+    let not_sent = events.iter().filter_map(|event| match &event.body {
+        EventBody::TurnFinished {
+            session,
+            stop_reason,
+            metrics: Some(metrics),
+            ..
+        } if stop_reason == "not_sent" => Some((session, metrics.start?)),
+        _ => None,
+    });
+    not_sent.collect()
+}
+
+/// What the person said to `last` and to the sessions it goes on from while they worked, in the
+/// order they were told it. An instruction no turn carried is not here: the next one gets it as
+/// its own.
+fn told_until(events: &[Event], last: &SessionId) -> Vec<Digest> {
+    let sessions = SessionLinks::of(events).up_to(last);
+    let not_sent = turns_not_sent(events);
+    let told = events.iter().filter_map(|event| match &event.body {
+        EventBody::TurnStarted {
+            session,
+            carried_messages,
+            ..
+        } if sessions.contains(&session) && !not_sent.contains(&(session, event.seq.get())) => {
+            Some(carried_messages)
+        }
+        _ => None,
+    });
+    told.flatten().cloned().collect()
+}
+
+/// The text of the instruction `digest` that a person gave a session.
+fn instruction(engine: &Engine, digest: &Digest) -> Result<String, ProtocolError> {
+    let bytes = engine.blobs().get(digest).ok();
+    bytes
+        .filter(|bytes| Digest::of_bytes(bytes) == *digest)
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or_else(|| {
+            ProtocolError::invalid(
+                "missing_instruction",
+                "Cannot recover an instruction a person gave a session",
+            )
+        })
+}
+
 /// Reconstruct messages accepted before an interrupted turn ended but never
 /// carried by a subsequent start. A different assignment must not receive them.
 fn undelivered_messages(
@@ -160,7 +209,7 @@ fn undelivered_messages(
     // Bind ownership before processing messages. Logs without the opening role
     // still identify it in the first allocation, possibly after a message.
     let mut roles = BTreeMap::new();
-    let mut not_sent = BTreeSet::new();
+    let not_sent = turns_not_sent(events);
     for event in events {
         match &event.body {
             EventBody::SessionOpened {
@@ -178,16 +227,6 @@ fn undelivered_messages(
                 ..
             } if &a.node == owner && a.task.as_ref() == task => {
                 roles.insert(session, a.role.as_ref());
-            }
-            EventBody::TurnFinished {
-                session,
-                stop_reason,
-                metrics: Some(metrics),
-                ..
-            } if stop_reason == "not_sent" => {
-                if let Some(start) = metrics.start {
-                    not_sent.insert((session, start));
-                }
             }
             _ => {}
         }
@@ -424,7 +463,6 @@ pub async fn execute_run_agent(
     };
     let (granted_scope, decision_resolutions) =
         collect_resolved_parked_context(engine, events, &node, None);
-    let parked_resume = find_parked_resume_candidate(events, &node, None);
     let recommended_gate_menus =
         collect_recommended_gate_menus(&checked.workflow, node.leaf().as_str());
     let (accepted_plan_digest, accepted_plan_session, accepted_plan) = match resolved_docs.plan {
@@ -564,16 +602,22 @@ pub async fn execute_run_agent(
                 // A fallback may share another role's identity.
                 chain.truncate(1);
             }
-            pending.push((&seat.role, chain));
+            let work = Work {
+                step: &node,
+                task: None,
+                role: Some(&seat.role),
+            };
+            let cut = CutSession::find(events, work, &chain);
+            pending.push((&seat.role, chain, cut));
         }
         let mut reviewed = reviews_done(events, state, &node, distinct).models();
-        let to_launch = (pending.iter()).filter(|(role, _)| !reviewed.contains_key(*role));
+        let to_launch = (pending.iter()).filter(|(role, ..)| !reviewed.contains_key(*role));
         let knowledge = match SessionKnowledge::prepare(
             engine,
             run_id,
             state,
             &node_attributes,
-            to_launch.filter_map(|(_, chain)| chain.first()),
+            to_launch.filter_map(|(_, chain, cut)| chain.get(cut.as_ref().map_or(0, |cut| cut.at))),
         ) {
             Ok(knowledge) => knowledge,
             Err(failure) => {
@@ -628,7 +672,7 @@ pub async fn execute_run_agent(
         let mut reports: BTreeMap<_, _> = counted
             .map(|review| (review.role.clone(), review.outputs.clone()))
             .collect();
-        pending.retain(|(role, _)| !reports.contains_key(*role));
+        pending.retain(|(role, ..)| !reports.contains_key(*role));
         // A review made on other inputs is made again, with the model its reviewer has now.
         reviewed.retain(|role, _| reports.contains_key(role));
         let workflow = &checked.workflow;
@@ -686,7 +730,7 @@ pub async fn execute_run_agent(
             }
             let (batch, rest) = pending.split_at(slots);
             pending = rest;
-            let futs = batch.iter().map(|(runner_name, chain)| {
+            let futs = batch.iter().map(|(runner_name, chain, cut)| {
                 let inv = SessionInvocation {
                     run_id: run_id.clone(),
                     state: state.clone(),
@@ -733,7 +777,7 @@ pub async fn execute_run_agent(
                     keep_open_for_integration: false,
                     recovered_feedback: None,
                     repairing_integration: false,
-                    parked_resume: None,
+                    cut: cut.clone(),
                     knowledge_rag: agent_node.knowledge_rag.clone(),
                     run_starter_actor_kind: starter_actor_kind,
                     node_timeout,
@@ -819,6 +863,12 @@ pub async fn execute_run_agent(
     }
 
     let runners = line_of_the_step(&launch_config, state, &node, wf_node, &checked.workflow)?;
+    let work = Work {
+        step: &node,
+        task: None,
+        role: None,
+    };
+    let cut = CutSession::find(events, work, &runners);
 
     let outcome = Box::pin(run_confined_session(
         engine,
@@ -868,7 +918,7 @@ pub async fn execute_run_agent(
             keep_open_for_integration: false,
             recovered_feedback: None,
             repairing_integration: false,
-            parked_resume,
+            cut,
             knowledge_rag: agent_node.knowledge_rag.clone(),
             run_starter_actor_kind: starter_actor_kind,
             node_timeout,
@@ -986,7 +1036,8 @@ pub(crate) struct SessionInvocation {
     pub(crate) run_approved_judge_paths: BTreeSet<String>,
     pub(crate) keep_open_for_integration: bool,
     pub(crate) repairing_integration: bool,
-    pub(crate) parked_resume: Option<ParkedResumeCandidate>,
+    /// The session whose work this visit goes on with. Absent when it begins the work.
+    pub(crate) cut: Option<CutSession>,
     pub(crate) knowledge_rag: Vec<yunta_domain::id::SourceId>,
     pub(crate) run_starter_actor_kind: yunta_domain::event::ActorKind,
     pub(crate) node_timeout: Option<Duration>,
@@ -2392,7 +2443,8 @@ fn commit_judged_tree(
 
 /// Only an interrupted task with the same plan, base and dirty checkout can
 /// bypass generation. It still runs the entire closing and integration path.
-/// What a model the organization does not allow left there is for another model to close.
+/// What a session left there that ended because its CLI moved to a model the organization does
+/// not allow, or on a flagged request, is for another model to close.
 pub(super) async fn check_recovered_task(
     engine: &Engine,
     inv: &mut SessionInvocation,
@@ -2401,7 +2453,7 @@ pub(super) async fn check_recovered_task(
     let Some(task) = &inv.current_task else {
         return Ok(None);
     };
-    if inv.parked_resume.is_some()
+    if inv.cut.as_ref().is_some_and(|cut| cut.answered)
         || !inv.carried_notes.is_empty()
         || !inv.decision_resolutions.is_empty()
         || !undelivered_messages(events, &inv.node, Some(&task.id), None).is_empty()
@@ -2442,7 +2494,11 @@ pub(super) async fn check_recovered_task(
             } if id == &task.id && node == &inv.node => owner = Some(session),
             EventBody::SessionLost {
                 session,
-                refusal: Some(DomainSessionFailureCause::DisallowedModel { .. }),
+                refusal:
+                    Some(
+                        DomainSessionFailureCause::DisallowedModel { .. }
+                        | DomainSessionFailureCause::FlaggedRequest,
+                    ),
                 ..
             } if owner == Some(session) => owner = None,
             EventBody::NodeFailed { node, failure, .. } if node == &inv.node => {
@@ -2762,8 +2818,22 @@ async fn run_assigned_session(
     )? {
         return Ok(VisitOutcome::Failed(failure));
     }
+    let cut = inv.cut.as_ref();
     let mut handover: Option<HandoverDigest> = None;
     let mut last_refusal: Option<DomainSessionFailureCause> = None;
+    if let Some(CutSession {
+        runner,
+        next: Next::After { cause, detail },
+        ..
+    }) = cut
+    {
+        last_refusal = Some(cause.clone());
+        let digest = build_handover_digest(engine, &inv, runner, detail, &[], &[], "");
+        handover = Some(digest);
+    }
+    // The session whose work the next one goes on with.
+    let mut before = cut.map(|cut| cut.session.clone());
+    let start = cut.map_or(0, |cut| cut.at);
 
     let knowledge = if let Some(assignment) = &review {
         Arc::clone(&assignment.knowledge)
@@ -2773,7 +2843,7 @@ async fn run_assigned_session(
             &inv.run_id,
             &inv.state,
             &inv.node_attributes,
-            inv.runners.first().into_iter(),
+            inv.runners.get(start).into_iter(),
         ) {
             Ok(knowledge) => knowledge,
             Err(failure) => return Ok(VisitOutcome::Failed(failure)),
@@ -2794,7 +2864,7 @@ async fn run_assigned_session(
     let redaction_patterns = active_policy
         .as_ref()
         .map_or(&[][..], |p| p.redaction_patterns.as_slice());
-    for (runner_idx, runner) in inv.runners.iter().enumerate() {
+    for (runner_idx, runner) in inv.runners.iter().enumerate().skip(start) {
         // Authoritative fail-closed organization policy enforcement right before opening
         // every provider session (primary, fallback hops, and `run.resume --runner` overrides).
         if let Some(pol) = active_policy.as_ref() {
@@ -2881,47 +2951,35 @@ async fn run_assigned_session(
                     list.push((capability.to_string(), why));
                 }
             };
-        if runner_idx == 0 && handover.is_none() {
-            if let Some(cand) = &inv.parked_resume {
-                let model_matches = cand.model == runner.model.as_deref().unwrap_or(UNSAID);
-                if cand.provider == runner.provider_id && model_matches {
-                    if let Some(handle) = cand
-                        .resume_handle
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|h| !h.is_empty())
-                    {
-                        pending_native_handle = Some(handle.to_string());
-                    } else {
-                        push_pending_degraded(
-                            &mut pending_degraded,
-                            "resume",
-                            format!(
-                                "parked session `{}` recorded no resume handle; opened fresh session over intact worktree",
-                                cand.session_id
-                            ),
-                        );
-                        handover = Some(build_handover_digest(
-                            engine,
-                            &inv,
-                            &runner.name,
-                            "parked session resumed without handle",
-                            &[],
-                            &[],
-                            "",
-                        ));
-                    }
-                } else {
-                    handover = Some(build_handover_digest(
-                        engine,
-                        &inv,
-                        cand.provider.as_str(),
-                        "parked session resumed on different runner",
-                        &[],
-                        &[],
-                        "",
-                    ));
+        if let Some(cut) = cut.filter(|_| runner_idx == start && handover.is_none()) {
+            // A reviewer starts another conversation: what the one before read can be of other
+            // inputs than the ones its review is counted on.
+            let is_a_review = review.is_some();
+            let mut why = "another runner goes on";
+            if let Next::Same { handle } = &cut.next {
+                pending_native_handle = handle.clone().filter(|_| !is_a_review);
+                if handle.is_none() && !is_a_review {
+                    push_pending_degraded(
+                        &mut pending_degraded,
+                        "resume",
+                        format!(
+                            "session `{}` recorded no resume handle; opened fresh session over intact worktree",
+                            cut.session
+                        ),
+                    );
                 }
+                why = "its conversation does not go on";
+            }
+            if pending_native_handle.is_none() {
+                handover = Some(build_handover_digest(
+                    engine,
+                    &inv,
+                    &cut.runner,
+                    why,
+                    &[],
+                    &[],
+                    "",
+                ));
             }
         }
 
@@ -3048,24 +3106,19 @@ async fn run_assigned_session(
                 inv.current_task.as_ref().map(|t| &t.id),
                 review.as_ref().map(|a| &a.role),
             ) {
-                let message = engine
-                    .blobs()
-                    .get(&digest)
-                    .ok()
-                    .filter(|bytes| Digest::of_bytes(bytes) == digest)
-                    .and_then(|bytes| String::from_utf8(bytes).ok())
-                    .ok_or_else(|| {
-                        ProtocolError::invalid(
-                            "missing_instruction",
-                            "Cannot recover an undelivered instruction",
-                        )
-                    })?;
+                let message = instruction(engine, &digest)?;
                 if !message.trim().is_empty() {
                     saved_instructions.push_back((message, digest, interrupt));
                 }
             }
-            let mut initial_tool_state = if inv.parked_resume.is_some() {
-                super::prompt::hydrate_parked_tool_state(
+            if let (Some(digest), Some(before)) = (&mut handover, &before) {
+                let told = told_until(&run_events, before);
+                let told = told.iter().map(|digest| instruction(engine, digest));
+                digest.person_said = told.collect::<Result<_, _>>()?;
+            }
+            let is_same_work = cut.is_some_and(|cut| !matches!(cut.next, Next::After { .. }));
+            let mut initial_tool_state = if is_same_work && review.is_none() {
+                super::prompt::hydrate_tool_state(
                     engine.blobs().as_ref(),
                     &run_events,
                     &inv.node,
@@ -3759,9 +3812,7 @@ async fn run_assigned_session(
                     &inv.run_id,
                     &run_events,
                     &runner.provider_id,
-                    resume_handle
-                        .as_deref()
-                        .zip(inv.parked_resume.as_ref().map(|c| &c.session_id)),
+                    resume_handle.as_deref().zip(cut.map(|cut| &cut.session)),
                     &session_id,
                 );
                 derive_launch(
@@ -3929,7 +3980,7 @@ async fn run_assigned_session(
                 .map(|h| h.trim().to_string())
                 .filter(|h| !h.is_empty());
             let mut opening = vec![EventBody::SessionOpened {
-                goes_on_from: None,
+                goes_on_from: before.clone(),
                 task: inv.current_task.as_ref().map(|t| t.id.clone()),
                 review_role: review.as_ref().map(|r| r.role.clone()),
                 session: session_id.clone(),
@@ -4034,8 +4085,10 @@ async fn run_assigned_session(
                 }
             }
 
+            before = Some(session_id.clone());
             let (initial_prompt, prompt_parts) = if attempted_native_resume {
-                (build_parked_resume_turn_prompt(&inv), BTreeMap::new())
+                let answered = cut.is_some_and(|cut| cut.answered);
+                (build_resumed_turn_prompt(&inv, answered), BTreeMap::new())
             } else {
                 // Build immutable-first KV-cache-ordered prompt (system rules are sent once via
                 // `SessionSpec.system_prompt` above).

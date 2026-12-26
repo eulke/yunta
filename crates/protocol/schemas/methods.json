@@ -5505,7 +5505,7 @@
             ]
           },
           "StoppedSessionView": {
-            "description": "The session a run cannot go on with, so a person can pick another model for it.",
+            "description": "The step a run cannot go on with, so a person can pick another model for it.",
             "properties": {
               "distinct": {
                 "anyOf": [
@@ -5527,10 +5527,11 @@
                     "type": "null"
                   }
                 ],
-                "description": "The model it ran, when the run knows it."
+                "description": "The model a plain retry starts on, when the run knows it: the first one of the step's line,\nwhoever ran last."
               },
               "provider": {
-                "$ref": "#/$defs/ProviderId"
+                "$ref": "#/$defs/ProviderId",
+                "description": "The provider of `model`."
               },
               "refused": {
                 "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
@@ -7520,7 +7521,7 @@
             ]
           },
           "StoppedSessionView": {
-            "description": "The session a run cannot go on with, so a person can pick another model for it.",
+            "description": "The step a run cannot go on with, so a person can pick another model for it.",
             "properties": {
               "distinct": {
                 "anyOf": [
@@ -7542,10 +7543,11 @@
                     "type": "null"
                   }
                 ],
-                "description": "The model it ran, when the run knows it."
+                "description": "The model a plain retry starts on, when the run knows it: the first one of the step's line,\nwhoever ran last."
               },
               "provider": {
-                "$ref": "#/$defs/ProviderId"
+                "$ref": "#/$defs/ProviderId",
+                "description": "The provider of `model`."
               },
               "refused": {
                 "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
@@ -9740,7 +9742,7 @@
             ]
           },
           "StoppedSessionView": {
-            "description": "The session a run cannot go on with, so a person can pick another model for it.",
+            "description": "The step a run cannot go on with, so a person can pick another model for it.",
             "properties": {
               "distinct": {
                 "anyOf": [
@@ -9762,10 +9764,11 @@
                     "type": "null"
                   }
                 ],
-                "description": "The model it ran, when the run knows it."
+                "description": "The model a plain retry starts on, when the run knows it: the first one of the step's line,\nwhoever ran last."
               },
               "provider": {
-                "$ref": "#/$defs/ProviderId"
+                "$ref": "#/$defs/ProviderId",
+                "description": "The provider of `model`."
               },
               "refused": {
                 "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
@@ -11601,7 +11604,7 @@
             ]
           },
           "StoppedSessionView": {
-            "description": "The session a run cannot go on with, so a person can pick another model for it.",
+            "description": "The step a run cannot go on with, so a person can pick another model for it.",
             "properties": {
               "distinct": {
                 "anyOf": [
@@ -11623,10 +11626,11 @@
                     "type": "null"
                   }
                 ],
-                "description": "The model it ran, when the run knows it."
+                "description": "The model a plain retry starts on, when the run knows it: the first one of the step's line,\nwhoever ran last."
               },
               "provider": {
-                "$ref": "#/$defs/ProviderId"
+                "$ref": "#/$defs/ProviderId",
+                "description": "The provider of `model`."
               },
               "refused": {
                 "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
@@ -13938,7 +13942,7 @@
             ]
           },
           "StoppedSessionView": {
-            "description": "The session a run cannot go on with, so a person can pick another model for it.",
+            "description": "The step a run cannot go on with, so a person can pick another model for it.",
             "properties": {
               "distinct": {
                 "anyOf": [
@@ -13960,10 +13964,11 @@
                     "type": "null"
                   }
                 ],
-                "description": "The model it ran, when the run knows it."
+                "description": "The model a plain retry starts on, when the run knows it: the first one of the step's line,\nwhoever ran last."
               },
               "provider": {
-                "$ref": "#/$defs/ProviderId"
+                "$ref": "#/$defs/ProviderId",
+                "description": "The provider of `model`."
               },
               "refused": {
                 "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
@@ -15808,7 +15813,7 @@
             ]
           },
           "StoppedSessionView": {
-            "description": "The session a run cannot go on with, so a person can pick another model for it.",
+            "description": "The step a run cannot go on with, so a person can pick another model for it.",
             "properties": {
               "distinct": {
                 "anyOf": [
@@ -15830,10 +15835,11 @@
                     "type": "null"
                   }
                 ],
-                "description": "The model it ran, when the run knows it."
+                "description": "The model a plain retry starts on, when the run knows it: the first one of the step's line,\nwhoever ran last."
               },
               "provider": {
-                "$ref": "#/$defs/ProviderId"
+                "$ref": "#/$defs/ProviderId",
+                "description": "The provider of `model`."
               },
               "refused": {
                 "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
@@ -18287,7 +18293,7 @@
             ]
           },
           "StoppedSessionView": {
-            "description": "The session a run cannot go on with, so a person can pick another model for it.",
+            "description": "The step a run cannot go on with, so a person can pick another model for it.",
             "properties": {
               "distinct": {
                 "anyOf": [
@@ -18309,10 +18315,11 @@
                     "type": "null"
                   }
                 ],
-                "description": "The model it ran, when the run knows it."
+                "description": "The model a plain retry starts on, when the run knows it: the first one of the step's line,\nwhoever ran last."
               },
               "provider": {
-                "$ref": "#/$defs/ProviderId"
+                "$ref": "#/$defs/ProviderId",
+                "description": "The provider of `model`."
               },
               "refused": {
                 "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
@@ -20114,7 +20121,7 @@
             ]
           },
           "StoppedSessionView": {
-            "description": "The session a run cannot go on with, so a person can pick another model for it.",
+            "description": "The step a run cannot go on with, so a person can pick another model for it.",
             "properties": {
               "distinct": {
                 "anyOf": [
@@ -20136,10 +20143,11 @@
                     "type": "null"
                   }
                 ],
-                "description": "The model it ran, when the run knows it."
+                "description": "The model a plain retry starts on, when the run knows it: the first one of the step's line,\nwhoever ran last."
               },
               "provider": {
-                "$ref": "#/$defs/ProviderId"
+                "$ref": "#/$defs/ProviderId",
+                "description": "The provider of `model`."
               },
               "refused": {
                 "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
@@ -21387,6 +21395,7 @@
                 "type": "object"
               },
               {
+                "description": "The run goes on: a person started it again, or the engine did after a restart of its\ndaemon, which goes on with what that person left.",
                 "properties": {
                   "kind": {
                     "const": "run_resumed",
@@ -21401,7 +21410,19 @@
                         "type": "null"
                       }
                     ],
-                    "default": null
+                    "default": null,
+                    "description": "The runner a person named to go on with."
+                  },
+                  "step": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/NodePath"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The step whose seat that runner takes, which is the one the run goes back to. Absent\nwithout a runner, and for a run that goes back to no session."
                   }
                 },
                 "required": [
@@ -30558,7 +30579,7 @@
             "type": "string"
           },
           "StoppedSessionView": {
-            "description": "The session a run cannot go on with, so a person can pick another model for it.",
+            "description": "The step a run cannot go on with, so a person can pick another model for it.",
             "properties": {
               "distinct": {
                 "anyOf": [
@@ -30580,10 +30601,11 @@
                     "type": "null"
                   }
                 ],
-                "description": "The model it ran, when the run knows it."
+                "description": "The model a plain retry starts on, when the run knows it: the first one of the step's line,\nwhoever ran last."
               },
               "provider": {
-                "$ref": "#/$defs/ProviderId"
+                "$ref": "#/$defs/ProviderId",
+                "description": "The provider of `model`."
               },
               "refused": {
                 "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
@@ -32574,7 +32596,7 @@
             "type": "string"
           },
           "StoppedSessionView": {
-            "description": "The session a run cannot go on with, so a person can pick another model for it.",
+            "description": "The step a run cannot go on with, so a person can pick another model for it.",
             "properties": {
               "distinct": {
                 "anyOf": [
@@ -32596,10 +32618,11 @@
                     "type": "null"
                   }
                 ],
-                "description": "The model it ran, when the run knows it."
+                "description": "The model a plain retry starts on, when the run knows it: the first one of the step's line,\nwhoever ran last."
               },
               "provider": {
-                "$ref": "#/$defs/ProviderId"
+                "$ref": "#/$defs/ProviderId",
+                "description": "The provider of `model`."
               },
               "refused": {
                 "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
@@ -35036,7 +35059,7 @@
             ]
           },
           "StoppedSessionView": {
-            "description": "The session a run cannot go on with, so a person can pick another model for it.",
+            "description": "The step a run cannot go on with, so a person can pick another model for it.",
             "properties": {
               "distinct": {
                 "anyOf": [
@@ -35058,10 +35081,11 @@
                     "type": "null"
                   }
                 ],
-                "description": "The model it ran, when the run knows it."
+                "description": "The model a plain retry starts on, when the run knows it: the first one of the step's line,\nwhoever ran last."
               },
               "provider": {
-                "$ref": "#/$defs/ProviderId"
+                "$ref": "#/$defs/ProviderId",
+                "description": "The provider of `model`."
               },
               "refused": {
                 "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",
@@ -53498,6 +53522,7 @@
                 "type": "object"
               },
               {
+                "description": "The run goes on: a person started it again, or the engine did after a restart of its\ndaemon, which goes on with what that person left.",
                 "properties": {
                   "kind": {
                     "const": "run_resumed",
@@ -53512,7 +53537,19 @@
                         "type": "null"
                       }
                     ],
-                    "default": null
+                    "default": null,
+                    "description": "The runner a person named to go on with."
+                  },
+                  "step": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/NodePath"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The step whose seat that runner takes, which is the one the run goes back to. Absent\nwithout a runner, and for a run that goes back to no session."
                   }
                 },
                 "required": [
@@ -62267,7 +62304,7 @@
             ]
           },
           "StoppedSessionView": {
-            "description": "The session a run cannot go on with, so a person can pick another model for it.",
+            "description": "The step a run cannot go on with, so a person can pick another model for it.",
             "properties": {
               "distinct": {
                 "anyOf": [
@@ -62289,10 +62326,11 @@
                     "type": "null"
                   }
                 ],
-                "description": "The model it ran, when the run knows it."
+                "description": "The model a plain retry starts on, when the run knows it: the first one of the step's line,\nwhoever ran last."
               },
               "provider": {
-                "$ref": "#/$defs/ProviderId"
+                "$ref": "#/$defs/ProviderId",
+                "description": "The provider of `model`."
               },
               "refused": {
                 "description": "The models a provider refused the last time this run asked for them, so no screen proposes\none. A person can still pick it.",

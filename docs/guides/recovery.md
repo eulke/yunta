@@ -79,7 +79,10 @@ yunta resume <run-id>
 - **Amounts:** The amount takes the notation your configuration takes for the same limit: a whole number of weighted tokens, visits, or processes (`20000`), a duration of wall time (`10m`, `1h 30m`), or a size of memory or disk (`512MiB`, `2GiB`, or a bare number of bytes). `yunta grant <run-id> 10m --cap wall_time --node sort` prints `granted node sort 10m more of wall time`; `600000` for wall time is refused, because a duration needs its unit. Quote an amount that holds a space, such as `'1h 30m'`, so the shell passes it as one argument.
 - **Only existing limits:** A grant adds to a limit the run has and never sets one. A cap the run does not limit, such as a token budget of `0` or wall time at a node with no `timeout` and no session wall limit, is refused, because there is nothing to raise.
 
-`yunta resume <run-id>` goes on as the run was. Add `--model codex/gpt-6.3-astra` to [go on with another model](#go-on-with-another-model), or `--runner <name>` to continue the interrupted visit on another runner of your configuration, with its fallbacks. Use one or the other. The command follows the run until it settles, as `yunta run` does, and `Ctrl+C` stops following while the run goes on. Either way the worktree stays as it is, the tasks that are done stay done, and the new session reads a Handover Digest of what happened.
+`yunta resume <run-id>` starts the step the run stopped on again, on the first model its runner asks for. Add `--model codex/gpt-6.3-astra` to [go on with another model](#go-on-with-another-model), or `--runner <name>` to give that step to another runner of your configuration. Use one or the other. The command follows the run until it settles, as `yunta run` does, and `Ctrl+C` stops following while the run goes on. Either way the worktree stays as it is, and the tasks that are done stay done.
+
+- **Who has the step:** A runner you name with `--runner` keeps the step until it finishes or you resume again, through a retry and through a restart of the daemon. Only its own fallbacks come after it, never the ones of the runner it replaced.
+- **Steps with several reviewers:** `--runner` is refused with `runner_for_reviewers`, because each reviewer has a runner of its own. Pick a model for one of them, as `--model review@logic=codex/gpt-6.3-astra`.
 
 ### Multiple open decisions and binary Git conflicts
 
@@ -88,7 +91,11 @@ yunta resume <run-id>
 
 ### Native session resume vs. Handover Digest
 
-When a parked agent session resumes after a decision, Yunta resumes the provider natively through its `resume_handle` and delivers a concise turn with the resolved answer. If native resume is unavailable or fails on the first turn (or when another model or runner takes over), Yunta records `capability_degraded` (`capability: "resume"`), opens a fresh confined session over the intact worktree, and injects a deterministic Handover Digest containing all resolved answers and accepted outputs.
+A step goes on with work that was cut in two cases: you answered what its session asked, or the daemon restarted while it worked. It goes on where the work was, with the model that was at work, also when that one had taken over from another. When the session was lost because its model could not go on, the next fallback takes it, and with no fallback left the step fails and asks you. Any other start of a step, such as a retry, a resume or a route back to it, begins with the first model its runner asks for.
+
+- **In the same conversation:** Yunta resumes the provider natively through its `resume_handle` and delivers a concise turn: your answer, or that Yunta restarted. A reviewer in a step with several starts a new conversation instead, because what it read before the restart can have changed.
+- **In a new one:** If native resume is unavailable or fails on the first turn, Yunta records `capability_degraded` (`capability: "resume"`) and opens a fresh confined session over the intact worktree.
+- **What a new one reads:** A session in a conversation of its own, whether the same model opens it or another one takes over, gets the step's instructions, your answers and a deterministic Handover Digest: the changes so far, the checks that passed and failed, the notes still owed an answer, and what you told the sessions before it while they worked.
 
 ### Ending and reclaiming runs
 

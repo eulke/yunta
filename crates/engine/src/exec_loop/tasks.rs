@@ -28,11 +28,12 @@ use crate::engine::Engine;
 use crate::exec_loop::closing::{
     eval_criterion_command, judge_specs_with_command_specs, task_check_specs, task_gone_specs,
 };
+use crate::exec_loop::cut::CutSession;
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased, evaluate_gone_criterion};
 use crate::exec_loop::prompt::{
-    collect_carried_notes, collect_resolved_parked_context, find_parked_resume_candidate,
-    frame_documents, line_of_the_step, load_and_render_prompt, load_node_skills,
-    resolve_context_reads, BoundDocument, PlanSource, ResolvedRunner,
+    collect_carried_notes, collect_resolved_parked_context, frame_documents, line_of_the_step,
+    load_and_render_prompt, load_node_skills, resolve_context_reads, BoundDocument, PlanSource,
+    ResolvedRunner,
 };
 use crate::exec_loop::session::{
     run_confined_session, OpenTaskSession, ProcessEnd, SessionInvocation, VisitOutcome,
@@ -43,6 +44,7 @@ use crate::exec_loop::{
     next_temp_nonce, session_approved_judge_paths, short_run_id,
 };
 use crate::refusal::LaunchFailure;
+use crate::session_links::Work;
 use crate::tools::session_handler::CommandEvalTarget;
 use crate::tools::validate::{is_safe_tree_relative_path, ProofFiles};
 
@@ -181,6 +183,12 @@ pub async fn execute_run_tasks(
             } else {
                 vec!["**".to_string()]
             };
+            let work = Work {
+                step: &node,
+                task: None,
+                role: None,
+            };
+            let cut = CutSession::find(events, work, &runners);
             let outcome = Box::pin(run_confined_session(
                 engine,
                 SessionInvocation {
@@ -229,7 +237,7 @@ pub async fn execute_run_tasks(
                     keep_open_for_integration: false,
                     recovered_feedback: None,
                     repairing_integration: false,
-                    parked_resume: find_parked_resume_candidate(events, &node, None),
+                    cut,
                     knowledge_rag: tasks_node.knowledge_rag.clone(),
                     run_starter_actor_kind: super::session::run_starter_actor_kind(events),
                     node_timeout,
@@ -1722,10 +1730,15 @@ async fn run_single_plan_task(
         }
     }
 
-    let parked_resume = find_parked_resume_candidate(plan_events, node, Some(&task.id));
-    let checkout = if !restored_tree && parked_resume.is_none() {
+    let work = Work {
+        step: node,
+        task: Some(&task.id),
+        role: None,
+    };
+    let cut = CutSession::find(plan_events, work, runners);
+    let checkout = if !restored_tree && cut.is_none() {
         ProofCheckout::Fresh
-    } else if parked_resume.is_some()
+    } else if cut.is_some()
         || plan_events.iter().any(|event| {
             matches!(
                 &event.body, EventBody::SessionOpened { node: n, task: owner, .. }
@@ -1910,7 +1923,7 @@ async fn run_single_plan_task(
                         if owner == node && id == &task.id
                 )
             }),
-        parked_resume,
+        cut,
         knowledge_rag: tasks_node.knowledge_rag.clone(),
         run_starter_actor_kind: super::session::run_starter_actor_kind(&fresh_events),
         node_timeout,
