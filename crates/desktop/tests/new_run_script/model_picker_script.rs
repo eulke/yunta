@@ -32,14 +32,14 @@ enum Asks {
 }
 
 /// The layer of the configuration one case edits, as its daemon keeps it.
-struct Layer {
+pub(super) struct Layer {
     script: ModelPickerScript,
     place: SettingsPlace,
     saved: Mutex<String>,
 }
 
 impl Layer {
-    fn new(script: &ModelPickerScript, place: &SettingsPlace) -> Self {
+    pub(super) fn new(script: &ModelPickerScript, place: &SettingsPlace) -> Self {
         let runners = place.runners.iter().map(|(name, entry)| ConfigEdit::Set {
             path: vec!["runners".into(), name.clone()],
             value: entry.clone(),
@@ -71,7 +71,7 @@ impl Layer {
         }
     }
 
-    fn answer(&self, method: Method, params: Value) -> Option<Value> {
+    pub(super) fn answer(&self, method: Method, params: Value) -> Option<Value> {
         Some(match method {
             Method::ConfigGet => {
                 let asked: ConfigGetParams = serde_json::from_value(params).unwrap();
@@ -438,6 +438,12 @@ impl Desk {
                 assert!(self.find("runner-fallbacks").is_none(), "Escape closes it");
             }
             PickerStep::AddFallback { runner } => self.click(&format!("fallback-add-{runner}")),
+            PickerStep::AnotherModel {} => {
+                let open = self.at("fallbacks-another").open;
+                self.click("fallbacks-another");
+                let now = self.at("fallbacks-another").open;
+                same(&now, &!open, "whether the models of the list are open");
+            }
             PickerStep::MoveFallbackUp { entry } => self.click(&format!("fallback-up-{entry}")),
             PickerStep::MoveFallbackDown { entry } => {
                 self.click(&format!("fallback-down-{entry}"));
@@ -612,11 +618,8 @@ fn stopped_sessions(
 }
 
 /// The cases about the runners of a layer, with the layer.
-/// The cases of the runners the table can run. The panel of what takes over from a runner has no
-/// row that opens the models.
 fn layers(script: &ModelPickerScript) -> impl Iterator<Item = (&PickerCase, &SettingsPlace)> {
     script.cases.iter().filter_map(|case| match &case.place {
-        Place::Settings(_) if case.opens_the_models_of_a_list() => None,
         Place::Settings(place) => Some((case, place)),
         Place::StoppedRun { .. } => None,
     })

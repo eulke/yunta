@@ -9301,7 +9301,7 @@ mod new_run_script {
     use yunta_protocol::methods::{
         DecisionResolveParams, DecisionSubmission, ModelRefresh, PreflightMode,
         ProviderModelsParams, Role, RunPreflightParams, RunRequest, RunResumeParams,
-        RunStartParams, SessionMessageParams,
+        RunStartParams, RunStartResult, SessionMessageParams,
     };
     use yunta_protocol::views::{
         DaemonStatusView, DecisionSummaryView, DecisionView, MigrationPlanView, NodeRouteView,
@@ -9319,6 +9319,7 @@ mod new_run_script {
     mod model_picker_script;
     mod picker;
     mod providers;
+    mod relay;
     mod studio;
 
     /// The daemon a fresh desk connects to.
@@ -10565,10 +10566,18 @@ mod new_run_script {
                         Err(refusal.expect("a refusal holds an issue"))
                     });
                 }
-                Step::RunStarted { .. } => {
+                Step::RunStarted { warnings, says } => {
                     self.answer_start(|run| {
-                        Ok(json!(started(&run.workflow, run.request.as_deref())))
+                        Ok(json!(RunStartResult {
+                            run: started(&run.workflow, run.request.as_deref()),
+                            warnings: warnings.clone(),
+                        }))
                     });
+                    let says: Vec<_> = says.iter().map(|it| format!("warning: {it}")).collect();
+                    let said = self.find("status-notice");
+                    let said = said.map(|at| at.says().to_string());
+                    let says = (!says.is_empty()).then(|| says.join("; "));
+                    same(&said, &says, "what the page of the run warns of");
                 }
                 observed => self.observe(observed),
             }
@@ -11899,7 +11908,11 @@ mod new_run_script {
 
         /// Writes "Fix the crash" on a fresh screen and starts it.
         fn start_a_fix(cx: &mut TestAppContext) -> (Self, RunView) {
-            let mut desk = Self::open(cx, &script());
+            Self::start_a_fix_on(cx, ScriptDaemon::new(script()))
+        }
+
+        fn start_a_fix_on(cx: &mut TestAppContext, daemon: ScriptDaemon) -> (Self, RunView) {
+            let mut desk = Self::on(cx, daemon);
             desk.take(json!([
                 step("open"),
                 asked("acme/build"),
@@ -12048,14 +12061,12 @@ mod new_run_script {
         );
     }
 
-    /// The page of a run says who answers now beside its agent, and what happened where another
-    /// model goes on. Each answer of that one has its name above, and keeps it once the first
-    /// model is back.
+    /// The page of a run says who answers now beside its agent, and why where another model goes
+    /// on. Each answer has the name of its model above, and keeps it once the first one is back.
     ///
     /// Reached by: `crates/protocol/src/views.rs`, `crates/render/src/relay.rs`
     #[gpui::test]
     fn an_answer_keeps_the_name_of_the_model_that_wrote_it(cx: &mut TestAppContext) {
-        const FLAGGED: &str = "GPT 6.2 Sol does not take requests flagged as unsafe.";
         let (mut desk, mut run) = Desk::start_a_fix(cx);
         let stand_in = StandInView {
             model_name: "GPT 6.1 Terra".to_string(),
@@ -12074,28 +12085,27 @@ mod new_run_script {
         desk.push_answer(&run, &one, 1, "Sol wrote this", None);
         desk.push_answer(&run, &one, 2, "Terra wrote this", Some(&stand_in));
         desk.push_answer(&run, &one, 3, "Terra wrote this too", Some(&stand_in));
-        let talk = |who: &str, sentence: &str| {
+        let talk = |who: &str| {
             [
                 who,
+                "builder plan · GPT 6.2 Sol",
                 "Sol wrote this",
-                sentence,
-                "GPT 6.1 Terra",
+                "GPT 6.2 Sol then GPT 6.1 Terra, flagged request",
+                "builder plan · GPT 6.1 Terra",
                 "Terra wrote this",
-                "GPT 6.1 Terra",
+                "builder plan · GPT 6.1 Terra",
                 "Terra wrote this too",
             ]
             .map(str::to_string)
         };
-        let chose = format!("{FLAGGED} Codex chose GPT 6.1 Terra.");
-        let expected = talk("builder · GPT 6.2 Sol then GPT 6.1 Terra", &chose);
+        let expected = talk("builder · GPT 6.2 Sol then GPT 6.1 Terra");
         assert_eq!(desk.talk_of_run(), expected);
 
         let session = run.sessions.first_mut().unwrap();
         session.earlier_stand_ins.extend(session.stand_in.take());
         run.revision += 1;
         desk.push_run(run);
-        let chose = format!("{FLAGGED} Codex chose GPT 6.1 Terra for this one.");
-        let expected = talk("builder · GPT 6.2 Sol · Medium", &chose);
+        let expected = talk("builder · GPT 6.2 Sol · Medium");
         assert_eq!(desk.talk_of_run(), expected);
     }
 
@@ -12140,12 +12150,11 @@ mod new_run_script {
             desk.talk_of_run(),
             [
                 "builder · Opus 5.6 then GPT 6.2 Sol · Medium",
-                "Opus 5.6 did not answer. Claude Code chose Opus 4.8.",
-                "Opus 4.8",
+                "Opus 5.6 then Opus 4.8, no answer",
+                "builder plan · Opus 4.8",
                 "Opus wrote this",
-                "Opus 5.6 ran out of quota. builder goes on with GPT 6.2 Sol, which gets the \
-                 files as they are and a summary.",
-                "GPT 6.2 Sol",
+                "Opus 5.6 then GPT 6.2 Sol, out of quota",
+                "builder plan · GPT 6.2 Sol",
                 "Sol wrote this",
             ]
         );
